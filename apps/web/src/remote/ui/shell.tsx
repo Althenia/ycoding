@@ -83,6 +83,7 @@ import { LoadingPlaceholder } from "./loading"
 import { SubagentBar, TeamAnswerForm } from "./subagent-bar"
 import { createRowVirtualizer, sameKeys, scrollParent } from "./virtual-rows"
 import { RunningExecution, TeamView } from "./team-view"
+import { createSwarmExecution } from "./team-children"
 import { interactionControlVisible } from "../interaction-control"
 import { InteractionControl, InteractionPreview } from "./interaction-control"
 import { SharedActivityBar, SharedCompanionSurface, SharedContextBreakdownPanel, SharedContextRingButton, SharedConversationHeader, SharedTrace, SharedWorkspaceFrame, WORKSPACE_DESTINATIONS, type SharedActivityItem } from "./shared-workspace"
@@ -338,6 +339,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const openFromTeam = (sessionID: string) => { closeTeam(); openSession(sessionID) }
   const openCreatedSession = (sessionID: string) => { setNewSessionVisited(false); openSession(sessionID) }
   const projects = createProjectsData(() => true, openSession)
+  const swarm = createSwarmExecution(() => state().team?.rootID)
   const sessionProject = (id: string) => {
     const project = projects.ready() ? projectOf(projects.groups(), id) : undefined
     return project === undefined ? undefined : { id: project.detail.id, role: project.role, name: project.detail.name }
@@ -549,7 +551,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     data={() => state().team!} currentSessionID={state().activeSessionID ?? ""} now={Date.now} sheet={true}
     onClose={closeTeam} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent} onContinueRecovery={remote.store.continueRecovery}
     onLoadOlder={remote.store.loadMoreTeam} onViewShell={remote.store.teamShellOutput} onKillShell={remote.store.killTeamShell}
-    onOpenSideChat={openFromTeam} onCreateSideChat={remote.store.createSideChat} onLoadOlderSideChats={remote.store.loadMoreSideChats} />
+    onOpenSideChat={openFromTeam} onCreateSideChat={remote.store.createSideChat} onLoadOlderSideChats={remote.store.loadMoreSideChats} swarm={swarm} />
   </>
   const contextWindow = () => state().view?.contextWindow
   const companionSummary = () => sessionCompanionSummary(state().view, activeSession()?.model)

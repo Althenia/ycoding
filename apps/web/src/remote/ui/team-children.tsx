@@ -1,8 +1,21 @@
-import { For, Show, type JSX } from "solid-js"
+import { For, Show, createMemo, type JSX } from "solid-js"
+import { emptySwarmLedger, swarmExecution, swarmLedgerKey, type SwarmLedger } from "../coordination"
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
-import type { TeamSubagent } from "./team-model"
+import type { SwarmExecutionView, TeamSubagent } from "./team-model"
 import { LoadingPlaceholder } from "./loading"
+
+export function createSwarmExecution(rootID: () => string | undefined): () => SwarmExecutionView | undefined {
+  const remote = useRemote()
+  const ledger = createRemoteQuery(remote.store.queryClient, () => ({
+    queryKey: swarmLedgerKey(remote.scope() ?? { deviceID: "", generation: 0 }), queryFn: () => Promise.resolve<SwarmLedger>(emptySwarmLedger), enabled: false, staleTime: Infinity, gcTime: Infinity,
+  }))
+  return createMemo(() => {
+    const id = rootID()
+    const data = ledger().data
+    return id === undefined || data === undefined ? undefined : swarmExecution(data, id)
+  })
+}
 
 export function TeamChildren(props: {
   readonly familyID: string

@@ -42,6 +42,11 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<usage_cells::SampleTable>(),
         TableDeclaration::of::<usage_cells::UnpricedTable>(),
         TableDeclaration::of::<usage_cells::BackfillTable>(),
+        TableDeclaration::of::<ycoding_core::ycoding_store::analytics::facts::FactTable>(),
+        TableDeclaration::of::<ycoding_core::ycoding_store::analytics::facts::BackfillTable>(),
+        TableDeclaration::of::<ycoding_core::ycoding_store::analytics::facts::CursorTable>(),
+        TableDeclaration::of::<ycoding_core::ycoding_store::workspace_view::ViewTable>(),
+        TableDeclaration::of::<ycoding_core::ycoding_store::workspace_view::SourceTable>(),
     ],
 );
 #[path = "report_support/mod.rs"]

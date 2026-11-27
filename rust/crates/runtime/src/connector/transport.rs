@@ -504,6 +504,7 @@ async fn connect(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_send = Instant::now();
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
+    let mut invalidation_pending = false;
     let expiry = tokio::time::sleep(Duration::from_millis(
         credential
             .expires_at
@@ -519,22 +520,23 @@ async fn connect(
         if driver.established {
             while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
                 driver.notification_event(core, &item)?;
+                invalidation_pending |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")));
+            }
+            if invalidation_pending && core.sessions.views_current().unwrap_or(false) {
+                invalidation_pending = false;
                 let body = v5::frame::Body::Control(v5::Control {
                     kind: Some(v5::control::Kind::InventoryInvalidated(
                         v5::InventoryInvalidated {},
                     )),
                 });
-                if matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")))
-                {
-                    driver
-                        .machine
-                        .enqueue(
-                            body.clone(),
-                            driver.reserve(v5::LedgerClass::Normal, body),
-                            driver.now(),
-                        )
-                        .map_err(protocol_error)?;
-                }
+                driver
+                    .machine
+                    .enqueue(
+                        body.clone(),
+                        driver.reserve(v5::LedgerClass::Normal, body),
+                        driver.now(),
+                    )
+                    .map_err(protocol_error)?;
             }
         }
         driver.feed_notifications(core)?;

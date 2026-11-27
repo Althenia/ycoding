@@ -104,7 +104,6 @@ async function renderReports(input: {
                     initialTab={input.tab ?? "models"}
                     loadReport={input.load}
                     loadStats={input.loadStats}
-                    pollDelay={() => 5}
                     onRefresh={input.onRefresh}
                   />
                 </DialogProvider>
@@ -477,28 +476,25 @@ test("keeps large-value rows on one line with compact token columns", async () =
   }
 }, 30_000)
 
-test("labels Preparing, polls the same recipe without a force flag, and replaces it with the ready report", async () => {
+test("labels Preparing once, never retries on a timer, and replaces it with the ready report on refresh", async () => {
   const calls: ReportInput[] = []
-  const gate = deferred<UsageReportRead>()
   const app = await renderReports({
     load: async (query) => {
       calls.push(query)
       if (calls.length === 1) return { status: "preparing" }
-      if (calls.length === 2) return gate.promise
       return report(query.group, [{ key: "ready", label: "Ready row", logical: 2 }])
     },
   })
   try {
     await waitFor(app, (value) => value.includes("Preparing usage..."), "Preparing label")
-    await waitFor(app, () => calls.length === 2, "poll of the same recipe")
-    expect(app.captureCharFrame()).not.toContain("Ready row")
-    gate.resolve({ status: "preparing" })
-    await waitFor(app, () => calls.length === 3, "second poll")
+    await Bun.sleep(120)
+    expect(calls).toHaveLength(1)
+    app.mockInput.pressKey("r")
     const frame = await waitFor(app, (value) => value.includes("Ready row") && !value.includes("Preparing usage"), "ready report")
     expect(frame).not.toContain("Refresh failed")
     expect(new Set(calls.map((query) => JSON.stringify(query))).size).toBe(1)
     await Bun.sleep(40)
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(2)
   } finally {
     app.renderer.destroy()
   }
@@ -540,6 +536,8 @@ test("a failed read after Preparing is a distinct failure, and late work after u
     },
   })
   try {
+    await waitFor(failing, (value) => value.includes("Preparing usage..."), "preparing")
+    failing.mockInput.pressKey("r")
     const frame = await waitFor(failing, (value) => value.includes("Usage report could not be loaded."), "failure")
     expect(frame).not.toContain("Preparing usage")
   } finally {
@@ -563,25 +561,24 @@ test("a failed read after Preparing is a distinct failure, and late work after u
 
 test("Stats uses one composed read per page and keeps its Preparing state separate from the ready graph", async () => {
   const queries: ReportInput[] = []
-  const gate = deferred<UsageStatsRead>()
   const app = await renderReports({
     tab: "stats",
     load: async () => ({ status: "preparing" }),
     loadStats: async (query) => {
       queries.push(query)
       if (queries.length === 1) return { status: "preparing" }
-      if (queries.length === 2) return gate.promise
       return { report: report("day", [{ key: "2026-09-20", label: "2026-09-20", logical: 1 }]), stats: { favoriteModel: "Prepared model", sessions: 9 } }
     },
   })
   try {
     await waitFor(app, (value) => value.includes("Preparing usage..."), "stats preparing")
-    await waitFor(app, () => queries.length === 2, "stats poll")
+    await Bun.sleep(120)
+    expect(queries.length).toBe(1)
     expect(app.captureCharFrame()).not.toContain("Prepared model")
-    gate.resolve({ status: "preparing" })
+    app.mockInput.pressKey("r")
     const frame = await waitFor(app, (value) => value.includes("Prepared model") && !value.includes("Preparing usage"), "stats ready")
     expect(frame).toContain("Sessions")
-    expect(queries.length).toBe(3)
+    expect(queries.length).toBe(2)
     expect(queries.every((query) => query.group === "day" && query.limit === 200)).toBe(true)
   } finally {
     app.renderer.destroy()

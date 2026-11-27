@@ -259,6 +259,14 @@ pub fn record(tx: &mut Write<'_>, change: Change) -> Result<u64, Error> {
 
 pub fn privacy_changed(tx: &mut Write<'_>, scope: Vec<u8>, purge: bool) -> Result<u64, Error> {
     let result = (|| {
+        if purge && tx.registered::<super::facts::FactTable>() {
+            super::facts::append(
+                tx,
+                "analytics.purge",
+                scope.clone(),
+                super::facts::Change::Purge,
+            )?;
+        }
         let mut state = current(tx)?;
         state.order = increment(state.order)?;
         state.privacy = increment(state.privacy)?;

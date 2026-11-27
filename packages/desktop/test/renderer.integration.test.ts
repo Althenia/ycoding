@@ -2602,6 +2602,122 @@ test("Desktop reads the Swarm Board through the selected Project's generated end
   } finally { await page.close() }
 }, 30_000)
 
+type SwarmNode = { id: string; title: string; role: string; state: string; children?: SwarmNode[] }
+type SwarmFeed = { eventID: string; type: string; label: string; sessionID: string; summary: string }
+type SwarmGraph = { nodes: { id: string; title: string; role: string; state: string }[]; edges: { from: string; to: string }[] }
+const swarmRecording = await Bun.file(path.join(import.meta.dir, "../../protocol/test/fixtures/swarm-execution.json")).json() as { events: Record<string, unknown>[]; expected: { masterID: string; hierarchy: SwarmNode; states: Record<string, string>; counts: { running: number; waiting: number; idle: number; failed: number; blocked: number; finished: number }; blocked: { id: string; parentID: string; agent: string; reason: string; message: string; running: boolean }[]; statusRow: { active: number; waiting: number; blocked: number; text: string }; feed: SwarmFeed[]; graph: SwarmGraph } }
+const swarmColumnOf: Record<string, string> = { running: "active", waiting: "waiting", blocked: "blocked", failed: "failed", idle: "idle", completed: "finished" }
+
+async function openSwarmPane(page: Page) {
+  const { events, expected } = swarmRecording
+  await page.evaluate(`location.hash = '#/sessions/${expected.masterID}'`)
+  await clickText(page, '.rl-top button', "Team")
+  await wait(page, `document.querySelector('[data-team-view]')`)
+  expect(await page.evaluate(`!!document.querySelector('.swarm-pane')`, decodeBoolean)).toBe(false)
+  for (const event of events) await page.evaluate(`window.__desktopFixture.emit(${JSON.stringify(event)})`)
+  await wait(page, `document.querySelector('[data-team-view] .swarm-pane [data-focus-id="${expected.blocked[0]!.id}"]')`)
+}
+
+const swarmView = async (page: Page, view: "board" | "members" | "graph") => {
+  await page.evaluate(`document.querySelector('.swarm-pane [data-view="${view}"]').click()`)
+  await wait(page, `document.querySelector('.swarm-pane [role="tabpanel"]')?.getAttribute('aria-label') === ${JSON.stringify({ board: "Board", members: "Members", graph: "Graph" }[view])}`)
+}
+
+const swarmJSON = async <T,>(page: Page, expression: string) => JSON.parse(await page.evaluate(`JSON.stringify(${expression})`, decodeString)) as T
+
+test("Desktop swarm pane shows the recorded hierarchy, states, counts and blocked request in Board, Members and Graph", async () => {
+  const { expected } = swarmRecording
+  const blocked = expected.blocked[0]!
+  const page = await open()
+  try {
+    await openSwarmPane(page)
+    const status = await swarmJSON<{ text: string; active: string; waiting: string; blocked: string }>(page, `(() => { const element = document.querySelector('.swarm-pane [aria-label="Swarm status"]'); return { text: element.textContent, active: element.dataset.active, waiting: element.dataset.waiting, blocked: element.dataset.blocked } })()`)
+    expect(status).toEqual({ text: expected.statusRow.text, active: String(expected.statusRow.active), waiting: String(expected.statusRow.waiting), blocked: String(expected.statusRow.blocked) })
+
+    const columns = await swarmJSON<Record<string, { id: string; state: string; reason?: string; opensSession: boolean }[]>>(page, `Object.fromEntries([...document.querySelectorAll('.swarm-pane [data-column]')].map(column => [column.dataset.column, [...column.querySelectorAll('li[data-focus-id]')].map(item => ({ id: item.dataset.focusId, state: item.dataset.state, reason: item.querySelector('.swarm-pane__reason')?.textContent, opensSession: !!item.querySelector('[data-action="open-session"]') }))]))`)
+    const boardStates = Object.fromEntries(Object.values(columns).flat().map(item => [item.id, item.state]))
+    expect(boardStates).toEqual(expected.states)
+    for (const [column, items] of Object.entries(columns)) for (const item of items) expect(swarmColumnOf[item.state]).toBe(column)
+    const counts = { running: columns.active?.length ?? 0, waiting: columns.waiting?.length ?? 0, idle: columns.idle?.length ?? 0, failed: columns.failed?.length ?? 0, blocked: columns.blocked?.length ?? 0, finished: columns.finished?.length ?? 0 }
+    expect(counts).toEqual(expected.counts)
+    const blockedItem = columns.blocked!.find(item => item.id === blocked.id)!
+    expect(blockedItem.reason).toContain(blocked.message)
+    expect(blockedItem.opensSession).toBe(false)
+    expect(blocked.running).toBe(false)
+    expect(columns.active!.map(item => item.id)).not.toContain(blocked.id)
+
+    await swarmView(page, "members")
+    const roster = await swarmJSON<{ id: string; depth: number; state: string; role: string; title: string }[]>(page, `[...document.querySelectorAll('.swarm-pane [aria-label="Members"] > li')].map(item => ({ id: item.dataset.focusId, depth: Number(item.style.getPropertyValue('--swarm-depth') || 0), state: item.dataset.state, role: item.dataset.role, title: item.querySelector('.swarm-pane__title').textContent }))`)
+    const flatten = (node: SwarmNode, depth: number): { id: string; depth: number; state: string; role: string; title: string }[] => [{ id: node.id, depth, state: node.state, role: node.role, title: node.title }, ...(node.children ?? []).flatMap(child => flatten(child, depth + 1))]
+    expect(roster).toEqual(flatten(expected.hierarchy, 0))
+    expect(roster.find(row => row.id === blocked.id)).toMatchObject({ state: "blocked", depth: 2 })
+    expect(roster.some(row => row.depth > 2 && row.id === blocked.id)).toBe(false)
+    expect(await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Members"] [data-focus-id="${blocked.id}"] [data-action="open-session"]') === null`, decodeBoolean)).toBe(true)
+
+    await swarmView(page, "graph")
+    const graph = await swarmJSON<SwarmGraph>(page, `({ nodes: [...document.querySelectorAll('.swarm-pane .swarm-pane__node')].map(node => ({ id: node.dataset.focusId, title: node.querySelector('.swarm-pane__title').textContent, role: node.dataset.role, state: node.dataset.state })), edges: [...document.querySelectorAll('.swarm-pane svg path')].map(path => ({ from: path.dataset.from, to: path.dataset.to })) })`)
+    const byID = <T extends { id: string }>(items: T[]) => items.toSorted((left, right) => left.id.localeCompare(right.id))
+    expect(byID(graph.nodes)).toEqual(byID(expected.graph.nodes))
+    const edgeKey = (edge: { from: string; to: string }) => `${edge.from}>${edge.to}`
+    expect(graph.edges.map(edgeKey).toSorted()).toEqual(expected.graph.edges.map(edgeKey).toSorted())
+    expect(graph.nodes.filter(node => node.state === "running").map(node => node.id)).not.toContain(blocked.id)
+
+    const feed = await swarmJSON<{ eventID: string; summary: string; label: string }[]>(page, `[...document.querySelectorAll('.swarm-pane [aria-label="Live feed"] li[data-event-id]')].map(item => ({ eventID: item.dataset.eventId, label: item.querySelector('.swarm-pane__label').textContent, summary: item.textContent.slice(item.querySelector('.swarm-pane__label').textContent.length).trim() }))`)
+    expect(feed).toEqual(expected.feed.toReversed().map(entry => ({ eventID: entry.eventID, label: entry.label, summary: entry.summary })))
+    expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop swarm pane follows live events, pauses on user input and drills into sessions and event details", async () => {
+  const { expected } = swarmRecording
+  const blocked = expected.blocked[0]!
+  const lastEvent = expected.feed.at(-1)!
+  const page = await open()
+  try {
+    await openSwarmPane(page)
+    const followState = () => swarmJSON<{ pressed: string; label: string; following: string; focused: string[] }>(page, `({ pressed: document.querySelector('.swarm-pane [data-action="follow"]').getAttribute('aria-pressed'), label: document.querySelector('.swarm-pane [data-action="follow"]').textContent, following: document.querySelector('.swarm-pane__body').dataset.following, focused: [...document.querySelectorAll('.swarm-pane [data-focused="true"]')].map(item => item.dataset.focusId) })`)
+    expect(await followState()).toEqual({ pressed: "true", label: "Following live", following: "true", focused: [blocked.id] })
+
+    await page.evaluate(`document.querySelector('.swarm-pane__body').dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 40 }))`)
+    await wait(page, `document.querySelector('.swarm-pane__body').dataset.following === 'false'`)
+    expect(await followState()).toEqual({ pressed: "false", label: "Resume live", following: "false", focused: [blocked.id] })
+    const later = { id: "evt_swarm_022", created: 3200, sourceEpoch: "epoch_swarm", type: "session.execution.started", durable: { aggregateID: "ses_swarm_tests", seq: 3, version: 1 }, data: { sessionID: "ses_swarm_tests" } }
+    await page.evaluate(`window.__desktopFixture.emit(${JSON.stringify(later)})`)
+    await wait(page, `document.querySelector('.swarm-pane [aria-label="Live feed"] li[data-event-id="evt_swarm_022"]')`)
+    expect(await followState()).toEqual({ pressed: "false", label: "Resume live", following: "false", focused: [blocked.id] })
+    await page.evaluate(`document.querySelector('.swarm-pane [data-action="follow"]').click()`)
+    await wait(page, `document.querySelector('.swarm-pane__body').dataset.following === 'true'`)
+    const resumed = await followState()
+    expect(resumed).toMatchObject({ pressed: "true", label: "Following live" })
+    expect(resumed.focused).toEqual(["ses_swarm_tests"])
+    await page.evaluate(`document.querySelector('.swarm-pane [data-action="follow"]').click()`)
+    await wait(page, `document.querySelector('.swarm-pane__body').dataset.following === 'false'`)
+
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Live feed"] li[data-event-id="${lastEvent.eventID}"] button').click()`)
+    await wait(page, `document.querySelector('.swarm-pane [aria-label="Event details"]')`)
+    const details = await swarmJSON<{ text: string; json: Record<string, unknown> }>(page, `({ text: document.querySelector('.swarm-pane [aria-label="Event details"] dl').textContent, json: JSON.parse(document.querySelector('.swarm-pane [aria-label="Event details"] pre').textContent) })`)
+    for (const text of [lastEvent.eventID, lastEvent.type, lastEvent.summary, "Web lane"]) expect(details.text).toContain(text)
+    expect(JSON.stringify(details.json)).toContain(blocked.reason)
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Event details"] [data-action="close-event"]').click()`)
+    await wait(page, `!document.querySelector('.swarm-pane [aria-label="Event details"]')`)
+
+    await swarmView(page, "graph")
+    await page.evaluate(`document.querySelector('.swarm-pane .swarm-pane__node[data-focus-id="${blocked.id}"]').click()`)
+    await wait(page, `document.querySelector('.swarm-pane [aria-label="Event details"]')`)
+    expect(await page.evaluate(`location.hash`, decodeString)).toBe(`#/sessions/${expected.masterID}`)
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Event details"] [data-action="open-session"]').click()`)
+    await wait(page, `location.hash === '#/sessions/${blocked.parentID}'`)
+
+    await page.evaluate(`location.hash = '#/sessions/${expected.masterID}'`)
+    await clickText(page, '.rl-top button', "Team")
+    await wait(page, `document.querySelector('.swarm-pane')`)
+    await swarmView(page, "members")
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Members"] [data-focus-id="ses_swarm_api"] [data-action="open-session"]').click()`)
+    await wait(page, `location.hash === '#/sessions/ses_swarm_api'`)
+    expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
 test("Stitch implemented surface 49335c0b2469436280298bda555bdc50 target picker applies with Enter and dismisses without replacing a draft", async () => {
   prepareImplementedSurface()
   let copied = false

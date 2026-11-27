@@ -82,6 +82,7 @@ export const Ready = Schema.Struct({
   daily: ProviderRequest.Report.pipe(optional),
   monthly: ProviderRequest.Report.pipe(optional),
   breakdown: ProviderRequest.Report.pipe(optional),
+  backfilling: Schema.Boolean.pipe(optional),
 }).annotate({ identifier: "UsageDashboard.Ready" })
 export interface Ready extends Schema.Schema.Type<typeof Ready> {}
 

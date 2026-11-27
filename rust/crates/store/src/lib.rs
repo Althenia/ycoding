@@ -19,6 +19,7 @@ pub mod resources;
 pub mod session;
 pub mod upgrade;
 pub mod usage_cells;
+pub mod workspace_view;
 
 pub use catalog::{Catalog, IndexDefinition, TableDeclaration, TableSpec};
 pub use decimal::Decimal;

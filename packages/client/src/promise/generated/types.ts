@@ -4784,6 +4784,7 @@ export type UsageDashboardReady = {
     nextOffset?: number
     speed?: ProviderRequestSpeed
   }
+  backfilling?: boolean
 }
 
 export type SessionInputAdmitted = {

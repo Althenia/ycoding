@@ -112,3 +112,21 @@ pub fn removed(name: &str) -> bool {
 pub fn retained<V>(dump: &std::collections::BTreeMap<String, V>) -> usize {
     dump.keys().filter(|name| !removed(name)).count()
 }
+
+const USAGE_VIEWS: &[&str] = &[
+    "usage_fact",
+    "usage_fact_backfill",
+    "consumer_cursor",
+    "workspace_view",
+    "workspace_view_source",
+];
+
+pub fn predecessor_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {
+    with_removed(
+        &target
+            .iter()
+            .copied()
+            .filter(|table| !USAGE_VIEWS.contains(&table.name))
+            .collect::<Vec<_>>(),
+    )
+}

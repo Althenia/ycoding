@@ -270,7 +270,7 @@ export function UsagePage() {
   })
 
   return <div class="usage-page" ref={usagePhone.ref}>
-    <header class="usage-head"><div class="usage-head__title"><h1><Icon name="usage" />Usage</h1><p>Quotas and spend from {machine() ?? "your machine"}</p></div>
+    <header class="usage-head"><div class="usage-head__title"><h1><Icon name="usage" />Usage</h1><p role="status">{info()?.backfilling ? "Loading older usage. Totals are partial." : `Quotas and spend from ${machine() ?? "your machine"}`}</p></div>
       <div class="usage-head__actions"><Show when={latest() !== undefined}><span class="usage-head__freshness">Updated {relativeFreshness(latest()!, now())}</span></Show>
         <div class="usage-toggle" role="group" aria-label="Usage range"><For each={["today", "last7", "last30"] as const}>{(range) => <button type="button" aria-pressed={range === "today" ? filters().range === "custom" && filters().from === todayBounds().from && filters().to === todayBounds().to : filters().range === range} onClick={() => {
           batch(() => { setFilters({ ...filters(), range: range === "today" ? "custom" : range, ...(range === "today" ? todayBounds() : { from: undefined, to: undefined }) }); setOffset(0) })
@@ -279,7 +279,7 @@ export function UsagePage() {
           <button type="button" aria-pressed={zoneMode() === "utc"} onClick={() => setZoneMode("utc")}>UTC</button>
           <button type="button" aria-pressed={zoneMode() === "local"} onClick={() => setZoneMode("local")}>Local</button>
         </div>
-        <button class="usage-refresh" type="button" aria-label="Refresh quotas" data-tooltip="Refresh quotas" aria-busy={busy() || quotaPreparing() ? "true" : "false"} disabled={busy() || quotaPreparing() || remote.state().transport.kind !== "open"} onClick={retry}><Icon name="refresh" /><span>Refresh</span></button>
+        <button class="usage-refresh" type="button" aria-label="Refresh quotas" data-tooltip="Refresh quotas" aria-busy={busy() || quotaPreparing() ? "true" : "false"} disabled={busy() || remote.state().transport.kind !== "open"} onClick={retry}><Icon name="refresh" /><span>Refresh</span></button>
       </div>
     </header>
     <Show when={view().kind === "error" && displayed() === undefined}>{(() => { const current = view(); return <p class="usage-message" role="alert">{current.kind === "error" ? current.message : ""} <button type="button" onClick={retry}>Retry</button></p> })()}</Show>

@@ -2692,6 +2692,7 @@ message UsageDashboard_Ready {
   optional ProviderRequest_Report daily = 7 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/usage-dashboard.ts#UsageDashboard.Ready" }];
   optional ProviderRequest_Report monthly = 8 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/usage-dashboard.ts#UsageDashboard.Ready" }];
   optional ProviderRequest_Report breakdown = 9 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/usage-dashboard.ts#UsageDashboard.Ready" }];
+  optional bool backfilling = 10;
 }
 
 message UsageDashboard_Quota {

@@ -104,11 +104,12 @@ pub async fn get(
     let core = invocation.core()?;
     let sessions = core.sessions.clone();
     let summary = tokio::task::spawn_blocking(move || {
-        ycoding_core::session::usage_read::await_prepared(&sessions, || sessions.usage_all())
+        ycoding_core::session::usage_read::prepared_or_reason(&sessions, || sessions.usage_all())
     })
     .await
     .map_err(|_| Failure::Unavailable("Usage read worker unavailable".into()))?
-    .map_err(failure)?;
+    .map_err(failure)?
+    .map_err(Failure::Unavailable)?;
     Ok(v5::UsageGetResult {
         data: convert::provider_summary(&summary).map_err(|_| {
             Failure::Unavailable("stored Session state is not representable on the wire".into())
@@ -124,13 +125,14 @@ pub async fn report(
     let input = session_read_models::report_input(&request.query)?;
     let sessions = core.sessions.clone();
     let report = tokio::task::spawn_blocking(move || {
-        ycoding_core::session::usage_read::await_prepared(&sessions, || {
+        ycoding_core::session::usage_read::prepared_or_reason(&sessions, || {
             sessions.usage_report_all(&input)
         })
     })
     .await
     .map_err(|_| Failure::Unavailable("Usage read worker unavailable".into()))?
-    .map_err(failure)?;
+    .map_err(failure)?
+    .map_err(Failure::Unavailable)?;
     Ok(v5::UsageReportResult {
         data: session_read_models::wire_report(&report)?,
     })

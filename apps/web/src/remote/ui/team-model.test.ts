@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { accountedTask } from "../../../test/usage-fixture"
-import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, isDeferredQuestion, taskStateLabel, teamShellCommand, shellOwnerLabel, teamActiveCount, teamActivityLabel, runningExecution, formatCacheHit, formatElapsed, isManagedSubagent, pinAction, shellRows, siblingTargets, taskRows, usageSlots, TEAM_SHELL_OUTPUT_TAIL_LIMIT, type TeamSubagent } from "./team-model"
+import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, isDeferredQuestion, taskStateLabel, teamShellCommand, shellOwnerLabel, teamActiveCount, teamActivityLabel, runningExecution, formatCacheHit, formatElapsed, isManagedSubagent, pinAction, shellRows, siblingTargets, taskRows, usageSlots, TEAM_SHELL_OUTPUT_TAIL_LIMIT, blockedSubagentMembers, liveSwarmState, swarmCounts, swarmIndex, swarmSummary, teamSwarmMembers, type SwarmMember, type TeamSubagent } from "./team-model"
 
 const task = (id: string, state: TeamSubagent["state"], updatedAt: number): TeamSubagent => ({
   sessionID: id, parentID: "ses_root", agent: "omoikane", description: `Review ${id}`, state, revision: 1,
@@ -204,4 +204,62 @@ test("a stopped recovery reads as stopped and can be continued by a human, while
   expect(canAnswerSubagent(task("ses_c", "waiting", 4_000))).toBe(false)
   expect(isDeferredQuestion({ ...waiting, question: { ...waiting.question, deferred: true } })).toBe(true)
   expect(isDeferredQuestion(waiting)).toBe(false)
+})
+
+const swarm: readonly SwarmMember[] = [
+  { id: "ses_master", role: "master", title: "Main", state: "running" },
+  { id: "ses_member_a", parentID: "ses_master", role: "member", title: "Builder", state: "running" },
+  { id: "ses_member_b", role: "member", title: "Reviewer", state: "waiting" },
+  { id: "ses_member_c", parentID: "ses_master", role: "member", title: "Archivist", state: "idle" },
+  { id: "ses_sub_a", parentID: "ses_member_a", role: "subagent", title: "Tester", state: "running" },
+  { id: "ses_sub_b", parentID: "ses_member_a", role: "subagent", title: "Linter", state: "failed" },
+  { id: "ses_sub_c", parentID: "ses_member_b", role: "subagent", title: "Docs", state: "completed" },
+]
+
+test("the swarm index nests Master, member and subagent by recorded parent and attaches an unowned member to the Master", () => {
+  const index = swarmIndex(swarm)
+  expect(index.roots).toEqual(["ses_master"])
+  expect(index.children.get("ses_master")).toEqual(["ses_member_a", "ses_member_b", "ses_member_c"])
+  expect(index.children.get("ses_member_a")).toEqual(["ses_sub_a", "ses_sub_b"])
+  expect(index.children.get("ses_member_b")).toEqual(["ses_sub_c"])
+})
+
+test("the swarm index keeps unknown parents as roots and breaks parent cycles without dropping sessions", () => {
+  const roots = swarmIndex([{ id: "ses_lost", parentID: "ses_missing", role: "subagent", title: "Lost parent" }]).roots
+  expect(roots).toEqual(["ses_lost"])
+  const cyclic = swarmIndex([{ id: "ses_a", parentID: "ses_b", role: "subagent", title: "A" }, { id: "ses_b", parentID: "ses_a", role: "subagent", title: "B" }])
+  expect([...cyclic.byID.keys()].sort()).toEqual(["ses_a", "ses_b"])
+  expect(cyclic.roots.length).toBe(1)
+})
+
+test("concurrent running, waiting, idle and failed sessions are counted together across the hierarchy", () => {
+  const counts = swarmCounts(swarmIndex(swarm).byID.values())
+  expect(counts).toEqual({ running: 3, waiting: 1, idle: 1, failed: 1, blocked: 0, finished: 1 })
+  expect(swarmSummary(counts)).toBe("3 running · 1 waiting · 1 idle · 1 failed · 1 finished")
+  expect(swarmCounts([{ id: "a", role: "subagent", title: "A", state: "starting" }, { id: "b", role: "subagent", title: "B", state: "lost" }, { id: "c", role: "master", title: "C" }]))
+    .toEqual({ running: 1, waiting: 0, idle: 0, failed: 1, blocked: 0, finished: 0 })
+})
+
+test("pushed session status moves Master and member states and leaves task-reported subagent states alone", () => {
+  const status = { running: new Set(["ses_member_c"]), attention: new Set(["ses_master"]), failed: new Set(["ses_member_a"]), lost: new Set<string>() }
+  const states = swarm.map((member) => [member.id, liveSwarmState(member, status).state])
+  expect(states).toEqual([["ses_master", "waiting"], ["ses_member_a", "failed"], ["ses_member_b", "idle"], ["ses_member_c", "running"], ["ses_sub_a", "running"], ["ses_sub_b", "failed"], ["ses_sub_c", "completed"]])
+  expect(liveSwarmState(swarm[0]!, undefined)).toBe(swarm[0]!)
+})
+
+test("a blocked or unavailable subagent keeps its reason, never counts as running and replaces a same-ID running entry", () => {
+  const blocked = [{ id: "ses_sub_a", parentID: "ses_member_a", title: "Tester", agent: "tester", reason: "Model is unavailable for this Project" }]
+  expect(blockedSubagentMembers(blocked)).toEqual([{ id: "ses_sub_a", parentID: "ses_member_a", role: "subagent", title: "Tester", agent: "tester", state: "blocked", reason: "Model is unavailable for this Project" }])
+  const index = swarmIndex(swarm, blocked)
+  expect(index.byID.get("ses_sub_a")).toMatchObject({ state: "blocked", reason: "Model is unavailable for this Project" })
+  expect(index.children.get("ses_member_a")).toEqual(["ses_sub_a", "ses_sub_b"])
+  const counts = swarmCounts(index.byID.values())
+  expect(counts.running).toBe(2)
+  expect(counts.blocked).toBe(1)
+})
+
+test("Team tasks form a Master hierarchy with supervising children as supervisors", () => {
+  const members = teamSwarmMembers({ rootID: "ses_root", tasks: [task("ses_a", "running", 2), task("ses_lead", "supervising", 3)] })
+  expect(members.map((member) => [member.id, member.role, member.state])).toEqual([["ses_root", "master", undefined], ["ses_a", "subagent", "running"], ["ses_lead", "supervisor", "supervising"]])
+  expect(swarmIndex(members).children.get("ses_root")).toEqual(["ses_a", "ses_lead"])
 })

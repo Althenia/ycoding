@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub mod facts;
 mod numeric;
 pub mod reports;
 mod state;
@@ -76,7 +77,6 @@ struct Presentations {
     pending: std::collections::BTreeMap<String, Option<PresentationJob>>,
     observers: Vec<PresentationObserver>,
     sequence: u64,
-    revision: u64,
     closed: bool,
     failed: bool,
 }
@@ -422,7 +422,6 @@ impl Engine {
             writer: writer.thread().id(),
             sender: Mutex::new(Some(sender)),
             presentations: Mutex::default(),
-            presentation_changed: Condvar::new(),
             usage: Mutex::default(),
             root: publication_root,
             wake_pending,
@@ -450,7 +449,6 @@ impl Engine {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .close();
-        self.handle.0.presentation_changed.notify_all();
         *self
             .handle
             .0
@@ -495,7 +493,6 @@ struct Shared {
     writer: std::thread::ThreadId,
     sender: Mutex<Option<mpsc::SyncSender<Command>>>,
     presentations: Mutex<Presentations>,
-    presentation_changed: Condvar,
     usage: Mutex<usage::Stage>,
     root: std::path::PathBuf,
     wake_pending: Arc<AtomicBool>,
@@ -578,6 +575,15 @@ impl Handle {
         refresh: bool,
         producer: impl FnOnce() -> Result<UsagePresentation, crate::Error> + Send + 'static,
     ) -> Result<Option<Arc<UsagePresentation>>, Error> {
+        self.request_presentation(key, refresh, producer)
+    }
+
+    pub fn request_presentation(
+        &self,
+        key: String,
+        refresh: bool,
+        producer: impl FnOnce() -> Result<UsagePresentation, crate::Error> + Send + 'static,
+    ) -> Result<Option<Arc<UsagePresentation>>, Error> {
         worker::private_root(&self.0.root)?;
         let mut state = self
             .0
@@ -631,13 +637,16 @@ impl Handle {
         if !publication.current(&self.0.store) {
             return Ok(None);
         }
-        if state.pending.contains_key(&key) || state.pending.len() >= PRESENTATION_LIMIT {
+        if state.pending.contains_key(&key) {
+            return Ok(None);
+        }
+        if state.pending.len() >= PRESENTATION_LIMIT {
             return Ok(None);
         }
         state.pending.insert(
             key.clone(),
             Some(PresentationJob {
-                key,
+                key: key.clone(),
                 queued: sequence,
                 publication,
                 producer: Box::new(producer),
@@ -683,46 +692,6 @@ impl Handle {
             }
             result
         })
-    }
-
-    pub fn await_presentation<T>(
-        &self,
-        deadline: Instant,
-        mut read: impl FnMut() -> Result<Option<T>, crate::Error>,
-    ) -> Result<Option<T>, crate::Error> {
-        let presentations = &self.0.presentations;
-        let unavailable = || crate::Error::Record(Box::new(Error::Unavailable));
-        loop {
-            let revision = presentations.lock().map_err(|_| unavailable())?.revision;
-            if let Some(value) = read()? {
-                return Ok(Some(value));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            let state = presentations.lock().map_err(|_| unavailable())?;
-            if !state.closed && state.observers.is_empty() {
-                return Ok(None);
-            }
-            let (state, elapsed) = self
-                .0
-                .presentation_changed
-                .wait_timeout_while(state, remaining, |state| {
-                    !state.closed && state.revision == revision
-                })
-                .map_err(|_| unavailable())?;
-            let done = state.closed || elapsed.timed_out();
-            drop(state);
-            if done {
-                return read();
-            }
-        }
-    }
-
-    fn presentation_changed(&self, state: &mut Presentations) {
-        state.revision = state.revision.wrapping_add(1);
-        self.0.presentation_changed.notify_all();
     }
 
     fn drain_presentations(&self, work: &AtomicUsize) -> Result<(), Error> {
@@ -828,7 +797,6 @@ impl Handle {
                     retry_at,
                 },
             );
-            self.presentation_changed(&mut state);
             if summary_ready {
                 let observers = state.observers.clone();
                 drop(state);
@@ -901,7 +869,6 @@ impl Handle {
         }
         state.failed = matches!(&publication, Err(Error::Preparation));
         state.replace(publication.ok().cloned());
-        self.presentation_changed(&mut state);
         Ok(())
     }
 

@@ -270,6 +270,13 @@ async function until(predicate: () => boolean) {
   throw new Error("Expected provider usage transition did not occur")
 }
 
+let usageEvents = 0
+async function announceUsage(screen: Awaited<ReturnType<typeof renderScreen>>) {
+  await screen.waitForEventStream()
+  usageEvents += 1
+  screen.events.emit({ id: `evt_usage_${usageEvents}`, created: usageEvents, type: "session.usage.updated", location, data: { sessionID, cost: usageEvents, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } })
+}
+
 async function waitFor(screen: Awaited<ReturnType<typeof renderScreen>>, text: string) {
   await until(() => screen.frame().includes(text)).catch((error) => {
     throw new Error(`${error.message} while waiting for ${JSON.stringify(text)}\n${screen.lines().filter((line) => line.trim()).slice(0, 14).join("\n")}`)
@@ -277,9 +284,9 @@ async function waitFor(screen: Awaited<ReturnType<typeof renderScreen>>, text: s
   expect(screen.frame()).toContain(text)
 }
 
-test("opens Usage with a normal composed read, labels Preparing, and polls without a refresh flag", async () => {
+test("opens Usage with a normal composed read, labels Preparing once, and refreshes on a usage event without a refresh flag", async () => {
   dashboardInputs.length = 0
-  dashboardMode.preparing = 2
+  dashboardMode.preparing = 1
   dashboardMode.forecast = { asOf: Date.now(), localScope: "backend", quotas: [], localRates: [{ providerID: "openai", modelID: "independent-consumption", observedFrom: 1, observedTo: 60_001, tokensPerMinute: 456, coverage: { pricedRequests: 0, unpricedRequests: 1 } }] }
   const screen = await renderScreen({ width: 189, height: 69, args: { sessionID }, settle: "Message YCoding…", route })
   try {
@@ -287,6 +294,9 @@ test("opens Usage with a normal composed read, labels Preparing, and polls witho
     await screen.input.pressKey("u", { shift: true })
     await waitFor(screen, "Preparing usage...")
     expect(screen.frame()).not.toContain("Backend-wide model")
+    await Bun.sleep(1_300)
+    expect(dashboardInputs).toEqual([{}])
+    await announceUsage(screen)
     await waitFor(screen, "Backend-wide model")
     expect(screen.frame()).not.toContain("Preparing usage")
     await screen.input.pressKey("ARROW_RIGHT")
@@ -294,8 +304,7 @@ test("opens Usage with a normal composed read, labels Preparing, and polls witho
     await screen.input.pressKey("END")
     await waitFor(screen, "independent-consumption")
     expect(screen.frame()).not.toContain("Recorded consumption unreported")
-    expect(dashboardInputs).toEqual([{}, {}, {}])
-    expect(new Set(dashboardInputs.map((input) => JSON.stringify({ ...input, refresh: undefined }))).size).toBe(1)
+    expect(dashboardInputs).toEqual([{}, {}])
     await screen.input.pressKey("ARROW_RIGHT")
     await waitFor(screen, "Keyboard Model 01")
     expect(dashboardInputs.at(-1)?.refresh).toBeUndefined()
@@ -307,7 +316,7 @@ test("opens Usage with a normal composed read, labels Preparing, and polls witho
   }
 }, 30_000)
 
-test("Overview polls live attempts while any are active and stops once the backend is idle", async () => {
+test("Overview shows live attempts as read, updates on a usage event, and never polls", async () => {
   dashboardInputs.length = 0
   let clock = 0
   dashboardMode.live = () => {
@@ -321,12 +330,14 @@ test("Overview polls live attempts while any are active and stops once the backe
     await screen.input.pressKey("x", { ctrl: true })
     await screen.input.pressKey("u", { shift: true })
     await waitFor(screen, "2 active · 1 streaming · ≈ 55 tok/s aggregate")
+    await Bun.sleep(2_300)
     expect(dashboardInputs).toEqual([{}])
+    await announceUsage(screen)
     await waitFor(screen, "0 active · 0 streaming")
     expect(screen.frame()).not.toContain("N/A")
     expect(screen.frame()).not.toContain("≈ 55 tok/s")
     expect(dashboardInputs).toEqual([{}, {}])
-    await Bun.sleep(2_600)
+    await Bun.sleep(2_300)
     expect(dashboardInputs).toHaveLength(2)
   } finally {
     dashboardMode.live = undefined
@@ -334,9 +345,9 @@ test("Overview polls live attempts while any are active and stops once the backe
   }
 }, 30_000)
 
-test("shows accounting at once while quota is preparing, fills quota without a refresh flag, and stops polling when both are ready", async () => {
+test("shows accounting at once while quota is preparing, fills quota on a usage event without a refresh flag, and never polls", async () => {
   dashboardInputs.length = 0
-  dashboardMode.quotaPreparing = 2
+  dashboardMode.quotaPreparing = 1
   const screen = await renderScreen({ width: 189, height: 69, args: { sessionID }, settle: "Message YCoding…", route })
   try {
     await screen.input.pressKey("x", { ctrl: true })
@@ -346,11 +357,14 @@ test("shows accounting at once while quota is preparing, fills quota without a r
     await screen.input.pressKey("ARROW_RIGHT")
     await waitFor(screen, "Preparing provider quotas...")
     expect(screen.frame()).not.toContain("Quota window 01")
+    await Bun.sleep(1_300)
+    expect(dashboardInputs).toEqual([{}])
+    await announceUsage(screen)
     await waitFor(screen, "Quota window 01")
     expect(screen.frame()).not.toContain("Preparing provider quotas...")
-    expect(dashboardInputs).toEqual([{}, {}, {}])
+    expect(dashboardInputs).toEqual([{}, {}])
     await Bun.sleep(1_300)
-    expect(dashboardInputs).toHaveLength(3)
+    expect(dashboardInputs).toHaveLength(2)
     await screen.input.pressKey("ARROW_LEFT")
     await waitFor(screen, "Backend-wide model")
   } finally {

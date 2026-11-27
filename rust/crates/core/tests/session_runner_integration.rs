@@ -7123,3 +7123,348 @@ async fn shared_historical_skill_mentions_never_activate_but_task_mentions_do() 
     }
     server.await.unwrap();
 }
+
+const TEXT_THEN_TOOL: &str = "data: {\"id\":\"mixed\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"mixed\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fixture\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"observed\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"mixed\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+const FIRST_CHUNK: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":null}]}\n\n";
+const LAST_CHUNK: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+
+struct Stepped {
+    endpoint: String,
+    requested: Option<tokio::sync::oneshot::Receiver<()>>,
+    proceed: Option<tokio::sync::oneshot::Sender<()>>,
+    finish: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn stepped_server() -> Stepped {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (requested, requested_receiver) = tokio::sync::oneshot::channel();
+    let (proceed, proceed_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (finish, finish_receiver) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let boundary = loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                break boundary + 4;
+            }
+        };
+        let length = std::str::from_utf8(&request[..boundary])
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|value| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        while request.len() - boundary < length {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let _ = requested.send(());
+        if proceed_receiver.await.is_err() {
+            return;
+        }
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{FIRST_CHUNK}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        if finish_receiver.await.is_err() {
+            return;
+        }
+        let _ = stream.write_all(LAST_CHUNK.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+    Stepped {
+        endpoint,
+        requested: Some(requested_receiver),
+        proceed: Some(proceed),
+        finish: Some(finish),
+        task,
+    }
+}
+
+struct Stall {
+    release: std::sync::mpsc::Sender<bool>,
+    receipt: ycoding_store::Receipt<()>,
+}
+
+async fn stall_writer(store: &ycoding_store::Store) -> Stall {
+    let (release, released) = std::sync::mpsc::channel::<bool>();
+    let (reached, blocked) = std::sync::mpsc::channel::<()>();
+    let receipt = store
+        .client()
+        .submit(move |_| {
+            reached.send(()).unwrap();
+            if released.recv().unwrap() {
+                panic!("synthetic writer failure");
+            }
+            Ok(())
+        })
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    Stall { release, receipt }
+}
+
+async fn text_delta_reaches_feed(subscriber: &ycoding_core::event_feed::Subscriber) {
+    for _ in 0..500 {
+        while let Some(item) = subscriber.next().unwrap() {
+            if matches!(
+                &item.payload,
+                ycoding_core::event_feed::Payload::Ephemeral(event)
+                    if matches!(event.data, ycoding_core::event_feed::Data::SessionTextDelta(_))
+            ) {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the live text delta did not arrive while the store writer was stalled");
+}
+
+fn event_log(store: &ycoding_store::Store) -> Vec<(u64, String)> {
+    let prefix = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
+    store
+        .snapshot()
+        .unwrap()
+        .index_range::<ycoding_store::session::EventTable>(
+            "event_aggregate_seq_idx",
+            ycoding_store::IndexQuery {
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: ycoding_store::IndexOrder::Ascending,
+                after: None,
+                limit: 1000,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|event| {
+            (
+                event.record.seq as u64,
+                event.record.type_.as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn stalled_run(
+    stepped: &mut Stepped,
+    store: &ycoding_store::Store,
+) -> (
+    Coordinator,
+    Stall,
+    ycoding_core::event_feed::Subscriber,
+    tokio::task::JoinHandle<Result<(), ycoding_core::session::run_coordinator::Error>>,
+) {
+    let services = snapshot_services(store, &stepped.endpoint, registry(), Arc::new(WallClock));
+    let subscriber = services
+        .events
+        .subscribe(
+            ycoding_core::event_feed::Scope::Session(session::Id::new("ses_one").unwrap()),
+            None,
+            || {},
+        )
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let running = coordinator.clone();
+    let run = tokio::spawn(async move { running.run(&session::Id::new("ses_one").unwrap()).await });
+    stepped.requested.take().unwrap().await.unwrap();
+    let stall = stall_writer(store).await;
+    stepped.proceed.take().unwrap().send(()).unwrap();
+    text_delta_reaches_feed(&subscriber).await;
+    (coordinator, stall, subscriber, run)
+}
+
+#[tokio::test]
+async fn streaming_consumes_provider_events_while_the_store_writer_is_stalled() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let mut stepped = stepped_server().await;
+    let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
+    let before = event_log(&store);
+    assert!(
+        !before.iter().any(|(_, kind)| kind == "session.text.started.1"),
+        "{before:?}"
+    );
+    stall.release.send(false).unwrap();
+    stepped.finish.take().unwrap().send(()).unwrap();
+    run.await.unwrap().unwrap();
+    stall.receipt.await.unwrap();
+    let log = event_log(&store);
+    let kinds = log.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| kind.starts_with("session.step."))
+            .copied()
+            .collect::<Vec<_>>(),
+        ["session.step.started.1", "session.step.ended.1"]
+    );
+    assert_eq!(
+        last_assistant(&service).content.len(),
+        1,
+        "the queued text events must project one text part"
+    );
+    stepped.task.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_terminal_failure() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let mut stepped = stepped_server().await;
+    let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
+    let interrupting = coordinator.clone();
+    let interrupt = tokio::spawn(async move {
+        interrupting
+            .interrupt(
+                &session::Id::new("ses_one").unwrap(),
+                ycoding_core::session::run_coordinator::InterruptReason::User,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    stall.release.send(false).unwrap();
+    interrupt.await.unwrap().unwrap();
+    assert!(matches!(
+        run.await.unwrap(),
+        Err(ycoding_core::session::run_coordinator::Error::Interrupted(
+            _
+        ))
+    ));
+    let kinds = event_log(&store)
+        .into_iter()
+        .map(|(_, kind)| kind)
+        .collect::<Vec<_>>();
+    let terminal = kinds
+        .iter()
+        .position(|kind| kind == "session.step.failed.1")
+        .expect("the interrupted Step is closed");
+    assert_eq!(
+        &kinds[terminal + 1..],
+        ["session.provider.request.recorded.1"],
+        "{kinds:?}"
+    );
+    assert_eq!(count(&kinds, "session.step.started"), 1);
+    assert_eq!(count(&kinds, "session.step.failed"), 1);
+    assert!(
+        kinds[..terminal]
+            .iter()
+            .any(|kind| kind == "session.text.started.1"),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        last_assistant(&service).error.unwrap().r#type.as_str(),
+        Some("aborted")
+    );
+    drop(stepped.finish.take());
+    stepped.task.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_queued_write_fails_the_run_with_the_store_error() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let mut stepped = stepped_server().await;
+    let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
+    stall.release.send(true).unwrap();
+    assert!(stall.receipt.await.is_err());
+    stepped.finish.take().unwrap().send(()).unwrap();
+    let outcome = run.await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Err(ycoding_core::session::run_coordinator::Error::Store(_))
+        ),
+        "{outcome:?}"
+    );
+    assert!(store.is_fenced());
+    stepped.task.await.unwrap();
+    let _ = coordinator.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_order_for_text_and_tools()
+{
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (registry, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, _requests, server) = server(vec![TEXT_THEN_TOOL, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let log = event_log(&store);
+    assert!(
+        log.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
+        "{log:?}"
+    );
+    let kinds = log.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>();
+    let position = |kind: &str| kinds.iter().position(|value| *value == kind).unwrap();
+    assert_eq!(
+        kinds[..5],
+        [
+            "session.input.admitted.1",
+            "session.instructions.updated.2",
+            "session.input.promoted.1",
+            "session.context.observed.1",
+            "session.step.started.1",
+        ]
+    );
+    let ordered = [
+        "session.input.consumed.1",
+        "session.text.started.1",
+        "session.tool.input.started.1",
+        "session.tool.input.ended.1",
+        "session.tool.called.1",
+        "session.tool.success.1",
+        "session.step.ended.1",
+    ];
+    assert!(
+        ordered
+            .windows(2)
+            .all(|pair| position(pair[0]) < position(pair[1])),
+        "{kinds:?}"
+    );
+    assert!(position("session.text.ended.1") < position("session.step.ended.1"));
+    assert_eq!(
+        kinds[kinds.len() - 5..],
+        [
+            "session.step.started.1",
+            "session.text.started.1",
+            "session.text.ended.1",
+            "session.step.ended.1",
+            "session.provider.request.recorded.1",
+        ]
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}

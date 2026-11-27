@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { QueryObserver } from "@tanstack/solid-query"
 import type { RemoteUsageDashboard, RemoteUsageGroup } from "@ycoding-ai/remote"
 import { createRemoteQueries, createRemoteQueryClient, keepAwakeState, remoteKeys, usageRead, type QueryScope, type RemoteLink, type UsageResult } from "./queries"
 import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
@@ -585,19 +586,18 @@ describe("usage dashboard live generation", () => {
     }
   })
 
-  test("polls every two seconds while generations are active, yields to preparing, and stops when idle", () => {
+  test("never polls and stays fresh until an invalidation or explicit refresh", () => {
     const { queries } = queriesFor(() => bare)
-    const options = queries.usageDashboard(scope, true, input) as unknown as {
-      refetchInterval: (query: { state: { status: string; data: unknown } }) => number | false
-      staleTime: (query: { state: { data: unknown } }) => number
-    }
-    const received = (value: unknown) => ({ state: { status: "success", data: { status: "ready", data: value } } })
-    expect(options.refetchInterval(received(bare))).toBe(2_000)
-    expect(options.refetchInterval(received({ ...bare, live: { ...live, active: 0, streaming: 0 } }))).toBe(false)
-    expect(options.refetchInterval(received({ ...bare, quota: { status: "preparing" } }))).toBe(1_000)
-    expect(options.refetchInterval({ state: { status: "error", data: { status: "ready", data: bare } } })).toBe(false)
-    expect(options.staleTime({ state: { data: { status: "ready", data: bare } } })).toBe(0)
-    expect(options.staleTime({ state: { data: { status: "ready", data: { ...bare, live: { ...live, active: 0, streaming: 0 } } } } })).toBe(60_000)
+    const options = queries.usageDashboard(scope, true, input) as unknown as { refetchInterval?: unknown; staleTime: (query: { state: { data: unknown } }) => number }
+    const received = (data: unknown) => ({ state: { data: { status: "ready", data } } })
+    expect(options.refetchInterval).toBeUndefined()
+    expect(options.staleTime(received(bare))).toBe(Infinity)
+    expect(options.staleTime(received({ ...bare, live: { ...live, active: 2, streaming: 1 } }))).toBe(Infinity)
+    expect(options.staleTime(received({ ...bare, quota: { status: "error", message: "failed" } }))).toBe(Infinity)
+    expect(options.staleTime(received({ ...bare, quota: { status: "preparing" } }))).toBe(0)
+    expect(options.staleTime(received({ ...bare, backfilling: true }))).toBe(0)
+    expect(options.staleTime(received({ status: "preparing" }))).toBe(0)
+    expect(options.staleTime({ state: { data: undefined } })).toBe(0)
   })
 
   test("an older answer never replaces a newer one, but an explicit refresh always does", async () => {
@@ -616,49 +616,42 @@ describe("usage dashboard live generation", () => {
 describe("usage dashboard preparing progression", () => {
   const input = { breakdown: { group: "model", from: 0, to: 10, limit: 25 } } as const
   const bare = { status: "ready", asOf: 5, revision: "r1", live: { asOf: 6, active: 0, streaming: 0, models: [], history: [] }, summary: { logical: 0, physical: 0, helpers: 0, continued: 0, fallback: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }, quota: { status: "ready", providers: [], forecast: { asOf: 4, localScope: "backend" } } } satisfies Extract<RemoteUsageDashboard, { readonly status: "ready" }>
-  const interval = (state: { status: string; data: unknown }) => {
-    const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false, request: async () => ({ status: "ok", value: { data: bare } }) }, createRemoteQueryClient())
-    const options = queries.usageDashboard(scope, true, input) as unknown as { refetchInterval: (query: { state: typeof state }) => number | false }
-    return options.refetchInterval({ state })
-  }
-  const received = (data: unknown) => ({ status: "success", data: { status: "ready", data } })
-
-  test("polls only a received preparing answer", () => {
-    expect(interval(received({ status: "preparing" }))).toBe(1_000)
-    expect(interval(received({ status: "error", message: "failed" }))).toBe(false)
-    expect(interval(received(bare))).toBe(false)
-    expect(interval(received({ ...bare, quota: { status: "preparing" } }))).toBe(1_000)
-    expect(interval(received({ ...bare, quota: { status: "error", message: "Provider quotas are unavailable right now." } }))).toBe(false)
-    expect(interval(received({ ...bare, quota: { status: "ready", providers: [], forecast: { asOf: 4, localScope: "backend" } } }))).toBe(false)
-    expect(interval({ status: "success", data: { status: "unsupported" } })).toBe(false)
-    expect(interval({ status: "pending", data: undefined })).toBe(false)
-    expect(interval({ status: "error", data: { status: "ready", data: { status: "preparing" } } })).toBe(false)
-  })
-
-  test("quota preparing is read as a ready accounting answer and polls until quota arrives, then stops", async () => {
-    const pending = { ...bare, quota: { status: "preparing" } } as const
+  const answering = (answers: (call: number) => unknown) => {
     let calls = 0
     const client = createRemoteQueryClient()
-    const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false, request: async () => ({ status: "ok", value: { data: ++calls === 1 ? pending : bare } }) }, client)
-    const first = await client.fetchQuery(queries.usageDashboard(scope, true, {}))
-    expect(first).toEqual({ status: "ready", data: pending })
-    const options = queries.usageDashboard(scope, true, {}) as unknown as { refetchInterval: (query: { state: { status: string; data: unknown } }) => number | false }
-    expect(options.refetchInterval({ state: { status: "success", data: first } })).toBe(1_000)
-    const second = await client.fetchQuery({ ...queries.usageDashboard(scope, true, {}), staleTime: 0 })
-    expect(second).toEqual({ status: "ready", data: bare })
-    expect(options.refetchInterval({ state: { status: "success", data: second } })).toBe(false)
-    expect(calls).toBe(2)
+    const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false, request: async () => ({ status: "ok", value: { data: answers(++calls) } }) }, client)
+    return { client, queries, calls: () => calls }
+  }
+
+  test("a preparing dashboard is one received answer and is never retried on a timer", async () => {
+    const { client, queries, calls } = answering(() => ({ status: "preparing" }))
+    expect(await client.fetchQuery(queries.usageDashboard(scope, true, input))).toEqual({ status: "ready", data: { status: "preparing" } })
+    expect((queries.usageDashboard(scope, true, input) as unknown as { refetchInterval?: unknown }).refetchInterval).toBeUndefined()
+    await Bun.sleep(1_200)
+    expect(calls()).toBe(1)
     client.clear()
   })
 
-  test("a quota error is a readable settled quota state that is never polled", async () => {
-    const failed = { ...bare, quota: { status: "error", message: "Provider quotas are unavailable right now." } } as const
-    const client = createRemoteQueryClient()
-    const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false, request: async () => ({ status: "ok", value: { data: failed } }) }, client)
-    expect(await client.fetchQuery(queries.usageDashboard(scope, true, {}))).toEqual({ status: "ready", data: failed })
-    const options = queries.usageDashboard(scope, true, {}) as unknown as { staleTime: (query: { state: { data: unknown } }) => number }
-    expect(options.staleTime({ state: { data: { status: "ready", data: failed } } })).toBe(60_000)
-    expect(options.staleTime({ state: { data: { status: "ready", data: { ...bare, quota: { status: "preparing" } } } } })).toBe(0)
+  test("a ready dashboard with a preparing quota is one received answer and is never retried on a timer", async () => {
+    const pending = { ...bare, quota: { status: "preparing" } } as const
+    const { client, queries, calls } = answering((call) => call === 1 ? pending : bare)
+    expect(await client.fetchQuery(queries.usageDashboard(scope, true, {}))).toEqual({ status: "ready", data: pending })
+    await Bun.sleep(1_200)
+    expect(calls()).toBe(1)
+    await client.invalidateQueries({ queryKey: remoteKeys.usage(scope), refetchType: "all" })
+    expect(calls()).toBe(2)
+    client.clear()
+  })
+
+  test("invalidating the usage views refetches only the observed dashboard", async () => {
+    const { client, queries, calls } = answering(() => bare)
+    const observer = new QueryObserver(client, queries.usageDashboard(scope, true, input))
+    const stop = observer.subscribe(() => undefined)
+    await Bun.sleep(0)
+    expect(calls()).toBe(1)
+    await client.invalidateQueries({ queryKey: remoteKeys.usage(scope) })
+    expect(calls()).toBe(2)
+    stop()
     client.clear()
   })
 
@@ -677,7 +670,7 @@ describe("usage dashboard preparing progression", () => {
     }
   })
 
-  test("a preload-only read leaves no observer and therefore no poller", async () => {
+  test("a preload-only read leaves no observer", async () => {
     const client = createRemoteQueryClient()
     const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false, request: async () => ({ status: "ok", value: { data: { status: "preparing" } } }) }, client)
     await client.fetchQuery(queries.usageDashboard(scope, true, input))

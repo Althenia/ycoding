@@ -416,7 +416,7 @@ export const wireAllocation: WireAllocation = {
     UsageDashboard_Info: ["preparing", "error", "ready"],
     UsageDashboard_Preparing: ["status"],
     UsageDashboard_Error: ["status", "message"],
-    UsageDashboard_Ready: ["status", "asOf", "revision", "summary", "quota", "live", "daily", "monthly", "breakdown"],
+    UsageDashboard_Ready: ["status", "asOf", "revision", "summary", "quota", "live", "daily", "monthly", "breakdown", "backfilling"],
     UsageDashboard_Quota: ["preparing", "ready", "error"],
     UsageDashboard_QuotaPreparing: ["status"],
     UsageDashboard_QuotaReady: ["status", "providers", "forecast"],

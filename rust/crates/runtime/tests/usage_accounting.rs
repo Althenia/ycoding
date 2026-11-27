@@ -632,6 +632,12 @@ async fn each_read_takes_records_days_from_the_runtime_retention_accessor() {
         .unwrap()
         .await
         .unwrap();
+    while ycoding_core::ycoding_store::usage_cells::consume(&world().store)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
     prepared_support::publish(&world().store, &seeded.views);
     let read = |environment: Arc<Environment>| {
         let root = fixture.root.clone();

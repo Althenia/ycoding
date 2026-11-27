@@ -1129,7 +1129,8 @@ impl Write<'_> {
     pub fn put<T: TableSpec>(&mut self, record: &T::Record) -> Result<(), Error> {
         self.work(1)?;
         let result = self.put_inner::<T>(record).and_then(|()| {
-            crate::usage_cells::changed(self, T::NAME, &T::primary_key(record), false)
+            let key = T::primary_key(record);
+            crate::analytics::facts::source_changed(self, T::NAME, &key, false)
         });
         self.dirty |= result.is_ok();
         if result.is_ok() && !self.changed.contains(&T::NAME) {
@@ -1192,7 +1193,7 @@ impl Write<'_> {
             self.transaction
                 .open_table(definition(T::NAME))?
                 .remove(key)?;
-            crate::usage_cells::changed(self, T::NAME, key, true)?;
+            crate::analytics::facts::source_changed(self, T::NAME, key, true)?;
             Ok(true)
         })();
         self.dirty |= matches!(result, Ok(true));

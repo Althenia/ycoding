@@ -29,6 +29,7 @@ async fn request<Q: Message>(
     query: Q,
     remote: bool,
 ) -> v5::TypedPayload {
+    remote_derived_support::settle_views().await;
     let dispatcher = standard().unwrap();
     let request = v5::Request {
         request_id: "placement-request".into(),

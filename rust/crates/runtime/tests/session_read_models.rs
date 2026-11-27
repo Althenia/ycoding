@@ -9,7 +9,7 @@ use ycoding_core::ycoding_store::{
     resources::{Request, RequestTable},
     session::{Document, Session, SessionTable},
 };
-use ycoding_protocol::v5;
+use ycoding_protocol::{connection::Outcome, v5};
 use ycoding_runtime::{LocalAuth, standard};
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
@@ -107,6 +107,49 @@ fn request(spec: &Usage) -> Request {
     }
 }
 
+#[path = "../../core/tests/report_support/prepared.rs"]
+mod prepared_support;
+
+async fn ready_call(
+    client: &mut Client,
+    name: &str,
+    scope: v5::Scope,
+    payload: Vec<u8>,
+) -> Outcome {
+    let store = world().store.clone();
+    let views = ycoding_core::usage_view::Service::new(
+        ycoding_core::session::store::Service::new(store.clone()),
+        None,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut published = false;
+    loop {
+        let outcome = client.call(name, scope.clone(), payload.clone()).await;
+        let unavailable = matches!(&outcome, Outcome::Rejected(payload)
+            if payload.payload.windows(11).any(|window| window == b"unavailable"));
+        if !unavailable {
+            return outcome;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "usage never became ready"
+        );
+        let (store, views) = (store.clone(), views.clone());
+        tokio::task::spawn_blocking(move || {
+            static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _serial = PUBLISH.lock().unwrap_or_else(|error| error.into_inner());
+            if published {
+                store.analytics().unwrap().prepare_presentations().unwrap();
+            } else {
+                prepared_support::publish(&store, &views);
+            }
+        })
+        .await
+        .unwrap();
+        published = true;
+    }
+}
+
 async fn seed_sessions(rows: Vec<Session>) {
     world()
         .store
@@ -129,6 +172,17 @@ async fn seed_requests(rows: Vec<Request>) {
         .unwrap()
         .await
         .unwrap();
+    let client = world().store.clone();
+    tokio::task::spawn_blocking(move || {
+        while ycoding_core::ycoding_store::usage_cells::consume(&client)
+            .unwrap()
+            .position
+            .behind()
+            > 0
+        {}
+    })
+    .await
+    .unwrap();
 }
 
 fn usage_params(session: &str) -> v5::SessionUsageRequestParams {
@@ -210,8 +264,8 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
         };
 
         let root: v5::SessionUsageResult = success(
-            client
-                .call("session.usage", session_scope("ses_wire_usage_root"), usage("ses_wire_usage_root"))
+            ready_call(
+                &mut client,"session.usage", session_scope("ses_wire_usage_root"), usage("ses_wire_usage_root"))
                 .await,
         );
         let root = root.data;
@@ -238,15 +292,15 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
         assert_eq!((timing.first_output_ms, timing.total_ms), (Some(12), Some(34)));
 
         let child: v5::SessionUsageResult = success(
-            client
-                .call("session.usage", session_scope("ses_wire_usage_child"), usage("ses_wire_usage_child"))
+            ready_call(
+                &mut client,"session.usage", session_scope("ses_wire_usage_child"), usage("ses_wire_usage_child"))
                 .await,
         );
         assert_eq!((child.data.logical, child.data.cost), (1, Some(3.0)));
 
         let empty: v5::SessionUsageResult = success(
-            client
-                .call("session.usage", session_scope("ses_wire_usage_empty"), usage("ses_wire_usage_empty"))
+            ready_call(
+                &mut client,"session.usage", session_scope("ses_wire_usage_empty"), usage("ses_wire_usage_empty"))
                 .await,
         );
         assert_eq!(empty.data.logical, 0);
@@ -254,8 +308,8 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
         assert!(empty.data.models.is_none());
 
         let missing = rejected(
-            client
-                .call("session.usage", session_scope("ses_wire_usage_missing"), usage("ses_wire_usage_missing"))
+            ready_call(
+                &mut client,"session.usage", session_scope("ses_wire_usage_missing"), usage("ses_wire_usage_missing"))
                 .await,
         );
         assert_eq!(missing.type_name, v5::SessionNotFoundError::full_name());
@@ -298,8 +352,8 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
         let scope = || session_scope("ses_wire_report_root");
 
         let by_cost: v5::SessionUsageReportResult = success(
-            client
-                .call(
+            ready_call(
+                &mut client,
                     "session.usageReport",
                     scope(),
                     report_request(
@@ -334,8 +388,8 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
         assert_eq!(report.total.cost, Some(4.0));
 
         let paged: v5::SessionUsageReportResult = success(
-            client
-                .call(
+            ready_call(
+                &mut client,
                     "session.usageReport",
                     scope(),
                     report_request(
@@ -353,8 +407,8 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
         assert_eq!(units(&paged.data.rows.items[0].key), "1970-01-01");
 
         let ranged: v5::SessionUsageReportResult = success(
-            client
-                .call(
+            ready_call(
+                &mut client,
                     "session.usageReport",
                     scope(),
                     report_request(
@@ -371,8 +425,8 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
         assert_eq!(units(&ranged.data.rows.items[0].key), "openai/other");
 
         let unsupported = rejected(
-            client
-                .call(
+            ready_call(
+                &mut client,
                     "session.usageReport",
                     scope(),
                     report_request(
@@ -388,8 +442,8 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
         assert_eq!(unsupported.type_name, v5::InvalidRequestError::full_name());
 
         let missing = rejected(
-            client
-                .call(
+            ready_call(
+                &mut client,
                     "session.usageReport",
                     session_scope("ses_wire_report_missing"),
                     report_request(

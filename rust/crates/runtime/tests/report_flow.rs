@@ -412,7 +412,17 @@ async fn insert_usage(usage: &mut Usage, from: usize, to: usize, sessions: &[&st
             .unwrap()
             .await
             .unwrap();
+        settle_cells();
     }
+}
+
+fn settle_cells() {
+    while ycoding_core::ycoding_store::usage_cells::consume(&flow().store)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
 }
 
 async fn delete_usage(usage: &mut Usage, ids: &[&str]) {
@@ -428,6 +438,7 @@ async fn delete_usage(usage: &mut Usage, ids: &[&str]) {
             .unwrap()
             .await
             .unwrap();
+        settle_cells();
     }
 }
 

@@ -57,7 +57,6 @@ export type StatsSummary = {
 export type UsagePreparing = { readonly status: "preparing" }
 export type UsageReportRead = UsageReportOutput | UsagePreparing
 export type UsageStatsRead = { readonly report: UsageReportOutput; readonly stats: StatsSummary } | UsagePreparing
-export const usagePreparingDelay = (attempt: number) => Math.min(4_000, 500 * 2 ** attempt)
 type ReportState = {
   queryKey: string
   report?: UsageReportOutput
@@ -98,7 +97,6 @@ export function ProviderUsageReports(props: {
   now?: () => number
   load?: (input: ProviderUsageReportInput) => Promise<UsageReportRead>
   loadStats?: (input: ProviderUsageReportInput) => Promise<UsageStatsRead>
-  pollDelay?: (attempt: number) => number
 }) {
   const [range, setRange] = createSignal<DateRange>({ type: "all" })
   const [grouping, setGrouping] = createSignal<{ view: ProviderUsageReportView; group: UsageReportOutput["group"] }>()
@@ -109,7 +107,6 @@ export function ProviderUsageReports(props: {
   const [rangeError, setRangeError] = createSignal<string>()
   const [state, setState] = createSignal<ReportState>({ queryKey: "", loading: false, failed: false, stale: false, preparing: false })
   let generation = 0
-  let timer: ReturnType<typeof setTimeout> | undefined
 
   const stats = createMemo(() => props.view === "stats")
   const tableView = createMemo(() => props.view === "stats" ? undefined : props.view)
@@ -151,8 +148,6 @@ export function ProviderUsageReports(props: {
       order: currentOrder,
     }
     const queryKey = JSON.stringify([props.view, query])
-    if (timer !== undefined) clearTimeout(timer)
-    timer = undefined
     const token = ++generation
     if (currentStats ? !statsLoader : !loader) return
 
@@ -169,43 +164,36 @@ export function ProviderUsageReports(props: {
       const result = await loader!(query)
       return "rows" in result ? { report: result, stats: { sessions: 0 } } : result
     }
-    const run = (attempt: number) => {
-      void read().then(
-        (result) => {
-          if (token !== generation) return
-          if (!("report" in result)) {
-            setState({ queryKey, loading: false, failed: false, stale: false, preparing: true })
-            setSelected(undefined)
-            timer = setTimeout(() => {
-              if (token === generation) run(attempt + 1)
-            }, (props.pollDelay ?? usagePreparingDelay)(attempt))
-            return
-          }
-          const current = untrack(selected)
-          setState({
-            queryKey,
-            report: result.report,
-            stats: currentStats ? result.stats : undefined,
-            loading: false,
-            failed: false,
-            stale: false,
-            preparing: false,
-          })
-          setSelected(result.report.rows.some((row) => row.key === current) ? current : result.report.rows[0]?.key)
-        },
-        () => {
-          if (token !== generation) return
-          const current = untrack(state)
-          setState({ ...current, queryKey, loading: false, failed: true, stale: current.report !== undefined, preparing: false })
-        },
-      )
-    }
-    run(0)
+    void read().then(
+      (result) => {
+        if (token !== generation) return
+        if (!("report" in result)) {
+          setState({ queryKey, loading: false, failed: false, stale: false, preparing: true })
+          setSelected(undefined)
+          return
+        }
+        const current = untrack(selected)
+        setState({
+          queryKey,
+          report: result.report,
+          stats: currentStats ? result.stats : undefined,
+          loading: false,
+          failed: false,
+          stale: false,
+          preparing: false,
+        })
+        setSelected(result.report.rows.some((row) => row.key === current) ? current : result.report.rows[0]?.key)
+      },
+      () => {
+        if (token !== generation) return
+        const current = untrack(state)
+        setState({ ...current, queryKey, loading: false, failed: true, stale: current.report !== undefined, preparing: false })
+      },
+    )
   })
 
   onCleanup(() => {
     generation += 1
-    if (timer !== undefined) clearTimeout(timer)
   })
 
   return (

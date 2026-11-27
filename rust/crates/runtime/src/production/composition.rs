@@ -1,4 +1,4 @@
-use super::unavailable;
+use super::{unavailable, view_consumers::ViewConsumers};
 use crate::dispatch::Failure;
 use std::{
     future::Future,
@@ -22,6 +22,7 @@ pub(super) struct Composition {
     reports: Arc<Mutex<Option<Maintainer>>>,
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: Wake,
+    consumers: Mutex<Option<ViewConsumers>>,
 }
 
 struct Reports {
@@ -153,6 +154,7 @@ impl Composition {
             reports: maintainers,
             inputs,
             wake,
+            consumers: Mutex::new(None),
         })
     }
 
@@ -168,6 +170,10 @@ impl Composition {
             quota: quota.clone(),
             locations,
         });
+        *self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ViewConsumers::start(client.clone());
         let wake = self.wake.clone();
         client.observe_commits(move |_| wake.notify());
         let wake = self.wake.clone();
@@ -181,6 +187,14 @@ impl Composition {
 
     pub fn stop_reports(&self) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
+        if let Some(mut consumers) = self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            consumers.stop();
+        }
         if let Some(inputs) = self
             .inputs
             .lock()
@@ -434,6 +448,14 @@ fn maintain_usage(
             }
             continue;
         };
+        use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
+        match facts::seed_batch(client) {
+            Ok(Maintenance::Pending) => {
+                wake.notify();
+            }
+            Ok(Maintenance::Complete) => {}
+            Err(error) => tracing::error!("Usage fact backfill failed ({error})"),
+        }
         if let Some(locations) = source
             .locations
             .get()

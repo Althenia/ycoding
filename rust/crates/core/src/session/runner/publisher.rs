@@ -1,4 +1,4 @@
-use super::{error, publish};
+use super::{error, event, publication::Queue};
 use crate::session::{
     provider_state::Capture,
     run_coordinator::{Error, Outcome},
@@ -103,6 +103,7 @@ pub struct Publisher {
     pub session: session::Id,
     pub assistant: session_message::Id,
     pub metadata_key: String,
+    pub(super) queue: Queue,
     text: Option<Fragment>,
     reasoning: Option<Fragment>,
     text_ordinal: usize,
@@ -127,6 +128,7 @@ impl Publisher {
         session: session::Id,
         assistant: session_message::Id,
         metadata_key: String,
+        queue: Queue,
     ) -> Self {
         Self {
             store,
@@ -135,6 +137,7 @@ impl Publisher {
             session,
             assistant,
             metadata_key,
+            queue,
             text: None,
             reasoning: None,
             text_ordinal: 0,
@@ -199,15 +202,29 @@ impl Publisher {
         });
     }
     pub async fn event(&self, kind: &str, fields: JsonValue, now: i64) -> Outcome {
-        publish(
-            &self.store,
-            &self.session,
-            Some(&self.assistant),
-            kind,
-            fields,
-            now,
-        )
-        .await
+        self.enqueue(kind, fields, now).await?;
+        self.settle().await
+    }
+    pub(super) async fn enqueue(&self, kind: &str, fields: JsonValue, now: i64) -> Outcome {
+        self.enqueue_event(Some(&self.assistant), kind, fields, now)
+            .await
+    }
+    pub(super) async fn enqueue_event(
+        &self,
+        assistant: Option<&session_message::Id>,
+        kind: &str,
+        fields: JsonValue,
+        now: i64,
+    ) -> Outcome {
+        self.queue
+            .submit(
+                &self.store,
+                event(&self.session, assistant, kind, fields, now)?,
+            )
+            .await
+    }
+    pub(super) async fn settle(&self) -> Outcome {
+        self.queue.settle().await
     }
     pub async fn push(
         &mut self,
@@ -241,7 +258,7 @@ impl Publisher {
                     content,
                     text: "".into(),
                 });
-                self.event(
+                self.enqueue(
                     "session.text.started",
                     ObjectEncoder::new()
                         .field("ordinal", &(ordinal as f64))
@@ -318,7 +335,7 @@ impl Publisher {
                     content,
                     text: "".into(),
                 });
-                self.event(
+                self.enqueue(
                     "session.reasoning.started",
                     ObjectEncoder::new()
                         .field("ordinal", &(ordinal as f64))
@@ -430,7 +447,7 @@ impl Publisher {
                     .expect("started tool exists")
                     .settled = true;
                 self.continuation |= !self.reject_local_tools;
-                self.event("session.tool.failed", ObjectEncoder::new().field("callID", &id).field("executed", &false).field("error", &ycoding_schema::session_error::Error { r#type: "tool.input-json".into(), message: "Tool call arguments were malformed JSON and were not executed. Retry with valid JSON.".into() }).finish(), now).await?;
+                self.enqueue("session.tool.failed", ObjectEncoder::new().field("callID", &id).field("executed", &false).field("error", &ycoding_schema::session_error::Error { r#type: "tool.input-json".into(), message: "Tool call arguments were malformed JSON and were not executed. Retry with valid JSON.".into() }).finish(), now).await?;
             }
             llm::Event::ToolCall(call) => {
                 if !self.tools.contains_key(&call.id) {
@@ -465,7 +482,7 @@ impl Publisher {
                 self.evidence = true;
                 let call_state =
                     self.captured(call.provider_metadata.as_ref(), ordinal, "tool-call");
-                self.event(
+                self.enqueue(
                     "session.tool.called",
                     ObjectEncoder::new()
                         .field("callID", &call.id)
@@ -482,7 +499,7 @@ impl Publisher {
                         .expect("started tool exists")
                         .settled = true;
                     self.rejected_local_tool = true;
-                    self.event(
+                    self.enqueue(
                         "session.tool.failed",
                         ObjectEncoder::new()
                             .field("callID", &call.id)
@@ -519,7 +536,7 @@ impl Publisher {
                 let result_state =
                     self.captured(result.provider_metadata.as_ref(), ordinal, "tool-result");
                 if matches!(result.result, llm::ToolResultValue::Error(_)) {
-                    self.event(
+                    self.enqueue(
                         "session.tool.failed",
                         ObjectEncoder::new()
                             .field("callID", &result.id)
@@ -554,7 +571,7 @@ impl Publisher {
                         "Provider structured tool output is not an object",
                     ));
                 };
-                self.event(
+                self.enqueue(
                     "session.tool.success",
                     ObjectEncoder::new()
                         .field("callID", &result.id)
@@ -580,7 +597,7 @@ impl Publisher {
                     ));
                 };
                 tool.settled = true;
-                self.event(
+                self.enqueue(
                     "session.tool.failed",
                     ObjectEncoder::new()
                         .field("callID", &id)
@@ -655,7 +672,7 @@ impl Publisher {
                 provider,
             },
         );
-        self.event(
+        self.enqueue(
             "session.tool.input.started",
             ObjectEncoder::new()
                 .field("callID", id)
@@ -684,7 +701,7 @@ impl Publisher {
         };
         tool.input_open = false;
         let text = text.unwrap_or_else(|| tool.raw.clone());
-        self.event(
+        self.enqueue(
             "session.tool.input.ended",
             ObjectEncoder::new()
                 .field("callID", id)
@@ -710,7 +727,7 @@ impl Publisher {
         self.assistant_text |= fragment.text.code_units().any(|unit| {
             char::from_u32(unit as u32).is_none_or(|character| !character.is_whitespace())
         });
-        self.event(
+        self.enqueue(
             "session.text.ended",
             ObjectEncoder::new()
                 .field("ordinal", &(fragment.ordinal as f64))
@@ -737,7 +754,7 @@ impl Publisher {
                 "Reasoning end identity changed",
             ));
         }
-        self.event(
+        self.enqueue(
             "session.reasoning.ended",
             ObjectEncoder::new()
                 .field("ordinal", &(fragment.ordinal as f64))
@@ -845,6 +862,7 @@ mod tests {
                 session::Id::new("ses_one").unwrap(),
                 session_message::Id::new("msg_step").unwrap(),
                 "runpod".into(),
+                Default::default(),
             );
             let result = publisher
                 .push(
@@ -899,6 +917,7 @@ mod tests {
                 session::Id::new("ses_one").unwrap(),
                 session_message::Id::new("msg_step").unwrap(),
                 "openai".into(),
+                Default::default(),
             );
             publisher
                 .push(
@@ -939,6 +958,7 @@ mod tests {
                 continue;
             }
             assert!(settled.unwrap().is_none());
+            publisher.settle().await.unwrap();
             let (_, session_message::Info::Assistant(assistant)) = service
                 .message(&session_message::Id::new("msg_step").unwrap())
                 .unwrap()

@@ -4,10 +4,13 @@ mod launcher;
 mod support;
 
 use launcher::{Directory, Runtime};
+use prost::Message;
 use std::time::{SystemTime, UNIX_EPOCH};
-use support::{Client, basic, machine, session_scope, text, units, wire};
+use support::wire;
+use support::{Client, basic, machine, session_scope, success, text, units};
 use ycoding_core::ycoding_schema::parse_json;
 use ycoding_core::ycoding_store::{Options, Store, native, resources::Request, session::Document};
+use ycoding_protocol::connection::Outcome;
 use ycoding_protocol::v5;
 
 const PASSWORD: &str = "synthetic-usage-fixture";
@@ -28,6 +31,24 @@ async fn start(directory: &Directory) -> (Runtime, Client) {
         .await
         .unwrap();
     (runtime, client)
+}
+
+async fn eventually<Q: Message, R: Message + Default>(
+    client: &mut Client,
+    name: &str,
+    scope: v5::Scope,
+    request: Q,
+) -> R {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let outcome = client
+            .call(name, scope.clone(), request.encode_to_vec())
+            .await;
+        if !matches!(&outcome, Outcome::Rejected(_)) || std::time::Instant::now() >= deadline {
+            return success(outcome);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 fn stop(mut runtime: Runtime, client: Client) {
@@ -106,7 +127,7 @@ async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request(
     store.shutdown().unwrap();
 
     let (runtime, mut client) = start(&directory).await;
-    let summary: v5::SessionUsageResult = wire::ask(
+    let summary: v5::SessionUsageResult = eventually(
         &mut client,
         "session.usage",
         session_scope(&id),
@@ -125,7 +146,7 @@ async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request(
         ),
         (1, 5.0, 2.0)
     );
-    let report: v5::SessionUsageReportResult = wire::ask(
+    let report: v5::SessionUsageReportResult = eventually(
         &mut client,
         "session.usageReport",
         session_scope(&id),
@@ -141,7 +162,7 @@ async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request(
     stop(runtime, client);
 
     let (runtime, mut client) = start(&directory).await;
-    let report: v5::UsageReportResult = wire::ask(
+    let report: v5::UsageReportResult = eventually(
         &mut client,
         "usage.report",
         machine(),
@@ -150,7 +171,7 @@ async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request(
     .await;
     assert_eq!(report.data.total.logical, 1);
     let summary: v5::UsageGetResult =
-        wire::ask(&mut client, "usage.get", machine(), v5::UsageGetRequest {}).await;
+        eventually(&mut client, "usage.get", machine(), v5::UsageGetRequest {}).await;
     assert_eq!(
         (
             summary.data.logical,

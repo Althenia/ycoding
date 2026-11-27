@@ -12,6 +12,7 @@ pub(crate) mod standalone;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tools;
+mod view_consumers;
 
 use crate::{
     Configuration, Core, LocationServices, Locations, SnapshotSettings, dispatch::Failure, ids,

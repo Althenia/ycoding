@@ -40,6 +40,10 @@ pub fn upgrade_path(database: &Path) -> PathBuf {
     suffix(database, ".pre-upgrade-backup")
 }
 
+pub(crate) fn catalog_upgrade_path(database: &Path, version: u64) -> PathBuf {
+    suffix(database, &format!(".pre-upgrade-v{version}-backup"))
+}
+
 pub(crate) fn recover<T>(
     database: &Path,
     prepare: impl FnOnce(&Path) -> Result<T, Error>,
@@ -131,13 +135,13 @@ fn clone_recovery(source: &File, staged: &Path) -> io::Result<bool> {
 pub(crate) fn preserve(
     source: &ReadTransaction,
     database: &Path,
+    target: &Path,
     catalog: Catalog,
     metadata: &Metadata,
     free_bytes: &dyn Fn(&Path) -> Result<u64, Error>,
 ) -> Result<(), Error> {
-    let target = upgrade_path(database);
     if target.try_exists()? {
-        return proven(source, &target, catalog, metadata);
+        return proven(source, target, catalog, metadata);
     }
     let required = std::fs::metadata(database)?
         .len()
@@ -153,13 +157,13 @@ pub(crate) fn preserve(
             message: "pre-upgrade copy requires database size plus 1 GiB of free space",
         });
     }
-    let temporary = temporary(&target);
+    let temporary = temporary(target);
     let result = (|| {
         copy(source, &temporary, catalog, metadata)?;
         File::open(&temporary)?.sync_all()?;
-        std::fs::hard_link(&temporary, &target)?;
+        std::fs::hard_link(&temporary, target)?;
         std::fs::remove_file(&temporary)?;
-        sync_parent(&target)
+        sync_parent(target)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);

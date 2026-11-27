@@ -43,7 +43,9 @@ import { InteractionControl, InteractionPreview } from "../../../apps/web/src/re
 import { McpApp } from "../../../apps/web/src/remote/ui/mcp-app"
 import { McpAppResult, type OpenMcpApp } from "../../../apps/web/src/remote/ui/mcp-app-result"
 import { SwarmBoard, swarmBoardView } from "../../../apps/web/src/remote/ui/swarm-board"
-import { boardUpdateGroup } from "../../../apps/web/src/remote/coordination"
+import { applySwarmEvent, boardUpdateGroup, emptySwarmLedger, swarmExecution } from "../../../apps/web/src/remote/coordination"
+import { SwarmPane } from "../../../apps/web/src/remote/ui/swarm-pane"
+import { teamSwarmMembers } from "../../../apps/web/src/remote/ui/team-model"
 import { railGroupPartitions } from "./form-rules"
 import { chromeInteractionURL } from "./interaction-request"
 import { WORKSPACE_DESTINATIONS, SharedActivityBar, SharedTrace, SharedListColumn, SharedSessionGroups, clampListWidth, type SharedActivityItem, type SharedSessionGroup, SharedCompanionSurface, SharedCompanionTabs, SharedConversationHeader, SharedMessageTurn, SharedContextRingButton, SharedContextBreakdownPanel, SharedTurnHead, SharedRadioGroup, SharedCompactionDivider, SharedEditedFilesCard, SharedActivitySurface, SharedPageSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface, SharedLoadingSkeleton } from "../../../apps/web/src/remote/ui/shared-workspace"
@@ -92,6 +94,7 @@ let handledUpdateTick = 0
 const [lastSessionID, setLastSessionID] = createSignal<string>()
 const [activity, setActivity] = createSignal(noActivity)
 const [executionStates, setExecutionStates] = createSignal<ReadonlyMap<string, "idle" | "failed">>(new Map())
+const [swarmLedger, setSwarmLedger] = createSignal(emptySwarmLedger)
 const [paletteOpen, setPaletteOpen] = createSignal(false)
 type ThemePreference = DesktopThemeID
 const [themePreference, setThemePreference] = createSignal<ThemePreference>("system")
@@ -299,6 +302,7 @@ function TeamView(props: { readonly viewRef: (view: HTMLDivElement) => void; rea
   const [selectedID, setSelectedID] = createSignal<string>()
   const [answer, setAnswer] = createSignal("")
   const [view, setView] = createSignal<"Table" | "Grid">("Table")
+  const [swarmEventID, setSwarmEventID] = createSignal<string>()
   const tasks = () => props.data?.subagents.filter(task => task.parentID === props.sessionID) ?? []
   const selected = () => tasks().find(task => task.sessionID === selectedID()) ?? tasks()[0]
   const ids = () => tasks().map(task => task.sessionID).toSorted()
@@ -321,12 +325,14 @@ function TeamView(props: { readonly viewRef: (view: HTMLDivElement) => void; rea
   const elapsed = (task: DirectTask) => formatDurationMs(Math.max(0, (["completed", "failed", "cancelled", "lost"].includes(task.state) ? task.time.updated : now()) - task.time.created))
   const modelDetails = (task: DirectTask) => [task.model.variant, task.model.profile].filter(Boolean).join(" · ") || "Default effort / profile"
   const blockers = () => tasks().filter(task => task.state === "waiting" || task.state === "failed" || task.state === "lost")
+  const swarm = createMemo(() => swarmExecution(swarmLedger(), props.sessionID) ?? (tasks().length ? { members: teamSwarmMembers({ rootID: props.sessionID, tasks: tasks().map(task => ({ sessionID: task.sessionID, parentID: task.parentID, description: task.description, agent: task.agent, state: task.state, revision: task.revision, updatedAt: task.time.updated, startedAt: task.time.created })) }), blocked: [], feed: [] } : undefined))
   return <div class="desktop-team" data-team-view ref={props.viewRef}>
     <div class="desktop-team-main">
       <header class="desktop-surface-heading"><div><h2>Master-Session Team View</h2><p>{formatCount(tasks().length)} loaded{props.data ? ` of ${formatCount(props.data.total)} reported direct subagents · ${formatCount(props.data.activeTotal)} active` : " · Direct subagent total unreported · Active count unreported"}</p></div><div class="desktop-team-tools">
         <div class="desktop-team-mode" role="group" aria-label="Team view mode"><For each={["Table", "Grid"] as const}>{mode => <button type="button" class="rl-btn" aria-pressed={view() === mode} onClick={() => setView(mode)}>{mode}</button>}</For></div>
         <button type="button" class="rl-btn" onClick={props.onRefresh}>Refresh Team</button>
       </div></header>
+      <Show when={swarm()}>{value => <div class="desktop-team-swarm"><SwarmPane execution={value} selectedSessionID={() => selected()?.sessionID} selectedEventID={swarmEventID} onOpenSession={props.onOpen} onOpenEvent={setSwarmEventID} /></div>}</Show>
       <Show when={props.loading}><SharedLoadingSkeleton kind="list" label="Reading direct subagents…" /></Show><Show when={props.error}><p role="alert">{props.error}</p></Show>
       <Show when={props.data}>
         <details aria-label="Blockers & escalations" class="desktop-blockers"><summary>Blockers &amp; Escalations <span>{formatCount(blockers().length)}</span></summary><For each={blockers()} fallback={<p>No waiting or failed direct subagents in the loaded results.</p>}>{task => <article data-state={task.state}><div><strong>{task.agent}</strong> <StateBadge state={task.state} /><p>{task.question?.text ?? task.progress?.text ?? task.description}</p></div><div class="desktop__actions"><Show when={task.state === "waiting" && task.question}><button type="button" class="rl-btn" onClick={() => inspect(task.sessionID, true)}>Answer</button></Show><button type="button" class="rl-btn" onClick={() => props.onOpen(task.sessionID)}>Open session</button></div></article>}</For></details>
@@ -591,7 +597,7 @@ function App() {
     const apply = (state: ConnectionState) => {
       if (state.generation < connection().generation) return
       if (state.generation !== connection().generation) resetDrafts()
-      if (state.generation !== connection().generation || state.revision !== connection().revision) { queries.clear(); setActivity(noActivity); setExecutionStates(new Map()); setLastSessionID(undefined) }
+      if (state.generation !== connection().generation || state.revision !== connection().revision) { queries.clear(); setActivity(noActivity); setExecutionStates(new Map()); setSwarmLedger(emptySwarmLedger); setLastSessionID(undefined) }
       setConnection(state)
     }
     let observed = false
@@ -629,6 +635,8 @@ function App() {
         return next
       })
     }, resync: () => { setActivity(noActivity); setExecutionStates(new Map()) } })
+    const swarmEvents = api.onEvent((event) => setSwarmLedger((current) => applySwarmEvent(current, event)))
+    const swarmResync = api.onResync(() => setSwarmLedger(emptySwarmLedger))
     const menu = typeof api.onMenuAction === "function" ? api.onMenuAction((action) => {
       if (action === "new-chat") void navigate({ to: "/chat" })
       else if (action === "open-settings") void navigate({ to: "/settings" })
@@ -650,7 +658,7 @@ function App() {
     window.addEventListener("keydown", shortcut)
     window.addEventListener("dragover", preventFileNavigation)
     window.addEventListener("drop", preventFileNavigation)
-    onCleanup(() => { theme.removeEventListener("change", paintTheme); window.removeEventListener("keydown", shortcut); window.removeEventListener("dragover", preventFileNavigation); window.removeEventListener("drop", preventFileNavigation); states(); events.dispose(); menu(); queries.clear() })
+    onCleanup(() => { theme.removeEventListener("change", paintTheme); window.removeEventListener("keydown", shortcut); window.removeEventListener("dragover", preventFileNavigation); window.removeEventListener("drop", preventFileNavigation); states(); events.dispose(); swarmEvents(); swarmResync(); menu(); queries.clear() })
   })
   return <TelemetryContext.Provider value={telemetry}><div class="desktop rl rl-ledger desktop--workspace">
     <style id="desktop-schemes">{schemeStylesheet()}</style>

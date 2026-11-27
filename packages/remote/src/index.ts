@@ -1838,7 +1838,7 @@ export type RemoteUsageDashboard =
   | { readonly status: "preparing" }
   | { readonly status: "error"; readonly message: string }
   | { readonly status: "ready"; readonly asOf: number; readonly revision: string; readonly summary: RemoteUsageSummaryValue["data"]; readonly quota: RemoteUsageDashboardQuota; readonly live: RemoteUsageLive;
-    readonly daily?: RemoteUsageReportValue["data"]; readonly monthly?: RemoteUsageReportValue["data"]; readonly breakdown?: RemoteUsageReportValue["data"] }
+    readonly daily?: RemoteUsageReportValue["data"]; readonly monthly?: RemoteUsageReportValue["data"]; readonly breakdown?: RemoteUsageReportValue["data"]; readonly backfilling?: boolean }
 export type RemoteUsageDashboardValue = { readonly data: RemoteUsageDashboard }
 
 export type RemoteIncidentKind = "fallback" | "guardrail-escalated" | "guardrail-rejected"

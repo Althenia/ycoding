@@ -168,7 +168,10 @@ impl DomainEncode for Quota {
 crate::schema::record_type!(Ready {
     as_of: NonNegativeInt => "asOf", revision: LosslessString => "revision",
     summary: provider_request::Summary => "summary", quota: Quota => "quota", live: Live => "live",
-} { daily: provider_request::Report => "daily", monthly: provider_request::Report => "monthly", breakdown: provider_request::Report => "breakdown" });
+} {
+    daily: provider_request::Report => "daily", monthly: provider_request::Report => "monthly",
+    breakdown: provider_request::Report => "breakdown", backfilling: bool => "backfilling",
+});
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Info {

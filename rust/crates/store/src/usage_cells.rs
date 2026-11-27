@@ -662,11 +662,12 @@ fn update(
     }
     Ok(())
 }
-pub(crate) fn changed(
+pub(crate) fn apply_fact(
     tx: &mut Write<'_>,
     table: &str,
     key: &[u8],
     deleted: bool,
+    missing_only: bool,
 ) -> Result<(), Error> {
     if !tx.registered::<LeafTable>() {
         return Ok(());
@@ -690,8 +691,35 @@ pub(crate) fn changed(
         ),
         _ => return Ok(()),
     };
-    update(tx, family, &source_id(key), projection, false)
+    update(tx, family, &source_id(key), projection, missing_only)
 }
+pub const CONSUMER: &str = "usage_cells";
+const BATCH: usize = 64;
+
+pub fn consume(client: &crate::Client) -> Result<analytics::facts::Consumed, Error> {
+    analytics::facts::consume(client, CONSUMER, BATCH, |tx, fact| {
+        let kind = match fact.kind.as_str() {
+            Some(
+                kind
+                @ (resources::RequestTable::NAME | resources::UsageAnalyticsRequestTable::NAME),
+            ) => kind,
+            _ => return Ok(false),
+        };
+        apply_fact(
+            tx,
+            kind,
+            &fact.identity,
+            fact.change != analytics::facts::Change::Put,
+            false,
+        )?;
+        Ok(true)
+    })
+}
+
+pub fn position(snapshot: &crate::Snapshot) -> Result<analytics::facts::Position, Error> {
+    analytics::facts::position(snapshot, CONSUMER)
+}
+
 pub fn ready(snapshot: &crate::Snapshot) -> Result<bool, Error> {
     for family in ["session", "backend"] {
         if !snapshot

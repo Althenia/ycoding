@@ -77,7 +77,7 @@ fn target() -> Catalog {
 fn predecessor() -> Catalog {
     Catalog::new(
         2,
-        Box::leak(common::with_removed(target().tables()).into_boxed_slice()),
+        Box::leak(common::predecessor_tables(target().tables()).into_boxed_slice()),
     )
 }
 
@@ -351,12 +351,12 @@ fn assert_only_sessions_and_metadata_changed(before: &Dump, after: &Dump, mapped
                     .iter()
                     .find(|(name, _)| name == b"catalog_version")
                     .map(|(_, value)| value.clone());
-                assert_eq!(version, Some(5u64.to_be_bytes().to_vec()));
+                assert_eq!(version, Some(6u64.to_be_bytes().to_vec()));
             }
             _ => assert_eq!(&after[name], rows, "{name}"),
         }
     }
-    assert_eq!(common::retained(before), after.len());
+    assert_eq!(common::retained(before) + 7, after.len());
 }
 
 fn stored_manifest(catalog: Catalog) -> Vec<u8> {
@@ -377,10 +377,10 @@ fn stored_manifest(catalog: Catalog) -> Vec<u8> {
 fn the_current_catalog_is_a_distinct_version_from_its_recognized_predecessor() {
     assert_eq!(
         predecessor().tables(),
-        common::with_removed(target().tables())
+        common::predecessor_tables(target().tables())
     );
     assert_ne!(stored_manifest(predecessor()), stored_manifest(target()));
-    assert_eq!(target().version, 5);
+    assert_eq!(target().version, 6);
     assert_eq!(predecessor().version, 2);
 }
 

@@ -7,6 +7,7 @@ mod ingress;
 mod max_steps;
 pub(crate) mod messages;
 mod notifier;
+mod publication;
 mod publisher;
 pub mod react;
 mod stall;
@@ -123,6 +124,7 @@ struct Work {
     auth_rejected: std::sync::atomic::AtomicBool,
     text_only: bool,
     start_snapshot: Option<ycoding_schema::snapshot::Id>,
+    queue: publication::Queue,
 }
 impl Work {
     fn new(
@@ -161,6 +163,7 @@ impl Work {
             auth_rejected: std::sync::atomic::AtomicBool::new(false),
             text_only,
             start_snapshot,
+            queue: publication::Queue::default(),
         }
     }
 }
@@ -2446,6 +2449,7 @@ impl Local {
                 session.id.clone(),
                 assistant.clone(),
                 metadata_key.clone(),
+                work.queue.clone(),
             );
             publisher.reject_local_tools = recovery;
             let result = local
@@ -2472,7 +2476,9 @@ impl Local {
                     }
                     Ok(end)
                 });
-            publisher.flush(services.clock.now()).await?;
+            let flushed = publisher.flush(services.clock.now()).await;
+            let settled = publisher.settle().await;
+            let result = result.and_then(|end| flushed.and(settled).map(|()| end));
             if let Some(settlement) = publisher.settlement.as_ref() {
                 *work.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(
                     with_usage(
@@ -2888,6 +2894,7 @@ impl Local {
                     let retain_tools = !calls.is_empty();
                     if retain_tools {
                         self.join_tools(work).await?;
+                        publisher.settle().await?;
                         let Some((_, session_message::Info::Assistant(assistant))) =
                             self.0.services.store.message(&publisher.assistant)?
                         else {
@@ -2960,6 +2967,7 @@ impl Local {
                         publisher.session.clone(),
                         publisher.assistant.clone(),
                         publisher.metadata_key.clone(),
+                        publisher.queue.clone(),
                     );
                     publisher.reject_local_tools = reject_local_tools;
                 }
@@ -3165,17 +3173,16 @@ impl Local {
                 }
                 if !consumption.observed && !consumption.ids.is_empty() {
                     consumption.observed = true;
-                    publish(
-                        &services.store,
-                        &publisher.session,
-                        None,
-                        "session.input.consumed",
-                        ObjectEncoder::new()
-                            .field("inputIDs", &consumption.ids.to_vec())
-                            .finish(),
-                        services.clock.now(),
-                    )
-                    .await?;
+                    publisher
+                        .enqueue_event(
+                            None,
+                            "session.input.consumed",
+                            ObjectEncoder::new()
+                                .field("inputIDs", &consumption.ids.to_vec())
+                                .finish(),
+                            services.clock.now(),
+                        )
+                        .await?;
                 }
                 if matches!(
                     event,
@@ -3911,6 +3918,11 @@ impl Local {
                         }
                     }
                     drop(tasks);
+                    if let Err(error) = work.queue.settle().await
+                        && !failed
+                    {
+                        failure = error;
+                    }
                     local.fail(&id, &work, &failure).await?;
                     let recording = work
                         .recording

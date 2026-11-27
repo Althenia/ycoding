@@ -76,7 +76,7 @@ fn target() -> Catalog {
 fn predecessor() -> Catalog {
     Catalog::new(
         3,
-        Box::leak(common::with_removed(target().tables()).into_boxed_slice()),
+        Box::leak(common::predecessor_tables(target().tables()).into_boxed_slice()),
     )
 }
 
@@ -235,7 +235,7 @@ fn catalog_version(dump: &Dump) -> Option<Vec<u8>> {
 }
 
 fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
-    assert_eq!(common::retained(before), after.len());
+    assert_eq!(common::retained(before) + 7, after.len());
     for (name, rows) in before {
         if common::removed(name) {
             assert!(!after.contains_key(name), "{name}");
@@ -265,7 +265,7 @@ fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
                     };
                     assert_eq!(find(before), find(after), "{key}");
                 }
-                assert_eq!(catalog_version(after), Some(5u64.to_be_bytes().to_vec()));
+                assert_eq!(catalog_version(after), Some(6u64.to_be_bytes().to_vec()));
             }
             _ => assert_eq!(&after[name], rows, "{name}"),
         }
@@ -288,10 +288,10 @@ fn stored_manifest(catalog: Catalog) -> Vec<u8> {
 
 #[test]
 fn the_scope_catalog_is_a_new_version_over_the_same_tables() {
-    assert_eq!(target().version, 5);
+    assert_eq!(target().version, 6);
     assert_eq!(
         predecessor().tables(),
-        common::with_removed(target().tables())
+        common::predecessor_tables(target().tables())
     );
     assert_ne!(stored_manifest(predecessor()), stored_manifest(target()));
 }

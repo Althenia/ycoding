@@ -102,6 +102,16 @@ impl Fixture {
             .unwrap()
             .wait()
             .unwrap();
+        self.settle();
+    }
+    fn settle(&self) {
+        let client = self.store().client();
+        while ycoding_store::usage_cells::consume(&client)
+            .unwrap()
+            .position
+            .behind()
+            > 0
+        {}
     }
     fn rows(&self, sql: &'static str) -> Vec<Vec<Value>> {
         self.engine()
@@ -160,7 +170,7 @@ fn native_decimal_aggregates_keep_exact_typed_values_nulls_and_group_states_with
 #[test]
 fn the_native_catalog_declares_five_rebuildable_tables_and_mirror_sources() {
     let catalog = native::catalog(DatabaseKind::Core);
-    assert_eq!(catalog.version, 5);
+    assert_eq!(catalog.version, 6);
     for name in TABLES {
         assert!(
             catalog.tables().iter().any(|table| table.name == *name),
@@ -322,6 +332,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     fixture.insert(vec![fact("zero_second", 100)]);
     let first_zero = UsageAnalyticsRequestTable::primary_key(&fact("zero", 100));
     fixture
@@ -330,6 +341,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     fixture.engine().purge().unwrap();
     assert_eq!(fixture.rows("SELECT decimal_sum(cost),decimal_sum(cost_nonnegative),sum(cost_nonnegative_requests),sum(generation_rate),decimal_sum(generation_tokens),decimal_sum(generation_ns) FROM usage_cell WHERE family='backend' AND span=1")[0].iter().map(number).collect::<Vec<_>>(), [-4.0, 0.0, 1.0, 30.0, 60.0, 2_000_000_000.0]);
     let second_zero = UsageAnalyticsRequestTable::primary_key(&fact("zero_second", 100));
@@ -339,6 +351,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     fixture.engine().purge().unwrap();
     assert_eq!(fixture.rows("SELECT decimal_sum(cost),decimal_sum(cost_nonnegative),sum(cost_nonnegative_requests) FROM usage_cell WHERE family='backend' AND span=1")[0].iter().map(number).collect::<Vec<_>>(), [-4.0, 0.0, 0.0]);
     fixture.engine().rebuild().unwrap();
@@ -365,6 +378,7 @@ fn replacements_and_deletes_reverse_only_the_matching_source_projection() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     assert_eq!(
         fixture.scalar("SELECT count(*) FROM usage_cell WHERE family='backend'"),
         6.0
@@ -392,6 +406,7 @@ fn replacements_and_deletes_reverse_only_the_matching_source_projection() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     assert_eq!(
         fixture.scalar("SELECT count(*) FROM usage_cell WHERE family='backend'"),
         3.0
@@ -436,6 +451,7 @@ fn native_cell_values_survive_public_number_overflow_and_return_after_removal() 
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     fixture.engine().purge().unwrap();
     assert_eq!(
         fixture
@@ -445,24 +461,21 @@ fn native_cell_values_survive_public_number_overflow_and_return_after_removal() 
 }
 
 #[test]
-fn caught_counter_overflow_also_rejects_the_whole_writer_transaction() {
+fn counter_overflow_fails_the_consumer_batch_and_keeps_cells_and_cursor() {
     let fixture = Fixture::new();
     let mut first = fact("fact_large", 100);
     first.attempts = i64::MAX;
     fixture.insert(vec![first]);
+    let before =
+        ycoding_store::usage_cells::position(&fixture.store().snapshot().unwrap()).unwrap();
     let extra = fact("fact_extra", 200);
     let lookup = UsageAnalyticsRequestTable::primary_key(&extra);
-    assert!(
-        fixture
-            .store()
-            .submit(move |tx| {
-                assert!(UsageAnalyticsRequestTable::insert(tx, &extra).is_err());
-                Ok(())
-            })
-            .unwrap()
-            .wait()
-            .is_err()
-    );
+    fixture
+        .store()
+        .submit(move |tx| UsageAnalyticsRequestTable::insert(tx, &extra))
+        .unwrap()
+        .wait()
+        .unwrap();
     assert!(
         fixture
             .store()
@@ -470,8 +483,12 @@ fn caught_counter_overflow_also_rejects_the_whole_writer_transaction() {
             .unwrap()
             .get::<UsageAnalyticsRequestTable>(&lookup)
             .unwrap()
-            .is_none()
+            .is_some()
     );
+    assert!(ycoding_store::usage_cells::consume(&fixture.store().client()).is_err());
+    let after = ycoding_store::usage_cells::position(&fixture.store().snapshot().unwrap()).unwrap();
+    assert_eq!(after.cursor, before.cursor);
+    assert!(after.behind() > 0);
     assert_eq!(
         fixture.scalar("SELECT sum(logical) FROM usage_cell WHERE family='backend' AND span=1"),
         1.0
@@ -575,6 +592,7 @@ fn family_identity_and_retention_are_independent_even_when_source_ids_match() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     let rows = fixture.rows(
         "SELECT family,sum(logical) FROM usage_cell WHERE span=1 GROUP BY family ORDER BY family",
     );
@@ -587,6 +605,7 @@ fn family_identity_and_retention_are_independent_even_when_source_ids_match() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     fixture.engine().purge().unwrap();
     assert_eq!(
         fixture.scalar("SELECT count(*) FROM usage_cell WHERE family='session'"),
@@ -606,6 +625,7 @@ fn family_identity_and_retention_are_independent_even_when_source_ids_match() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     for sql in [
         "SELECT count(*) FROM usage_cell",
         "SELECT count(*) FROM usage_cell_leaf",
@@ -718,7 +738,16 @@ fn legacy_backfill_is_bounded_resumable_and_handles_writes_behind_its_cursor() {
                 .into_iter()
                 .filter(|table| {
                     !TABLES.contains(&table.name)
-                        && !["coordination_group", "coordination_member"].contains(&table.name)
+                        && ![
+                            "coordination_group",
+                            "coordination_member",
+                            "usage_fact",
+                            "usage_fact_backfill",
+                            "consumer_cursor",
+                            "workspace_view",
+                            "workspace_view_source",
+                        ]
+                        .contains(&table.name)
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -792,6 +821,7 @@ fn legacy_backfill_is_bounded_resumable_and_handles_writes_behind_its_cursor() {
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     fixture.engine =
         Some(reports::start(fixture.store().client(), fixture.root.join("mirror")).unwrap());
     let mut settled = false;
@@ -841,7 +871,16 @@ fn seed_legacy_backend_facts(fixture: &mut Fixture, identity: u8, count: i64) ->
                 .into_iter()
                 .filter(|table| {
                     !TABLES.contains(&table.name)
-                        && !["coordination_group", "coordination_member"].contains(&table.name)
+                        && ![
+                            "coordination_group",
+                            "coordination_member",
+                            "usage_fact",
+                            "usage_fact_backfill",
+                            "consumer_cursor",
+                            "workspace_view",
+                            "workspace_view_source",
+                        ]
+                        .contains(&table.name)
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -1016,6 +1055,7 @@ fn backend_backfill_resumes_from_its_cursor_after_restart_with_source_changes_on
         .unwrap()
         .wait()
         .unwrap();
+    fixture.settle();
     fixture.engine =
         Some(reports::start(fixture.store().client(), fixture.root.join("mirror")).unwrap());
     let mut settled = false;

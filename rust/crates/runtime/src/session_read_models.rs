@@ -65,11 +65,14 @@ pub async fn usage(
     let sessions = core.sessions.clone();
     let read_id = id.clone();
     let summary = tokio::task::spawn_blocking(move || {
-        ycoding_core::session::usage_read::await_prepared(&sessions, || sessions.usage(&read_id))
+        ycoding_core::session::usage_read::prepared_or_reason(&sessions, || {
+            sessions.usage(&read_id)
+        })
     })
     .await
     .map_err(|_| Failure::Unavailable("Usage read worker unavailable".into()))?
-    .map_err(|error| failure(error, &id))?;
+    .map_err(|error| failure(error, &id))?
+    .map_err(Failure::Unavailable)?;
     Ok(v5::SessionUsageResult {
         data: convert::provider_summary(&summary).map_err(|_| unrepresentable())?,
     })
@@ -85,13 +88,14 @@ pub async fn usage_report(
     let sessions = core.sessions.clone();
     let read_id = id.clone();
     let report = tokio::task::spawn_blocking(move || {
-        ycoding_core::session::usage_read::await_prepared(&sessions, || {
+        ycoding_core::session::usage_read::prepared_or_reason(&sessions, || {
             sessions.usage_report(&read_id, &input)
         })
     })
     .await
     .map_err(|_| Failure::Unavailable("Usage read worker unavailable".into()))?
-    .map_err(|error| failure(error, &id))?;
+    .map_err(|error| failure(error, &id))?
+    .map_err(Failure::Unavailable)?;
     Ok(v5::SessionUsageReportResult {
         data: wire_report(&report)?,
     })

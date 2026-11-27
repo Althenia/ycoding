@@ -6,7 +6,7 @@ import { Mcp } from "../../../../packages/schema/src/mcp"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import type { DeviceAliasResponse } from "@ycoding-ai/remote"
 import { displayDeviceName } from "./device-alias"
-import { boardUpdateGroup, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
+import { boardUpdateGroup, recordSwarmEvents, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
 import { readTaskCosts } from "./usage-read"
 import { isConversationRoot } from "./session-collection"
 import { readTeamTask, type TeamTaskView } from "./team-read"
@@ -791,10 +791,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     endQueries(ended)
   }
 
+  const invalidateUsage = () => {
+    const scope = currentScope()
+    if (scope !== undefined) void queryClient.invalidateQueries({ queryKey: remoteKeys.usage(scope) }, { cancelRefetch: false })
+  }
+
   const invalidateReads = () => {
     const scope = currentScope()
     if (scope === undefined) return
-    void queryClient.invalidateQueries({ queryKey: remoteKeys.usage(scope) }, { cancelRefetch: false })
+    invalidateUsage()
     void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
     void queryClient.invalidateQueries({ queryKey: remoteKeys.autonomyDefaults(scope) }, { cancelRefetch: false })
     void queryClient.invalidateQueries({ queryKey: remoteKeys.dots(scope) }, { cancelRefetch: false })
@@ -2270,6 +2275,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       carouselRevision += 1
       carouselRefreshPending = true
     }
+    if (runningChanged) invalidateUsage()
     if (runningChanged && teamWatching && container.state.team !== undefined && container.state.team.shellStatus !== "unsupported") void loadTeamShells(owner, selectionToken, container.state.team.rootID)
     if (changed) statusReloadLocal = true
     if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
@@ -2505,6 +2511,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       sessionsFrameQueued = false
       applySessionsFrame(owner)
     }, sessionsFrameWindowMs)
+    invalidateUsage()
     if (teamWatching && container.state.team !== undefined && container.state.team.shellStatus !== "unsupported")
       void loadTeamShells(owner, selectionToken, container.state.team.rootID)
     if (container.state.sessionListStatus === "ready" || (container.state.carouselSessions?.length ?? 0) > 0) {
@@ -3410,6 +3417,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         onSessions: () => applySessionsFrame(created),
         onEvents: (sessionID, events) => {
           if (!isCurrentConnection(created)) return
+          const swarmScope = currentScope()
+          if (swarmScope) recordSwarmEvents(queryClient, swarmScope, events)
           for (const event of events) {
             if (typeof event === "object" && event !== null && Reflect.get(event, "type") === "coordination.updated") {
               const scope = currentScope()

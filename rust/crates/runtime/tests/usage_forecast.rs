@@ -201,6 +201,12 @@ async fn seed(prefix: &str, here: &str, label: &str) -> Seeded {
         .unwrap()
         .await
         .unwrap();
+    while ycoding_core::ycoding_store::usage_cells::consume(&world().store)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
     let credentials = world().core.credentials.clone();
     let secret = resources::Secret::new(
         parse_json(r#"{"type":"key","key":"synthetic-forecast-key"}"#).unwrap(),

@@ -3,17 +3,9 @@ use crate::{
     dispatch::{Failure, Invocation},
     locations::LocationServices,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Component, Path, PathBuf},
-    sync::Arc,
-};
-use ycoding_core::{
-    session::{list::Query, prompt_cache::sha256},
-    ycoding_schema::{
-        DomainEncode, JsonValue, LosslessString, location, schema::AbsolutePath, session,
-        stringify_json, workspace_id::WorkspaceId,
-    },
+use std::{path::Path, sync::Arc};
+use ycoding_core::ycoding_schema::{
+    LosslessString, location, schema::AbsolutePath, session, workspace_id::WorkspaceId,
 };
 use ycoding_protocol::v5;
 
@@ -125,10 +117,8 @@ fn recorded_session(core: &Core, id: &session::Id) -> Result<session::Info, Fail
 fn recorded_project(core: &Core, id: &LosslessString) -> Result<(), Failure> {
     if !core
         .sessions
-        .project_list()
+        .project_recorded(id)
         .map_err(|_| error(10, "Project inventory unavailable"))?
-        .iter()
-        .any(|project| project.id.as_lossless() == id)
     {
         return Err(error(5, "Recorded Project is unavailable"));
     }
@@ -199,39 +189,10 @@ fn assert_session_placement(
 }
 
 pub fn living(core: &Core, id: &session::Id) -> Result<bool, Failure> {
-    living_log(|after| core.sessions.log(id, after, 512))
-}
-
-fn living_log(
-    mut read: impl FnMut(
-        Option<i64>,
-    )
-        -> Result<ycoding_core::session::log::Page, ycoding_core::ycoding_store::Error>,
-) -> Result<bool, Failure> {
-    let mut after = None;
-    loop {
-        let page = match read(after) {
-            Ok(page) => page,
-            Err(ycoding_core::ycoding_store::Error::Domain {
-                kind: "not_found", ..
-            }) => return Ok(false),
-            Err(_) => return Err(error(10, "Session lifecycle unavailable")),
-        };
-        if page
-            .events
-            .iter()
-            .any(|entry| entry.event.0.event_type.as_str() == Some("session.deleted"))
-        {
-            return Ok(false);
-        }
-        let Some(last) = page.events.last() else {
-            return Ok(true);
-        };
-        if page.events.len() < 512 {
-            return Ok(true);
-        }
-        after = Some(last.seq);
-    }
+    core.sessions
+        .get(id)
+        .map(|row| row.is_some())
+        .map_err(|_| error(10, "Session lifecycle unavailable"))
 }
 
 pub fn session(invocation: &Invocation) -> Result<(session::Info, Arc<LocationServices>), Failure> {
@@ -290,23 +251,7 @@ pub struct Workspace {
 }
 
 fn normalized(directory: &LosslessString) -> Result<LosslessString, Failure> {
-    let scalar = directory
-        .to_utf8()
-        .map_err(|_| error(1, "Invalid recorded directory"))?;
-    let absolute =
-        std::path::absolute(&scalar).map_err(|_| error(1, "Invalid recorded directory"))?;
-    let mut path = PathBuf::new();
-    for part in absolute.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                path.pop();
-            }
-            part => path.push(part.as_os_str()),
-        }
-    }
-    path.to_str()
-        .map(LosslessString::from)
+    ycoding_core::ycoding_store::workspace_view::normalize(directory)
         .ok_or_else(|| error(1, "Invalid recorded directory"))
 }
 
@@ -342,104 +287,41 @@ fn permitted(state: &Path, directory: &LosslessString) -> bool {
     !(parts.len() >= 5 && parts[0] == "var" && parts[1] == "folders" && parts[4] == "T")
 }
 
+fn wire(view: ycoding_core::ycoding_store::workspace_view::View) -> Workspace {
+    Workspace {
+        wire: v5::ConnectorWorkspace {
+            id: convert::text(&convert::readable(&view.id)),
+            project_id: convert::wire(&view.project_id),
+            directory: convert::wire(&view.directory),
+            workspace_id: view.workspace_id.as_ref().map(convert::wire),
+            name: view.name.as_ref().map(convert::wire),
+        },
+        project: view.project_id,
+        directory: view.directory,
+        workspace: view.workspace_id,
+    }
+}
+
+fn materialized(core: &Core) -> Result<(), Failure> {
+    let readiness = core
+        .sessions
+        .workspace_readiness()
+        .map_err(|_| error(10, "Workspace view unavailable"))?;
+    match readiness.reason() {
+        Some(reason) => Err(Failure::Unavailable(reason)),
+        None => Ok(()),
+    }
+}
+
 pub fn inventory(core: &Core, sessions_only: bool) -> Result<Vec<Workspace>, Failure> {
-    let projects = core
+    materialized(core)?;
+    let mut entries = core
         .sessions
-        .project_list()
-        .map_err(|_| error(10, "Project inventory unavailable"))?;
-    let sessions = core
-        .sessions
-        .list(&Query::default())
-        .map_err(|_| error(10, "Session inventory unavailable"))?;
-    let mut candidates = BTreeMap::<
-        (LosslessString, LosslessString, Option<LosslessString>),
-        Option<LosslessString>,
-    >::new();
-    let mut add = |project: &LosslessString,
-                   directory: &LosslessString,
-                   workspace: Option<LosslessString>|
-     -> Result<(), Failure> {
-        let directory = normalized(directory)?;
-        let name = projects
-            .iter()
-            .find(|info| info.id.as_lossless() == project)
-            .and_then(|info| info.name.clone())
-            .or_else(|| {
-                Some(
-                    Path::new(&convert::readable(&directory))
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("")
-                        .into(),
-                )
-            });
-        candidates.insert((project.clone(), directory, workspace), name);
-        Ok(())
-    };
-    if !sessions_only {
-        for project in &projects {
-            if project.id.as_lossless().as_str() != Some("global")
-                && project.worktree.as_str() != Some("/")
-            {
-                add(project.id.as_lossless(), &project.worktree, None)?;
-            }
-            for directory in core
-                .sessions
-                .project_directories(project.id.as_lossless())
-                .map_err(|_| error(10, "Project directories unavailable"))?
-            {
-                add(
-                    project.id.as_lossless(),
-                    directory.directory.as_lossless(),
-                    None,
-                )?;
-            }
-        }
-    }
-    for session in &sessions {
-        if living(core, &session.id)? {
-            add(
-                session.project_id.as_lossless(),
-                session.location.directory.as_lossless(),
-                session
-                    .location
-                    .workspace_id
-                    .as_ref()
-                    .map(|id| id.as_lossless().clone()),
-            )?;
-        }
-    }
-    let mut entries = candidates
+        .workspaces(sessions_only)
+        .map_err(|_| error(10, "Workspace view unavailable"))?
         .into_iter()
-        .filter(|((_, directory, _), _)| permitted(&core.state, directory))
-        .map(|((project, directory, workspace), name)| {
-            let tuple = JsonValue::Array(vec![
-                project.encode(),
-                directory.encode(),
-                workspace
-                    .as_ref()
-                    .map_or(JsonValue::Null, DomainEncode::encode),
-            ]);
-            let key = format!(
-                "wsp_{}",
-                sha256(&format!(
-                    "ycoding.remote.workspace.v1\0{}",
-                    stringify_json(&tuple)
-                ))
-            );
-            Workspace {
-                wire: v5::ConnectorWorkspace {
-                    id: convert::text(&key),
-                    project_id: convert::wire(&project),
-                    directory: convert::wire(&directory),
-                    workspace_id: workspace.as_ref().map(convert::wire),
-                    name: name.as_ref().map(convert::wire),
-                },
-                project,
-                directory,
-                workspace,
-            }
-        })
+        .filter(|view| permitted(&core.state, &view.directory))
+        .map(wire)
         .collect::<Vec<_>>();
     entries.sort_by(|a, b| {
         compare(&a.project, &b.project)
@@ -494,9 +376,12 @@ pub(crate) fn prepare_workspace_usage(
 }
 
 fn workspace_reference(core: &Core, id: &LosslessString) -> Result<Workspace, Failure> {
-    inventory(core, false)?
-        .into_iter()
-        .find(|candidate| convert::domain(&candidate.wire.id).is_ok_and(|key| key == *id))
+    materialized(core)?;
+    core.sessions
+        .workspace(id)
+        .map_err(|_| error(10, "Workspace view unavailable"))?
+        .filter(|view| permitted(&core.state, &view.directory))
+        .map(wire)
         .ok_or_else(|| error(1, "Workspace is unavailable"))
 }
 
@@ -575,87 +460,4 @@ pub async fn list(
             .collect(),
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Failure, living_log};
-    use ycoding_core::{
-        session::{list::Query, store::Service},
-        ycoding_schema::{parse_json, session},
-        ycoding_store::{
-            Error, Metadata, Options, Store,
-            native::{DatabaseKind, catalog},
-            project,
-            session::NewEvent,
-        },
-    };
-
-    #[tokio::test]
-    async fn status_lifecycle_skips_a_session_deleted_between_inventory_and_log_read() {
-        let store = Store::disposable(
-            Options::core(),
-            catalog(DatabaseKind::Core),
-            Metadata::new([24; 16], 1),
-        )
-        .unwrap();
-        store
-            .submit(|tx| {
-                project::ProjectTable::insert(
-                    tx,
-                    &project::Project {
-                        id: "prj_fixture".into(),
-                        worktree: "/fixture".into(),
-                        vcs: None,
-                        name: None,
-                        icon_url: None,
-                        icon_url_override: None,
-                        icon_color: None,
-                        time_created: 1,
-                        time_updated: 1,
-                        time_initialized: None,
-                        sandboxes: vec![],
-                        commands: None,
-                    },
-                )
-            })
-            .unwrap()
-            .await
-            .unwrap();
-        let sessions = Service::new(store.client());
-        for id in ["ses_removed", "ses_retained"] {
-            sessions.create(NewEvent {
-                id: format!("evt_create_{id}").into(),
-                aggregate_id: id.into(),
-                created: 1,
-                type_: "session.created.2".into(),
-                data: parse_json(&format!(r#"{{"sessionID":"{id}","projectID":"prj_fixture","location":{{"directory":"/fixture"}},"title":"Fixture","created":1}}"#)).unwrap(),
-            }).await.unwrap();
-        }
-        let listed = sessions.list(&Query::default()).unwrap();
-        assert_eq!(listed.len(), 2);
-        let mut removed = false;
-        let mut retained = Vec::new();
-        for info in listed {
-            if !removed {
-                sessions
-                    .remove(&session::Id::new("ses_removed").unwrap())
-                    .await
-                    .unwrap();
-                removed = true;
-            }
-            if living_log(|after| sessions.log(&info.id, after, 512)).unwrap() {
-                retained.push(info.id);
-            }
-        }
-        assert_eq!(retained, vec![session::Id::new("ses_retained").unwrap()]);
-        assert!(matches!(
-            living_log(|_| Err(Error::Domain {
-                kind: "storage",
-                message: "fixture failure"
-            })),
-            Err(Failure::Connector { code: 10, .. })
-        ));
-        store.shutdown().unwrap();
-    }
 }

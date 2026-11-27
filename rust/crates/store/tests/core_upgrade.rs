@@ -1,14 +1,15 @@
 mod common;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use ycoding_schema::{JsonValue, LosslessString, parse_json};
 use ycoding_store::{
-    Catalog, KeyPart, Metadata, Options, Store, TableDeclaration, TableSpec, backup,
-    database_format, mcp_events, model_incident,
+    Catalog, KeyPart, Metadata, Options, Store, TableDeclaration, TableSpec,
+    analytics::{BATCH_SIZE, Maintenance, facts},
+    backup, database_format, mcp_events, model_incident,
     native::{self, DatabaseKind},
     project, resources, session,
     session::Document,
@@ -55,6 +56,11 @@ const ADDED_SINCE_USAGE: &[&str] = &[
     "usage_cell_backfill",
     "coordination_group",
     "coordination_member",
+    "usage_fact",
+    "usage_fact_backfill",
+    "consumer_cursor",
+    "workspace_view",
+    "workspace_view_source",
 ];
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -344,7 +350,7 @@ fn sessions() -> Vec<session::Session> {
     rows
 }
 
-fn seed(store: &Store) {
+fn seed_project(store: &Store) {
     store
         .submit(|tx| {
             project::ProjectTable::insert(
@@ -368,6 +374,10 @@ fn seed(store: &Store) {
         .unwrap()
         .wait()
         .unwrap();
+}
+
+fn seed(store: &Store) {
+    seed_project(store);
     for chunk in sessions().chunks(300) {
         let chunk = chunk.to_vec();
         store
@@ -465,10 +475,10 @@ fn strip_origin(path: &Path) {
 }
 
 #[test]
-fn the_current_catalog_registers_seven_new_tables_only_in_core() {
+fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 5);
-    assert_eq!(current.tables().len(), 52);
+    assert_eq!(current.version, 6);
+    assert_eq!(current.tables().len(), 55);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -729,6 +739,124 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
 
 fn open(path: &Path) -> Store {
     Store::open(path, Options::core(), target()).unwrap()
+}
+
+#[test]
+fn v5_usage_fact_backfill_resumes_without_changing_exact_request_totals() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let previous = Catalog::new(
+        5,
+        Box::leak(
+            target()
+                .tables()
+                .iter()
+                .copied()
+                .filter(|table| {
+                    ![
+                        "usage_fact",
+                        "usage_fact_backfill",
+                        "consumer_cursor",
+                        "workspace_view",
+                        "workspace_view_source",
+                    ]
+                    .contains(&table.name)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    );
+    let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
+    seed_project(&store);
+    const REQUESTS: usize = 3 * (BATCH_SIZE + 1);
+    store
+        .submit(|tx| session::SessionTable::insert(tx, &session_row("ses_root", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    for start in (0..REQUESTS).step_by(BATCH_SIZE) {
+        store
+            .submit(move |tx| {
+                for index in start..(start + BATCH_SIZE).min(REQUESTS) {
+                    let mut row = request();
+                    row.id = s(&format!("prq_{index:05}"));
+                    row.request = (index + 1) as i64;
+                    row.cost = match index % 3 {
+                        0 => Some(0.25),
+                        1 => Some(0.0),
+                        _ => None,
+                    };
+                    resources::RequestTable::insert(tx, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    store.shutdown().unwrap();
+
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::BeforeUsageFacts)
+    );
+    let store = open(&path);
+    assert!(facts::backfilling(&store.snapshot().unwrap()).unwrap());
+    assert_eq!(
+        facts::seed_batch(&store.client()).unwrap(),
+        Maintenance::Pending
+    );
+    assert_eq!(
+        facts::seed_batch(&store.client()).unwrap(),
+        Maintenance::Pending
+    );
+    let prefix = facts::page(&store.snapshot().unwrap(), 0, REQUESTS).unwrap();
+    assert_eq!(prefix.len(), BATCH_SIZE);
+    store.shutdown().unwrap();
+
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    let store = open(&path);
+    for _ in 0..16 {
+        if facts::seed_batch(&store.client()).unwrap() == Maintenance::Complete {
+            break;
+        }
+    }
+    let snapshot = store.snapshot().unwrap();
+    assert!(!facts::backfilling(&snapshot).unwrap());
+    let facts = facts::page(&snapshot, 0, REQUESTS + 3).unwrap();
+    assert_eq!(&facts[..BATCH_SIZE], &prefix);
+    assert_eq!(facts.len(), REQUESTS + 2);
+    assert!(
+        facts
+            .iter()
+            .map(|fact| fact.sequence)
+            .eq(1..=(REQUESTS + 2) as i64)
+    );
+    let mut seen = BTreeSet::new();
+    let mut costs = [0; 3];
+    let mut total = 0.0;
+    for fact in facts
+        .iter()
+        .filter(|fact| fact.kind.as_str() == Some(resources::RequestTable::NAME))
+    {
+        assert!(seen.insert(&fact.identity));
+        let row = snapshot
+            .get::<resources::RequestTable>(&fact.identity)
+            .unwrap()
+            .unwrap();
+        match row.cost {
+            Some(0.25) => {
+                costs[0] += 1;
+                total += 0.25;
+            }
+            Some(0.0) => costs[1] += 1,
+            None => costs[2] += 1,
+            other => panic!("unexpected recorded cost: {other:?}"),
+        }
+    }
+    assert_eq!(costs, [BATCH_SIZE + 1; 3]);
+    assert_eq!(total, (BATCH_SIZE + 1) as f64 / 4.0);
+    assert_eq!(seen.len(), REQUESTS);
 }
 
 #[test]
@@ -1014,7 +1142,10 @@ fn the_analytics_predecessor_gains_only_the_incident_and_events_tables() {
     expected.extend(added_since_usage());
     expected.sort();
     assert_eq!(added, expected);
-    assert!(added.iter().all(|name| after[*name].is_empty()));
+    for name in &added {
+        let cursor = *name == "usage_fact_backfill";
+        assert_eq!(after[*name].len(), usize::from(cursor), "{name}");
+    }
     let store = open(&path);
     assert_eq!(store.metadata(), &identity());
     store.shutdown().unwrap();
@@ -1052,7 +1183,7 @@ fn the_head_predecessor_rewrites_four_layouts_and_preserves_every_other_row() {
     expected.sort();
     assert_eq!(added, expected);
     for name in &added {
-        let facts = name.starts_with("usage_analytics_request");
+        let facts = name.starts_with("usage_analytics_request") || *name == "usage_fact_backfill";
         assert_eq!(after[*name].len(), usize::from(facts), "{name}");
     }
 
@@ -1477,7 +1608,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 52);
+    assert_eq!(names.len(), 55);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

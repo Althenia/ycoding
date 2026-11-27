@@ -89,6 +89,7 @@ import {
   subagentSiblingEconomics,
   SubagentFooter,
 } from "./subagent-footer"
+import { SWARM_BOARD_COMMAND, SwarmBoard, SwarmStatusRow, useSwarmAvailable } from "./swarm-board"
 import { SubagentSiblingSwitcher } from "./subagent-sibling-switcher"
 import { SubagentEconomicsSurface } from "./subagent-economics"
 import { SubagentAnswerComposer, SubagentBlockedSurface, SubagentQuestionNotice } from "./subagent-blocked"
@@ -218,6 +219,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const promptRef = usePromptRef()
   const coordination = useCoordinationOptional()
   const projectOwner = createMemo(() => coordination?.contextOf(route.sessionID))
+  const swarmAvailable = useSwarmAvailable(() => route.sessionID)
   const projectNow = useProjectClock()
   const openProjectSession = (sessionID: string) => navigate({ type: "session", sessionID })
   const openProjectSettings = () => {
@@ -1742,6 +1744,15 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       },
     },
     {
+      title: "Open swarm board",
+      id: SWARM_BOARD_COMMAND,
+      group: "Session",
+      enabled: swarmAvailable(),
+      run: () => {
+        dialog.replace(() => <SwarmBoard sessionID={route.sessionID} />)
+      },
+    },
+    {
       title: "Toggle subagent picker",
       id: "session.child.first",
       group: "Session",
@@ -2190,6 +2201,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
           </Switch>
         </Show>
       </box>
+      <SwarmStatusRow sessionID={route.sessionID} />
       <Switch>
         <Match when={btw() && parentID()}>
           {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} autonomy={autonomy()} />}

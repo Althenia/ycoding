@@ -43,6 +43,7 @@ pub struct Prepared {
     pub reports: Vec<provider_request::Report>,
     pub revision: LosslessString,
     pub as_of: ycoding_schema::schema::NonNegativeInt,
+    pub backfilling: bool,
 }
 
 impl Service {
@@ -133,12 +134,20 @@ impl Service {
     }
 
     pub fn refresh_prepared(&self, inputs: &[provider_request::ReportInput]) -> Result<(), Error> {
-        match usage_read::presentation(&self.sessions.client, None, inputs, true) {
-            Ok(_)
-            | Err(Error::Domain {
+        self.dashboard(inputs, true).map(|_| ())
+    }
+
+    pub fn dashboard(
+        &self,
+        inputs: &[provider_request::ReportInput],
+        refresh: bool,
+    ) -> Result<Option<Prepared>, Error> {
+        match usage_read::presentation(&self.sessions.client, None, inputs, refresh) {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Domain {
                 kind: "Usage.PreparedUnavailable",
                 ..
-            }) => Ok(()),
+            }) => Ok(None),
             Err(error) => Err(error),
         }
     }

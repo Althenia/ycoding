@@ -83,15 +83,7 @@ export type IncidentGuidanceQueryInput = RemoteIncidentGuidanceInput & { readonl
 
 type DashboardInput = RemoteUsageDashboardInput
 const dashboardSlots = ["daily", "monthly", "breakdown"] as const
-const dashboardPollMs = 1_000
-const liveDashboardPollMs = 2_000
-
-export function dashboardPollInterval(data: RemoteUsageDashboard): number | false {
-  if (data.status === "preparing" || data.status === "ready" && data.quota.status === "preparing") return dashboardPollMs
-  return data.status === "ready" && data.live.active > 0 ? liveDashboardPollMs : false
-}
-
-export const dashboardSettled = (data: RemoteUsageDashboard) => data.status === "ready" && data.quota.status !== "preparing" && data.live.active === 0
+export const dashboardSettled = (data: RemoteUsageDashboard) => data.status === "ready" && data.quota.status !== "preparing" && data.backfilling !== true
 
 export const dashboardSuperseded = (previous: RemoteUsageDashboard, next: RemoteUsageDashboard) =>
   previous.status === "ready" && next.status === "ready" && next.asOf < previous.asOf
@@ -137,20 +129,16 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     readonly label: string
     readonly unreadable: string
     readonly settled?: (data: T) => boolean
-    readonly poll?: (data: T) => number | false
     readonly superseded?: (previous: T, next: T) => boolean
   }) => {
     const scope = input.scope ?? idleScope
     const queryKey = input.key(scope)
     const settled = input.settled
-    const poll = input.poll
     return queryOptions({
       queryKey,
       enabled: input.scope !== undefined && input.enabled,
       staleTime: settled === undefined ? 60_000 : (query: { readonly state: { readonly data: UsageResult<T> | undefined } }) =>
-        query.state.data?.status === "ready" && !settled(query.state.data.data) ? 0 : 60_000,
-      refetchInterval: poll === undefined ? undefined : (query: { readonly state: { readonly status: string; readonly data: UsageResult<T> | undefined } }) =>
-        query.state.status === "success" && query.state.data?.status === "ready" ? poll(query.state.data.data) : false,
+        query.state.data?.status === "ready" && settled(query.state.data.data) ? Infinity : 0,
       retry: false,
       queryFn: async (): Promise<UsageResult<T>> => {
         const refresh = refreshing.delete(JSON.stringify(queryKey))
@@ -212,8 +200,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     }),
     key: (current) => remoteKeys.usageDashboard(current, dashboard), operation: "usage.dashboard",
     request: (refresh) => ({ input: { ...Object.fromEntries(dashboardSlots.flatMap((slot) => dashboard[slot] === undefined ? [] : [[slot, dashboard[slot]]])), ...(refresh ? { refresh: true } : {}) } }),
-    read: (raw) => readUsageDashboard(raw, dashboard), settled: dashboardSettled,
-    poll: dashboardPollInterval, superseded: dashboardSuperseded,
+    read: (raw) => readUsageDashboard(raw, dashboard), settled: dashboardSettled, superseded: dashboardSuperseded,
     label: "Usage", unreadable: "The device returned unreadable usage data.",
   })
 
@@ -729,7 +716,8 @@ function readUsageDashboard(value: unknown, input: DashboardInput): RemoteUsageD
   }
   const asOf = Reflect.get(value, "asOf")
   const revision = Reflect.get(value, "revision")
-  if (status !== "ready" || !count(asOf) || typeof revision !== "string") return undefined
+  const backfilling: unknown = Reflect.get(value, "backfilling")
+  if (status !== "ready" || !count(asOf) || typeof revision !== "string" || (backfilling !== undefined && typeof backfilling !== "boolean")) return undefined
   const summary = readUsageMetrics(Reflect.get(value, "summary"))
   const quota = readDashboardQuota(Reflect.get(value, "quota"))
   const live = readDashboardLive(Reflect.get(value, "live"))
@@ -746,7 +734,7 @@ function readUsageDashboard(value: unknown, input: DashboardInput): RemoteUsageD
     if (report === undefined) return undefined
     reports[slot] = report
   }
-  return { status, asOf, revision, summary, quota, live, ...reports }
+  return { status, asOf, revision, summary, quota, live, ...reports, ...(backfilling === undefined ? {} : { backfilling }) }
 }
 
 const liveRate = (value: unknown) => value === undefined || typeof value === "number" && Number.isFinite(value) && value >= 0

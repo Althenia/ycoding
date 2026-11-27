@@ -2,7 +2,9 @@ pub(crate) mod artifact_removal;
 mod decimal;
 
 use crate::{
-    Catalog, Error, Metadata, Options, TableDeclaration, TableSpec, backup,
+    Catalog, Error, Metadata, Options, TableDeclaration, TableSpec,
+    analytics::facts,
+    backup,
     catalog::definition,
     digest::Digest,
     engine::index_storage_key,
@@ -34,6 +36,8 @@ pub enum Predecessor {
     BeforeUsageDecimal,
     BeforeNonnegativeUsageCost,
     BeforeArtifactRemoval,
+    BeforeUsageFacts,
+    UsageFacts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +65,11 @@ const ADDED_SINCE_USAGE: &[&str] = &[
     "usage_cell_backfill",
     "coordination_group",
     "coordination_member",
+    "usage_fact",
+    "usage_fact_backfill",
+    "consumer_cursor",
+    "workspace_view",
+    "workspace_view_source",
 ];
 
 type Convert = fn(&[u8]) -> Result<Vec<u8>, Error>;
@@ -117,13 +126,27 @@ fn upgrade_open(
     }
     let mut budget = decimal::Budget::default();
     let decimals = decimal::prepare(&read, predecessor.catalog()?, &mut budget)?;
+    let outcome = if predecessor == Predecessor::UsageFacts
+        || (predecessor == Predecessor::BeforeUsageFacts && decimals.is_some())
+    {
+        Predecessor::BeforeNonnegativeUsageCost
+    } else {
+        predecessor
+    };
     let current = manifest == target.manifest() && decimals.is_none();
     let pruned = Pruned::inspect(path, &metadata, &mut budget)?;
     if current && matches!(&pruned, Pruned::Absent | Pruned::Upgraded { sealed: true }) {
         return Ok(Outcome::Current);
     }
     if !current {
-        backup::preserve(&read, path, predecessor.catalog()?, &metadata, free_bytes)?;
+        backup::preserve(
+            &read,
+            path,
+            &predecessor.backup_path(path),
+            predecessor.catalog()?,
+            &metadata,
+            free_bytes,
+        )?;
     }
     drop(read);
     drop(database);
@@ -137,7 +160,7 @@ fn upgrade_open(
             decimals,
         )?;
     }
-    Ok(Outcome::Upgraded(predecessor))
+    Ok(Outcome::Upgraded(outcome))
 }
 
 #[cfg(target_os = "macos")]
@@ -200,7 +223,6 @@ impl Pruned {
         let file = backup::open_copy(&backup)?;
         let read = file.begin_read()?;
         let manifest = stored_manifest(&read)?;
-        let copy = backup::upgrade_path(&backup);
         let target = native::catalog(DatabaseKind::Core);
         let decimals = if manifest == target.manifest() {
             decimal::prepare(&read, target, budget)?
@@ -211,6 +233,12 @@ impl Pruned {
             if inspect(&read, target)? != *metadata {
                 return Err(Error::Rejected("pre-prune backup identity mismatch"));
             }
+            let latest = backup::catalog_upgrade_path(&backup, target.version);
+            let copy = if latest.try_exists()? {
+                latest
+            } else {
+                backup::upgrade_path(&backup)
+            };
             let original = match backup::open_copy(&copy) {
                 Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
                     if sealed == Some(true) {
@@ -245,6 +273,7 @@ impl Pruned {
         if inspect(&read, predecessor.catalog()?)? != *metadata {
             return Err(Error::Rejected("pre-prune backup identity mismatch"));
         }
+        let copy = predecessor.backup_path(&backup);
         if copy.try_exists()? {
             backup::proven(&read, &copy, predecessor.catalog()?, metadata)?;
         }
@@ -276,6 +305,7 @@ impl Pruned {
                     backup::preserve(
                         &file.begin_read()?,
                         &backup,
+                        &predecessor.backup_path(&backup),
                         predecessor.catalog()?,
                         metadata,
                         free_bytes,
@@ -295,13 +325,27 @@ impl Pruned {
 }
 
 impl Predecessor {
+    fn backup_path(self, database: &Path) -> std::path::PathBuf {
+        if self == Self::BeforeUsageFacts {
+            return backup::catalog_upgrade_path(
+                database,
+                native::catalog(DatabaseKind::Core).version,
+            );
+        }
+        backup::upgrade_path(database)
+    }
+
     fn identify(manifest: &[u8]) -> Result<Self, Error> {
         Self::pinned(manifest).ok_or(Error::Incompatible("unknown store catalog"))
     }
 
     fn pinned(manifest: &[u8]) -> Option<Self> {
-        if manifest == native::catalog(DatabaseKind::Core).manifest() {
-            return Some(Self::BeforeNonnegativeUsageCost);
+        let target = native::catalog(DatabaseKind::Core);
+        if manifest == target.manifest() {
+            return Some(Self::UsageFacts);
+        }
+        if manifest == Catalog::new(5, legacy_analytics_tables()).manifest() {
+            return Some(Self::BeforeUsageFacts);
         }
         if manifest == Catalog::new(4, with_artifacts()).manifest() {
             return Some(Self::BeforeUsageDecimal);
@@ -323,6 +367,9 @@ impl Predecessor {
     }
 
     fn catalog(self) -> Result<Catalog, Error> {
+        if self == Self::UsageFacts {
+            return Ok(native::catalog(DatabaseKind::Core));
+        }
         static BEFORE_ANALYTICS_TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
         static BEFORE_INCIDENTS_TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
         static BEFORE_MCP_EVENTS_TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
@@ -355,17 +402,20 @@ impl Predecessor {
             Self::BeforeSessionOrigin => (&BEFORE_SESSION_ORIGIN_TABLES, &[] as &[&str], 2),
             Self::BeforeSessionScope => (&BEFORE_SESSION_SCOPE_TABLES, &[] as &[&str], 3),
             Self::BeforeUsageDecimal => (&BEFORE_USAGE_DECIMAL_TABLES, &[] as &[&str], 4),
-            Self::BeforeNonnegativeUsageCost => {
+            Self::BeforeUsageFacts | Self::BeforeNonnegativeUsageCost => {
                 (&BEFORE_NONNEGATIVE_USAGE_COST_TABLES, &[] as &[&str], 5)
             }
             Self::BeforeArtifactRemoval => (&BEFORE_ARTIFACT_REMOVAL_TABLES, &[] as &[&str], 5),
+            Self::UsageFacts => unreachable!(),
         };
-        let artifacts = self != Self::BeforeNonnegativeUsageCost;
+        let artifacts = !matches!(
+            self,
+            Self::BeforeNonnegativeUsageCost | Self::BeforeUsageFacts
+        );
         let catalog = Catalog::new(
             version,
             tables.get_or_init(|| {
-                native::catalog(DatabaseKind::Core)
-                    .tables()
+                legacy_analytics_tables()
                     .iter()
                     .copied()
                     .chain(
@@ -384,7 +434,12 @@ impl Predecessor {
                     .collect()
             }),
         );
-        if Self::pinned(&catalog.manifest()) != Some(self) {
+        let expected = if self == Self::BeforeNonnegativeUsageCost {
+            Self::BeforeUsageFacts
+        } else {
+            self
+        };
+        if Self::pinned(&catalog.manifest()) != Some(expected) {
             return Err(Error::Incompatible(
                 "predecessor catalog no longer matches its pinned manifest",
             ));
@@ -397,7 +452,9 @@ impl Predecessor {
             (
                 Self::BeforeUsageDecimal
                 | Self::BeforeNonnegativeUsageCost
-                | Self::BeforeArtifactRemoval,
+                | Self::BeforeArtifactRemoval
+                | Self::BeforeUsageFacts
+                | Self::UsageFacts,
                 _,
             ) => None,
             (Self::BeforeAnalytics, "session") => Some(session),
@@ -417,6 +474,8 @@ impl Predecessor {
                 | Self::BeforeUsageDecimal
                 | Self::BeforeNonnegativeUsageCost
                 | Self::BeforeArtifactRemoval
+                | Self::BeforeUsageFacts
+                | Self::UsageFacts
         )
     }
 }
@@ -424,11 +483,31 @@ impl Predecessor {
 fn with_artifacts() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
-        native::catalog(DatabaseKind::Core)
-            .tables()
+        legacy_analytics_tables()
             .iter()
             .chain(artifact_removal::TABLES)
             .copied()
+            .collect()
+    })
+}
+
+fn legacy_analytics_tables() -> &'static [TableDeclaration] {
+    static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        native::catalog(DatabaseKind::Core)
+            .tables()
+            .iter()
+            .copied()
+            .filter(|table| {
+                ![
+                    facts::FactTable::NAME,
+                    facts::BackfillTable::NAME,
+                    facts::CursorTable::NAME,
+                    crate::workspace_view::ViewTable::NAME,
+                    crate::workspace_view::SourceTable::NAME,
+                ]
+                .contains(&table.name)
+            })
             .collect()
     })
 }
@@ -463,6 +542,14 @@ fn migrate(
     }
     if let Some(decimals) = decimals {
         decimals.apply(&write)?;
+    }
+    if !previous.contains(facts::BackfillTable::NAME) {
+        write
+            .open_table(definition(facts::BackfillTable::NAME))?
+            .insert(
+                [].as_slice(),
+                facts::BackfillTable::encode(&facts::Backfill::default())?.as_slice(),
+            )?;
     }
     {
         let mut metadata = write.open_table(definition("storage_metadata"))?;
@@ -747,6 +834,14 @@ fn migrated_rows(
         let table = upgraded.open_table(definition(name))?;
         let mut rows = table.iter()?;
         if !previous.contains(&name) {
+            if name == facts::BackfillTable::NAME {
+                let (key, value) = rows.next().transpose()?.ok_or_else(mismatch)?;
+                if !key.value().is_empty()
+                    || value.value() != facts::BackfillTable::encode(&facts::Backfill::default())?
+                {
+                    return Err(mismatch());
+                }
+            }
             if rows.next().is_some() {
                 return Err(mismatch());
             }
@@ -1222,7 +1317,8 @@ mod mcp_events_tests {
             .collect::<Vec<_>>();
         assert_eq!(after.len(), before.len() + added.len() - removed.len());
         for name in added {
-            assert!(after[name].is_empty(), "{name}");
+            let cursor = name == "usage_fact_backfill";
+            assert_eq!(after[name].len(), usize::from(cursor), "{name}");
         }
         let store = Store::open(&path, Options::core(), target()).unwrap();
         assert_eq!(store.metadata(), &identity());

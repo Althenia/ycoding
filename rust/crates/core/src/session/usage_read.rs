@@ -64,6 +64,54 @@ impl Service {
     }
 }
 
+pub fn prepared_or_reason<T>(
+    sessions: &Service,
+    read: impl FnOnce() -> Result<T, Error>,
+) -> Result<Result<T, String>, Error> {
+    match read() {
+        Ok(value) => Ok(Ok(value)),
+        Err(Error::Domain {
+            kind: "Usage.PreparedUnavailable",
+            ..
+        }) => Ok(Err(sessions.usage_unavailable_reason())),
+        Err(error) => Err(error),
+    }
+}
+
+impl Service {
+    pub fn usage_unavailable_reason(&self) -> String {
+        let reason = (|| -> Result<String, Error> {
+            let snapshot = self.client.snapshot()?;
+            if analytics::facts::backfilling(&snapshot)? {
+                return Ok("Usage history is still being added to the change log".into());
+            }
+            let position = ycoding_store::usage_cells::position(&snapshot)?;
+            if position.behind() > 0 {
+                return Ok(format!(
+                    "Usage consumer is {} changes behind the change log",
+                    position.behind()
+                ));
+            }
+            if !ycoding_store::usage_cells::ready(&snapshot)? {
+                return Ok("Usage cells for older records are still being built".into());
+            }
+            Ok(
+                match self
+                    .client
+                    .analytics()
+                    .map_err(analytics_error)?
+                    .prepared_revision()
+                {
+                    Ok(Some(_)) => "This Usage report is queued for preparation".into(),
+                    Ok(None) => "Usage has not been published yet".into(),
+                    Err(_) => "Usage preparation failed and is retrying".into(),
+                },
+            )
+        })();
+        reason.unwrap_or_else(|_| "Usage store is unavailable".into())
+    }
+}
+
 pub(crate) fn analytics_error(error: analytics::Error) -> Error {
     match error {
         analytics::Error::Unavailable => unavailable(),
@@ -500,36 +548,6 @@ pub(crate) fn prepared(
     presentation(client, id, inputs, false)
 }
 
-pub fn await_prepared<T>(
-    sessions: &Service,
-    mut read: impl FnMut() -> Result<T, Error>,
-) -> Result<T, Error> {
-    let pending = |error: &Error| {
-        matches!(
-            error,
-            Error::Domain {
-                kind: "Usage.PreparedUnavailable",
-                ..
-            }
-        )
-    };
-    match read() {
-        Err(error) if pending(&error) => {}
-        result => return result,
-    }
-    let handle = sessions.client.analytics().map_err(analytics_error)?;
-    handle
-        .await_presentation(
-            std::time::Instant::now() + analytics::REPORT_DEADLINE,
-            || match read() {
-                Ok(value) => Ok(Some(value)),
-                Err(error) if pending(&error) => Ok(None),
-                Err(error) => Err(error),
-            },
-        )?
-        .ok_or_else(unavailable)
-}
-
 pub(crate) fn presentation(
     client: &ycoding_store::Client,
     id: Option<&session::Id>,
@@ -599,6 +617,7 @@ pub(crate) fn presentation(
             .collect::<Result<_, _>>()?,
         revision: summary.revision.clone(),
         as_of,
+        backfilling: analytics::facts::backfilling(&client.snapshot()?)?,
     })
 }
 
@@ -681,7 +700,7 @@ fn cached(
     let id = id.cloned();
     let inputs = input.cloned().into_iter().collect::<Vec<_>>();
     handle
-        .presentation(key, refresh, move || {
+        .request_presentation(key, refresh, move || {
             prepare_presentation(&client, id.as_ref(), &inputs)
         })
         .map_err(analytics_error)
