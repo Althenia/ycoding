@@ -220,8 +220,17 @@ export async function listScopedRecentSessions(input: {
     limit,
     order: "desc" as const,
   }
-  const accept = (session: SessionInfo) =>
-    !session.parentID && !isBackgroundSession(session) && matchesRecentSessionScope(input.scope, session, input.cache)
+  const matchesByDirectory = new Map<string, boolean>()
+  const accept = (session: SessionInfo) => {
+    if (session.parentID || isBackgroundSession(session)) return false
+    if (input.scope.kind !== "git") return matchesRecentSessionScope(input.scope, session, input.cache)
+    const directory = session.location.directory
+    const cached = matchesByDirectory.get(directory)
+    if (cached !== undefined) return cached
+    const matches = matchesRecentSessionScope(input.scope, session, input.cache)
+    matchesByDirectory.set(directory, matches)
+    return matches
+  }
 
   if (input.scope.kind === "directory") {
     const page = await input.list({ ...base, directory: input.scope.directory }, { signal: input.signal })

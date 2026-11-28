@@ -3,6 +3,7 @@ import { QueryClient, QueryObserver } from "@tanstack/solid-query"
 import type { YCodingEvent } from "@ycoding-ai/client"
 import { createEventRefresh } from "../src/event-refresh"
 import { connectNative } from "../src/native-client"
+import { createEventStream, createFetch } from "../../tui/test/fixture/tui-client"
 
 const data = { sessionID: "ses_synthetic", assistantMessageID: "msg_synthetic", ordinal: 0, delta: "fragment" }
 const text: YCodingEvent = { id: "evt_text", created: 1, type: "session.text.delta", data }
@@ -45,6 +46,21 @@ test("stream bursts update the observed transcript once without reading captured
     expect(result()).toBe("updated")
     expect(owned.calls).toEqual(["messages:ses_synthetic"])
     expect(owned.received()).toBe(50)
+  } finally { owned.close() }
+})
+
+test("Project changes invalidate the matching Board while its view is closed", async () => {
+  const owned = fixture()
+  const key = ["swarm-board", 1, 1, "cgrp_synthetic", "ses_master"]
+  const other = ["swarm-board", 1, 1, "cgrp_other", "ses_other"]
+  try {
+    owned.queries.setQueryData(key, "ready")
+    owned.queries.setQueryData(other, "ready")
+    owned.emit({ id: "evt_project", created: 1, type: "coordination.updated", data: { groupID: "cgrp_synthetic", sessionID: "ses_master", revision: 1 } })
+    await owned.flush()
+    expect(owned.queries.getQueryState(key)?.isInvalidated).toBe(true)
+    expect(owned.queries.getQueryState(other)?.isInvalidated).toBe(false)
+    expect(owned.queries.getQueryData<string>(key)).toBe("ready")
   } finally { owned.close() }
 })
 
@@ -207,39 +223,30 @@ test("file capture and execution settlement refresh affected state without readi
 async function streamFixture() {
   const owned = fixture()
   const abort = new AbortController()
-  const encoder = new TextEncoder()
   const received = new Map<string, () => void>()
   const routes: string[] = []
-  let stream: ReadableStreamDefaultController<Uint8Array> | undefined
-  let aborted = false
-  const native = await connectNative({ url: "http://synthetic.invalid" }, { signal: abort.signal, onEvent: (event) => { owned.emit(event); received.get(event.id)?.() }, fetch: Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = new Request(input, init)
-    const route = new URL(request.url).pathname
+  const stream = createEventStream({ sourceEpoch: "synthetic" })
+  const transport = createFetch(async (url) => {
+    const route = url.pathname
     if (route === "/api/health") return Response.json({ healthy: true, version: "synthetic", pid: 101, sourceEpoch: "synthetic" })
-    if (route === "/api/event") return new Response(new ReadableStream<Uint8Array>({ start(controller) {
-      stream = controller
-      controller.enqueue(encoder.encode('data: {"type":"server.connected","properties":{}}\n\n'))
-      request.signal.addEventListener("abort", () => { aborted = true; controller.close() }, { once: true })
-    } }), { headers: { "content-type": "text/event-stream" } })
+    if (route === "/api/event") return undefined
     routes.push(route)
-    if (route === `/api/session/${data.sessionID}/message`) return Response.json({ data: [{ id: "msg_user", sessionID: data.sessionID, type: "user", text: "SSE refreshed", files: [], agents: [], time: { created: 1 } }] })
+    if (route === `/api/session/${data.sessionID}/message`) return Response.json({ data: [{ id: "msg_user", type: "user", text: "Event refreshed", time: { created: 1 } }], cursor: {} })
     if (route === "/api/session/ses_root/review") return Response.json({ data: [] })
     throw new Error(`Unexpected synthetic request: ${route}`)
-  }, { preconnect: () => {} }) })
-  return { ...owned, native, routes, aborted: () => aborted, send(events: readonly YCodingEvent[]) {
+  }, stream)
+  const native = await connectNative({ url: "http://synthetic.invalid" }, { signal: abort.signal, onEvent: (event) => { owned.emit(event); received.get(event.id)?.() }, fetch: transport.fetch, socket: transport.fetch.socket })
+  return { ...owned, native, routes, aborted: () => stream.subscriptions() === 0, send(events: readonly YCodingEvent[]) {
     const last = events.at(-1)
-    if (!last || !stream) throw new Error("Synthetic SSE stream is not ready")
+    if (!last) throw new Error("Synthetic event stream is not ready")
     const delivered = Promise.withResolvers<void>()
     received.set(last.id, delivered.resolve)
-    const bytes = encoder.encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""))
-    const middle = Math.floor(bytes.length / 2)
-    stream.enqueue(bytes.slice(0, middle))
-    stream.enqueue(bytes.slice(middle))
+    for (const event of events) stream.emit(event)
     return delivered.promise.finally(() => received.delete(last.id))
   }, async close() { owned.close(); abort.abort(); await native.close() } }
 }
 
-test("decoded synthetic SSE fragments coalesce into one canonical transcript request", async () => {
+test("decoded synthetic event fragments coalesce into one canonical transcript request", async () => {
   const owned = await streamFixture()
   try {
     const result = owned.watch("messages", data.sessionID, [1, 1], async () => (await owned.native.api.message.list({ sessionID: data.sessionID })).find((message) => message.type === "user")?.text ?? "missing")
@@ -248,13 +255,13 @@ test("decoded synthetic SSE fragments coalesce into one canonical transcript req
     await owned.send(Array.from({ length: 50 }, (_, index) => ({ ...(index % 2 ? text : reasoning), id: `evt_fragment_${index}`, data: { ...data, delta: "synthetic UTF-8 · λ" } })))
     await owned.flush()
     expect(owned.received() - baseline).toBe(50)
-    expect(result()).toBe("SSE refreshed")
+    expect(result()).toBe("Event refreshed")
     expect(owned.calls).toEqual(["messages:ses_synthetic"])
     expect(owned.routes).toEqual(["/api/session/ses_synthetic/message"])
   } finally { await owned.close() }
 })
 
-test("decoded child review SSE refreshes the parent inbox without reading its transcript or captured files", async () => {
+test("decoded child review events refresh the parent inbox without reading its transcript or captured files", async () => {
   const owned = await streamFixture()
   try {
     const inbox = owned.watch("requests", "ses_root", [1, 1], async () => JSON.stringify(await owned.native.api.review.list({ sessionID: "ses_root" })))
@@ -268,7 +275,7 @@ test("decoded child review SSE refreshes the parent inbox without reading its tr
   } finally { await owned.close() }
 })
 
-test("disposed query ownership ignores subsequent decoded SSE and native close aborts the stream", async () => {
+test("disposed query ownership ignores subsequent decoded events and native close aborts the stream", async () => {
   const owned = await streamFixture()
   try {
     owned.watch("messages")

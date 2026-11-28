@@ -43,7 +43,7 @@ import { InteractionControl, InteractionPreview } from "../../../apps/web/src/re
 import { McpApp } from "../../../apps/web/src/remote/ui/mcp-app"
 import { McpAppResult, type OpenMcpApp } from "../../../apps/web/src/remote/ui/mcp-app-result"
 import { SwarmBoard, swarmBoardView } from "../../../apps/web/src/remote/ui/swarm-board"
-import { applySwarmEvent, boardUpdateGroup, emptySwarmLedger, swarmExecution } from "../../../apps/web/src/remote/coordination"
+import { applySwarmEvent, emptySwarmLedger, swarmExecution } from "../../../apps/web/src/remote/coordination"
 import { SwarmPane } from "../../../apps/web/src/remote/ui/swarm-pane"
 import { teamSwarmMembers } from "../../../apps/web/src/remote/ui/team-model"
 import { railGroupPartitions } from "./form-rules"
@@ -334,13 +334,8 @@ function TeamView(props: { readonly viewRef: (view: HTMLDivElement) => void; rea
       queryKey: ["swarm-board", ...scope(), selected?.id, selected?.master.sessionID] as const,
       queryFn: () => selected && revision !== undefined ? api.swarmBoard({ groupID: selected.id, masterSessionID: selected.master.sessionID, revision }) : Promise.reject(new Error("Choose the current Project.")),
       enabled: reading() && !!selected && revision !== undefined,
-      refetchOnMount: "always" as const,
     }
   })
-  onCleanup(api.onEvent(event => {
-    const selected = project()
-    if (selected && reading() && boardUpdateGroup(event, selected.master.sessionID) === selected.id) board.refetch()
-  }))
   const swarmStatus = () => !reading() || projects.result().isError || (project() && board.result().isError) ? "unavailable" : !projectData() || (project() && !board.result().data) ? "loading" : undefined
   const swarm = createMemo(() => {
     if (swarmStatus()) return undefined
@@ -404,9 +399,6 @@ function DesktopSwarmBoard(props: { readonly groupID: string; readonly masterSes
       enabled: reading() && revision !== undefined && open(),
     }
   })
-  onCleanup(api.onEvent((event) => {
-    if (open() && reading() && boardUpdateGroup(event, props.masterSessionID) === props.groupID) board.refetch()
-  }))
   return <details class="st-section" aria-label="Swarm Board" onToggle={(event) => setOpen(event.currentTarget.open)}><summary>Swarm Board</summary>
     <Show when={open()}>
       <Show when={board.result().isPending}><p role="status">Reading Swarm Board…</p></Show>

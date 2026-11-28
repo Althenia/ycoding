@@ -586,42 +586,52 @@ function createCoordination() {
   let scheduled: ReturnType<typeof setTimeout> | undefined
   let projectRefresh: Promise<boolean> | undefined
   let boardGeneration = 0
-  const attemptedBoards = new Set<string>()
+  const attemptedBoards = new Map<string, string>()
+  const boardRequests = new Map<string, number>()
   const creations = new Map<string, { sessionID?: string; submitted?: boolean }>()
+
+  function loadBoard(detail: CoordinationInfo) {
+    const token = boardGeneration
+    const version = (boardRequests.get(detail.id) ?? 0) + 1
+    boardRequests.set(detail.id, version)
+    if (attemptedBoards.get(detail.id) !== detail.master.sessionID) {
+      attemptedBoards.set(detail.id, detail.master.sessionID)
+      setBoardStatus((current) => ({ ...current, [detail.id]: "loading" }))
+    }
+    const current = () => !disposed && token === boardGeneration && boardRequests.get(detail.id) === version && records.get(detail.id)?.master.sessionID === detail.master.sessionID
+    void client.api.coordination.board({ groupID: detail.id }).then((board) => {
+      if (!current()) return
+      if (board.groupID !== detail.id || !board.nodes.some((node) => node.role === "master" && node.sessionID === detail.master.sessionID)) {
+        setBoardStatus((value) => ({ ...value, [detail.id]: "unavailable" }))
+        return
+      }
+      setSwarm((value) => seedSwarmBoard(value, board))
+      setBoardStatus((value) => ({ ...value, [detail.id]: "ready" }))
+    }).catch(() => {
+      if (current()) setBoardStatus((value) => ({ ...value, [detail.id]: "unavailable" }))
+    })
+  }
 
   async function loadProjects() {
     const token = ++generation
     try {
-      const [list, settings] = await Promise.all([
-        client.api.coordination.list(),
-        Promise.resolve()
-          .then(() => client.api.coordination.settings())
-          .catch(() => undefined),
-      ])
+      const settings = Promise.resolve()
+        .then(() => client.api.coordination.settings())
+        .catch(() => undefined)
+      const list = await client.api.coordination.list()
       const details = await Promise.all(list.map((summary) => client.api.coordination.get({ groupID: summary.id })))
       if (disposed || token !== generation) return false
       records.clear()
       details.forEach((detail) => records.set(detail.id, detail))
       setProjects(details.map(projectView))
       setSwarm((current) => seedSwarm(current, details))
-      const boardToken = boardGeneration
       for (const detail of details) {
-        if (attemptedBoards.has(detail.id)) continue
-        attemptedBoards.add(detail.id)
-        setBoardStatus((current) => ({ ...current, [detail.id]: "loading" }))
-        void client.api.coordination.board({ groupID: detail.id }).then((board) => {
-          if (disposed || boardToken !== boardGeneration) return
-          if (board.groupID !== detail.id || !board.nodes.some((node) => node.role === "master" && node.sessionID === detail.master.sessionID)) {
-            setBoardStatus((current) => ({ ...current, [detail.id]: "unavailable" }))
-            return
-          }
-          setSwarm((current) => seedSwarmBoard(current, board))
-          setBoardStatus((current) => ({ ...current, [detail.id]: "ready" }))
-        }).catch(() => {
-          if (!disposed && boardToken === boardGeneration) setBoardStatus((current) => ({ ...current, [detail.id]: "unavailable" }))
-        })
+        if (attemptedBoards.get(detail.id) === detail.master.sessionID) continue
+        loadBoard(detail)
       }
-      setGlobalDelegation(settings)
+      void settings.then((value) => {
+        if (!disposed && token === generation) setGlobalDelegation(value)
+      })
       setLoadedAt(Date.now())
       setError(undefined)
       return true
@@ -872,11 +882,20 @@ function createCoordination() {
       if (details.type === "server.connected") {
         boardGeneration += 1
         attemptedBoards.clear()
+        boardRequests.clear()
         setBoardStatus({})
         setSwarm(emptySwarm)
         return void refresh()
       }
       setSwarm((current) => reduceSwarm(current, details))
+      if (details.type === "coordination.group.changed" && attemptedBoards.has(details.data.groupID) && attemptedBoards.get(details.data.groupID) !== details.data.masterSessionID) {
+        boardRequests.set(details.data.groupID, (boardRequests.get(details.data.groupID) ?? 0) + 1)
+        setBoardStatus((current) => ({ ...current, [details.data.groupID]: "loading" }))
+      }
+      if (details.type === "coordination.updated") {
+        const detail = records.get(details.data.groupID)
+        if (detail && (details.data.sessionID === undefined || details.data.sessionID === detail.master.sessionID)) loadBoard(detail)
+      }
       if (rootRefreshEvents.has(details.type)) void refreshRoots()
       if (rootRefreshEvents.has(details.type) || liveStateEvents.some((prefix) => details.type.startsWith(prefix)))
         schedule()

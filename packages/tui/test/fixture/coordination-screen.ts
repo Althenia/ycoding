@@ -10,7 +10,7 @@ export async function mountCoordination(
     height?: number
     backend?: Parameters<typeof backend>[0]
     leadMessages?: readonly unknown[]
-    respond?: (url: URL, request: Request) => Response | undefined
+    respond?: (url: URL, request: Request) => Response | undefined | Promise<Response>
   } = {},
 ) {
   const width = input.width ?? 120

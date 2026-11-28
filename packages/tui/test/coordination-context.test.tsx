@@ -65,7 +65,7 @@ async function mount(
   )
   app.renderer.start()
   await app.waitForFrame((frame) => !frame.includes("loading"))
-  return { app, events, coordination: () => coordination }
+  return { app, events, coordination: () => coordination, waitForSettlement: fetch.waitForSettlement }
 }
 
 async function until(check: () => boolean, label: string, timeout = 5_000) {
@@ -582,6 +582,99 @@ test("member state changes arrive in place from coordination and execution event
     app.renderer.destroy()
   }
 })
+
+test("a pushed Project update refreshes its Board snapshot", async () => {
+  let descendant = false
+  const { app, events, coordination } = await mount(backend(), {
+    respond: (url) => url.pathname === `/api/coordination/${groupID}/board` ? json({ data: {
+      groupID,
+      nodes: [
+        { sessionID: leadID, role: "master", title: "Lead", state: "running" },
+        { sessionID: docsID, parentSessionID: leadID, role: "member", title: "Docs worker", state: "idle" },
+        ...(descendant ? [{ sessionID: "ses_boardchild01", parentSessionID: docsID, role: "subagent", title: "Board child", state: "running" }] : []),
+      ],
+      tasks: [], handoffs: [], reviews: [],
+    } }) : undefined,
+  })
+  try {
+    await until(() => coordination().swarmReadStatus(leadID) === "ready", "initial Board")
+    descendant = true
+    events.emit({ id: "evt_board_updated", created: 2, type: "coordination.updated", data: { groupID, revision: 8 } } as never)
+    await until(() => coordination().swarmOf(leadID)?.some((node) => node.sessionID === "ses_boardchild01") === true, "updated Board")
+    expect(coordination().swarmOf(leadID)).toContainEqual({ sessionID: "ses_boardchild01", parentSessionID: docsID, role: "subagent", title: "Board child", state: "running" })
+  } finally {
+    app.renderer.destroy()
+  }
+}, 15_000)
+
+test("an older Board response cannot overwrite a newer pushed update", async () => {
+  const older = Promise.withResolvers<Response>()
+  const newer = Promise.withResolvers<Response>()
+  let calls = 0
+  const board = (state: "idle" | "running") => json({ data: {
+    groupID,
+    nodes: [
+      { sessionID: leadID, role: "master", title: "Lead", state: "running" },
+      { sessionID: docsID, parentSessionID: leadID, role: "member", title: "Docs worker", state },
+    ],
+    tasks: [], handoffs: [], reviews: [],
+  } })
+  const { app, events, coordination, waitForSettlement } = await mount(backend(), {
+    respond: (url) => url.pathname !== `/api/coordination/${groupID}/board` ? undefined :
+      ++calls === 1 ? board("idle") : calls === 2 ? older.promise : newer.promise,
+  })
+  try {
+    await until(() => coordination().swarmReadStatus(leadID) === "ready", "initial Board")
+    events.emit({ id: "evt_board_older", created: 2, type: "coordination.updated", data: { groupID, revision: 8 } } as never)
+    await until(() => calls === 2, "older Board request")
+    events.emit({ id: "evt_board_newer", created: 3, type: "coordination.updated", data: { groupID, revision: 9 } } as never)
+    await until(() => calls === 3, "newer Board request")
+    newer.resolve(board("running"))
+    await until(() => coordination().swarmOf(leadID)?.find((node) => node.sessionID === docsID)?.state === "running", "newer Board")
+    const settled = waitForSettlement("coordination.board")
+    older.resolve(board("idle"))
+    await settled
+    expect(coordination().swarmOf(leadID)?.find((node) => node.sessionID === docsID)?.state).toBe("running")
+  } finally {
+    older.resolve(board("idle"))
+    newer.resolve(board("running"))
+    app.renderer.destroy()
+  }
+}, 15_000)
+
+test("changing a Project master reads the replacement Board", async () => {
+  const server = backend()
+  let calls = 0
+  const { app, events, coordination } = await mount(server, {
+    respond: (url) => {
+      if (url.pathname !== `/api/coordination/${groupID}/board`) return undefined
+      calls++
+      const master = server.state.projects[0]!.masterSessionID
+      return json({ data: {
+        groupID,
+        nodes: [
+          { sessionID: master, role: "master", title: "Master", state: "running" },
+          { sessionID: master === leadID ? "ses_boardchildold" : "ses_boardchildnew", parentSessionID: master, role: "subagent", title: "Current child", state: "running" },
+        ],
+        tasks: [], handoffs: [], reviews: [],
+      } })
+    },
+  })
+  try {
+    await until(() => coordination().swarmReadStatus(leadID) === "ready", "initial Board")
+    const project = server.state.projects[0]!
+    project.masterSessionID = docsID
+    project.memberSessionIDs = [leadID, apiID, infraID, designID]
+    project.revision++
+    events.emit({ id: "evt_master_changed", created: 2, type: "coordination.group.changed", durable: { aggregateID: groupID, seq: 1, version: 1 }, data: { groupID, revision: project.revision, name: project.name, masterSessionID: docsID, memberSessionIDs: project.memberSessionIDs, settings: project.settings } } as never)
+    await until(() => coordination().projects()?.[0]?.master.sessionID === docsID, "updated Project master")
+    await until(() => calls === 2, "replacement Board")
+    await until(() => coordination().swarmOf(docsID)?.some((node) => node.sessionID === "ses_boardchildnew") === true, "replacement hierarchy")
+    expect(coordination().swarmReadStatus(docsID)).toBe("ready")
+  } finally {
+    app.renderer.destroy()
+  }
+}, 15_000)
 
 test("external notifications gate on master Sessions from the loaded Projects", async () => {
   const everything = await mount(backend())

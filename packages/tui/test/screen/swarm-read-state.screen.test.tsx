@@ -25,9 +25,31 @@ test("a Project board snapshot makes the Swarm status available", async () => {
     } }) : undefined,
   })
   try {
-    await waitForFrame(screen, "SWARM")
+    await waitForFrame(screen, "active ·")
     expect(screen.frame()).not.toContain("Swarm unavailable")
   } finally {
     screen.renderer.destroy()
   }
 }, 15_000)
+
+test("the Project board loads while delegation settings are pending", async () => {
+  const settings = Promise.withResolvers<Response>()
+  const { screen } = await mountCoordination({
+    respond: (url) => url.pathname === "/api/coordination/settings" ? settings.promise :
+      url.pathname === `/api/coordination/${groupID}/board` ? json({ data: {
+        groupID,
+        nodes: [
+          { sessionID: leadID, role: "master", title: "Lead", state: "running" },
+          { sessionID: docsID, parentSessionID: leadID, role: "member", title: "Docs worker", state: "idle" },
+        ],
+        tasks: [], handoffs: [], reviews: [],
+      } }) : undefined,
+  })
+  try {
+    await waitForFrame(screen, "active ·")
+    expect(screen.frame()).not.toContain("Swarm unavailable")
+  } finally {
+    settings.resolve(json({ data: { enabled: true, categories: [] } }))
+    await screen.dispose()
+  }
+}, 30_000)

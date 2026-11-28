@@ -2,6 +2,7 @@ import { lifecycleEventType } from "@ycoding-ai/client/lifecycle"
 import type { QueryClient } from "@tanstack/solid-query"
 import type { YCodingEvent } from "@ycoding-ai/client"
 import type { DesktopAPI } from "./contract"
+import { boardUpdateGroup } from "../../../apps/web/src/remote/coordination"
 
 export function eventSessionID(event: YCodingEvent) {
   const data: unknown = "data" in event ? event.data : undefined
@@ -64,6 +65,12 @@ export function createEventRefresh(input: {
     if (!alive || input.accept?.(event) === false) return
     input.event(event)
     const type: string = event.type
+    if (type === "coordination.updated") {
+      for (const query of input.queries.getQueryCache().findAll({ queryKey: ["swarm-board", ...input.scope()] })) {
+        const [, , , groupID, masterSessionID] = query.queryKey
+        if (typeof masterSessionID === "string" && boardUpdateGroup(event, masterSessionID) === groupID) refresh(query.queryKey)
+      }
+    }
     const fragment = /\.(delta|progress)$/.test(type)
     const terminal = type === "session.idle" || /^session\.execution\.(succeeded|failed|interrupted)$/.test(type)
     if (type === "session.task.updated" || type.startsWith("session.shell.") || type.startsWith("shell.")) refresh(["activity", ...input.scope()])

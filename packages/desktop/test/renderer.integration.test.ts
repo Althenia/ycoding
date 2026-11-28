@@ -278,10 +278,14 @@ async function wait(page: Page, expression: string) {
     throw new Error(`${String(cause)}\n${JSON.stringify(state)}\n${JSON.stringify(owned?.calls.slice(-12).map(call => [call.method, call.route]))}`, { cause })
   }
 }
-async function open(ready = `document.querySelector('#turn-msg_response')`) {
+async function open(ready = `document.querySelector('#turn-msg_response')`, reference = false) {
   if (!browser) throw new Error("Desktop browser fixture is not ready")
   const page = await browser.openPage()
   await page.injectOnNewDocument(inject)
+  if (reference) {
+    await page.setViewport(1440, 900)
+    await page.injectOnNewDocument(`if (location.origin === ${JSON.stringify(origin)} && !sessionStorage.getItem('ycoding.fixture.reference')) { localStorage.setItem('ycoding.desktop.theme', 'dark'); localStorage.setItem('ycoding.desktop.animations', 'false'); sessionStorage.setItem('ycoding.fixture.reference', 'true'); }`)
+  }
   try {
     await page.navigate(`${origin}/#/sessions/ses_test`)
     await wait(page, `document.querySelector('.rl-session-row-title') && (${ready}) && document.fonts.status === 'loaded'`)
@@ -358,11 +362,8 @@ test("defer toggles independently and YOLO requires explicit risk consent", asyn
 }, 30_000)
 
 async function openReference(ready = `document.querySelector('#turn-msg_response')`) {
-  const page = await open(ready)
+  const page = await open(ready, true)
   try {
-    await page.setViewport(1440, 900)
-    await page.evaluate(`(() => { localStorage.setItem('ycoding.desktop.theme', 'dark'); localStorage.setItem('ycoding.desktop.animations', 'false'); location.reload(); })()`)
-    await wait(page, `(${ready}) && document.fonts.status === 'loaded'`)
     if (captureScene) {
       await page.evaluate(`(() => { if (document.querySelector('.rl-companion')) document.querySelector('.rl-companion-toggle').click(); })()`)
       await wait(page, `!document.querySelector('.rl-companion')`)
@@ -370,6 +371,15 @@ async function openReference(ready = `document.querySelector('#turn-msg_response
     return page
   } catch (cause) { await page.close(); throw cause }
 }
+
+test("reference setup initializes the Session once with the requested appearance", async () => {
+  prepareImplementedSurface()
+  const page = await openReference()
+  try {
+    expect(await page.evaluate(`[localStorage.getItem('ycoding.desktop.theme'), localStorage.getItem('ycoding.desktop.animations')]`, decodeArray(decodeString))).toEqual(["dark", "false"])
+    expect(owned!.calls.filter(call => call.route === "/api/session/ses_test/snapshot")).toHaveLength(1)
+  } finally { await page.close() }
+}, 30_000)
 
 test("Stitch reference geometry preserves the rail, transcript, dock and inspector hierarchy", async () => {
   referenceScene = true
@@ -2640,6 +2650,35 @@ test("Desktop Team reports an unavailable Project Board", async () => {
     await clickText(page, ".rl-top button", "Team")
     await wait(page, `document.querySelector('[data-team-view]')?.textContent.includes('Swarm Board unavailable')`)
     expect(await page.evaluate(`!!document.querySelector('[data-team-view] .swarm-pane')`, decodeBoolean)).toBe(false)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop Team reuses its ready Board and refreshes changes received while closed", async () => {
+  prepareImplementedSurface()
+  let title = "Initial member"
+  sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}/board` ? { data: {
+    groupID: sceneGroup.id,
+    nodes: [
+      { sessionID: "ses_test", role: "master", title: "Master", state: "running" },
+      { sessionID: "ses_other", parentSessionID: "ses_test", role: "member", title, state: "idle" },
+    ],
+    tasks: [], handoffs: [], reviews: [],
+  } } : undefined
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')?.textContent.includes('Initial member')`)
+    expect(owned!.calls.filter(call => call.route.endsWith("/board"))).toHaveLength(1)
+    await clickText(page, ".rl-top button", "Conversation")
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')?.textContent.includes('Initial member')`)
+    expect(owned!.calls.filter(call => call.route.endsWith("/board"))).toHaveLength(1)
+    await clickText(page, ".rl-top button", "Conversation")
+    title = "Updated member"
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'coordination.updated', data: { groupID: '${sceneGroup.id}', sessionID: 'ses_test', revision: 2 } })`)
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')?.textContent.includes('Updated member')`)
+    expect(owned!.calls.filter(call => call.route.endsWith("/board"))).toHaveLength(2)
   } finally { await page.close() }
 }, 30_000)
 
