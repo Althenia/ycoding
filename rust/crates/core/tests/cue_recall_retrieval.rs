@@ -303,7 +303,8 @@ fn a_rebuilt_index_directory_returns_the_same_results() {
 }
 
 #[test]
-fn corrupt_index_files_are_discarded_and_rebuilt_from_source() {
+fn corrupt_index_files_are_left_in_place_and_results_come_from_a_volatile_index_built_from_source()
+{
     let scratch = Scratch::new("corrupt");
     let index = scratch.0.join("index");
     let docs = corpus();
@@ -311,9 +312,10 @@ fn corrupt_index_files_are_discarded_and_rebuilt_from_source() {
     sync(&first, &docs);
     drop(first);
     fs::write(index.join("meta.json"), b"{broken").unwrap();
-    let second = Retriever::open(Some(index), None, open_calibration());
-    assert_eq!(sync(&second, &docs), (Publication::Committed, 4));
+    let second = Retriever::open(Some(index.clone()), None, open_calibration());
+    assert_eq!(sync(&second, &docs), (Publication::Volatile, 4));
     assert_eq!(ids(&second, &query("locking"))[0], "sync/leases");
+    assert_eq!(fs::read(index.join("meta.json")).unwrap(), b"{broken");
 }
 
 #[test]
