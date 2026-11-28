@@ -2,7 +2,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use yaml_rust2::{
     Yaml, YamlLoader,
-    parser::{Event, Parser},
+    parser::{Event, Parser, Tag},
     scanner::TScalarStyle,
 };
 
@@ -78,6 +78,54 @@ pub enum YamlFailure {
     NotMapping,
     TooLarge,
 }
+fn loader_key(value: &str, style: TScalarStyle, tag: Option<&Tag>) -> Yaml {
+    if style != TScalarStyle::Plain {
+        return Yaml::String(value.to_owned());
+    }
+    let Some(tag) = tag else {
+        return Yaml::from_str(value);
+    };
+    if tag.handle != "tag:yaml.org,2002:" {
+        return Yaml::String(value.to_owned());
+    }
+    match tag.suffix.as_str() {
+        "bool" => match value {
+            "true" | "True" | "TRUE" => Yaml::Boolean(true),
+            "false" | "False" | "FALSE" => Yaml::Boolean(false),
+            _ => Yaml::BadValue,
+        },
+        "int" => value.parse().map_or(Yaml::BadValue, Yaml::Integer),
+        "float" => {
+            let finite =
+                value.bytes().any(|byte| byte.is_ascii_digit()) && value.parse::<f64>().is_ok();
+            let special = matches!(
+                value,
+                ".inf"
+                    | ".Inf"
+                    | ".INF"
+                    | "+.inf"
+                    | "+.Inf"
+                    | "+.INF"
+                    | "-.inf"
+                    | "-.Inf"
+                    | "-.INF"
+                    | ".nan"
+                    | ".NaN"
+                    | ".NAN"
+            );
+            if finite || special {
+                Yaml::Real(value.to_owned())
+            } else {
+                Yaml::BadValue
+            }
+        }
+        "null" => match value {
+            "~" | "null" => Yaml::Null,
+            _ => Yaml::BadValue,
+        },
+        _ => Yaml::String(value.to_owned()),
+    }
+}
 pub fn mapping(block: &str) -> Result<Yaml, YamlFailure> {
     let mut parser = Parser::new_from_str(block);
     let mut null_scalars = Vec::new();
@@ -101,14 +149,8 @@ pub fn mapping(block: &str) -> Result<Yaml, YamlFailure> {
                 if let Some(Some((expecting_key, keys))) = frames.last_mut() {
                     let key = if core_null {
                         Yaml::Null
-                    } else if style != TScalarStyle::Plain
-                        || tag.as_ref().is_some_and(|tag| {
-                            tag.handle == "tag:yaml.org,2002:" && tag.suffix == "str"
-                        })
-                    {
-                        Yaml::String(value.to_string())
                     } else {
-                        Yaml::from_str(&value)
+                        loader_key(&value, style, tag.as_ref())
                     };
                     if *expecting_key && !keys.insert(key) {
                         return Err(YamlFailure::Duplicate {

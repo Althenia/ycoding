@@ -212,7 +212,7 @@ When a mutation commits and a later ordinary filesystem or derived-file step fai
 
 ## Reset support
 
-The internal `Service::reset_plan` and `Service::reset` methods are not exposed as a tool action or automatically invoked. Reset lacks an exclusive cutover fence and an approval path; it is not a supported way to reset live memory. Existing collections remain authoritative.
+The internal `Service::reset_plan` and `Service::reset` methods are not exposed as a tool action or automatically invoked. Reset refuses to start while a writer holds a repository collection lock, but it lacks an exclusive cutover fence and an approval path, so a writer that starts afterwards is not blocked; it is not a supported way to reset live memory. Existing collections remain authoritative.
 
 ## Configuration
 

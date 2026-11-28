@@ -238,6 +238,14 @@ pub(crate) fn ranked_implicit(
                     c.score(Method::Exact)?.score,
                 ));
             }
+            if c.method == Method::Exact {
+                return Some((
+                    index,
+                    Method::Bm25,
+                    Reason::Lexical,
+                    c.score(Method::Bm25)?.score,
+                ));
+            }
             Some((index, c.method, c.reason, c.score(c.method)?.score))
         })
         .collect()

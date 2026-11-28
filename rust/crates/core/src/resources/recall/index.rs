@@ -236,10 +236,7 @@ impl Store {
     }
 
     fn persistent(path: &Path) -> Result<Self, Error> {
-        match open_directory(path).and_then(Self::new) {
-            Ok(store) => Ok(store),
-            Err(_) => Self::reset(path),
-        }
+        open_directory(path).and_then(Self::new)
     }
 
     fn reset(path: &Path) -> Result<Self, Error> {
@@ -1054,7 +1051,7 @@ mod tests {
     fn audit_regression_unreadable_changed_content_does_not_resurrect_old_content() {
         let engine = Engine::open(None);
         let old = document("item", "old");
-        sync(&engine, &[old.clone()]);
+        sync(&engine, std::slice::from_ref(&old));
         let mut changed = entry(&old);
         changed.hash = "new".into();
         engine
@@ -1078,7 +1075,7 @@ mod tests {
         let engine = Engine::open(None);
         let z = document("z", "z");
         let a = document("a", "a");
-        sync(&engine, &[z.clone()]);
+        sync(&engine, std::slice::from_ref(&z));
         sync(&engine, &[z, a]);
         let hits = engine.search("canary", &Filter::default(), 1).bm25;
         assert_eq!(

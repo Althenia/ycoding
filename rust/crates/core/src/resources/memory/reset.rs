@@ -259,6 +259,34 @@ fn label(locations: &Locations, target: &Path) -> PathBuf {
         })
 }
 
+fn hold_writers(locations: &Locations, plan: &Plan) -> Result<Vec<fs::File>, Error> {
+    let mut held = Vec::new();
+    for repository in &plan.repositories {
+        let path = locations
+            .base
+            .join("repository")
+            .join(repository)
+            .join(".locks/collection.lock");
+        let Some(meta) = kind(&path)? else {
+            continue;
+        };
+        if !meta.is_file() {
+            return Err(Error::UnsafePath);
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(&path)?;
+        file.try_lock().map_err(|_| Error::Unavailable)?;
+        held.push(file);
+    }
+    Ok(held)
+}
+
 pub fn apply(
     locations: &Locations,
     expected_digest: &str,
@@ -301,6 +329,7 @@ pub fn apply(
         }
         builder.create(archive)?;
     }
+    let _writers = hold_writers(locations, &plan)?;
     let mut labels = std::collections::BTreeSet::new();
     for target in &plan.targets {
         if !labels.insert(label(locations, target)) {
@@ -546,39 +575,42 @@ mod tests {
             b"old1"
         );
         fs::write(fixture.old(), b"new3").unwrap();
-        let second = plan(&fixture.locations).unwrap();
-        assert!(
-            fixture
-                .apply(&second, &fixture.root.join("archive-two"))
-                .is_err()
+        assert_eq!(
+            fixture.apply(&first, &fixture.root.join("archive-two")),
+            Err(Error::StaleContent)
         );
         assert_eq!(fs::read(fixture.old()).unwrap(), b"new3");
     }
 
     #[test]
-    fn absent_cutover_fence_refuses_every_attempt_and_preserves_unrelated_data() {
+    fn reset_removes_only_memory_and_recall_and_preserves_unrelated_data() {
         let fixture = Fixture::new();
-        for path in [
+        let unrelated = [
             "skills/example/SKILL.md",
             "sessions/history",
             "credentials",
             "config",
-        ] {
+        ];
+        for path in unrelated {
             let target = fixture.locations.data.join(path);
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(target, b"keep").unwrap();
         }
-        for name in ["archive-one", "archive-two"] {
-            let preview = plan(&fixture.locations).unwrap();
-            assert!(fixture.apply(&preview, &fixture.root.join(name)).is_err());
-            assert_eq!(fs::read(fixture.old()).unwrap(), b"old1");
-        }
-        for path in [
-            "skills/example/SKILL.md",
-            "sessions/history",
-            "credentials",
-            "config",
-        ] {
+        let preview = plan(&fixture.locations).unwrap();
+        let archive = fixture.root.join("archive");
+        fixture.apply(&preview, &archive).unwrap();
+        assert!(!fixture.old().exists());
+        assert_eq!(
+            fs::read(
+                archive
+                    .join("memory/repository")
+                    .join(REPOSITORY)
+                    .join("old.md")
+            )
+            .unwrap(),
+            b"old1"
+        );
+        for path in unrelated {
             assert_eq!(
                 fs::read(fixture.locations.data.join(path)).unwrap(),
                 b"keep"

@@ -1,4 +1,9 @@
-use super::{Concept, Error, Scope, SearchHit, format::tokens, recall::Cache, retrieval};
+use super::{
+    Concept, Error, Scope, SearchHit,
+    format::{sha256, tokens},
+    recall::Cache,
+    retrieval,
+};
 use crate::resources::discovery;
 use crate::resources::recall::{
     candidate::{Method, Query as RecallQuery},
@@ -47,10 +52,15 @@ pub(super) fn rank(
     let documents: HashMap<&str, Document> = concepts
         .iter()
         .map(|c| {
-            (
-                c.summary.id.as_str(),
-                retrieval::project(c, scope, edges.get(&c.summary.id)),
-            )
+            let mut document = retrieval::project(c, scope, edges.get(&c.summary.id));
+            if !document.fields.relationships.is_empty() {
+                document.source.content_hash = sha256(format!(
+                    "{}\0{}",
+                    document.source.content_hash,
+                    document.fields.relationships.join("\0")
+                ));
+            }
+            (c.summary.id.as_str(), document)
         })
         .collect();
     let manifest: Vec<Entry> = documents
