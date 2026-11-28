@@ -1,7 +1,10 @@
 use super::{key, store::Service};
+use std::sync::Weak;
+use tokio::sync::Notify;
 use ycoding_schema::LosslessString;
 use ycoding_store::{
-    Error,
+    Error, TableSpec,
+    analytics::facts::CursorTable,
     project::ProjectTable,
     workspace_view::{self, View},
 };
@@ -45,6 +48,18 @@ impl Service {
         let snapshot = self.client.snapshot()?;
         Ok(workspace_view::position(&snapshot)?.behind() == 0
             && ycoding_store::usage_cells::position(&snapshot)?.behind() == 0)
+    }
+
+    pub fn wake_on_view_progress(&self, wake: Weak<Notify>) {
+        self.client.observe_commits(move |tables| {
+            let Some(wake) = wake.upgrade() else {
+                return false;
+            };
+            if tables.contains(&CursorTable::NAME) {
+                wake.notify_one();
+            }
+            true
+        });
     }
 
     pub fn workspaces(&self, sessions_only: bool) -> Result<Vec<View>, Error> {

@@ -506,14 +506,19 @@ async fn connect(
         .map_err(|_| Error::Transport)?;
     let coordination = core
         .events
-        .subscribe_types(Scope::Global, notifications::COORDINATION_TYPES, || {})
+        .subscribe_types(Scope::Global, notifications::COORDINATION_TYPES, {
+            let wake = wake.clone();
+            move || wake.notify_one()
+        })
         .map_err(|_| Error::Transport)?;
+    core.sessions.wake_on_view_progress(Arc::downgrade(&wake));
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completed, mut results) =
         mpsc::channel::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
     let mut next_send = Instant::now();
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
+    let mut woken = false;
     let expiry = tokio::time::sleep(Duration::from_millis(
         credential
             .expires_at
@@ -533,14 +538,20 @@ async fn connect(
         }
         reap(&mut tasks.jobs).await?;
         if driver.established {
+            let woke = std::mem::take(&mut woken);
+            let mut raised = false;
             while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
                 driver.notification_event(core, &item)?;
-                invalidation_pending |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")));
+                raised |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")));
             }
             while coordination.next().map_err(|_| Error::Transport)?.is_some() {
-                invalidation_pending = true;
+                raised = true;
             }
-            if invalidation_pending && core.sessions.views_current().unwrap_or(false) {
+            invalidation_pending |= raised;
+            if invalidation_pending
+                && (raised || woke)
+                && core.sessions.views_current().unwrap_or(false)
+            {
                 invalidation_pending = false;
                 let body = v5::frame::Body::Control(v5::Control {
                     kind: Some(v5::control::Kind::InventoryInvalidated(
@@ -662,7 +673,7 @@ async fn connect(
         }
         tokio::select! {
             _ = &mut expiry => return Err(ConnectionFailure::CredentialRenewal.into()),
-            _ = wake.notified() => {},
+            _ = wake.notified() => { woken = true; },
             _ = async { match deadline { Some(due) => tokio::time::sleep_until(due.into()).await, None => std::future::pending().await } } => {},
             result = results.recv() => {
                 let Some((id, settled)) = result else { return Err(Error::Transport); };

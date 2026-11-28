@@ -1,12 +1,13 @@
 mod connector_support;
 mod support;
 
-use connector_support::{Relay, WAIT};
+use connector_support::{Opening, Relay, WAIT};
+use prost::Message;
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use support::{insert_session_of, services, world};
+use support::{insert_session_of, machine, operation, services, world};
 use tokio::time::Instant;
 use ycoding_core::{
     event_feed::{Data, Ephemeral},
@@ -23,6 +24,7 @@ use ycoding_runtime::{
 };
 
 const QUIET: Duration = Duration::from_millis(400);
+const PUSH_WITHIN: Duration = Duration::from_secs(2);
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -79,8 +81,8 @@ async fn invalidations_within(relay: &mut Relay, generation: usize, window: Dura
     count
 }
 
-async fn first_invalidation(relay: &mut Relay, generation: usize, stage: &str) {
-    tokio::time::timeout(WAIT, async {
+async fn first_invalidation(relay: &mut Relay, generation: usize, stage: &str, within: Duration) {
+    tokio::time::timeout(within, async {
         loop {
             let seen = relay.frames.recv().await.unwrap();
             if seen.generation == generation && seen.frame.as_ref().is_some_and(is_invalidation) {
@@ -90,6 +92,31 @@ async fn first_invalidation(relay: &mut Relay, generation: usize, stage: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("no inventory invalidation within the bounded wait: {stage}"));
+}
+
+async fn nudge(opening: &Opening) {
+    opening
+        .request(
+            operation("workspace.list").operation_id,
+            machine(),
+            v5::WorkspaceListRequest {
+                payload: Default::default(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+}
+
+fn dispatcher() -> Dispatcher {
+    let mut dispatcher = Dispatcher::new(OPERATIONS.clone());
+    dispatcher
+        .handle("workspace.list", |_, _: v5::WorkspaceListRequest| async {
+            Ok(v5::WorkspaceListResult {
+                data: v5::WorkspaceListResultData { items: Vec::new() },
+            })
+        })
+        .unwrap();
+    dispatcher
 }
 
 async fn catch_up() {
@@ -141,7 +168,7 @@ async fn coordination_updated(id: &str) {
     });
 }
 
-async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str) {
+async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_lagging: bool) {
     let _serial = SERIAL.lock().await;
     catch_up().await;
     let mut relay = Relay::start(5, false, Budgets::default()).await;
@@ -161,11 +188,12 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str) {
             uploads: Default::default(),
         })
     };
+    let settings = Settings::new(Arc::new(Access(origin)));
     let connector = Connector::start(
         control.clone(),
-        Settings::new(Arc::new(Access(origin))),
+        settings,
         environment,
-        Arc::new(Dispatcher::new(OPERATIONS.clone())),
+        Arc::new(dispatcher()),
     )
     .unwrap();
     control.set(true).await.unwrap();
@@ -182,6 +210,7 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str) {
         &mut relay,
         opening.generation,
         "after the connection is established",
+        WAIT,
     )
     .await;
     assert_eq!(
@@ -190,6 +219,9 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str) {
     );
 
     change(id).await;
+    if pass_while_lagging {
+        nudge(&opening).await;
+    }
     assert!(!world().core.sessions.views_current().unwrap());
     assert_eq!(
         invalidations_within(&mut relay, opening.generation, QUIET).await,
@@ -203,6 +235,7 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str) {
         &mut relay,
         opening.generation,
         "after the lagging views caught up",
+        PUSH_WITHIN,
     )
     .await;
     assert_eq!(
@@ -220,6 +253,7 @@ async fn a_session_change_pushes_one_inventory_invalidation_after_the_lagging_vi
     push_follows_catch_up(
         async |id| session_updated(id).await,
         "ses_view_push_session",
+        false,
     )
     .await;
 }
@@ -230,6 +264,17 @@ async fn a_coordination_change_pushes_one_inventory_invalidation_after_the_laggi
     push_follows_catch_up(
         async |id| coordination_updated(id).await,
         "ses_view_push_coordination",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_push_after_the_views_catch_up_arrives_without_any_tick() {
+    push_follows_catch_up(
+        async |id| session_updated(id).await,
+        "ses_view_push_held",
+        true,
     )
     .await;
 }
