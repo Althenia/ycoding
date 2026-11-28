@@ -87,6 +87,8 @@ export type RelayDouble = {
   readonly diagnostics: () => Promise<Readonly<Record<string, unknown>>>
   setMe: (value: unknown, status?: number) => void
   pushEvent: (sessionID: string, event: unknown) => void
+  /** Resolves once every event pushed so far has been flushed to its socket. */
+  delivered: () => Promise<void>
   pushSessions: (sessionIDs: readonly string[]) => void
   pushResync: (sessionID: string, messageID?: string) => void
   pushNotices: (frame: NoticeFrame) => void
@@ -139,6 +141,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
   let me: unknown = options.me ?? defaultMe
   let meStatus = options.meStatus ?? 200
   const sockets = new Set<BinarySocket>()
+  const deliveries = new Set<Promise<void>>()
   const lifecycle: {
     readonly at: number
     readonly kind: string
@@ -685,8 +688,18 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
             data: { sessionID, ...defaults, ...data },
           },
         ])
-        setTimeout(() => socket.flush(), 45)
+        const delivery = new Promise<void>((resolve) =>
+          setTimeout(() => {
+            socket.flush()
+            resolve()
+          }, 45),
+        )
+        deliveries.add(delivery)
+        void delivery.then(() => deliveries.delete(delivery))
       }
+    },
+    delivered: async () => {
+      while (deliveries.size) await Promise.all([...deliveries])
     },
     pushSessions: (_sessionIDs) => {
       for (const socket of sockets) socket.control({ case: "inventoryInvalidated", value: {} })
