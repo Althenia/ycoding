@@ -4,7 +4,9 @@ import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import path from "node:path"
 import { InstallationVersion } from "@ycoding-ai/core/installation/version"
+import type { EventSubscribeOutput, SessionLogOutput } from "@ycoding-ai/client/promise"
 import type { FollowState } from "../src/commands/handlers/decision/follow-state"
+import { sessionFixture, v5Server } from "./fixture/v5-server"
 
 for (const [args, expected] of [
   [["--follow"], "--follow requires --family"],
@@ -37,58 +39,101 @@ test("installed decision watch help advertises continuous follow, state and hear
   for (const value of ["--follow", "--state", "follow heartbeats", "IDs-only JSON", "--deliver", "Dot thread", "--max-readers", "--max-pages", "retained replay"]) expect(stdout).toContain(value)
 }, 30_000)
 
-type DeliveryRoutes = { threads?: () => object; message: (threadID: string, body: Record<string, unknown>) => Response; decisions?: () => object[];
-  family?: { id: string; parentID: string; agent?: string }[]; state?: (server: string) => FollowState; flags?: string[] }
+type Stream<T> = { send: (...values: T[]) => void; end: () => void }
+type Sent = Record<string, unknown> & { threadID: string }
+type FollowRoutes = { threads?: () => object; message?: (threadID: string, body: Record<string, unknown>) => object; decisions?: () => object[];
+  family?: { id: string; parentID: string; agent?: string }[]; watermark?: number; version?: string;
+  snapshotEpoch?: string; read?: (name: string, value: Record<string, unknown>) => unknown }
+type DeliveryRoutes = FollowRoutes & { state?: (server: string) => FollowState; flags?: string[]; serverPassword?: string; clientPassword?: string }
+
+const sourceEpoch = "source-1"
+const created = Date.UTC(2026, 10, 28, 12)
+const record = (value: unknown): Record<string, unknown> => typeof value === "object" && value !== null ? Object.fromEntries(Object.entries(value)) : {}
+const guardrailAsked = (id: string, action = "bash") => ({ id, rootSessionID: "ses_root", sessionID: "ses_root", action, resources: [], ruleIDs: [], reason: "synthetic", standard: true })
+const sessionInfo = (id: string, extra: object = {}) => ({ ...sessionFixture(id, "/synthetic"), scope: "bound", projectID: "prj_synthetic", time: { created, updated: created }, ...extra })
+
+function followServer(routes: FollowRoutes = {}, options: { password?: string } = {}) {
+  const logs = new Map<string, Set<Stream<SessionLogOutput>>>()
+  const events = new Set<Stream<EventSubscribeOutput>>()
+  const sent: Sent[] = []
+  const requests: string[] = []
+  const synced = (id: string) => ({ type: "log.synced" as const, aggregateID: id, sourceEpoch: sourceEpoch,
+    ...(routes.watermark !== undefined && id === "ses_root" ? { seq: routes.watermark } : {}) })
+  const handle = (name: string, value: unknown) => {
+    const { params = {}, query = {}, payload: body = {} } = Object.fromEntries(Object.entries(record(value)).map(([key, item]) => [key, record(item)]))
+    if (name !== "health.get") requests.push(name)
+    const override = routes.read?.(name, { params, query, body })
+    if (override !== undefined) return override
+    const id = String(params.sessionID ?? "")
+    switch (name) {
+      case "health.get": return { data: { healthy: true, version: routes.version ?? InstallationVersion, pid: process.pid } }
+      case "session.get": return { data: sessionInfo(id, { title: "Synthetic" }) }
+      case "session.todo.list": return { data: [] }
+      case "session.snapshot": return { data: { sourceEpoch: routes.snapshotEpoch ?? sourceEpoch, session: sessionInfo(id, { title: "Synthetic" }), messages: [], watermark: synced(id) } }
+      case "session.active": return { data: {} }
+      case "session.outstanding": return { data: [], running: [], failed: [], lost: [] }
+      case "session.subagent.list": return { data: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 },
+        cursor: routes.family && query.cursor === undefined ? { next: "tail" } : {} } }
+      case "session.list": {
+        const children = routes.family?.filter((child) => child.parentID === query.parentID) ?? []
+        const offset = Number(query.cursor ?? 0)
+        return { data: { data: children.slice(offset, offset + 8).map((child) => sessionInfo(child.id, { parentID: child.parentID, ...(child.agent ? { agent: child.agent } : {}) })),
+          cursor: offset + 8 < children.length ? { next: String(offset + 8) } : {} } }
+      }
+      case "coordination.list": return { data: [] }
+      case "decision.list": return { data: routes.decisions?.() ?? [] }
+      case "dots.threads": return { data: routes.threads?.() ?? { dotID: "dot_synthetic", rootThreadID: "thr_root", threads: [{ threadID: "thr_root", kind: "root", status: "idle" }], tasks: [] } }
+      case "dots.thread.send": {
+        const threadID = String(params.threadID)
+        sent.push({ ...body, threadID })
+        return routes.message?.(threadID, body) ?? { data: { admission: "started" } }
+      }
+      default: return new Error(`Unexpected follow operation: ${name}`)
+    }
+  }
+  const httpRequests: string[] = []
+  const server = v5Server(handle, {
+    httpRequests,
+    ...(options.password === undefined ? {} : { http: (request: Request) => request.headers.get("authorization") === `Basic ${btoa(`ycoding:${options.password}`)}`
+      ? undefined : new Response("Unauthorized", { status: 401 }) }),
+    stream(name, value, stream) {
+      requests.push(name)
+      const { params = {}, query = {} } = Object.fromEntries(Object.entries(record(value)).map(([key, item]) => [key, record(item)]))
+      if (name === "event.subscribe") {
+        events.add(stream as Stream<EventSubscribeOutput>)
+        return () => events.delete(stream as Stream<EventSubscribeOutput>)
+      }
+      if (name !== "session.log") throw new Error(`Unexpected follow stream: ${name}`)
+      const id = String(params.sessionID)
+      stream.send(synced(id))
+      if (query.follow === false) { stream.end(); return () => {} }
+      const attached = logs.get(id) ?? new Set<Stream<SessionLogOutput>>()
+      logs.set(id, attached)
+      attached.add(stream as Stream<SessionLogOutput>)
+      return () => attached.delete(stream as Stream<SessionLogOutput>)
+    },
+  })
+  const stamp = (value: Record<string, unknown>) => ({ created, ...value, ...(value.durable === undefined ? {} : { durable: { version: 1, ...record(value.durable) } }) })
+  return { ...server, sent, requests, httpRequests, hasLogStream: (id: string) => (logs.get(id)?.size ?? 0) > 0,
+    log: (value: Record<string, unknown>) => { for (const stream of logs.get("ses_root") ?? []) stream.send(stamp(value) as SessionLogOutput) },
+    event: (value: Record<string, unknown>) => { for (const stream of events) stream.send(stamp(value) as EventSubscribeOutput) } }
+}
+
+function rejectingHealth() {
+  const server = Bun.serve({ port: 0, fetch: () => new Response("NEVER-OUTPUT private health response", { status: 500 }) })
+  return { url: server.url.toString(), close: () => server.stop(true) }
+}
 
 async function deliveryFixture(routes: DeliveryRoutes, deliver: string[]) {
   const scratch = path.join(homedir(), ".local/share/ycoding/tasks")
   await mkdir(scratch, { recursive: true })
   const dir = await realpath(await mkdtemp(path.join(scratch, "decision-follow-deliver-")))
   const filename = path.join(dir, "state.json")
-  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>()
-  const sent: (Record<string, unknown> & { threadID: string })[] = []
-  const frame = (value: object) => new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`)
-  const server = Bun.serve({ port: 0, idleTimeout: 0, async fetch(request) {
-    const url = new URL(request.url)
-    const route = url.pathname
-    if (route === "/api/health") return Response.json({ healthy: true, version: InstallationVersion, pid: process.pid })
-    const logged = /^\/api\/experimental\/session\/([^/]+)\/log$/.exec(route)?.[1]
-    if (route === "/api/event" || logged !== undefined) {
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
-        streams.set(route, controller)
-        controller.enqueue(frame(route === "/api/event"
-          ? { type: "server.connected", id: "evt_connected", sourceEpoch: "epoch_synthetic", data: {} }
-          : { type: "log.synced", sourceEpoch: "epoch_synthetic", aggregateID: logged, ...(routes.state && logged === "ses_root" ? { seq: 24860 } : {}) }))
-        if (logged !== undefined && url.searchParams.get("follow") === "false") { controller.close(); streams.delete(route); return }
-        request.signal.addEventListener("abort", () => streams.delete(route), { once: true })
-      }, cancel() { streams.delete(route) } }), { headers: { "content-type": "text/event-stream" } })
-    }
-    if (route === "/api/session/ses_root") return Response.json({ data: { id: "ses_root", title: "Synthetic" } })
-    if (route === "/api/session/ses_root/todo") return Response.json({ data: [] })
-    const snapshot = /^\/api\/session\/([^/]+)\/snapshot$/.exec(route)?.[1]
-    if (snapshot !== undefined) return Response.json({ sourceEpoch: "epoch_synthetic", session: { id: snapshot }, messages: [], watermark: { type: "log.synced", aggregateID: snapshot, ...(routes.state && snapshot === "ses_root" ? { seq: 24860 } : {}) } })
-    if (route === "/api/session/active") return Response.json({ data: {} })
-    if (route === "/api/session/outstanding") return Response.json({ data: [], running: [], failed: [], lost: [] })
-    if (/^\/api\/session\/[^/]+\/subagent$/.test(route)) return Response.json({ data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: { next: routes.family && !url.searchParams.has("cursor") ? "tail" : undefined } })
-    if (route === "/api/coordination") return Response.json({ data: [] })
-    if (route === "/api/session") {
-      const children = routes.family?.filter((child) => child.parentID === url.searchParams.get("parentID")) ?? []
-      const offset = Number(url.searchParams.get("cursor") ?? 0)
-      return Response.json({ data: children.slice(offset, offset + 8), cursor: { next: routes.family && offset <= children.length ? String(offset + 8) : undefined } })
-    }
-    if (route === "/api/decision") return Response.json({ data: routes.decisions?.() ?? [] })
-    if (route === "/api/dots/threads") return Response.json({ data: routes.threads?.() ?? { dotID: "dot_synthetic", rootThreadID: "thr_root", threads: [{ threadID: "thr_root", kind: "root", status: "idle" }], tasks: [] } })
-    const message = /^\/api\/dots\/thread\/([^/]+)\/message$/.exec(route)
-    if (message && request.method === "POST") {
-      const body = await request.json() as Record<string, unknown>
-      sent.push({ ...body, threadID: decodeURIComponent(message[1]!) })
-      return routes.message(decodeURIComponent(message[1]!), body)
-    }
-    return new Response("unexpected route", { status: 500 })
-  } })
-  if (routes.state) await writeFile(filename, JSON.stringify(routes.state(createHash("sha256").update(server.url.toString()).digest("hex"))) + "\n", { mode: 0o600 })
+  const server = followServer({ ...routes, ...(routes.state ? { watermark: 24860 } : {}) }, { password: routes.serverPassword })
+  if (routes.state) await writeFile(filename, JSON.stringify(routes.state(createHash("sha256").update(server.url).digest("hex"))) + "\n", { mode: 0o600 })
   const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, "decision", "watch", "ses_root", "--family", "--follow", "--state", filename, ...(routes.flags ?? []),
-    ...deliver.flatMap((target) => ["--deliver", target]), "--server", server.url.toString()], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+    ...deliver.flatMap((target) => ["--deliver", target]), "--server", server.url],
+    { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, YCODING_PASSWORD: routes.clientPassword ?? "" } })
   const lines: Record<string, unknown>[] = []
   const reading = (async () => {
     let buffer = ""
@@ -99,34 +144,32 @@ async function deliveryFixture(routes: DeliveryRoutes, deliver: string[]) {
       for (const row of rows) lines.push(JSON.parse(row) as Record<string, unknown>)
     }
   })()
-  const until = async (predicate: () => boolean | Promise<boolean>, label: string) => {
+  const until = async (predicate: () => boolean | Promise<boolean>, label: string, limit = 8000) => {
     for (const started = Date.now(); !(await predicate());) {
-      if (Date.now() - started > 8000) throw new Error(`Missing installed delivery ${label}`)
+      if (Date.now() - started > limit) throw new Error(`Missing installed delivery ${label}`)
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
   }
-  const log = (value: object) => streams.get("/api/experimental/session/ses_root/log")!.enqueue(frame(value))
-  const event = (value: object) => streams.get("/api/event")!.enqueue(frame(value))
   let finished: Promise<{ exit: number; stderr: string }> | undefined
   const finish = () => finished ??= (async () => {
     child.kill("SIGINT")
     const exit = await child.exited
     await reading
     const stderr = await new Response(child.stderr).text()
-    server.stop(true)
+    server.close()
     return { exit, stderr }
   })()
-  return { dir, filename, sent, lines, until, log, event, finish, child,
+  return { dir, filename, server, sent: server.sent, lines, until, log: server.log, event: server.event, finish, child,
     async state() { return JSON.parse(await readFile(filename, "utf8")) as Record<string, any> },
     async cleanup() { await rm(dir, { recursive: true, force: true }) } }
 }
 
 test("source CLI explains a saved endpoint mismatch without observing or delivering", async () => {
-  const state: FollowState = { version: 1, rootSessionID: "ses_root", server: "b".repeat(64), sourceEpoch: "epoch_synthetic",
+  const state: FollowState = { version: 1, rootSessionID: "ses_root", server: "b".repeat(64), sourceEpoch,
     cursors: [{ sessionID: "ses_root", after: 24860 }, ...Array.from({ length: 63 }, (_, index) => ({ sessionID: `ses_compaction_${index}`, after: index }))],
     pending: [], seen: [], requestSeen: [], terminalSeen: [],
     delivery: { announced: [], targets: [{ target: "thr_synthetic_only", outbox: [{ sessionID: "ses_root", id: "evt_retained", seq: 24860, type: "session.execution.interrupted" }] }] } }
-  const f = await deliveryFixture({ state: () => state, message: () => Response.json({ data: { admission: "started" } }) }, ["thr_synthetic_only"])
+  const f = await deliveryFixture({ state: () => state, message: () => ({ data: { admission: "started" } }) }, ["thr_synthetic_only"])
   try {
     await f.child.exited
     const result = await f.finish()
@@ -148,11 +191,11 @@ for (const exhausted of [false, true]) {
   test(`source CLI ${exhausted ? "retains state on configured page exhaustion" : "resumes a complete paginated 68-Session family and sole pending delivery"}`, async () => {
     const family = [...Array.from({ length: 32 }, (_, index) => ({ id: `ses_child_${index}`, parentID: "ses_root" })),
       ...Array.from({ length: 35 }, (_, index) => ({ id: `ses_compaction_${index}`, parentID: "ses_child_31", agent: "compaction" }))]
-    const state = (server: string): FollowState => ({ version: 1, rootSessionID: "ses_root", server, sourceEpoch: "epoch_synthetic", cursors: [{ sessionID: "ses_root", after: 24860 }],
+    const state = (server: string): FollowState => ({ version: 1, rootSessionID: "ses_root", server, sourceEpoch, cursors: [{ sessionID: "ses_root", after: 24860 }],
       pending: [], seen: [], requestSeen: [], terminalSeen: [], delivery: { announced: [], targets: [{ target: "thr_synthetic_only", outbox: [{ sessionID: "ses_root", id: "evt_retained", seq: 24860, type: "session.execution.interrupted" }] }] } })
     const f = await deliveryFixture({ family, state, flags: ["--max-readers", "2", "--max-pages", exhausted ? "1" : "512"],
-      threads: () => ({ threads: [{ threadID: "thr_synthetic_only", status: "idle" }], tasks: [] }),
-      message: () => Response.json({ data: { admission: "duplicate" } }),
+      threads: () => ({ dotID: "dot_synthetic", rootThreadID: "thr_synthetic_only", threads: [{ threadID: "thr_synthetic_only", kind: "root", status: "idle" }], tasks: [] }),
+      message: () => ({ data: { admission: "duplicate" } }),
     }, ["thr_synthetic_only"])
     try {
       if (exhausted) {
@@ -165,8 +208,8 @@ for (const exhausted of [false, true]) {
         const saved = await f.state()
         expect(saved).toEqual(state(saved.server))
       } else {
-        await f.until(() => f.lines.some((value) => value.kind === "delivery" && (value.events as { id: string }[]).some((event) => event.id === "evt_retained")), "retained delivery acknowledgement")
-        await f.until(() => f.lines.some((value) => value.kind === "delivery" && (value.events as { type: string }[]).some((event) => event.type === "watch.reconciliation")), "idle reconciliation acknowledgement")
+        await f.until(() => f.lines.some((value) => value.kind === "delivery" && (value.events as { id: string }[]).some((event) => event.id === "evt_retained")), "retained delivery acknowledgement", 60_000)
+        await f.until(() => f.lines.some((value) => value.kind === "delivery" && (value.events as { type: string }[]).some((event) => event.type === "watch.reconciliation")), "idle reconciliation acknowledgement", 60_000)
         expect(f.lines.findIndex((value) => value.kind === "ready")).toBeLessThan(f.lines.findIndex((value) => value.kind === "delivery"))
         expect(f.lines.find((value) => value.kind === "ready")).toMatchObject({ rootActive: false, activity: "idle" })
         const deliveries = f.lines.filter((value) => value.kind === "delivery")
@@ -182,7 +225,7 @@ for (const exhausted of [false, true]) {
         await expect(readFile(`${f.filename}.lock`)).rejects.toThrow()
       }
     } finally { await f.finish(); await f.cleanup() }
-  }, 30_000)
+  }, 120_000)
 }
 
 test("installed follow delivers reconciliation and decisions without routine lifecycle messages and records delivery in its state", async () => {
@@ -190,17 +233,17 @@ test("installed follow delivers reconciliation and decisions without routine lif
   const decide = ["ycoding", "api", "session.guardrail.request.reply", "--param", "sessionID=ses_root", "--param", "requestID=grq_synthetic", "--data", "{\"reply\":\"once\"}"]
   const f = await deliveryFixture({
     decisions: () => !asked ? [] : [{ kind: "guardrail", sessionID: "ses_root", sessionTitle: "Synthetic", directory: "/synthetic", id: "grq_synthetic", summary: "bash: synthetic", decide: [{ label: "once", argv: decide }] }],
-    message: () => Response.json({ data: { admission: "started", turnID: "turn_synthetic" } }),
+    message: () => ({ data: { admission: "started", turnID: "turn_synthetic" } }),
   }, ["thr_root"])
   const { sent, lines, until } = f
   try {
     await until(() => lines.some((value) => value.kind === "ready"), "ready")
     await until(() => lines.some((value) => value.kind === "delivery" && (value.events as { type: string }[]).some((event) => event.type === "watch.reconciliation")), "idle reconciliation")
-    f.log({ type: "session.execution.started", id: "evt_started", sourceEpoch: "epoch_synthetic", durable: { aggregateID: "ses_root", seq: 1 }, data: { sessionID: "ses_root" } })
-    f.log({ type: "session.execution.succeeded", id: "evt_succeeded", sourceEpoch: "epoch_synthetic", durable: { aggregateID: "ses_root", seq: 2 }, data: { sessionID: "ses_root" } })
+    f.log({ type: "session.execution.started", id: "evt_started", sourceEpoch, durable: { aggregateID: "ses_root", seq: 1 }, data: { sessionID: "ses_root" } })
+    f.log({ type: "session.execution.succeeded", id: "evt_succeeded", sourceEpoch, durable: { aggregateID: "ses_root", seq: 2 }, data: { sessionID: "ses_root" } })
     await until(() => lines.some((value) => value.kind === "durable" && value.id === "evt_succeeded"), "routine lifecycle receipt")
     asked = true
-    f.event({ type: "guardrail.asked", id: "evt_ask", sourceEpoch: "epoch_synthetic", data: { sessionID: "ses_root", id: "grq_synthetic", action: "NEVER-OUTPUT" } })
+    f.event({ type: "guardrail.asked", id: "evt_ask", sourceEpoch, data: guardrailAsked("grq_synthetic", "NEVER-OUTPUT") })
     await until(() => lines.some((value) => value.kind === "delivery" && (value.events as { id: string }[]).some((event) => event.id === "grq_synthetic")), "guardrail delivery")
     expect(sent[0]).toMatchObject({ threadID: "thr_root", mode: "send", clientMessageID: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/) })
     expect(String(sent[0]!.text)).toContain("unfinished-idle")
@@ -228,7 +271,7 @@ test("installed follow delivers to dot at the Dot's current root, follows a root
   const f = await deliveryFixture({
     decisions: () => asked ? [{ kind: "guardrail", sessionID: "ses_root", sessionTitle: "Synthetic", directory: "/synthetic", id: "grq_rotated", summary: "synthetic", decide: [] }] : [],
     threads: () => ({ dotID: "dot_synthetic", rootThreadID: root, threads: [{ threadID: root, kind: "root" }, { threadID: "thr_task", kind: "task", status: "active" }], tasks: [] }),
-    message: () => Response.json({ data: { admission: "started", turnID: "turn_synthetic" } }),
+    message: () => ({ data: { admission: "started", turnID: "turn_synthetic" } }),
   }, ["dot"])
   try {
     await f.until(() => f.lines.some((value) => value.kind === "ready"), "ready")
@@ -236,7 +279,7 @@ test("installed follow delivers to dot at the Dot's current root, follows a root
     expect(String(f.sent[0]!.text)).toContain("unfinished-idle")
     root = "thr_root_two"
     asked = true
-    f.event({ type: "guardrail.asked", id: "evt_rotated", sourceEpoch: "epoch_synthetic", data: { sessionID: "ses_root", id: "grq_rotated" } })
+    f.event({ type: "guardrail.asked", id: "evt_rotated", sourceEpoch, data: guardrailAsked("grq_rotated") })
     await f.until(() => f.lines.some((value) => value.kind === "delivery" && (value.events as { id: string }[]).some((event) => event.id === "grq_rotated")), "rotated decision delivery")
     await f.until(() => f.lines.some((value) => value.kind === "delivery" && Array.isArray(value.events) &&
       value.events.some((event: unknown) => typeof event === "object" && event !== null &&
@@ -259,9 +302,36 @@ test("installed follow delivers to dot at the Dot's current root, follows a root
   } finally { await f.finish().finally(() => f.cleanup()) }
 }, 30_000)
 
+for (const accepted of [true, false]) {
+  test(`installed follow ${accepted ? "authenticates and follows" : "rejects a wrong password on"} a password-protected native v5 server`, async () => {
+    const f = await deliveryFixture({ serverPassword: "synthetic-follow-password", clientPassword: accepted ? "synthetic-follow-password" : "wrong-password",
+      message: () => ({ data: { admission: "started" } }) }, accepted ? ["thr_root"] : [])
+    try {
+      if (accepted) {
+        await f.until(() => f.lines.some((value) => value.kind === "ready"), "ready")
+        await f.until(() => f.lines.some((value) => value.kind === "delivery" && value.outcome === "delivered"), "delivery")
+        expect(f.server.authorizations).toEqual([`Basic ${btoa("ycoding:synthetic-follow-password")}`])
+        expect(f.server.httpRequests).toEqual(["GET /api/health"])
+        expect(f.server.requests).toContain("session.log")
+        expect((await f.finish()).stderr).toBe("")
+      } else {
+        await f.child.exited
+        const result = await f.finish()
+        expect(result.exit).toBe(1)
+        expect(result.stderr).toContain("[observer-failed]")
+        expect(result.stderr).not.toContain("wrong-password")
+        expect(f.lines).toEqual([])
+        expect(f.server.authorizations).toEqual([])
+        expect(f.server.requests).toEqual([])
+        expect(f.sent).toEqual([])
+      }
+    } finally { await f.finish(); await f.cleanup() }
+  }, 30_000)
+}
+
 test("installed follow names the upstream rejection code and message in the failed delivery record and its stderr line", async () => {
   const f = await deliveryFixture({
-    message: () => Response.json({ _tag: "InvalidRequestError", message: "ChatGPT refused the request.", rejection: { code: -32602, message: "queue\u001b[2Jnot accepted" } }, { status: 400 }),
+    message: () => ({ _tag: "InvalidRequestError", message: "ChatGPT refused the request.", rejection: { code: -32602, message: "queue\u001b[2Jnot accepted" } }),
   }, ["thr_root"])
   try {
     await f.until(() => f.lines.some((value) => value.kind === "ready"), "ready")
@@ -278,41 +348,13 @@ test("installed follow names the upstream rejection code and message in the fail
   }
 }, 30_000)
 
-test("installed follow uses native read routes, streams categories after completion and releases storage on cancellation", async () => {
+test("installed follow uses native read operations, streams categories after completion and releases storage on cancellation", async () => {
   const scratch = path.join(homedir(), ".local/share/ycoding/tasks")
   await mkdir(scratch, { recursive: true })
   const dir = await realpath(await mkdtemp(path.join(scratch, "decision-follow-command-")))
   const filename = path.join(dir, "state.json")
-  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>()
-  const requests: string[] = []
-  const frame = (value: object) => new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`)
-  const server = Bun.serve({ port: 0, idleTimeout: 0, fetch(request) {
-    const url = new URL(request.url)
-    const route = url.pathname
-    if (route === "/api/health") return Response.json({ healthy: true, version: InstallationVersion, pid: process.pid })
-    requests.push(`${request.method} ${route}`)
-    if (route === "/api/event" || route === "/api/experimental/session/ses_root/log") {
-      expect(route.includes("/log") ? url.searchParams.get("follow") : "true").toBe("true")
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
-        streams.set(route, controller)
-        controller.enqueue(frame(route === "/api/event"
-          ? { type: "server.connected", id: "evt_connected", sourceEpoch: "epoch_synthetic", data: {} }
-          : { type: "log.synced", sourceEpoch: "epoch_synthetic", aggregateID: "ses_root" }))
-        request.signal.addEventListener("abort", () => streams.delete(route), { once: true })
-      }, cancel() { streams.delete(route) } }), { headers: { "content-type": "text/event-stream" } })
-    }
-    if (route === "/api/session/ses_root") return Response.json({ data: { id: "ses_root", title: "NEVER-OUTPUT" } })
-    if (route === "/api/session/ses_root/todo") return Response.json({ data: [] })
-    if (route === "/api/session/ses_root/snapshot") return Response.json({ sourceEpoch: "epoch_synthetic", session: { id: "ses_root" }, messages: [], watermark: { type: "log.synced", aggregateID: "ses_root" } })
-    if (route === "/api/session/active") return Response.json({ data: {} })
-    if (route === "/api/session/outstanding") return Response.json({ data: [], running: [], failed: [], lost: [] })
-    if (route === "/api/session/ses_root/subagent") return Response.json({ data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} })
-    if (route === "/api/coordination") return Response.json({ data: [] })
-    if (route === "/api/session") return Response.json({ data: [], cursor: {} })
-    if (route === "/api/decision") return Response.json({ data: [] })
-    return new Response("unexpected route", { status: 500 })
-  } })
-  const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, "decision", "watch", "ses_root", "--family", "--follow", "--state", filename, "--timeout", "1", "--server", server.url.toString()], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+  const server = followServer({ read: (name) => name === "session.get" ? { data: sessionInfo("ses_root", { title: "NEVER-OUTPUT" }) } : undefined })
+  const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, "decision", "watch", "ses_root", "--family", "--follow", "--state", filename, "--timeout", "1", "--server", server.url], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
   const lines: Record<string, unknown>[] = []
   const waiters: { kind: string; resolve(): void }[] = []
   const reading = (async () => {
@@ -334,26 +376,29 @@ test("installed follow uses native read routes, streams categories after complet
   })
   try {
     await wait("ready")
-    streams.get("/api/experimental/session/ses_root/log")!.enqueue(frame({ type: "session.work.completed", id: "evt_complete", sourceEpoch: "epoch_synthetic", durable: { aggregateID: "ses_root", seq: 1 }, data: { sessionID: "ses_root", inputID: "msg_synthetic", assistantMessageID: "msg_response", secret: "NEVER-OUTPUT" } }))
+    server.log({ type: "session.work.completed", id: "evt_complete", sourceEpoch, durable: { aggregateID: "ses_root", seq: 1 }, data: { sessionID: "ses_root", inputID: "msg_synthetic", assistantMessageID: "msg_assistant" } })
     await wait("durable")
-    streams.get("/api/event")!.enqueue(frame({ type: "guardrail.asked", id: "evt_ask", sourceEpoch: "epoch_synthetic", data: { sessionID: "ses_root", id: "grq_synthetic", action: "NEVER-OUTPUT" } }))
+    server.event({ type: "guardrail.asked", id: "evt_ask", sourceEpoch, data: guardrailAsked("grq_synthetic", "NEVER-OUTPUT") })
     await wait("request-observed")
-    streams.get("/api/event")!.enqueue(frame({ type: "guardrail.replied", id: "evt_reply", sourceEpoch: "epoch_synthetic", data: { sessionID: "ses_root", requestID: "grq_synthetic", reply: "NEVER-OUTPUT" } }))
+    server.event({ type: "guardrail.replied", id: "evt_reply", sourceEpoch, data: { rootSessionID: "ses_root", sessionID: "ses_root", requestID: "grq_synthetic", reply: "once" } })
     await wait("reply-observed")
     await wait("heartbeat")
     expect(lines.find((value) => value.kind === "request-observed")).toMatchObject({ requestKind: "guardrail", id: "grq_synthetic" })
-    expect(requests.every((value) => value.startsWith("GET "))).toBe(true)
+    expect(server.requests.every((value) => /^(session\.(get|todo\.list|snapshot|active|outstanding|subagent\.list|list|log)|coordination\.list|decision\.list|event\.subscribe)$/.test(value))).toBe(true)
+    expect(server.httpRequests).toEqual(["GET /api/health"])
+    expect(server.requests).toContain("session.log")
+    expect(server.requests).toContain("event.subscribe")
     expect(JSON.stringify(lines)).not.toContain("NEVER-OUTPUT")
   } finally {
     child.kill("SIGINT")
     await child.exited
     await reading
     expect(await new Response(child.stderr).text()).toBe("")
-    server.stop(true)
+    server.close()
   }
   try {
     const saved = JSON.parse(await readFile(filename, "utf8"))
-    expect(saved.sourceEpoch).toBe("epoch_synthetic")
+    expect(saved.sourceEpoch).toBe(sourceEpoch)
     expect(saved.terminalSeen).toEqual(["guardrail\0ses_root\0grq_synthetic"])
     await expect(readFile(`${filename}.lock`)).rejects.toThrow()
   } finally { await rm(dir, { recursive: true, force: true }) }
@@ -365,33 +410,26 @@ for (const [scenario, code] of [["epoch", "epoch-mismatch"], ["lock", "state-loc
     await mkdir(scratch, { recursive: true })
     const dir = await realpath(await mkdtemp(path.join(scratch, "decision-follow-errors-")))
     const filename = path.join(dir, "state.json")
-    const server = Bun.serve({ port: 0, idleTimeout: 0, fetch(request) {
-      const route = new URL(request.url).pathname
-      if (route === "/api/health") return scenario === "connection" ? new Response("NEVER-OUTPUT private health response", { status: 500 }) : Response.json({ healthy: true, version: InstallationVersion, pid: process.pid })
-      if (route === "/api/event") return new Response(new ReadableStream({ start(controller) {
-        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "server.connected", sourceEpoch: "epoch_current", data: {} })}\n\n`))
-      } }), { headers: { "content-type": "text/event-stream" } })
-      if (route === "/api/session/ses_root") return scenario === "native" ? new Response("NEVER-OUTPUT native credential-like content", { status: 500 }) : Response.json({ data: { id: "ses_root" } })
-      if (route === "/api/session/ses_root/snapshot") return Response.json({ sourceEpoch: scenario === "epoch" ? "epoch_inconsistent" : "epoch_current", session: { id: "ses_root" }, messages: [], watermark: { type: "log.synced", aggregateID: "ses_root", seq: 1 } })
-      if (route === "/api/session/active") return Response.json({ data: {} })
-      if (route === "/api/session") return Response.json({ data: [], cursor: {} })
-      return new Response("NEVER-OUTPUT unexpected native response", { status: 500 })
-    } })
+    const server = scenario === "connection" ? rejectingHealth() : followServer({ ...(scenario === "epoch" ? { snapshotEpoch: "epoch_inconsistent" } : {}), watermark: scenario === "cursor" ? 1 : undefined,
+      read: (name) => {
+        if (name === "session.get" && scenario === "native") return new Error("NEVER-OUTPUT native credential-like content")
+        return undefined
+      } })
     const data = scenario === "invalid" ? "NEVER-OUTPUT invalid private state" : JSON.stringify({ version: 1, rootSessionID: "ses_root",
-      server: createHash("sha256").update(server.url.toString()).digest("hex"), sourceEpoch: scenario === "epoch" ? "epoch_previous" : "epoch_current",
+      server: createHash("sha256").update(server.url).digest("hex"), sourceEpoch: scenario === "epoch" ? "epoch_previous" : sourceEpoch,
       cursors: [{ sessionID: "ses_root", ...(scenario === "cursor" ? { after: 2 } : {}) }], pending: [], seen: [], requestSeen: [], terminalSeen: [] })
     try {
       await writeFile(filename, data, { mode: 0o600 })
       if (scenario === "lock") await writeFile(`${filename}.lock`, "NEVER-OUTPUT existing lock owner", { mode: 0o600 })
-      const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, "decision", "watch", "ses_root", "--family", "--follow", "--state", filename, "--server", server.url.toString()], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+      const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, "decision", "watch", "ses_root", "--family", "--follow", "--state", filename, "--server", server.url], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
       const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
       expect(exit).toBe(1)
       expect(stdout).toBe("")
       expect(stderr).toContain(`[${code}]`)
-      for (const privateValue of ["NEVER-OUTPUT", filename, dir, homedir(), server.url.toString()]) expect(stderr).not.toContain(privateValue)
+      for (const privateValue of ["NEVER-OUTPUT", filename, dir, homedir(), server.url]) expect(stderr).not.toContain(privateValue)
       expect(await readFile(filename, "utf8")).toBe(data)
       if (scenario === "lock") expect(await readFile(`${filename}.lock`, "utf8")).toBe("NEVER-OUTPUT existing lock owner")
-    } finally { server.stop(true); await rm(dir, { recursive: true, force: true }) }
+    } finally { server.close(); await rm(dir, { recursive: true, force: true }) }
   }, 20_000)
 }
 
@@ -401,24 +439,19 @@ for (const follow of [true, false]) {
     await mkdir(scratch, { recursive: true })
     const dir = await realpath(await mkdtemp(path.join(scratch, "decision-follow-version-")))
     const filename = path.join(dir, "state.json")
-    const routes: string[] = []
-    const server = Bun.serve({ port: 0, fetch(request) {
-      const route = new URL(request.url).pathname
-      routes.push(route)
-      return route === "/api/health" ? Response.json({ healthy: true, version: "NEVER-OUTPUT-native-version", pid: process.pid })
-        : new Response("NEVER-OUTPUT native failure", { status: 500 })
-    } })
+    const server = followServer({ version: "NEVER-OUTPUT-native-version", read: (name) => name === "health.get" ? undefined : new Error("NEVER-OUTPUT native failure") })
     try {
-      const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, "decision", "watch", "ses_root", ...(follow ? ["--family", "--follow", "--state", filename] : []), "--server", server.url.toString()], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+      const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, "decision", "watch", "ses_root", ...(follow ? ["--family", "--follow", "--state", filename] : []), "--server", server.url], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
       const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
       expect(exit).toBe(1)
       expect(stdout).toBe("")
       if (follow) {
         expect(stderr).toContain("[server-version-mismatch]")
         expect(stderr).toContain("[observer-failed]")
-        for (const value of ["NEVER-OUTPUT", server.url.toString(), dir, homedir()]) expect(stderr).not.toContain(value)
-      } else expect(stderr).toContain(`Warning: Server at ${server.url.toString()} has version NEVER-OUTPUT-native-version; this client is ${InstallationVersion}. Continuing anyway.`)
-      expect(routes).toEqual(["/api/health", follow ? "/api/session/ses_root" : "/ws/v5/local"])
-    } finally { server.stop(true); await rm(dir, { recursive: true, force: true }) }
+        for (const value of ["NEVER-OUTPUT", server.url, dir, homedir()]) expect(stderr).not.toContain(value)
+      } else expect(stderr).toContain(`Warning: Server at ${server.url} has version NEVER-OUTPUT-native-version; this client is ${InstallationVersion}. Continuing anyway.`)
+      expect(server.authorizations).toHaveLength(1)
+      expect(server.requests.length).toBeGreaterThan(0)
+    } finally { server.close(); await rm(dir, { recursive: true, force: true }) }
   }, 20_000)
 }

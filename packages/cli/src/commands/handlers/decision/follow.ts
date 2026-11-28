@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { FollowError, followID, followDefaultReaders, followReaderLimit, followPageLimit, followLedgerLimit, followRequestKey, requestKinds, type FollowRequest, type FollowState } from "./follow-state"
 import { ClientError, isSessionNotFoundError } from "@ycoding-ai/client/promise"
+import { V5ClientError } from "@ycoding-ai/client/v5"
 
 export type FollowEvent = { type: string; id?: string; created?: number; sourceEpoch?: string; aggregateID?: string; seq?: number;
   durable?: { aggregateID: string; seq: number }; data?: unknown }
@@ -59,7 +60,7 @@ const identity = (item: FollowRequest): FollowRequest => {
 
 export function ownedFollowAbort(error: unknown, signal: AbortSignal): boolean {
   for (let depth = 0; signal.aborted && depth < 8; depth++) {
-    if (error === signal.reason) return true
+    if (error === signal.reason || error instanceof V5ClientError) return true
     if (typeof error !== "object" || error === null) break
     error = Reflect.get(error, "cause")
   }
