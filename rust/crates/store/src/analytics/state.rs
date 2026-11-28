@@ -244,7 +244,6 @@ pub fn record(tx: &mut Write<'_>, change: Change) -> Result<u64, Error> {
                 .ok_or(Error::Incompatible("analytics intent accounting"))?;
             if count > INTENT_LIMIT || bytes > INTENT_BYTES {
                 state.valid = false;
-                state.rebuilding = false;
             } else {
                 tx.put::<IntentTable>(&intent)?;
                 state.intents = count;
@@ -271,7 +270,6 @@ pub fn privacy_changed(tx: &mut Write<'_>, scope: Vec<u8>, purge: bool) -> Resul
         state.order = increment(state.order)?;
         state.privacy = increment(state.privacy)?;
         state.valid = false;
-        state.rebuilding = false;
         if purge && !state.purge_all && !state.purges.contains(&scope) {
             let bytes = state
                 .purges

@@ -5,6 +5,7 @@ use crate::{
     Catalog, Error, Metadata, Options, TableDeclaration, TableSpec,
     analytics::facts,
     backup,
+    budget::Budget,
     catalog::definition,
     digest::Digest,
     engine::index_storage_key,
@@ -90,18 +91,20 @@ pub fn core(
 }
 
 fn upgrade(path: &Path, options: Options, free_bytes: FreeBytes<'_>) -> Result<Outcome, Error> {
+    let budget = Budget::canonical(path)?;
     let mut builder = Database::builder();
     builder.set_cache_size(options.cache_bytes);
     match builder.open_read_only(path) {
-        Ok(database) => upgrade_open(path, path, database, options, free_bytes),
-        Err(DatabaseError::RepairAborted) => backup::recover(path, |staged| {
-            drop(builder.open(staged)?);
+        Ok(database) => upgrade_open(path, path, database, options, free_bytes, &budget),
+        Err(DatabaseError::RepairAborted) => backup::recover(path, &budget, |staged| {
+            drop(budget.open(staged, &builder)?);
             upgrade_open(
                 path,
                 staged,
                 builder.open_read_only(staged)?,
                 options,
                 free_bytes,
+                &budget,
             )
         }),
         Err(error) => Err(error.into()),
@@ -114,6 +117,7 @@ fn upgrade_open(
     database: ReadOnlyDatabase,
     options: Options,
     free_bytes: FreeBytes<'_>,
+    storage: &Budget,
 ) -> Result<Outcome, Error> {
     let target = native::catalog(DatabaseKind::Core);
     let read = database.begin_read()?;
@@ -138,6 +142,7 @@ fn upgrade_open(
     if current && matches!(&pruned, Pruned::Absent | Pruned::Upgraded { sealed: true }) {
         return Ok(Outcome::Current);
     }
+    storage.admit()?;
     if !current {
         backup::preserve(
             &read,
@@ -146,16 +151,18 @@ fn upgrade_open(
             predecessor.catalog()?,
             &metadata,
             free_bytes,
+            storage,
         )?;
     }
     drop(read);
     drop(database);
-    pruned.upgrade(path, options, &metadata, free_bytes)?;
+    pruned.upgrade(path, options, &metadata, free_bytes, storage)?;
     if !current {
         migrate(
-            &Database::builder()
-                .set_cache_size(options.cache_bytes)
-                .open(source)?,
+            &storage.open(
+                source,
+                Database::builder().set_cache_size(options.cache_bytes),
+            )?,
             predecessor,
             decimals,
         )?;
@@ -289,13 +296,17 @@ impl Pruned {
         options: Options,
         metadata: &Metadata,
         free_bytes: FreeBytes<'_>,
+        storage: &Budget,
     ) -> Result<(), Error> {
         let backup = backup::path(database);
         match self {
             Self::Absent | Self::Upgraded { sealed: true } => Ok(()),
-            Self::Upgraded { sealed: false } => {
-                backup::reseal(database, native::catalog(DatabaseKind::Core), metadata)
-            }
+            Self::Upgraded { sealed: false } => backup::reseal(
+                database,
+                native::catalog(DatabaseKind::Core),
+                metadata,
+                storage,
+            ),
             Self::Predecessor {
                 predecessor,
                 decimals,
@@ -309,16 +320,23 @@ impl Pruned {
                         predecessor.catalog()?,
                         metadata,
                         free_bytes,
+                        storage,
                     )?;
                 }
                 migrate(
-                    &Database::builder()
-                        .set_cache_size(options.cache_bytes)
-                        .open(&backup)?,
+                    &storage.open(
+                        &backup,
+                        Database::builder().set_cache_size(options.cache_bytes),
+                    )?,
                     predecessor,
                     decimals,
                 )?;
-                backup::reseal(database, native::catalog(DatabaseKind::Core), metadata)
+                backup::reseal(
+                    database,
+                    native::catalog(DatabaseKind::Core),
+                    metadata,
+                    storage,
+                )
             }
         }
     }

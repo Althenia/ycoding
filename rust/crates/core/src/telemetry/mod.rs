@@ -41,6 +41,7 @@ impl PruningError {
             Self::Store(error) | Self::Analytics(AnalyticsError::Store(error)) => match error {
                 StoreError::QueueFull => "storage request queue full",
                 StoreError::SnapshotLimit => "storage snapshot limit reached",
+                StoreError::StorageBudgetExceeded => "storage budget exhausted",
                 StoreError::Domain {
                     kind: "transaction_work_limit",
                     ..

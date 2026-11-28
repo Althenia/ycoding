@@ -54,6 +54,21 @@ impl Scratch {
         )
         .unwrap()
     }
+
+    fn backup_artifact_count(&self) -> usize {
+        std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| {
+                if entry.file_name() != "core.redb.storage-budget.lock" {
+                    return true;
+                }
+                assert!(entry.file_type().unwrap().is_file());
+                assert_eq!(entry.metadata().unwrap().len(), 0);
+                false
+            })
+            .count()
+    }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -92,7 +107,7 @@ fn space_gate_exact_threshold_retry_marker_restore_and_reopen() {
         backup::Status::Ready
     );
     assert!(backup::marker(&scratch.database()).is_file());
-    assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 3);
+    assert_eq!(scratch.backup_artifact_count(), 3);
     let restored = scratch.0.join("restored.redb");
     std::fs::copy(backup::path(&scratch.database()), &restored).unwrap();
     let restore = Store::open(&restored, Options::core(), CATALOG).unwrap();
@@ -263,7 +278,7 @@ fn atomic_publication_never_overwrites_a_target_created_during_copy() {
         b"reserved recovery artifact"
     );
     assert!(!backup::marker(&scratch.database()).exists());
-    assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 2);
+    assert_eq!(scratch.backup_artifact_count(), 2);
     std::fs::remove_file(&target).unwrap();
     assert_eq!(
         store.prepare_pruning(1, |_| Ok(u64::MAX)).unwrap(),
@@ -286,7 +301,7 @@ fn publication_failure_recovers_verified_file_without_recopying_and_rejects_fore
         backup::Status::Blocked { .. }
     ));
     assert!(backup::path(&scratch.database()).is_file());
-    assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 3);
+    assert_eq!(scratch.backup_artifact_count(), 3);
     std::fs::remove_dir(&marker).unwrap();
     assert_eq!(
         store
@@ -319,7 +334,7 @@ fn copy_failure_leaves_no_partial_backup_and_retries() {
     assert!(matches!(status, backup::Status::Blocked { .. }));
     assert!(!backup::path(&scratch.database()).exists());
     assert!(!backup::marker(&scratch.database()).exists());
-    assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+    assert_eq!(scratch.backup_artifact_count(), 1);
     assert_eq!(
         store.prepare_pruning(1, |_| Ok(u64::MAX)).unwrap(),
         backup::Status::Ready

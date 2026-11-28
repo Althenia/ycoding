@@ -1130,7 +1130,7 @@ fn helper_memory() -> Arc<memory::Service> {
         .clone()
 }
 
-fn configuration() -> Configuration {
+pub fn configuration() -> Configuration {
     let rule = |action: &str, resource: &str, effect: &str| permission::Rule {
         action: action.into(),
         resource: resource.into(),

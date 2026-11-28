@@ -1,5 +1,6 @@
 pub mod analytics;
 pub mod backup;
+mod budget;
 pub mod bun_import;
 mod catalog;
 pub mod coordination;

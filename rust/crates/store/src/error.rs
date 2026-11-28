@@ -16,6 +16,7 @@ pub enum Error {
     TransactionAborted,
     QueueFull,
     SnapshotLimit,
+    StorageBudgetExceeded,
     WriterFenced,
     WriterPanicked,
     Closed,
@@ -48,6 +49,7 @@ impl fmt::Display for Error {
             Self::TransactionAborted => f.write_str("transaction aborted after a failed operation"),
             Self::QueueFull => f.write_str("storage request queue full"),
             Self::SnapshotLimit => f.write_str("read snapshot limit reached"),
+            Self::StorageBudgetExceeded => f.write_str("canonical storage budget exhausted"),
             Self::WriterFenced => {
                 f.write_str("writer fenced; close, reopen and reconcile before mutation")
             }
@@ -76,14 +78,26 @@ impl std::error::Error for Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
+        if error
+            .get_ref()
+            .is_some_and(|source| source.is::<crate::budget::Exhausted>())
+        {
+            Self::StorageBudgetExceeded
+        } else {
+            Self::Io(error)
+        }
     }
 }
 
 macro_rules! storage_error {
     ($($error:ty),+ $(,)?) => { $(
         impl From<$error> for Error {
-            fn from(error: $error) -> Self { Self::Storage(error.into()) }
+            fn from(error: $error) -> Self {
+                match error.into() {
+                    redb::Error::Io(error) if error.get_ref().is_some_and(|source| source.is::<crate::budget::Exhausted>()) => Self::StorageBudgetExceeded,
+                    error => Self::Storage(error),
+                }
+            }
         }
     )+ };
 }

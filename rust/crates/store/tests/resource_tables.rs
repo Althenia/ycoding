@@ -47,6 +47,7 @@ fn catalog() -> Catalog {
             project::TABLES
                 .iter()
                 .chain(session::TABLES)
+                .chain(ycoding_store::coordination::TABLES)
                 .chain(resources::TABLES)
                 .chain(ycoding_store::database_format::TABLES)
                 .chain(ANALYTICS.tables())
@@ -295,7 +296,7 @@ fn resource_revision_and_session_cascades_remove_all_foreign_children() {
         snapshot
             .get::<resources::StateBlobTable>(&tuple_key(&[KeyPart::String(&hash())]))
             .unwrap()
-            .is_some()
+            .is_none()
     );
     assert!(
         snapshot
@@ -934,10 +935,16 @@ fn provider_blob_restrict_capture_upsert_and_rebase_preserve_shared_content() {
             assert_eq!(resources::state_blob_references(tx, &new.digest)?, 1);
             resources::rebase_state(tx, &"s".into(), -5)?;
             assert_eq!(resources::state_blob_references(tx, &new.digest)?, 0);
-            assert!(resources::delete_state_blob(tx, &new.digest)?);
+            assert!(
+                tx.get::<resources::StateBlobTable>(&key_of(&new.digest))?
+                    .is_none()
+            );
             session::delete(tx, &"other".into())?;
             assert_eq!(resources::state_blob_references(tx, &hash())?, 0);
-            assert!(resources::delete_state_blob(tx, &hash())?);
+            assert!(
+                tx.get::<resources::StateBlobTable>(&key_of(&hash()))?
+                    .is_none()
+            );
             Ok(())
         })
         .unwrap()
@@ -1892,4 +1899,314 @@ fn latency_counter_sample_and_intent_rollback_together_and_overflow_latches() {
             .high_water,
         i64::MAX
     );
+}
+
+fn key_of(digest: &LosslessString) -> Vec<u8> {
+    tuple_key(&[KeyPart::String(digest)])
+}
+
+fn sized_blob(digit: char, payload_bytes: usize) -> resources::StateBlob {
+    resources::StateBlob {
+        digest: digit.to_string().repeat(64).into(),
+        provider: "p".into(),
+        model_id: "m".into(),
+        item_type: "opaque".into(),
+        content: doc(&format!(r#"{{"payload":"{}"}}"#, "x".repeat(payload_bytes))),
+        time_created: 0,
+    }
+}
+
+fn state_message(id: &str, session: &str, seq: i64) -> session::Message {
+    session::Message {
+        id: id.into(),
+        session_id: session.into(),
+        type_: "assistant".into(),
+        seq,
+        time_created: 0,
+        time_updated: 0,
+        data: JsonValue::Null,
+    }
+}
+
+fn state_link_for(
+    session: &str,
+    message: &str,
+    ordinal: i64,
+    blob: &resources::StateBlob,
+) -> resources::StateLink {
+    resources::StateLink {
+        session_id: session.into(),
+        message_id: message.into(),
+        part_ordinal: ordinal,
+        blob_digest: blob.digest.clone(),
+        ..link()
+    }
+}
+
+fn blob_exists(store: &Store, blob: &resources::StateBlob) -> bool {
+    store
+        .snapshot()
+        .unwrap()
+        .get::<resources::StateBlobTable>(&tuple_key(&[KeyPart::String(&blob.digest)]))
+        .unwrap()
+        .is_some()
+}
+
+fn references(store: &Store, blob: &resources::StateBlob) -> usize {
+    let digest = blob.digest.clone();
+    store
+        .submit(move |tx| resources::state_blob_references(tx, &digest))
+        .unwrap()
+        .wait()
+        .unwrap()
+}
+
+fn case_dir(name: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("YCODING_STORAGE_FIXTURE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("provider-state-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn blob_footprint(path: &std::path::Path) -> (u64, u64) {
+    use redb::{ReadableDatabase, ReadableTableMetadata, TableHandle};
+    let database = redb::ReadOnlyDatabase::open(path).unwrap();
+    let read = database.begin_read().unwrap();
+    let handle = read
+        .list_tables()
+        .unwrap()
+        .find(|handle| handle.name() == "session_provider_state_blob")
+        .unwrap();
+    let table = read.open_untyped_table(handle).unwrap();
+    (table.len().unwrap(), table.stats().unwrap().stored_bytes())
+}
+
+fn staged<F>(name: &str, setup: F) -> (std::path::PathBuf, std::path::PathBuf, (u64, u64))
+where
+    F: FnOnce(&mut ycoding_store::Write<'_>) -> Result<(), Error> + Send + 'static,
+{
+    let dir = case_dir(name);
+    let path = dir.join("core.redb");
+    let store =
+        Store::initialize(&path, Options::core(), catalog(), Metadata::new([3; 16], 7)).unwrap();
+    seed(&store);
+    store.submit(setup).unwrap().wait().unwrap();
+    store.shutdown().unwrap();
+    let before = blob_footprint(&path);
+    eprintln!(
+        "provider-state {name} before: blobs={} stored_bytes={}",
+        before.0, before.1
+    );
+    (dir, path, before)
+}
+
+fn reopened(path: &std::path::Path) -> Store {
+    Store::open(path, Options::core(), catalog()).unwrap()
+}
+
+fn finished(name: &str, store: Store, path: &std::path::Path) -> (u64, u64) {
+    store.shutdown().unwrap();
+    let after = blob_footprint(path);
+    eprintln!(
+        "provider-state {name} after: blobs={} stored_bytes={}",
+        after.0, after.1
+    );
+    after
+}
+
+fn capture(
+    tx: &mut ycoding_store::Write<'_>,
+    session: &str,
+    message: &str,
+    ordinal: i64,
+    revision: i64,
+    blob: &resources::StateBlob,
+) -> Result<(), Error> {
+    let mut link = state_link_for(session, message, ordinal, blob);
+    link.context_revision = revision;
+    resources::capture_state(tx, blob, &link)
+}
+
+fn link_reads_back(
+    store: &Store,
+    session: &str,
+    message: &str,
+    ordinal: i64,
+    blob: &resources::StateBlob,
+) {
+    let snapshot = store.snapshot().unwrap();
+    let link = snapshot
+        .get::<resources::StateLinkTable>(&resources::StateLinkTable::primary_key(&state_link_for(
+            session, message, ordinal, blob,
+        )))
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.blob_digest, blob.digest);
+    assert_eq!(
+        snapshot
+            .get::<resources::StateBlobTable>(&tuple_key(&[KeyPart::String(&link.blob_digest)]))
+            .unwrap()
+            .unwrap()
+            .content,
+        blob.content
+    );
+}
+
+#[test]
+fn deleting_a_session_reclaims_its_unique_provider_payload() {
+    let unique = sized_blob('1', 4096);
+    let other = sized_blob('2', 2048);
+    let (dir, path, before) = staged("unique", {
+        let (unique, other) = (unique.clone(), other.clone());
+        move |tx| {
+            capture(tx, "s", "m1", 0, 0, &unique)?;
+            capture(tx, "other", "mo", 0, 0, &other)
+        }
+    });
+    assert_eq!(before.0, 2);
+    let store = reopened(&path);
+    store
+        .submit(|tx| session::delete(tx, &"s".into()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(!blob_exists(&store, &unique));
+    assert_eq!(references(&store, &unique), 0);
+    link_reads_back(&store, "other", "mo", 0, &other);
+    let after = finished("unique", store, &path);
+    assert_eq!(after.0, 1);
+    assert!(before.1 - after.1 >= 4096);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_payload_shared_by_two_sessions_survives_deleting_one() {
+    let shared = sized_blob('3', 8192);
+    let (dir, path, before) = staged("shared", {
+        let shared = shared.clone();
+        move |tx| {
+            capture(tx, "s", "m1", 0, 0, &shared)?;
+            capture(tx, "other", "mo", 0, 0, &shared)
+        }
+    });
+    assert_eq!(before.0, 1);
+    let store = reopened(&path);
+    assert_eq!(references(&store, &shared), 2);
+    store
+        .submit(|tx| session::delete(tx, &"s".into()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(references(&store, &shared), 1);
+    link_reads_back(&store, "other", "mo", 0, &shared);
+    let after = finished("shared", store, &path);
+    assert_eq!(after, before);
+    let store = reopened(&path);
+    link_reads_back(&store, "other", "mo", 0, &shared);
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn revision_and_rebase_cascades_keep_payloads_a_retained_checkpoint_references() {
+    let kept = sized_blob('4', 4096);
+    let dropped_revision = sized_blob('5', 2048);
+    let dropped_rebase = sized_blob('6', 1024);
+    let (dir, path, before) = staged("cascade", {
+        let (kept, dropped_revision, dropped_rebase) = (
+            kept.clone(),
+            dropped_revision.clone(),
+            dropped_rebase.clone(),
+        );
+        move |tx| {
+            session::RevisionTable::put(
+                tx,
+                &session::Revision {
+                    parent_revision: None,
+                    ..revision("s", 1)
+                },
+            )?;
+            session::MessageTable::put(tx, &state_message("m1", "s", 1))?;
+            session::MessageTable::put(tx, &state_message("m2", "s", 2))?;
+            capture(tx, "s", "m1", 0, 0, &kept)?;
+            capture(tx, "s", "m1", 1, 0, &dropped_revision)?;
+            capture(tx, "s", "mc", 0, 1, &kept)?;
+            capture(tx, "s", "m2", 0, 1, &dropped_rebase)?;
+            capture(tx, "s", "m1", 2, 1, &dropped_rebase)
+        }
+    });
+    assert_eq!(before.0, 3);
+    let store = reopened(&path);
+    store
+        .submit(|tx| session::delete_revision(tx, &"s".into(), 0))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(blob_exists(&store, &kept));
+    assert!(!blob_exists(&store, &dropped_revision));
+    assert_eq!(references(&store, &kept), 1);
+    link_reads_back(&store, "s", "mc", 0, &kept);
+    store
+        .submit(|tx| resources::rebase_state(tx, &"s".into(), 1))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(blob_exists(&store, &dropped_rebase));
+    assert_eq!(references(&store, &dropped_rebase), 1);
+    link_reads_back(&store, "s", "m2", 0, &dropped_rebase);
+    store
+        .submit(|tx| resources::rebase_state(tx, &"s".into(), 2))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(!blob_exists(&store, &dropped_rebase));
+    assert!(blob_exists(&store, &kept));
+    let after = finished("cascade", store, &path);
+    assert_eq!(after.0, 1);
+    assert!(before.1 - after.1 >= 2048 + 1024);
+    let store = reopened(&path);
+    link_reads_back(&store, "s", "mc", 0, &kept);
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_aborted_cascade_leaves_every_link_and_payload_unchanged() {
+    let unique = sized_blob('7', 4096);
+    let shared = sized_blob('8', 2048);
+    let (dir, path, before) = staged("abort", {
+        let (unique, shared) = (unique.clone(), shared.clone());
+        move |tx| {
+            capture(tx, "s", "m1", 0, 0, &unique)?;
+            capture(tx, "s", "m1", 1, 0, &shared)?;
+            capture(tx, "other", "mo", 0, 0, &shared)
+        }
+    });
+    let store = reopened(&path);
+    let unique_digest = unique.digest.clone();
+    assert!(matches!(
+        store
+            .submit(move |tx| {
+                session::delete(tx, &"s".into())?;
+                assert!(
+                    tx.get::<resources::StateBlobTable>(&key_of(&unique_digest))?
+                        .is_none()
+                );
+                Err::<(), _>(Error::Rejected("abort after cascade"))
+            })
+            .unwrap()
+            .wait(),
+        Err(Error::Rejected("abort after cascade"))
+    ));
+    assert!(blob_exists(&store, &unique) && blob_exists(&store, &shared));
+    assert_eq!(references(&store, &unique), 1);
+    assert_eq!(references(&store, &shared), 2);
+    link_reads_back(&store, "s", "m1", 0, &unique);
+    link_reads_back(&store, "other", "mo", 0, &shared);
+    let after = finished("abort", store, &path);
+    assert_eq!(after, before);
+    std::fs::remove_dir_all(dir).unwrap();
 }

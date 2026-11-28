@@ -36,9 +36,65 @@ impl DerefMut for Native {
     }
 }
 
-pub(super) fn open(path: &Path, spill: &Path) -> Result<Native, Error> {
-    let path =
-        CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::Configuration)?;
+unsafe extern "C" {
+    fn ycoding_analytics_configure_storage(
+        config: ffi::duckdb_config,
+        root: *const std::ffi::c_char,
+        bytes: u64,
+        observer: Option<extern "C" fn(u64, u64, u8)>,
+    ) -> u32;
+
+    #[cfg(test)]
+    fn ycoding_analytics_measure_storage(
+        root: *const std::ffi::c_char,
+        apparent: *mut u64,
+        allocated: *mut u64,
+    ) -> bool;
+}
+
+#[cfg(test)]
+type StorageObserver = extern "C" fn(u64, u64, u8);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static STORAGE_OBSERVER: std::cell::Cell<Option<StorageObserver>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn storage_footprint(root: &Path) -> (u64, u64) {
+    let root = CString::new(root.to_str().unwrap()).unwrap();
+    let (mut apparent, mut allocated) = (0, 0);
+    assert!(unsafe {
+        ycoding_analytics_measure_storage(root.as_ptr(), &mut apparent, &mut allocated)
+    });
+    (apparent, allocated)
+}
+
+pub(super) fn storage_exhausted(message: &str) -> bool {
+    message.contains("YCoding analytics storage budget exhausted")
+        || message.contains("This limit was set by the 'max_temp_directory_size' setting.")
+}
+
+pub(super) fn open(root: &Path, filename: Option<&str>, bytes: u64) -> Result<Native, Error> {
+    let root = root.canonicalize()?;
+    let spill = root.join("spill");
+    match std::fs::create_dir(&spill) {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::symlink_metadata(&spill)?.is_dir() => {}
+        Err(error) => return Err(error.into()),
+    }
+    let spill = spill.join(if filename.is_some() {
+        "mirror"
+    } else {
+        "snapshot"
+    });
+    let path = filename.map_or_else(|| Path::new(":memory:").to_owned(), |name| root.join(name));
+    let path = CString::new(path.to_str().ok_or(Error::Configuration)?)
+        .map_err(|_| Error::Configuration)?;
+    let root = CString::new(root.to_str().ok_or(Error::Configuration)?)
+        .map_err(|_| Error::Configuration)?;
     let settings = [
         (
             "temp_directory",
@@ -75,18 +131,40 @@ pub(super) fn open(path: &Path, spill: &Path) -> Result<Native, Error> {
         }
         return Err(Error::Configuration);
     }
+    #[cfg(test)]
+    let observer = STORAGE_OBSERVER.get();
+    #[cfg(not(test))]
+    let observer = None;
+    let storage =
+        unsafe { ycoding_analytics_configure_storage(config, root.as_ptr(), bytes, observer) };
+    if storage != 0 {
+        unsafe { ffi::duckdb_destroy_config(&mut config) };
+        return Err(if storage == 1 {
+            Error::StorageBudgetExceeded
+        } else {
+            Error::Configuration
+        });
+    }
     let mut database = Database(ptr::null_mut());
     let mut error = ptr::null_mut();
     let opened =
         unsafe { ffi::duckdb_open_ext(path.as_ptr(), &mut database.0, config, &mut error) };
-    unsafe {
+    let exhausted = unsafe {
         ffi::duckdb_destroy_config(&mut config);
         if !error.is_null() {
+            let exhausted = storage_exhausted(&std::ffi::CStr::from_ptr(error).to_string_lossy());
             ffi::duckdb_free(error.cast());
+            exhausted
+        } else {
+            false
         }
-    }
+    };
     if opened != ffi::duckdb_state_DuckDBSuccess || database.0.is_null() {
-        return Err(Error::Unavailable);
+        return Err(if exhausted {
+            Error::StorageBudgetExceeded
+        } else {
+            Error::Unavailable
+        });
     }
     let mut raw = ptr::null_mut();
     if unsafe { ffi::duckdb_connect(database.0, &mut raw) } != ffi::duckdb_state_DuckDBSuccess {

@@ -12,6 +12,7 @@ use duckdb::{Appender, Connection, appender_params_from_iter, params_from_iter};
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -49,7 +50,9 @@ pub(super) fn run(
     root: PathBuf,
     sources: &'static [Source],
     receiver: mpsc::Receiver<Command>,
-    wake_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake_pending: std::sync::Arc<AtomicBool>,
+    storage_exhausted: std::sync::Arc<AtomicBool>,
+    storage_bytes: u64,
 ) {
     let mut worker = Worker {
         schema: schema(sources),
@@ -60,8 +63,10 @@ pub(super) fn run(
         generation: None,
         progress: None,
         staged: None,
+        storage_bytes,
         #[cfg(test)]
         before_release: None,
+        lease: None,
     };
     while let Ok(command) = receiver.recv() {
         let cancellation = &command.cancellation;
@@ -69,11 +74,24 @@ pub(super) fn run(
         match command.request {
             Request::Operation(operation, reply) => {
                 if matches!(&operation, Operation::Wake) {
-                    wake_pending.store(false, std::sync::atomic::Ordering::Release);
+                    wake_pending.store(false, Ordering::Release);
                 }
+                let updates_storage = matches!(
+                    &operation,
+                    Operation::Wake | Operation::Rebuild | Operation::Purge | Operation::Report(..)
+                );
                 let result = serve(&mut worker, cancellation, deadline, |worker| {
                     worker.execute(operation, cancellation, deadline)
                 });
+                let querying = cancellation
+                    .0
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .querying;
+                if updates_storage && (!querying || result.is_ok()) {
+                    publish_storage(&storage_exhausted, &result);
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }
@@ -82,9 +100,20 @@ pub(super) fn run(
                 let result = serve(&mut worker, cancellation, deadline, |worker| {
                     worker.maintain(cancellation, deadline)
                 });
+                if !matches!(result, Ok(Maintenance::Pending)) {
+                    publish_storage(&storage_exhausted, &result);
+                }
                 let _ = reply.send(result);
             }
         }
+    }
+}
+
+fn publish_storage<T>(exhausted: &AtomicBool, result: &Result<T, Error>) {
+    match result {
+        Ok(_) => exhausted.store(false, Ordering::Release),
+        Err(Error::StorageBudgetExceeded) => exhausted.store(true, Ordering::Release),
+        Err(_) => {}
     }
 }
 
@@ -98,12 +127,18 @@ fn serve<T>(
         .enter(Phase::Worker, None, deadline)
         .and_then(|_| {
             DeadlineGuard::start(cancellation.clone(), deadline).and_then(|guard| {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(worker)))
-                        .unwrap_or_else(|_| {
-                            worker.progress = None;
-                            Err(Error::Unavailable)
-                        });
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if worker.lease.is_none() {
+                        let lease = lock_root(&worker.root)?;
+                        cleanup_spill(&worker.root)?;
+                        worker.lease = Some(lease);
+                    }
+                    work(worker)
+                }))
+                .unwrap_or_else(|_| {
+                    worker.progress = None;
+                    Err(Error::Unavailable)
+                });
                 drop(guard);
                 cancellation.check(deadline).and(result)
             })
@@ -298,8 +333,10 @@ struct Worker {
     generation: Option<u64>,
     progress: Option<Progress>,
     staged: Option<StagedReport>,
+    storage_bytes: u64,
     #[cfg(test)]
     before_release: Option<Box<dyn FnOnce() + Send>>,
+    lease: Option<std::fs::File>,
 }
 impl Worker {
     fn execute(
@@ -436,7 +473,7 @@ impl Worker {
             return self.finish_snapshot_report(&captured, result);
         }
         self.staged.take();
-        let mut connection = numeric::open(Path::new(":memory:"), &self.root.join("spill"))?;
+        let mut connection = numeric::open(&self.root, None, self.storage_bytes)?;
         cancellation.attach(&connection);
         cancellation.querying();
         snapshot.reset_reads();
@@ -559,7 +596,12 @@ impl Worker {
         if self.generation != Some(captured.generation) {
             cancellation.enter(Phase::SynchronizeOpen, None, deadline)?;
             self.connection.take();
-            self.connection = open(&self.root, &captured).ok();
+            cleanup(&self.root, Some(&filename(&captured)))?;
+            self.connection = match open(&self.root, &captured, self.storage_bytes) {
+                Ok(connection) => Some(connection),
+                Err(error @ Error::StorageBudgetExceeded) => return Err(error),
+                Err(_) => None,
+            };
             self.generation = self.connection.as_ref().map(|_| captured.generation);
         }
         let checkpoint = self
@@ -634,6 +676,9 @@ impl Worker {
         };
         if active.pending_purge() {
             self.finish_purge(cancellation, deadline)?;
+        } else {
+            cancellation.enter(Phase::RebuildCleanup, None, deadline)?;
+            cleanup(&self.root, Some(&filename(&active)))?;
         }
         Ok(Maintenance::Complete)
     }
@@ -689,7 +734,6 @@ impl Worker {
             .submit(move |tx| {
                 let mut current = state::current(tx)?;
                 current.valid = false;
-                current.rebuilding = false;
                 tx.put::<DeliveryTable>(&current)
             })?
             .wait()?;
@@ -729,11 +773,13 @@ impl Worker {
             }
         }
         cancellation.enter(Phase::RebuildCleanup, None, deadline)?;
-        cleanup(&self.root, Some(&filename(&old)))?;
-        let spill = self.root.join("spill");
-        if spill.exists() {
-            std::fs::remove_dir_all(spill)?;
-        }
+        let keep = if old.rebuilding {
+            previous_generation(&self.root, &old)?
+        } else {
+            Some(filename(&old))
+        };
+        cleanup(&self.root, keep.as_deref())?;
+        cleanup_spill(&self.root)?;
         cancellation.enter(Phase::GenerationCapture, None, deadline)?;
         let (captured, snapshot) = self
             .store
@@ -750,7 +796,7 @@ impl Worker {
             })?
             .wait()?;
         cancellation.enter(Phase::ConnectionOpen, None, deadline)?;
-        let connection = open(&self.root, &captured)?;
+        let connection = open(&self.root, &captured, self.storage_bytes)?;
         cancellation.attach(&connection);
         cancellation.enter(Phase::SchemaCreate, None, deadline)?;
         create(&connection, self.sources)?;
@@ -832,6 +878,13 @@ impl Worker {
                 )?;
             }
             drop(snapshot);
+            cancellation.enter(Phase::ActivationCheckpoint, None, deadline)?;
+            #[cfg(test)]
+            tests::arm_checkpoint_crash(true);
+            let checkpoint = progress.connection.execute_batch("CHECKPOINT");
+            #[cfg(test)]
+            tests::arm_checkpoint_crash(false);
+            checkpoint?;
             cancellation.enter(Phase::ActivationAcknowledge, None, deadline)?;
             if acknowledge(&self.store, &current, intents, true)? {
                 let progress = self.progress.take().ok_or(Error::Unavailable)?;
@@ -1016,14 +1069,14 @@ fn apply(
 fn source_error(source: &str, operation: &str, error: duckdb::Error) -> Error {
     match error {
         duckdb::Error::DuckDBFailure(code, Some(message)) => {
-            Error::Duck(duckdb::Error::DuckDBFailure(
+            Error::from(duckdb::Error::DuckDBFailure(
                 code,
                 Some(format!(
                     "Analytics source {source} ({operation}): {message}"
                 )),
             ))
         }
-        error => Error::Duck(error),
+        error => Error::from(error),
     }
 }
 
@@ -1290,6 +1343,35 @@ fn filename(state: &Delivery) -> String {
         state.source_generation, state.generation
     )
 }
+const ROOT_LOCK: &str = ".owner.lock";
+
+fn lock_root(root: &Path) -> Result<std::fs::File, Error> {
+    private_root(root)?;
+    let path = root.join(ROOT_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != 0 {
+        return Err(Error::Configuration);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(Error::Configuration);
+        }
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Busy),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 pub(super) fn private_root(root: &Path) -> Result<(), Error> {
     match std::fs::symlink_metadata(root) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
@@ -1320,7 +1402,7 @@ pub(super) fn private_root(root: &Path) -> Result<(), Error> {
             .map_err(|_| Error::Configuration)?;
         let kind = entry.file_type()?;
         if kind.is_symlink()
-            || (name != "spill" && (!kind.is_file() || !owned_file(&name)))
+            || (name != "spill" && (!kind.is_file() || (name != ROOT_LOCK && !owned_file(&name))))
             || (name == "spill" && !kind.is_dir())
         {
             return Err(Error::Configuration);
@@ -1329,12 +1411,61 @@ pub(super) fn private_root(root: &Path) -> Result<(), Error> {
     Ok(())
 }
 fn owned_file(name: &str) -> bool {
-    name.starts_with("generation-")
-        && (name.ends_with(".duckdb") || name.ends_with(".duckdb.wal"))
-        && name
+    let Some(name) = name.strip_prefix("generation-") else {
+        return false;
+    };
+    let Some((base, suffix)) = name.split_once(".duckdb") else {
+        return false;
+    };
+    if !matches!(suffix, "" | ".wal" | ".wal.checkpoint" | ".wal.recovery") {
+        return false;
+    }
+    let mut parts = base.split('-');
+    let Some(identity) = parts.next() else {
+        return false;
+    };
+    identity.len() == 32
+        && identity
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        && parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && parts.next().is_none()
 }
+
+fn previous_generation(root: &Path, candidate: &Delivery) -> Result<Option<String>, Error> {
+    let filename = filename(candidate);
+    let (prefix, _) = filename.rsplit_once('-').ok_or(Error::Configuration)?;
+    let mut previous = None;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::Configuration)?;
+        let Some((base, _)) = name.split_once(".duckdb") else {
+            continue;
+        };
+        let Some((identity, generation)) = base.rsplit_once('-') else {
+            continue;
+        };
+        if identity != prefix || !owned_file(&name) {
+            continue;
+        }
+        if let Ok(generation) = generation.parse::<u64>()
+            && generation < candidate.generation
+            && previous.is_none_or(|previous| previous < generation)
+        {
+            previous = Some(generation);
+        }
+    }
+    Ok(previous.map(|generation| format!("{prefix}-{generation}.duckdb")))
+}
+
 fn cleanup(root: &Path, keep: Option<&str>) -> Result<(), Error> {
     private_root(root)?;
     for entry in std::fs::read_dir(root)? {
@@ -1344,7 +1475,12 @@ fn cleanup(root: &Path, keep: Option<&str>) -> Result<(), Error> {
             .into_string()
             .map_err(|_| Error::Configuration)?;
         if !owned_file(&name)
-            || keep.is_some_and(|keep| name == keep || name == format!("{keep}.wal"))
+            || keep.is_some_and(|keep| {
+                name == keep
+                    || [".wal", ".wal.checkpoint", ".wal.recovery"]
+                        .iter()
+                        .any(|suffix| name == format!("{keep}{suffix}"))
+            })
         {
             continue;
         }
@@ -1352,12 +1488,57 @@ fn cleanup(root: &Path, keep: Option<&str>) -> Result<(), Error> {
     }
     Ok(())
 }
-fn open(root: &Path, state: &Delivery) -> Result<numeric::Native, Error> {
+fn cleanup_spill(root: &Path) -> Result<(), Error> {
     let spill = root.join("spill");
-    if !spill.exists() {
-        std::fs::create_dir(&spill)?;
+    for directory in [spill.clone(), spill.join("mirror"), spill.join("snapshot")] {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !std::fs::symlink_metadata(&directory)?.is_dir() {
+            return Err(Error::Configuration);
+        }
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(Error::Configuration);
+            };
+            let number =
+                |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+            let owned = name
+                .strip_prefix("duckdb_temp_block-")
+                .and_then(|name| name.strip_suffix(".block"))
+                .is_some_and(number)
+                || name
+                    .strip_prefix("duckdb_temp_storage_")
+                    .and_then(|name| name.strip_suffix(".tmp"))
+                    .and_then(|name| name.rsplit_once('-'))
+                    .is_some_and(|(kind, id)| {
+                        !kind.is_empty()
+                            && kind
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                            && number(id)
+                    });
+            if directory == spill
+                && matches!(name, "mirror" | "snapshot")
+                && entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            if !owned || !entry.file_type()?.is_file() {
+                return Err(Error::Configuration);
+            }
+            std::fs::remove_file(entry.path())?;
+        }
     }
-    numeric::open(&root.join(filename(state)), &spill)
+    Ok(())
+}
+
+fn open(root: &Path, state: &Delivery, bytes: u64) -> Result<numeric::Native, Error> {
+    numeric::open(root, Some(&filename(state)), bytes)
 }
 
 struct DeadlineGuard {

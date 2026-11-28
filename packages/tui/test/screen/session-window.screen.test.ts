@@ -45,7 +45,7 @@ test("an initial history failure preserves the draft and a successful retry enab
   fixture.release()
   let failed = true
   const screen = await renderScreen({ width: 120, height: 36, args: { sessionID: fixture.sessionID }, settle: "Retry history", state: "/tmp/ycoding-tui-perf/state", config: { session: { sidebar: "hide" } }, route: (url, request) => {
-    if (url.pathname.endsWith("/snapshot") && failed) return json({ message: "History unavailable" }, { status: 503 })
+    if (url.pathname.endsWith("/snapshot") && failed) return json({ _tag: "InvalidRequestError", kind: "unavailable", message: "Session store unavailable" }, { status: 400 })
     return fixture.route(url, request)
   } })
   const wait = async (ready: () => boolean) => {
@@ -54,6 +54,7 @@ test("an initial history failure preserves the draft and a successful retry enab
     expect(ready()).toBe(true)
   }
   try {
+    await wait(() => screen.frame().includes("Session store unavailable"))
     const editor = screen.renderer.currentFocusedEditor
     await screen.input.typeText("Keep this draft")
     screen.input.pressKey("RETURN")
@@ -67,6 +68,7 @@ test("an initial history failure preserves the draft and a successful retry enab
     await screen.renderOnce()
     screen.input.pressKey("RETURN")
     await wait(() => screen.frame().includes("Synthetic response 199"))
+    expect(screen.frame()).not.toContain("Session store unavailable")
     expect(screen.frame()).toContain("Keep this draft")
     expect(fixture.snapshotQueries).toEqual(["?limit=100"])
     await wait(() => screen.renderer.currentFocusedEditor === editor)

@@ -31,6 +31,7 @@ pub const REPORT_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BYTES: usize = 64 * 1024;
 pub const REPORT_ROWS: usize = 4096;
 pub const REPORT_BYTES: usize = 8 * 1024 * 1024;
+pub const STORAGE_BYTES: u64 = 1024 * 1024 * 1024;
 const PRESENTATION_LIMIT: usize = 32;
 const PRESENTATION_CONCURRENCY: usize = 4;
 static INSTANCE: AtomicBool = AtomicBool::new(false);
@@ -142,6 +143,7 @@ pub enum Error {
     Closed,
     Configuration,
     Limit,
+    StorageBudgetExceeded,
     Preparation,
 }
 impl std::fmt::Display for Error {
@@ -157,6 +159,10 @@ impl From<crate::Error> for Error {
 }
 impl From<duckdb::Error> for Error {
     fn from(value: duckdb::Error) -> Self {
+        if matches!(&value, duckdb::Error::DuckDBFailure(_, Some(message)) if numeric::storage_exhausted(message))
+        {
+            return Self::StorageBudgetExceeded;
+        }
         Self::Duck(value)
     }
 }
@@ -238,6 +244,7 @@ enum Phase {
     RebuildCommit,
     ActivationRead,
     ActivationApply,
+    ActivationCheckpoint,
     ActivationAcknowledge,
     PurgeCleanup,
     PurgeAcknowledge,
@@ -385,6 +392,15 @@ impl Engine {
         root: impl AsRef<Path>,
         sources: &'static [Source],
     ) -> Result<Self, Error> {
+        Self::start_with_budget(store, root.as_ref(), sources, STORAGE_BYTES)
+    }
+
+    fn start_with_budget(
+        store: crate::Client,
+        root: &Path,
+        sources: &'static [Source],
+        storage_bytes: u64,
+    ) -> Result<Self, Error> {
         worker::validate_sources(sources)?;
         if !store
             .catalog()
@@ -404,13 +420,28 @@ impl Engine {
         let owned_store = store.clone();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let worker_wake_pending = wake_pending.clone();
-        let root = root.as_ref().to_path_buf();
+        let storage_exhausted = Arc::new(AtomicBool::new(false));
+        let worker_storage_exhausted = storage_exhausted.clone();
+        let root = root.to_path_buf();
         let publication_root = root.clone();
+        #[cfg(test)]
+        let observer = numeric::STORAGE_OBSERVER.get();
         let writer = match thread::Builder::new()
             .name("ycoding-analytics-writer".to_owned())
             .stack_size(REPORT_STACK_BYTES)
-            .spawn(move || worker::run(owned_store, root, sources, receiver, worker_wake_pending))
-        {
+            .spawn(move || {
+                #[cfg(test)]
+                numeric::STORAGE_OBSERVER.set(observer);
+                worker::run(
+                    owned_store,
+                    root,
+                    sources,
+                    receiver,
+                    worker_wake_pending,
+                    worker_storage_exhausted,
+                    storage_bytes,
+                )
+            }) {
             Ok(writer) => writer,
             Err(error) => {
                 INSTANCE.store(false, Ordering::Release);
@@ -425,6 +456,7 @@ impl Engine {
             usage: Mutex::default(),
             root: publication_root,
             wake_pending,
+            storage_exhausted,
         }));
         handle
             .0
@@ -496,6 +528,7 @@ struct Shared {
     usage: Mutex<usage::Stage>,
     root: std::path::PathBuf,
     wake_pending: Arc<AtomicBool>,
+    storage_exhausted: Arc<AtomicBool>,
 }
 enum Operation {
     Wake,
@@ -528,6 +561,7 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        self.check_storage()?;
         if state.failed {
             return Err(Error::Preparation);
         }
@@ -559,6 +593,7 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        self.check_storage()?;
         if state.failed {
             return Err(Error::Preparation);
         }
@@ -593,6 +628,7 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        self.check_storage()?;
         if state.failed {
             return Err(Error::Preparation);
         }
@@ -812,6 +848,13 @@ impl Handle {
         let mut usage = self.usage_stage()?;
         usage.failed();
         self.update_usage(&usage)
+    }
+
+    fn check_storage(&self) -> Result<(), Error> {
+        if self.0.storage_exhausted.load(Ordering::Acquire) {
+            return Err(Error::StorageBudgetExceeded);
+        }
+        Ok(())
     }
 
     pub fn begin_usage(&self, fence: UsageStageFence) -> Result<UsageBuild, Error> {

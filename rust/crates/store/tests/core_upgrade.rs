@@ -1018,10 +1018,16 @@ fn an_unclean_store_is_not_replaced_if_its_sealed_backup_fails_validation() {
         files.each_ref().map(|file| std::fs::read(file).unwrap()),
         before
     );
-    assert_eq!(
-        std::fs::read_dir(&directory.0).unwrap().count(),
-        files.len()
-    );
+    let lock = directory.0.join("ycoding.redb.storage-budget.lock");
+    let metadata = std::fs::symlink_metadata(&lock).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.len(), 0);
+    let remaining = std::fs::read_dir(&directory.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|file| file != &lock)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(remaining, files.into_iter().collect());
 }
 
 #[test]

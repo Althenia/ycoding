@@ -1,3 +1,4 @@
+use crate::budget::{Backend, Budget};
 use crate::{Catalog, Error, Metadata, Snapshot, catalog::definition, metadata::inspect};
 use redb::{
     Database, DatabaseError, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable,
@@ -5,7 +6,7 @@ use redb::{
 };
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     ops::Bound,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -46,6 +47,7 @@ pub(crate) fn catalog_upgrade_path(database: &Path, version: u64) -> PathBuf {
 
 pub(crate) fn recover<T>(
     database: &Path,
+    budget: &Budget,
     prepare: impl FnOnce(&Path) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if !std::fs::symlink_metadata(database)?.is_file() {
@@ -69,10 +71,16 @@ pub(crate) fn recover<T>(
     builder.create(&directory)?;
     let staged = directory.join("recovered.redb");
     let result = (|| -> Result<T, Error> {
-        stage_recovery(&mut source, &staged)?;
+        let bytes = source.metadata()?.len();
+        budget.with_growth(bytes, || stage_recovery(&mut source, &staged, bytes))?;
         let outcome = prepare(&staged)?;
         File::open(&staged)?.sync_all()?;
-        std::fs::rename(&staged, database)?;
+        budget.publish(|| {
+            std::fs::rename(&staged, database)?;
+            drop(locked);
+            drop(source);
+            Ok(())
+        })?;
         Ok(outcome)
     })();
     if result.is_err() {
@@ -84,12 +92,12 @@ pub(crate) fn recover<T>(
     Ok(outcome)
 }
 
-fn stage_recovery(source: &mut File, staged: &Path) -> Result<(), Error> {
+fn stage_recovery(source: &mut File, staged: &Path, bytes: u64) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     if clone_recovery(source, staged)? {
         return Ok(());
     }
-    io::copy(source, &mut private_file(staged)?)?;
+    io::copy(&mut source.take(bytes), &mut open_private(staged)?)?;
     Ok(())
 }
 
@@ -139,6 +147,7 @@ pub(crate) fn preserve(
     catalog: Catalog,
     metadata: &Metadata,
     free_bytes: &dyn Fn(&Path) -> Result<u64, Error>,
+    budget: &Budget,
 ) -> Result<(), Error> {
     if target.try_exists()? {
         return proven(source, target, catalog, metadata);
@@ -158,11 +167,11 @@ pub(crate) fn preserve(
         });
     }
     let temporary = temporary(target);
+    let file = private_file(&temporary)?;
     let result = (|| {
-        copy(source, &temporary, catalog, metadata)?;
+        copy(source, &temporary, file, catalog, metadata, budget)?;
         File::open(&temporary)?.sync_all()?;
-        std::fs::hard_link(&temporary, target)?;
-        std::fs::remove_file(&temporary)?;
+        publish_link(budget, &temporary, target)?;
         sync_parent(target)
     })();
     if result.is_err() {
@@ -206,16 +215,20 @@ pub(crate) fn sealed(database: &Path, metadata: &Metadata) -> Result<Option<bool
     Ok(Some(std::fs::read(&completion)? == expected))
 }
 
-pub(crate) fn reseal(database: &Path, catalog: Catalog, metadata: &Metadata) -> Result<(), Error> {
-    verify(&path(database), catalog, metadata)?;
+pub(crate) fn reseal(
+    database: &Path,
+    catalog: Catalog,
+    metadata: &Metadata,
+    budget: &Budget,
+) -> Result<(), Error> {
+    verify(&path(database), catalog, metadata, budget)?;
     let completion = marker(database);
     let expected = seal(metadata, std::fs::metadata(path(database))?.len());
     let temporary = temporary(&completion);
+    let file = private_file(&temporary)?;
     let result = (|| {
-        let mut file = private_file(&temporary)?;
-        file.write_all(&expected)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &completion)?;
+        write_marker(budget, file, &expected)?;
+        budget.publish(|| std::fs::rename(&temporary, &completion))?;
         sync_parent(&completion)
     })();
     if result.is_err() {
@@ -253,13 +266,14 @@ impl State {
         let target = path(source);
         let completion = marker(source);
         let result = (|| {
+            let budget = Budget::for_store(source)?;
             if target.try_exists()? {
                 if !std::fs::symlink_metadata(&target)?.is_file() {
                     return Err(Error::Rejected("backup is not a regular file"));
                 }
                 let completed = completion.try_exists()?;
                 if !self.verified || !completed {
-                    verify(&target, catalog, metadata)?;
+                    verify(&target, catalog, metadata, &budget)?;
                 }
                 let seal = seal(metadata, std::fs::metadata(&target)?.len());
                 if completed {
@@ -270,7 +284,7 @@ impl State {
                         return Err(Error::Rejected("backup completion marker mismatch"));
                     }
                 } else {
-                    publish_marker(&completion, &seal)?;
+                    publish_marker(&completion, &seal, &budget)?;
                 }
                 self.verified = true;
                 return Ok(());
@@ -293,16 +307,17 @@ impl State {
                 });
             }
             let temporary = temporary(&target);
+            let file = private_file(&temporary)?;
             let result = (|| {
                 let snapshot = snapshot()?;
-                copy(&snapshot.read, &temporary, catalog, metadata)?;
+                copy(&snapshot.read, &temporary, file, catalog, metadata, &budget)?;
                 File::open(&temporary)?.sync_all()?;
-                std::fs::hard_link(&temporary, &target)?;
-                std::fs::remove_file(&temporary)?;
+                publish_link(&budget, &temporary, &target)?;
                 sync_parent(&target)?;
                 publish_marker(
                     &completion,
                     &seal(metadata, std::fs::metadata(&target)?.len()),
+                    &budget,
                 )?;
                 self.verified = true;
                 Ok(())
@@ -350,14 +365,12 @@ fn seal(metadata: &Metadata, bytes: u64) -> Vec<u8> {
     seal
 }
 
-fn publish_marker(target: &Path, bytes: &[u8]) -> Result<(), Error> {
+fn publish_marker(target: &Path, bytes: &[u8], budget: &Budget) -> Result<(), Error> {
     let temporary = temporary(target);
+    let file = private_file(&temporary)?;
     let result = (|| {
-        let mut file = private_file(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::hard_link(&temporary, target)?;
-        std::fs::remove_file(&temporary)?;
+        write_marker(budget, file, bytes)?;
+        publish_link(budget, &temporary, target)?;
         sync_parent(target)
     })();
     if result.is_err() {
@@ -367,6 +380,10 @@ fn publish_marker(target: &Path, bytes: &[u8]) -> Result<(), Error> {
 }
 
 pub(crate) fn private_file(path: &Path) -> Result<File, Error> {
+    Ok(open_private(path)?)
+}
+
+fn open_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -374,7 +391,21 @@ pub(crate) fn private_file(path: &Path) -> Result<File, Error> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    Ok(options.open(path)?)
+    options.open(path)
+}
+
+fn write_marker(budget: &Budget, mut file: File, bytes: &[u8]) -> io::Result<()> {
+    budget.with_growth(bytes.len() as u64, || {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+fn publish_link(budget: &Budget, source: &Path, target: &Path) -> io::Result<()> {
+    budget.publish(|| {
+        std::fs::hard_link(source, target)?;
+        std::fs::remove_file(source)
+    })
 }
 
 pub(crate) fn sync_parent(path: &Path) -> Result<(), Error> {
@@ -389,7 +420,12 @@ pub(crate) fn sync_parent(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn verify(path: &Path, catalog: Catalog, metadata: &Metadata) -> Result<(), Error> {
+fn verify(
+    path: &Path,
+    catalog: Catalog,
+    metadata: &Metadata,
+    budget: &Budget,
+) -> Result<(), Error> {
     let mut source = File::open(path)?;
     let locked = FileBackend::new(source.try_clone()?)?;
     if !locked
@@ -400,14 +436,25 @@ fn verify(path: &Path, catalog: Catalog, metadata: &Metadata) -> Result<(), Erro
     }
     let temporary = temporary(path);
     let mut file = private_file(&temporary)?;
-    std::fs::remove_file(temporary)?;
-    io::copy(&mut source, &mut file)?;
-    let candidate = Database::builder()
-        .set_cache_size(CACHE_BYTES)
-        .set_repair_callback(redb::RepairSession::abort)
-        .create_file(file)?;
-    verify_candidate(candidate, catalog, metadata)?;
-    Ok(())
+    let result = (|| -> Result<(), Error> {
+        let bytes = source.metadata()?.len();
+        budget.with_growth(bytes, || {
+            io::copy(&mut Read::by_ref(&mut source).take(bytes), &mut file)?;
+            Ok(())
+        })?;
+        drop(file);
+        let candidate = budget.open(
+            &temporary,
+            Database::builder()
+                .set_cache_size(CACHE_BYTES)
+                .set_repair_callback(redb::RepairSession::abort),
+        )?;
+        verify_candidate(candidate, catalog, metadata)?;
+        Ok(())
+    })();
+    let cleanup = std::fs::remove_file(&temporary);
+    result?;
+    Ok(cleanup?)
 }
 
 fn verify_candidate(
@@ -431,12 +478,14 @@ fn exceeds_byte_budget(count: usize, bytes: usize, size: usize) -> bool {
 fn copy(
     source: &ReadTransaction,
     path: &Path,
+    file: File,
     catalog: Catalog,
     metadata: &Metadata,
+    budget: &Budget,
 ) -> Result<(), Error> {
     let database = Database::builder()
         .set_cache_size(CACHE_BYTES)
-        .create_file(private_file(path)?)?;
+        .create_with_backend(Backend::new(budget.clone(), path, file)?)?;
     for name in catalog.names() {
         let table = source.open_table(definition(name))?;
         let mut rows = table.iter()?;
@@ -472,7 +521,7 @@ fn copy(
         }
     }
     drop(database);
-    let candidate = Database::builder().set_cache_size(CACHE_BYTES).open(path)?;
+    let candidate = budget.open(path, Database::builder().set_cache_size(CACHE_BYTES))?;
     let candidate = verify_candidate(candidate, catalog, metadata)?;
     same_rows(source, &candidate.begin_read()?, catalog)
 }
@@ -501,9 +550,9 @@ pub(crate) fn same_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::{BYTE_BUDGET, copy, exceeds_byte_budget};
+    use super::{BYTE_BUDGET, Budget, copy, exceeds_byte_budget, private_file, recover};
     use crate::{
-        Catalog, Metadata, Options, Store, TableDeclaration,
+        Catalog, Error, Metadata, Options, Store, TableDeclaration,
         resources::{Kv, KvTable},
         session::Document,
     };
@@ -529,6 +578,34 @@ mod tests {
     fn byte_budget_always_admits_the_first_row_even_when_oversized() {
         assert!(!exceeds_byte_budget(0, 0, BYTE_BUDGET + 1));
         assert!(!exceeds_byte_budget(0, 0, usize::MAX));
+    }
+
+    #[test]
+    fn recovery_reserves_the_full_stage_before_copying() {
+        let dir =
+            std::env::temp_dir().join(format!("storage-bounds-recovery-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let data = [61_u8; 8192];
+        std::fs::write(&path, data).unwrap();
+        let short = Budget::new(&path, 16383).unwrap();
+        assert!(matches!(
+            recover(&path, &short, |_| panic!(
+                "over-budget recovery staged a copy"
+            )),
+            Err::<(), _>(Error::StorageBudgetExceeded)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let exact = Budget::new(&path, 16384).unwrap();
+        recover(&path, &exact, |staged| {
+            assert_eq!(exact.used()?, 16384);
+            assert_eq!(std::fs::read(staged)?, data);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(exact.used().unwrap(), 8192);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -558,16 +635,26 @@ mod tests {
         let expected = snapshot
             .scan::<KvTable>(Bound::Unbounded, Bound::Unbounded, 1000)
             .unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "ycoding-snapshot-backup-{}.redb",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("storage-bounds-backup-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("backup.redb");
         let candidate = path.clone();
         let start = Arc::new(Barrier::new(2));
         let started = start.clone();
         let worker = std::thread::spawn(move || {
             started.wait();
-            copy(&snapshot.read, &candidate, CATALOG, &metadata).unwrap();
+            let budget = Budget::canonical(&candidate).unwrap();
+            let file = private_file(&candidate).unwrap();
+            copy(
+                &snapshot.read,
+                &candidate,
+                file,
+                CATALOG,
+                &metadata,
+                &budget,
+            )
+            .unwrap();
         });
         start.wait();
         store
@@ -609,6 +696,6 @@ mod tests {
             229
         );
         restored.shutdown().unwrap();
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -4,12 +4,13 @@ use crate::{
     Error, Metadata, Options, Store, TableSpec,
     analytics::DeliveryTable,
     backup::{private_file, sync_parent},
+    budget::Budget,
     catalog::definition,
     digest::Digest,
     native::{self, DatabaseKind},
 };
 use redb::{DatabaseError, ReadOnlyDatabase, ReadableDatabase, ReadableTableMetadata};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, config::DbConfig};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -34,6 +35,8 @@ pub fn recover_interrupted(target: &Path) -> Result<(), Error> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
+    let budget = Budget::canonical(target)?;
+    let _stage_owner = budget.lock_file(".storage-import.lock")?;
     match fs::symlink_metadata(stage.join(OWNER)) {
         Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {}
         Ok(_) => {
@@ -55,6 +58,13 @@ pub fn recover_interrupted(target: &Path) -> Result<(), Error> {
 
 pub fn first_run(source: &Path, target: &Path, metadata: Metadata) -> Result<(), Error> {
     let stage = append(target, STAGING);
+    if fs::symlink_metadata(source).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        && fs::symlink_metadata(&stage).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let budget = Budget::canonical(target)?;
+    let _stage_owner = budget.lock_file(".storage-import.lock")?;
     clear_stage(&stage)?;
     let source_info = fs::symlink_metadata(source);
     if source_info
@@ -106,7 +116,7 @@ pub fn first_run(source: &Path, target: &Path, metadata: Metadata) -> Result<(),
         let existing = existing
             .then(|| Store::open(target, Options::core(), catalog))
             .transpose()?;
-        let (db, fingerprint, bytes) = snapshot(source, &stage.join("source.db"))?;
+        let (db, fingerprint, bytes) = snapshot(source, &stage.join("source.db"), &budget)?;
         let populated = db
             .query_one(
                 "SELECT EXISTS(SELECT 1 FROM project WHERE id != 'global')
@@ -140,7 +150,7 @@ pub fn first_run(source: &Path, target: &Path, metadata: Metadata) -> Result<(),
                 fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600))?;
             }
             File::open(&candidate)?.sync_all()?;
-            fs::hard_link(&candidate, target)?;
+            budget.publish(|| fs::hard_link(&candidate, target))?;
             sync_parent(target)?;
         }
         Ok(())
@@ -213,7 +223,7 @@ struct Fingerprint {
     digest: String,
 }
 
-fn fingerprint(path: &Path, copy: Option<&Path>) -> Result<Option<Fingerprint>, Error> {
+fn fingerprint(path: &Path, copy: Option<(&Path, &Budget)>) -> Result<Option<Fingerprint>, Error> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(Error::Rejected("Bun SQLite member is not a regular file")),
@@ -221,7 +231,9 @@ fn fingerprint(path: &Path, copy: Option<&Path>) -> Result<Option<Fingerprint>, 
         Err(error) => return Err(error.into()),
     }
     let mut input = File::open(path)?;
-    let mut output = copy.map(private_file).transpose()?;
+    let mut output = copy
+        .map(|(path, budget)| Ok::<_, Error>((private_file(path)?, budget)))
+        .transpose()?;
     let mut digest = Digest::new();
     let mut bytes = 0u64;
     let mut buffer = [0; 64 * 1024];
@@ -230,13 +242,15 @@ fn fingerprint(path: &Path, copy: Option<&Path>) -> Result<Option<Fingerprint>, 
         if n == 0 {
             break;
         }
-        bytes += n as u64;
+        bytes = bytes
+            .checked_add(n as u64)
+            .ok_or(Error::Rejected("Bun SQLite source size overflow"))?;
         digest.update(&buffer[..n]);
-        if let Some(file) = &mut output {
-            file.write_all(&buffer[..n])?;
+        if let Some((file, budget)) = &mut output {
+            budget.with_growth(n as u64, || file.write_all(&buffer[..n]))?;
         }
     }
-    if let Some(file) = output {
+    if let Some((file, _)) = output {
         file.sync_all()?;
     }
     Ok(Some(Fingerprint {
@@ -245,7 +259,11 @@ fn fingerprint(path: &Path, copy: Option<&Path>) -> Result<Option<Fingerprint>, 
     }))
 }
 
-fn snapshot(source: &Path, copy: &Path) -> Result<(Connection, String, i64), Error> {
+fn snapshot(
+    source: &Path,
+    copy: &Path,
+    budget: &Budget,
+) -> Result<(Connection, String, i64), Error> {
     let suffixes = ["", "-wal", "-journal"];
     let before = suffixes
         .iter()
@@ -263,7 +281,10 @@ fn snapshot(source: &Path, copy: &Path) -> Result<(Connection, String, i64), Err
     let mut bytes = 0i64;
     for (suffix, expected) in suffixes.iter().zip(&before) {
         let file = append(source, suffix);
-        if expected.is_some() && fingerprint(&file, Some(&append(copy, suffix)))? != *expected {
+        if *suffix != "-journal"
+            && expected.is_some()
+            && fingerprint(&file, Some((&append(copy, suffix), budget)))? != *expected
+        {
             return Err(Error::Rejected("Bun SQLite changed while it was copied"));
         }
     }
@@ -282,12 +303,12 @@ fn snapshot(source: &Path, copy: &Path) -> Result<(Connection, String, i64), Err
     }
     let db = Connection::open_with_flags(
         copy,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(sqlite)?;
-    db.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; BEGIN",
-    )
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(sqlite)?;
+    db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; BEGIN")
     .map_err(sqlite)?;
     let format: String = db
         .query_one("SELECT id FROM database_format", [], |row| row.get(0))
@@ -305,4 +326,95 @@ fn snapshot(source: &Path, copy: &Path) -> Result<(Connection, String, i64), Err
 
 fn sqlite(_: rusqlite::Error) -> Error {
     Error::Rejected("Bun SQLite snapshot or row could not be read; the source was retained")
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn staged_bun_wal_is_read_without_creating_a_shared_memory_file() {
+        let dir = std::env::temp_dir().join(format!("storage-bounds-bun-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("original.db");
+        let db = Connection::open(&source).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE database_format(id TEXT); INSERT INTO database_format VALUES ('current-2026-08-04'); CREATE TABLE wal_rows(id INTEGER); INSERT INTO wal_rows VALUES (42)").unwrap();
+        File::create(append(&source, "-journal")).unwrap();
+        let target = dir.join("core.redb");
+        let stage = append(&target, STAGING);
+        fs::create_dir(&stage).unwrap();
+        let copy = stage.join("source.db");
+        let database_bytes = fs::read(&source).unwrap();
+        let wal_bytes = fs::read(append(&source, "-wal")).unwrap();
+        let total = (database_bytes.len() + wal_bytes.len()) as u64;
+        let budget = Budget::new(&target, total).unwrap();
+        let (snapshot, _, _) = snapshot(&source, &copy, &budget).unwrap();
+        assert_eq!(
+            snapshot
+                .query_one("SELECT id FROM wal_rows", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+        assert_eq!(budget.used().unwrap(), total);
+        assert!(!append(&copy, "-shm").exists());
+        drop(snapshot);
+        assert_eq!(budget.used().unwrap(), total);
+        assert_eq!(fs::read(&copy).unwrap(), database_bytes);
+        assert_eq!(fs::read(append(&copy, "-wal")).unwrap(), wal_bytes);
+        assert!(append(&source, "-journal").is_file());
+        assert!(!append(&copy, "-journal").exists());
+        assert!(!append(&copy, "-shm").exists());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bun_snapshot_refuses_a_hot_journal_without_touching_source_or_stage() {
+        let dir =
+            std::env::temp_dir().join(format!("storage-bounds-bun-hot-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = dir.join("fixture.db");
+        let db = Connection::open(&fixture).unwrap();
+        db.execute_batch(
+            "PRAGMA page_size=1024; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+             CREATE TABLE database_format(id TEXT);
+             INSERT INTO database_format VALUES ('current-2026-08-04');
+             CREATE TABLE rows(id INTEGER PRIMARY KEY, payload TEXT);
+             WITH RECURSIVE ids(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM ids WHERE x<128)
+             INSERT INTO rows SELECT x, hex(zeroblob(350)) FROM ids;",
+        )
+        .unwrap();
+        let committed = fs::read(&fixture).unwrap();
+        db.execute_batch(
+            "PRAGMA cache_size=5; BEGIN IMMEDIATE; UPDATE rows SET payload=replace(payload,'0','A');",
+        )
+        .unwrap();
+        let database_bytes = fs::read(&fixture).unwrap();
+        let journal_bytes = fs::read(append(&fixture, "-journal")).unwrap();
+        assert_ne!(database_bytes, committed);
+        assert!(journal_bytes.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
+        let source = dir.join("original.db");
+        let journal = append(&source, "-journal");
+        fs::write(&source, &database_bytes).unwrap();
+        fs::write(&journal, &journal_bytes).unwrap();
+        db.execute_batch("ROLLBACK").unwrap();
+        drop(db);
+
+        let target = dir.join("core.redb");
+        let stage = append(&target, STAGING);
+        fs::create_dir(&stage).unwrap();
+        let budget =
+            Budget::new(&target, (database_bytes.len() + journal_bytes.len()) as u64).unwrap();
+        assert!(matches!(
+            snapshot(&source, &stage.join("source.db"), &budget),
+            Err(Error::Rejected(
+                "Bun SQLite has a rollback journal; close Bun and retry the import"
+            ))
+        ));
+        assert!(fs::read_dir(&stage).unwrap().next().is_none());
+        assert_eq!(budget.used().unwrap(), 0);
+        assert_eq!(fs::read(source).unwrap(), database_bytes);
+        assert_eq!(fs::read(journal).unwrap(), journal_bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

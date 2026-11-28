@@ -990,8 +990,12 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   onCleanup(() => renderer.removeFrameCallback(watchHistory))
   const retryHistory = () => {
     if (history()?.failedRead === "older") return void pageHistory()
-    data.session.message.invalidate(route.sessionID)
-    void data.session.message.sync(route.sessionID).catch(toast.error)
+    const sessionID = route.sessionID
+    const revision = sessionSyncRevision
+    data.session.message.invalidate(sessionID)
+    void data.session.message.sync(sessionID).then(() => {
+      if (!disposed && revision === sessionSyncRevision && route.sessionID === sessionID && history()?.status === "ready") setStoreUnavailable(false)
+    }).catch(toast.error)
   }
   const historyLabel = createMemo(() => {
     if (history()?.status === "paging") return "Loading older history…"

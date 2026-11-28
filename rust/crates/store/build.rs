@@ -9,13 +9,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo:rerun-if-env-changed=DEP_DUCKDB_INCLUDE");
     println!("cargo:rerun-if-changed=src/analytics/numeric.cpp");
+    println!("cargo:rerun-if-changed=src/analytics/storage.cpp");
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .include(include)
         .file("src/analytics/numeric.cpp")
+        .file("src/analytics/storage.cpp")
         .define("DUCKDB_STATIC_BUILD", None)
-        .flag_if_supported("-std=c++11")
+        .std("c++17")
         .flag_if_supported("/utf-8")
         .flag_if_supported("/bigobj");
     if env::var("CARGO_CFG_TARGET_ENV")? == "msvc" {
@@ -25,6 +27,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !debug {
         build.define("NDEBUG", None);
     }
-    build.compile("ycoding_decimal_state");
+    build.compile("ycoding_analytics");
     Ok(())
 }
