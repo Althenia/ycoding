@@ -308,6 +308,7 @@ pub fn apply(
     {
         return Err(Error::UnsafePath);
     }
+    let _writers = hold_writers(locations, &plan)?;
     if let Some(meta) = kind(archive)? {
         if !meta.is_dir() || !children(archive)?.is_empty() {
             return Err(Error::UnsafePath);
@@ -329,7 +330,6 @@ pub fn apply(
         }
         builder.create(archive)?;
     }
-    let _writers = hold_writers(locations, &plan)?;
     let mut labels = std::collections::BTreeSet::new();
     for target in &plan.targets {
         if !labels.insert(label(locations, target)) {
@@ -466,6 +466,39 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(fixture.old()).unwrap(), b"old1");
+    }
+
+    #[test]
+    fn held_collection_lock_refuses_reset_until_released() {
+        let fixture = Fixture::new();
+        let lock_path = fixture
+            .locations
+            .base
+            .join("repository")
+            .join(REPOSITORY)
+            .join(".locks/collection.lock");
+        let lock = fs::File::create(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        let preview = plan(&fixture.locations).unwrap();
+        let archive = fixture.root.join("archive");
+        assert_eq!(fixture.apply(&preview, &archive), Err(Error::Unavailable));
+        assert_eq!(fs::read(fixture.old()).unwrap(), b"old1");
+        assert_eq!(plan(&fixture.locations).unwrap(), preview);
+        assert!(!archive.exists());
+        drop(lock);
+        let report = fixture.apply(&preview, &archive).unwrap();
+        assert_eq!(report.archive, archive);
+        assert!(!fixture.old().exists());
+        assert_eq!(
+            fs::read(
+                archive
+                    .join("memory/repository")
+                    .join(REPOSITORY)
+                    .join("old.md")
+            )
+            .unwrap(),
+            b"old1"
+        );
     }
 
     #[test]
