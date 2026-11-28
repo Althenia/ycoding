@@ -1,4 +1,6 @@
 import type {
+  CoordinationBoard,
+  CoordinationBoardNode,
   CoordinationInfo,
   CoordinationParticipant,
   CoordinationUpdateInput,
@@ -60,7 +62,7 @@ export type SwarmNodeState =
 export type SwarmNode = {
   sessionID: string
   parentSessionID?: string
-  role: "master" | "member" | "subagent"
+  role: "master" | "supervisor" | "member" | "subagent"
   title: string
   state: SwarmNodeState
   detail?: string
@@ -71,6 +73,9 @@ type SwarmSession = {
   parentID?: string
   execution: "idle" | "running" | "failed"
   task?: SwarmNodeState
+  snapshotState?: SwarmNodeState
+  stateEvent?: boolean
+  pendingEvent?: boolean
   question?: string
   requests: Readonly<Record<string, string>>
 }
@@ -79,6 +84,7 @@ type SwarmGroup = {
   masterID: string
   memberIDs: readonly string[]
   owners: Readonly<Record<string, string>>
+  ownerEvents: readonly string[]
 }
 
 export type SwarmFeedEntry = {
@@ -126,10 +132,10 @@ function touch(state: SwarmState, sessionID: string, change: (session: SwarmSess
 }
 
 const ask = (state: SwarmState, sessionID: string, key: string, summary: string) =>
-  touch(state, sessionID, (session) => ({ requests: { ...session.requests, [key]: summary } }))
+  touch(state, sessionID, (session) => ({ pendingEvent: true, requests: { ...session.requests, [key]: summary } }))
 
 const settle = (state: SwarmState, sessionID: string, key: string) =>
-  touch(state, sessionID, (session) => ({ requests: without(session.requests, key) }))
+  touch(state, sessionID, (session) => ({ pendingEvent: true, requests: without(session.requests, key) }))
 
 function transition(state: SwarmState, event: SwarmEvent): SwarmState {
   const data = (event.data ?? {}) as Fields
@@ -142,12 +148,12 @@ function transition(state: SwarmState, event: SwarmEvent): SwarmState {
     case "session.deleted":
       return { ...state, sessions: without(state.sessions, data.sessionID) }
     case "session.execution.started":
-      return touch(state, data.sessionID, () => ({ execution: "running" }))
+      return touch(state, data.sessionID, () => ({ execution: "running", stateEvent: true }))
     case "session.execution.succeeded":
     case "session.execution.interrupted":
-      return touch(state, data.sessionID, () => ({ execution: "idle" }))
+      return touch(state, data.sessionID, () => ({ execution: "idle", stateEvent: true }))
     case "session.execution.failed":
-      return touch(state, data.sessionID, () => ({ execution: "failed" }))
+      return touch(state, data.sessionID, () => ({ execution: "failed", stateEvent: true }))
     case "session.task.updated": {
       const change = data.change as Fields
       if (change.type === "launched")
@@ -155,13 +161,14 @@ function transition(state: SwarmState, event: SwarmEvent): SwarmState {
           parentID: change.parentID,
           title: session.title ?? change.description,
           task: "starting",
+          stateEvent: true,
         }))
       if (change.type === "question_asked")
-        return touch(state, data.sessionID, () => ({ task: "waiting", question: change.question?.text }))
+        return touch(state, data.sessionID, () => ({ task: "waiting", question: change.question?.text, stateEvent: true }))
       if (change.type === "question_answered" || change.type === "question_timed_out")
-        return touch(state, data.sessionID, () => ({ task: "running", question: undefined }))
+        return touch(state, data.sessionID, () => ({ task: "running", question: undefined, stateEvent: true }))
       const task = taskStates[change.type]
-      return task === undefined ? state : touch(state, data.sessionID, () => ({ task, question: undefined }))
+      return task === undefined ? state : touch(state, data.sessionID, () => ({ task, question: undefined, stateEvent: true }))
     }
     case "permission.asked":
       return ask(state, data.sessionID, `permission:${data.id}`, `${data.action} ${(data.resources ?? []).join(", ")}`.trim())
@@ -199,6 +206,7 @@ function transition(state: SwarmState, event: SwarmEvent): SwarmState {
                 (data.memberSessionIDs as string[]).includes(id),
               ),
             ),
+            ownerEvents: (state.groups[data.groupID]?.ownerEvents ?? []).filter((id) => (data.memberSessionIDs as string[]).includes(id)),
           },
         },
       }
@@ -211,7 +219,7 @@ function transition(state: SwarmState, event: SwarmEvent): SwarmState {
         data.ownerSessionID === undefined
           ? without(group.owners, data.sessionID)
           : { ...group.owners, [data.sessionID]: data.ownerSessionID }
-      return { ...state, groups: { ...state.groups, [data.groupID]: { ...group, owners } } }
+      return { ...state, groups: { ...state.groups, [data.groupID]: { ...group, owners, ownerEvents: [...new Set([...group.ownerEvents, data.sessionID])] } } }
     }
     case "coordination.subagent.request.blocked":
       return {
@@ -435,17 +443,50 @@ export function seedSwarm(state: SwarmState, infos: ReadonlyArray<CoordinationIn
                 owners: Object.fromEntries(
                   info.members.flatMap((member) => (member.owner ? [[member.sessionID, member.owner.sessionID]] : [])),
                 ),
+                ownerEvents: [],
               },
             },
     }
   }, state)
 }
 
+export function seedSwarmBoard(state: SwarmState, board: Pick<CoordinationBoard, "groupID"> & { readonly nodes: ReadonlyArray<CoordinationBoardNode> }): SwarmState {
+  const group = state.groups[board.groupID]
+  if (!group || !board.nodes.some((node) => node.role === "master" && node.sessionID === group.masterID)) return state
+  const sessions = { ...state.sessions }
+  const owners = { ...group.owners }
+  for (const node of board.nodes) {
+    if (node.role === "member" && group.memberIDs.includes(node.sessionID) && !group.ownerEvents.includes(node.sessionID)) {
+      if (node.parentSessionID && node.parentSessionID !== group.masterID) owners[node.sessionID] = node.parentSessionID
+      else delete owners[node.sessionID]
+    }
+    if (sessions[node.sessionID] === undefined) {
+      sessions[node.sessionID] = {
+        title: node.title,
+        ...(node.role === "supervisor" || node.role === "subagent" ? { parentID: node.parentSessionID } : {}),
+        execution: node.state === "running" || node.state === "failed" ? node.state : "idle",
+        snapshotState: node.state,
+        requests: {},
+      }
+    } else {
+      const current = sessions[node.sessionID]!
+      sessions[node.sessionID] = {
+        ...current,
+        title: current.title ?? node.title,
+        snapshotState: node.state,
+        ...((node.role === "supervisor" || node.role === "subagent") && current.parentID === undefined ? { parentID: node.parentSessionID } : {}),
+      }
+    }
+  }
+  return { ...state, sessions, groups: { ...state.groups, [board.groupID]: { ...group, owners } } }
+}
+
 function nodeState(session: SwarmSession): Pick<SwarmNode, "state" | "detail"> {
   const request = Object.values(session.requests)[0]
   if (request !== undefined) return { state: "waiting", detail: request }
   if (session.task === "waiting") return { state: "waiting", ...(session.question ? { detail: session.question } : {}) }
-  return { state: session.task ?? session.execution }
+  const snapshot = session.pendingEvent && session.snapshotState === "waiting" ? undefined : session.snapshotState
+  return { state: session.task ?? (session.stateEvent ? session.execution : snapshot ?? session.execution) }
 }
 
 /** The Master, its members and every descendant session of those roots, parents before children. */
@@ -480,7 +521,7 @@ export function swarmNodes(state: SwarmState, sessionID: string): SwarmNode[] | 
     Object.entries(state.sessions)
       .filter(([child, session]) => session.parentID === id && !roots.includes(child))
       .forEach(([child]) => {
-        nodes.push(describe(child, id, "subagent"))
+        nodes.push(describe(child, id, Object.values(group.owners).includes(child) ? "supervisor" : "subagent"))
         visit(child)
       })
   }
@@ -537,12 +578,15 @@ function createCoordination() {
   const [globalDelegation, setGlobalDelegation] = createSignal<GlobalDelegationView>()
   const [loadedAt, setLoadedAt] = createSignal<number>()
   const [swarm, setSwarm] = createSignal<SwarmState>(emptySwarm)
+  const [boardStatus, setBoardStatus] = createSignal<Readonly<Record<string, "loading" | "ready" | "unavailable">>>({})
   const records = new Map<string, CoordinationInfo>()
   let generation = 0
   let rootGeneration = 0
   let disposed = false
   let scheduled: ReturnType<typeof setTimeout> | undefined
   let projectRefresh: Promise<boolean> | undefined
+  let boardGeneration = 0
+  const attemptedBoards = new Set<string>()
   const creations = new Map<string, { sessionID?: string; submitted?: boolean }>()
 
   async function loadProjects() {
@@ -560,6 +604,23 @@ function createCoordination() {
       details.forEach((detail) => records.set(detail.id, detail))
       setProjects(details.map(projectView))
       setSwarm((current) => seedSwarm(current, details))
+      const boardToken = boardGeneration
+      for (const detail of details) {
+        if (attemptedBoards.has(detail.id)) continue
+        attemptedBoards.add(detail.id)
+        setBoardStatus((current) => ({ ...current, [detail.id]: "loading" }))
+        void client.api.coordination.board({ groupID: detail.id }).then((board) => {
+          if (disposed || boardToken !== boardGeneration) return
+          if (board.groupID !== detail.id || !board.nodes.some((node) => node.role === "master" && node.sessionID === detail.master.sessionID)) {
+            setBoardStatus((current) => ({ ...current, [detail.id]: "unavailable" }))
+            return
+          }
+          setSwarm((current) => seedSwarmBoard(current, board))
+          setBoardStatus((current) => ({ ...current, [detail.id]: "ready" }))
+        }).catch(() => {
+          if (!disposed && boardToken === boardGeneration) setBoardStatus((current) => ({ ...current, [detail.id]: "unavailable" }))
+        })
+      }
       setGlobalDelegation(settings)
       setLoadedAt(Date.now())
       setError(undefined)
@@ -610,7 +671,16 @@ function createCoordination() {
     }
   }
 
-  const swarmOf = (sessionID: string) => swarmNodes(swarm(), sessionID)
+  const swarmReadStatus = (sessionID: string) => {
+    const nodes = swarmNodes(swarm(), sessionID)
+    const master = nodes?.find((node) => node.role === "master")
+    const group = Object.entries(swarm().groups).find(([, value]) => value.masterID === master?.sessionID)
+    return group === undefined ? undefined : boardStatus()[group[0]]
+  }
+  const swarmOf = (sessionID: string) => {
+    const status = swarmReadStatus(sessionID)
+    return status === "loading" || status === "unavailable" ? undefined : swarmNodes(swarm(), sessionID)
+  }
   const feedOf = (nodes: ReadonlyArray<SwarmNode>) =>
     swarm().feed.filter((entry) => nodes.some((node) => node.sessionID === entry.sessionID))
   const blockedIn = (nodes: ReadonlyArray<SwarmNode>) =>
@@ -800,6 +870,9 @@ function createCoordination() {
   const cleanups = [
     client.event.listen(({ details }) => {
       if (details.type === "server.connected") {
+        boardGeneration += 1
+        attemptedBoards.clear()
+        setBoardStatus({})
         setSwarm(emptySwarm)
         return void refresh()
       }
@@ -814,6 +887,7 @@ function createCoordination() {
     disposed = true
     generation += 1
     rootGeneration += 1
+    boardGeneration += 1
     if (scheduled !== undefined) clearTimeout(scheduled)
     cleanups.forEach((cleanup) => cleanup())
   })
@@ -831,6 +905,7 @@ function createCoordination() {
     contextOf,
     refresh,
     swarmOf,
+    swarmReadStatus,
     blockedIn,
     feedOf,
   }

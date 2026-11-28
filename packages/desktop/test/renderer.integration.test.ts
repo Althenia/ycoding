@@ -2602,6 +2602,47 @@ test("Desktop reads the Swarm Board through the selected Project's generated end
   } finally { await page.close() }
 }, 30_000)
 
+test("Desktop Team uses the Project snapshot and refreshes it after reconnect", async () => {
+  prepareImplementedSurface()
+  const release = Promise.withResolvers<void>()
+  let refreshed = false
+  const board = () => ({ data: { groupID: sceneGroup.id, nodes: [
+    { sessionID: "ses_test", role: "master", title: "Master", state: "running" },
+    { sessionID: "ses_supervisor", parentSessionID: "ses_test", role: "supervisor", title: "Supervisor", state: "supervising" },
+    { sessionID: "ses_other", parentSessionID: "ses_supervisor", role: "member", title: refreshed ? "Refreshed member" : "Member", state: "idle" },
+    { sessionID: "ses_descendant", parentSessionID: "ses_other", role: "subagent", title: "Descendant", state: "idle" },
+  ], tasks: [], handoffs: [], reviews: [] } })
+  sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}/board` ? release.promise.then(board) : undefined
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view]')?.textContent.includes('Loading Swarm Board')`)
+    expect(await page.evaluate(`!!document.querySelector('[data-team-view] .swarm-pane')`, decodeBoolean)).toBe(false)
+    release.resolve()
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')`)
+    await swarmView(page, "members")
+    const roster = await swarmJSON<{ title: string; depth: number }[]>(page, `[...document.querySelectorAll('.swarm-pane [aria-label="Members"] > li')].map(item => ({ title: item.querySelector('.swarm-pane__title').textContent, depth: Number(item.style.getPropertyValue('--swarm-depth') || 0) }))`)
+    expect(roster).toEqual([{ title: "Master", depth: 0 }, { title: "Supervisor", depth: 1 }, { title: "Member", depth: 2 }, { title: "Descendant", depth: 3 }])
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.execution.started', data: { sessionID: 'ses_descendant' } })`)
+    await wait(page, `document.querySelector('.swarm-pane [data-focus-id="ses_descendant"]')?.dataset.state === 'running'`)
+    refreshed = true
+    await page.evaluate(`window.__desktopFixture.resync()`)
+    await wait(page, `document.querySelector('.swarm-pane')?.textContent.includes('Refreshed member')`)
+    expect(await page.evaluate(`document.querySelector('.swarm-pane [data-focus-id="ses_descendant"]')?.dataset.state`, decodeString)).toBe("idle")
+  } finally { release.resolve(); await page.close() }
+}, 30_000)
+
+test("Desktop Team reports an unavailable Project Board", async () => {
+  prepareImplementedSurface()
+  sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}/board` ? new Response(null, { status: 503 }) : undefined
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view]')?.textContent.includes('Swarm Board unavailable')`)
+    expect(await page.evaluate(`!!document.querySelector('[data-team-view] .swarm-pane')`, decodeBoolean)).toBe(false)
+  } finally { await page.close() }
+}, 30_000)
+
 type SwarmNode = { id: string; title: string; role: string; state: string; children?: SwarmNode[] }
 type SwarmFeed = { eventID: string; type: string; label: string; sessionID: string; summary: string }
 type SwarmGraph = { nodes: { id: string; title: string; role: string; state: string }[]; edges: { from: string; to: string }[] }

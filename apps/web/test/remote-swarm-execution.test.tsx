@@ -4,7 +4,7 @@ import { renderToString } from "solid-js/web"
 import { swarmExecution, swarmLedgerKey, type SwarmLedger } from "../src/remote/coordination"
 import { RemoteProvider } from "../src/remote/context"
 import { createRemoteHttp } from "../src/remote/http"
-import { createRemoteQueries } from "../src/remote/queries"
+import { createRemoteQueries, remoteKeys } from "../src/remote/queries"
 import { createRemoteStore } from "../src/remote/store"
 import { createRemoteTransport, type RemoteTransportHandlers } from "../src/remote/transport"
 import { createSwarmExecution } from "../src/remote/ui/team-children"
@@ -45,7 +45,7 @@ beforeAll(async () => {
   relay = await startRelayDouble({})
   store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
-    createTransport: (deviceID, created) => { handlers = created; return createRemoteTransport({ url: relay.wsURL(deviceID), handlers: created }) },
+    createTransport: (deviceID, created, fence) => { handlers = created; return createRemoteTransport({ url: relay.wsURL(deviceID), handlers: created, ...fence }) },
     batchMs: 1,
   })
   await store.load()
@@ -62,7 +62,7 @@ function render(view: SwarmPaneView, selectedEventID?: string): string {
   const session = { store: { ...store, load: async () => {} }, queries: createRemoteQueries(store.link, store.queryClient) }
   const Pane = () => {
     const swarm = createSwarmExecution(() => expected.masterID)
-    return <SwarmPane execution={() => swarm() ?? emptySwarmExecution} initialView={view} selectedEventID={selectedEventID === undefined ? undefined : () => selectedEventID} onOpenSession={() => {}} onOpenEvent={() => {}} />
+    return <SwarmPane execution={() => swarm.execution() ?? emptySwarmExecution} initialView={view} selectedEventID={selectedEventID === undefined ? undefined : () => selectedEventID} onOpenSession={() => {}} onOpenEvent={() => {}} />
   }
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
@@ -77,6 +77,33 @@ const attributes = (tag: string) => Object.fromEntries([...tag.matchAll(/([a-z-]
 const section = (html: string, label: string) => { const start = html.indexOf(`aria-label="${label}"`); return html.slice(start, html.indexOf("</section>", start)) }
 const items = (html: string) => [...html.matchAll(/<li ([^>]*data-focus-id="[^"]+"[^>]*)>/g)].map((match) => attributes(match[1]!))
 const execution = () => swarmExecution(store.queryClient.getQueryData<SwarmLedger>(swarmLedgerKey({ deviceID: store.state().activeDeviceID!, generation: store.state().generation }))!, expected.masterID)!
+
+test("the Swarm monitor starts from the current Project Board snapshot", () => {
+  const scope = { deviceID: store.state().activeDeviceID!, generation: store.state().generation }
+  store.queryClient.setQueryData(remoteKeys.swarmBoard(scope, expected.masterID, "cgrp_snapshot"), {
+    groupID: "cgrp_snapshot", nodes: [
+      { sessionID: expected.masterID, role: "master", title: "Master", state: "running" },
+      { sessionID: "ses_snapshot_supervisor", parentSessionID: expected.masterID, role: "supervisor", title: "Snapshot supervisor", state: "supervising" },
+      { sessionID: "ses_snapshot_member", parentSessionID: "ses_snapshot_supervisor", role: "member", title: "Snapshot member", state: "idle" },
+    ], tasks: [], handoffs: [], reviews: [],
+  })
+  const session = { store: { ...store, load: async () => {} }, queries: createRemoteQueries(store.link, store.queryClient) }
+  const Pane = () => {
+    const swarm = createSwarmExecution(() => expected.masterID, () => ({ id: "cgrp_snapshot", master: { sessionID: expected.masterID } }))
+    return <SwarmPane execution={() => swarm.execution() ?? emptySwarmExecution} initialView="members" onOpenSession={() => {}} onOpenEvent={() => {}} />
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+  try {
+    const html = renderToString(() => <RemoteProvider session={session}><Pane /></RemoteProvider>)
+    expect(html).toContain("Snapshot supervisor")
+    expect(html).toContain("Snapshot member")
+    expect(html.indexOf("Snapshot supervisor")).toBeLessThan(html.indexOf("Snapshot member"))
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else Reflect.deleteProperty(globalThis, "window")
+  }
+})
 
 test("every view shows the compact status row from the recorded events", () => {
   for (const view of ["board", "members", "graph"] as const) {
@@ -163,4 +190,15 @@ test("live follow moves focus to new pushed activity while following and holds i
   state = followResume(state, execution().feed)
   expect(state).toEqual({ following: true, focusID: "ses_swarm_docs", seenEventID: "evt_swarm_live_2" })
   expect(render("board")).toContain("3 active · 2 waiting · 1 blocked")
+})
+
+test("reconnect discards the old event projection and invalidates the Project Board", () => {
+  const scope = { deviceID: store.state().activeDeviceID!, generation: store.state().generation }
+  const ledger = swarmLedgerKey(scope)
+  const board = remoteKeys.swarmBoard(scope, expected.masterID, "cgrp_snapshot")
+  expect(store.queryClient.getQueryData(ledger)).toBeDefined()
+  expect(store.queryClient.getQueryData(board)).toBeDefined()
+  handlers!.onReconnect!()
+  expect(store.queryClient.getQueryData(ledger)).toBeUndefined()
+  expect(store.queryClient.getQueryState(board)?.isInvalidated).toBe(true)
 })

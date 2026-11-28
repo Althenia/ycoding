@@ -1439,6 +1439,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           offset: position === "top" ? 0 : pageOffset(page),
           position,
         })
+      } catch (error) {
+        if (!historyDisposed && client.api.transport.state !== "closed" && subagentGeneration.get(parentID) === generation) throw error
       } finally {
         metadataReads.delete(read)
         pruneMetadata()

@@ -325,13 +325,35 @@ function TeamView(props: { readonly viewRef: (view: HTMLDivElement) => void; rea
   const elapsed = (task: DirectTask) => formatDurationMs(Math.max(0, (["completed", "failed", "cancelled", "lost"].includes(task.state) ? task.time.updated : now()) - task.time.created))
   const modelDetails = (task: DirectTask) => [task.model.variant, task.model.profile].filter(Boolean).join(" · ") || "Default effort / profile"
   const blockers = () => tasks().filter(task => task.state === "waiting" || task.state === "failed" || task.state === "lost")
-  const swarm = createMemo(() => swarmExecution(swarmLedger(), props.sessionID) ?? (tasks().length ? { members: teamSwarmMembers({ rootID: props.sessionID, tasks: tasks().map(task => ({ sessionID: task.sessionID, parentID: task.parentID, description: task.description, agent: task.agent, state: task.state, revision: task.revision, updatedAt: task.time.updated, startedAt: task.time.created })) }), blocked: [], feed: [] } : undefined))
+  const projects = observe(() => ({ queryKey: ["projects", ...scope()] as const, queryFn: () => api.projects(), enabled: reading() }))
+  const projectData = () => projects.result().isError ? undefined : currentSnapshot(projects.result().data, connection().revision)
+  const project = () => projectData()?.groups.find(group => group.master.sessionID === props.sessionID || group.members.some(member => member.sessionID === props.sessionID))
+  const board = observe(() => {
+    const selected = project(), revision = connection().revision
+    return {
+      queryKey: ["swarm-board", ...scope(), selected?.id, selected?.master.sessionID] as const,
+      queryFn: () => selected && revision !== undefined ? api.swarmBoard({ groupID: selected.id, masterSessionID: selected.master.sessionID, revision }) : Promise.reject(new Error("Choose the current Project.")),
+      enabled: reading() && !!selected && revision !== undefined,
+      refetchOnMount: "always" as const,
+    }
+  })
+  onCleanup(api.onEvent(event => {
+    const selected = project()
+    if (selected && reading() && boardUpdateGroup(event, selected.master.sessionID) === selected.id) board.refetch()
+  }))
+  const swarmStatus = () => !reading() || projects.result().isError || (project() && board.result().isError) ? "unavailable" : !projectData() || (project() && !board.result().data) ? "loading" : undefined
+  const swarm = createMemo(() => {
+    if (swarmStatus()) return undefined
+    const selected = project()
+    return swarmExecution(swarmLedger(), selected?.master.sessionID ?? props.sessionID, selected ? board.result().data : undefined) ?? (tasks().length ? { members: teamSwarmMembers({ rootID: props.sessionID, tasks: tasks().map(task => ({ sessionID: task.sessionID, parentID: task.parentID, description: task.description, agent: task.agent, state: task.state, revision: task.revision, updatedAt: task.time.updated, startedAt: task.time.created })) }), blocked: [], feed: [] } : undefined)
+  })
   return <div class="desktop-team" data-team-view ref={props.viewRef}>
     <div class="desktop-team-main">
       <header class="desktop-surface-heading"><div><h2>Master-Session Team View</h2><p>{formatCount(tasks().length)} loaded{props.data ? ` of ${formatCount(props.data.total)} reported direct subagents · ${formatCount(props.data.activeTotal)} active` : " · Direct subagent total unreported · Active count unreported"}</p></div><div class="desktop-team-tools">
         <div class="desktop-team-mode" role="group" aria-label="Team view mode"><For each={["Table", "Grid"] as const}>{mode => <button type="button" class="rl-btn" aria-pressed={view() === mode} onClick={() => setView(mode)}>{mode}</button>}</For></div>
         <button type="button" class="rl-btn" onClick={props.onRefresh}>Refresh Team</button>
       </div></header>
+      <Show when={swarmStatus()}>{status => <p role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show>
       <Show when={swarm()}>{value => <div class="desktop-team-swarm"><SwarmPane execution={value} selectedSessionID={() => selected()?.sessionID} selectedEventID={swarmEventID} onOpenSession={props.onOpen} onOpenEvent={setSwarmEventID} /></div>}</Show>
       <Show when={props.loading}><SharedLoadingSkeleton kind="list" label="Reading direct subagents…" /></Show><Show when={props.error}><p role="alert">{props.error}</p></Show>
       <Show when={props.data}>

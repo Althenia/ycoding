@@ -90,6 +90,7 @@ export function TeamView(props: {
   readonly onCreateSideChat: () => Promise<{ readonly status: "ok"; readonly sessionID: string } | Exclude<TeamActionOutcome, { readonly status: "ok" }>>
   readonly onLoadOlderSideChats: () => Promise<void>
   readonly swarm?: () => SwarmExecutionView | undefined
+  readonly swarmReadStatus?: () => "loading" | "unavailable" | undefined
 }): JSX.Element {
   const [tab, setTab] = createSignal<Tab>("subagents")
   const tabs = (): readonly Tab[] => props.swarm?.() === undefined ? baseTabs : [...baseTabs, "swarm"]
@@ -316,6 +317,7 @@ export function TeamView(props: {
       </button>}</For>
     </div></Show>
     <Show when={error()}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
+    <Show when={props.swarmReadStatus?.()}>{(status) => <p class="team-view__note" role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show>
     <Show when={props.sheet} fallback={<>{subagentsPanel}{shellPanel}{sideChatsPanel}{swarmPanel}</>}>
       {shellPanel}{subagentsPanel}{sideChatsPanel}{swarmPanel}
     </Show>
@@ -327,7 +329,7 @@ export function TeamView(props: {
         <section class="team-overview__master" aria-label="Master session"><h3>Master session</h3><code>{props.data().rootID}</code>
           <Show when={props.sessionSummary?.()}>{(summary) => <><Show when={summary().contextLabel}><p>{summary().contextLabel} · {summary().contextTokens}</p></Show><Show when={summary().autonomyLabel}><p>{summary().autonomyLabel}</p></Show><Show when={summary().goalText}><p>{summary().goalText}</p></Show></>}</Show>
           <p class="team-view__note">Select a child to inspect its reported work. The master conversation stays attached.</p>
-          <Show when={props.swarm?.()} fallback={<section class="team-swarm" aria-label="Swarm execution"><h3>Swarm execution</h3><div class="swarm-board"><SwarmHierarchy members={() => teamSwarmMembers(props.data())} onOpenSession={(id) => { setExpanded(undefined); props.onOpen(id) }} /></div></section>}>
+          <Show when={props.swarm?.()} fallback={<section class="team-swarm" aria-label="Swarm execution"><h3>Swarm execution</h3><Show when={props.swarmReadStatus?.()} fallback={<div class="swarm-board"><SwarmHierarchy members={() => teamSwarmMembers(props.data())} onOpenSession={(id) => { setExpanded(undefined); props.onOpen(id) }} /></div>}>{(status) => <p class="team-view__note" role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show></section>}>
             <section class="team-swarm" aria-label="Swarm execution"><SwarmPane execution={() => props.swarm?.() ?? emptySwarmExecution} onOpenSession={(id) => { setExpanded(undefined); props.onOpen(id) }} onOpenEvent={() => {}} /></section>
           </Show>
         </section>

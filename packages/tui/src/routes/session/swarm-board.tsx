@@ -42,7 +42,7 @@ function useSwarm(sessionID: () => string) {
     const current = nodes()
     return current ? (coordination?.feedOf(current) ?? []) : []
   })
-  return { rows, feed, exists: () => rows().length > 1 }
+  return { rows, feed, exists: () => rows().length > 1, readStatus: () => coordination?.swarmReadStatus(sessionID()) }
 }
 
 export function useSwarmAvailable(sessionID: () => string) {
@@ -56,21 +56,21 @@ export function SwarmStatusRow(props: { sessionID: string }) {
   const status = createMemo(() => swarmStatus(swarm.rows()))
   const attention = () => status().waiting > 0 || status().blocked > 0
   return (
-    <Show when={swarm.exists()}>
+    <Show when={swarm.exists() || swarm.readStatus() === "loading" || swarm.readStatus() === "unavailable"}>
       <box id="session.swarm.status" flexDirection="row" height={1} flexShrink={0} paddingLeft={3} paddingRight={3} gap={2}>
         <text fg={theme.text.subdued} wrapMode="none" flexShrink={0}>
           SWARM
         </text>
         <text
-          fg={attention() ? theme.text.feedback.warning.default : theme.text.feedback.info.default}
+          fg={swarm.readStatus() === "unavailable" || attention() ? theme.text.feedback.warning.default : swarm.readStatus() === "loading" ? theme.text.subdued : theme.text.feedback.info.default}
           wrapMode="none"
           truncate
           flexShrink={1}
         >
-          {status().text}
+          {swarm.readStatus() === "loading" ? "Loading swarm…" : swarm.readStatus() === "unavailable" ? "Swarm unavailable" : status().text}
         </text>
         <box flexGrow={1} />
-        <Show when={shortcut()}>
+        <Show when={swarm.exists() && shortcut()}>
           <text fg={theme.text.subdued} wrapMode="none" flexShrink={0}>
             {shortcut()} board
           </text>

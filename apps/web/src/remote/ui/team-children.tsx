@@ -5,16 +5,24 @@ import { createRemoteQuery } from "../query"
 import type { SwarmExecutionView, TeamSubagent } from "./team-model"
 import { LoadingPlaceholder } from "./loading"
 
-export function createSwarmExecution(rootID: () => string | undefined): () => SwarmExecutionView | undefined {
+export function createSwarmExecution(rootID: () => string | undefined, project: () => { readonly id: string; readonly master: { readonly sessionID: string } } | undefined = () => undefined) {
   const remote = useRemote()
+  const board = createRemoteQuery(remote.store.queryClient, () => {
+    const selected = project()
+    return remote.queries.swarmBoard(remote.scope(), selected !== undefined && remote.state().transport.kind === "open" && remote.state().connection.kind === "connected", selected?.master.sessionID ?? "", selected?.id ?? "")
+  })
   const ledger = createRemoteQuery(remote.store.queryClient, () => ({
     queryKey: swarmLedgerKey(remote.scope() ?? { deviceID: "", generation: 0 }), queryFn: () => Promise.resolve<SwarmLedger>(emptySwarmLedger), enabled: false, staleTime: Infinity, gcTime: Infinity,
   }))
-  return createMemo(() => {
-    const id = rootID()
-    const data = ledger().data
-    return id === undefined || data === undefined ? undefined : swarmExecution(data, id)
+  const execution = createMemo((): SwarmExecutionView | undefined => {
+    const selected = project()
+    const id = selected?.master.sessionID ?? rootID()
+    const data = ledger().data ?? emptySwarmLedger
+    if (id === undefined || selected !== undefined && (board().isError || board().data === undefined)) return undefined
+    return swarmExecution(data, id, selected === undefined ? undefined : board().data)
   })
+  const status = () => project() === undefined ? undefined : board().isError ? "unavailable" as const : board().data === undefined ? "loading" as const : undefined
+  return { execution, status }
 }
 
 export function TeamChildren(props: {

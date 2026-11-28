@@ -6,7 +6,7 @@ import { Mcp } from "../../../../packages/schema/src/mcp"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import type { DeviceAliasResponse } from "@ycoding-ai/remote"
 import { displayDeviceName } from "./device-alias"
-import { boardUpdateGroup, recordSwarmEvents, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
+import { boardUpdateGroup, recordSwarmEvents, swarmLedgerKey, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
 import { readTaskCosts } from "./usage-read"
 import { isConversationRoot } from "./session-collection"
 import { readTeamTask, type TeamTaskView } from "./team-read"
@@ -4432,6 +4432,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     // store, so this one must not resubscribe, reload, or report again.
     if (!isCurrentConnection(owner)) return
     capturedUnsupported = false
+    const scope = currentScope()
+    if (scope !== undefined) {
+      void queryClient.resetQueries({ queryKey: swarmLedgerKey(scope), exact: true })
+      void queryClient.invalidateQueries({ queryKey: [...remoteKeys.scope(scope), "swarm-board"] })
+    }
     const sessionID = container.state.activeSessionID
     if (sessionID === undefined) {
       setState({ notice: "Reconnected." })
