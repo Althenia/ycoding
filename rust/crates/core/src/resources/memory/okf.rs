@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use yaml_rust2::{
     Yaml, YamlLoader,
     parser::{Event, Parser},
+    scanner::TScalarStyle,
 };
 
 pub const VERSION: &str = "0.3";
@@ -79,17 +80,37 @@ pub enum YamlFailure {
 }
 pub fn mapping(block: &str) -> Result<Yaml, YamlFailure> {
     let mut parser = Parser::new_from_str(block);
+    let mut null_scalars = Vec::new();
     let mut anchors = BTreeMap::new();
     let mut stack: Vec<(usize, usize)> = Vec::new();
-    let mut frames: Vec<Option<(bool, BTreeSet<String>)>> = Vec::new();
+    let mut frames: Vec<Option<(bool, BTreeSet<Yaml>)>> = Vec::new();
     let mut allocation = 0usize;
     loop {
         let (event, marker) = parser.next_token().map_err(|_| YamlFailure::Invalid)?;
         let (anchor, size, allocated) = match event {
             Event::StreamEnd => break,
-            Event::Scalar(value, _, anchor, _) => {
+            Event::Scalar(value, style, anchor, tag) => {
+                let core_null = style == TScalarStyle::Plain
+                    && matches!(value.as_str(), "Null" | "NULL")
+                    && tag.as_ref().is_none_or(|tag| {
+                        tag.handle == "tag:yaml.org,2002:" && tag.suffix == "null"
+                    });
+                if core_null {
+                    null_scalars.push((marker.line(), marker.col(), value.clone()));
+                }
                 if let Some(Some((expecting_key, keys))) = frames.last_mut() {
-                    if *expecting_key && !keys.insert(value.to_string()) {
+                    let key = if core_null {
+                        Yaml::Null
+                    } else if style != TScalarStyle::Plain
+                        || tag.as_ref().is_some_and(|tag| {
+                            tag.handle == "tag:yaml.org,2002:" && tag.suffix == "str"
+                        })
+                    {
+                        Yaml::String(value.to_string())
+                    } else {
+                        Yaml::from_str(&value)
+                    };
+                    if *expecting_key && !keys.insert(key) {
                         return Err(YamlFailure::Duplicate {
                             key: value.to_string(),
                             line: marker.line() + 1,
@@ -137,7 +158,33 @@ pub fn mapping(block: &str) -> Result<Yaml, YamlFailure> {
             *parent = parent.saturating_add(size);
         }
     }
-    let mut documents = YamlLoader::load_from_str(block).map_err(|_| YamlFailure::Invalid)?;
+    let mut normalized = block.to_owned();
+    if !null_scalars.is_empty() {
+        let mut lines = vec![0];
+        let mut chars = block.char_indices().peekable();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\n' || (ch == '\r' && chars.peek().is_none_or(|(_, next)| *next != '\n')) {
+                lines.push(index + ch.len_utf8());
+            }
+        }
+        for (line, column, value) in null_scalars {
+            let line_start = *lines
+                .get(line.checked_sub(1).ok_or(YamlFailure::Invalid)?)
+                .ok_or(YamlFailure::Invalid)?;
+            let start = line_start
+                + block[line_start..]
+                    .char_indices()
+                    .nth(column)
+                    .ok_or(YamlFailure::Invalid)?
+                    .0;
+            let end = start + value.len();
+            if block.get(start..end) != Some(value.as_str()) {
+                return Err(YamlFailure::Invalid);
+            }
+            normalized.replace_range(start..end, "null");
+        }
+    }
+    let mut documents = YamlLoader::load_from_str(&normalized).map_err(|_| YamlFailure::Invalid)?;
     match documents.len() {
         0 => Ok(Yaml::Hash(Default::default())),
         1 => {
@@ -270,7 +317,7 @@ pub fn is_actor(value: &str) -> bool {
     })
 }
 pub fn is_human(actor: &str) -> bool {
-    actor.starts_with("human:")
+    actor.starts_with("human:") && is_actor(actor)
 }
 pub fn claims_human(actor: &str) -> bool {
     actor.trim().to_lowercase().starts_with("human:")
@@ -343,6 +390,7 @@ pub struct Meta {
     pub tags: Vec<String>,
     pub sources: Vec<Source>,
     pub generated: Option<Generated>,
+    pub malformed_generated_at: bool,
     pub legacy_timestamp: Option<DateTime<Utc>>,
     pub verified: Vec<Verification>,
     pub status: Status,
@@ -353,12 +401,15 @@ pub struct Meta {
 }
 impl Meta {
     pub fn content_time(&self) -> Option<DateTime<Utc>> {
-        self.generated
-            .as_ref()
-            .and_then(|generated| generated.at)
-            .or(self.legacy_timestamp)
+        match &self.generated {
+            Some(generated) => generated.at,
+            None => self.legacy_timestamp,
+        }
     }
     pub fn current_verifications(&self) -> Vec<&Verification> {
+        if self.malformed_generated_at {
+            return Vec::new();
+        }
         let content = self.content_time();
         self.verified
             .iter()
@@ -500,7 +551,9 @@ fn extract(yaml: &Yaml, type_: &str, body: &str) -> (Meta, Vec<Diagnostic>) {
     };
     let title = string_field("title", &mut warn);
     let description = string_field("description", &mut warn);
-    let raw_status = string_field("status", &mut warn);
+    let status_value = field(yaml, "status");
+    let raw_status = string_field("status", &mut warn)
+        .or_else(|| (!blank(status_value)).then(|| format!("{status_value:?}")));
     let resource = scalar(field(yaml, "resource")).filter(|text| !text.is_empty());
     let tags_value = field(yaml, "tags");
     if !blank(tags_value) && !matches!(tags_value, Yaml::Array(_) | Yaml::String(_)) {
@@ -587,6 +640,8 @@ fn extract(yaml: &Yaml, type_: &str, body: &str) -> (Meta, Vec<Diagnostic>) {
     }
 
     let generated_value = field(yaml, "generated");
+    let generated_at = field(generated_value, "at");
+    let malformed_generated_at = !blank(generated_at) && timestamp_value(generated_at).is_none();
     let mut generated = None;
     if !blank(generated_value) {
         match text(field(generated_value, "by")) {
@@ -639,6 +694,7 @@ fn extract(yaml: &Yaml, type_: &str, body: &str) -> (Meta, Vec<Diagnostic>) {
                 "W103",
                 format!("{name}.by is an actor: <producer>/<version> or <scheme>:<id> (section 7)"),
             );
+            continue;
         }
         let Some(at) = timestamp_value(at_value) else {
             warn(
@@ -748,6 +804,7 @@ fn extract(yaml: &Yaml, type_: &str, body: &str) -> (Meta, Vec<Diagnostic>) {
         tags,
         sources,
         generated,
+        malformed_generated_at,
         legacy_timestamp,
         verified,
         status,
@@ -759,7 +816,7 @@ fn extract(yaml: &Yaml, type_: &str, body: &str) -> (Meta, Vec<Diagnostic>) {
     (meta, found)
 }
 
-const KNOWN: [&str; 18] = [
+pub(crate) const KNOWN: [&str; 18] = [
     "type",
     "title",
     "description",
@@ -1062,6 +1119,12 @@ impl View<'_> {
         }
         None
     }
+    pub fn has_file(&self, from: &str, target: &str) -> bool {
+        matches!(
+            self.lookup(from, target, true),
+            Lookup::Found | Lookup::Fallback
+        )
+    }
     fn lookup(&self, from: &str, target: &str, field: bool) -> Lookup {
         match resolve(from, target) {
             Target::External => Lookup::External,
@@ -1232,7 +1295,9 @@ pub fn signals(doc: &Doc, replacement: Option<String>, now: DateTime<Utc>) -> Si
         conflicts_with: Vec::new(),
         attestable: meta.type_ == "Attested Computation"
             && meta.runtime.is_some()
-            && meta.attester.is_some(),
+            && meta.attester.is_some()
+            && blank(field(&doc.yaml, "computation"))
+            && computation_fences(&doc.body) > 0,
     }
 }
 
@@ -1394,5 +1459,76 @@ pub fn validate_nested_index(content: &str) -> Vec<Diagnostic> {
         )]
     } else {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod audit_regression {
+    use super::*;
+
+    #[test]
+    fn yaml_core_distinguishes_string_and_numeric_mapping_keys() {
+        let Parsed::Concept(doc) =
+            parse("---\ntype: Note\nextension: {1: numeric, \"1\": string}\n---\nBody\n")
+        else {
+            panic!("different YAML core keys must be accepted");
+        };
+        let Yaml::Hash(map) = &doc.yaml["extension"] else {
+            panic!("extension mapping")
+        };
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn yaml_core_rejects_duplicate_equivalent_numeric_keys() {
+        assert!(matches!(
+            parse("---\ntype: Note\nextension: {0xB: first, 11: second}\n---\nBody\n"),
+            Parsed::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn tagged_and_quoted_scalar_keys_retain_loader_types() {
+        let yaml = "values: { !!float +2: real, +2: integer, !!int '2': string, !!bool 'false': word, false: bool }\n";
+        let parsed = mapping(yaml).expect("the loader distinguishes these keys");
+        assert_eq!(parsed["values"].as_hash().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn yaml_core_null_spelling_respects_quotes_and_nested_mappings() {
+        let Parsed::Concept(doc) = parse(
+            "---\ntype: Note\nstale_after: Null\nstatus: NULL\nunicode: |\n  λé\nextension: { unicode: λ, plain: NULL, quoted: 'NULL', explicit: !!str NULL, explicit_null: !!null NULL, anchored: &n Null, alias: *n, list: [Null, \"Null\"], bools: [true, True, TRUE, false, False, FALSE, 'True', \"FALSE\"] }\n---\nBody\n",
+        ) else {
+            panic!("YAML mapping should be readable");
+        };
+        assert_eq!(doc.yaml["extension"]["plain"], Yaml::Null);
+        assert_eq!(doc.yaml["extension"]["quoted"].as_str(), Some("NULL"));
+        assert_eq!(doc.yaml["extension"]["explicit"].as_str(), Some("NULL"));
+        assert_eq!(doc.yaml["extension"]["explicit_null"], Yaml::Null);
+        assert_eq!(doc.yaml["extension"]["anchored"], Yaml::Null);
+        assert_eq!(doc.yaml["extension"]["alias"], Yaml::Null);
+        assert_eq!(doc.yaml["extension"]["list"][0], Yaml::Null);
+        assert_eq!(doc.yaml["extension"]["list"][1].as_str(), Some("Null"));
+        for (index, expected) in [true, true, true, false, false, false]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                doc.yaml["extension"]["bools"][index].as_bool(),
+                Some(expected)
+            );
+        }
+        assert_eq!(doc.yaml["extension"]["bools"][6].as_str(), Some("True"));
+        assert_eq!(doc.yaml["extension"]["bools"][7].as_str(), Some("FALSE"));
+        assert_eq!(doc.meta.status, Status::Stable);
+        assert_eq!(doc.meta.stale_after, Deadline::Absent);
+        assert!(matches!(
+            mapping("Null: one\nNULL: two\n"),
+            Err(YamlFailure::Duplicate { .. })
+        ));
+        assert_eq!(
+            mapping("block: |\r\n  λé\r\nvalue: Null\r\n").unwrap()["value"],
+            Yaml::Null
+        );
     }
 }

@@ -118,13 +118,18 @@ pub fn parse(
         meta: doc.meta.clone(),
         signals: okf::signals(&doc, None, now),
     };
-    Ok(Concept {
+    let mut concept = Concept {
         summary,
         content: content.into(),
         body: doc.body.clone(),
         links,
         doc,
-    })
+    };
+    if super::experience::is(&concept.summary.meta.type_) {
+        let diagnostics = super::experience::diagnostics(&concept);
+        concept.doc.diagnostics.extend(diagnostics);
+    }
+    Ok(concept)
 }
 impl Concept {
     pub fn without_legacy_timestamp(&mut self, now: chrono::DateTime<chrono::Utc>) {

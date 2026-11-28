@@ -32,14 +32,9 @@ pub fn score(tally: &mut Tally, query: &Query, returned: &[String]) {
         .filter(|id| query.relevant.contains_key(*id))
         .count();
     tally.recall += found as f64 / query.relevant.len() as f64;
-    tally.precision += if top.is_empty() {
-        0.
-    } else {
-        found as f64 / top.len() as f64
-    };
+    tally.precision += found as f64 / CUTOFF as f64;
     tally.reciprocal_rank += returned
         .iter()
-        .take(10)
         .position(|id| query.relevant.contains_key(id))
         .map_or(0., |i| 1. / (i + 1) as f64);
     let gain =
@@ -147,4 +142,42 @@ pub fn directory_bytes(path: &std::path::Path) -> u64 {
             })
             .sum()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_metrics_precision_uses_five_slots() {
+        let query = Query {
+            id: "query".into(),
+            skill: false,
+            category: "fixture".into(),
+            text: "query".into(),
+            holdout: false,
+            relevant: [("match".into(), 1)].into_iter().collect(),
+        };
+        let mut tally = Tally::default();
+        score(&mut tally, &query, &["match".into()]);
+        let result = tally.json();
+        assert_eq!(result["precision_at_5"], 0.2);
+    }
+
+    #[test]
+    fn audit_metrics_mrr_includes_the_complete_returned_list() {
+        let query = Query {
+            id: "query".into(),
+            skill: false,
+            category: "fixture".into(),
+            text: "query".into(),
+            holdout: false,
+            relevant: [("match".into(), 1)].into_iter().collect(),
+        };
+        let mut returned: Vec<String> = (0..10).map(|i| format!("other-{i}")).collect();
+        returned.push("match".into());
+        let mut tally = Tally::default();
+        score(&mut tally, &query, &returned);
+        assert_eq!(tally.json()["mrr"], 0.0909);
+    }
 }

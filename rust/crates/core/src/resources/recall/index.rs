@@ -255,9 +255,27 @@ impl Store {
     fn scan(&self) -> Result<(), Error> {
         let searcher = self.reader.searcher();
         let mut docs = HashMap::new();
+        let inactive = BooleanQuery::new(vec![
+            (
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.status, "inactive"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+            (
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.superseded, "1"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+        ]);
+        let inactive = searcher.search(&inactive, &DocSetCollector)?;
         for address in searcher.search(&AllQuery, &DocSetCollector)? {
             let doc: TantivyDocument = searcher.doc(address)?;
-            if let Some((key, meta)) = self.meta(&doc) {
+            if let Some((key, mut meta)) = self.meta(&doc) {
+                meta.active = !inactive.contains(&address);
                 docs.insert(key, meta);
             }
         }
@@ -520,7 +538,7 @@ impl Store {
     }
 
     fn bm25(&self, query_terms: &[String], filter: &Filter, limit: usize) -> Vec<Hit> {
-        if query_terms.is_empty() {
+        if query_terms.is_empty() || limit == 0 {
             return Vec::new();
         }
         let mut should: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -538,14 +556,24 @@ impl Store {
         }
         let main = self.with_filters(Box::new(BooleanQuery::new(should)), filter);
         let searcher = self.reader.searcher();
-        let Ok(found) = searcher.search(&main, &TopDocs::with_limit(limit).order_by_score()) else {
+        let count = searcher.num_docs() as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let Ok(found) = searcher.search(&main, &TopDocs::with_limit(count).order_by_score()) else {
             return Vec::new();
         };
         let mut hits: Vec<Hit> = found
             .into_iter()
             .filter_map(|(score, address)| self.hit(address, score))
             .collect();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        hits.truncate(limit);
         hits
     }
 
@@ -555,7 +583,7 @@ impl Store {
         filter: &Filter,
         limit: usize,
     ) -> Vec<Hit> {
-        if query_terms.len() < 2 {
+        if query_terms.len() < 2 || limit == 0 {
             return Vec::new();
         }
         let phrase = PhraseQuery::new_with_offset(
@@ -566,13 +594,25 @@ impl Store {
         );
         let main = self.with_filters(Box::new(phrase), filter);
         let searcher = self.reader.searcher();
+        let count = searcher.num_docs() as usize;
+        if count == 0 {
+            return Vec::new();
+        }
         searcher
-            .search(&main, &TopDocs::with_limit(limit).order_by_score())
+            .search(&main, &TopDocs::with_limit(count).order_by_score())
             .map(|found| {
-                found
+                let mut hits: Vec<Hit> = found
                     .into_iter()
                     .filter_map(|(score, address)| self.hit(address, score))
-                    .collect()
+                    .collect();
+                hits.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.id.cmp(&b.id))
+                        .then_with(|| a.key.cmp(&b.key))
+                });
+                hits.truncate(limit);
+                hits
             })
             .unwrap_or_default()
     }
@@ -597,12 +637,11 @@ impl Store {
                 )),
                 filter,
             );
-            let Ok(found) = searcher.search(&query, &TopDocs::with_limit(50).order_by_score())
-            else {
+            let Ok(found) = searcher.search(&query, &DocSetCollector) else {
                 continue;
             };
-            for (score, address) in found {
-                if let Some(hit) = self.hit(address, score)
+            for address in found {
+                if let Some(hit) = self.hit(address, 1.0)
                     && !out.iter().any(|(seen, _)| seen.key == hit.key)
                 {
                     out.push((hit, reason));
@@ -612,6 +651,7 @@ impl Store {
         out.sort_by(|a, b| {
             reason_rank(a.1)
                 .cmp(&reason_rank(b.1))
+                .then_with(|| a.0.id.cmp(&b.0.id))
                 .then_with(|| a.0.key.cmp(&b.0.key))
         });
         out
@@ -724,7 +764,7 @@ impl Engine {
                 .docs
                 .read()
                 .map_err(|_| Error::Index("poisoned".into()))?;
-            let removed: Vec<String> = docs
+            let mut removed: Vec<String> = docs
                 .keys()
                 .filter(|key| !wanted.contains_key(*key))
                 .cloned()
@@ -738,11 +778,21 @@ impl Engine {
                 let document = match loaded.get(key) {
                     Some(document) => document.clone(),
                     None => match load(entry) {
-                        Some(document) => {
+                        Some(document)
+                            if document.scope == entry.scope
+                                && document.kind == entry.kind
+                                && document.id == entry.id
+                                && document.source.content_hash == entry.hash =>
+                        {
                             loaded.insert(key.clone(), document.clone());
                             document
                         }
-                        None => continue,
+                        _ => {
+                            if !current && docs.contains_key(key) {
+                                removed.push(key.clone());
+                            }
+                            continue;
+                        }
                     },
                 };
                 if !current {
@@ -921,5 +971,205 @@ fn reason_rank(reason: Reason) -> u8 {
         Reason::ExactIdentifier => 2,
         Reason::ExactTag => 3,
         _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::recall::document::{Fields as Content, Source};
+    use std::time::Duration;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("cue-recall-audit-{name}-{}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn document(id: &str, hash: &str) -> Document {
+        Document {
+            id: id.into(),
+            kind: Kind::Concept,
+            scope: Scope::Knowledge,
+            source: Source {
+                path: format!("{id}.md"),
+                revision: hash.into(),
+                content_hash: hash.into(),
+            },
+            fields: Content {
+                body: "canary".into(),
+                ..Content::default()
+            },
+            lifecycle: Default::default(),
+        }
+    }
+
+    fn entry(doc: &Document) -> Entry {
+        Entry {
+            scope: doc.scope,
+            kind: doc.kind,
+            id: doc.id.clone(),
+            hash: doc.source.content_hash.clone(),
+        }
+    }
+
+    fn sync(engine: &Engine, docs: &[Document]) {
+        let manifest: Vec<_> = docs.iter().map(entry).collect();
+        engine
+            .sync(
+                &manifest,
+                |entry| docs.iter().find(|doc| doc.id == entry.id).cloned(),
+                |_| false,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn audit_regression_reopened_metadata_retains_lifecycle() {
+        let scratch = Scratch::new("lifecycle");
+        let path = scratch.0.join("index");
+        let mut doc = document("obsolete", "one");
+        doc.lifecycle.status = Status::Deprecated;
+        let engine = Engine::open(Some(path.clone()));
+        sync(&engine, &[doc.clone()]);
+        assert!(!engine.meta(&entry(&doc).key()).unwrap().active);
+        drop(engine);
+        let reopened = Engine::open(Some(path));
+        assert!(!reopened.meta(&entry(&doc).key()).unwrap().active);
+    }
+
+    #[test]
+    fn audit_regression_unreadable_changed_content_does_not_resurrect_old_content() {
+        let engine = Engine::open(None);
+        let old = document("item", "old");
+        sync(&engine, &[old.clone()]);
+        let mut changed = entry(&old);
+        changed.hash = "new".into();
+        engine
+            .sync(
+                &[changed],
+                |_| None,
+                |_| false,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+        assert!(
+            engine
+                .search("canary", &Filter::default(), 10)
+                .bm25
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn audit_regression_equal_scores_choose_canonical_id_before_limit() {
+        let engine = Engine::open(None);
+        let z = document("z", "z");
+        let a = document("a", "a");
+        sync(&engine, &[z.clone()]);
+        sync(&engine, &[z, a]);
+        let hits = engine.search("canary", &Filter::default(), 1).bm25;
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn audit_regression_exact_matches_are_not_capped_at_fifty() {
+        let engine = Engine::open(None);
+        let docs: Vec<_> = (0..51)
+            .map(|n| {
+                let mut doc = document(&format!("item-{n:02}"), &format!("hash-{n}"));
+                doc.fields.title = "shared title".into();
+                doc
+            })
+            .collect();
+        sync(&engine, &docs);
+        assert_eq!(
+            engine
+                .search("shared title", &Filter::default(), 51)
+                .exact
+                .len(),
+            51
+        );
+    }
+
+    #[test]
+    fn audit_recovery_invalid_index_preserves_unrelated_files_and_falls_back() {
+        let scratch = Scratch::new("preserve");
+        let index = scratch.0.join("index");
+        std::fs::create_dir(&index).unwrap();
+        std::fs::write(index.join("meta.json"), b"invalid metadata").unwrap();
+        std::fs::write(index.join("unrelated"), b"preserve").unwrap();
+        let engine = Engine::open(Some(index.clone()));
+        sync(&engine, &[document("a", "one")]);
+        assert_eq!(std::fs::read(index.join("unrelated")).unwrap(), b"preserve");
+        assert_eq!(
+            std::fs::read(index.join("meta.json")).unwrap(),
+            b"invalid metadata"
+        );
+        assert_eq!(
+            engine.search("canary", &Filter::default(), 10).bm25[0].id,
+            "a"
+        );
+    }
+
+    #[test]
+    fn audit_scope_equal_scores_order_by_id_across_scopes() {
+        let engine = Engine::open(None);
+        let mut earlier_id = document("a", "a");
+        earlier_id.scope = Scope::Workspace;
+        let later_id = document("z", "z");
+        sync(&engine, &[later_id, earlier_id]);
+        let hits = engine.search("canary", &Filter::default(), 2).bm25;
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+    }
+
+    #[test]
+    fn audit_scope_hybrid_equal_scores_order_by_id_across_scopes() {
+        use crate::resources::recall::{
+            candidate::Query,
+            hybrid::{Calibration, Retriever},
+        };
+        let retriever = Retriever::open(
+            None,
+            None,
+            Calibration {
+                bm25_floor: 0.0,
+                ..Calibration::default()
+            },
+        );
+        let mut earlier_id = document("a", "a");
+        earlier_id.scope = Scope::Workspace;
+        sync(retriever.engine(), &[document("z", "z"), earlier_id]);
+        let result = retriever.search(&Query {
+            text: "canary".into(),
+            limit: 2,
+            ..Query::default()
+        });
+        assert_eq!(
+            result
+                .candidates
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
     }
 }

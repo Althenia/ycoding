@@ -30,10 +30,20 @@ pub fn prepare(id: &str, content: &str, authoring: &Authoring<'_>) -> Result<Dra
         return Err(Error::Rejected(reason));
     }
     if super::experience::is(&proposed.summary.meta.type_) {
-        super::experience::validate(&proposed)?;
+        super::experience::validate_body(&proposed)?;
     }
     guard_trust(&proposed, authoring)?;
-    let content = stamp(content, &proposed, authoring)?;
+    let content = match authoring.before {
+        Some(before) => edit::preserve_extensions(&before.content, content)
+            .ok_or(Error::Rejected("extension-preservation-ambiguous"))?,
+        None => content.to_owned(),
+    };
+    if let Some(reason) = credential(&content) {
+        return Err(Error::Rejected(reason));
+    }
+    let proposed = format::parse(id, &content, authoring.now)?;
+    guard_trust(&proposed, authoring)?;
+    let content = stamp(&content, &proposed, authoring)?;
     let duplicate_of = match authoring.before {
         Some(_) => None,
         None => duplicate(&proposed, authoring.others),
@@ -59,6 +69,28 @@ fn guard_trust(proposed: &Concept, authoring: &Authoring<'_>) -> Result<(), Erro
         }
         if !(authoring.allow_human_actor && okf::is_human(&event.by) && event.at <= authoring.now) {
             return Err(Error::Rejected("verified-requires-evidence"));
+        }
+    }
+    let mut previous = authoring
+        .before
+        .map(|before| okf::items(&before.doc.yaml["verified"]))
+        .unwrap_or_default();
+    for event in okf::items(&proposed.doc.yaml["verified"]) {
+        let Some(by) = event["by"].as_str().filter(|by| okf::claims_human(by)) else {
+            continue;
+        };
+        if let Some(index) = previous
+            .iter()
+            .position(|old| old["by"] == event["by"] && old["at"] == event["at"])
+        {
+            previous.remove(index);
+            continue;
+        }
+        if !authoring.allow_human_actor {
+            return Err(Error::Rejected("human-actor-unconfirmed"));
+        }
+        if !okf::is_human(by) {
+            return Err(Error::Rejected("human-actor-malformed"));
         }
     }
     let previous_by = authoring
@@ -113,11 +145,22 @@ fn without_stamps(concept: &Concept) -> Yaml {
     }
 }
 fn same_meaning(left: &Concept, right: &Concept) -> bool {
-    without_stamps(left) == without_stamps(right)
-        && okf::normalize(&left.body) == okf::normalize(&right.body)
+    without_stamps(left) == without_stamps(right) && left.body == right.body
 }
 
 fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result<String, Error> {
+    let changed = authoring
+        .before
+        .is_some_and(|before| !same_meaning(before, proposed));
+    if changed
+        && authoring.before.is_some_and(|before| {
+            proposed.summary.meta.verified.iter().any(|event| {
+                before.summary.meta.verified.contains(event) && event.at >= authoring.now
+            })
+        })
+    {
+        return Err(Error::Rejected("verification-not-older-than-edit"));
+    }
     let human_authored = authoring.allow_human_actor
         && proposed
             .summary
@@ -125,14 +168,14 @@ fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result
             .generated
             .as_ref()
             .is_some_and(|generated| okf::is_human(&generated.by));
-    if human_authored {
+    if human_authored && (authoring.before.is_none() || changed) {
         let at = proposed
             .summary
             .meta
             .generated
             .as_ref()
             .and_then(|generated| generated.at);
-        return match at {
+        return match at.filter(|_| !changed) {
             Some(_) => Ok(content.into()),
             None => set_generated(
                 content,
@@ -151,6 +194,18 @@ fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result
         .before
         .filter(|before| same_meaning(before, proposed));
     match preserved {
+        Some(before) if before.doc.yaml["generated"] != proposed.doc.yaml["generated"] => {
+            let generated = before
+                .summary
+                .meta
+                .generated
+                .as_ref()
+                .ok_or(Error::Rejected("extension-preservation-ambiguous"))?;
+            let at = generated
+                .at
+                .ok_or(Error::Rejected("extension-preservation-ambiguous"))?;
+            set_generated(content, &generated.by, at)
+        }
         Some(before) => match edit::key_text(&before.content, "generated") {
             Some(text) => edit::set_key(content, "generated", &text).ok_or(Error::InvalidYaml),
             None => edit::remove_key(content, "generated").ok_or(Error::InvalidYaml),
@@ -159,16 +214,8 @@ fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result
     }
 }
 fn set_generated(content: &str, by: &str, now: DateTime<Utc>) -> Result<String, Error> {
-    edit::set_key(
-        content,
-        "generated",
-        &format!(
-            "generated: {{ by: {}, at: {} }}",
-            edit::quote(by),
-            edit::timestamp(now)
-        ),
-    )
-    .ok_or(Error::InvalidYaml)
+    edit::stamp_generated(content, by, now)
+        .ok_or(Error::Rejected("extension-preservation-ambiguous"))
 }
 
 fn duplicate(proposed: &Concept, others: &[Concept]) -> Option<String> {
@@ -314,4 +361,366 @@ fn exposure(content: &str) -> Vec<Diagnostic> {
         ));
     }
     advice
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::memory::{Limits, Options, Scope, Service};
+    use chrono::TimeZone;
+
+    fn moment() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap() + chrono::Duration::milliseconds(500)
+    }
+
+    fn concept(id: &str, content: &str) -> Concept {
+        format::parse(id, content, moment()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn generic_experience_write_accepts_optional_extensions() {
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-lifecycle-experience-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let service = Service::new(Options {
+            directory: path.clone(),
+            home: path.clone(),
+            data: path.clone(),
+            repository: None,
+            limits: Limits::default(),
+        })
+        .unwrap();
+        let content = "---\ntype: Experience\nx-other: {nested: yes}\n---\nA generic concept.\n";
+        let written = service
+            .write(Scope::Knowledge, "generic", content, None, false)
+            .await
+            .unwrap();
+        assert!(written.created);
+        assert!(
+            service
+                .read(Scope::Knowledge, "generic")
+                .unwrap()
+                .content
+                .contains("x-other: {nested: yes}")
+        );
+        let transcript = "---\ntype: Experience\n---\nuser: question\nassistant: answer\n";
+        assert!(matches!(
+            service
+                .write(Scope::Knowledge, "transcript", transcript, None, false)
+                .await,
+            Err(Error::Rejected("experience-transcript"))
+        ));
+        let too_long = format!("---\ntype: Experience\n---\n{}", "a".repeat(4097));
+        assert!(matches!(
+            service
+                .write(Scope::Knowledge, "too-long", &too_long, None, false)
+                .await,
+            Err(Error::Rejected("experience-body-too-long"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_human_verification_cannot_be_added_without_approval() {
+        let path =
+            std::env::temp_dir().join(format!("ycoding-lifecycle-human-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let service = Service::new(Options {
+            directory: path.clone(),
+            home: path.clone(),
+            data: path.clone(),
+            repository: None,
+            limits: Limits::default(),
+        })
+        .unwrap();
+        for (id, verification) in [
+            ("missing", "{by: 'human:reviewer'}"),
+            ("bad-time", "{by: 'human:reviewer', at: invalid}"),
+            ("bad-actor", "{by: 'human: reviewer', at: '2026-01-01'}"),
+        ] {
+            let content = format!("---\ntype: Note\nverified: [{verification}]\n---\nBody.\n");
+            assert!(matches!(
+                service
+                    .write(Scope::Knowledge, id, &content, None, false)
+                    .await,
+                Err(Error::Rejected("human-actor-unconfirmed"))
+            ));
+        }
+        let malformed =
+            "---\ntype: Note\nverified: [{by: 'human: reviewer', at: '2026-01-01'}]\n---\nBody.\n";
+        assert!(matches!(
+            service
+                .write(Scope::Knowledge, "bad-approved", malformed, None, true)
+                .await,
+            Err(Error::Rejected("human-actor-malformed"))
+        ));
+        for (id, verification) in [
+            ("approved-missing", "{by: 'human:reviewer'}"),
+            ("approved-bad-time", "{by: 'human:reviewer', at: invalid}"),
+        ] {
+            let content = format!("---\ntype: Note\nverified: [{verification}]\n---\nBody.\n");
+            service
+                .write(Scope::Knowledge, id, &content, None, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                concept(id, &service.read(Scope::Knowledge, id).unwrap().content)
+                    .summary
+                    .signals
+                    .trust,
+                okf::Trust::Unverified
+            );
+        }
+        let root = service.status(Scope::Knowledge).unwrap().root;
+        std::fs::create_dir_all(&root).unwrap();
+        let existing = "---\ntype: Note\nverified: [{by: 'human:reviewer'}]\n---\nBody.\n";
+        std::fs::write(root.join("existing.md"), existing).unwrap();
+        let digest = format::sha256(existing);
+        service
+            .write(Scope::Knowledge, "existing", existing, Some(&digest), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            concept(
+                "existing",
+                &service.read(Scope::Knowledge, "existing").unwrap().content
+            )
+            .summary
+            .signals
+            .trust,
+            okf::Trust::Unverified
+        );
+        let changed = existing.replace("human:reviewer", "human:another");
+        assert!(matches!(
+            service
+                .write(Scope::Knowledge, "existing", &changed, Some(&digest), false)
+                .await,
+            Err(Error::Rejected("human-actor-unconfirmed"))
+        ));
+        let duplicated = existing.replace(
+            "[{by: 'human:reviewer'}]",
+            "[{by: 'human:reviewer'}, {by: 'human:reviewer'}]",
+        );
+        assert!(matches!(
+            service
+                .write(
+                    Scope::Knowledge,
+                    "existing",
+                    &duplicated,
+                    Some(&digest),
+                    false
+                )
+                .await,
+            Err(Error::Rejected("human-actor-unconfirmed"))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(root.join("existing.md")).unwrap(),
+            existing
+        );
+        std::fs::write(root.join("existing-bad.md"), malformed).unwrap();
+        let digest = format::sha256(malformed);
+        service
+            .write(
+                Scope::Knowledge,
+                "existing-bad",
+                malformed,
+                Some(&digest),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            concept(
+                "existing-bad",
+                &service
+                    .read(Scope::Knowledge, "existing-bad")
+                    .unwrap()
+                    .content
+            )
+            .summary
+            .signals
+            .trust,
+            okf::Trust::Unverified
+        );
+        let valid = "---\ntype: Note\ngenerated: {by: tool/1, at: '2026-01-01'}\nverified: [{by: 'human:reviewer', at: '2026-01-02'}]\n---\nBody.\n";
+        std::fs::write(root.join("existing-valid.md"), valid).unwrap();
+        let duplicated = valid.replace(
+            "[{by: 'human:reviewer', at: '2026-01-02'}]",
+            "[{by: 'human:reviewer', at: '2026-01-02'}, {by: 'human:reviewer', at: '2026-01-02'}]",
+        );
+        assert!(matches!(
+            service
+                .write(
+                    Scope::Knowledge,
+                    "existing-valid",
+                    &duplicated,
+                    Some(&format::sha256(valid)),
+                    false,
+                )
+                .await,
+            Err(Error::Rejected("human-actor-unconfirmed"))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(root.join("existing-valid.md")).unwrap(),
+            valid
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_preserves_history_without_reusing_it_for_changed_content() {
+        let path =
+            std::env::temp_dir().join(format!("ycoding-lifecycle-update-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let service = Service::with_clock(
+            Options {
+                directory: path.clone(),
+                home: path.clone(),
+                data: path.clone(),
+                repository: None,
+                limits: Limits::default(),
+            },
+            Box::new(moment),
+        )
+        .unwrap();
+        let root = service.status(Scope::Knowledge).unwrap().root;
+        std::fs::create_dir_all(&root).unwrap();
+        let original = "---\ntype: Note\ngenerated: {by: tool/1, at: '2026-11-28T11:59:00Z', x-extra: {nested: value}}\nverified: {by: 'human:reviewer', at: '2026-11-28T12:00:00Z'}\n---\nOriginal.\n";
+        std::fs::write(root.join("a.md"), original).unwrap();
+        let digest = format::sha256(original);
+        service
+            .write(
+                Scope::Knowledge,
+                "a",
+                "---\ntype: Note\n---\nChanged.\n",
+                Some(&digest),
+                false,
+            )
+            .await
+            .unwrap();
+        let read = service.read(Scope::Knowledge, "a").unwrap();
+        let after = concept("a", &read.content);
+        assert_eq!(after.summary.signals.trust, okf::Trust::Unverified);
+        assert_eq!(
+            after.summary.meta.verified,
+            concept("a", original).summary.meta.verified
+        );
+        assert_eq!(
+            after.doc.yaml["generated"]["x-extra"]["nested"].as_str(),
+            Some("value")
+        );
+        let future = original.replace("12:00:00Z", "12:01:00Z");
+        std::fs::write(root.join("future.md"), &future).unwrap();
+        let digest = format::sha256(&future);
+        assert!(matches!(
+            service
+                .write(
+                    Scope::Knowledge,
+                    "future",
+                    "---\ntype: Note\n---\nChanged.\n",
+                    Some(&digest),
+                    false,
+                )
+                .await,
+            Err(Error::Rejected("verification-not-older-than-edit"))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(root.join("future.md")).unwrap(),
+            future
+        );
+    }
+
+    #[test]
+    fn content_change_at_verification_instant_is_rejected() {
+        let original = "---\ntype: Note\ngenerated: {by: tool/1, at: '2026-11-28T11:59:00Z'}\nverified: {by: 'human:reviewer', at: '2026-11-28T12:00:00.500Z'}\n---\nOriginal.\n";
+        let before = concept("a", original);
+        let edited = original.replace("Original.", "Changed.");
+        let result = prepare(
+            "a",
+            &edited,
+            &Authoring {
+                now: moment(),
+                allow_human_actor: false,
+                before: Some(&before),
+                others: &[],
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Rejected("verification-not-older-than-edit"))
+        ));
+    }
+
+    #[test]
+    fn new_generated_extension_survives_without_rewriting_original_stamp() {
+        let original = "---\ntype: Note\ngenerated: {by: tool/1, at: '2026-11-28T11:59:00Z'}\n---\nOriginal.\n";
+        let before = concept("a", original);
+        let edited = original.replace(
+            "at: '2026-11-28T11:59:00Z'",
+            "at: '2026-11-28T11:59:00Z', x-extra: {nested: value}",
+        );
+        let result = prepare(
+            "a",
+            &edited,
+            &Authoring {
+                now: moment(),
+                allow_human_actor: false,
+                before: Some(&before),
+                others: &[],
+            },
+        )
+        .unwrap();
+        let after = concept("a", &result.content);
+        assert_eq!(after.summary.meta.generated, before.summary.meta.generated);
+        assert_eq!(
+            after.doc.yaml["generated"]["x-extra"]["nested"].as_str(),
+            Some("value")
+        );
+    }
+
+    #[test]
+    fn changed_identifier_does_not_keep_prior_verification() {
+        let original = "---\ntype: Note\ngenerated: {by: tool/1, at: '2026-11-28T11:58:00Z'}\nverified: {by: 'human:reviewer', at: '2026-11-28T11:59:00Z'}\n---\nUse `CaseKey`.\n";
+        let before = concept("a", original);
+        let edited = original.replace("CaseKey", "casekey");
+        let result = prepare(
+            "a",
+            &edited,
+            &Authoring {
+                now: moment(),
+                allow_human_actor: false,
+                before: Some(&before),
+                others: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            concept("a", &result.content).summary.signals.trust,
+            okf::Trust::Unverified
+        );
+    }
 }

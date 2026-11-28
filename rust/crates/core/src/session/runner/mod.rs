@@ -864,7 +864,9 @@ impl Local {
                     ));
                 }
             }
-            for (index, method, reason, score) in skill::ranked_implicit(&implicit, &query) {
+            for (index, method, reason, score) in
+                skill::ranked_implicit(&implicit, &query, resolver.semantic())
+            {
                 if !ordered.iter().any(|(_, existing)| *existing == index) {
                     ordered.push((
                         super::activation::candidate(
@@ -2054,6 +2056,58 @@ impl Local {
             let recalled = match &local.0.recall {
                 Some(recall) => {
                     let started = std::time::Instant::now();
+                    let mut automatic_remaining = automatic_budget;
+                    let mut delegation_injected = false;
+                    if session.parent_id.is_some()
+                        && !loaded.iter().any(|message| {
+                            matches!(
+                                message,
+                                session_message::Info::Assistant(assistant)
+                                    if assistant.time.completed.is_some()
+                            )
+                        })
+                    {
+                        let delegated = recall
+                            .restore_delegation(
+                                &mut prepared,
+                                super::recall::Delegation {
+                                    store: &services.store,
+                                    child: &session,
+                                    agent: &agent.id,
+                                    resolver: services.skill_resolver.as_deref(),
+                                    configuration: services.configuration.as_deref(),
+                                    input_limit: context_window
+                                        - services.compaction.context_safety_margin_tokens,
+                                    automatic_budget: automatic_remaining,
+                                },
+                            )
+                            .await?;
+                        delegation_injected = delegated.injected;
+                        if delegation_injected && let Some(message) = prepared.messages.last() {
+                            let used = ycoding_schema::stringify_json(
+                                &context_pressure::message_value(message),
+                            )
+                            .len()
+                            .saturating_add(8);
+                            automatic_remaining = automatic_remaining.saturating_sub(used);
+                        }
+                        if !delegated.items.is_empty() {
+                            super::activation::record(
+                                &services.store,
+                                super::activation::Recording {
+                                    session: &session.id,
+                                    identity: "delegation",
+                                    trigger: recall_schema::Trigger::Delegation,
+                                    cue: None,
+                                    items: delegated.items,
+                                    elapsed_ms: started.elapsed().as_millis() as i64,
+                                    budget: Some(automatic_budget),
+                                },
+                                services.clock.now(),
+                            )
+                            .await?;
+                        }
+                    }
                     let appended = recall
                         .append(
                             &session.id,
@@ -2061,7 +2115,7 @@ impl Local {
                             &loaded,
                             &mut prepared,
                             context_window - services.compaction.context_safety_margin_tokens,
-                            automatic_budget,
+                            automatic_remaining,
                         )
                         .await;
                     let user = loaded.iter().rev().find_map(|message| match message {
@@ -2087,7 +2141,7 @@ impl Local {
                         )
                         .await?;
                     }
-                    appended.injected
+                    delegation_injected || appended.injected
                 }
                 None => false,
             };

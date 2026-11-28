@@ -38,7 +38,7 @@ Each `Candidate` reports `bytes`, the size of the document's title, description,
 ## Index storage and lifecycle
 
 - The Tantivy index is a rebuildable cache under the owner's data directory. Every document has a key (`scope`, `kind`, `id`) and a content hash; `sync` upserts changed documents, deletes removed ones, and rebuilds when the analyzer revision changes. A reopen with unchanged content does no work.
-- Lifecycle metadata gates results: superseded, inactive, and stale documents are excluded from results.
+- Automatic repository recall rejects stale, deprecated, and superseded concepts and records their lifecycle and freshness in recall telemetry.
 - If the on-disk index cannot be opened or written, retrieval continues from an in-memory index.
 - Filters cover kind, scope, tag, document type, implicit-recall eligibility, and the evaluation time. A tag filter matches stored tags exactly, not keywords; exact tag queries normalize case and Unicode.
 
@@ -46,7 +46,9 @@ Each `Candidate` reports `bytes`, the size of the document's title, description,
 
 `provision::provision` downloads the pinned `Xenova/bge-small-en-v1.5` revision (`model.onnx`, tokenizer, and config files, about 133 MB) from Hugging Face into the models directory, verifies each file's size and SHA-256, and writes a `.verified` marker. Downloads run only when a caller invokes provisioning. Until the model is provisioned and loaded, `Semantic::status()` is not `Ready` and retrieval returns lexical results with `semantic: Unavailable` in its signals.
 
-Memory search, repository recall, and skill selection currently open the retriever without a semantic component, so they use Tantivy BM25 and the exact-match tiers.
+Production memory search and skill selection share a semantic model rooted in the data directory's `models` directory. Loading is offline-only; an unprovisioned model falls back to lexical retrieval. Semantic ranking is used when the lexical results are insufficient.
+
+Delegated sessions can restore references selected by their parent. Restoration checks the current source revision, lifecycle, location scope, and the child's permissions before adding references to its prompt. References remain untrusted data and count against the automatic context budget.
 
 ## Build requirement on macOS
 

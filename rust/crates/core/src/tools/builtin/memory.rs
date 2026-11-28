@@ -22,7 +22,7 @@ impl Tool for Memory {
     fn definition(&self, name: &str) -> ToolDefinition {
         ToolDefinition {
             name: name.into(),
-            description: "Durable OKF v0.3 Markdown knowledge for the active workspace. Relevant concepts are recalled automatically; use this tool to record or maintain knowledge, not to search for it.\nscope defaults to the active Git repository and may be 'knowledge' for concepts shared across repositories; outside Git only the knowledge scope is available.\nwrite stores one concept as complete Markdown: frontmatter with a nonempty type, then a body. Call template with a kind (fact, decision, constraint, preference, lesson, troubleshooting, procedure, known-issue) for the canonical shape. The harness stamps generated authorship, never accepts new verified events or human actors from the agent, rejects credentials, and answers a near-duplicate with duplicateOf instead of storing it. Replace an existing concept by passing its current digest; read it first.\nsupersede points a concept at its current replacement and retire marks it deprecated; both keep the file and need the current digest. review lists stale, deprecated, unverified, draft, conflicting, and invalid knowledge. delete moves an entry to recoverable trash, trash lists it, restore returns it without overwriting, purge permanently removes one exact trash entry, and vacuum previews derived cleanup (dryRun defaults true). graph exports an offline HTML graph.\nIDs are lowercase paths without extensions; index and log are reserved. Store only verified, durable, non-obvious knowledge that cites its sources; never store transient task state, transcripts, logs, secrets, credentials, private URLs, or speculation.".into(),
+            description: "Durable OKF v0.3 Markdown knowledge for the active workspace. Relevant concepts are recalled automatically; use this tool to record or maintain knowledge, not to search for it.\nscope defaults to the active Git repository and may be 'knowledge' for concepts shared across repositories; outside Git only the knowledge scope is available.\nwrite stores one concept as complete Markdown: frontmatter with a nonempty type, then a body. Call template with a kind (fact, decision, constraint, preference, lesson, troubleshooting, procedure, reference, known-issue, experience) for the canonical shape. The harness stamps generated authorship, never accepts new verified events or human actors from the agent, rejects credentials, and answers a near-duplicate with duplicateOf instead of storing it. Replace an existing concept by passing its current digest; read it first.\nsupersede points a concept at its current replacement and retire marks it deprecated; both keep the file and need the current digest. review lists stale, deprecated, unverified, draft, conflicting, and invalid knowledge. delete moves an entry to recoverable trash, trash lists it, restore returns it without overwriting, purge permanently removes one exact trash entry, and vacuum previews derived cleanup (dryRun defaults true). graph exports an offline HTML graph.\nIDs are lowercase paths without extensions; index and log are reserved. Store only verified, durable, non-obvious knowledge that cites its sources; never store transient task state, transcripts, logs, secrets, credentials, private URLs, or speculation.".into(),
             input_schema: parse_json(include_str!("memory.input-schema.json")).unwrap(),
             output_schema: Some(parse_json(include_str!("memory.output-schema.json")).unwrap()),
             cache: None,
@@ -808,4 +808,29 @@ pub fn search_output(value: memory::SearchResult) -> JsonValue {
         ),
         ("warnings".into(), warnings(value.warnings)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_template_contract_input_advertises_and_accepts_all_kinds() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("memory.input-schema.json")).unwrap();
+        let template = schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["action"]["const"] == "template")
+            .unwrap();
+        let kinds = template["properties"]["kind"]["enum"].as_array().unwrap();
+        assert_eq!(kinds.len(), 10);
+        for kind in kinds {
+            let kind = kind.as_str().unwrap();
+            let input = parse_json(&format!(r#"{{"action":"template","kind":"{kind}"}}"#)).unwrap();
+            assert!(validate_input(object(&input).unwrap(), "template").is_ok());
+        }
+        assert!(kinds.iter().any(|kind| kind == "reference"));
+    }
 }

@@ -127,6 +127,15 @@ impl Semantic {
         }
     }
 
+    pub fn with_embedder(config: Config, embedder: Box<dyn Embedder>) -> Arc<Self> {
+        let semantic = Self::new(config);
+        if let Ok(mut model) = semantic.shared.model.lock() {
+            *model = Some(embedder);
+            semantic.shared.status.store(2, Ordering::Release);
+        }
+        semantic
+    }
+
     pub fn cache(&self) -> &VectorCache {
         &self.shared.cache
     }
@@ -141,7 +150,9 @@ impl Semantic {
         let tx = sender.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel();
             let shared = self.shared.clone();
-            self.shared.status.store(1, Ordering::Release);
+            if self.status() != Status::Ready {
+                self.shared.status.store(1, Ordering::Release);
+            }
             let _ = std::thread::Builder::new()
                 .name("cue-embedding".into())
                 .spawn(move || worker(shared, rx));
@@ -203,16 +214,11 @@ impl Semantic {
 }
 
 fn load(config: &Config) -> Result<Box<dyn Embedder>, Error> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Error::Model(e.to_string()))?;
-    let dir = runtime.block_on(provision::provision(
-        &config.models,
-        &config.pin,
-        config.base_url.as_deref(),
-    ))?;
-    let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| Error::Model(e.to_string()));
+    let dir = provision::directory(&config.models, &config.pin);
+    if !provision::is_provisioned(&dir, &config.pin) {
+        return Err(Error::Model("model is not provisioned".into()));
+    }
+    let read = |name: &str| provision::read_artifact(&dir, &config.pin, name);
     let model = UserDefinedEmbeddingModel::new(
         read("model.onnx")?,
         TokenizerFiles {
@@ -235,9 +241,16 @@ fn load(config: &Config) -> Result<Box<dyn Embedder>, Error> {
 }
 
 fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
-    match load(&shared.config) {
+    let loaded = shared.model.lock().is_ok_and(|model| model.is_some());
+    match if loaded {
+        Ok(None)
+    } else {
+        load(&shared.config).map(Some)
+    } {
         Ok(model) => {
-            if let Ok(mut slot) = shared.model.lock() {
+            if let Some(model) = model
+                && let Ok(mut slot) = shared.model.lock()
+            {
                 *slot = Some(model);
             }
             shared.status.store(2, Ordering::Release);

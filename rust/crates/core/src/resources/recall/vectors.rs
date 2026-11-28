@@ -1,6 +1,6 @@
 use super::provision::DIMENSIONS;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Write,
     path::PathBuf,
@@ -29,7 +29,12 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 pub struct VectorCache {
     path: Option<PathBuf>,
     revision: String,
-    entries: RwLock<HashMap<String, Arc<Vec<f32>>>>,
+    entries: RwLock<Entries>,
+}
+
+struct Entries {
+    vectors: HashMap<String, Arc<Vec<f32>>>,
+    order: VecDeque<String>,
 }
 
 impl VectorCache {
@@ -39,10 +44,15 @@ impl VectorCache {
             .and_then(|p| fs::read(p).ok())
             .and_then(|bytes| decode(&bytes, revision))
             .unwrap_or_default();
+        let mut order: Vec<_> = entries.keys().cloned().collect();
+        order.sort();
         Self {
             path,
             revision: revision.to_owned(),
-            entries: RwLock::new(entries),
+            entries: RwLock::new(Entries {
+                vectors: entries,
+                order: order.into(),
+            }),
         }
     }
 
@@ -51,32 +61,45 @@ impl VectorCache {
     }
 
     pub fn get(&self, hash: &str) -> Option<Arc<Vec<f32>>> {
-        self.entries.read().ok()?.get(&self.key(hash)).cloned()
+        self.entries
+            .read()
+            .ok()?
+            .vectors
+            .get(&self.key(hash))
+            .cloned()
     }
 
     pub fn contains(&self, hash: &str) -> bool {
         self.entries
             .read()
-            .is_ok_and(|e| e.contains_key(&self.key(hash)))
+            .is_ok_and(|e| e.vectors.contains_key(&self.key(hash)))
     }
 
     pub fn insert(&self, hash: &str, vector: Vec<f32>) {
-        if let (Some(vector), Ok(mut entries)) = (normalized(vector), self.entries.write())
-            && entries.len() < MAX_ENTRIES
-        {
-            entries.insert(self.key(hash), Arc::new(vector));
+        if let (Some(vector), Ok(mut entries)) = (normalized(vector), self.entries.write()) {
+            let key = self.key(hash);
+            if !entries.vectors.contains_key(&key) {
+                if entries.vectors.len() >= MAX_ENTRIES
+                    && let Some(oldest) = entries.order.pop_front()
+                {
+                    entries.vectors.remove(&oldest);
+                }
+                entries.order.push_back(key.clone());
+            }
+            entries.vectors.insert(key, Arc::new(vector));
         }
     }
 
     pub fn retain(&self, live: &HashSet<String>) {
         if let Ok(mut entries) = self.entries.write() {
             let keep: HashSet<String> = live.iter().map(|h| self.key(h)).collect();
-            entries.retain(|k, _| keep.contains(k));
+            entries.vectors.retain(|k, _| keep.contains(k));
+            entries.order.retain(|k| keep.contains(k));
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.read().map_or(0, |e| e.len())
+        self.entries.read().map_or(0, |e| e.vectors.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -91,15 +114,15 @@ impl VectorCache {
             .entries
             .read()
             .map_err(|_| std::io::Error::other("poisoned"))?;
-        let mut buffer = Vec::with_capacity(16 + entries.len() * (DIMENSIONS * 4 + 80));
+        let mut buffer = Vec::with_capacity(16 + entries.vectors.len() * (DIMENSIONS * 4 + 80));
         buffer.extend_from_slice(MAGIC);
-        buffer.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        let mut keys: Vec<_> = entries.keys().collect();
+        buffer.extend_from_slice(&(entries.vectors.len() as u32).to_le_bytes());
+        let mut keys: Vec<_> = entries.vectors.keys().collect();
         keys.sort();
         for key in keys {
             buffer.extend_from_slice(&(key.len() as u16).to_le_bytes());
             buffer.extend_from_slice(key.as_bytes());
-            for value in entries[key].iter() {
+            for value in entries.vectors[key].iter() {
                 buffer.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -141,4 +164,20 @@ fn decode(bytes: &[u8], revision: &str) -> Option<HashMap<String, Arc<Vec<f32>>>
         }
     }
     cursor.is_empty().then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_shared_cache_accepts_new_vectors_at_capacity() {
+        let cache = VectorCache::open(None, "fixture");
+        for i in 0..MAX_ENTRIES {
+            cache.insert(&format!("old-{i}"), vec![1.0; DIMENSIONS]);
+        }
+        cache.insert("new", vec![1.0; DIMENSIONS]);
+        assert!(cache.contains("new"));
+        assert_eq!(cache.len(), MAX_ENTRIES);
+    }
 }

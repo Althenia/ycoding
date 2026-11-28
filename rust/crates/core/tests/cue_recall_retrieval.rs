@@ -10,7 +10,7 @@ use ycoding_core::resources::recall::{
     hybrid::{Calibration, Retriever, rrf_score},
     index::{Entry, Publication},
     provision::{self, Artifact, Pin},
-    semantic::{Config, Semantic, Status as ModelStatus},
+    semantic::{Config, Embedder, Semantic, Status as ModelStatus},
     vectors::VectorCache,
 };
 
@@ -533,11 +533,59 @@ fn rrf_scores_sum_reciprocal_ranks() {
     assert!(rrf_score([3usize, 3], 60.0) > rrf_score([1usize], 60.0));
 }
 
+struct FixtureEmbedder;
+
+impl Embedder for FixtureEmbedder {
+    fn embed(
+        &mut self,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, ycoding_core::resources::recall::error::Error> {
+        Ok(texts.iter().map(|_| vec![1.0; 384]).collect())
+    }
+}
+
+#[test]
+fn fixture_embedder_fuses_lexical_and_semantic_results() {
+    let scratch = Scratch::new("fixture-rrf");
+    let semantic = Semantic::with_embedder(
+        Config::new(scratch.0.join("models"), None),
+        Box::new(FixtureEmbedder),
+    );
+    let docs = corpus();
+    for doc in &docs {
+        semantic
+            .cache()
+            .insert(&doc.source.content_hash, vec![1.0; 384]);
+    }
+    let retriever = Retriever::open(
+        None,
+        Some(semantic),
+        Calibration {
+            lexical_sufficient: f64::MAX,
+            bm25_floor: 0.0,
+            ..Calibration::default()
+        },
+    );
+    sync(&retriever, &docs);
+    let result = retriever.search(&query("mutations concurrent"));
+    assert_eq!(result.signals.semantic, Used::Used);
+    assert!(
+        result
+            .candidates
+            .iter()
+            .any(|candidate| candidate.method == Method::Rrf
+                && candidate.score(Method::Bm25).is_some()
+                && candidate.score(Method::Semantic).is_some())
+    );
+}
+
 #[test]
 fn an_unprovisionable_model_falls_back_to_bm25_with_an_unavailable_signal() {
     let scratch = Scratch::new("fallback");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let mut config = Config::new(scratch.0.join("models"), None);
-    config.base_url = Some("http://127.0.0.1:9".into());
+    config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
     let semantic = Semantic::new(config);
     semantic.warm();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -545,6 +593,11 @@ fn an_unprovisionable_model_falls_back_to_bm25_with_an_unavailable_signal() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(semantic.status(), ModelStatus::Failed);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!scratch.0.join("models").exists());
     let hybrid = Retriever::open(None, Some(semantic), open_calibration());
     let plain = lexical();
     let docs = corpus();

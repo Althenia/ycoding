@@ -71,11 +71,29 @@ fn verified_marker(dir: &Path) -> PathBuf {
 }
 
 pub fn is_provisioned(dir: &Path, pin: &Pin) -> bool {
-    verified_marker(dir).is_file()
-        && pin
-            .artifacts
-            .iter()
-            .all(|a| fs::metadata(dir.join(a.name)).is_ok_and(|m| m.len() == a.size))
+    fs::read_to_string(verified_marker(dir)).is_ok_and(|revision| revision == pin.revision)
+        && pin.artifacts.iter().all(|a| {
+            let path = dir.join(a.name);
+            fs::metadata(&path).is_ok_and(|m| m.len() == a.size)
+                && hash_file(&path).is_ok_and(|hash| hash == a.sha256)
+        })
+}
+
+pub(super) fn read_artifact(dir: &Path, pin: &Pin, name: &str) -> Result<Vec<u8>, Error> {
+    let artifact = pin
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == name)
+        .ok_or_else(|| Error::Model(format!("{name} is not a pinned artifact")))?;
+    let bytes = fs::read(dir.join(name)).map_err(|e| Error::Model(e.to_string()))?;
+    if bytes.len() as u64 != artifact.size
+        || hex(ring::digest::digest(&SHA256, &bytes).as_ref()) != artifact.sha256
+    {
+        return Err(Error::Model(format!(
+            "{name} failed integrity verification"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -149,5 +167,73 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
             return Ok(hex(context.finish().as_ref()));
         }
         context.update(&buffer[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn audit_regression_same_size_tampering_invalidates_provisioned_artifact() {
+        const ARTIFACTS: [Artifact; 1] = [Artifact {
+            name: "model.onnx",
+            remote: "model.onnx",
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            size: 3,
+        }];
+        let pin = Pin {
+            repository: "fixture",
+            revision: "one",
+            artifacts: &ARTIFACTS,
+        };
+        let path =
+            std::env::temp_dir().join(format!("cue-recall-audit-integrity-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let dir = Scratch(path);
+        fs::write(dir.0.join("model.onnx"), b"abc").unwrap();
+        fs::write(dir.0.join(".verified"), pin.revision).unwrap();
+        assert!(is_provisioned(&dir.0, &pin));
+        fs::write(dir.0.join("model.onnx"), b"xyz").unwrap();
+        assert!(!is_provisioned(&dir.0, &pin));
+    }
+
+    #[test]
+    fn audit_regression_model_loader_rejects_changed_or_unpinned_bytes() {
+        const ARTIFACTS: [Artifact; 1] = [Artifact {
+            name: "model.onnx",
+            remote: "model.onnx",
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            size: 3,
+        }];
+        let pin = Pin {
+            repository: "fixture",
+            revision: "one",
+            artifacts: &ARTIFACTS,
+        };
+        let path =
+            std::env::temp_dir().join(format!("cue-recall-audit-load-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let dir = Scratch(path);
+        fs::write(dir.0.join("model.onnx"), b"abc").unwrap();
+        fs::write(dir.0.join(".verified"), pin.revision).unwrap();
+        assert!(is_provisioned(&dir.0, &pin));
+        assert_eq!(read_artifact(&dir.0, &pin, "model.onnx").unwrap(), b"abc");
+        fs::write(dir.0.join("model.onnx"), b"xyz").unwrap();
+        assert!(read_artifact(&dir.0, &pin, "model.onnx").is_err());
+        fs::write(dir.0.join("model.onnx"), b"ab").unwrap();
+        assert!(read_artifact(&dir.0, &pin, "model.onnx").is_err());
+        fs::remove_file(dir.0.join("model.onnx")).unwrap();
+        assert!(read_artifact(&dir.0, &pin, "model.onnx").is_err());
+        fs::write(dir.0.join("unpinned"), b"abc").unwrap();
+        assert!(read_artifact(&dir.0, &pin, "unpinned").is_err());
     }
 }

@@ -136,7 +136,7 @@ impl fmt::Display for Error {
         }
         f.write_str(match self {
         Self::Disabled => "Workspace memory is disabled.", Self::NotFound => "Concept, trash entry, or Git repository not found.",
-        Self::InvalidConcept => "Invalid concept: begin with a --- line, supply a nonempty YAML string type, valid optional metadata, and defined source footnotes.",
+        Self::InvalidConcept => "Invalid concept: begin with a --- line and supply a nonempty YAML string type.",
         Self::InvalidYaml => "Invalid YAML frontmatter: provide a single YAML mapping with unique keys between the --- lines. Quote a string containing a colon followed by a space.",
         Self::UnterminatedFrontmatter => "Unterminated frontmatter: add a closing --- line after the YAML fields and before the Markdown body. To repair an existing entry, read it first and supply its digest to write.",
         Self::UnsafePath => "Unsafe memory path or changed memory location.", Self::StaleContent => "Content changed or preview is stale; read and supply its current digest.",
@@ -238,7 +238,7 @@ pub struct SearchHit {
     pub summary: Summary,
     pub score: f64,
     pub snippet: ycoding_schema::LosslessString,
-    pub(crate) automatic_reason: Option<&'static str>,
+    pub(crate) automatic: Option<crate::resources::recall::candidate::Candidate>,
 }
 #[derive(Debug)]
 pub struct SearchResult {
@@ -255,6 +255,7 @@ pub struct Service {
     options: std::sync::RwLock<Options>,
     indexes: [std::sync::Mutex<recall::Cache>; 2],
     clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
 }
 impl Service {
     pub fn new(options: Options) -> Result<Self, Error> {
@@ -274,7 +275,15 @@ impl Service {
             options: std::sync::RwLock::new(options),
             indexes: Default::default(),
             clock,
+            semantic: None,
         })
+    }
+    pub fn with_semantic(
+        mut self,
+        semantic: std::sync::Arc<crate::resources::recall::semantic::Semantic>,
+    ) -> Self {
+        self.semantic = Some(semantic);
+        self
     }
     pub fn now(&self) -> DateTime<Utc> {
         (self.clock)()
@@ -486,6 +495,9 @@ impl Service {
                 &mut index,
                 &cache,
                 bundle.concepts,
+                state.scope,
+                &bundle.edges,
+                self.semantic.clone(),
                 &search::Query {
                     text: options.query,
                     limit,
@@ -625,14 +637,10 @@ impl Service {
         experience: &experience::Experience,
         expected_digest: Option<&str>,
     ) -> Result<WriteResult, Error> {
-        self.write(
-            scope,
-            id,
-            &experience::render(experience),
-            expected_digest,
-            false,
-        )
-        .await
+        let content = experience::render(experience);
+        experience::validate(&parse(id, &content, self.now())?)?;
+        self.write(scope, id, &content, expected_digest, false)
+            .await
     }
     pub async fn supersede(
         &self,
@@ -1492,4 +1500,90 @@ fn json_string(text: &str) -> String {
 }
 fn json_lossless(text: &ycoding_schema::LosslessString) -> String {
     ycoding_schema::stringify_json(&JsonValue::String(text.clone()))
+}
+
+#[cfg(test)]
+mod experience_writer_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Fixture {
+        root: PathBuf,
+        service: Service,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-experience-writer-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let root = fs::canonicalize(root).unwrap();
+            let service = Service::new(Options {
+                directory: root.clone(),
+                home: root.clone(),
+                data: root.join("data"),
+                repository: None,
+                limits: Limits::default(),
+            })
+            .unwrap();
+            Self { root, service }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    fn sample() -> experience::Experience {
+        experience::Experience {
+            cue: "synthetic cue".into(),
+            lesson: "synthetic lesson".into(),
+            applicability: "synthetic context".into(),
+            outcome: experience::Outcome::Success,
+            confidence: 0.8,
+            evidence: vec![experience::Evidence {
+                resource: "/source.md".into(),
+                title: "Synthetic source".into(),
+            }],
+            harness_change: None,
+            tags: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn producer_rejects_invalid_experience_before_creating_a_bundle() {
+        let fixture = Fixture::new();
+        let mut input = sample();
+        input.confidence = 2.0;
+        assert!(matches!(
+            fixture
+                .service
+                .record_experience(Scope::Knowledge, "experience", &input, None)
+                .await,
+            Err(Error::Rejected("experience-confidence-invalid"))
+        ));
+        assert!(!fixture.root.join("data/memory").exists());
+    }
+
+    #[tokio::test]
+    async fn producer_stores_valid_experience() {
+        let fixture = Fixture::new();
+        let input = sample();
+        fixture
+            .service
+            .record_experience(Scope::Knowledge, "experience", &input, None)
+            .await
+            .unwrap();
+        let result = fixture
+            .service
+            .read(Scope::Knowledge, "experience")
+            .unwrap();
+        assert!(result.content.contains("synthetic lesson"));
+    }
 }

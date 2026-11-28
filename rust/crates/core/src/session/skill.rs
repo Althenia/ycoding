@@ -14,6 +14,9 @@ pub trait Resolver: Send + Sync {
     fn activation_metadata<'a>(&'a self, _info: &'a skill::Info) -> ActivationFuture<'a> {
         Box::pin(async { None })
     }
+    fn semantic(&self) -> Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>> {
+        None
+    }
 }
 
 struct Activation {
@@ -50,7 +53,14 @@ fn activation(metadata: &JsonObject) -> Option<Activation> {
                 if items.iter().any(|item| item.is_empty()) {
                     return None;
                 }
-                Some(items.into_iter().map(str::to_owned).collect())
+                let mut seen = std::collections::HashSet::new();
+                Some(
+                    items
+                        .into_iter()
+                        .filter(|item| seen.insert(*item))
+                        .map(str::to_owned)
+                        .collect(),
+                )
             }
             _ => None,
         }
@@ -77,6 +87,7 @@ fn activation(metadata: &JsonObject) -> Option<Activation> {
 pub(crate) fn ranked_implicit(
     items: &[(&skill::Info, &JsonObject)],
     query: &str,
+    semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
 ) -> Vec<(usize, Method, Reason, f64)> {
     use crate::resources::recall::{
         candidate::Query,
@@ -179,6 +190,7 @@ pub(crate) fn ranked_implicit(
     .iter()
     .map(|b| format!("{b:02x}"))
     .collect::<String>();
+    let catalog = format!("{catalog}:{:?}", semantic.as_ref().map(Arc::as_ptr));
     let retriever = {
         let Ok(mut catalogs) = CATALOGS.lock() else {
             return Vec::new();
@@ -188,7 +200,7 @@ pub(crate) fn ranked_implicit(
         }
         catalogs
             .entry(catalog)
-            .or_insert_with(|| Arc::new(Retriever::open(None, None, Calibration::default())))
+            .or_insert_with(|| Arc::new(Retriever::open(None, semantic, Calibration::default())))
             .clone()
     };
     if retriever
@@ -226,12 +238,7 @@ pub(crate) fn ranked_implicit(
                     c.score(Method::Exact)?.score,
                 ));
             }
-            Some((
-                index,
-                Method::Bm25,
-                Reason::Lexical,
-                c.score(Method::Bm25)?.score,
-            ))
+            Some((index, c.method, c.reason, c.score(c.method)?.score))
         })
         .collect()
 }
@@ -251,19 +258,41 @@ mod relevance_tests {
         let zeta = info("zeta");
         let alpha = info("alpha");
         let items = [(&zeta, &metadata), (&alpha, &metadata)];
-        assert!(ranked_implicit(&items, "alpha").is_empty());
-        assert!(ranked_implicit(&items, "cobalt birch").is_empty());
-        assert!(ranked_implicit(&items, "unrelated query").is_empty());
+        assert!(ranked_implicit(&items, "alpha", None).is_empty());
+        assert!(ranked_implicit(&items, "cobalt birch", None).is_empty());
+        assert!(ranked_implicit(&items, "unrelated query", None).is_empty());
         assert_eq!(
             ranked_implicit(
                 &items,
-                "cobalt birch alder willow maple oak pine cedar elm amber quartz violet"
+                "cobalt birch alder willow maple oak pine cedar elm amber quartz violet",
+                None
             )
             .into_iter()
             .map(|(index, _, _, _)| index)
             .collect::<Vec<_>>(),
             vec![1, 0]
         );
+    }
+
+    #[test]
+    fn repeated_keyword_terms_do_not_change_implicit_scores() {
+        let info = info("sample");
+        let words = "cobalt birch alder willow maple oak pine cedar elm amber quartz violet";
+        let metadata = |keywords: &str| {
+            JsonObject::decode(
+                &parse_json(&format!(
+                    r#"{{"activation":"auto","keywords":"{keywords}"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let once = metadata(words);
+        let repeated = metadata(&format!("{words}, {words}"));
+        let first = ranked_implicit(&[(&info, &once)], words, None);
+        let second = ranked_implicit(&[(&info, &repeated)], words, None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first, second);
     }
 }
 
@@ -299,10 +328,12 @@ pub fn path_triggered(metadata: &JsonObject, path: &str) -> bool {
         .any(|event| event == "path.selected")
         || activation.paths.iter().any(|pattern| {
             let escaped = pattern.chars().fold(String::new(), |mut output, ch| {
-                if matches!(
-                    ch,
-                    '[' | ']' | '{' | '}' | '(' | ')' | '+' | '^' | '$' | '|'
-                ) {
+                if (output.is_empty() && matches!(ch, '!' | '#'))
+                    || matches!(
+                        ch,
+                        '[' | ']' | '{' | '}' | '(' | ')' | '+' | '^' | '$' | '|'
+                    )
+                {
                     output.push('\\');
                 }
                 output.push(ch);
@@ -662,11 +693,32 @@ fn is_delimiter(unit: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{mentions, selected};
-    use ycoding_schema::{JsonObject, JsonValue, skill};
+    use super::{mentions, path_triggered, selected};
+    use ycoding_schema::{DomainDecode, JsonObject, JsonValue, parse_json, skill};
 
     fn ids(values: &[&str]) -> Vec<skill::Id> {
         values.iter().map(|value| (*value).into()).collect()
+    }
+
+    #[test]
+    fn path_cues_treat_leading_negation_and_comment_characters_as_literals() {
+        let metadata = |pattern: &str| {
+            JsonObject::decode(
+                &parse_json(&format!(r#"{{"activation":"auto","paths":"{pattern}"}}"#)).unwrap(),
+            )
+            .unwrap()
+        };
+        let negation = metadata("!secret/**");
+        assert!(path_triggered(&negation, "!secret/file.rs"));
+        assert!(!path_triggered(&negation, "unrelated/file.rs"));
+        assert!(!path_triggered(&negation, "secret/file.rs"));
+        let comment = metadata("#notes/*.md");
+        assert!(path_triggered(&comment, "#notes/readme.md"));
+        assert!(!path_triggered(&comment, "notes/readme.md"));
+        let ordinary = metadata("rust/**/lib?.rs");
+        assert!(path_triggered(&ordinary, "rust/lib1.rs"));
+        assert!(path_triggered(&ordinary, "rust/crates/core/lib2.rs"));
+        assert!(!path_triggered(&ordinary, "rust/crates/core/lib22.rs"));
     }
 
     #[test]

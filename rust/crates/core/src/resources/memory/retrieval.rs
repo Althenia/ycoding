@@ -100,11 +100,15 @@ pub(super) fn project(
                 DocumentTrust::Verified
             },
             stale_after,
-            superseded_by: signals.replacement.clone().or_else(|| {
-                meta.superseded_by
-                    .as_deref()
-                    .map(|target| pointer(&summary.id, target))
-            }),
+            superseded_by: (meta.status == Status::Deprecated)
+                .then(|| {
+                    signals.replacement.clone().or_else(|| {
+                        meta.superseded_by
+                            .as_deref()
+                            .map(|target| pointer(&summary.id, target))
+                    })
+                })
+                .flatten(),
             activation: None,
         },
     }

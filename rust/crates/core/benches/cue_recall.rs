@@ -23,6 +23,13 @@ use ycoding_core::resources::recall::{
 
 struct Scratch(PathBuf);
 
+fn scratch(parent: &Path, variant: &str) -> std::io::Result<Scratch> {
+    let path =
+        fs::canonicalize(parent)?.join(format!("cue-recall-{variant}-{}", std::process::id()));
+    fs::create_dir(&path)?;
+    Ok(Scratch(path))
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -207,6 +214,7 @@ impl Run<'_> {
             let used = content_tokens(self.corpus, auto, query.skill, 3);
             let relevant: Vec<String> = auto
                 .iter()
+                .take(3)
                 .filter(|id| query.relevant.contains_key(*id))
                 .cloned()
                 .collect();
@@ -231,11 +239,19 @@ fn ranked_calibration() -> Calibration {
     }
 }
 
-fn passes(corpus: &Corpus, mut search: impl FnMut(&Labelled) -> Vec<String>) -> (Vec<u128>, u128) {
+fn passes(
+    corpus: &Corpus,
+    mut search: impl FnMut(&Labelled) -> Vec<String>,
+) -> (Vec<u128>, u128, u128) {
     let mut samples = Vec::new();
     let first = Instant::now();
-    for item in &corpus.queries {
+    let mut first_query = 0;
+    for (index, item) in corpus.queries.iter().enumerate() {
+        let started = Instant::now();
         search(item);
+        if index == 0 {
+            first_query = started.elapsed().as_micros();
+        }
     }
     let cold = first.elapsed().as_micros();
     for _ in 0..5 {
@@ -246,7 +262,7 @@ fn passes(corpus: &Corpus, mut search: impl FnMut(&Labelled) -> Vec<String>) -> 
         }
     }
     samples.sort_unstable();
-    (samples, cold)
+    (samples, cold, first_query)
 }
 
 fn latency(samples: &[u128]) -> Value {
@@ -293,14 +309,14 @@ fn variant_bm25(corpus: &Corpus, root: &Path) -> Value {
         &Retriever::open(Some(index.clone()), None, Calibration::default()),
         &docs,
     );
+    let (samples, cold, first_query) = passes(corpus, |q| ids(&auto, q));
     let results: Vec<_> = corpus
         .queries
         .iter()
         .map(|q| (ids(&ranked, q), ids(&auto, q)))
         .collect();
-    let (samples, cold) = passes(corpus, |q| ids(&auto, q));
     json!({
-        "variant": "bm25", "index_build_us": build_us, "reopen_sync_us": reopen_us, "first_pass_us": cold,
+        "variant": "bm25", "index_build_us": build_us, "reopen_sync_us": reopen_us, "first_query_us": first_query, "first_pass_us": cold,
         "latency": latency(&samples), "index_disk_bytes": metrics::directory_bytes(&index),
         "quality": Run { corpus, results }.report(), "dump": dump(corpus, &ranked),
     })
@@ -349,11 +365,31 @@ fn prepared_semantic(
         Some(semantic.clone()),
         Calibration::default(),
     );
+    let sync_started = Instant::now();
     let build_us = sync(&retriever, &docs);
     let embed_started = Instant::now();
     wait_embedded(&semantic, Duration::from_secs(900));
-    let embed_ms = embed_started.elapsed().as_millis();
-    let _ = semantic.cache().persist();
+    let embedding_wait_ms = embed_started.elapsed().as_millis();
+    let sync_to_embeddings_ready_ms = sync_started.elapsed().as_millis();
+    assert!(
+        semantic.pending() == 0
+            && docs
+                .iter()
+                .all(|doc| semantic.cache().contains(&doc.source.content_hash)),
+        "document embeddings incomplete"
+    );
+    semantic.cache().persist().expect("persist vector cache");
+    let info = json!({
+        "provision_and_load_ms": load_ms, "lexical_sync_us": build_us,
+        "document_embedding_ms": embedding_wait_ms,
+        "document_embedding_ms_basis": "wait after lexical sync; excludes overlapping embedding work",
+        "embedding_wait_after_sync_ms": embedding_wait_ms, "sync_to_embeddings_ready_ms": sync_to_embeddings_ready_ms,
+        "documents_embedded": semantic.cache().len(), "vector_cache_bytes": fs::metadata(root.join("vectors.bin")).expect("vector cache metadata").len(),
+    });
+    (semantic, retriever, info)
+}
+
+fn query_embedding_latency(corpus: &Corpus, semantic: &Semantic) -> Value {
     let mut query_us: Vec<u128> = corpus
         .queries
         .iter()
@@ -364,17 +400,14 @@ fn prepared_semantic(
         })
         .collect();
     query_us.sort_unstable();
-    let info = json!({
-        "provision_and_load_ms": load_ms, "lexical_sync_us": build_us, "document_embedding_ms": embed_ms,
-        "documents_embedded": semantic.cache().len(), "vector_cache_bytes": fs::metadata(root.join("vectors.bin")).map_or(0, |m| m.len()),
-        "query_embedding": latency(&query_us),
-    });
-    (semantic, retriever, info)
+    latency(&query_us)
 }
 
 fn variant_bge(corpus: &Corpus, root: &Path, models: &Path) -> Value {
-    let (semantic, retriever, overhead) = prepared_semantic(corpus, root, models);
+    let (semantic, retriever, mut overhead) = prepared_semantic(corpus, root, models);
     let floor = Calibration::default().cosine_floor;
+    let (samples, cold, first_query) = passes(corpus, |q| dense(&semantic, &retriever, q, floor));
+    overhead["query_embedding"] = query_embedding_latency(corpus, &semantic);
     let results: Vec<_> = corpus
         .queries
         .iter()
@@ -385,13 +418,12 @@ fn variant_bge(corpus: &Corpus, root: &Path, models: &Path) -> Value {
             )
         })
         .collect();
-    let (samples, cold) = passes(corpus, |q| dense(&semantic, &retriever, q, floor));
-    json!({"variant": "bge", "overhead": overhead, "first_pass_us": cold, "latency": latency(&samples),
+    json!({"variant": "bge", "overhead": overhead, "first_query_us": first_query, "first_pass_us": cold, "latency": latency(&samples),
            "quality": Run { corpus, results }.report()})
 }
 
 fn variant_hybrid(corpus: &Corpus, root: &Path, models: &Path) -> Value {
-    let (semantic, auto, overhead) = prepared_semantic(corpus, root, models);
+    let (semantic, auto, mut overhead) = prepared_semantic(corpus, root, models);
     let ranked = Retriever::open(
         Some(root.join("hybrid")),
         Some(semantic.clone()),
@@ -401,6 +433,8 @@ fn variant_hybrid(corpus: &Corpus, root: &Path, models: &Path) -> Value {
         },
     );
     sync(&ranked, &documents(corpus));
+    let (samples, cold, first_query) = passes(corpus, |q| ids(&auto, q));
+    overhead["query_embedding"] = query_embedding_latency(corpus, &semantic);
     let results: Vec<_> = corpus
         .queries
         .iter()
@@ -414,9 +448,8 @@ fn variant_hybrid(corpus: &Corpus, root: &Path, models: &Path) -> Value {
                 == ycoding_core::resources::recall::candidate::Semantic::NotNeeded
         })
         .count();
-    let (samples, cold) = passes(corpus, |q| ids(&auto, q));
     json!({"variant": "hybrid", "overhead": overhead, "queries_without_inference": [skipped, corpus.queries.len()],
-           "first_pass_us": cold, "latency": latency(&samples),
+           "first_query_us": first_query, "first_pass_us": cold, "latency": latency(&samples),
            "index_disk_bytes": metrics::directory_bytes(&root.join("hybrid")),
            "quality": Run { corpus, results }.report(), "dump": dump(corpus, &ranked)})
 }
@@ -506,12 +539,14 @@ async fn main() {
     };
     let parent = flag("--scratch").expect("--scratch <dir>");
     let variant = flag("--variant").expect("--variant bm25|bge|hybrid|scale|prefix");
-    let root = Scratch(
-        fs::canonicalize(parent)
-            .unwrap()
-            .join(format!("cue-recall-{variant}-{}", std::process::id())),
+    assert!(
+        matches!(
+            variant.as_str(),
+            "bm25" | "bge" | "hybrid" | "scale" | "prefix"
+        ),
+        "unknown variant {variant}"
     );
-    fs::create_dir_all(&root.0).unwrap();
+    let root = scratch(Path::new(&parent), &variant).expect("create benchmark scratch directory");
     let models = flag("--models").map(PathBuf::from);
     let corpus = corpus::load();
     let mut report = match variant.as_str() {
@@ -527,6 +562,25 @@ async fn main() {
     };
     let usage = metrics::usage();
     report["process"] = json!({"cpu_ms": usage.cpu_ms, "peak_rss_bytes": usage.peak_rss_bytes});
+    let benchmark_executable = env::current_exe().expect("benchmark executable path");
+    report["benchmark_executable_bytes"] = json!(
+        fs::metadata(benchmark_executable)
+            .expect("benchmark executable metadata")
+            .len()
+    );
+    report["target_executable_bytes"] = flag("--executable")
+        .map(|path| {
+            let metadata = fs::metadata(path).expect("target executable metadata");
+            assert!(metadata.is_file(), "target executable must be a file");
+            json!(metadata.len())
+        })
+        .unwrap_or(Value::Null);
+    report["unmeasured"] = json!([
+        "transient and staging peak disk bytes",
+        "provider cache billing",
+        "isolated document embedding compute time",
+        "operating-system cold cache"
+    ]);
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
 }
 
@@ -622,4 +676,57 @@ async fn prefix_metrics(root: &std::path::Path) -> Value {
     assert_eq!(wires[0], wires[1]);
     assert_ne!(wires[0], wires[2]);
     json!({"wire_bytes":wires.iter().map(String::len).collect::<Vec<_>>(),"identical_equal":wires[0] == wires[1],"identical_common_prefix_bytes":shared(&wires[0],&wires[1]),"changed_suffix_common_prefix_bytes":shared(&wires[0],&wires[2]),"changed_suffix_distinct":wires[0] != wires[2],"added_messages":added,"estimated_input_tokens":estimates})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_benchmark_rejects_existing_scratch_directory() {
+        let parent =
+            std::env::temp_dir().join(format!("cue-bench-scratch-test-{}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let parent = Scratch(parent);
+        let existing = parent
+            .0
+            .join(format!("cue-recall-test-{}", std::process::id()));
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("sentinel"), b"keep").unwrap();
+        let result = scratch(&parent.0, "test");
+        assert!(result.is_err());
+        assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn audit_benchmark_wasted_tokens_only_consider_injected_results() {
+        let corpus = Corpus {
+            concepts: Vec::new(),
+            skills: ["a", "b", "c", "d"]
+                .into_iter()
+                .map(|id| corpus::Skill {
+                    id: id.into(),
+                    name: String::new(),
+                    description: "abcd".into(),
+                    keywords: String::new(),
+                    auto: true,
+                })
+                .collect(),
+            queries: vec![Labelled {
+                id: "query".into(),
+                skill: true,
+                category: "fixture".into(),
+                text: "query".into(),
+                holdout: false,
+                relevant: [("d".into(), 1)].into_iter().collect(),
+            }],
+        };
+        let report = Run {
+            corpus: &corpus,
+            results: vec![(Vec::new(), ["a", "b", "c", "d"].map(String::from).to_vec())],
+        }
+        .report();
+        assert_eq!(report["injected_tokens"], 3);
+        assert_eq!(report["wasted_injected_tokens"], 3);
+    }
 }

@@ -17,9 +17,29 @@ pub fn precedence(method: Method) -> u8 {
         Method::Explicit => 0,
         Method::Cue => 1,
         Method::Exact => 2,
-        Method::Rrf => 3,
-        Method::Bm25 => 4,
+        Method::Bm25 => 3,
+        Method::Rrf => 4,
         Method::Semantic => 5,
+    }
+}
+
+#[cfg(test)]
+mod precedence_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_and_lexical_methods_precede_semantic_methods() {
+        let methods = [
+            Method::Explicit,
+            Method::Cue,
+            Method::Exact,
+            Method::Bm25,
+            Method::Rrf,
+            Method::Semantic,
+        ];
+        for pair in methods.windows(2) {
+            assert!(precedence(pair[0]) < precedence(pair[1]));
+        }
     }
 }
 

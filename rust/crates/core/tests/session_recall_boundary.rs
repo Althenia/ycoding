@@ -16,17 +16,24 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
     let git = path.join(".git");
     fs::create_dir(&git).unwrap();
     let service = Arc::new(
-        Service::new(Options {
-            home: path.clone(),
-            data: path.join("data"),
-            directory: path.clone(),
-            repository: Some(Repository {
+        Service::with_clock(
+            Options {
+                home: path.clone(),
+                data: path.join("data"),
                 directory: path.clone(),
-                common_directory: git,
-                worktrees: vec![path.clone()],
+                repository: Some(Repository {
+                    directory: path.clone(),
+                    common_directory: git,
+                    worktrees: vec![path.clone()],
+                }),
+                limits: Limits::default(),
+            },
+            Box::new(|| {
+                chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc)
             }),
-            limits: Limits::default(),
-        })
+        )
         .unwrap(),
     );
     let bytes = "---\ntype: Decision\n---\nThe cobalt canary is ready.\n";
@@ -104,6 +111,41 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
     assert!(text.contains("checks/first") && text.contains("checks/second"));
     assert!(!text.contains("shared-only marker"));
     assert!(text.contains("body-phrase") && text.contains("lexical"));
+    let root = service.status(Scope::Repository).unwrap().root;
+    for (id, metadata) in [
+        ("old", "status: deprecated\n"),
+        ("replaced", "status: deprecated\nsuperseded_by: old.md\n"),
+        ("stale", "stale_after: 2000-01-01\n"),
+    ] {
+        fs::write(
+            root.join(format!("{id}.md")),
+            format!("---\ntype: Decision\n{metadata}---\nvermillion kestrel {id}\n"),
+        )
+        .unwrap();
+    }
+    let mut lifecycle_user = user.clone();
+    if let session_message::Info::User(item) = &mut lifecycle_user {
+        item.text = "vermillion kestrel".into();
+    }
+    let mut lifecycle_request = prefix.clone();
+    let lifecycle = recall
+        .append(
+            &session,
+            &"test".into(),
+            &[lifecycle_user],
+            &mut lifecycle_request,
+            4096,
+            2048,
+        )
+        .await;
+    assert!(!lifecycle.injected);
+    assert_eq!(lifecycle.items.len(), 3);
+    assert!(
+        lifecycle
+            .items
+            .iter()
+            .all(|item| item.stage == ycoding_schema::recall::Stage::Rejected)
+    );
     let mut weak = user.clone();
     if let session_message::Info::User(item) = &mut weak {
         item.text = "ready".into();

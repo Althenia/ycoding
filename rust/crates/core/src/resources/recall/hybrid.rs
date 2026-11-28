@@ -86,9 +86,6 @@ impl Retriever {
                     embedding_text(&document.fields),
                 );
             }
-            semantic
-                .cache()
-                .retain(&manifest.iter().map(|e| e.hash.clone()).collect());
         }
         Ok(publication)
     }
@@ -260,6 +257,7 @@ impl Retriever {
             exact(&a.1)
                 .cmp(&exact(&b.1))
                 .then_with(|| primary(&b.1).total_cmp(&primary(&a.1)))
+                .then_with(|| a.1.id.cmp(&b.1.id))
                 .then_with(|| a.0.cmp(&b.0))
         });
         let mut candidates = self.select(candidates, query);
@@ -339,4 +337,50 @@ fn place<'a>(
         scores: Vec::new(),
         reason: Reason::Lexical,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::recall::{
+        document::{Fields, Lifecycle, Source},
+        semantic::Config,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn audit_shared_semantic_keeps_vectors_for_other_retrievers() {
+        let semantic = Semantic::new(Config::new(PathBuf::new(), None));
+        let first = Retriever::open(None, Some(semantic.clone()), Calibration::default());
+        let second = Retriever::open(None, Some(semantic.clone()), Calibration::default());
+        for (retriever, id) in [(&first, "first"), (&second, "second")] {
+            let doc = Document {
+                id: id.into(),
+                kind: Kind::Concept,
+                scope: Scope::Knowledge,
+                source: Source {
+                    path: id.into(),
+                    revision: id.into(),
+                    content_hash: id.into(),
+                },
+                fields: Fields::default(),
+                lifecycle: Lifecycle::default(),
+            };
+            semantic.cache().insert(id, vec![1.0; 384]);
+            retriever
+                .sync(
+                    &[Entry {
+                        scope: doc.scope,
+                        kind: doc.kind,
+                        id: doc.id.clone(),
+                        hash: id.into(),
+                    }],
+                    |_| Some(doc.clone()),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap();
+        }
+        assert!(semantic.cache().contains("first"));
+        assert!(semantic.cache().contains("second"));
+    }
 }

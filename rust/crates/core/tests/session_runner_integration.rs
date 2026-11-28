@@ -41,6 +41,266 @@ mod checkpoint;
 #[path = "session_support/coordination_model.rs"]
 mod coordination_model;
 
+#[path = "policy_fixture.rs"]
+mod delegation_policy_fixture;
+
+#[path = "filesystem_fixture.rs"]
+mod delegation_filesystem_fixture;
+
+#[tokio::test]
+async fn delegation_restores_parent_memory_only_with_current_child_permission() {
+    use ycoding_core::resources::memory::{Limits, Options, Repository, Scope};
+    use ycoding_core::session::{
+        activation,
+        recall::{Context, Delegation},
+    };
+    use ycoding_schema::{permission, provider, recall};
+
+    let root = delegation_filesystem_fixture::Fixture::new();
+    let path = &root.0;
+    let git = path.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        ycoding_core::resources::memory::Service::new(Options {
+            home: path.clone(),
+            data: path.join("data"),
+            directory: path.clone(),
+            repository: Some(Repository {
+                directory: path.clone(),
+                common_directory: git,
+                worktrees: vec![path.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    memory
+        .write(
+            Scope::Repository,
+            "checks/selected",
+            "---\ntype: Decision\n---\ndelegated cobalt gate\n",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let read = memory.read(Scope::Repository, "checks/selected").unwrap();
+    let p = delegation_policy_fixture::Fixture::default();
+    let parent = p.session("ses_delegation_parent", None, 0, false, None);
+    let child = p.session(
+        "ses_delegation_child",
+        Some("ses_delegation_parent"),
+        0,
+        false,
+        None,
+    );
+    let service = Service::new(p.store.client());
+    let item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"checks/selected","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/checks/selected","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    activation::record(
+        &service,
+        activation::Recording {
+            session: &parent,
+            identity: "parent-selection",
+            trigger: recall::Trigger::Prompt,
+            cue: None,
+            items: vec![item],
+            elapsed_ms: 0,
+            budget: None,
+        },
+        2,
+    )
+    .await
+    .unwrap();
+    let child = service.get(&child).unwrap().unwrap();
+    let context = Context {
+        memory,
+        permissions: p.permissions(),
+    };
+    let request = || {
+        let mut request = ycoding_ai::llm::Request::new(ycoding_ai::llm::Model {
+            id: "fixture".into(),
+            provider: provider::Id("fixture".into()),
+            route: Arc::new(ycoding_ai::route::Route::openai_chat()),
+            defaults: Default::default(),
+            tool_schema: None,
+            supports_temperature: true,
+        });
+        request.tools.push(ycoding_ai::llm::ToolDefinition {
+            name: "memory".into(),
+            description: "Read references".into(),
+            input_schema: parse_json(r#"{"type":"object"}"#).unwrap(),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        });
+        request
+    };
+    *p.rules.lock().unwrap() = permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+    let mut allowed = request();
+    let restored = context
+        .restore_delegation(
+            &mut allowed,
+            Delegation {
+                store: &service,
+                child: &child,
+                agent: &"test".into(),
+                resolver: None,
+                configuration: None,
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(restored.injected);
+    assert_eq!(restored.items[0].stage, recall::Stage::Restored);
+    assert!(format!("{:?}", allowed.messages).contains("delegated cobalt gate"));
+    *p.rules.lock().unwrap() = permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"deny"}]"#).unwrap()).unwrap();
+    let mut denied = request();
+    let restored = context
+        .restore_delegation(
+            &mut denied,
+            Delegation {
+                store: &service,
+                child: &child,
+                agent: &"test".into(),
+                resolver: None,
+                configuration: None,
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!restored.injected);
+    assert!(denied.messages.is_empty());
+}
+
+#[tokio::test]
+async fn delegation_injects_parent_reference_at_child_runner_boundary() {
+    use ycoding_core::resources::memory::{Limits, Options, Repository, Scope};
+    use ycoding_core::session::activation;
+    use ycoding_schema::{permission, recall};
+
+    let root = delegation_filesystem_fixture::Fixture::new();
+    let path = &root.0;
+    let git = path.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        ycoding_core::resources::memory::Service::new(Options {
+            home: path.clone(),
+            data: path.join("data"),
+            directory: path.clone(),
+            repository: Some(Repository {
+                directory: path.clone(),
+                common_directory: git,
+                worktrees: vec![path.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    memory
+        .write(
+            Scope::Repository,
+            "checks/parent",
+            "---\ntype: Decision\n---\nrestored azure finch reference\n",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let read = memory.read(Scope::Repository, "checks/parent").unwrap();
+    let store = support::store();
+    for (id, parent) in [
+        ("ses_delegation_parent", None),
+        ("ses_delegation_child", Some("ses_delegation_parent")),
+    ] {
+        let mut record = support::record(id);
+        record.directory = path.to_str().unwrap().into();
+        record.parent_id = parent.map(Into::into);
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let service = Service::new(store.client());
+    let parent = session::Id::new("ses_delegation_parent").unwrap();
+    let item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"checks/parent","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/checks/parent","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    activation::record(
+        &service,
+        activation::Recording {
+            session: &parent,
+            identity: "parent",
+            trigger: recall::Trigger::Prompt,
+            cue: None,
+            items: vec![item],
+            elapsed_ms: 0,
+            budget: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let rules = Arc::new(std::sync::Mutex::new(permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap()));
+    let fixture = ToolFixture::new();
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "memory".to_owned(),
+                Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                    service: memory.clone(),
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    checkpoint::admit(
+        &service,
+        "ses_delegation_child",
+        "msg_delegation_child",
+        "unrelated assignment",
+        2,
+    )
+    .await;
+    let coordinator = Coordinator::new(Arc::new(
+        Local::new(recovery_services(
+            &store,
+            &endpoint,
+            path,
+            Vec::new(),
+            false,
+            tools,
+        ))
+        .with_recall(recovery_recall(&store, memory, rules)),
+    ));
+    coordinator
+        .run(&session::Id::new("ses_delegation_child").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(
+        request.contains("restored azure finch reference"),
+        "{request}"
+    );
+    let events = cue_recall_events(&service, "ses_delegation_child");
+    assert!(
+        events
+            .iter()
+            .any(|(kind, data)| kind == "session.recall.recorded"
+                && data.contains("\"trigger\":\"delegation\"")
+                && data.contains("\"stage\":\"restored\"")),
+        "{events:?}"
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
 #[path = "orchestration_restart_recovery.rs"]
 mod restart_fixture;
 

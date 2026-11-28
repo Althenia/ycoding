@@ -1545,6 +1545,9 @@ impl Factory {
             .git
             .discover(&directory)
             .map_err(|_| unavailable("Location repository"))?;
+        let semantic = ycoding_core::resources::recall::semantic::Semantic::new(
+            ycoding_core::resources::recall::semantic::Config::new(roots.data.join("models"), None),
+        );
         let memory = Arc::new(
             memory::Service::new(memory::Options {
                 directory: directory.clone(),
@@ -1568,7 +1571,8 @@ impl Factory {
                     .transpose()?,
                 limits: memory::Limits::from_configuration(&prepared.disk),
             })
-            .map_err(|_| unavailable("workspace memory"))?,
+            .map_err(|_| unavailable("workspace memory"))?
+            .with_semantic(semantic.clone()),
         );
         let mcp_owner = match previous {
             Some(previous) => previous.mcp_owner.clone(),
@@ -2218,7 +2222,7 @@ impl Factory {
                 cursor,
                 claude: Some(self.globals.claude.clone()),
                 auth: Some(preparation),
-                skill_resolver: Some(Arc::new(SkillResolver(skills.clone()))),
+                skill_resolver: Some(Arc::new(SkillResolver(skills.clone(), semantic.clone()))),
             })
             .with_instructions(instruction_context)
             .with_recall(ycoding_core::session::recall::Context {
@@ -3627,7 +3631,10 @@ impl Drop for Maintenance {
     }
 }
 
-struct SkillResolver(Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>);
+struct SkillResolver(
+    Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>,
+    Arc<ycoding_core::resources::recall::semantic::Semantic>,
+);
 
 async fn reconcile(sessions: &Service, client: &Client) -> Result<(), Failure> {
     let started = Instant::now();
@@ -3649,6 +3656,9 @@ async fn reconcile(sessions: &Service, client: &Client) -> Result<(), Failure> {
 }
 
 impl ycoding_core::session::skill::Resolver for SkillResolver {
+    fn semantic(&self) -> Option<Arc<ycoding_core::resources::recall::semantic::Semantic>> {
+        Some(self.1.clone())
+    }
     fn list(&self) -> ycoding_core::session::skill::SkillsFuture<'_> {
         Box::pin(async move {
             self.0
