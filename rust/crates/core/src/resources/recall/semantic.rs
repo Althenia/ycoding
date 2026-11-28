@@ -165,6 +165,23 @@ impl Semantic {
         self.send(Job::Warm);
     }
 
+    pub async fn install(&self) -> Result<PathBuf, Error> {
+        let config = &self.shared.config;
+        let directory =
+            provision::provision(&config.models, &config.pin, config.base_url.as_deref()).await?;
+        if self.status() == Status::Failed
+            && let Ok(mut sender) = self.sender.lock()
+        {
+            *sender = None;
+            self.shared.status.store(0, Ordering::Release);
+        }
+        Ok(directory)
+    }
+
+    pub fn model(&self) -> (&'static str, &'static str) {
+        (provision::MODEL_ID, self.shared.config.pin.revision)
+    }
+
     pub fn enqueue(&self, hash: &str, text: String) {
         if self.shared.cache.contains(hash) {
             return;
@@ -295,5 +312,32 @@ fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         if shared.queued.lock().is_ok_and(|q| q.is_empty()) {
             let _ = shared.cache.persist();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::provision::tests::{FIXTURE, scratch, serve};
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn install_provisions_the_pin_and_lets_a_failed_load_retry() {
+        let (base, _) = serve(vec![("onnx/model.onnx", b"abc"), ("config.json", b"hello")]);
+        let root = scratch("semantic-install");
+        let mut config = Config::new(root.0.clone(), None);
+        config.pin = FIXTURE;
+        config.base_url = Some(base);
+        let semantic = Semantic::new(config);
+        semantic.warm();
+        let started = Instant::now();
+        while semantic.status() != Status::Failed {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let directory = semantic.install().await.unwrap();
+        assert_eq!(directory, provision::directory(&root.0, &FIXTURE));
+        assert!(provision::is_provisioned(&directory, &FIXTURE));
+        assert_eq!(semantic.status(), Status::Idle);
     }
 }

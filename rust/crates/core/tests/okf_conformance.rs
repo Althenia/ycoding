@@ -997,8 +997,8 @@ mod experiences {
         assert_eq!(f.summary(&written.id).meta.trust(), Trust::Unverified);
         let at = f.now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let machine = experience::render(&sample).replacen(
-            "x-ycoding-cue:",
-            &format!("verified:\n  - by: ycoding/0.1\n    at: \"{at}\"\nx-ycoding-cue:"),
+            "verified: []",
+            &format!("verified:\n  - by: ycoding/0.1\n    at: \"{at}\""),
             1,
         );
         rejects(&f, &machine, "verified-requires-evidence").await;

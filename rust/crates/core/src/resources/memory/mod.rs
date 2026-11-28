@@ -116,7 +116,7 @@ pub struct State {
     pub repository: Option<RepositoryInfo>,
     pub limits: Limits,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Disabled,
     NotFound,
@@ -128,10 +128,14 @@ pub enum Error {
     TooLarge,
     Unavailable,
     Rejected(&'static str),
+    Incomplete(String),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Self::Rejected(reason) = self {
+            return write!(f, "Memory write rejected: {reason}.");
+        }
+        if let Self::Incomplete(reason) = self {
             return write!(f, "Memory write rejected: {reason}.");
         }
         f.write_str(match self {
@@ -141,7 +145,7 @@ impl fmt::Display for Error {
         Self::UnterminatedFrontmatter => "Unterminated frontmatter: add a closing --- line after the YAML fields and before the Markdown body. To repair an existing entry, read it first and supply its digest to write.",
         Self::UnsafePath => "Unsafe memory path or changed memory location.", Self::StaleContent => "Content changed or preview is stale; read and supply its current digest.",
         Self::TooLarge => "Workspace memory exceeds a configured concept or bundle limit.", Self::Unavailable => "Workspace memory is unavailable; check storage access and configuration.",
-        Self::Rejected(_) => unreachable!(),
+        Self::Rejected(_) | Self::Incomplete(_) => unreachable!(),
     })
     }
 }
@@ -284,6 +288,11 @@ impl Service {
     ) -> Self {
         self.semantic = Some(semantic);
         self
+    }
+    pub fn semantic(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::resources::recall::semantic::Semantic>> {
+        self.semantic.as_ref()
     }
     pub fn now(&self) -> DateTime<Utc> {
         (self.clock)()
@@ -516,6 +525,36 @@ impl Service {
         expected_digest: Option<&str>,
         allow_human_actor: bool,
     ) -> Result<WriteResult, Error> {
+        self.write_with(
+            scope,
+            id,
+            content,
+            expected_digest,
+            allow_human_actor,
+            false,
+        )
+        .await
+    }
+    pub async fn write_managed(
+        &self,
+        scope: Scope,
+        id: &str,
+        content: &str,
+        expected_digest: Option<&str>,
+        allow_human_actor: bool,
+    ) -> Result<WriteResult, Error> {
+        self.write_with(scope, id, content, expected_digest, allow_human_actor, true)
+            .await
+    }
+    async fn write_with(
+        &self,
+        scope: Scope,
+        id: &str,
+        content: &str,
+        expected_digest: Option<&str>,
+        allow_human_actor: bool,
+        strict: bool,
+    ) -> Result<WriteResult, Error> {
         let state = self.operate(scope)?;
         require_id(id)?;
         if content.len() > state.limits.max_concept_bytes {
@@ -536,12 +575,20 @@ impl Service {
         }
         let bundle = scan(&state, now)?;
         let previous = bundle.concepts.iter().find(|c| c.summary.id == id);
+        if previous.is_none()
+            && before
+                .as_ref()
+                .is_some_and(|before| Some(sha256(before).as_str()) != expected_digest)
+        {
+            return Err(Error::StaleContent);
+        }
         let draft = lifecycle::prepare(
             id,
             content,
             &lifecycle::Authoring {
                 now,
                 allow_human_actor,
+                strict,
                 before: previous,
                 others: &bundle.concepts,
             },
@@ -639,7 +686,7 @@ impl Service {
     ) -> Result<WriteResult, Error> {
         let content = experience::render(experience);
         experience::validate(&parse(id, &content, self.now())?)?;
-        self.write(scope, id, &content, expected_digest, false)
+        self.write_managed(scope, id, &content, expected_digest, false)
             .await
     }
     pub async fn supersede(

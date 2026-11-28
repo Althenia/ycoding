@@ -478,6 +478,30 @@
         "markdown"
       ],
       "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "installed": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "installed",
+        "model",
+        "revision",
+        "directory"
+      ],
+      "additionalProperties": false
     }
   ],
   "$defs": {

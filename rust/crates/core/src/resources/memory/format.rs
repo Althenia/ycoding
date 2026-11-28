@@ -91,7 +91,7 @@ pub fn parse(
             .get(&Yaml::String(key.into()))
             .and_then(okf::scalar)
             .filter(|text| !text.is_empty())
-            .map(ycoding_schema::LosslessString::from),
+            .map(|text| ycoding_schema::LosslessString::from_utf16(okf::utf16_units(&text))),
         _ => None,
     };
     let tags = match &doc.yaml {

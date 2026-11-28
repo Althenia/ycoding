@@ -145,16 +145,17 @@ pub fn skeleton(template: &Template) -> String {
         format!("type: {}", template.type_name),
         "title: <short noun phrase>".into(),
         "description: <one sentence that states what this concept tells a reader>".into(),
-        "tags: [<tag>]".into(),
+        format!("tags: [{}, <topic>]", template.kind),
     ];
     if template.sourced {
         lines.extend([
             "sources:".into(),
-            "  - id: <source-id>".into(),
+            "  - id: source-id".into(),
             "    resource: <repo:///path, https URL, or /path of another concept>".into(),
             "    title: <source title>".into(),
         ]);
     }
+    lines.push("verified: []".into());
     lines.extend(
         template
             .fields

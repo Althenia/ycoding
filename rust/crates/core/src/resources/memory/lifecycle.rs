@@ -14,6 +14,7 @@ pub fn producer() -> String {
 pub struct Authoring<'a> {
     pub now: DateTime<Utc>,
     pub allow_human_actor: bool,
+    pub strict: bool,
     pub before: Option<&'a Concept>,
     pub others: &'a [Concept],
 }
@@ -43,6 +44,13 @@ pub fn prepare(id: &str, content: &str, authoring: &Authoring<'_>) -> Result<Dra
     }
     let proposed = format::parse(id, &content, authoring.now)?;
     guard_trust(&proposed, authoring)?;
+    if authoring.strict
+        && !authoring
+            .before
+            .is_some_and(|before| same_meaning(before, &proposed))
+    {
+        require_complete(&proposed)?;
+    }
     let content = stamp(&content, &proposed, authoring)?;
     let duplicate_of = match authoring.before {
         Some(_) => None,
@@ -56,6 +64,135 @@ pub fn prepare(id: &str, content: &str, authoring: &Authoring<'_>) -> Result<Dra
         duplicate_of,
         advice,
     })
+}
+
+fn require_complete(proposed: &Concept) -> Result<(), Error> {
+    let incomplete = |message: String| Err(Error::Incomplete(message));
+    if proposed.body.trim().is_empty() {
+        return incomplete(
+            "a managed write needs a body that states the knowledge in its own words".into(),
+        );
+    }
+    let sources = &proposed.summary.meta.sources;
+    if sources.is_empty() {
+        return incomplete("a managed write needs sources: cite at least one source with an id and a resource, and cite it from a prose claim with a [^id] footnote".into());
+    }
+    if okf::items(&proposed.doc.yaml["sources"]).len() != sources.len() {
+        return incomplete("a source has no resource: give every source a resource".into());
+    }
+    if let Some(source) = sources
+        .iter()
+        .find(|source| source.id.as_deref().is_none_or(|id| id.trim().is_empty()))
+    {
+        return incomplete(format!(
+            "source {} has no id: give it an id so a [^id] footnote can cite it",
+            source.resource
+        ));
+    }
+    let cited = references(&proposed.body);
+    if let Some(id) = cited.iter().find(|id| {
+        !sources
+            .iter()
+            .any(|source| source.id.as_deref() == Some(id.as_str()))
+    }) {
+        return incomplete(format!(
+            "footnote [^{id}] has no matching source: declare a source with id {id}"
+        ));
+    }
+    if let Some(id) = sources
+        .iter()
+        .filter_map(|source| source.id.as_deref())
+        .find(|id| !cited.iter().any(|cited| cited == id))
+    {
+        return incomplete(format!(
+            "source {id} is never cited: reference it from a prose claim with a [^{id}] footnote; a definition line, an escaped token, inline code or a fenced block does not count"
+        ));
+    }
+    if !matches!(
+        proposed.doc.yaml["verified"],
+        Yaml::Array(_) | Yaml::Hash(_)
+    ) {
+        return incomplete("a managed write needs an explicit verified field: write verified: [] when nothing was verified".into());
+    }
+    if proposed
+        .summary
+        .meta
+        .tags
+        .iter()
+        .all(|tag| tag.trim().is_empty())
+    {
+        return incomplete("a managed write needs tags: add at least one meaningful tag".into());
+    }
+    Ok(())
+}
+
+fn references(body: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.replace("\r\n", "\n").lines() {
+        let stripped = line.trim_start_matches(' ');
+        let indented = line.len() - stripped.len() > 3;
+        let marker = stripped.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+        if let Some(marker) = marker.filter(|_| !indented) {
+            let run = stripped.chars().take_while(|ch| *ch == marker).count();
+            if run >= 3 {
+                match fence {
+                    None => fence = Some((marker, run)),
+                    Some((open, length))
+                        if open == marker && run >= length && stripped[run..].trim().is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+        }
+        if fence.is_some() || (!indented && is_footnote_definition(stripped)) {
+            continue;
+        }
+        let mut ids = Vec::new();
+        let mut prose = false;
+        let mut rest = line;
+        while let Some(ch) = rest.chars().next() {
+            if ch == '\\' {
+                rest = &rest[ch.len_utf8()..];
+                rest = rest
+                    .chars()
+                    .next()
+                    .map_or("", |next| &rest[next.len_utf8()..]);
+            } else if ch == '`' {
+                let run = rest.chars().take_while(|tick| *tick == '`').count();
+                let closing = "`".repeat(run);
+                rest = match rest[run..].find(&closing) {
+                    Some(end) => &rest[run + end + run..],
+                    None => &rest[run..],
+                };
+            } else if let Some(token) = rest.strip_prefix("[^")
+                && let Some(end) = token.find(']')
+                && end > 0
+                && !token[..end].contains(|c: char| c.is_whitespace() || c == '[')
+            {
+                ids.push(token[..end].to_owned());
+                rest = &token[end + 1..];
+            } else {
+                prose |= ch.is_alphanumeric();
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        if prose {
+            found.extend(ids);
+        }
+    }
+    found
+}
+
+fn is_footnote_definition(line: &str) -> bool {
+    line.strip_prefix("[^")
+        .and_then(|rest| rest.split_once("]:"))
+        .is_some_and(|(id, _)| {
+            !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == ']')
+        })
 }
 
 fn guard_trust(proposed: &Concept, authoring: &Authoring<'_>) -> Result<(), Error> {
@@ -144,8 +281,94 @@ fn without_stamps(concept: &Concept) -> Yaml {
         other => other.clone(),
     }
 }
+fn layout(body: &str) -> String {
+    let normalized = body.replace("\r\n", "\n");
+    let mut lines = Vec::new();
+    for line in normalized.lines() {
+        let line = line.trim_end();
+        if line.is_empty() && lines.last().is_none_or(|last: &&str| last.is_empty()) {
+            continue;
+        }
+        lines.push(line);
+    }
+    lines.join("\n").trim().to_owned()
+}
+
+fn mask_links(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if line.len() - trimmed.len() <= 3
+                && trimmed.starts_with('[')
+                && !trimmed.starts_with("[^")
+                && let Some(end) = trimmed.find("]:")
+            {
+                return format!("{}]:", &trimmed[..end]);
+            }
+            let mut masked = String::new();
+            let mut rest = line;
+            while let Some(at) = rest.find("](") {
+                masked.push_str(&rest[..at + 2]);
+                let tail = &rest[at + 2..];
+                let mut depth = 0usize;
+                let close = tail.char_indices().find_map(|(index, ch)| match ch {
+                    '(' => {
+                        depth += 1;
+                        None
+                    }
+                    ')' if depth == 0 => Some(index),
+                    ')' => {
+                        depth -= 1;
+                        None
+                    }
+                    _ => None,
+                });
+                rest = close.map_or(tail, |index| &tail[index..]);
+            }
+            masked.push_str(rest);
+            masked
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn without_source_resources(yaml: &Yaml) -> Yaml {
+    let Yaml::Hash(map) = yaml else {
+        return yaml.clone();
+    };
+    Yaml::Hash(
+        map.iter()
+            .map(|(key, value)| match (key.as_str(), value) {
+                (Some("sources"), Yaml::Array(items)) => (
+                    key.clone(),
+                    Yaml::Array(
+                        items
+                            .iter()
+                            .map(|item| match item {
+                                Yaml::Hash(fields) => Yaml::Hash(
+                                    fields
+                                        .iter()
+                                        .filter(|(name, _)| name.as_str() != Some("resource"))
+                                        .map(|(name, field)| (name.clone(), field.clone()))
+                                        .collect(),
+                                ),
+                                other => other.clone(),
+                            })
+                            .collect(),
+                    ),
+                ),
+                _ => (key.clone(), value.clone()),
+            })
+            .collect(),
+    )
+}
+
 fn same_meaning(left: &Concept, right: &Concept) -> bool {
-    without_stamps(left) == without_stamps(right) && left.body == right.body
+    let (left_yaml, right_yaml) = (without_stamps(left), without_stamps(right));
+    let (left_body, right_body) = (layout(&left.body), layout(&right.body));
+    (left_yaml == right_yaml && left_body == right_body)
+        || (without_source_resources(&left_yaml) == without_source_resources(&right_yaml)
+            && mask_links(&left_body) == mask_links(&right_body))
 }
 
 fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result<String, Error> {
@@ -663,6 +886,7 @@ mod tests {
             "a",
             &edited,
             &Authoring {
+                strict: false,
                 now: moment(),
                 allow_human_actor: false,
                 before: Some(&before),
@@ -687,6 +911,7 @@ mod tests {
             "a",
             &edited,
             &Authoring {
+                strict: false,
                 now: moment(),
                 allow_human_actor: false,
                 before: Some(&before),
@@ -711,6 +936,7 @@ mod tests {
             "a",
             &edited,
             &Authoring {
+                strict: false,
                 now: moment(),
                 allow_human_actor: false,
                 before: Some(&before),

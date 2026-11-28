@@ -134,6 +134,7 @@ pub fn render(experience: &Experience) -> String {
             lines.push(format!("    title: {}", edit::quote(&item.title)));
         }
     }
+    lines.push("verified: []".into());
     lines.extend([
         format!("{CUE}: {}", edit::quote(&experience.cue)),
         format!("{LESSON}: {}", edit::quote(&experience.lesson)),

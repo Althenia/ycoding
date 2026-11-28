@@ -126,7 +126,62 @@ fn loader_key(value: &str, style: TScalarStyle, tag: Option<&Tag>) -> Yaml {
         _ => Yaml::String(value.to_owned()),
     }
 }
+const SURROGATE_BASE: u32 = 0x10_0000;
+
 pub fn mapping(block: &str) -> Result<Yaml, YamlFailure> {
+    match mapping_text(block) {
+        Err(YamlFailure::Invalid) => {
+            let substituted = surrogate_escapes(block);
+            if substituted == block {
+                return Err(YamlFailure::Invalid);
+            }
+            mapping_text(&substituted)
+        }
+        parsed => parsed,
+    }
+}
+
+fn surrogate_escapes(block: &str) -> String {
+    let mut result = String::with_capacity(block.len());
+    let mut slashes = 0usize;
+    let mut rest = block;
+    while let Some(ch) = rest.chars().next() {
+        let escape = (slashes % 2 == 1 && ch == 'u')
+            .then(|| rest.get(1..5))
+            .flatten()
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .filter(|unit| (0xd800..=0xdfff).contains(unit))
+            .and_then(|unit| char::from_u32(SURROGATE_BASE + unit));
+        if let Some(sentinel) = escape {
+            result.pop();
+            result.push(sentinel);
+            rest = &rest[5..];
+            slashes = 0;
+            continue;
+        }
+        slashes = if ch == '\\' { slashes + 1 } else { 0 };
+        result.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    result
+}
+
+pub fn utf16_units(text: &str) -> Vec<u16> {
+    let mut units = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        match (ch as u32)
+            .checked_sub(SURROGATE_BASE)
+            .filter(|unit| (0xd800..=0xdfff).contains(unit))
+        {
+            Some(unit) => units.push(unit as u16),
+            None => units.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
+        }
+    }
+    units
+}
+
+fn mapping_text(block: &str) -> Result<Yaml, YamlFailure> {
     let mut parser = Parser::new_from_str(block);
     let mut null_scalars = Vec::new();
     let mut anchors = BTreeMap::new();
