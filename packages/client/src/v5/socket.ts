@@ -321,8 +321,14 @@ export class LocalTransport {
       }
       this.pump(owner)
     }
-    const close: EventListener = () => {
-      if (live()) this.shutdown(owner, new V5ClientError("unavailable", undefined, "Socket disconnected"))
+    const close: EventListener = (event) => {
+      if (!live()) return
+      const code = event.type === "close" && "code" in event && typeof event.code === "number" ? event.code : undefined
+      const reason =
+        code !== undefined && Number.isInteger(code) && code >= 1000 && code <= 4999
+          ? `Socket closed (code ${code})`
+          : "Socket disconnected"
+      this.shutdown(owner, new V5ClientError("unavailable", undefined, reason))
     }
     socket.addEventListener("open", open)
     socket.addEventListener("message", message)
@@ -554,7 +560,7 @@ export class LocalTransport {
     return { scope, target, payload }
   }
 
-  private process(owner: Owner, decisions: readonly Decision[], frameBytes = 0) {
+  private process(owner: Owner, decisions: readonly Decision[], frameBytes = 0, disconnectReason?: string) {
     const connection = owner.connection!
     const completedAssets = decisions.filter(
       (decision): decision is Extract<Decision, { type: "bulkComplete" }> => decision.type === "bulkComplete",
@@ -587,7 +593,14 @@ export class LocalTransport {
         try {
           if (decision.status !== "success" && decision.status !== "rejected") {
             pending.reject(
-              new V5ClientError(decision.status, pending.binding.method, undefined, decision.status === "unsent" || decision.status === "unknown" && pending.operation.mutation === MutationClass.READ, owner.sourceEpoch),
+              new V5ClientError(
+                decision.status,
+                pending.binding.method,
+                decision.status === "unknown" ? disconnectReason : undefined,
+                decision.status === "unsent" ||
+                  (decision.status === "unknown" && pending.operation.mutation === MutationClass.READ),
+                owner.sourceEpoch,
+              ),
             )
             continue
           }
@@ -761,7 +774,9 @@ export class LocalTransport {
     owner.reject(error)
     owner.detach?.()
     if (owner.timer) clearInterval(owner.timer)
-    if (owner.connection) this.process(owner, owner.connection.restart(performance.now()))
+    if (owner.connection) {
+      this.process(owner, owner.connection.restart(performance.now()), 0, error.status === "unavailable" ? error.reason : undefined)
+    }
     owner.pending.forEach((pending) => pending.reject(error))
     owner.pending.clear()
     owner.streams.forEach((subscription) => subscription.stream.fail(error))

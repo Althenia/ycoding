@@ -111,6 +111,7 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
             connectedAt = Date.now()
             log.info("event stream connected")
             events.emit(first.value.type, first.value)
+            if (abort.signal.aborted || controller.signal.aborted) return undefined
             setConnection({ status: "connected", attempt: 0, error: undefined })
             reconnectWaiters.forEach((check) => check())
             while (!abort.signal.aborted && !controller.signal.aborted) {
@@ -127,7 +128,10 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
             }
             return undefined
           })()
-            .catch((error) => error)
+            .catch((error: unknown) => {
+              if (request.signal.aborted && !controller.signal.aborted) return request.signal.reason
+              return error
+            })
             .finally(() => {
               request.abort()
               clearTimeout(timeout)

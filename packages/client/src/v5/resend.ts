@@ -102,7 +102,7 @@ export function resendUnsent<Client extends object, Revision>(
               const targetRevision = policy.revision(target)
               const admitted = await waitFor(Promise.resolve(policy.admit({ operation, args, issuedRevision, issuedOn, target, error })), signal, operation)
               if (current() !== target || policy.revision(target) !== targetRevision || transport?.changeVersion !== changedAt) continue
-              if (!admitted) {
+              if (!admitted || transport?.state === "closed") {
                 const wait = policy.waitForChange ?? (transport ? (signal?: AbortSignal) => transport.waitForChange(signal) : undefined)
                 if (!wait) throw new V5ClientError("unsent", operation, unsentReason.changed)
                 await waitFor(wait(signal), signal, operation)

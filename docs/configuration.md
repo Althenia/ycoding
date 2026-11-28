@@ -1411,7 +1411,7 @@ These notifications can update a connected client's view; they do not steer a cl
 
 #### Pending decisions
 
-`decision.list` (`GET /api/decision`) takes no Location input. It returns pending permission asks, guardrail asks, questions and forms from loaded Location services, plus open durable review-box items from all non-archived Sessions. It does not load missing services to discover requests. Each item includes its kind, Session ID and title, directory, item ID, summary, optional answer options, and exact decide commands as `decide[].argv`.
+`ycoding decision list` calls the native v5 `decision.list` operation without a Location selector. It returns pending permission asks, guardrail asks, questions and forms from loaded Location services, plus open durable review-box items from all non-archived Sessions. It does not load missing services to discover requests. Each item includes its kind, Session ID and title, directory, item ID, summary, optional answer options, and exact decide commands as `decide[].argv`.
 
 The terminal listing shows these items and shell-quoted commands; `--json` returns the item array. Open-ended answers use command templates marked `template: true` in JSON and `[template]` in terminal output, with `<answer:…>` placeholders. Replace each entire quoted placeholder, including its quotes, with a JSON value matching the item's options and the supplied hint. A conditional form's `<answer:fields>` placeholder takes the complete answer object with only active fields. See [Dots action decisions](./runtime.md#cca-executor) for refusals and identical retries.
 
