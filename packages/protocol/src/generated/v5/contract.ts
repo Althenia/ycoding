@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "ca2348c15a7e1a676c761df3bfd1b45a355113ca3d941940ec7d207f2c6bb8f8"
+export const CONTRACT_DIGEST = "0e317d2c7b4f390d5420b30d5753739d79f2e78c9e0effa132e96c29c92427da"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -82685,6 +82685,14 @@ export const messages = {
         constraints: {
           domainObligations: ["packages/schema/src/usage-dashboard.ts#UsageDashboard.Ready"],
         },
+      },
+      {
+        tag: 10,
+        name: "backfilling",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
       },
     ],
   },
