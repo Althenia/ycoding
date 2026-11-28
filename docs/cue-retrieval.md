@@ -77,6 +77,6 @@ Cost on the same corpus (one process, Apple silicon, release profile; the previo
 | -------------- | --------------- | -------- | -------- | ------- | -------- | ------------- | ----------------------------------------------------------- |
 | Previous BM25  | 130 ms          | 67.8 ms  | 444 ms   | 43.9 s  | 47 MB    | 46 KB         | Custom scorer; includes a 4.5 s setup.                      |
 | Tantivy BM25   | 15 ms           | 0.09 ms  | 0.19 ms  | 0.17 s  | 28 MB    | 91 KB         | Reopen sync 32 µs.                                          |
-| Hybrid         | 166 ms          | 0.14 ms  | 3.5 ms   | 5.1 s   | 429 MB   | 91 KB         | 96 of 144 queries skip inference; query embedding p50 2.7 ms. |
+| Hybrid         | 164–172 ms      | 0.14 ms  | 3.5–3.6 ms | 5.1 s | 427–429 MB | 88 KB       | 96 of 144 queries skip inference; query embedding p50 2.8 ms. |
 
-Embedding the 88 documents takes about 0.8 s and produces a 147 KB vector cache. A 1000-document corpus (8 MB of text) indexes in 0.5 s into 2.7 MB, answers queries in 0.6 ms at p50, and applies a single-document update in 96 ms. Latency varies with machine load; repeated runs of the same variant differed by up to 7x.
+The hybrid and BGE rows come from two hybrid runs and one BGE run against the pinned model installed through the `memory` tool `model-install` action. Embedding the 88 documents takes about 0.8 s and produces a 147 KB vector cache. A 1000-document corpus (8 MB of text) indexes in 0.44 s into 2.7 MB, answers queries in 2.4 ms at p50, and applies a single-document update in 84 ms. Latency varies with machine load; repeated runs of the same variant differed by up to 7x.

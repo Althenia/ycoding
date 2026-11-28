@@ -4,7 +4,10 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const MAGIC: &[u8; 8] = b"CUEVEC01";
@@ -129,11 +132,23 @@ impl VectorCache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temporary = path.with_extension("tmp");
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(&buffer)?;
-        file.sync_all()?;
-        fs::rename(temporary, path)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let temporary = path.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = fs::File::create(&temporary).and_then(|mut file| {
+            file.write_all(&buffer)?;
+            file.sync_all()
+        });
+        match written.and_then(|()| fs::rename(&temporary, path)) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -179,5 +194,31 @@ mod tests {
         cache.insert("new", vec![1.0; DIMENSIONS]);
         assert!(cache.contains("new"));
         assert_eq!(cache.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn concurrent_persists_each_succeed_and_leave_a_loadable_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-vectors-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let path = directory.join("nested").join("vectors.bin");
+        let cache = Arc::new(VectorCache::open(Some(path.clone()), "fixture"));
+        for i in 0..200 {
+            cache.insert(&format!("doc-{i}"), vec![1.0; DIMENSIONS]);
+        }
+        let workers = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                std::thread::spawn(move || (0..25).try_for_each(|_| cache.persist()))
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        let reopened = VectorCache::open(Some(path), "fixture");
+        assert_eq!(reopened.len(), 200);
+        fs::remove_dir_all(directory).unwrap();
     }
 }
