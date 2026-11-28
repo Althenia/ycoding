@@ -211,6 +211,7 @@ impl Budget {
                     suffix.is_empty()
                         || suffix.starts_with(b".pre-prune-backup")
                         || suffix.starts_with(b".pre-upgrade-backup")
+                        || is_versioned_upgrade_backup(suffix)
                         || suffix.starts_with(b".tmp-")
                         || suffix == b".bun-import-v1"
                         || suffix == b".erasure"
@@ -231,6 +232,13 @@ impl Budget {
         check_identity(&path, file)?;
         Ok(path)
     }
+}
+
+fn is_versioned_upgrade_backup(suffix: &[u8]) -> bool {
+    suffix.strip_prefix(b".pre-upgrade-v").is_some_and(|rest| {
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        digits > 0 && rest[digits..].starts_with(b"-backup")
+    })
 }
 
 fn is_stage(path: &Path, root: &Path) -> bool {

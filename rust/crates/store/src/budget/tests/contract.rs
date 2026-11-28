@@ -235,6 +235,22 @@ fn budget_refuses_symlinked_side_members() {
 }
 
 #[test]
+fn contains_admits_only_versioned_upgrade_backup_names() {
+    let scratch = Scratch::new();
+    let path = scratch.database();
+    let budget = Budget::new(&path, MIB).unwrap();
+    let sibling = |suffix: &str| {
+        let mut name = budget.root.file_name().unwrap().to_os_string();
+        name.push(suffix);
+        budget.root.with_file_name(name)
+    };
+    assert!(budget.contains(&sibling(".pre-upgrade-v5-backup")));
+    assert!(budget.contains(&sibling(".pre-upgrade-v5-backup.tmp-1-2")));
+    assert!(!budget.contains(&sibling(".pre-upgrade-vX-backup")));
+    assert!(!budget.contains(&sibling(".pre-upgrade-v-backup")));
+}
+
+#[test]
 fn budget_counts_hard_links_once() {
     let scratch = Scratch::new();
     let path = scratch.database();
