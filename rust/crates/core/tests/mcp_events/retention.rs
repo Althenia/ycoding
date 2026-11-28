@@ -1,6 +1,4 @@
-mod mcp_events_support;
-
-use mcp_events_support::{DAY, Fixture, NOW};
+use crate::support::{DAY, Fixture, NOW};
 use serde_json::json;
 use std::{
     sync::Arc,

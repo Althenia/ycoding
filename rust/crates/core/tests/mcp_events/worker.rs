@@ -1,6 +1,4 @@
-mod mcp_events_support;
-
-use mcp_events_support::{Fixture, context, decode, encoded, subscription};
+use crate::support::{Fixture, context, decode, encoded, subscription};
 use serde_json::json;
 use std::time::Duration;
 use ycoding_core::{event_feed::Feed, mcp_events::Cancellation};

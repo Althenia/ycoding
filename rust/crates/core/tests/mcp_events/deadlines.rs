@@ -1,6 +1,4 @@
-mod mcp_events_support;
-
-use mcp_events_support::{Fixture, NOW};
+use crate::support::{Fixture, NOW};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,

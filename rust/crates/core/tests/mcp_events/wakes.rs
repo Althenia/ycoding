@@ -1,6 +1,4 @@
-mod mcp_events_support;
-
-use mcp_events_support::{Callback, Fixture};
+use crate::support::{Callback, Fixture};
 use serde_json::json;
 use std::{
     sync::{
@@ -77,7 +75,7 @@ async fn notifications_arriving_during_delivery_are_not_lost() {
         .unwrap();
     for n in 0..2 {
         service
-            .capture(mcp_events_support::event(
+            .capture(crate::support::event(
                 "session.work.completed.1",
                 &format!("during_{n}"),
                 json!({"sessionID":"ses_root"}),
