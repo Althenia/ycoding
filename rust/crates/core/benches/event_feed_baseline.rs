@@ -287,6 +287,7 @@ fn event_feed_targets() {
         dispatch.push(at.elapsed().as_secs_f64() * 1_000_000.0);
     }
     let throughput = 10_000.0 / start.elapsed().as_secs_f64();
+    report("dispatch_publish_to_next_us", dispatch.clone());
     dispatch.sort_by(f64::total_cmp);
     let dispatch_p99 = dispatch[9_899];
 
@@ -295,7 +296,7 @@ fn event_feed_targets() {
         .enable_all()
         .build()
         .unwrap();
-    let wake_p99 = runtime.block_on(async {
+    let wake_times = runtime.block_on(async {
         let signal = Arc::new(tokio::sync::Notify::new());
         let notify = signal.clone();
         let feed = Feed::attach(&store.client());
@@ -322,8 +323,10 @@ fn event_feed_targets() {
         }
         let mut elapsed = task.await.unwrap();
         elapsed.sort_by(f64::total_cmp);
-        elapsed[989]
+        elapsed
     });
+    let wake_p99 = wake_times[989];
+    report("cross_task_wake_ms", wake_times);
 
     let slow_feed = Feed::attach(&store.client());
     let _slow = slow_feed.subscribe(Scope::Global, None, || {}).unwrap();
