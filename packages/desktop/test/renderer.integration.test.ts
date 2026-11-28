@@ -2612,6 +2612,17 @@ test("Desktop reads the Swarm Board through the selected Project's generated end
   } finally { await page.close() }
 }, 30_000)
 
+test("Desktop opens the transcript with one bounded Session snapshot", async () => {
+  prepareImplementedSurface()
+  const page = await openReference()
+  try {
+    const reads = owned!.calls.filter(call => /^\/api\/session\/ses_test\/(snapshot|message)$/.test(call.route))
+    expect(reads.map(call => [call.method, call.route, call.query.get("limit"), call.query.get("before")])).toEqual([
+      ["GET", "/api/session/ses_test/snapshot", "100", null],
+    ])
+  } finally { await page.close() }
+}, 30_000)
+
 test("Desktop Team uses the Project snapshot and refreshes it after reconnect", async () => {
   prepareImplementedSurface()
   const release = Promise.withResolvers<void>()
@@ -2650,6 +2661,36 @@ test("Desktop Team reports an unavailable Project Board", async () => {
     await clickText(page, ".rl-top button", "Team")
     await wait(page, `document.querySelector('[data-team-view]')?.textContent.includes('Swarm Board unavailable')`)
     expect(await page.evaluate(`!!document.querySelector('[data-team-view] .swarm-pane')`, decodeBoolean)).toBe(false)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop Team refreshes the Project and Board when the Master changes", async () => {
+  prepareImplementedSurface()
+  let replaced = false
+  const projectRoute = `/api/coordination/${sceneGroup.id}`
+  const boardRoute = `${projectRoute}/board`
+  sceneRead = call => {
+    const master = replaced ? sceneParticipant("ses_other") : sceneGroup.master
+    const members = replaced ? [sceneParticipant("ses_test")] : sceneGroup.members
+    const revision = replaced ? 2 : 1
+    if (call.route === "/api/coordination") return { data: [{ id: sceneGroup.id, name: sceneGroup.name, revision, active: true, masterSessionID: master.sessionID, memberCount: members.length, settings: sceneGroup.settings, time: sceneGroup.time }] }
+    if (call.route === projectRoute) return { data: { ...sceneGroup, revision, master, members } }
+    if (call.route === boardRoute) return { data: { groupID: sceneGroup.id, nodes: [
+      { sessionID: master.sessionID, role: "master", title: replaced ? "Replacement Master" : "Original Master", state: "idle" },
+      ...members.map(member => ({ sessionID: member.sessionID, parentSessionID: master.sessionID, role: "member", title: member.title, state: "idle" })),
+    ], tasks: [], handoffs: [], reviews: [] } }
+    return undefined
+  }
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('.swarm-pane')?.textContent.includes('Original Master')`)
+    replaced = true
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'coordination.updated', data: { groupID: '${sceneGroup.id}', sessionID: 'ses_other', revision: 2 } })`)
+    await wait(page, `document.querySelector('.swarm-pane')?.textContent.includes('Replacement Master')`)
+    expect(owned!.calls.filter(call => call.route === projectRoute || call.route === boardRoute).map(call => [call.method, call.route])).toEqual([
+      ["GET", projectRoute], ["GET", boardRoute], ["GET", projectRoute], ["GET", boardRoute],
+    ])
   } finally { await page.close() }
 }, 30_000)
 

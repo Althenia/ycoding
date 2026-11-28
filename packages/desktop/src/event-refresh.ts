@@ -66,6 +66,7 @@ export function createEventRefresh(input: {
     input.event(event)
     const type: string = event.type
     if (type === "coordination.updated") {
+      refresh(["projects", ...input.scope()])
       for (const query of input.queries.getQueryCache().findAll({ queryKey: ["swarm-board", ...input.scope()] })) {
         const [, , , groupID, masterSessionID] = query.queryKey
         if (typeof masterSessionID === "string" && boardUpdateGroup(event, masterSessionID) === groupID) refresh(query.queryKey)
