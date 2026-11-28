@@ -379,6 +379,16 @@ describe("remote store integration", () => {
     } finally { await test.stop() }
   })
 
+  test("reports a machine that cannot read stored samples as unsupported", async () => {
+    const test = await harness({ handler: (request) => request.operation === "telemetry.list" ? unknownOperation("Update YCoding") : "default" })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      expect(await test.store.readStoredLatency()).toEqual({ status: "unsupported" })
+      expect(test.relay.requests.filter((request) => request.operation === "telemetry.list")).toHaveLength(1)
+    } finally { await test.stop() }
+  })
+
   test("automatically batches only sanitized selected-machine timings and never records its own upload", async () => {
     const test = await harness({ latencyUploadIntervalMs: 20, handler: (request) =>
       request.operation === "telemetry.append" ? { ok: true, value: { accepted: Array.isArray(request.input?.samples) ? request.input.samples.length : 0 } } : "default" })
@@ -2344,17 +2354,24 @@ describe("remote store integration", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.length > 0)
       const selection = test.store.selectSession("ses_a")
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.snapshot"))
-      test.relay.pushEvent("ses_a", { type: "session.text.delta", data: { assistantMessageID: "msg_live", ordinal: 0, delta: "LATEST" },
-        durable: { aggregateID: "ses_a", seq: 2, version: 1 }, sourceEpoch: "epoch_1" })
-      await test.runUntil(() => test.store.state().view?.watermark === 2)
+      await waitFor(() => ["session.snapshot", "session.todo.list"].every((operation) => test.relay.requests.some((request) => request.operation === operation)))
+      const before = { watermark: test.store.state().view?.watermark, messages: test.store.state().view?.messages.map((message) => message.id) }
+      test.relay.pushEvent("ses_a", { id: "evt_live", type: "session.text.ended", data: { assistantMessageID: "msg_live", ordinal: 0, text: "LATEST" },
+        durable: { aggregateID: "ses_a", seq: 2, version: 1 } })
+      await test.flush()
+      expect({ watermark: test.store.state().view?.watermark, messages: test.store.state().view?.messages.map((message) => message.id) }).toEqual(before)
+      expect(before.messages).toEqual([])
+
       gate.resolve()
       await selection
+      await test.runUntil(() => test.store.state().view?.watermark === 2)
+      await test.flush()
       expect(test.store.state().activeSessionID).toBe("ses_a")
       expect(test.store.state().view?.watermark).toBe(2)
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_live"])
-      expect(test.store.state().history).toEqual({ status: "stale" })
+      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_old", "msg_live"])
+      expect(test.store.state().history).toEqual({ status: "idle" })
       expect(test.store.state().notice).toBeUndefined()
+      expect(test.store.state().unhandledEvents).toBe(0)
       expect(test.relay.requests.some((request) => request.operation === "session.pending.list")).toBe(true)
 
       await test.store.reloadMessages()

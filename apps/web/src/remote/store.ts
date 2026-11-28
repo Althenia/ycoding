@@ -3087,7 +3087,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (transport !== owner || container.state.activeDeviceID !== deviceID || container.state.generation !== generation) return { status: "unavailable" }
       if (outcome.status === "unavailable") return { status: "unavailable" }
       if (outcome.status === "unknown") return { status: "unknown" }
-      if (outcome.status === "failed") return { status: "failed" }
+      if (outcome.status === "failed") return { status: outcome.error.code === "unknown_operation" ? "unsupported" : "failed" }
       const value = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
       if (typeof value !== "object" || value === null || Array.isArray(value)) return { status: "failed" }
       const data = Reflect.get(value, "data")
