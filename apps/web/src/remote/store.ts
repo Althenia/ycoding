@@ -691,7 +691,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       pendingLatency.unshift(...samples)
       pendingLatency.splice(60)
       latencyUnsupported = true
-      setState({ latencySync: "failed" })
+      setState({ latencySync: outcome.error.code === "unknown_operation" ? "unsupported" : "failed" })
       return
     }
     if (outcome.status === "unknown") {

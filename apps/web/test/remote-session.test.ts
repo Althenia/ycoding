@@ -7,6 +7,7 @@ import { createRemoteStore, readSessionInfo, type RemoteStore } from "../src/rem
 import { createRemoteTransport, type RemoteRequestTiming, type RemoteTransport, type RemoteTransportStatus } from "../src/remote/transport"
 import { noResend } from "./transport-fence"
 import { startRelayDouble, waitFor, type RelayDouble, type RelayHandlerOutcome, type RelayHandlerResult } from "./relay-double"
+import { Connector_ErrorSchema, create, encodeLossless, encodeStrict, ResultSchema, TypedPayloadSchema } from "@ycoding-ai/remote"
 
 test("daily usage table provides a fallback for unreported spend", async () => {
   const usage = await Bun.file(new URL("../src/remote/ui/usage.tsx", import.meta.url)).text()
@@ -213,6 +214,24 @@ async function fakeConnectionHarness(options: { readonly latencyUploadIntervalMs
   }
 }
 
+const unknownOperation = (message: string): RelayHandlerOutcome => ({
+  wire: (peer, dispatch) => peer.body({
+    case: "result",
+    value: create(ResultSchema, {
+      requestId: dispatch.requestID,
+      operationId: dispatch.operation.operationId,
+      settlement: dispatch.operation.settlement,
+      outcome: {
+        case: "error",
+        value: create(TypedPayloadSchema, {
+          typeName: Connector_ErrorSchema.typeName,
+          payload: encodeStrict(Connector_ErrorSchema, create(Connector_ErrorSchema, { code: 3, message: encodeLossless(message) })),
+        }),
+      },
+    }),
+  }),
+})
+
 describe("remote store integration", () => {
   test("undecided consent shows the consent state and holds telemetry uploads", async () => {
     const test = await harness({ latencyUploadIntervalMs: 20, handler: (request) => request.operation === "telemetry.consent.get"
@@ -308,9 +327,11 @@ describe("remote store integration", () => {
 
   test("reports an old machine as unsupported without repeatedly uploading the same samples", async () => {
     const test = await harness({ latencyUploadIntervalMs: 20, handler: (request) => request.operation === "telemetry.append"
-      ? { ok: false, code: "unknown_operation", message: "Update YCoding" } : "default" })
+      ? unknownOperation("Update YCoding") : "default" })
     try {
       await test.store.load()
+      await test.runUntil(() => test.store.state().telemetryConsent.status === "enabled")
+      test.store.latency.recordClient("transcript.load", 8)
       await test.runUntil(() => test.store.state().latencySync === "unsupported")
       const attempts = test.relay.requests.filter((request) => request.operation === "telemetry.append").length
       expect(attempts).toBe(1)
