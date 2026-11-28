@@ -57,6 +57,7 @@ fn register_memory_with(
                 "memory".into(),
                 Arc::new(Memory {
                     service,
+                    sessions: None,
                     policy: fixture.policy.clone(),
                 }) as Arc<dyn Tool>,
             )],
@@ -512,5 +513,103 @@ async fn model_install_reports_missing_semantic_recall() {
     let ToolResultValue::Error(_) = result.result else {
         panic!("expected a failure")
     };
+    fixture.cleanup();
+}
+
+#[tokio::test]
+async fn committed_memory_changes_mark_one_cue_for_the_calling_session_only() {
+    let fixture = ToolFixture::new();
+    let store = ycoding_store::Store::disposable(
+        ycoding_store::Options::core(),
+        ycoding_store::Catalog::new(1, ycoding_store::resources::TABLES),
+        ycoding_store::Metadata::new([7; 16], 1),
+    )
+    .unwrap();
+    std::fs::create_dir_all(fixture.root.join(".git")).unwrap();
+    let service = Arc::new(
+        MemoryService::new(MemoryOptions {
+            directory: fixture.root.clone(),
+            home: fixture.root.clone(),
+            data: fixture.root.join("data"),
+            repository: Some(Repository {
+                directory: fixture.root.clone(),
+                common_directory: fixture.root.join(".git"),
+                worktrees: vec![fixture.root.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    let registry = fixture.registry();
+    let _registration = registry
+        .register(
+            vec![(
+                "memory".into(),
+                Arc::new(Memory {
+                    service,
+                    sessions: Some(ycoding_core::session::store::Service::new(store.client())),
+                    policy: fixture.policy.clone(),
+                }) as Arc<dyn Tool>,
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let cue = |session: &str| {
+        let key: ycoding_schema::LosslessString = format!(
+            "skill-automatic:{}:cue:memory.changed",
+            ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
+                &ycoding_schema::session::Id::new(session).unwrap()
+            ))
+        )
+        .into();
+        ycoding_store::resources::get_kv(&store.snapshot().unwrap(), &key)
+            .unwrap()
+            .map(|value| value.value().clone())
+    };
+    let (registry_ref, fixture_ref) = (&registry, &fixture);
+    let invoke = move |input: String| async move {
+        registry_ref
+            .materialize(&[])
+            .invoke("memory", parse_json(&input).unwrap(), fixture_ref.context())
+            .await
+    };
+    let content = "---\ntype: Decision\ntitle: Build guide\ntags: [build]\nsources:\n  - id: s1\n    resource: repo:///docs/build.md\n    title: Build guide\nverified: []\n---\nUse the local build command.[^s1]\n\n[^s1]: Build guide\n";
+    let write = |content: &str, digest: Option<&str>| {
+        let digest = digest
+            .map(|digest| format!(",\"expectedDigest\":\"{digest}\""))
+            .unwrap_or_default();
+        format!(
+            "{{\"action\":\"write\",\"id\":\"build/guide\",\"content\":{}{digest}}}",
+            ycoding_schema::stringify_json(&JsonValue::String(content.into()))
+        )
+    };
+    assert!(cue("ses_tool").is_none());
+    invoke(r#"{"action":"list"}"#.into()).await.unwrap();
+    assert!(cue("ses_tool").is_none());
+    let rejected = invoke(write("---\ntype: Decision\n---\nbody\n", None)).await;
+    assert!(matches!(
+        rejected.unwrap().result,
+        ToolResultValue::Error(_)
+    ));
+    assert!(cue("ses_tool").is_none());
+    let first = invoke(write(content, None)).await.unwrap();
+    let identity = cue("ses_tool").expect("a committed write marks the cue");
+    assert!(cue("ses_other").is_none());
+    let JsonValue::Object(first) = first.output.unwrap().structured else {
+        panic!("expected write result")
+    };
+    let Some(JsonValue::String(digest)) = first.get(&"digest".into()) else {
+        panic!("expected digest")
+    };
+    let digest = digest.to_utf8().unwrap();
+    invoke(write(content, Some(&digest))).await.unwrap();
+    assert_eq!(cue("ses_tool"), Some(identity.clone()));
+    invoke(write(
+        &content.replace("Use the", "Always use the"),
+        Some(&digest),
+    ))
+    .await
+    .unwrap();
+    assert_ne!(cue("ses_tool"), Some(identity));
     fixture.cleanup();
 }

@@ -4242,10 +4242,10 @@ fn cue_match(
         .iter()
         .find(|cue| skill::triggered(metadata, cue.event, None))
     {
-        let kind = if cue.event == "session.compacted" {
-            recall_schema::CueKind::Compaction
-        } else {
-            recall_schema::CueKind::Recovery
+        let kind = match cue.event {
+            "session.compacted" => recall_schema::CueKind::Compaction,
+            "session.recovered" => recall_schema::CueKind::Recovery,
+            _ => recall_schema::CueKind::Lifecycle,
         };
         return Some((RecallReason::Event, kind, Some(cue.event.to_string())));
     }

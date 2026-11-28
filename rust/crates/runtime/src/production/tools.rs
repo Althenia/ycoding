@@ -173,6 +173,9 @@ pub(super) fn compose(
             "memory".into(),
             Arc::new(Memory {
                 service: memory,
+                sessions: Some(ycoding_core::session::store::Service::new(
+                    factory.client.clone(),
+                )),
                 policy: policy.clone(),
             }),
         ),

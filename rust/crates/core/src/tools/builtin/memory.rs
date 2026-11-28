@@ -15,6 +15,7 @@ use ycoding_schema::{
 
 pub struct Memory {
     pub service: Arc<Service>,
+    pub sessions: Option<crate::session::store::Service>,
     pub policy: Arc<LeafPolicy>,
 }
 
@@ -192,6 +193,7 @@ impl Tool for Memory {
             } else {
                 None
             };
+            let mut changed = None;
             let result = match action.as_str() {
                 "list" => self
                     .service
@@ -221,17 +223,26 @@ impl Tool for Memory {
                     .service
                     .trash(scope, number(input, "limit")?, number(input, "offset")?)
                     .map(trash_output),
-                "write" => self
-                    .service
-                    .write_managed(
-                        scope,
-                        &text(input, "id")?,
-                        &text(input, "content")?,
-                        optional_text(input, "expectedDigest")?.as_deref(),
-                        optional_bool(input, "allowHumanActor")?.unwrap_or(false),
-                    )
-                    .await
-                    .map(write_output),
+                "write" => {
+                    let expected = optional_text(input, "expectedDigest")?;
+                    self.service
+                        .write_managed(
+                            scope,
+                            &text(input, "id")?,
+                            &text(input, "content")?,
+                            expected.as_deref(),
+                            optional_bool(input, "allowHumanActor")?.unwrap_or(false),
+                        )
+                        .await
+                        .map(|written| {
+                            if written.duplicate_of.is_none()
+                                && (written.created || Some(&written.digest) != expected.as_ref())
+                            {
+                                changed = Some(format!("write:{}:{}", written.id, written.digest));
+                            }
+                            write_output(written)
+                        })
+                }
                 "supersede" => self
                     .service
                     .supersede(
@@ -297,10 +308,38 @@ impl Tool for Memory {
                 _ => return Err(Failure::message("Unknown memory action.")),
             };
             drop(reservation);
-            match result {
-                Ok(value) => output(value),
-                Err(error) => Err(memory_failure(error)),
+            let value = result.map_err(memory_failure)?;
+            let changed = changed.or_else(|| {
+                matches!(
+                    action.as_str(),
+                    "supersede" | "retire" | "delete" | "restore"
+                )
+                .then(|| {
+                    format!(
+                        "{action}:{}:{}",
+                        text(input, "id")
+                            .or_else(|_| text(input, "trashID"))
+                            .unwrap_or_default(),
+                        self.service.now().timestamp_micros()
+                    )
+                })
+            });
+            if let (Some(identity), Some(sessions)) = (changed, &self.sessions) {
+                sessions
+                    .mark_cue(
+                        context.session_id.as_lossless().clone(),
+                        "memory.changed",
+                        identity.into(),
+                        self.service.now().timestamp_millis(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        Failure::message(format!(
+                            "Memory changed but the recall cue could not be recorded: {error}"
+                        ))
+                    })?;
             }
+            output(value)
         })
     }
 }

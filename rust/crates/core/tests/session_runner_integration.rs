@@ -254,6 +254,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
                 "memory".to_owned(),
                 Arc::new(ycoding_core::tools::builtin::memory::Memory {
                     service: memory.clone(),
+                    sessions: None,
                     policy: fixture.policy.clone(),
                 }),
             )],
@@ -996,6 +997,8 @@ impl Resolver for RecoverySkills {
                 r#"{"activation":"auto","events":"session.recovered"}"#
             } else if info.id.as_str() == Some("compaction-only") {
                 r#"{"activation":"auto","events":"session.compacted"}"#
+            } else if info.id.as_str() == Some("memory-only") {
+                r#"{"activation":"auto","events":"memory.changed"}"#
             } else if info.id.as_str() == Some("command-only")
                 || info.id.as_str().is_some_and(|id| id.starts_with("manual-"))
             {
@@ -1118,6 +1121,7 @@ async fn recovery_boundary(restart: bool) {
                 "memory".to_owned(),
                 Arc::new(ycoding_core::tools::builtin::memory::Memory {
                     service: memory.clone(),
+                    sessions: None,
                     policy: fixture.policy.clone(),
                 }),
             )],
@@ -1520,6 +1524,105 @@ async fn compaction_cue_activates_before_a_resumed_request_without_new_input() {
             .any(|(kind, data)| kind == "session.recall.recorded"
                 && data.contains(r#""stage":"restored""#)),
         "{events:?}"
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn memory_changed_cue_activates_once_before_the_next_request() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-memory-cue-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("SKILL.md");
+    std::fs::write(&file, "MEMORY-CHANGED-GUIDANCE").unwrap();
+    let store = support::store();
+    let mut record = support::record("ses_memory_cue");
+    record.directory = root.to_str().unwrap().into();
+    store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+        .unwrap()
+        .wait()
+        .unwrap();
+    checkpoint::session(&store.client(), "ses_memory_cue");
+    let service = Service::new(store.client());
+    let skill = skill::Info::decode(&parse_json(&format!(r#"{{"id":"memory-only","name":"Memory","location":"{}","content":"MEMORY-CHANGED-GUIDANCE","autoinvoke":true}}"#, file.display())).unwrap()).unwrap();
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
+        &store,
+        &endpoint,
+        &root,
+        vec![skill],
+        true,
+        registry(),
+    ))));
+    let id = checkpoint::id("ses_memory_cue");
+    checkpoint::admit(
+        &service,
+        "ses_memory_cue",
+        "msg_memory_cue_1",
+        "first input",
+        1,
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    assert!(
+        !ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .contains("MEMORY-CHANGED-GUIDANCE")
+    );
+    ycoding_core::session::store::Service::new(store.client())
+        .mark_cue(
+            id.as_lossless().clone(),
+            "memory.changed",
+            "write:build/guide:digest".into(),
+            2,
+        )
+        .await
+        .unwrap();
+    checkpoint::admit(
+        &service,
+        "ses_memory_cue",
+        "msg_memory_cue_2",
+        "second input",
+        3,
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(
+        ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .matches("MEMORY-CHANGED-GUIDANCE")
+            .count(),
+        1
+    );
+    let events = cue_recall_events(&service, "ses_memory_cue");
+    assert!(
+        events
+            .iter()
+            .any(|(kind, data)| kind == "session.cue.detected"
+                && data.contains(r#""kind":"lifecycle""#)),
+        "{events:?}"
+    );
+    checkpoint::admit(
+        &service,
+        "ses_memory_cue",
+        "msg_memory_cue_3",
+        "third input",
+        4,
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(
+        ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .matches("MEMORY-CHANGED-GUIDANCE")
+            .count(),
+        1
     );
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();

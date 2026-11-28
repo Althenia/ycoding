@@ -473,7 +473,7 @@ pub(crate) fn lifecycle_cues(
     session: &ycoding_schema::session::Id,
 ) -> Result<Vec<LifecycleCue>, ycoding_store::Error> {
     let mut cues = Vec::new();
-    for event in ["session.compacted", "session.recovered"] {
+    for event in ["session.compacted", "session.recovered", "memory.changed"] {
         let key = cue_key(session, event);
         if let Some(value) = ycoding_store::resources::get_kv(snapshot, &key)?
             && let Some(identity) = cue_identity(value.value()).cloned()
