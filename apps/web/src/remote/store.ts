@@ -2769,7 +2769,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         resyncAgain = false
         await reloadSnapshot(sessionID, token)
         if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
-        await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token)])
+        await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token), loadReview(owner, sessionID, token)])
       } while (resyncAgain && token === selectionToken && isCurrentConnection(owner))
     })()
     resyncRead = run
