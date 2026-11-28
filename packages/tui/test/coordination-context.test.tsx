@@ -607,6 +607,39 @@ test("a pushed Project update refreshes its Board snapshot", async () => {
   }
 }, 15_000)
 
+test("a pushed Project update refreshes the Board once and idle time issues no reads", async () => {
+  const reads: string[] = []
+  const { app, events, coordination } = await mount(backend(), {
+    respond: (url, request) => {
+      if (request.method === "GET" && url.pathname.startsWith("/api/coordination")) reads.push(url.pathname)
+      return url.pathname === `/api/coordination/${groupID}/board` ? json({ data: {
+        groupID,
+        nodes: [
+          { sessionID: leadID, role: "master", title: "Lead", state: "running" },
+          { sessionID: docsID, parentSessionID: leadID, role: "member", title: "Docs worker", state: "idle" },
+        ],
+        tasks: [], handoffs: [], reviews: [],
+      } }) : undefined
+    },
+  })
+  try {
+    await until(() => coordination().swarmReadStatus(leadID) === "ready", "initial Board")
+    await Bun.sleep(400)
+    const settled = reads.length
+    await Bun.sleep(600)
+    expect(reads).toHaveLength(settled)
+    events.emit({ id: "evt_board_once", created: 2, type: "coordination.updated", data: { groupID, sessionID: leadID, revision: 8 } } as never)
+    await until(() => reads.filter((path) => path === `/api/coordination/${groupID}/board`).length === 2, "pushed Board read")
+    await Bun.sleep(400)
+    const afterPush = reads.length
+    expect(reads.filter((path) => path === `/api/coordination/${groupID}/board`)).toHaveLength(2)
+    await Bun.sleep(600)
+    expect(reads).toHaveLength(afterPush)
+  } finally {
+    app.renderer.destroy()
+  }
+}, 15_000)
+
 test("an older Board response cannot overwrite a newer pushed update", async () => {
   const older = Promise.withResolvers<Response>()
   const newer = Promise.withResolvers<Response>()

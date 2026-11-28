@@ -64,6 +64,25 @@ test("Project changes invalidate the matching Board while its view is closed", a
   } finally { owned.close() }
 })
 
+test("one Project push yields exactly one Projects refresh and nothing runs without a push", async () => {
+  const owned = fixture()
+  try {
+    owned.watch("projects")
+    await owned.flush()
+    await owned.flush()
+    expect(owned.scheduled.size).toBe(0)
+    expect(owned.calls).toEqual([])
+    owned.emit({ id: "evt_project_push", created: 1, type: "coordination.updated", data: { groupID: "cgrp_synthetic", sessionID: "ses_master", revision: 1 } })
+    expect(owned.scheduled.size).toBe(1)
+    await owned.flush()
+    expect(owned.calls).toEqual(["projects:ses_synthetic"])
+    expect(owned.scheduled.size).toBe(0)
+    await owned.flush()
+    await owned.flush()
+    expect(owned.calls).toEqual(["projects:ses_synthetic"])
+  } finally { owned.close() }
+})
+
 test("retired snapshot events neither change live status nor schedule reads", async () => {
   const owned = fixture((event) => event.id !== text.id)
   try {

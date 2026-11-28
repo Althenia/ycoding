@@ -504,6 +504,10 @@ async fn connect(
             notification_wake.notify_one()
         })
         .map_err(|_| Error::Transport)?;
+    let coordination = core
+        .events
+        .subscribe_types(Scope::Global, notifications::COORDINATION_TYPES, || {})
+        .map_err(|_| Error::Transport)?;
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completed, mut results) =
         mpsc::channel::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
@@ -532,6 +536,9 @@ async fn connect(
             while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
                 driver.notification_event(core, &item)?;
                 invalidation_pending |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")));
+            }
+            while coordination.next().map_err(|_| Error::Transport)?.is_some() {
+                invalidation_pending = true;
             }
             if invalidation_pending && core.sessions.views_current().unwrap_or(false) {
                 invalidation_pending = false;

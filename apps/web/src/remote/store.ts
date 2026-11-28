@@ -2505,6 +2505,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
   }
 
+  const invalidateCoordination = (owner: RemoteTransport) => {
+    const scope = currentScope()
+    if (!isCurrentConnection(owner) || scope === undefined) return
+    void queryClient.invalidateQueries({ queryKey: remoteKeys.coordination(scope), exact: true })
+  }
+
   /**
    * A Session-list invalidation carries no Session identity. It refreshes the list, workspaces, and
    * carousel behind the visible rows, and reloads the selected Session's history only when that Session
@@ -3501,13 +3507,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           })
         },
         onNotices: (frame) => applyNotices(created, frame, deviceID),
-        onSessions: () => applySessionsFrame(created),
+        onSessions: () => {
+          invalidateCoordination(created)
+          applySessionsFrame(created)
+        },
         onEvents: (sessionID, events) => {
           if (!isCurrentConnection(created)) return
           const swarmScope = currentScope()
           if (swarmScope) recordSwarmEvents(queryClient, swarmScope, events)
           for (const event of events) {
             if (typeof event === "object" && event !== null && Reflect.get(event, "type") === "coordination.updated") {
+              invalidateCoordination(created)
               const scope = currentScope()
               const groupID = boardUpdateGroup(event, sessionID)
               if (scope && sessionID === container.state.activeSessionID && groupID !== undefined) {

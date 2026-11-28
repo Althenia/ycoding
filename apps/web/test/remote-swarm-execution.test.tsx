@@ -202,3 +202,33 @@ test("reconnect discards the old event projection and invalidates the Project Bo
   expect(store.queryClient.getQueryData(ledger)).toBeUndefined()
   expect(store.queryClient.getQueryState(board)?.isInvalidated).toBe(true)
 })
+
+test("a pushed Project change invalidates the Projects overview once per push", async () => {
+  const scope = { deviceID: store.state().activeDeviceID!, generation: store.state().generation }
+  const key = remoteKeys.coordination(scope)
+  const overview = { status: "ready", groups: [], central: undefined }
+  const invalidations: unknown[] = []
+  const invalidate = store.queryClient.invalidateQueries.bind(store.queryClient)
+  store.queryClient.invalidateQueries = ((filters, options) => {
+    if (JSON.stringify(filters?.queryKey) === JSON.stringify(key)) invalidations.push(filters)
+    return invalidate(filters, options)
+  }) as typeof store.queryClient.invalidateQueries
+  try {
+    store.queryClient.setQueryData(key, overview)
+    handlers!.onEvents!(expected.masterID, [{ id: "evt_project_push", type: "coordination.updated", data: { groupID: "cgrp_snapshot", sessionID: expected.masterID, revision: 9 } }])
+    expect(invalidations).toHaveLength(1)
+    expect(store.queryClient.getQueryState(key)?.isInvalidated).toBe(true)
+
+    store.queryClient.setQueryData(key, overview)
+    handlers!.onSessions!()
+    expect(invalidations).toHaveLength(2)
+    expect(store.queryClient.getQueryState(key)?.isInvalidated).toBe(true)
+
+    store.queryClient.setQueryData(key, overview)
+    handlers!.onEvents!(expected.masterID, [{ id: "evt_unrelated", type: "session.idle", data: { sessionID: expected.masterID } }])
+    expect(invalidations).toHaveLength(2)
+    expect(store.queryClient.getQueryState(key)?.isInvalidated).toBe(false)
+  } finally {
+    store.queryClient.invalidateQueries = invalidate
+  }
+})

@@ -340,6 +340,11 @@ describe("Projects reads and changes", () => {
     expect(calls.find((call) => call.operation === "coordination.get")?.request?.input).toEqual({ groupID: "cgrp_1" })
   })
 
+  test("coordination overview never polls", () => {
+    const { queries } = incidents(answers())
+    expect(queries.coordination(scope, true).refetchInterval).toBeUndefined()
+  })
+
   test("a failed project list read fails and an unreadable central policy stays unavailable", async () => {
     const unknown: RemoteRequestOutcome = { status: "failed", error: { code: "invalid_message", message: "unknown" } }
     const older = incidents(answers({ "coordination.list": unknown }))

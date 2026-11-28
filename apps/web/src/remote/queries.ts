@@ -394,7 +394,6 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       enabled: scope !== undefined && enabled,
       staleTime: 15_000,
       refetchOnMount: "always",
-      refetchInterval: 5_000,
       retry: false,
       queryFn: async (): Promise<CoordinationOverview> => {
         const listed = await link.request(current, "coordination.list", { timeoutMs: 10_000 })
