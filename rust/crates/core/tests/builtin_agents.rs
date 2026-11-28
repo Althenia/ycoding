@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "dcba50ab4e22750dedd53646988140dcbefe9537dc857e81c09dd09fef52eb2b",
+            "4994ee2af4d24d649e64d4c1996f4553267158849b5a3dcd6f99cc805600ddcb",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "2229c301d5be90b9044f812f304810d0b30ce3437434662fe5240227fb622035",
+            "c31233e0778ac83970d538603d6fa7391bb10a9697470d027aee28c0e486e271",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "76058030c2814f5f524091b5d9a5f969cdcec8e179f90da70e8b07821f2bf898",
+            "3c08bb6d3afc3c18e1abe607fa2cc902a821028af3f96ef990e84579e47dbc7a",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "85944509388c40d72f7daeccdd7521091a34bfbef1ee2d6ffaab8c99a04e2259",
+            "a5adb6ea59f56a6e6b793f9261db0f1d1330668b6f566a1362cb0753f06cd66a",
         ),
         (
             "occam",
@@ -89,7 +89,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/occam.md"),
-            "e0e0f7c8bc34e7be48fb890f6451822d7b5d06b7a6d1cdbe56a6da8e057359a5",
+            "1078700dcda42fac5d7ac4765256922b57d8648e03bb7b2243485b1830260124",
         ),
         (
             "omoikane",
@@ -98,7 +98,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/omoikane.md"),
-            "e0a50dcbab86e2c1d97f0494a6776475fc688b96f26540951e1e933f21f4f230",
+            "e6706a4e999a9da6b68f79d1eb5127afb46a52811779f2481211d92daac3c5dd",
         ),
         (
             "wittgenstein",
@@ -107,7 +107,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/prompts/wittgenstein.md"),
-            "dec840d9d5f9fce7602fdf56b74d9e71b9dbf3cd7ae9d556229bf4bd554f85a8",
+            "a5ba8b129e69acd1efbc41f5e3380b755ac2a44633cb6040ae8334c92cf433eb",
         ),
         (
             "zeus",
@@ -116,7 +116,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/zeus.md"),
-            "b694c68093265d128cb84caf2697647833440a55349342dbeda50540fbc396fb",
+            "214d339c9c6cddda365656a5080553817040e569bae38ee6c36431394883882e",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -176,57 +176,57 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         (
             "btw",
             "BTW",
-            "16fba2649d5c973e10ef2589565c40582c4b1fba9bf140b89581d37aff001cfb",
+            "5ca468d1df2a4d4f9a4cb9c79cace6a15872fd58f425078a525a998f4c5fb115",
         ),
         (
             "compaction",
             "Compaction",
-            "c1f5b76b4c20b25bb271838667b1301d8a2aced2207b9aba55d25e2b67f18ea1",
+            "3a70cf44d93384f5977cf79f8af87ce67d67d48e94f863fca53250068af9def3",
         ),
         (
             "title",
             "Title",
-            "e03f951bfb03395ef5ae1f93f5fb97903b14636d3bfe1a59d1028e5fe7b9ea89",
+            "37862fa0f0b9474eac0b15c3798a5f59168243b0840ee4142fb40f01abb606f1",
         ),
         (
             "goal",
             "Goal",
-            "e53502a5a3de0039d6c6db6ef840236554bad8d45ce81ca6e87145909b7bdb0f",
+            "3a5ac44721ebaa47fbe93d10ca985f94d8e22e5bc980f5650e1cfc4bdafb626f",
         ),
         (
             "prediction",
             "Prediction",
-            "27849a2f01791a16c6d7637126555bea9e5e75642ef4b88bc02839743779d4df",
+            "0f45ba73ac18544692dc4968ffd92714db9614c817e5b0e1b074c601deb732ed",
         ),
         (
             "prompt",
             "Prompt",
-            "ddfe123d86d66b2cdf4e691f4e61f97dfde22c4261176913ca648a63c700b08c",
+            "e0c2a9ea2dad6974d899435b278ca0574594c74b013e7be53e736c07e6a9f570",
         ),
         (
             "decision",
             "Decision",
-            "d7e977e0d8cee0d083f361c7f9ed3f40d91bd45a1754dabafa6e7604fae0cd9e",
+            "32d8388d0faf589c7965fa8204964774d3331095e0b26246b70fadbd658d1884",
         ),
         (
             "yolo-permission",
             "Yolo Permission",
-            "9306d8061aeaafe871a214ad9bccc2fe762363591e7f96e660e0ad75a0d165e3",
+            "8d0a0a24f6508fed196698b996e44edbd626b71934c577e9d81ad9f327ae8bc3",
         ),
         (
             "yolo-guardrail",
             "Yolo Guardrail",
-            "1b77451ddd58fab45b00fc69683dc0d66f6795e486d23461b86b6185e34370b1",
+            "a77bd7cda1297c9ac258c32027edc5c01afca531bd7c021121ae7987d59db2ce",
         ),
         (
             "yolo-answer",
             "Yolo Answer",
-            "20b89e42ecb6a63f843c23594a8bf5ca27020f8ded6f7653535368f592322eae",
+            "1a513b1224b3a73080a622ab78b5518172e04fb5508587cc16c868f8a42cc423",
         ),
         (
             "summary",
             "Summary",
-            "c99f4100d32c01042242c724aa820dfdbc7f1fafe22436334bc49a6f1e220077",
+            "786d84f3a8f0c3c65b1ca56c407e0a4bf28694506c2a8ab8ce7a2d24dc870283",
         ),
     ] {
         let expected = match id {
@@ -502,7 +502,7 @@ fn standalone_catalog_keeps_identity_and_permissions_without_host_prompts() {
             .iter()
             .find(|agent| agent.id == id.into())
             .unwrap();
-        assert_eq!(actual.system, Some(format!("{first}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow explicit direction without arguing, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.").into()));
+        assert_eq!(actual.system, Some(format!("{first}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow explicit direction without arguing, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.\n\nMake no mistakes. :)\nIn this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.").into()));
     }
 }
 
@@ -1045,5 +1045,519 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             !system.contains(swarm) && !system.contains(agentic),
             "{utility}"
         );
+    }
+}
+
+use ycoding_schema::session_scope::Scope;
+
+const LINE: &str = "Make no mistakes. :)";
+const BASE: &str = "Work until the outcome is verified, keep independent work moving through setbacks, check your assumptions, test the real entry point, fix failures before claiming completion, and honor explicit pauses, permissions and single-writer ownership.";
+const COORDINATOR: &str = "Delegation is mandatory for executable work: you coordinate, make the decisions and give direction, and leaf subagents do the hands-on work. Run independent scopes in parallel, steer a subagent only when it is stuck, verify its evidence yourself, and never take over a leaf's hands-on work. Each child owns its assigned scope and resolves its own routine choices and blockers; step in only for a genuine blocker that needs your decision or for work that crosses an ownership boundary.";
+const NOTICE: &str = "As coordinator you act on each notification and verify the reported result yourself before relying on it.";
+const LEAF: &str = "You own and verify the hands-on work your role calls for: decide routine choices inside your scope and resolve your own blockers without waiting for the user or your parent. You are a leaf, so do the work yourself and never delegate it.";
+const GOD: &str = "As God you own the direction and the decisions: hand the hands-on work to leaf subagents, unblock one only when it is stuck, and verify its evidence against live state instead of taking the work over.";
+const GSD: &str = "As GSD you own the critical path and the deliverable: dispatch each independent lane to a leaf subagent, run the lanes in parallel, steer a stalled lane, and verify its evidence before you call anything finished; the hands-on lane work stays with the leaf.";
+const ARCHITECH: &str = "As Architech you own the architecture and its integration: have leaf subagents build each component, steer one only when it is stuck, and verify that its evidence matches the contracts you set; the hands-on building stays with the leaf.";
+const YANGI: &str = "As Yangi you own the decisions, integration and verification: leaf subagents do the hands-on work, you steer one only when it is stuck, and you check what it reports against the code before you accept it.";
+const ZEUS: &str = "As Zeus you own one task from evidence to verified result: do the work and its proof yourself, decide routine choices inside your boundary, resolve your own blockers, and never delegate.";
+const OCCAM: &str = "As Occam you own the smallest complete change and its narrowest proof: do both yourself, settle local choices from the existing code, resolve your own blockers, and never delegate.";
+const WITTGENSTEIN: &str = "As Wittgenstein you own the assigned change and its checks: do the work yourself without narration, settle local details from the code, resolve your own blockers, and never delegate.";
+const OMOIKANE: &str = "As Omoikane you own the design choice and its implementation inside your boundary: build and verify it yourself, settle routine design choices there, resolve your own blockers, and never delegate.";
+const ADVISOR: &str = "As the parent's read-only advisor you own the advice and its evidence: check each claim against the available context, settle routine choices yourself, resolve your own blockers, and never delegate.";
+const STANDALONE: &str = "In this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.";
+const COMPACTION: &str = "You own the continuation memory: check every required field and fact against the conversation before you return it.";
+const TITLE: &str =
+    "You own the label: check it against the length and wording rules above before you return it.";
+const GOAL: &str = "You own the directive: check it against the requested goal operation and the output rules before you return it.";
+const PREDICTION: &str = "You own the prediction: check it against the transcript and the length rules before you return it.";
+const PROMPT: &str = "You own the prompt text: check each fact and constraint in it against the supplied context before you return it.";
+const SUMMARY: &str = "You own the description: check it against the resulting changes and the sentence limits before you return it.";
+const JUDGMENT: &str = "You own the judgment: check the typed output against the supplied schema and the stated policy before you return it.";
+
+const COORDINATORS: [&str; 4] = ["god", "GSD", "architech", "yangi"];
+const LEAVES: [&str; 4] = ["zeus", "occam", "wittgenstein", "omoikane"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Base,
+    Coordinator,
+    OwnAndVerify,
+}
+
+impl Framing {
+    fn label(self) -> &'static str {
+        match self {
+            Framing::Base => "shared expectations",
+            Framing::Coordinator => "coordinator",
+            Framing::OwnAndVerify => "own-and-verify",
+        }
+    }
+}
+
+enum Render {
+    Within(&'static str),
+    System(&'static str),
+    Standalone,
+}
+
+struct Source {
+    name: &'static str,
+    path: &'static str,
+    raw: &'static str,
+    escaped: bool,
+    framing: Framing,
+    sentence: &'static str,
+    render: Render,
+}
+
+fn source(
+    name: &'static str,
+    path: &'static str,
+    raw: &'static str,
+    framing: Framing,
+    sentence: &'static str,
+    render: Render,
+) -> Source {
+    Source {
+        name,
+        path,
+        raw,
+        escaped: false,
+        framing,
+        sentence,
+        render,
+    }
+}
+
+fn sources() -> Vec<Source> {
+    use Framing::{Base, Coordinator, OwnAndVerify};
+    use Render::{Standalone, System, Within};
+    let mut sources = vec![
+        source(
+            "god",
+            "prompts/god.md",
+            include_str!("../src/resources/agent/prompts/god.md"),
+            Coordinator,
+            GOD,
+            System("god"),
+        ),
+        source(
+            "GSD",
+            "prompts/GSD.md",
+            include_str!("../src/resources/agent/prompts/GSD.md"),
+            Coordinator,
+            GSD,
+            System("GSD"),
+        ),
+        source(
+            "architech",
+            "prompts/architech.md",
+            include_str!("../src/resources/agent/prompts/architech.md"),
+            Coordinator,
+            ARCHITECH,
+            System("architech"),
+        ),
+        source(
+            "yangi",
+            "prompts/yangi.md",
+            include_str!("../src/resources/agent/prompts/yangi.md"),
+            Coordinator,
+            YANGI,
+            System("yangi"),
+        ),
+        source(
+            "zeus",
+            "prompts/zeus.md",
+            include_str!("../src/resources/agent/prompts/zeus.md"),
+            OwnAndVerify,
+            ZEUS,
+            System("zeus"),
+        ),
+        source(
+            "occam",
+            "prompts/occam.md",
+            include_str!("../src/resources/agent/prompts/occam.md"),
+            OwnAndVerify,
+            OCCAM,
+            System("occam"),
+        ),
+        source(
+            "wittgenstein",
+            "prompts/wittgenstein.md",
+            include_str!("../src/resources/agent/prompts/wittgenstein.md"),
+            OwnAndVerify,
+            WITTGENSTEIN,
+            System("wittgenstein"),
+        ),
+        source(
+            "omoikane",
+            "prompts/omoikane.md",
+            include_str!("../src/resources/agent/prompts/omoikane.md"),
+            OwnAndVerify,
+            OMOIKANE,
+            System("omoikane"),
+        ),
+        source(
+            "base",
+            "prompts.rs::PROJECT",
+            prompts::PROJECT,
+            Base,
+            BASE,
+            Within("god"),
+        ),
+        source(
+            "coordinator notice",
+            "prompts.rs::NOTICE",
+            prompts::NOTICE,
+            Coordinator,
+            NOTICE,
+            Within("god"),
+        ),
+        source(
+            "coordinator",
+            "prompts.rs::MAIN",
+            prompts::MAIN,
+            Coordinator,
+            COORDINATOR,
+            Within("god"),
+        ),
+        source(
+            "leaf subagent",
+            "prompts.rs::CHILD",
+            prompts::CHILD,
+            OwnAndVerify,
+            LEAF,
+            Within("zeus"),
+        ),
+        source(
+            "btw",
+            "prompts.rs::BTW",
+            prompts::BTW,
+            OwnAndVerify,
+            ADVISOR,
+            System("btw"),
+        ),
+        source(
+            "compaction",
+            "prompts.rs::COMPACTION",
+            prompts::COMPACTION,
+            OwnAndVerify,
+            COMPACTION,
+            System("compaction"),
+        ),
+        source(
+            "title",
+            "prompts.rs::TITLE",
+            prompts::TITLE,
+            OwnAndVerify,
+            TITLE,
+            System("title"),
+        ),
+        source(
+            "goal",
+            "prompts.rs::GOAL",
+            prompts::GOAL,
+            OwnAndVerify,
+            GOAL,
+            System("goal"),
+        ),
+        source(
+            "prediction",
+            "prompts.rs::PREDICTION",
+            prompts::PREDICTION,
+            OwnAndVerify,
+            PREDICTION,
+            System("prediction"),
+        ),
+        source(
+            "prompt",
+            "prompts.rs::PROMPT",
+            prompts::PROMPT,
+            OwnAndVerify,
+            PROMPT,
+            System("prompt"),
+        ),
+        source(
+            "decision",
+            "prompts.rs::DECISION",
+            prompts::DECISION,
+            OwnAndVerify,
+            JUDGMENT,
+            System("decision"),
+        ),
+        source(
+            "yolo-permission",
+            "prompts.rs::YOLO_PERMISSION",
+            prompts::YOLO_PERMISSION,
+            OwnAndVerify,
+            JUDGMENT,
+            System("yolo-permission"),
+        ),
+        source(
+            "yolo-guardrail",
+            "prompts.rs::YOLO_GUARDRAIL",
+            prompts::YOLO_GUARDRAIL,
+            OwnAndVerify,
+            JUDGMENT,
+            System("yolo-guardrail"),
+        ),
+        source(
+            "yolo-answer",
+            "prompts.rs::YOLO_ANSWER",
+            prompts::YOLO_ANSWER,
+            OwnAndVerify,
+            JUDGMENT,
+            System("yolo-answer"),
+        ),
+        source(
+            "summary",
+            "prompts.rs::SUMMARY",
+            prompts::SUMMARY,
+            OwnAndVerify,
+            SUMMARY,
+            System("summary"),
+        ),
+    ];
+    let mut inline = source(
+        "standalone inline",
+        "builtin.rs (standalone text)",
+        include_str!("../src/resources/agent/builtin.rs"),
+        OwnAndVerify,
+        STANDALONE,
+        Standalone,
+    );
+    inline.escaped = true;
+    sources.push(inline);
+    sources
+}
+
+#[test]
+fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
+    let service = Service::new(agent::builtin::catalog(&roots(), Scope::Bound).unwrap());
+    let standalone = agent::builtin::catalog(&roots(), Scope::Standalone).unwrap();
+    let system = |id: &str| {
+        service
+            .get(&id.into())
+            .unwrap()
+            .system
+            .as_ref()
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    };
+    let sources = sources();
+
+    let mut constants = include_str!("../src/resources/agent/prompts.rs")
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub const "))
+        .filter_map(|line| line.split_once(':').map(|(name, _)| name))
+        .collect::<Vec<_>>();
+    let mut listed = sources
+        .iter()
+        .filter_map(|source| source.path.strip_prefix("prompts.rs::"))
+        .collect::<Vec<_>>();
+    constants.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(
+        constants, listed,
+        "every prompts.rs constant must be listed"
+    );
+
+    let mut files = std::fs::read_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resources/agent/prompts"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+    .collect::<Vec<_>>();
+    let mut listed = sources
+        .iter()
+        .filter_map(|source| source.path.strip_prefix("prompts/"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    files.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(files, listed, "every role prompt file must be listed");
+
+    let builtin = include_str!("../src/resources/agent/builtin.rs");
+    assert_eq!(
+        builtin.matches("include_str!(\"prompts/").count(),
+        files.len()
+    );
+    assert_eq!(
+        builtin
+            .matches("This is a standalone text conversation")
+            .count(),
+        1
+    );
+
+    let mut registry = service
+        .list()
+        .iter()
+        .map(|agent| agent.id.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let mut covered = sources
+        .iter()
+        .filter_map(|source| match source.render {
+            Render::System(id) => Some(id.to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    registry.sort_unstable();
+    covered.sort_unstable();
+    assert_eq!(registry, covered, "every built-in agent must be covered");
+
+    let mut table = String::from(
+        "| prompt | source | raw copies | in rendered prompt | framing |\n|---|---|---|---|---|\n",
+    );
+    for source in &sources {
+        let separator = if source.escaped { "\\n" } else { "\n" };
+        let raw = source.raw.matches(LINE).count();
+        assert_eq!(raw, 1, "{}: raw copies", source.name);
+        if !source.escaped {
+            assert_eq!(
+                source.raw.lines().filter(|line| *line == LINE).count(),
+                1,
+                "{}: the line stands alone",
+                source.name
+            );
+        }
+        assert!(
+            source
+                .raw
+                .contains(&format!("{LINE}{separator}{}", source.sentence)),
+            "{}: framing sits next to the line in the raw source",
+            source.name
+        );
+        let adjacent = format!("{LINE}\n{}", source.sentence);
+        let rendered = match source.render {
+            Render::Within(id) => {
+                let text = system(id);
+                let body = source.raw.trim();
+                let start = text
+                    .find(body)
+                    .unwrap_or_else(|| panic!("{} is not part of {id}", source.name));
+                text[start..start + body.len()].to_owned()
+            }
+            Render::System(id) => system(id),
+            Render::Standalone => {
+                let rendered = standalone
+                    .iter()
+                    .filter(|agent| {
+                        sources.iter().any(|source| {
+                            matches!(source.render, Render::System(id) if agent.id == id.into())
+                                && source.path.starts_with("prompts/")
+                        })
+                    })
+                    .map(|agent| agent.system.as_ref().unwrap().to_utf8().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(rendered.len(), 8);
+                for text in &rendered {
+                    assert_eq!(text.matches(LINE).count(), 1);
+                    assert_eq!(text.matches(&adjacent).count(), 1);
+                }
+                rendered.join("\n")
+            }
+        };
+        assert!(rendered.contains(LINE), "{}: rendered line", source.name);
+        assert!(
+            rendered.contains(&adjacent),
+            "{}: rendered framing",
+            source.name
+        );
+        if source.framing != Framing::Base {
+            assert!(!source.sentence.contains(BASE), "{}", source.name);
+        }
+        table.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            source.name,
+            source.path,
+            raw,
+            if rendered.contains(&adjacent) {
+                "yes"
+            } else {
+                "no"
+            },
+            source.framing.label()
+        ));
+    }
+    println!("{table}");
+
+    for id in COORDINATORS.iter().chain(&LEAVES) {
+        let text = system(id);
+        assert_eq!(
+            text.matches(BASE).count(),
+            1,
+            "{id}: shared expectations once"
+        );
+        let copies = if COORDINATORS.contains(id) { 4 } else { 3 };
+        assert_eq!(text.matches(LINE).count(), copies, "{id}: copies in render");
+    }
+    for id in [
+        "btw",
+        "compaction",
+        "title",
+        "goal",
+        "prediction",
+        "prompt",
+        "decision",
+        "yolo-permission",
+        "yolo-guardrail",
+        "yolo-answer",
+        "summary",
+    ] {
+        assert_eq!(system(id).matches(LINE).count(), 1, "{id}");
+    }
+}
+
+#[test]
+fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
+    let service = Service::new(agent::builtin::catalog(&roots(), Scope::Bound).unwrap());
+    let system = |id: &str| {
+        service
+            .get(&id.into())
+            .unwrap()
+            .system
+            .as_ref()
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    };
+    let parallel = [
+        "launches every ready lane at once so independent lanes run in parallel",
+        "Serialize only real dependencies, overlapping writes and shared integration",
+    ];
+    let ownership = [
+        "Allow one writer per file, ref or build output",
+        "Respect enforced permissions, denies, ceilings, guardrails and hard reviews.",
+    ];
+    let mandatory = [
+        "Delegation is mandatory for executable work",
+        "Each lane delegates its genuinely independent subtasks",
+        "where its tools grant them",
+    ];
+    for id in COORDINATORS {
+        let text = system(id);
+        assert_eq!(text.matches(COORDINATOR).count(), 1, "{id}");
+        assert!(
+            !text.contains(LEAF) && !text.contains("You are a leaf"),
+            "{id}"
+        );
+        for rule in parallel.iter().chain(&ownership) {
+            assert_eq!(text.matches(rule).count(), 1, "{id}: {rule}");
+        }
+    }
+    for id in LEAVES.into_iter().chain(["btw"]) {
+        let text = system(id);
+        assert!(text.contains("never delegate"), "{id}");
+        for rule in mandatory {
+            assert!(!text.contains(rule), "{id}: {rule}");
+        }
+        assert!(!text.contains(COORDINATOR), "{id}");
+        if id != "btw" {
+            assert_eq!(text.matches(LEAF).count(), 1, "{id}");
+            for rule in parallel.iter().chain(&ownership) {
+                assert_eq!(text.matches(rule).count(), 1, "{id}: {rule}");
+            }
+        }
     }
 }

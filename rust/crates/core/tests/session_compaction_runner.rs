@@ -1145,6 +1145,41 @@ async fn compact_with(
 }
 
 #[tokio::test]
+async fn the_compaction_request_sends_the_summary_template_with_the_shared_line_once() {
+    use ycoding_core::session::compaction_summary::SUMMARY_TEMPLATE;
+    let store = support::store();
+    let (requests, _) = compact_with(
+        &store,
+        helper::Settings::default(),
+        vec![helper_reply(2), sse("Answer")],
+    )
+    .await;
+    let [helper, _step] = requests.as_slice() else {
+        panic!("expected a helper request and a step request")
+    };
+    let body: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(helper)).unwrap();
+    let system = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .map(|message| match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            parts => parts
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| part["text"].as_str().unwrap())
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(system, [SUMMARY_TEMPLATE]);
+    assert_eq!(SUMMARY_TEMPLATE.matches("Make no mistakes. :)").count(), 1);
+    assert_eq!(system.concat().matches("Make no mistakes. :)").count(), 1);
+}
+
+#[tokio::test]
 async fn a_pinned_compaction_model_runs_the_helper_on_that_model_and_leaves_the_step_model() {
     let store = support::store();
     let (requests, recorded) = compact_with(
