@@ -34,6 +34,21 @@ type Harness = {
   readonly flush: () => Promise<void>
   readonly runUntil: (predicate: () => boolean, attempts?: number) => Promise<void>
   readonly stop: () => Promise<void>
+  readonly probes: { readonly delays: () => number[]; readonly fireNext: () => Promise<number | undefined> }
+  readonly page: { readonly hide: () => void; readonly show: () => void; readonly online: () => void }
+}
+
+const probeDelays = new Set([2_000, 4_000, 8_000, 16_000, 32_000, 60_000])
+
+const noAgent = (atMs: number): RelayHandlerOutcome => ({
+  wire: (peer) => {
+    peer.control({ case: "notice", value: { kind: { case: "offline", value: { atMs: BigInt(atMs) } } } })
+    peer.close(1012, "EPOCH")
+  },
+})
+
+const flushUntilQuiet = async (test: Harness, turns = 6) => {
+  for (let turn = 0; turn < turns; turn += 1) { await test.flush(); await Bun.sleep(5) }
 }
 
 async function harness(options: {
@@ -63,8 +78,18 @@ async function harness(options: {
   })
   const timers: (() => void)[] = []
   const longTimers = new Set<ReturnType<typeof setTimeout>>()
+  const probes: { ms: number; callback: () => void }[] = []
+  const listeners = { visibilitychange: new Set<EventListener>(), online: new Set<EventListener>() }
+  const page = { hidden: false }
+  const listen = (type: string, listener: EventListenerOrEventListenerObject) => { if (typeof listener === "function") listeners[type as keyof typeof listeners]?.add(listener) }
+  const unlisten = (type: string, listener: EventListenerOrEventListenerObject) => { if (typeof listener === "function") listeners[type as keyof typeof listeners]?.delete(listener) }
   const schedule = (callback: () => void, ms = 0) => {
     if (ms >= 1_000) {
+      if (probeDelays.has(ms)) {
+        const entry = { ms, callback }
+        probes.push(entry)
+        return () => { const index = probes.indexOf(entry); if (index >= 0) probes.splice(index, 1) }
+      }
       if (!options.paceLongTimers || ms > 10_000) return () => {}
       const timer = setTimeout(() => { longTimers.delete(timer); callback() }, ms)
       longTimers.add(timer)
@@ -89,6 +114,8 @@ async function harness(options: {
       createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20, schedule, createSocket: relay.createSocket,
         ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }) }),
     schedule,
+    document: { get hidden() { return page.hidden }, addEventListener: listen, removeEventListener: unlisten },
+    window: { addEventListener: listen, removeEventListener: unlisten },
     batchMs: 20,
     now: options.now ?? (() => 1_000),
     ...(options.monotonicNow === undefined ? {} : { monotonicNow: options.monotonicNow }),
@@ -111,6 +138,20 @@ async function harness(options: {
       store.dispose()
       longTimers.forEach(clearTimeout)
       await relay.stop()
+    },
+    probes: {
+      delays: () => probes.map((entry) => entry.ms),
+      fireNext: async () => {
+        const next = probes.shift()
+        if (next === undefined) return undefined
+        next.callback()
+        return next.ms
+      },
+    },
+    page: {
+      hide: () => { page.hidden = true; listeners.visibilitychange.forEach((listener) => listener(new Event("visibilitychange"))) },
+      show: () => { page.hidden = false; listeners.visibilitychange.forEach((listener) => listener(new Event("visibilitychange"))) },
+      online: () => listeners.online.forEach((listener) => listener(new Event("online"))),
     },
   }
 }
@@ -1356,21 +1397,27 @@ describe("remote store integration", () => {
   })
 
   test("reports an authenticated device offline when its open relay rejects the session list as agent unavailable", async () => {
+    let agent: "gone" | "present" = "gone"
     const test = await harness({
-      handler: (request) =>
-        request.operation === "session.list"
-          ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
-          : "default",
+      handler: () => agent === "gone" ? noAgent(5_000) : "default",
     })
     try {
       await test.store.load()
       await test.runUntil(() => test.store.state().connection.kind === "offline")
+      await flushUntilQuiet(test)
 
       expect(test.store.state().connection).toEqual({ kind: "offline", deviceName: "dev_1" })
       expect(test.store.state().owner?.id).toBe("user_1")
       expect(test.store.state().devices.map((device) => device.id)).toEqual(["dev_1"])
-      expect(test.store.state().transport.kind).toBe("open")
+      expect(test.store.state().transport.kind).toBe("idle")
       expect(test.store.state().sessions).toEqual([])
+      expect(test.relay.connections).toBe(1)
+
+      agent = "present"
+      await test.store.load()
+      await test.runUntil(() => test.store.state().connection.kind === "connected" && test.store.state().sessions.length === 2)
+      expect(test.relay.connections).toBe(2)
+      expect(test.probes.delays()).toEqual([])
     } finally {
       await test.stop()
     }
@@ -1399,37 +1446,38 @@ describe("remote store integration", () => {
   })
 
   test("a read that finds no agent shows the machine offline silently; each relay-confirmed outage alerts once", async () => {
-    let agent = "present"
-    const test = await harness({ handler: () =>
-      agent === "gone" ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" } : "default" })
+    let agent: "present" | "gone" = "present"
+    let at = 6_000
+    const test = await harness({ handler: () => agent === "gone" ? noAgent(at) : "default" })
     const notices = () => test.store.state().notifications.filter((entry) => entry.category === "machine-offline")
     try {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.length === 2)
-      agent = "gone"
-      test.relay.pushSessions([])
-      await test.runUntil(() => test.store.state().connection.kind === "offline")
       expect(notices()).toEqual([])
-      test.relay.pushNotices({ type: "notice.offline", at: 5_000 })
-      await test.runUntil(() => notices().length === 1)
-      expect(notices()).toMatchObject([{ id: "offline_dev_1_5000", at: 5_000, synced: false, live: true }])
-      test.relay.pushNotices({ type: "notice.offline", at: 5_000 })
-      test.relay.pushSessions([])
-      await test.runUntil(() => test.store.state().sessionListStatus === "error")
-      expect(notices().map((entry) => entry.id)).toEqual(["offline_dev_1_5000"])
-      test.relay.dropConnections(1012, "Relay restarted")
-      await test.runUntil(() => test.relay.connections >= 2 && test.store.state().connection.kind === "offline")
-      expect(notices().map((entry) => entry.id)).toEqual(["offline_dev_1_5000"])
-      agent = "present"
-      test.relay.pushSessions([])
-      await test.runUntil(() => test.store.state().connection.kind === "connected")
       agent = "gone"
       test.relay.pushSessions([])
       await test.runUntil(() => test.store.state().connection.kind === "offline")
-      expect(notices()).toHaveLength(1)
-      test.relay.pushNotices({ type: "notice.offline", at: 9_000 })
+      await test.runUntil(() => notices().length === 1)
+      expect(notices()).toMatchObject([{ id: "offline_dev_1_6000", at: 6_000, synced: false, live: true }])
+
+      at = 6_500
+      await test.probes.fireNext()
+      await test.runUntil(() => test.relay.connections === 2)
+      await flushUntilQuiet(test)
+      expect(test.store.state().connection.kind).toBe("offline")
+      expect(notices().map((entry) => entry.id)).toEqual(["offline_dev_1_6000"])
+
+      agent = "present"
+      await test.probes.fireNext()
+      await test.runUntil(() => test.store.state().connection.kind === "connected")
+      expect(notices().map((entry) => entry.id)).toEqual(["offline_dev_1_6000"])
+
+      agent = "gone"
+      at = 9_000
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().connection.kind === "offline")
       await test.runUntil(() => notices().length === 2)
-      expect(notices().map((entry) => entry.id)).toEqual(["offline_dev_1_9000", "offline_dev_1_5000"])
+      expect(notices().map((entry) => entry.id)).toEqual(["offline_dev_1_9000", "offline_dev_1_6000"])
     } finally { await test.stop() }
   })
 
@@ -1457,39 +1505,60 @@ describe("remote store integration", () => {
   })
 
   test("restores an offline device after a later advertised session list succeeds", async () => {
-    let lists = 0
+    let agent: "gone" | "present" = "gone"
     const test = await harness({
-      handler: (request) => {
-        if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
-        lists += 1
-        return lists === 1
-          ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
-          : "default"
-      },
+      handler: () => agent === "gone" ? noAgent(5_000) : "default",
     })
     try {
       await test.store.load()
       await test.runUntil(() => test.store.state().connection.kind === "offline")
+      expect(test.probes.delays()).toEqual([2_000])
 
-      test.relay.pushSessions(["ses_a", "ses_b"])
+      agent = "present"
+      await test.probes.fireNext()
       await test.runUntil(() => test.store.state().sessions.length === 2)
 
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
       expect(test.store.state().owner?.id).toBe("user_1")
+      expect(test.probes.delays()).toEqual([])
     } finally {
       await test.stop()
     }
   })
 
   test("reports the device offline when its relay has no local agent for any request", async () => {
-    const test = await harness({ handler: () => ({ ok: false, code: "agent_unavailable", message: "No local agent is connected" }) })
+    let clock = 5_000
+    const test = await harness({ handler: () => noAgent(clock += 1_000) })
     try {
       await test.store.load()
-      await test.runUntil(() => test.store.state().sessionListStatus === "error")
+      await test.runUntil(() => test.store.state().connection.kind === "offline")
+      await flushUntilQuiet(test)
 
       expect(test.store.state().connection).toEqual({ kind: "offline", deviceName: "dev_1" })
-      expect(test.store.state().transport.kind).toBe("open")
+      expect(test.store.state().transport.kind).toBe("idle")
       expect(test.store.state().sessions).toEqual([])
+      expect(test.relay.connections).toBe(1)
+      expect(test.probes.delays()).toEqual([2_000])
+
+      const fired: number[] = []
+      for (let attempt = 0; attempt < 7; attempt += 1) {
+        const before = test.relay.connections
+        fired.push((await test.probes.fireNext())!)
+        await test.runUntil(() => test.relay.connections === before + 1 && test.store.state().transport.kind === "idle")
+        await flushUntilQuiet(test, 3)
+        expect(test.store.state().connection.kind).toBe("offline")
+      }
+      expect(fired).toEqual([2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000])
+      expect(test.probes.delays()).toEqual([60_000])
+      expect(test.relay.connections).toBe(8)
+      expect(test.store.state().notifications.filter((entry) => entry.category === "machine-offline").map((entry) => entry.id)).toEqual(["offline_dev_1_6000"])
+
+      const attempts = test.relay.connections
+      test.page.online()
+      await test.runUntil(() => test.relay.connections === attempts + 1)
+      await flushUntilQuiet(test, 3)
+      expect(test.relay.connections).toBe(attempts + 1)
+      expect(test.store.state().connection.kind).toBe("offline")
     } finally {
       await test.stop()
     }
@@ -1528,22 +1597,22 @@ describe("remote store integration", () => {
   })
 
   test("keeps the last session list when a connected device's agent becomes unavailable", async () => {
-    let lists = 0
+    let agent: "present" | "gone" = "present"
     const test = await harness({
-      handler: (request) => {
-        if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
-        lists += 1
-        return lists === 1 ? "default" : { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
-      },
+      handler: () => agent === "gone" ? noAgent(5_000) : "default",
     })
     try {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.length === 2)
 
+      agent = "gone"
       test.relay.pushSessions(["ses_a", "ses_b"])
       await test.runUntil(() => test.store.state().connection.kind === "offline")
+      await flushUntilQuiet(test)
 
       expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_a", "ses_b"])
+      expect(test.store.state().transport.kind).toBe("idle")
+      expect(test.relay.connections).toBe(1)
     } finally {
       await test.stop()
     }
@@ -1621,9 +1690,7 @@ describe("remote store integration", () => {
       handler: async (request) => {
         if (request.operation === "session.list" && request.input?.workspace !== undefined) {
           lists += 1
-          return lists === 1
-            ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
-            : "default"
+          return lists === 1 ? noAgent(5_000) : "default"
         }
         return "default" as const
       },
@@ -1631,11 +1698,56 @@ describe("remote store integration", () => {
     try {
       await test.store.load()
       await test.runUntil(() => lists === 1 && test.store.state().connection.kind === "offline")
+      expect(test.probes.delays()).toEqual([2_000])
       test.store.connect("dev_2")
       await test.runUntil(() => test.store.state().activeDeviceID === "dev_2" && test.store.state().sessions.length === 2)
 
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_2" })
       expect(test.store.state().owner?.id).toBe("user_1")
+      expect(test.probes.delays()).toEqual([])
+      test.page.show()
+      test.page.online()
+      await flushUntilQuiet(test, 3)
+      expect(test.relay.connections).toBe(2)
+    } finally {
+      await test.stop()
+    }
+  })
+
+  test("a short agent restart shows offline, then recovers on a visibility return and on the next probe", async () => {
+    let agent: "present" | "gone" = "present"
+    let clock = 5_000
+    const test = await harness({ handler: () => agent === "gone" ? noAgent(clock += 1_000) : "default" })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2)
+
+      agent = "gone"
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().connection.kind === "offline")
+      test.page.hide()
+      test.page.show()
+      await test.runUntil(() => test.relay.connections === 2)
+      await test.runUntil(() => test.store.state().transport.kind === "idle")
+      expect(test.store.state().connection.kind).toBe("offline")
+      expect(test.probes.delays()).toEqual([4_000])
+
+      agent = "present"
+      test.page.hide()
+      expect(test.relay.connections).toBe(2)
+      test.page.show()
+      await test.runUntil(() => test.store.state().connection.kind === "connected")
+      expect(test.relay.connections).toBe(3)
+      expect(test.probes.delays()).toEqual([])
+
+      agent = "gone"
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().connection.kind === "offline")
+      expect(test.probes.delays()).toEqual([2_000])
+      agent = "present"
+      await test.probes.fireNext()
+      await test.runUntil(() => test.store.state().connection.kind === "connected")
+      expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_a", "ses_b"])
     } finally {
       await test.stop()
     }

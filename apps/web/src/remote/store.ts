@@ -271,6 +271,9 @@ export type RemoteStoreOptions = {
   readonly fetch?: (input: string, init?: RequestInit) => Promise<Response>
   readonly createTransport: (deviceID: string, handlers: RemoteTransportHandlers, fence: RemoteTransportFence) => RemoteTransport
   readonly schedule?: (callback: () => void, ms: number) => () => void
+  /** Wake-up sources for an offline machine; default to the browser's document and window. */
+  readonly document?: Pick<Document, "hidden" | "addEventListener" | "removeEventListener">
+  readonly window?: Pick<Window, "addEventListener" | "removeEventListener">
   readonly now?: () => number
   readonly monotonicNow?: () => number
   /** Holds the remembered machine; defaults to browser storage. */
@@ -442,6 +445,9 @@ function isEphemeralEvent(payload: unknown): boolean {
   return typeof payload === "object" && payload !== null && !("durable" in payload)
 }
 
+const offlineProbeMs = 2_000
+const offlineProbeCapMs = 60_000
+
 export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const schedule = options.schedule ?? ((callback, ms) => {
     const handle = setTimeout(callback, ms)
@@ -599,6 +605,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let lastStatusKind: RemoteTransportStatus["kind"] = "idle"
   let connectionOpened = false
   let offlineDeviceID: string | undefined
+  let offlineEpisode: { readonly deviceID: string; readonly at: number; attempts: number } | undefined
+  let cancelOfflineProbe: (() => void) | undefined
+  let stopOfflineWakeups: (() => void) | undefined
   const subscriptions = new Set<{ readonly unsubscribe: () => void }>()
 
   const setState = (patch: Partial<RemoteStoreState>) => {
@@ -894,10 +903,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     if (frame.type === "notice.offline") {
-      if (container.state.activeDeviceID === undefined) return
-      offlineDeviceID = container.state.activeDeviceID
-      delivery.offline(container.state.activeDeviceID, frame.at)
+      const deviceID = container.state.activeDeviceID
+      if (deviceID === undefined) return
+      const episode = offlineEpisode?.deviceID === deviceID ? offlineEpisode : { deviceID, at: frame.at, attempts: 0 }
+      offlineEpisode = episode
+      holdMachineOffline(deviceID, deviceName(deviceID), true)
+      delivery.offline(deviceID, episode.at)
       setState({ notifications: delivery.entries() })
+      watchOfflineWakeups()
+      scheduleOfflineProbe()
       return
     }
     if (frame.type === "notice.present") return
@@ -1558,7 +1572,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       void api.load()
       return
     }
-    setState({ transport: status, connection: connectionFor(status, container.state.activeDeviceID), notifications: delivery.entries(),
+    setState({ transport: status, connection: offlineEpisode !== undefined && status.kind !== "closed" ? container.state.connection : connectionFor(status, container.state.activeDeviceID), notifications: delivery.entries(),
       ...(status.kind === "closed" ? { lastRelayDrop: { code: status.code, reason: status.reason } } : {}) })
     syncInteraction()
     if (reopened) latencyUnsupported = false
@@ -3000,7 +3014,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     clearPendingLatency()
     latency.clear()
     goalsInFlight.clear()
-    if (!retainMachineOffline) offlineDeviceID = undefined
+    if (!retainMachineOffline) {
+      offlineDeviceID = undefined
+      endOfflineEpisode()
+    }
     clearImageSources()
     cancelFamilyRefresh?.()
     cancelFamilyRefresh = undefined
@@ -3061,6 +3078,96 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       connection: container.state.owner === undefined ? { kind: "signed-out" } : deviceConnection(container.state.devices.length),
     })
     endAlerts(retainMachineOffline)
+  }
+
+  /**
+   * The machine's last Session list stays readable while its agent is gone. The
+   * disconnect clears the list, so the selected device's last list is restored
+   * read-only.
+   */
+  const holdMachineOffline = (deviceID: string, name: string, retainMachineOffline: boolean) => {
+    const sessions = container.state.sessions
+    const sessionGroups = container.state.sessionGroups
+    const selectedWorkspaceID = container.state.selectedWorkspaceID
+    const drafts = container.state.drafts
+    const creation = container.state.sessionCreation
+    disconnectDevice(retainMachineOffline)
+    offlineDeviceID = deviceID
+    setState({
+      activeDeviceID: deviceID,
+      sessions,
+      sessionGroups,
+      selectedWorkspaceID,
+      sessionListStatus: "ready",
+      sessionPageLoading: false,
+      sessionPaginationLoading: false,
+      sessionHasNext: false,
+      sessionHasPrevious: false,
+      drafts,
+      sessionCreation: creation?.status === "creating"
+        ? { ...creation, status: "unknown", message: "The machine went offline before creation settled. Check or retry this session explicitly." }
+        : creation,
+      connection: { kind: "offline", deviceName: name },
+      transport: { kind: "idle" },
+      notifications: delivery.entries(),
+    })
+  }
+
+  const endOfflineEpisode = () => {
+    cancelOfflineProbe?.()
+    cancelOfflineProbe = undefined
+    stopOfflineWakeups?.()
+    stopOfflineWakeups = undefined
+    offlineEpisode = undefined
+  }
+
+  const wakeOfflineMachine = () => {
+    const episode = offlineEpisode
+    if (episode === undefined || transport !== undefined) return
+    cancelOfflineProbe?.()
+    cancelOfflineProbe = undefined
+    episode.attempts += 1
+    const retained = {
+      sessions: container.state.sessions,
+      sessionGroups: container.state.sessionGroups,
+      selectedWorkspaceID: container.state.selectedWorkspaceID,
+      sessionListStatus: container.state.sessionListStatus,
+    }
+    api.connect(episode.deviceID)
+    setState(retained)
+  }
+
+  const scheduleOfflineProbe = () => {
+    cancelOfflineProbe?.()
+    cancelOfflineProbe = undefined
+    const episode = offlineEpisode
+    if (episode === undefined) return
+    cancelOfflineProbe = schedule(() => {
+      cancelOfflineProbe = undefined
+      wakeOfflineMachine()
+    }, Math.min(offlineProbeMs * 2 ** episode.attempts, offlineProbeCapMs))
+  }
+
+  const watchOfflineWakeups = () => {
+    if (stopOfflineWakeups !== undefined) return
+    const page = options.document ?? (typeof document === "undefined" ? undefined : document)
+    const network = options.window ?? (typeof window === "undefined" ? undefined : window)
+    const visible = () => { if (!page?.hidden) wakeOfflineMachine() }
+    page?.addEventListener("visibilitychange", visible)
+    network?.addEventListener("online", wakeOfflineMachine)
+    stopOfflineWakeups = () => {
+      page?.removeEventListener("visibilitychange", visible)
+      network?.removeEventListener("online", wakeOfflineMachine)
+    }
+  }
+
+  /** The relay accepts a connection before it knows whether an agent is attached, so only an answered read proves the machine is back. */
+  const confirmMachineOnline = () => {
+    const episode = offlineEpisode
+    if (episode === undefined || episode.deviceID !== container.state.activeDeviceID) return
+    endOfflineEpisode()
+    offlineDeviceID = undefined
+    setState({ connection: { kind: "connected", deviceName: deviceName(episode.deviceID) } })
   }
 
   const api: RemoteStore = {
@@ -3237,33 +3344,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const selected = devices.find((device) => device.id === container.state.activeDeviceID)
       if (selected?.status === "active" && !selected.online) {
         const alreadyOffline = offlineDeviceID === selected.id || container.state.connection.kind === "offline"
-        // The disconnect clears the list, so the selected device's last list is restored read-only.
-        const sessions = container.state.sessions
-        const sessionGroups = container.state.sessionGroups
-        const selectedWorkspaceID = container.state.selectedWorkspaceID
-        const drafts = container.state.drafts
-        const creation = container.state.sessionCreation
         setState({ owner: { id: me.value.user.id, expiresAt: me.value.session.expiresAt }, devices })
-        disconnectDevice(alreadyOffline)
-        offlineDeviceID = selected.id
-        setState({
-          activeDeviceID: selected.id,
-          sessions,
-          sessionGroups,
-          selectedWorkspaceID,
-          sessionListStatus: "ready",
-          sessionPageLoading: false,
-          sessionPaginationLoading: false,
-          sessionHasNext: false,
-          sessionHasPrevious: false,
-          drafts,
-          sessionCreation: creation?.status === "creating"
-            ? { ...creation, status: "unknown", message: "The machine went offline before creation settled. Check or retry this session explicitly." }
-            : creation,
-          connection: { kind: "offline", deviceName: displayDeviceName(selected) },
-          transport: { kind: "idle" },
-          notifications: delivery.entries(),
-        })
+        holdMachineOffline(selected.id, displayDeviceName(selected), alreadyOffline)
         return
       }
       const activeDevices = devices.filter((device) => device.status === "active" && device.online)
@@ -3283,6 +3365,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             : deviceConnection(devices.filter((device) => device.status === "active").length),
       })
       if (adopted !== undefined) api.connect(adopted.id)
+      else if (stillPresent && offlineEpisode?.deviceID === selected?.id) wakeOfflineMachine()
       else if (!stillPresent && container.state.activeDeviceID !== undefined) api.disconnect()
     },
     logout: async () => {
@@ -3347,7 +3430,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         latencyUpload = undefined
         latencyUnsupported = false
       }
-      if (switching) offlineDeviceID = undefined
+      if (switching) {
+        offlineDeviceID = undefined
+        endOfflineEpisode()
+      }
       clearImageSources()
       cancelFamilyRefresh?.()
       cancelFamilyRefresh = undefined
@@ -3389,9 +3475,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         sessionListStatus: "idle", sessionListNotice: undefined, sessionRowsStale: false, sessionPageLoading: false, sessionPaginationLoading: false, sessionHasNext: false, sessionHasPrevious: false,
         sessionCreation: creation?.status === "creating" ? { ...creation, status: "unknown", message: "The connection changed before creation settled. Check or retry this session explicitly." } : creation,
       })
-      endAlerts(false, switching)
+      endAlerts(offlineEpisode?.deviceID === deviceID, switching)
       const created = options.createTransport(deviceID, {
         onRequestTiming: (sample) => {
+          if (isCurrentConnection(created) && sample.outcome === "ok" && !sample.operation.startsWith("notice.") && !sample.operation.startsWith("telemetry.")) confirmMachineOnline()
           if (isCurrentConnection(created) && sample.operation !== "telemetry.consent.get" && sample.operation !== "telemetry.consent.set" &&
             sample.operation !== "telemetry.append" && sample.operation !== "telemetry.list") latency.recordRequest(sample)
         },
@@ -4251,6 +4338,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({ view: { ...view, autonomy } })
     },
     dispose: () => {
+      endOfflineEpisode()
       interactionWatching = false
       syncInteraction()
       cancelSessionsFrameWindow?.()

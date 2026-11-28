@@ -614,6 +614,16 @@ export function createRelay(deps: RelayDeps) {
     }
     const current = agent
     if (!current || current.connection.state !== "established") {
+      queued(peer, {
+        case: "control",
+        value: create(ControlSchema, {
+          kind: {
+            case: "notice",
+            value: create(NoticeSchema, { kind: { case: "offline", value: { atMs: BigInt(deps.now()) } } }),
+          },
+        }),
+      })
+      flush(peer)
       drop(peer, 1012, "EPOCH")
       return
     }
