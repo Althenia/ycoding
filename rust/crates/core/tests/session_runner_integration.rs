@@ -44,6 +44,7 @@ mod coordination_model;
 #[path = "policy_fixture.rs"]
 mod delegation_policy_fixture;
 
+#[allow(dead_code)]
 #[path = "filesystem_fixture.rs"]
 mod delegation_filesystem_fixture;
 
