@@ -43,6 +43,7 @@ Every action accepts an optional `scope` of `repository` (default) or `knowledge
 | `restore`   | `trashID`, required `expectedDigest`                                                        | Restored `id`, `digest`, and warnings.                                                                                         |
 | `purge`     | `trashID`, required `expectedDigest`                                                        | `trashID`, `purged`, and warnings.                                                                                             |
 | `vacuum`    | Optional `dryRun` (default `true`) and `expectedDigest` (required when `dryRun` is `false`) | `dryRun`, inventory `digest`, `removed` collection-relative paths, and warnings.                                               |
+| `model-install` | `authorized`, which must be `true`                                                       | `installed`, the embedding `model` id, its pinned `revision`, and the `directory` that holds the verified files.               |
 
 Every `digest` is a SHA-256 hash. For concepts and trash entries it hashes the exact content bytes; for `graph` it hashes the exported HTML; for `vacuum` it is a plan digest over the planned removals, live concepts, and trash inventory. `delete`, `restore`, `purge`, `supersede`, `retire`, and applied `vacuum` require the current digest and change nothing when it is missing, malformed, or stale. In `write`, `expectedDigest` stays optional: omit it to create, supply the current digest to replace, and an exact retry of identical bytes succeeds. A `trashID` is `trash_` followed by 64 lowercase hexadecimal characters.
 
@@ -57,6 +58,24 @@ Search runs locally and returns ranked results from the selected collection. [`c
 - **Order:** exact tiers first, then higher BM25 scores; ties sort by ascending concept ID. Search returns the top `limit` results without a score floor. Scores depend on the collection's contents and are comparable only within one result.
 - **Snippet:** at most 320 UTF-16 code units from the body, positioned at the first matching token's original text and never splitting a surrogate pair. It is not guaranteed to end on a whole-character (grapheme) boundary.
 
+
+## Embedding model installation
+
+Semantic recall needs one embedding model on disk, and recall never downloads it. The `model-install` action fetches it once, on explicit request:
+
+```json
+{ "action": "model-install", "authorized": true }
+```
+
+`authorized` must be the boolean `true`. A missing, `false`, or non-boolean value is refused before any network request, and so is any other field except `scope`, which has no effect on this action. The refusal says that explicit model download authorization is required.
+
+The action downloads the pinned revision of `BAAI/bge-small-en-v1.5` (ONNX weights, tokenizer, and configuration, about 133 MB in five files) from Hugging Face into `models/bge-small-en-v1.5/<revision>` under the YCoding data directory. Each file streams to a temporary `.part` file and is renamed into place only when its size and SHA-256 hash equal the values pinned in the runtime. Once every file is verified, a `.verified` marker records the revision. A file that exceeds its pinned size, ends at a different size, or hashes differently is deleted and the action fails, so no unverified file is ever installed under its final name.
+
+The action is idempotent. When the directory already holds the marker and every file still verifies, it returns the directory without any network request. After an interrupted or failed run, a repeat call skips the files that already verify and fetches the rest. A successful install also clears a previous model-load failure, so recall can load the model without restarting the Session.
+
+The result has `installed: true`, the model id `BAAI/bge-small-en-v1.5`, the pinned `revision`, and the absolute `directory`. Failures return a tool error: `Semantic recall is not configured.` when the runtime has no embedding model, or `Embedding model install failed:` followed by the cause for a network or HTTP error, a file-system error, an oversized file, or an integrity mismatch. The action does not touch any concept, so it records no `memory.changed` cue.
+
+Recall loads the installed model offline. Without it, search and skill selection use lexical ranking alone.
 
 ## Concept templates
 
@@ -249,7 +268,7 @@ The whole tool uses the `memory` visibility policy. These actions require `memor
 - `trash`; and
 - `vacuum` with `dryRun` omitted or `true`.
 
-These require `memory_write`: `write`, `supersede`, `retire`, `graph`, `delete`, `restore`, `purge`, and `vacuum` with `dryRun: false`. Repository graph export also requires read authority for the shared-knowledge root.
+These require `memory_write`: `write`, `supersede`, `retire`, `graph`, `delete`, `restore`, `purge`, `model-install`, and `vacuum` with `dryRun: false`. Repository graph export also requires read authority for the shared-knowledge root.
 
 Every `memory_write` action also acquires a `file_mutation` Session guardrail reservation on the collection root, released when the action settles. Its metadata carries the `memoryAction`, an `operation` of `remove` for `delete`, `purge`, and applied `vacuum`, or `write` for the other mutations, and a digest of the exact input, so a granted review does not cover a changed operation. `purge` and applied `vacuum` have no separate built-in confirmation flag; the applicable permission and guardrail approvals still apply, and an approval covers only the exact reviewed destructive scope. Reads, `trash`, and the vacuum preview take no guardrail reservation. A collection root outside the YCoding data directories, such as one under a configured `path`, can fall under ordinary outside-repository guardrail review.
 
