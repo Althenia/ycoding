@@ -478,7 +478,7 @@ fn strip_origin(path: &Path) {
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
     assert_eq!(current.version, 6);
-    assert_eq!(current.tables().len(), 55);
+    assert_eq!(current.tables().len(), 57);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -1608,7 +1608,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 55);
+    assert_eq!(names.len(), 57);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);
