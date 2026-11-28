@@ -1066,7 +1066,7 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessionStatus !== undefined)
       await test.store.selectSession("ses_a")
       test.relay.pushEvent("ses_a", { type: "session.execution.started", durable: { aggregateID: "ses_a", seq: 2, version: 1 }, data: { sessionID: "ses_a" } })
-      await test.flush()
+      await test.runUntil(() => test.store.state().view?.watermark === 2)
       expect(test.store.state().view).toMatchObject({ status: "running", executionStarted: 1_000 })
       running = []
       watermark = 3
@@ -1078,7 +1078,7 @@ describe("remote store integration", () => {
       expect(test.store.state().view?.executionStarted).toBeUndefined()
       expect(sessionExecutionLabel(test.store.state().view!, now)).toBe("ready")
       test.relay.pushEvent("ses_a", { type: "session.execution.started", durable: { aggregateID: "ses_a", seq: 4, version: 1 }, data: { sessionID: "ses_a" } })
-      await test.flush()
+      await test.runUntil(() => test.store.state().view?.watermark === 4)
       expect(test.store.state().view?.executionStarted).toBe(11_000)
       expect(sessionExecutionLabel(test.store.state().view!, 12_000)).toBe("cooking · 1.0s")
     } finally { await test.stop() }
