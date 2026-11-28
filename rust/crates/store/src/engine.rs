@@ -165,24 +165,32 @@ impl Observers {
         if changed.is_empty() {
             return;
         }
-        self.1
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|observer| {
-                catch_unwind(AssertUnwindSafe(|| observer(changed))).unwrap_or(false)
-            });
+        let mut observers = {
+            let mut registered = self.1.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registered)
+        };
+        observers.retain(|observer| {
+            catch_unwind(AssertUnwindSafe(|| observer(changed))).unwrap_or(false)
+        });
+        let mut registered = self.1.lock().unwrap_or_else(|error| error.into_inner());
+        observers.append(&mut registered);
+        *registered = observers;
     }
 
     fn notify(&self, events: &[Event]) {
         if events.is_empty() {
             return;
         }
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|observer| {
-                catch_unwind(AssertUnwindSafe(|| observer(events))).unwrap_or(false)
-            });
+        let mut observers = {
+            let mut registered = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registered)
+        };
+        observers.retain(|observer| {
+            catch_unwind(AssertUnwindSafe(|| observer(events))).unwrap_or(false)
+        });
+        let mut registered = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        observers.append(&mut registered);
+        *registered = observers;
     }
 }
 

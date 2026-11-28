@@ -70,6 +70,10 @@ impl Ledger {
             .is_some_and(|(_, value)| now_ms.saturating_sub(value.1) >= timeout_ms)
     }
 
+    pub fn oldest_handoff(&self) -> Option<u64> {
+        self.handed.first_key_value().map(|(_, value)| value.1)
+    }
+
     pub fn receipt(&mut self, through: u64) -> Result<u64, LedgerError> {
         if through == self.consumed {
             return Ok(0);

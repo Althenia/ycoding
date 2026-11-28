@@ -439,20 +439,30 @@ impl Host {
             .take();
         drop(access_listener);
         drop(event_listener);
-        let connections = {
+        let (connections, listeners) = {
             let mut state = self
                 .0
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            if state.closed {
+                return;
+            }
             state.closed = true;
-            std::mem::take(&mut state.connections)
+            state.previous = Configuration::Disabled;
+            (
+                std::mem::take(&mut state.connections),
+                state.listeners.values().cloned().collect::<Vec<_>>(),
+            )
         };
         for connection in connections
             .into_iter()
             .filter_map(|connection| connection.upgrade())
         {
             Connection(connection).retire();
+        }
+        for listener in listeners {
+            listener();
         }
     }
 }
@@ -1453,8 +1463,13 @@ impl Channel {
                 return Err(error);
             }
         };
-        for root in roots.iter().filter(|root| !root.waiting.is_empty()) {
-            notify(&root.session.id);
+        for root in roots
+            .iter()
+            .filter(|root| root.snapshot_error || !root.waiting.is_empty())
+        {
+            if self.validate(Some(&root.session.id)).is_ok() {
+                notify(&root.session.id);
+            }
         }
         if self.validate(None).is_err() {
             stop.stop();

@@ -947,6 +947,91 @@ fn pair() -> (Binding, Binding) {
     pair_with(Budgets::default())
 }
 
+#[test]
+fn next_deadline_fires_at_handshake_timeout() {
+    let mut client = Binding::new(
+        config(v5::PeerRole::LocalClient, v5::PeerRole::Server),
+        OPERATIONS.clone(),
+        0,
+    )
+    .unwrap();
+    client.start(0).unwrap();
+    let deadline = client.machine.next_deadline().unwrap();
+    assert_eq!(deadline, ycoding_protocol::limits::HANDSHAKE_TIMEOUT_MS);
+    assert!(client.machine.advance(deadline - 1).is_empty());
+    assert!(
+        client
+            .machine
+            .advance(deadline)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+    assert_eq!(client.machine.next_deadline(), None);
+}
+
+#[test]
+fn next_deadline_fires_at_idle_heartbeat() {
+    let (_, mut server) = pair();
+    let deadline = server.machine.next_deadline().unwrap();
+    assert_eq!(deadline, 20_001);
+    assert!(server.machine.advance(deadline - 1).is_empty());
+    assert!(server.machine.advance(deadline).is_empty());
+    assert!(
+        server
+            .machine
+            .next_deadline()
+            .is_none_or(|next| next > deadline)
+    );
+    let prepared = server.machine.prepare_handoff(deadline).unwrap();
+    assert!(matches!(
+        prepared.frame().body,
+        Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Ping(_))
+        }))
+    ));
+}
+
+#[test]
+fn next_deadline_tracks_uncredited_delivery() {
+    let (mut client, _) = pair();
+    stop(&mut client, 4);
+    send(client.poll(4));
+    let heartbeat = client.machine.next_deadline().unwrap();
+    let ping = client.machine.prepare_handoff(heartbeat).unwrap();
+    let bytes = ping.frame().encoded_len() as u64;
+    client.machine.handoff(ping, bytes, heartbeat).unwrap();
+    assert_eq!(client.machine.next_deadline(), Some(30_004));
+    assert!(client.machine.advance(30_003).is_empty());
+    assert!(
+        client
+            .machine
+            .advance(30_004)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+}
+
+#[test]
+fn next_deadline_tracks_event_coalescing() {
+    let (_, mut server) = subscribed_pair(Budgets::default());
+    push_individual_event(
+        &mut server,
+        batch("background").events.remove(0),
+        event_metadata("sub", "session", "source", v5::PriorityMode::Background),
+        4,
+    )
+    .unwrap();
+    assert_eq!(server.machine.next_deadline(), Some(754));
+    push_individual_event(
+        &mut server,
+        batch("interactive").events.remove(0),
+        event_metadata("sub", "session", "source", v5::PriorityMode::Interactive),
+        5,
+    )
+    .unwrap();
+    assert_eq!(server.machine.next_deadline(), Some(45));
+}
+
 fn pair_with(budgets: Budgets) -> (Binding, Binding) {
     let mut client = Binding::new(
         config(v5::PeerRole::LocalClient, v5::PeerRole::Server),
@@ -2423,10 +2508,12 @@ fn reviewed_consumption_credit_obeys_byte_threshold_or_exact_delay() {
         receiver.receive(frame, bytes, 4);
         receiver.consume(v5::LedgerClass::Normal, 1, 4).unwrap();
         assert!(receiver.poll(4).is_empty());
+        assert_eq!(receiver.machine.next_deadline(), Some(29));
         if threshold {
             let frame = request(2);
             receiver.receive(frame, bytes, 4);
             receiver.consume(v5::LedgerClass::Normal, 2, 4).unwrap();
+            assert_eq!(receiver.machine.next_deadline(), Some(4));
         } else {
             assert!(receiver.poll(28).is_empty());
         }

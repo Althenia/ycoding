@@ -3093,12 +3093,12 @@ impl Local {
                 Ok::<_, AttemptError>(ycoding_ai::Error::transport(format!("Provider stream stalled: no events for {} seconds", stall.seconds), "read"))
             };
             let mut stream = match &stall {
-                Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || Ok(false)).await? { Some(result) => result.map_err(AttemptError::opening)?, None => return Err(AttemptError::opening(provider_stalled().await?)) },
+                Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || Ok(false), None).await? { Some(result) => result.map_err(AttemptError::opening)?, None => return Err(AttemptError::opening(provider_stalled().await?)) },
                 None => opening.await.map_err(AttemptError::opening)?,
             };
             loop {
                 let event = match &stall {
-                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || Ok(false)).await? { Some(result) => result, None => Err(provider_stalled().await?) },
+                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || Ok(false), None).await? { Some(result) => result, None => Err(provider_stalled().await?) },
                     None => stream.next().await,
                 };
                 let reported = match &event {
@@ -3301,8 +3301,9 @@ impl Local {
                             );
                         let result = match &stall {
                             Some(stall) => {
+                                let wake = waits.as_ref().map(|waits| waits.lock().unwrap_or_else(|error| error.into_inner()).wake.clone());
                                 let result = tokio::select! {
-                                    result = activity.watch(invocation, stall.seconds.saturating_mul(1000), || match &waits { Some(waits) => waits.lock().unwrap_or_else(|error| error.into_inner()).waiting(), None => Ok(false) }) => result?,
+                                    result = activity.watch(invocation, stall.seconds.saturating_mul(1000), || match &waits { Some(waits) => waits.lock().unwrap_or_else(|error| error.into_inner()).waiting(), None => Ok(false) }, wake.as_deref()) => result?,
                                     () = cancellation.cancelled() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)),
                                 };
                                 match result {

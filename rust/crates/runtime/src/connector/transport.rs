@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
-    sync::{Mutex, Semaphore, mpsc, watch},
+    sync::{Mutex, Notify, Semaphore, mpsc, watch},
     task::JoinHandle,
 };
 use tokio_tungstenite::{
@@ -117,6 +117,7 @@ async fn supervise(
             quota: quota::Quota::default(),
             feed: None,
             serial: 0,
+            wake: Arc::new(Notify::new()),
         },
     };
     tasks.pacing.drain(&environment);
@@ -240,6 +241,7 @@ struct Pacing {
     quota: quota::Quota,
     feed: Option<Subscriber>,
     serial: u64,
+    wake: Arc<Notify>,
 }
 
 impl Pacing {
@@ -248,9 +250,10 @@ impl Pacing {
             return;
         };
         if self.feed.is_none() {
+            let wake = self.wake.clone();
             self.feed = core
                 .events
-                .subscribe_types(Scope::Global, quota::TYPES, || {})
+                .subscribe_types(Scope::Global, quota::TYPES, move || wake.notify_one())
                 .ok();
         }
         let now = ids::now_millis().max(0) as u64;
@@ -490,18 +493,20 @@ async fn connect(
         transfers: VecDeque::new(),
         next_transfer: 1,
         established: false,
-        events: events::Interests::new(environment.clone()),
+        events: events::Interests::new(environment.clone(), tasks.pacing.wake.clone()),
         notifications: notifications::Notifications::new(),
     };
+    let wake = tasks.pacing.wake.clone();
+    let notification_wake = wake.clone();
     let subscriber = core
         .events
-        .subscribe_types(Scope::Global, notifications::TYPES, || {})
+        .subscribe_types(Scope::Global, notifications::TYPES, move || {
+            notification_wake.notify_one()
+        })
         .map_err(|_| Error::Transport)?;
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completed, mut results) =
         mpsc::channel::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
-    let mut ticker = tokio::time::interval(Duration::from_millis(10));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_send = Instant::now();
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
@@ -515,6 +520,12 @@ async fn connect(
     loop {
         if !control.current(intent.generation) {
             return Err(Error::Transport);
+        }
+        let now = driver.now();
+        for decision in driver.machine.advance(now) {
+            if let Decision::Closed(close) = decision {
+                return Err(driver.protocol_close(close.category));
+            }
         }
         reap(&mut tasks.jobs).await?;
         if driver.established {
@@ -567,6 +578,7 @@ async fn connect(
         }
         driver.feed_transfers()?;
         driver.feed_events()?;
+        let mut sent = false;
         if Instant::now() >= next_send
             && let Some(prepared) = driver.machine.prepare_handoff(driver.now())
         {
@@ -611,6 +623,7 @@ async fn connect(
             .map_err(|_| ConnectionFailure::Write)?
             .map_err(|_| ConnectionFailure::Write)?;
             next_send = Instant::now() + Duration::from_millis(25);
+            sent = true;
         }
         if let Some(close) = driver
             .machine
@@ -624,9 +637,26 @@ async fn connect(
             tracing::debug!(category = ?close.category, code = close.code, "remote connection closed while scheduling");
             return Err(driver.protocol_close(close.category));
         }
+        let now = Instant::now();
+        if sent && next_send <= now {
+            continue;
+        }
+        let mut deadline = if driver.established {
+            Some(next_quota_refresh)
+        } else {
+            None
+        };
+        if next_send > now {
+            deadline = Some(deadline.map_or(next_send, |value| value.min(next_send)));
+        }
+        if let Some(due) = driver.machine.next_deadline() {
+            let due = driver.started + Duration::from_millis(due);
+            deadline = Some(deadline.map_or(due, |value| value.min(due)));
+        }
         tokio::select! {
             _ = &mut expiry => return Err(ConnectionFailure::CredentialRenewal.into()),
-            _ = ticker.tick() => {},
+            _ = wake.notified() => {},
+            _ = async { match deadline { Some(due) => tokio::time::sleep_until(due.into()).await, None => std::future::pending().await } } => {},
             result = results.recv() => {
                 let Some((id, settled)) = result else { return Err(Error::Transport); };
                 if let Some(work) = driver.work.remove(&id) {

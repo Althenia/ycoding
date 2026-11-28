@@ -319,6 +319,7 @@ pub struct Status {
 
 struct Owner {
     transport: Arc<dyn Transport>,
+    retired: watch::Sender<bool>,
 }
 struct Snapshot {
     owner: Option<Arc<Owner>>,
@@ -355,6 +356,9 @@ pub struct Attachment {
     owner: Arc<Owner>,
 }
 impl Attachment {
+    pub(super) fn retired(&self) -> watch::Receiver<bool> {
+        self.owner.retired.subscribe()
+    }
     pub(super) fn guard(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
         let access = self.access.clone();
         let expected = Arc::downgrade(&self.owner);
@@ -381,6 +385,7 @@ impl Attachment {
                 .is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
             {
                 *attached = None;
+                self.owner.retired.send_replace(true);
             }
         }
     }
@@ -508,7 +513,10 @@ impl Access {
         if attached.is_some() {
             return Err(Error::Unavailable);
         }
-        let owner = Arc::new(Owner { transport });
+        let owner = Arc::new(Owner {
+            transport,
+            retired: watch::channel(false).0,
+        });
         *attached = Some(owner.clone());
         Ok(Attachment {
             access: Arc::downgrade(&self.0),

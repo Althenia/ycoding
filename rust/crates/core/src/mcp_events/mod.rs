@@ -98,6 +98,7 @@ pub struct Service {
     inflight: Mutex<BTreeMap<LosslessString, Cancellation>>,
     capture_failed: AtomicBool,
     delivery_failed: AtomicBool,
+    delivery_wake: Arc<tokio::sync::Notify>,
     stop: Cancellation,
     worker: Mutex<Option<tokio::task::JoinHandle<Result<(), Failure>>>>,
 }
@@ -115,6 +116,7 @@ impl Service {
             inflight: Mutex::new(BTreeMap::new()),
             capture_failed: AtomicBool::new(false),
             delivery_failed: AtomicBool::new(false),
+            delivery_wake: Arc::new(tokio::sync::Notify::new()),
             stop: Cancellation::default(),
             worker: Mutex::new(None),
         }
@@ -459,6 +461,9 @@ impl Service {
             })
             .map_err(storage)?
             .await;
+        if settled.is_ok() && replay.is_some() {
+            self.delivery_wake.notify_one();
+        }
         settled.map_err(|error| {
             refused
                 .lock()
@@ -680,6 +685,7 @@ impl Service {
                 .map_err(storage)?
                 .await
                 .map_err(storage)?;
+            self.delivery_wake.notify_one();
             tokio::task::yield_now().await;
         }
         Ok(())
@@ -743,6 +749,7 @@ impl Service {
         }
         let weak = Arc::downgrade(self);
         let stop = self.stop.clone();
+        let delivery_wake = self.delivery_wake.clone();
         *owner = Some(tokio::spawn(async move {
             if let Some(service) = weak.upgrade()
                 && let Err(error) = service.reconcile().await
@@ -770,20 +777,48 @@ impl Service {
             let mut delivery = tokio::spawn({
                 let weak = weak.clone();
                 let stop = stop.clone();
+                let wake = delivery_wake;
                 async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                     loop {
-                        tokio::select! {biased;_=stop.cancelled()=>return Ok::<_,Failure>(()),_=tick.tick()=>{}}
+                        if stop.is_cancelled() {
+                            return Ok::<_, Failure>(());
+                        }
                         let Some(service) = weak.upgrade() else {
                             return Ok(());
                         };
-                        let failed = service.dispatch_once(stop.clone()).await.is_err();
+                        let outcome = match service.dispatch_pending(stop.clone()).await {
+                            Ok(()) => service.next_delivery_deadline().await,
+                            Err(error) => Err(error),
+                        };
                         if stop.is_cancelled() {
                             return Ok(());
                         }
+                        let failed = outcome.is_err();
                         let old = service.delivery_failed.swap(failed, Ordering::AcqRel);
                         if failed && !old {
                             tracing::error!("MCP Events delivery is unavailable");
+                        }
+                        let delay = match outcome {
+                            Ok(Some(deadline)) => Some(std::time::Duration::from_millis(
+                                deadline.saturating_sub((service.deps.clock)()).max(0) as u64,
+                            )),
+                            Ok(None) => None,
+                            Err(_) => Some(std::time::Duration::from_secs(1)),
+                        };
+                        drop(service);
+                        if let Some(delay) = delay {
+                            tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => return Ok(()),
+                                _ = wake.notified() => {},
+                                _ = tokio::time::sleep(delay) => {},
+                            }
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => return Ok(()),
+                                _ = wake.notified() => {},
+                            }
                         }
                     }
                 }

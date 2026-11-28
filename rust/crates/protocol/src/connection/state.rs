@@ -1523,6 +1523,49 @@ impl Connection {
         Ok(decisions)
     }
 
+    pub fn next_deadline(&self) -> Option<u64> {
+        if self.phase == Phase::Closed {
+            return None;
+        }
+        let mut deadline = (self.phase != Phase::Established).then_some(self.deadline);
+        let mut include = |value: u64| {
+            deadline = Some(deadline.map_or(value, |current| current.min(value)));
+        };
+        for ledger in &self.send {
+            if let Some(handed) = ledger.oldest_handoff()
+                && let Some(due) = handed.checked_add(self.config.budgets.delivery_timeout_ms)
+            {
+                include(due.max(self.now));
+            }
+        }
+        if matches!(self.phase, Phase::Established | Phase::Confirm) && self.tiny_room() {
+            for receive in &self.receive[..3] {
+                if receive.pending_bytes > 0 {
+                    if receive.pending_bytes >= self.config.budgets.credit_bytes {
+                        include(self.now);
+                    } else if let Some(since) = receive.pending_since
+                        && let Some(due) = since.checked_add(self.config.budgets.credit_delay_ms)
+                    {
+                        include(due.max(self.now));
+                    }
+                }
+            }
+            if self.phase == Phase::Established
+                && !self.ping_pending()
+                && let Some(last) = self.last_ping
+                && let Some(due) = last.checked_add(self.config.budgets.ping_interval_ms)
+            {
+                include(due.max(self.now));
+            }
+        }
+        for queued in &self.queues[1] {
+            if queued.ready_at > self.now {
+                include(queued.ready_at);
+            }
+        }
+        deadline
+    }
+
     pub fn advance(&mut self, now_ms: u64) -> Vec<Decision> {
         if self.phase == Phase::Closed {
             return Vec::new();
@@ -2472,8 +2515,8 @@ impl Connection {
             + self.send[2].outstanding_bytes()
     }
 
-    fn queue_ping(&mut self) -> Result<(), ProtocolError> {
-        if self.ping.is_some()
+    fn ping_pending(&self) -> bool {
+        self.ping.is_some()
             || self.prepared.as_ref().is_some_and(|record| record.ping)
             || self.queues[3].iter().any(|queued| {
                 matches!(
@@ -2483,7 +2526,10 @@ impl Connection {
                     }))
                 )
             })
-        {
+    }
+
+    fn queue_ping(&mut self) -> Result<(), ProtocolError> {
+        if self.ping_pending() {
             return Ok(());
         }
         let id = self.next_ping;

@@ -425,17 +425,48 @@ impl Service {
         location: &location::Ref,
         generation: u64,
     ) -> Result<(), Error> {
+        self.request_publication(location, generation, false)
+    }
+
+    fn request_publication(
+        &self,
+        location: &location::Ref,
+        generation: u64,
+        refresh: bool,
+    ) -> Result<(), Error> {
         let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
         if state.closed {
             return Err(Error::Closed);
         }
         let key = publication_key(location);
+        if state
+            .demands
+            .get(&key)
+            .is_some_and(|(owner, _)| *owner > generation)
+        {
+            return Ok(());
+        }
         let wake = state.demands.get(&key).is_none_or(|(owner, used)| {
             *owner != generation || used.elapsed() >= Duration::from_secs(300)
         });
+        let expired = state
+            .values
+            .get(&key)
+            .is_some_and(|value| value.generation == generation && Instant::now() >= value.expires);
+        if expired {
+            state.values.remove(&key);
+        }
+        let refresh = refresh
+            && state
+                .refresh
+                .insert((key.0.clone(), key.1.clone(), generation));
+        if refresh {
+            state.requests = state.requests.wrapping_add(1);
+            state.values.remove(&key);
+        }
         state.demands.insert(key, (generation, Instant::now()));
         drop(state);
-        if wake {
+        if wake || expired || refresh {
             self.notify_changes();
         }
         Ok(())
@@ -447,6 +478,13 @@ impl Service {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let key = publication_key(location);
+        if state
+            .demands
+            .get(&key)
+            .is_some_and(|(owner, _)| *owner > generation)
+        {
+            return false;
+        }
         if state.closed
             || state.demands.get(&key).is_none_or(|(owner, used)| {
                 *owner != generation || used.elapsed() >= Duration::from_secs(300)
@@ -461,22 +499,7 @@ impl Service {
     }
 
     pub fn request_refresh(&self, location: &location::Ref, generation: u64) -> Result<(), Error> {
-        self.request_preparation(location, generation)?;
-        let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
-        if state.closed {
-            return Err(Error::Closed);
-        }
-        let key = publication_key(location);
-        if state
-            .refresh
-            .insert((key.0.clone(), key.1.clone(), generation))
-        {
-            state.requests = state.requests.wrapping_add(1);
-            state.values.remove(&key);
-        }
-        drop(state);
-        self.notify_changes();
-        Ok(())
+        self.request_publication(location, generation, true)
     }
 
     pub fn prepared(
@@ -492,10 +515,12 @@ impl Service {
         let Some(value) = state.values.get(&publication_key(location)).cloned() else {
             return Ok(None);
         };
-        if value.generation != generation
-            || value.observation != state.revision
-            || Instant::now() >= value.expires
-        {
+        if value.generation != generation || value.observation != state.revision {
+            return Ok(None);
+        }
+        if Instant::now() >= value.expires {
+            drop(state);
+            self.request_preparation(location, generation)?;
             return Ok(None);
         }
         drop(state);
@@ -509,12 +534,25 @@ impl Service {
         if state.closed {
             return Err(Error::Closed);
         }
+        let expired = Instant::now() >= value.expires;
         if !current
             || state.revision != value.observation
-            || Instant::now() >= value.expires
+            || expired
+            || state
+                .demands
+                .get(&publication_key(location))
+                .is_none_or(|(owner, _)| *owner != generation)
+            || state
+                .values
+                .get(&publication_key(location))
+                .is_none_or(|current| current.generation != generation)
             || *value.epoch.lock().map_err(|_| Error::Worker)? != value.expected_epoch
             || !self.credentials.versions_current(&value.credentials)
         {
+            drop(state);
+            if expired {
+                self.request_preparation(location, generation)?;
+            }
             return Ok(None);
         }
         value.value.clone().map(Some)
@@ -542,6 +580,13 @@ impl Service {
                 return Err(Error::Closed);
             }
             let key = publication_key(location);
+            if state
+                .demands
+                .get(&key)
+                .is_some_and(|(owner, _)| *owner > generation)
+            {
+                return Ok(false);
+            }
             let refresh = state
                 .refresh
                 .remove(&(key.0.clone(), key.1.clone(), generation));
@@ -566,6 +611,13 @@ impl Service {
             let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
             if state.closed {
                 return Err(Error::Closed);
+            }
+            if state
+                .demands
+                .get(&publication_key(location))
+                .is_some_and(|(owner, _)| *owner > generation)
+            {
+                return Ok(false);
             }
             state.polled.insert(
                 publication_key(location),
@@ -703,7 +755,11 @@ impl Service {
         if state.closed {
             return Err(Error::Closed);
         }
-        if state.revision != observation
+        if state
+            .demands
+            .get(&publication_key(location))
+            .is_some_and(|(owner, _)| *owner > generation)
+            || state.revision != observation
             || state.requests != requests
             || *epoch.lock().map_err(|_| Error::Worker)? != expected_epoch
             || !self.credentials.versions_current(&credentials)

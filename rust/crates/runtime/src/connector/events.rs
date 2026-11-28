@@ -2,10 +2,10 @@ use super::Driver;
 use crate::{Dispatcher, Environment, Settled, connector::Error, convert};
 use prost::{Message, Name};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
-use ycoding_core::event_feed::{Item, Payload, Scope, Subscriber};
+use ycoding_core::event_feed::{Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber};
 use ycoding_protocol::{
     connection::{Direction, EventMetadata, ProtocolError},
     decode_compatible, decode_strict, v5,
@@ -19,7 +19,9 @@ pub(super) struct Interests {
     pub(super) associations: BTreeMap<String, (String, v5::Scope)>,
     ready: BTreeSet<String>,
     observer: Option<Subscriber>,
-    held: Option<Arc<Item>>,
+    wake: Arc<tokio::sync::Notify>,
+    pending: BTreeMap<String, VecDeque<Arc<Item>>>,
+    pending_count: usize,
 }
 
 struct Log {
@@ -33,7 +35,7 @@ struct Log {
 }
 
 impl Interests {
-    pub(super) fn new(environment: Arc<Environment>) -> Self {
+    pub(super) fn new(environment: Arc<Environment>, wake: Arc<tokio::sync::Notify>) -> Self {
         Self {
             pending_logs: BTreeMap::new(),
             logs: BTreeMap::new(),
@@ -42,7 +44,9 @@ impl Interests {
             associations: BTreeMap::new(),
             ready: BTreeSet::new(),
             observer: None,
-            held: None,
+            wake,
+            pending: BTreeMap::new(),
+            pending_count: 0,
         }
     }
 }
@@ -67,6 +71,9 @@ impl Driver {
             .update_relay_interests(snapshot, self.now())
             .map_err(super::protocol_error)?;
         for session in delta.removed {
+            if let Some(pending) = self.events.pending.remove(&session) {
+                self.events.pending_count -= pending.len();
+            }
             if let Some(id) = self.events.identities.remove(&session) {
                 self.events.ready.remove(&id);
                 self.events
@@ -77,7 +84,8 @@ impl Driver {
         }
         if self.events.identities.is_empty() && self.events.logs.is_empty() {
             self.events.observer = None;
-            self.events.held = None;
+            self.events.pending.clear();
+            self.events.pending_count = 0;
         }
         for session in delta.added {
             let scope = v5::Scope {
@@ -116,6 +124,7 @@ impl Driver {
                 .to_utf8()
                 .map_err(|_| Error::Incompatible)?;
             if self.events.observer.is_none() {
+                let wake = self.events.wake.clone();
                 self.events.observer = Some(
                     self.events
                         .environment
@@ -124,7 +133,8 @@ impl Driver {
                         .as_ref()
                         .ok_or(Error::Setup)?
                         .events
-                        .subscribe(Scope::Global, None, || {})
+                        .subscribe_with_watermark(Scope::Global, None, move || wake.notify_one())
+                        .map(|(subscriber, _)| subscriber)
                         .map_err(|_| Error::Transport)?,
                 );
             }
@@ -206,6 +216,7 @@ impl Driver {
                     },
                 );
                 if self.events.observer.is_none() {
+                    let wake = self.events.wake.clone();
                     self.events.observer = Some(
                         self.events
                             .environment
@@ -214,7 +225,10 @@ impl Driver {
                             .as_ref()
                             .ok_or(Error::Setup)?
                             .events
-                            .subscribe(Scope::Global, None, || {})
+                            .subscribe_with_watermark(Scope::Global, None, move || {
+                                wake.notify_one()
+                            })
+                            .map(|(subscriber, _)| subscriber)
                             .map_err(|_| Error::Transport)?,
                     );
                 }
@@ -278,16 +292,44 @@ impl Driver {
 
     pub(super) fn feed_events(&mut self) -> Result<(), Error> {
         self.feed_logs()?;
-        let Some(observer) = &self.events.observer else {
+        if self.events.observer.is_none() {
             return Ok(());
-        };
+        }
+        let pending_sessions = self.events.pending.keys().cloned().collect::<Vec<_>>();
+        for session in pending_sessions {
+            while let Some(item) = self
+                .events
+                .pending
+                .get(&session)
+                .and_then(|pending| pending.front())
+                .cloned()
+            {
+                if !self.enqueue_observed(&session, &item)? {
+                    break;
+                }
+                self.events.pending.get_mut(&session).unwrap().pop_front();
+                self.events.pending_count -= 1;
+            }
+            if self
+                .events
+                .pending
+                .get(&session)
+                .is_some_and(VecDeque::is_empty)
+            {
+                self.events.pending.remove(&session);
+            }
+        }
         loop {
-            let item = match self.events.held.take() {
+            let item = match self
+                .events
+                .observer
+                .as_ref()
+                .unwrap()
+                .next()
+                .map_err(|_| Error::Transport)?
+            {
                 Some(item) => item,
-                None => match observer.next().map_err(|_| Error::Transport)? {
-                    Some(item) => item,
-                    None => return Ok(()),
-                },
+                None => return self.feed_logs(),
             };
             let session = match &item.payload {
                 Payload::Durable(event) => event
@@ -307,43 +349,58 @@ impl Driver {
                     log.dirty = true;
                 }
             }
-            let Some(id) = self.events.identities.get(&session) else {
+            if !self.events.identities.contains_key(&session) {
                 continue;
-            };
-            if !self.events.ready.contains(id) {
-                self.events.held = Some(item);
-                return Ok(());
             }
-            let source_epoch = &self.events.environment.services.identity.source_epoch;
-            let Some(record) = crate::connection::event_streams::event_record(
-                &item,
-                &source_epoch.as_str().into(),
-                self.events.environment.services.core.as_ref(),
-            )
-            .map_err(super::protocol_error)?
-            else {
-                continue;
-            };
-            match self.machine.enqueue_event(
-                record,
-                EventMetadata {
-                    subscription_id: id.clone(),
-                    scope: v5::Scope {
-                        target: Some(v5::scope::Target::Session(session)),
-                    },
-                    source_epoch: source_epoch.clone(),
-                    message_id: None,
-                    priority: v5::PriorityMode::Interactive,
-                },
-                self.now(),
-            ) {
-                Ok(()) => {}
-                Err(ProtocolError::Limit) => {
-                    self.events.held = Some(item);
-                    return Ok(());
+            if self.events.pending.contains_key(&session)
+                || !self.enqueue_observed(&session, &item)?
+            {
+                if self.events.pending_count >= SUBSCRIBER_CAPACITY {
+                    return Err(Error::Transport);
                 }
-                Err(error) => return Err(super::protocol_error(error)),
+                self.events
+                    .pending
+                    .entry(session)
+                    .or_default()
+                    .push_back(item);
+                self.events.pending_count += 1;
             }
+        }
+    }
+
+    fn enqueue_observed(&mut self, session: &str, item: &Item) -> Result<bool, Error> {
+        let Some(id) = self.events.identities.get(session) else {
+            return Ok(true);
+        };
+        if !self.events.ready.contains(id) {
+            return Ok(false);
+        }
+        let source_epoch = &self.events.environment.services.identity.source_epoch;
+        let Some(record) = crate::connection::event_streams::event_record(
+            item,
+            &source_epoch.as_str().into(),
+            self.events.environment.services.core.as_ref(),
+        )
+        .map_err(super::protocol_error)?
+        else {
+            return Ok(true);
+        };
+        match self.machine.enqueue_event(
+            record,
+            EventMetadata {
+                subscription_id: id.clone(),
+                scope: v5::Scope {
+                    target: Some(v5::scope::Target::Session(session.into())),
+                },
+                source_epoch: source_epoch.clone(),
+                message_id: None,
+                priority: v5::PriorityMode::Interactive,
+            },
+            self.now(),
+        ) {
+            Ok(()) => Ok(true),
+            Err(ProtocolError::Limit) => Ok(false),
+            Err(error) => Err(super::protocol_error(error)),
         }
     }
 
@@ -498,5 +555,391 @@ impl Driver {
                 .remove(&self.epoch, &id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Configuration, Core, Identity, LocalAuth, Services, SnapshotSettings};
+    use std::{collections::VecDeque, path::PathBuf, time::Instant};
+    use ycoding_core::{
+        event_feed::{Data, Ephemeral, Feed, SUBSCRIBER_CAPACITY, ephemeral::Fragment},
+        process::guardrails::{Limits, Paths, Settings},
+        resources::agent,
+        session::{execution, run_coordinator, store::Service as SessionStore},
+        ycoding_schema::{
+            DomainDecode, parse_json, schema::NonNegativeInt, session, session_message,
+        },
+        ycoding_store::{Metadata, Options, Store, native},
+    };
+    use ycoding_protocol::connection::{Budgets, Config, Connection};
+
+    struct NoLocations;
+
+    impl execution::Locations for NoLocations {
+        fn get(
+            &self,
+            _: &session::Info,
+        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
+            Err(run_coordinator::Error::Closed)
+        }
+    }
+
+    fn transfer(from: &mut Connection, to: &mut Connection) {
+        let prepared = from.prepare_handoff(0).unwrap();
+        let frame = prepared.frame().clone();
+        let size = frame.encoded_len() as u64;
+        from.handoff(prepared, size, 0).unwrap();
+        let token = to.admit_incoming(size).unwrap();
+        to.accept_incoming(&token, frame, 0).unwrap();
+    }
+
+    struct Fixture {
+        driver: Driver,
+        feed: Feed,
+        _store: Store,
+    }
+
+    fn fixture(budgets: Budgets, a_ready: bool) -> Fixture {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([9; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let execution = execution::Execution::install(
+            SessionStore::new(client.clone()),
+            Arc::new(NoLocations),
+            ycoding_core::job::Jobs::new(),
+            None,
+        )
+        .unwrap();
+        let configuration = Configuration {
+            agents: Arc::new(agent::Service::new(vec![])),
+            publisher: Arc::new(|_| Ok(())),
+            helpers: None,
+            guardrails: Settings {
+                paths: Paths {
+                    workdir: "/synthetic".into(),
+                    project: "/synthetic".into(),
+                    home: "/synthetic".into(),
+                    tmpdir: None,
+                    trusted_paths: vec![],
+                },
+                global_roots: vec![],
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Limits::default(),
+                decide_reviews: false,
+                decide_hard_reviews: true,
+            },
+            snapshots: SnapshotSettings {
+                git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                data: PathBuf::from("/synthetic"),
+                enabled: false,
+            },
+        };
+        let core = Core::new(
+            client,
+            execution,
+            configuration,
+            ycoding_core::generation_activity::Service::new(0, 0),
+            PathBuf::from("/synthetic"),
+        );
+        let feed = core.events.clone();
+        let environment = Arc::new(Environment {
+            services: Services {
+                identity: Identity {
+                    version: "test".into(),
+                    pid: 1,
+                    source_epoch: "source".into(),
+                },
+                auth: LocalAuth::disabled(),
+                cors: vec![],
+                budgets: budgets.clone(),
+                core: Some(core),
+            },
+            urls: vec![],
+            subscriptions: Default::default(),
+            uploads: Default::default(),
+        });
+        let config = |local_role, peer_role| Config {
+            local_role,
+            peer_role,
+            source_epoch: "source".into(),
+            connection_epoch: "epoch".into(),
+            budgets: budgets.clone(),
+            authorized_sessions: BTreeSet::new(),
+            authorized_workspaces: BTreeSet::new(),
+            reservation: None,
+            event_types: BTreeSet::from([
+                v5::PublicEvent::full_name(),
+                v5::SessionLogItem::full_name(),
+            ]),
+        };
+        let mut machine = Connection::new(
+            config(v5::PeerRole::Agent, v5::PeerRole::Relay),
+            ycoding_protocol::OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        let mut relay = Connection::new(
+            config(v5::PeerRole::Relay, v5::PeerRole::Agent),
+            ycoding_protocol::OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        machine.start(0).unwrap();
+        transfer(&mut machine, &mut relay);
+        transfer(&mut relay, &mut machine);
+        transfer(&mut machine, &mut relay);
+        transfer(&mut relay, &mut machine);
+        machine
+            .update_relay_interests(
+                v5::SubscriptionSnapshot {
+                    client_id: "client".into(),
+                    session_ids: vec!["ses_a".into(), "ses_b".into()],
+                },
+                0,
+            )
+            .unwrap();
+        for (session, id) in [("ses_a", "sub_a"), ("ses_b", "sub_b")] {
+            machine
+                .register_relay_interest(session.into(), id.into(), "source".into(), 0)
+                .unwrap();
+        }
+        let credential = crate::connector::Credential::new(
+            "synthetic".into(),
+            i64::MAX,
+            "https://example.test".into(),
+            "device".into(),
+        );
+        let enrolled =
+            crate::connector::Enrolled::new("https://example.test", "device".into()).unwrap();
+        let mut driver = Driver {
+            machine,
+            peer: credential.authenticate(&enrolled, 0).unwrap(),
+            epoch: "epoch".into(),
+            started: Instant::now(),
+            work: BTreeMap::new(),
+            transfers: VecDeque::new(),
+            next_transfer: 1,
+            established: true,
+            events: Interests::new(environment, Arc::new(tokio::sync::Notify::new())),
+            notifications: super::super::notifications::Notifications::new(),
+        };
+        driver.events.observer = Some(
+            feed.subscribe_with_watermark(Scope::Global, None, || {})
+                .unwrap()
+                .0,
+        );
+        driver
+            .events
+            .identities
+            .insert("ses_a".into(), "sub_a".into());
+        driver
+            .events
+            .identities
+            .insert("ses_b".into(), "sub_b".into());
+        if a_ready {
+            driver.events.ready.insert("sub_a".into());
+        }
+        driver.events.ready.insert("sub_b".into());
+        Fixture {
+            driver,
+            feed,
+            _store: store,
+        }
+    }
+
+    fn isolated(name: &str) -> bool {
+        const CHILD: &str = "YCODING_CONNECTOR_EVENTS_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let path = format!("{}::{name}", module_path!());
+        let test_name = path.split_once("::").unwrap().1;
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("running 1 test"),
+            "child test failed:\n{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        false
+    }
+
+    fn publish(feed: &Feed, session: &str, event: &str, delta: &str) {
+        let id = session::Id::new(session).unwrap();
+        feed.publish(Ephemeral {
+            id: event.into(),
+            created: 0,
+            session: Some(id.clone()),
+            location: None,
+            metadata: None,
+            data: Data::SessionTextDelta(Box::new(Fragment {
+                session_id: id,
+                assistant_message_id: session_message::Id::new("msg_test").unwrap(),
+                ordinal: NonNegativeInt::new(0).unwrap(),
+                delta: delta.into(),
+            })),
+        });
+    }
+
+    fn next_event(driver: &mut Driver) -> (String, Vec<String>) {
+        let now = driver.now();
+        let prepared = driver
+            .machine
+            .prepare_handoff(now)
+            .expect("event must be queued");
+        let Some(v5::frame::Body::EventBatch(batch)) = &prepared.frame().body else {
+            panic!("event batch expected")
+        };
+        let result = (
+            batch.subscription_id.clone(),
+            batch
+                .events
+                .iter()
+                .map(|event| event.event_id.clone())
+                .collect(),
+        );
+        let bytes = prepared.frame().encoded_len() as u64;
+        driver.machine.handoff(prepared, bytes, now).unwrap();
+        result
+    }
+
+    fn budgets() -> Budgets {
+        Budgets {
+            interactive_coalesce_ms: 0,
+            ..Budgets::default()
+        }
+    }
+
+    #[test]
+    fn observed_event_refreshes_ready_log_before_returning() {
+        if !isolated("observed_event_refreshes_ready_log_before_returning") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        let owner = session::Info::decode(&parse_json(r#"{"id":"ses_a","projectID":"prj_a","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Synthetic","location":{"directory":"/synthetic"}}"#).unwrap()).unwrap();
+        fixture.driver.events.logs.insert(
+            "log_a".into(),
+            Log {
+                session: session::Id::new("ses_a").unwrap(),
+                owner,
+                scope: v5::Scope {
+                    target: Some(v5::scope::Target::Session("ses_a".into())),
+                },
+                after: None,
+                follow: true,
+                dirty: false,
+                created: 0,
+            },
+        );
+        fixture.driver.events.ready.insert("log_a".into());
+        publish(&fixture.feed, "ses_a", "event_a", "delta");
+        assert!(matches!(
+            fixture.driver.feed_events(),
+            Err(Error::Transport)
+        ));
+    }
+
+    #[test]
+    fn unready_session_does_not_block_other_session() {
+        if !isolated("unready_session_does_not_block_other_session") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), false);
+        publish(&fixture.feed, "ses_a", "a_first", "first");
+        publish(&fixture.feed, "ses_b", "b_first", "other");
+        publish(&fixture.feed, "ses_a", "a_second", "second");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_first".into()])
+        );
+        fixture.driver.events.ready.insert("sub_a".into());
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_first".into()])
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_second".into()])
+        );
+    }
+
+    #[test]
+    fn limited_large_event_does_not_block_fitting_event() {
+        if !isolated("limited_large_event_does_not_block_fitting_event") {
+            return;
+        }
+        let mut limits = budgets();
+        limits.event_queue_bytes = 4096;
+        let mut fixture = fixture(limits, true);
+        publish(&fixture.feed, "ses_b", "b_fill", &"x".repeat(2500));
+        publish(&fixture.feed, "ses_a", "a_first", &"x".repeat(2500));
+        publish(&fixture.feed, "ses_b", "b_small", "small");
+        publish(&fixture.feed, "ses_a", "a_second", "second");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_fill".into()])
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_small".into()])
+        );
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_first".into()])
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_second".into()])
+        );
+    }
+
+    #[test]
+    fn pending_overflow_returns_transport_error() {
+        if !isolated("pending_overflow_returns_transport_error") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), false);
+        for chunk in 0..SUBSCRIBER_CAPACITY / 256 {
+            for index in 0..256 {
+                publish(&fixture.feed, "ses_a", &format!("a_{chunk}_{index}"), "x");
+            }
+            fixture.driver.feed_events().unwrap();
+        }
+        publish(&fixture.feed, "ses_a", "overflow", "x");
+        assert!(matches!(
+            fixture.driver.feed_events(),
+            Err(Error::Transport)
+        ));
+    }
+
+    #[test]
+    fn undrained_stream_overflow_returns_transport_error() {
+        if !isolated("undrained_stream_overflow_returns_transport_error") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        for index in 0..=SUBSCRIBER_CAPACITY {
+            publish(&fixture.feed, "ses_a", &format!("overflow_{index}"), "x");
+        }
+        assert!(matches!(
+            fixture.driver.feed_events(),
+            Err(Error::Transport)
+        ));
     }
 }

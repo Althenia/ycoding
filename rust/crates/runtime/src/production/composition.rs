@@ -346,7 +346,9 @@ fn maintain(
                 tracing::error!(
                     "analytics owner failed to start ({error:?}); report reads remain unavailable"
                 );
-                let _ = incoming.recv_timeout(std::time::Duration::from_secs(1));
+                if incoming.recv().is_err() {
+                    return;
+                }
             }
         }
     };
