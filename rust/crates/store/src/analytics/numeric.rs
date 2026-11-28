@@ -1480,7 +1480,12 @@ pub(super) mod proof {
 
     pub(in crate::analytics) fn budget(native: &Native) {
         let probe = Probe::new(native);
+        probe.scope(|| {
+            let failure = unsafe { ycoding_decimal_arena_allocate(268_435_456) };
+            assert_eq!(failure.status, 3);
+        });
         let baseline = probe.observe();
+        assert!(baseline.0 < 262_144);
         probe.scope(|| {
             let mut value = state();
             let mut workspace = Workspace::default();
