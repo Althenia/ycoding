@@ -1,7 +1,7 @@
 use super::{
     Error, edit,
     format::{Concept, sha256},
-    okf::Source,
+    okf,
 };
 use yaml_rust2::Yaml;
 
@@ -230,14 +230,15 @@ fn evidence_resource(resource: &str) -> bool {
     }
 }
 
-fn evidence(sources: &[Source]) -> Result<(), Error> {
+fn evidence(yaml: &Yaml) -> Result<(), Error> {
+    let sources = okf::items(&yaml["sources"]);
     if sources.is_empty() {
         return Err(Error::Rejected("experience-evidence-missing"));
     }
     if sources.len() > EVIDENCE_LIMIT
         || !sources
             .iter()
-            .all(|source| evidence_resource(&source.resource))
+            .all(|source| matches!(&source["resource"], Yaml::String(resource) if evidence_resource(resource)))
     {
         return Err(Error::Rejected("experience-evidence-invalid"));
     }
@@ -327,7 +328,7 @@ pub fn validate(concept: &Concept) -> Result<(), Error> {
         Yaml::String(text) if reference(text) => {}
         _ => return Err(Error::Rejected("experience-harness-change-invalid")),
     }
-    evidence(&concept.summary.meta.sources)?;
+    evidence(yaml)?;
     transcript(&concept.body)
 }
 
@@ -360,7 +361,12 @@ mod tests {
     fn strict_validation_rejects_fabricated_and_missing_evidence() {
         let mut experience = input();
         assert_eq!(validate(&concept(&render(&experience))), Ok(()));
-        for resource in ["harness://assumed", "HARNESS://ASSUMED"] {
+        for resource in [
+            "relative/path.md",
+            "has space",
+            "/no-extension",
+            "file:///etc/passwd",
+        ] {
             experience.evidence[0].resource = resource.into();
             assert_eq!(
                 validate(&concept(&render(&experience))),
@@ -384,6 +390,20 @@ mod tests {
         });
         assert_eq!(
             validate(&concept(&render(&experience))),
+            Err(Error::Rejected("experience-evidence-invalid"))
+        );
+    }
+
+    #[test]
+    fn strict_validation_rejects_a_source_without_a_resource_next_to_a_valid_one() {
+        let content = render(&input()).replacen(
+            "\n  - id: e1\n",
+            "\n  - id: e0\n    title: \"No resource\"\n  - id: e1\n",
+            1,
+        );
+        assert!(content.contains("e0"), "{content}");
+        assert_eq!(
+            validate(&concept(&content)),
             Err(Error::Rejected("experience-evidence-invalid"))
         );
     }
