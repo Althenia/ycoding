@@ -7305,7 +7305,9 @@ async fn streaming_consumes_provider_events_while_the_store_writer_is_stalled() 
     let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
     let before = event_log(&store);
     assert!(
-        !before.iter().any(|(_, kind)| kind == "session.text.started.1"),
+        !before
+            .iter()
+            .any(|(_, kind)| kind == "session.text.started.1"),
         "{before:?}"
     );
     stall.release.send(false).unwrap();
@@ -7313,7 +7315,10 @@ async fn streaming_consumes_provider_events_while_the_store_writer_is_stalled() 
     run.await.unwrap().unwrap();
     stall.receipt.await.unwrap();
     let log = event_log(&store);
-    let kinds = log.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>();
+    let kinds = log
+        .iter()
+        .map(|(_, kind)| kind.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(
         kinds
             .iter()
@@ -7411,7 +7416,7 @@ async fn a_failed_queued_write_fails_the_run_with_the_store_error() {
 
 #[tokio::test]
 async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_order_for_text_and_tools()
-{
+ {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
@@ -7427,7 +7432,10 @@ async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_orde
         log.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
         "{log:?}"
     );
-    let kinds = log.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>();
+    let kinds = log
+        .iter()
+        .map(|(_, kind)| kind.as_str())
+        .collect::<Vec<_>>();
     let position = |kind: &str| kinds.iter().position(|value| *value == kind).unwrap();
     assert_eq!(
         kinds[..5],
@@ -7456,13 +7464,14 @@ async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_orde
     );
     assert!(position("session.text.ended.1") < position("session.step.ended.1"));
     assert_eq!(
-        kinds[kinds.len() - 5..],
+        kinds[kinds.len() - 6..],
         [
             "session.step.started.1",
             "session.text.started.1",
             "session.text.ended.1",
             "session.step.ended.1",
             "session.provider.request.recorded.1",
+            "session.lifecycle.recorded.1",
         ]
     );
     server.await.unwrap();
