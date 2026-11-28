@@ -2,7 +2,7 @@ use crate::{
     Error,
     anthropic::AnthropicMessages,
     auth::{Auth, Credential, Input, Secret},
-    cache::anthropic_capabilities,
+    cache::{ThinkingMode, anthropic_capabilities},
     json::{self, get, s},
     llm::{Event, Request, Usage},
     provider_error::{AuthenticationKind, Reason},
@@ -29,6 +29,7 @@ const INTERLEAVED: &str = "interleaved-thinking-2025-05-14";
 const LONG_CONTEXT: &str = "context-1m-2025-08-07";
 const ADVISOR_TOOL: &str = "advisor-tool-2026-03-01";
 const EXTENDED_CACHE_TTL: &str = "extended-cache-ttl-2025-04-11";
+const THINKING_BINDING: &str = "thinking-binding-controls-2026-08-01";
 const CLAUDE_CODE_RUNTIME_VERSION: &str = "v26.3.0";
 pub const RECONNECT: &str = "Claude profile requires reconnect. Sign in to this profile again.";
 
@@ -47,6 +48,22 @@ pub trait Account: Send + Sync {
     fn observe(&self, observation: Observation) -> Result<(), ObservationError>;
     fn profile_source(&self) -> Option<String> {
         None
+    }
+    fn binding_recovery(
+        &self,
+        _session: &str,
+        _provider: &LosslessString,
+        _model: &LosslessString,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn remember_binding<'a>(
+        &'a self,
+        _session: &'a str,
+        _provider: &'a LosslessString,
+        _model: &'a LosslessString,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -294,6 +311,63 @@ fn request_session(request: &Request) -> Option<String> {
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, value)| value.clone())
         })
+}
+
+pub(crate) fn binding_eligible(prepared: &Prepared) -> bool {
+    match get(&prepared.wire_body, "thinking")
+        .and_then(|thinking| get(thinking, "type"))
+        .and_then(json::text)
+    {
+        Some("adaptive") => true,
+        None => matches!(
+            anthropic_capabilities(&prepared.request.model.id).adaptive_thinking,
+            ThinkingMode::Default | ThinkingMode::Required
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn binding_rejected(error: &Error) -> bool {
+    error.status == Some(400)
+        && error
+            .http
+            .as_ref()
+            .and_then(|http| http.body.as_ref())
+            .and_then(|body| ycoding_schema::parse_json(body).ok())
+            .and_then(|body| {
+                get(&body, "error")
+                    .and_then(|error| get(error, "message"))
+                    .and_then(json::text)
+                    .map(str::to_owned)
+            })
+            .is_some_and(|message| {
+                message.contains("The block is bound to a different conversation")
+            })
+}
+
+pub(crate) fn enable_binding(prepared: &mut Prepared) -> Result<(), Error> {
+    let mut thinking = get(&prepared.wire_body, "thinking")
+        .cloned()
+        .unwrap_or_else(|| json::object([("type", s("adaptive"))]));
+    json::set(
+        &mut thinking,
+        "block_binding",
+        json::object([("prefix_mismatch_behavior", s("drop_block"))]),
+    );
+    json::set(&mut prepared.wire_body, "thinking", thinking);
+    prepared.encoded_body = ycoding_schema::stringify_json(&prepared.wire_body);
+    let existing = prepared
+        .headers
+        .get("anthropic-beta")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let betas = merge_betas(existing.split(',').chain(std::iter::once(THINKING_BINDING)));
+    prepared.headers.insert(
+        HeaderName::from_static("anthropic-beta"),
+        HeaderValue::from_str(&betas.join(","))
+            .map_err(|_| Error::invalid("Invalid Claude request header"))?,
+    );
+    Ok(())
 }
 
 fn latched_betas(
@@ -695,6 +769,20 @@ impl Protocol for ClaudeCode {
             let original = prepared.headers.clone();
             let mut excluded = BTreeSet::new();
             let mut refreshed = false;
+            let session = request_session(&prepared.request);
+            let eligible = binding_eligible(prepared);
+            let mut binding = if eligible {
+                match session.as_deref() {
+                    Some(session) => self.account.binding_recovery(
+                        session,
+                        &prepared.request.model.provider.0,
+                        &prepared.request.model.id,
+                    )?,
+                    None => false,
+                }
+            } else {
+                false
+            };
             let one_hour_cache = has_one_hour_cache(&prepared.wire_body);
             let beta_key = self.account.profile_source().map(|source| {
                 (
@@ -735,8 +823,24 @@ impl Protocol for ClaudeCode {
                             .map_err(|_| Error::invalid("Invalid Claude request header"))?,
                     );
                 }
+                if binding {
+                    enable_binding(prepared)?;
+                }
                 let result = executor.execute(prepared).await;
                 if let Err(error) = &result {
+                    if eligible && !binding && binding_rejected(error) {
+                        if let Some(session) = session.as_deref() {
+                            self.account
+                                .remember_binding(
+                                    session,
+                                    &prepared.request.model.provider.0,
+                                    &prepared.request.model.id,
+                                )
+                                .await?;
+                        }
+                        binding = true;
+                        continue;
+                    }
                     if error.status == Some(401) && !refreshed {
                         refreshed = true;
                         if let Ok(next) = self.account.resolve(true).await

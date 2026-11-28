@@ -29,6 +29,13 @@ pub fn set_kv(
         },
     )
 }
+pub fn claude_binding_key(session: &LosslessString) -> LosslessString {
+    format!(
+        "claude-binding:{}",
+        ycoding_schema::stringify_json(&ycoding_schema::JsonValue::String(session.clone()))
+    )
+    .into()
+}
 pub fn get_kv(
     snapshot: &Snapshot,
     key_: &LosslessString,
@@ -420,6 +427,7 @@ pub(crate) fn remove_session_children(
     crate::project::remove_children::<StateLinkTable>(tx, |row| &row.session_id == id)?;
     tx.delete::<ContinuationGenerationTable>(&key(id))?;
     tx.delete::<ContinuationTable>(&key(id))?;
+    remove_kv(tx, &claude_binding_key(id))?;
     remove_sources::<RequestTable>(tx, "session_provider_request", |row| &row.session_id == id)?;
     remove_sources::<UsageTable>(tx, "session_usage", |row| &row.session_id == id)?;
     super::source_changed(tx, "session", key(id), true)

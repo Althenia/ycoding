@@ -89,6 +89,47 @@ impl ycoding_ai::claude_code::Account for ClaudeAccount {
     fn profile_source(&self) -> Option<String> {
         Some(self.source.clone())
     }
+    fn binding_recovery(
+        &self,
+        session: &str,
+        provider: &ycoding_schema::LosslessString,
+        model: &ycoding_schema::LosslessString,
+    ) -> Result<bool, ycoding_ai::Error> {
+        let session = ycoding_schema::session::Id::new(session)
+            .map_err(|_| ycoding_ai::Error::invalid("Invalid session ID"))?;
+        self.host
+            .sessions
+            .claude_binding(
+                &session,
+                provider,
+                model,
+                &super::account_identity(&self.expected),
+            )
+            .map_err(|_| ycoding_ai::Error::invalid("Unable to read Claude binding state"))
+    }
+    fn remember_binding<'a>(
+        &'a self,
+        session: &'a str,
+        provider: &'a ycoding_schema::LosslessString,
+        model: &'a ycoding_schema::LosslessString,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), ycoding_ai::Error>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let session = ycoding_schema::session::Id::new(session)
+                .map_err(|_| ycoding_ai::Error::invalid("Invalid session ID"))?;
+            self.host
+                .sessions
+                .remember_claude_binding(
+                    &session,
+                    provider,
+                    model,
+                    &super::account_identity(&self.expected),
+                )
+                .await
+                .map_err(|_| ycoding_ai::Error::invalid("Unable to save Claude binding state"))
+        })
+    }
 }
 
 pub fn from_catalog_model_with_claude(

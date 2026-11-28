@@ -42,7 +42,7 @@ impl Profiles {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
         Self(root)
     }
     fn write(&self, source: &str, access: &str, expiry: i64) {
@@ -141,19 +141,32 @@ impl Fixture {
     async fn new(responses: Vec<(u16, &'static str, &'static str)>) -> Self {
         Self::with_headers(responses.into_iter().map(|(status,usage,body)| (status,format!("Content-Type: text/event-stream\r\nanthropic-ratelimit-unified-5h-utilization: {usage}\r\n"),body)).collect()).await
     }
+    async fn validated(
+        responses: Vec<(u16, &'static str, &'static str)>,
+        validate: impl Fn(usize, &str) + Send + 'static,
+    ) -> Self {
+        Self::with_validation(responses.into_iter().map(|(status,usage,body)| (status,format!("Content-Type: text/event-stream\r\nanthropic-ratelimit-unified-5h-utilization: {usage}\r\n"),body)).collect(), validate).await
+    }
     async fn with_headers(responses: Vec<(u16, String, &'static str)>) -> Self {
+        Self::with_validation(responses, |_, _| {}).await
+    }
+    async fn with_validation(
+        responses: Vec<(u16, String, &'static str)>,
+        validate: impl Fn(usize, &str) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let task = tokio::spawn(async move {
-            for (status, headers, body) in responses {
+            for (index, (status, headers, body)) in responses.into_iter().enumerate() {
                 let (mut socket, _) =
                     tokio::time::timeout(Duration::from_secs(10), listener.accept())
                         .await
                         .unwrap()
                         .unwrap();
                 let request = read_request(&mut socket).await;
+                validate(index, &request);
                 captured.lock().unwrap().push(request);
                 socket.write_all(format!("HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
@@ -1274,6 +1287,47 @@ async fn durable_billing_reader_keeps_first_user_before_completed_compaction_and
 #[path = "session_support/guardrails.rs"]
 mod guardrails;
 
+const BINDING_CONTROL: &str = "thinking-binding-controls-2026-08-01";
+
+fn beta_set(request: &str) -> std::collections::BTreeSet<String> {
+    request
+        .lines()
+        .find_map(|line| line.strip_prefix("anthropic-beta: "))
+        .map(|betas| betas.split(',').map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn request_body(request: &str) -> serde_json::Value {
+    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+fn assert_binding_controls(request: &str) {
+    assert!(beta_set(request).contains(BINDING_CONTROL));
+    assert_eq!(
+        request_body(request)["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+        "drop_block"
+    );
+}
+
+fn assert_unchanged_retry(rejected: &str, retried: &str) {
+    assert!(!beta_set(rejected).contains(BINDING_CONTROL));
+    assert!(
+        request_body(rejected)["thinking"]
+            .get("block_binding")
+            .is_none()
+    );
+    assert_binding_controls(retried);
+    let mut retried_body = request_body(retried);
+    retried_body["thinking"]
+        .as_object_mut()
+        .unwrap()
+        .remove("block_binding");
+    assert_eq!(request_body(rejected), retried_body);
+    let mut retried_betas = beta_set(retried);
+    retried_betas.remove(BINDING_CONTROL);
+    assert_eq!(beta_set(rejected), retried_betas);
+}
+
 fn runner(
     store: &ycoding_store::Store,
     integration: &str,
@@ -1281,6 +1335,39 @@ fn runner(
     preparation: Option<ycoding_core::resources::auth::Preparation>,
     claude: Option<ClaudeHost>,
 ) -> ycoding_core::session::runner::Local {
+    runner_fixture(
+        store,
+        integration,
+        endpoint,
+        preparation,
+        claude,
+        RunnerOptions {
+            scratch: None,
+            anthropic_model: "claude-opus-5",
+            api_key: None,
+        },
+    )
+    .0
+}
+
+struct RunnerOptions<'a> {
+    scratch: Option<&'a std::path::Path>,
+    anthropic_model: &'a str,
+    api_key: Option<&'a str>,
+}
+
+fn runner_fixture(
+    store: &ycoding_store::Store,
+    integration: &str,
+    endpoint: &str,
+    preparation: Option<ycoding_core::resources::auth::Preparation>,
+    claude: Option<ClaudeHost>,
+    options: RunnerOptions,
+) -> (
+    ycoding_core::session::runner::Local,
+    ycoding_core::resources::domain_state::DomainState<ycoding_core::resources::agent::Service>,
+    Arc<ycoding_core::tools::registry::Registry>,
+) {
     use ycoding_core::{
         resources::{agent, attachment_store, catalog::Catalog},
         session::{
@@ -1304,13 +1391,33 @@ fn runner(
         "@ycoding-ai/ai/providers/openai-compatible"
     };
     let model_id = if integration == "anthropic" {
-        "claude-opus-5"
+        options.anthropic_model
     } else {
         "fixture"
     };
-    catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":integration,"model":"gpt-reasoning"},"providers":{integration:{"package":package,"settings":{"baseURL":format!("{endpoint}/v1")},"models":{"gpt-reasoning":{"modelID":model_id}}}}}).to_string()).unwrap()]).unwrap();
+    let mut settings = serde_json::json!({"baseURL":format!("{endpoint}/v1")});
+    if let Some(api_key) = options.api_key {
+        settings["apiKey"] = api_key.into();
+    }
+    catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":integration,"model":"gpt-reasoning"},"providers":{integration:{"package":package,"settings":settings,"models":{"gpt-reasoning":{"modelID":model_id}}}}}).to_string()).unwrap()]).unwrap();
     let clock: Arc<dyn ycoding_core::session::runner::Clock> = Arc::new(WallClock);
-    Local::new(Services {
+    let agents =
+        ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
+            agent::empty("build".into()),
+        ]));
+    let tools = Arc::new(Registry::new(
+        Arc::new(ycoding_core::resources::tool_output_store::Store::new(
+            &ycoding_core::resources::config::Roots::development(&options.scratch.map_or_else(
+                || std::env::temp_dir().join("ycoding-claude-runner-output"),
+                |root| root.join("runner-output"),
+            ))
+            .unwrap(),
+        )),
+        None,
+        Default::default(),
+        Arc::new(|left, right| left.cmp(right)),
+    ));
+    let local = Local::new(Services {
         generation: ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
         snapshots: None,
         store: Service::new(store.client()),
@@ -1320,25 +1427,14 @@ fn runner(
         )
         .unwrap(),
         models: Arc::new(model::Resolver::new(catalog)),
-        agents: ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
-            agent::empty("build".into()),
-        ])),
+        agents: agents.clone(),
         credentials: credential::Service::new(store.client()),
-        tools: Arc::new(Registry::new(
-            Arc::new(ycoding_core::resources::tool_output_store::Store::new(
-                &ycoding_core::resources::config::Roots::development(
-                    &std::env::temp_dir().join("ycoding-claude-runner-output"),
-                )
-                .unwrap(),
-            )),
-            None,
-            Default::default(),
-            Arc::new(|left, right| left.cmp(right)),
-        )),
+        tools: tools.clone(),
         attachments: Arc::new(
-            attachment_store::Store::new(
-                std::env::temp_dir().join("ycoding-claude-runner-attachments"),
-            )
+            attachment_store::Store::new(options.scratch.map_or_else(
+                || std::env::temp_dir().join("ycoding-claude-runner-attachments"),
+                |root| root.join("runner-attachments"),
+            ))
             .unwrap(),
         ),
         instructions: Vec::new(),
@@ -1356,7 +1452,8 @@ fn runner(
         session_tools: None,
         auth: preparation,
         claude,
-    })
+    });
+    (local, agents, tools)
 }
 async fn admit(store: &ycoding_store::Store) {
     use ycoding_core::session::{pending, store::Service};
@@ -1582,6 +1679,669 @@ async fn runner_managed_claude_resolves_source_and_without_host_returns_reconnec
     host.quota.shutdown().await.unwrap();
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn runner_retries_changed_system_and_tools_without_reexecuting_tool() {
+    use std::sync::atomic::AtomicUsize;
+    use ycoding_core::tools::registry::{DynamicTool, Options};
+    const FIRST: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_once\",\"name\":\"mcp_Echo\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"once\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
+    let profiles = Profiles::new();
+    profiles.write(A, "fixture-claude-token", FRESH);
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    selected(&credentials, A, "Personal").await;
+    let mut fixture = Fixture::with_validation(
+        vec![
+            (200, "0", FIRST),
+            (200, "0", SUCCESS),
+            (400, "0", MISMATCH),
+            (200, "0", SUCCESS),
+            (200, "0", SUCCESS),
+        ]
+        .into_iter()
+        .map(|(status, usage, body)| {
+            (
+                status,
+                format!("Content-Type: text/event-stream\r\nanthropic-ratelimit-unified-5h-utilization: {usage}\r\n"),
+                body,
+            )
+        })
+        .collect(),
+        |index, request| {
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let system = body["system"].to_string();
+            let messages = body["messages"].to_string();
+            let tools = body["tools"].to_string();
+            assert!(system.contains("Claude Code"));
+            if index < 2 {
+                assert!(messages.contains("original system"));
+                assert!(tools.contains("Original echo"));
+            } else {
+                assert!(messages.contains("changed system"));
+                assert!(tools.contains("Changed echo"));
+                assert!(messages.contains("fixture-signature"));
+                assert!(messages.contains("call_once"));
+            }
+            if index >= 3 {
+                assert!(headers.contains("thinking-binding-controls-2026-08-01"));
+                assert_eq!(body["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+            } else {
+                assert!(!headers.contains("thinking-binding-controls-2026-08-01"));
+                assert!(body["thinking"].get("block_binding").is_none());
+            }
+        },
+    ).await;
+    let host = host(
+        &store,
+        profiles.store(&fixture.endpoint),
+        credentials.clone(),
+    );
+    let (local, agents, tools) = runner_fixture(
+        &store,
+        "anthropic",
+        &fixture.endpoint,
+        None,
+        Some(host.clone()),
+        RunnerOptions {
+            scratch: Some(&profiles.0),
+            anthropic_model: "claude-opus-5-5",
+            api_key: None,
+        },
+    );
+    let mut agent = ycoding_core::resources::agent::empty("build".into());
+    agent.system = Some("original system".into());
+    agents.publish(ycoding_core::resources::agent::Service::new(vec![
+        agent.clone(),
+    ]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let effect = calls.clone();
+    let registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(DynamicTool::new(
+                    "Original echo",
+                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)
+                        .unwrap(),
+                    None,
+                    None,
+                    move |input, _| {
+                        let effect = effect.clone();
+                        Box::pin(async move {
+                            effect.fetch_add(1, Ordering::SeqCst);
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    admit(&store).await;
+    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(local));
+    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
+    coordinator.run(&session).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let service = ycoding_core::session::store::Service::new(store.client());
+    let before = service.model_history(&session).unwrap();
+    drop(registration);
+    let effect = calls.clone();
+    let _registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(DynamicTool::new(
+                    "Changed echo",
+                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)
+                        .unwrap(),
+                    None,
+                    None,
+                    move |input, _| {
+                        let effect = effect.clone();
+                        Box::pin(async move {
+                            effect.fetch_add(1, Ordering::SeqCst);
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    agent.system = Some("changed system".into());
+    agents.publish(ycoding_core::resources::agent::Service::new(vec![agent]));
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
+            session_id: session.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
+            created: 2,
+        })
+        .await
+        .unwrap();
+    let outcome = coordinator.run(&session).await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert!(requests.len() >= 3);
+    assert!(requests[0].contains("original system"));
+    assert!(requests[2].contains("changed system"));
+    assert!(requests[0].contains("Original echo"));
+    assert!(requests[2].contains("Changed echo"));
+    assert!(requests[2].contains("call_once"));
+    assert!(requests[2].contains("fixture-signature"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 4);
+    assert!(outcome.is_ok());
+    let after = service.model_history(&session).unwrap();
+    assert!(after.len() >= before.len());
+    assert_eq!(after[..before.len()], before[..]);
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_later").unwrap(),
+            session_id: session.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(
+                    r#"{"type":"user","data":{"text":"Continue again"},"delivery":"steer"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_later").unwrap(),
+            created: 3,
+        })
+        .await
+        .unwrap();
+    coordinator.run(&session).await.unwrap();
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5);
+    assert_unchanged_retry(&requests[2], &requests[3]);
+    assert_binding_controls(&requests[4]);
+    assert_eq!(beta_set(&requests[3]), beta_set(&requests[4]));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    coordinator.shutdown().await.unwrap();
+    host.accounts.shutdown().await.unwrap();
+    host.quota.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn runner_keeps_unchanged_signed_and_redacted_thinking() {
+    const THINKING: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"fixture-redacted\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"first answer\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let profiles = Profiles::new();
+    profiles.write(A, "fixture-claude-token", FRESH);
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    selected(&credentials, A, "Personal").await;
+    let mut fixture = Fixture::new(vec![(200, "0", THINKING), (200, "0", SUCCESS)]).await;
+    let host = host(
+        &store,
+        profiles.store(&fixture.endpoint),
+        credentials.clone(),
+    );
+    admit(&store).await;
+    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(
+        runner_fixture(
+            &store,
+            "anthropic",
+            &fixture.endpoint,
+            None,
+            Some(host.clone()),
+            RunnerOptions {
+                scratch: Some(&profiles.0),
+                anthropic_model: "claude-opus-5-5",
+                api_key: None,
+            },
+        )
+        .0,
+    ));
+    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
+    coordinator.run(&session).await.unwrap();
+    let service = ycoding_core::session::store::Service::new(store.client());
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
+            session_id: session.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
+            created: 2,
+        })
+        .await
+        .unwrap();
+    coordinator.run(&session).await.unwrap();
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains("fixture-signature"));
+    assert!(requests[1].contains("fixture-redacted"));
+    for request in &requests {
+        let betas = beta_set(request);
+        assert!(!betas.is_empty());
+        assert!(!betas.contains(BINDING_CONTROL));
+    }
+    assert_eq!(beta_set(&requests[0]), beta_set(&requests[1]));
+    let body: serde_json::Value =
+        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body["thinking"].get("block_binding").is_none());
+    coordinator.shutdown().await.unwrap();
+    host.accounts.shutdown().await.unwrap();
+    host.quota.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+#[rustfmt::skip]
+async fn runner_recovers_bound_thinking_after_history_edit_without_changing_transcript() {
+    const THINKING: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"fixture-redacted\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"first answer\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
+    let profiles = Profiles::new();
+    profiles.write(A, "fixture-claude-token", FRESH);
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    selected(&credentials, A, "Personal").await;
+    let mut fixture = Fixture::new(vec![
+        (200, "0", THINKING),
+        (400, "0", MISMATCH),
+        (200, "0", SUCCESS),
+    ])
+    .await;
+    let host = host(&store, profiles.store(&fixture.endpoint), credentials.clone());
+    admit(&store).await;
+    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(runner(
+        &store,
+        "anthropic",
+        &fixture.endpoint,
+        None,
+        Some(host.clone()),
+    )));
+    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
+    coordinator.run(&session).await.unwrap();
+    store
+        .submit(|tx| {
+            use ycoding_store::{KeyPart, session::MessageTable, tuple_key};
+            let id = "msg_input".into();
+            let key = tuple_key(&[KeyPart::String(&id)]);
+            let mut message = tx.get::<MessageTable>(&key)?.unwrap();
+            if let ycoding_schema::JsonValue::Object(fields) = &mut message.data {
+                fields.insert(
+                    "text".into(),
+                    ycoding_schema::JsonValue::String("Edited prompt".into()),
+                );
+            }
+            MessageTable::put(tx, &message)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let service = ycoding_core::session::store::Service::new(store.client());
+    let before = service.model_history(&session).unwrap();
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
+            session_id: session.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
+            created: 2,
+        })
+        .await
+        .unwrap();
+    let outcome = coordinator.run(&session).await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert!(requests[1].contains("Edited prompt"));
+    assert!(requests[1].contains("fixture-signature"));
+    assert!(requests[1].contains("fixture-redacted"));
+    assert_eq!(requests.len(), 3);
+    assert!(outcome.is_ok());
+    fixture.finish().await;
+    let after = service.model_history(&session).unwrap();
+    for entry in before {
+        assert!(after.iter().any(|current| current.message == entry.message));
+    }
+    coordinator.shutdown().await.unwrap();
+    host.accounts.shutdown().await.unwrap();
+    host.quota.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn runner_recovers_bound_thinking_after_history_edit_without_changing_transcript_and_remembers_binding_controls()
+ {
+    const THINKING: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"fixture-redacted\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"first answer\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
+    let profiles = Profiles::new();
+    profiles.write(A, "fixture-claude-token", FRESH);
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    selected(&credentials, A, "Personal").await;
+    let mut fixture = Fixture::validated(
+        vec![
+            (200, "0", THINKING),
+            (400, "0", MISMATCH),
+            (200, "0", SUCCESS),
+            (200, "0", SUCCESS),
+        ],
+        |index, request| {
+            if index >= 2 {
+                assert_binding_controls(request);
+            } else {
+                assert!(!beta_set(request).contains(BINDING_CONTROL));
+            }
+        },
+    )
+    .await;
+    let host = host(
+        &store,
+        profiles.store(&fixture.endpoint),
+        credentials.clone(),
+    );
+    admit(&store).await;
+    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(
+        runner_fixture(
+            &store,
+            "anthropic",
+            &fixture.endpoint,
+            None,
+            Some(host.clone()),
+            RunnerOptions {
+                scratch: Some(&profiles.0),
+                anthropic_model: "claude-opus-5-5",
+                api_key: None,
+            },
+        )
+        .0,
+    ));
+    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
+    coordinator.run(&session).await.unwrap();
+    store
+        .submit(|tx| {
+            use ycoding_store::{KeyPart, session::MessageTable, tuple_key};
+            let id = "msg_input".into();
+            let key = tuple_key(&[KeyPart::String(&id)]);
+            let mut message = tx.get::<MessageTable>(&key)?.unwrap();
+            if let ycoding_schema::JsonValue::Object(fields) = &mut message.data {
+                fields.insert(
+                    "text".into(),
+                    ycoding_schema::JsonValue::String("Edited prompt".into()),
+                );
+            }
+            MessageTable::put(tx, &message)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let service = ycoding_core::session::store::Service::new(store.client());
+    let before = service.model_history(&session).unwrap();
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
+            session_id: session.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
+            created: 2,
+        })
+        .await
+        .unwrap();
+    coordinator.run(&session).await.unwrap();
+    let after = service.model_history(&session).unwrap();
+    assert!(after.len() >= before.len());
+    assert_eq!(after[..before.len()], before[..]);
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_later").unwrap(),
+            session_id: session.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(
+                    r#"{"type":"user","data":{"text":"Continue again"},"delivery":"steer"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_later").unwrap(),
+            created: 3,
+        })
+        .await
+        .unwrap();
+    coordinator.run(&session).await.unwrap();
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].contains("Edited prompt"));
+    assert!(requests[1].contains("fixture-signature"));
+    assert!(requests[1].contains("fixture-redacted"));
+    assert_unchanged_retry(&requests[1], &requests[2]);
+    assert_binding_controls(&requests[3]);
+    assert_eq!(beta_set(&requests[2]), beta_set(&requests[3]));
+    coordinator.shutdown().await.unwrap();
+    host.accounts.shutdown().await.unwrap();
+    host.quota.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+const SIGNATURE_BINDING_ERROR_WITH_SYNTHETIC_REQUEST_ID: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.2.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."},"request_id":"req_synthetic_binding_error"}"#;
+
+async fn replay_after_top_level_system_and_tools_change(
+    changed_system: &str,
+    responses: Vec<(u16, &'static str)>,
+) -> (Vec<String>, bool, String) {
+    use std::sync::atomic::AtomicUsize;
+    use ycoding_core::tools::registry::{DynamicTool, Options};
+    const FIRST: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_once\",\"name\":\"echo\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"once\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let profiles = Profiles::new();
+    let store = support::store();
+    let scripted = 2 + responses.len();
+    let mut script = vec![(200, "0", FIRST), (200, "0", SUCCESS)];
+    script.extend(
+        responses
+            .into_iter()
+            .map(|(status, body)| (status, "0", body)),
+    );
+    let mut fixture = Fixture::validated(script, |index, request| {
+        if index >= 3 {
+            assert_binding_controls(request);
+        } else {
+            assert!(!request.contains(BINDING_CONTROL));
+        }
+    })
+    .await;
+    let (local, agents, tools) = runner_fixture(
+        &store,
+        "anthropic",
+        &fixture.endpoint,
+        None,
+        None,
+        RunnerOptions {
+            scratch: Some(&profiles.0),
+            anthropic_model: "claude-opus-5-5",
+            api_key: Some("fixture-api-key"),
+        },
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let echo = |description: &'static str| {
+        let effect = calls.clone();
+        Arc::new(DynamicTool::new(
+            description,
+            parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#).unwrap(),
+            None,
+            None,
+            move |input, _| {
+                let effect = effect.clone();
+                Box::pin(async move {
+                    effect.fetch_add(1, Ordering::SeqCst);
+                    Ok(ycoding_ai::llm::ToolOutput {
+                        structured: input,
+                        content: Vec::new(),
+                    })
+                })
+            },
+        ))
+    };
+    let mut agent = ycoding_core::resources::agent::empty("build".into());
+    agent.system = Some("original system".into());
+    agents.publish(ycoding_core::resources::agent::Service::new(vec![
+        agent.clone(),
+    ]));
+    let original = tools
+        .register(
+            vec![("echo".into(), echo("Original echo"))],
+            Options::direct(),
+        )
+        .unwrap();
+    admit(&store).await;
+    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(local));
+    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
+    coordinator.run(&session).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let service = ycoding_core::session::store::Service::new(store.client());
+    let before = service.model_history(&session).unwrap();
+    drop(original);
+    let _changed = tools
+        .register(
+            vec![("echo".into(), echo("Changed echo"))],
+            Options::direct(),
+        )
+        .unwrap();
+    agent.system = Some(changed_system.into());
+    agents.publish(ycoding_core::resources::agent::Service::new(vec![agent]));
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
+            session_id: session.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
+            created: 2,
+        })
+        .await
+        .unwrap();
+    let outcome = coordinator.run(&session).await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), scripted, "{outcome:?}");
+    fixture.finish().await;
+    let first = request_body(&requests[0]);
+    let replay = request_body(&requests[2]);
+    assert_ne!(first["system"], replay["system"]);
+    assert_ne!(first["tools"], replay["tools"]);
+    assert!(requests[2].contains("fixture-signature"));
+    assert!(requests[2].matches("call_once").count() >= 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let after = service.model_history(&session).unwrap();
+    assert!(after.len() >= before.len());
+    assert_eq!(after[..before.len()], before[..]);
+    coordinator.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+    (requests, outcome.is_ok(), format!("{outcome:?}"))
+}
+
+#[tokio::test]
+async fn runner_recovers_direct_route_binding_error_after_top_level_system_and_tools_change() {
+    let appended_line = "Make no mistakes. :)";
+    let changed_system = format!("original system\n{appended_line}");
+    let (requests, succeeded, outcome) = replay_after_top_level_system_and_tools_change(
+        &changed_system,
+        vec![
+            (400, SIGNATURE_BINDING_ERROR_WITH_SYNTHETIC_REQUEST_ID),
+            (200, SUCCESS),
+        ],
+    )
+    .await;
+    assert!(succeeded, "{outcome}");
+    assert_eq!(requests.len(), 4);
+    let system_text = |request: &str| {
+        request_body(request)["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(system_text(&requests[0]), "original system");
+    assert_eq!(system_text(&requests[2]), changed_system);
+    assert_unchanged_retry(&requests[2], &requests[3]);
+    assert_eq!(request_body(&requests[3])["thinking"]["type"], "adaptive");
+}
+
+#[tokio::test]
+async fn runner_surfaces_direct_route_signature_error_when_binding_recovery_is_exhausted() {
+    let (requests, succeeded, outcome) = replay_after_top_level_system_and_tools_change(
+        "changed system",
+        vec![
+            (400, SIGNATURE_BINDING_ERROR_WITH_SYNTHETIC_REQUEST_ID),
+            (400, SIGNATURE_BINDING_ERROR_WITH_SYNTHETIC_REQUEST_ID),
+        ],
+    )
+    .await;
+    assert!(!succeeded);
+    assert_eq!(requests.len(), 4);
+    assert_binding_controls(&requests[3]);
+    assert!(outcome.contains("messages.2.content.0"), "{outcome}");
+    assert!(
+        outcome.contains("Invalid `signature` in `thinking` block"),
+        "{outcome}"
+    );
 }
 
 fn p1_settings() -> Settings {
