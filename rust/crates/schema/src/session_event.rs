@@ -116,7 +116,9 @@ pub fn definitions() -> Vec<crate::event::Definition> {
         durable("session.recall.recorded", 1),
         durable("session.lifecycle.recorded", 1),
         durable("session.harness.evaluated", 1),
+        durable("session.harness.proposed", 1),
         durable("session.harness.probed", 1),
+        durable("session.harness.composed", 1),
         durable("session.harness.adopted", 1),
         durable("session.harness.rolled-back", 1),
         durable("session.harness.reflected", 1),
@@ -604,6 +606,8 @@ fn canonical_field(
             harness::outcome(value, path).map(|text| Some(text.encode()))
         }
         ("session.harness.evaluated", "signals")
+        | ("session.harness.proposed", "candidates")
+        | ("session.harness.composed", "kept" | "dropped")
         | ("session.harness.probed", "tokens" | "latencyMs") => {
             canonical::<crate::schema::NonNegativeInt>(value, path)
         }
@@ -858,6 +862,8 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("insufficient", false),
             ("skipReason", true),
         ],
+        "session.harness.proposed" => &[("sessionID", false), ("candidates", false)],
+        "session.harness.composed" => &[("sessionID", false), ("kept", false), ("dropped", false)],
         "session.harness.probed" => &[
             ("sessionID", false),
             ("candidate", false),
@@ -1610,6 +1616,8 @@ event_data_type!(CueDetected, "session.cue.detected", Some(1));
 event_data_type!(RecallRecorded, "session.recall.recorded", Some(1));
 event_data_type!(LifecycleRecorded, "session.lifecycle.recorded", Some(1));
 event_data_type!(HarnessEvaluated, "session.harness.evaluated", Some(1));
+event_data_type!(HarnessProposed, "session.harness.proposed", Some(1));
+event_data_type!(HarnessComposed, "session.harness.composed", Some(1));
 event_data_type!(HarnessProbed, "session.harness.probed", Some(1));
 event_data_type!(HarnessAdopted, "session.harness.adopted", Some(1));
 event_data_type!(HarnessRolledBack, "session.harness.rolled-back", Some(1));

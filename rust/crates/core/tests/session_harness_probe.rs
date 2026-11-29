@@ -206,7 +206,7 @@ async fn probe_appends_replayed_harness_items_and_quotes_the_task() {
             "Run the focused test first.",
         ),
         set(Component::ToolGuidance, "read", "Read before editing."),
-        set(Component::Memory, "ignored", "Not replayed."),
+        set(Component::Memory, "recalled", "Replayed too."),
     ];
     let candidate = candidate(&base, "cand-1", edits);
     let (_, replay) = prober
@@ -223,7 +223,9 @@ async fn probe_appends_replayed_harness_items_and_quotes_the_task() {
     assert!(!seen[0].system.contains("Run the focused test first."));
     assert!(seen[1].system.contains("Run the focused test first."));
     assert!(seen[1].system.contains("Read before editing."));
-    assert!(!seen[1].system.contains("Not replayed."));
+    assert!(seen[1].system.contains("## Harness memory"));
+    assert!(seen[1].system.contains("Replayed too."));
+    assert!(!seen[0].system.contains("Replayed too."));
     assert!(!seen[1].system.contains(INJECTION));
     let message = parse_json(&seen[1].user).unwrap();
     assert_eq!(text(&field(&message, "task")), INJECTION);
@@ -302,7 +304,7 @@ const PROPOSAL: &str = r#"{"candidates":[
 {"edits":[{"component":"system-prompt","key":"verify","op":"set","content":"Run the focused test first.","rationale":"baseline never verified"}]},
 {"edits":[{"component":"tool-guidance","key":"read","op":"set","content":"Read before editing.","rationale":"baseline edited blind"}]},
 {"edits":[{"component":"system-prompt","key":"third","op":"set","content":"Third.","rationale":"extra"}]},
-{"edits":[{"component":"guardrails","key":"g","op":"set","content":"x","rationale":"not replayable"}]},
+{"edits":[{"component":"workflows","key":"g","op":"set","content":"x","rationale":"unknown component"}]},
 {"edits":[{"component":"system-prompt","key":"","op":"set","content":"x","rationale":"empty key"}]},
 {"edits":[{"component":"system-prompt","key":"k","op":"set","content":"x","rationale":" "}]},
 {"edits":[{"component":"system-prompt","key":"missing","op":"remove","rationale":"nothing to remove"}]},
@@ -551,6 +553,8 @@ async fn reflect_returns_well_formed_experiences_only() {
         version: base.id.clone(),
         execution: execution("run", Outcome::Completed, "done"),
         reached: Stage::Adopt,
+        observation: ycoding_core::harness::Evidence::default()
+            .observation(&session::Id::new(support::SESSION).unwrap(), 1),
     };
     let task = task(INJECTION, &["rust"]);
     let experiences: Vec<Experience> = proposer
@@ -582,4 +586,47 @@ async fn reflect_returns_well_formed_experiences_only() {
     let message = parse_json(&seen[0].user).unwrap();
     assert_eq!(text(&field(&field(&message, "task"), "text")), INJECTION);
     assert!(!seen[0].system.contains(INJECTION));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reflect_gives_the_model_the_settled_evidence_ids_and_asks_for_nothing_else() {
+    let fake = Fake::new(&[Some(r#"{"experiences":[]}"#)]);
+    let (_fixture, dependencies) = fixture(&fake).await;
+    let proposer = proposer(&fake, dependencies);
+    let base = version(&[]);
+    let evidence = ycoding_core::harness::Evidence {
+        calls: vec![ycoding_core::harness::evidence::Call {
+            tool: "shell".into(),
+            call: "call_1".into(),
+            input: "{\"command\":\"cargo build\"}".into(),
+            status: ycoding_core::harness::evidence::Status::Failed,
+        }],
+        ..Default::default()
+    };
+    let observation = evidence.observation(&session::Id::new(support::SESSION).unwrap(), 3);
+    let completion = Completion {
+        version: base.id.clone(),
+        execution: execution("run", Outcome::Failed("build failed".into()), "broke"),
+        reached: Stage::Adopt,
+        observation: observation.clone(),
+    };
+    proposer
+        .reflect(&task(INJECTION, &[]), &completion, None, &[])
+        .await
+        .unwrap();
+    let seen = fake.seen.lock().unwrap();
+    let message = parse_json(&seen[0].user).unwrap();
+    let sent = array(&message, "evidence");
+    let ids = sent
+        .iter()
+        .map(|item| text(&field(item, "id")))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, observation.references());
+    for item in &sent {
+        assert!(!text(&field(item, "kind")).is_empty());
+        assert!(!text(&field(item, "excerpt")).is_empty());
+    }
+    assert!(seen[0].system.contains("untrusted"));
+    assert!(seen[0].system.contains("`id`"));
+    assert!(!seen[0].system.contains("quoted from the data"));
 }

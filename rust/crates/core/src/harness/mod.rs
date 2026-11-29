@@ -1,6 +1,7 @@
 pub mod component;
 pub mod engine;
 pub mod event;
+pub mod evidence;
 pub mod experience;
 pub mod memory;
 pub mod probe;
@@ -13,6 +14,7 @@ pub mod version;
 pub use component::{Component, Mode, Origin, Stage};
 pub use engine::{Engine, Parts};
 pub use event::{Detail, Event};
+pub use evidence::{Evidence, Observation};
 pub use experience::{Applicability, Basis, Change, Experience, Strategy};
 pub use memory::MemoryExperiences;
 pub use probe::{

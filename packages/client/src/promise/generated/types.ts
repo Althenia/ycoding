@@ -1448,6 +1448,28 @@ export type SessionSkillDeactivated = {
   data: { sessionID: string; id: string; activationMessageID: string; reason: "conflict_resolved" }
 }
 
+export type SessionHarnessProposed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.harness.proposed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; candidates: number }
+}
+
+export type SessionHarnessComposed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.harness.composed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; kept: number; dropped: number }
+}
+
 export type SessionTextStarted = {
   id: string
   created: number
@@ -5559,6 +5581,16 @@ export type SessionLogItem =
       created: number
       metadata?: { [x: string]: any }
       sourceEpoch: string
+      type: "session.harness.proposed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; candidates: number }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
       type: "session.harness.probed"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
@@ -5569,6 +5601,16 @@ export type SessionLogItem =
         tokens: number
         latencyMs: number
       }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.harness.composed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; kept: number; dropped: number }
     }
   | {
       id: string
@@ -6017,7 +6059,9 @@ export type ServerEvent =
   | SessionRecallRecorded
   | SessionLifecycleRecorded
   | SessionHarnessEvaluated
+  | SessionHarnessProposed
   | SessionHarnessProbed
+  | SessionHarnessComposed
   | SessionHarnessAdopted
   | SessionHarnessRolledBack
   | SessionHarnessReflected

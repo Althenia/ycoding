@@ -354,10 +354,22 @@ export const publicEvents = [
     type: "ycoding.v5.SessionLogItemValue79",
   },
   {
+    name: "session.harness.proposed",
+    durable: true,
+    tag: 152,
+    type: "ycoding.v5.SessionLogItemValue84",
+  },
+  {
     name: "session.harness.probed",
     durable: true,
     tag: 148,
     type: "ycoding.v5.SessionLogItemValue80",
+  },
+  {
+    name: "session.harness.composed",
+    durable: true,
+    tag: 153,
+    type: "ycoding.v5.SessionLogItemValue85",
   },
   {
     name: "session.harness.adopted",

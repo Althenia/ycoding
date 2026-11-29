@@ -1,6 +1,6 @@
 export type LifecycleDecision = "continue" | "recover" | "complete"
 export type LifecycleBasis = "tool_results" | "answered" | "truncated" | "silent" | "unsettled"
-export type HarnessKind = "evaluated" | "probed" | "adopted" | "rolled-back" | "reflected"
+export type HarnessKind = "evaluated" | "proposed" | "probed" | "composed" | "adopted" | "rolled-back" | "reflected"
 
 type Base = { readonly id: string; readonly created: number }
 
@@ -34,7 +34,9 @@ const decisions: readonly string[] = ["continue", "recover", "complete"]
 const bases: readonly string[] = ["tool_results", "answered", "truncated", "silent", "unsettled"]
 const harnessTypes = new Set([
   "session.harness.evaluated",
+  "session.harness.proposed",
   "session.harness.probed",
+  "session.harness.composed",
   "session.harness.adopted",
   "session.harness.rolled-back",
   "session.harness.reflected",
@@ -80,6 +82,17 @@ function readHarness(base: Base, type: string, data: Record<string, unknown>): H
       ["insufficient", insufficient ? "yes" : "no"],
       ["skipped", skipReason],
     ])
+  }
+  if (event === "proposed") {
+    const candidates = count(data.candidates)
+    if (candidates === undefined) return undefined
+    return entry(`Proposed ${plural(candidates, "harness candidate", "harness candidates")}`, true, [["candidates", String(candidates)]])
+  }
+  if (event === "composed") {
+    const kept = count(data.kept)
+    const dropped = count(data.dropped)
+    if (kept === undefined || dropped === undefined) return undefined
+    return entry("Composed harness edits", true, [["kept", String(kept)], ["dropped", String(dropped)]])
   }
   if (event === "probed") {
     const candidate = text(data.candidate)

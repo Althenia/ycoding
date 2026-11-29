@@ -464,6 +464,23 @@ pub fn record(
                 experiences: payload::harness_experiences(data.field("experiences")?)?,
             }
         ),
+        Some("session.harness.proposed") => item!(
+            Value84,
+            SessionLogItemValue84,
+            v5::SessionLogItemValue84Data {
+                session_id: text(data, "sessionID")?,
+                candidates: count(data, "candidates")?,
+            }
+        ),
+        Some("session.harness.composed") => item!(
+            Value85,
+            SessionLogItemValue85,
+            v5::SessionLogItemValue85Data {
+                session_id: text(data, "sessionID")?,
+                kept: count(data, "kept")?,
+                dropped: count(data, "dropped")?,
+            }
+        ),
         Some("session.shell.started") => item!(
             Value28,
             SessionLogItemValue28,

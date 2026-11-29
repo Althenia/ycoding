@@ -323,6 +323,8 @@ export const wireAllocation: WireAllocation = {
       "session.harness.adopted",
       "session.harness.rolled-back",
       "session.harness.reflected",
+      "session.harness.proposed",
+      "session.harness.composed",
     ],
     ProviderRequest_Timing: [
       "firstOutputMs",
@@ -604,6 +606,8 @@ export const wireAllocation: WireAllocation = {
       "session_harness_adopted",
       "session_harness_rolled_back",
       "session_harness_reflected",
+      "session_harness_proposed",
+      "session_harness_composed",
     ],
     SessionLogItemValue24_data_change: [
       "launched",

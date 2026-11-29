@@ -1525,8 +1525,14 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "3": "sequential",
     "4": "disabled",
   },
+  "ycoding.v5.SessionLogItemValue84_type": {
+    "1": "session.harness.proposed",
+  },
   "ycoding.v5.SessionLogItemValue80_type": {
     "1": "session.harness.probed",
+  },
+  "ycoding.v5.SessionLogItemValue85_type": {
+    "1": "session.harness.composed",
   },
   "ycoding.v5.SessionLogItemValue81_type": {
     "1": "session.harness.adopted",

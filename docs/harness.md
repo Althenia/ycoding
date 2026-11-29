@@ -41,13 +41,21 @@ The `Ceiling` describes what a session may change; no edit can exceed it.
 
 `Proposer::reflect` turns a completed task into `Experience` records: a cue, a lesson, evidence, a confidence, the applicability (domains, components, agents) and the harness change it concerns. `Strategy` keeps successes and failures apart and `Basis` keeps observed facts apart from assumptions.
 
-`Engine::reflect` normalizes every record before storing it: empty cues or lessons are discarded, ids become lowercase slugs, evidence is deduplicated, confidence is clamped to 0–1, an experience without evidence becomes `Assumed`, assumed confidence is capped at 0.5, and a success is discarded unless the task completed. In adaptive mode reflection runs only after an adaptation or a task that did not complete.
+`Engine::reflect` normalizes every record before storing it: empty cues or lessons are discarded, ids become lowercase slugs, confidence is clamped to 0–1, and a success is discarded unless the task completed. In adaptive mode reflection runs only after an adaptation or a task that did not complete.
+
+Evidence comes from the runtime, not from the model. After a run settles, the runner reads the Session records written since the run started and builds an `Evidence` value from them: each settled tool call with its name, call id and result status, the Goal status of the Session or of the Goal that owns it, and the run error. The `Evidence` is reduced to an `Observation` whose durable identity is `obs-` followed by the first 16 hex characters of the SHA-256 of the Session id, the Step count and the evidence references. The same Session, Step count and evidence always produce the same identity.
+
+The reflection input carries these references as an `evidence` array of `{id, kind, excerpt}` objects, in this order: `observation:<id>`, `session:<id>`, `step:<n>`, one `tool:<name>:<call id>:<succeeded|failed>` per settled tool call, `goal:<status>` and `error:<message>`. The model cites supporting references by copying their `id` values; it quotes nothing else.
+
+`Engine::reflect` checks each cited string exactly against the observation's references and keeps only matches, in citation order and without duplicates. An experience with at least one match is `Observed` and stores only the matching references. An experience with no match, including one whose citations are all unknown or invented, or one recorded for an observation without evidence, is `Assumed`: its evidence is empty and its confidence is capped at 0.5. The full reference set is never substituted for a citation.
+
+Recall returns an experience as `Observed` only when it is not tagged `assumed` and has at least one stored evidence reference. Guidance includes only recalled experiences that are `Observed` with evidence, so an assumed experience never reaches a later Session's guidance. Experiences are stored with `verified: []`; reflection never records verification.
 
 `MemoryExperiences` stores each experience as an `Experience` OKF concept at `experiences/<id>` in a memory scope, using the memory service's experience support, and recalls them with the task text. Recall drops experiences whose applicability names a different agent or no shared domain. Memory requires every experience to cite evidence as a reference, so each evidence string is stored percent-encoded under a `harness://evidence/` resource and decoded on recall; an experience with no evidence is stored with the `harness://assumed` marker, tagged `assumed`, and comes back with empty evidence. The linked change is stored as the version id followed by the percent-encoded edit summaries, truncated to the reference limit.
 
 ## Configuration
 
-The `harness` runtime object turns adaptation on. Without it no harness runs and Sessions behave unchanged. With it, every Session run prepares a harness version before the first Step, appends the version's `system-prompt` and `tool-guidance` items to the Step system prompt, and records a reflection after the run settles. Fields merge independently in normal configuration order.
+The `harness` runtime object turns adaptation on. Without it no harness runs and Sessions behave unchanged. With it, every Session run prepares a harness version and recalls experiences before the first Step, appends harness guidance to the Step system prompt, and records a reflection after the run settles. The guidance has one part per item of the version in each of the eight components (`system-prompt`, `guardrails`, `memory`, `tool-guidance`, `subagents`, `skills`, `scripts`, `plugins`), written as `## Harness <component>`, `### <key>` and the content. Every recalled experience with `Observed` basis and at least one evidence reference adds a part `## Harness <component> experience`, `### <cue>` and the lesson, for each component in its applicability, or for `system-prompt` when it names none. An observation settled in one Session is therefore recalled into the guidance of later Sessions for every component it concerns. Fields merge independently in normal configuration order.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -63,7 +71,7 @@ The `harness` runtime object turns adaptation on. Without it no harness runs and
 | `harness.ceiling.max_item_bytes` | positive integer | `4096` | Largest content of one item. |
 | `harness.ceiling.max_items` | positive integer | `64` | Largest total item count. |
 
-Versions are stored under `<YCoding data directory>/harness` and experiences are stored as repository memory concepts. A probe is a dry replay: it sends the task to the helper model with the candidate's prompt items and executes no tools.
+Versions are stored under `<YCoding data directory>/harness` and experiences are stored as repository memory concepts. A probe is a dry replay: it sends the task to the helper model with the candidate's items for all eight components and executes no tools.
 
 ## Events
 

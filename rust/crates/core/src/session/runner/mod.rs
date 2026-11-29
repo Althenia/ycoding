@@ -1100,15 +1100,45 @@ impl Local {
             Some(task) => harness_hooks::prepare(&hooks, task).await,
             None => None,
         };
-        let outcome = self.run_steps(request, &mut run).await;
+        let after = self.last_message(&request.session_id);
+        let outcome = self.run_steps(request.clone(), &mut run).await;
         if let (Some(task), Some(run)) = (task, run) {
-            let result = match &outcome {
-                Ok(()) => crate::harness::Outcome::Completed,
-                Err(error) => crate::harness::Outcome::Failed(error.to_string()),
-            };
-            harness_hooks::reflect(&hooks, task, run, result).await;
+            let evidence = self.evidence(&task.session, after);
+            let ran = outcome
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            if let Err(error) = harness_hooks::reflect(&hooks, task, run, evidence, ran).await {
+                tracing::warn!(%error, "harness reflection failed");
+            }
         }
         outcome
+    }
+
+    fn last_message(&self, id: &session::Id) -> Option<i64> {
+        let snapshot = self.0.services.store.client.snapshot().ok()?;
+        super::history::latest_seq(&snapshot, id).ok().flatten()
+    }
+
+    fn evidence(&self, id: &session::Id, after: Option<i64>) -> crate::harness::Evidence {
+        let Ok(snapshot) = self.0.services.store.client.snapshot() else {
+            return crate::harness::Evidence::default();
+        };
+        let entries = super::history::entries_after(&snapshot, id, after).unwrap_or_default();
+        let mut evidence =
+            crate::harness::Evidence::from_messages(entries.iter().map(|entry| &entry.message));
+        let goals = super::autonomy::Service::new(self.0.services.store.client.clone());
+        let owner = goals
+            .goal_owner(id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| id.clone());
+        evidence.goal = goals
+            .get(&owner)
+            .ok()
+            .and_then(|state| state.goal)
+            .map(|goal| goal.status.as_str().to_owned());
+        evidence
     }
 
     fn pending_text(&self, id: &session::Id) -> String {
@@ -2045,7 +2075,8 @@ impl Local {
                 prepared.tool_choice = Some(llm::ToolChoice::None);
             }
             if let Some(run) = harness.as_ref() {
-                prepared.system = harness_hooks::apply(&prepared.system, &run.version);
+                prepared.system =
+                    harness_hooks::apply(&prepared.system, &run.version, &run.lessons);
             }
             prepared.system = cursor::system::system(&prepared.model, &prepared.system);
             prepared.generation.max_tokens = prepared

@@ -107,6 +107,8 @@ fn public_event(item: v5::SessionLogItem) -> Result<v5::PublicEvent, ProtocolErr
         Kind::Value81(event) => v5::public_event::Kind::SessionHarnessAdopted(event),
         Kind::Value82(event) => v5::public_event::Kind::SessionHarnessRolledBack(event),
         Kind::Value83(event) => v5::public_event::Kind::SessionHarnessReflected(event),
+        Kind::Value84(event) => v5::public_event::Kind::SessionHarnessProposed(event),
+        Kind::Value85(event) => v5::public_event::Kind::SessionHarnessComposed(event),
     };
     Ok(v5::PublicEvent { kind: Some(kind) })
 }

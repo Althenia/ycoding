@@ -69,6 +69,25 @@ test("harness events fold into the same ordered state and name their own event t
   ])
 })
 
+test("proposal and composition counts read as rows and malformed counts are rejected", () => {
+  const state = foldLifecycleEvents([
+    harness("proposed", { candidates: 3 }, "evt_p", 100),
+    harness("composed", { kept: 2, dropped: 1 }, "evt_c", 200),
+  ])
+  expect(state.entries.map((entry) => entry.id)).toEqual(["evt_p", "evt_c"])
+  expect(state.entries.every(lifecycleVisible)).toBe(true)
+  expect(lifecycleSummary(state.entries[0]!)).toEqual({ label: "Proposed 3 harness candidates", title: "Proposed 3 harness candidates", meta: "proposed" })
+  expect(lifecycleDetails(state.entries[0]!)).toEqual([{ label: "candidates", value: "3" }])
+  expect(lifecycleSummary(state.entries[1]!)).toEqual({ label: "Composed harness edits", title: "Composed harness edits", meta: "composed" })
+  expect(lifecycleDetails(state.entries[1]!)).toEqual([
+    { label: "kept", value: "2" },
+    { label: "dropped", value: "1" },
+  ])
+  expect(["session.harness.proposed", "session.harness.composed"].every(lifecycleEventType)).toBe(true)
+  for (const event of [harness("proposed", { candidates: -1 }), harness("proposed", {}), harness("composed", { kept: 1 }), harness("composed", { kept: 1.5, dropped: 0 })])
+    expect(foldLifecycleEvent(emptyLifecycle, event)).toBe(emptyLifecycle)
+})
+
 test("a sufficient baseline stays out of the transcript while a skip, rollback or experience shows", () => {
   const visible = (type: string, data: Record<string, unknown>) => {
     const state = foldLifecycleEvent(emptyLifecycle, harness(type, data))

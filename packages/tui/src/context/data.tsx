@@ -1829,7 +1829,9 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           break
         case "session.lifecycle.recorded":
         case "session.harness.evaluated":
+        case "session.harness.proposed":
         case "session.harness.probed":
+        case "session.harness.composed":
         case "session.harness.adopted":
         case "session.harness.rolled-back":
         case "session.harness.reflected":

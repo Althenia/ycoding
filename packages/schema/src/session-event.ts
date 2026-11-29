@@ -1121,6 +1121,16 @@ export const HarnessEvaluated = Event.durable({
 })
 export type HarnessEvaluated = typeof HarnessEvaluated.Type
 
+export const HarnessProposed = Event.durable({
+  type: "session.harness.proposed",
+  ...options,
+  schema: {
+    ...Base,
+    candidates: NonNegativeInt,
+  },
+})
+export type HarnessProposed = typeof HarnessProposed.Type
+
 export const HarnessProbed = Event.durable({
   type: "session.harness.probed",
   ...options,
@@ -1133,6 +1143,17 @@ export const HarnessProbed = Event.durable({
   },
 })
 export type HarnessProbed = typeof HarnessProbed.Type
+
+export const HarnessComposed = Event.durable({
+  type: "session.harness.composed",
+  ...options,
+  schema: {
+    ...Base,
+    kept: NonNegativeInt,
+    dropped: NonNegativeInt,
+  },
+})
+export type HarnessComposed = typeof HarnessComposed.Type
 
 export const HarnessAdopted = Event.durable({
   type: "session.harness.adopted",
@@ -1221,7 +1242,9 @@ export const Definitions = Event.inventory(
   RecallRecorded,
   LifecycleRecorded,
   HarnessEvaluated,
+  HarnessProposed,
   HarnessProbed,
+  HarnessComposed,
   HarnessAdopted,
   HarnessRolledBack,
   HarnessReflected,

@@ -2320,7 +2320,9 @@ message PublicEvent {
     SessionLogItemValue77 session_recall_recorded = 144 [(ycoding.v5.public_event) = { diagnostic_name: "session.recall.recorded" durable: true }];
     SessionLogItemValue78 session_lifecycle_recorded = 146 [(ycoding.v5.public_event) = { diagnostic_name: "session.lifecycle.recorded" durable: true }];
     SessionLogItemValue79 session_harness_evaluated = 147 [(ycoding.v5.public_event) = { diagnostic_name: "session.harness.evaluated" durable: true }];
+    SessionLogItemValue84 session_harness_proposed = 152 [(ycoding.v5.public_event) = { diagnostic_name: "session.harness.proposed" durable: true }];
     SessionLogItemValue80 session_harness_probed = 148 [(ycoding.v5.public_event) = { diagnostic_name: "session.harness.probed" durable: true }];
+    SessionLogItemValue85 session_harness_composed = 153 [(ycoding.v5.public_event) = { diagnostic_name: "session.harness.composed" durable: true }];
     SessionLogItemValue81 session_harness_adopted = 149 [(ycoding.v5.public_event) = { diagnostic_name: "session.harness.adopted" durable: true }];
     SessionLogItemValue82 session_harness_rolled_back = 150 [(ycoding.v5.public_event) = { diagnostic_name: "session.harness.rolled-back" durable: true }];
     SessionLogItemValue83 session_harness_reflected = 151 [(ycoding.v5.public_event) = { diagnostic_name: "session.harness.reflected" durable: true }];

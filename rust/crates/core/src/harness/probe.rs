@@ -1,4 +1,4 @@
-use super::{Harness, Origin, Stage, VersionId};
+use super::{Harness, Observation, Origin, Stage, VersionId};
 use ycoding_schema::session;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,4 +81,5 @@ pub struct Completion {
     pub version: VersionId,
     pub execution: Execution,
     pub reached: Stage,
+    pub observation: Observation,
 }
