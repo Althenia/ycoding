@@ -16,8 +16,9 @@ pub(super) struct Stream {
     request_id: String,
     pub(super) sub_id: String,
     scope: v5::Scope,
-    subscriber: Subscriber,
+    subscriber: Option<Subscriber>,
     accepted: bool,
+    overflowed: bool,
     result_handed: bool,
     held: Option<Arc<Item>>,
 }
@@ -134,9 +135,9 @@ impl Driver {
             return;
         };
         let wake = self.wake.clone();
-        let Ok(subscriber) = core
+        let Ok((subscriber, _)) = core
             .events
-            .subscribe(target, None, move || wake.notify_one())
+            .subscribe_with_watermark(target, None, move || wake.notify_one())
         else {
             return;
         };
@@ -148,8 +149,9 @@ impl Driver {
             request_id,
             sub_id,
             scope,
-            subscriber,
+            subscriber: Some(subscriber),
             accepted: false,
+            overflowed: false,
             result_handed: false,
             held: None,
         });
@@ -221,6 +223,15 @@ impl Driver {
         }
     }
 
+    fn overflow_stream(&mut self, position: usize) -> Progress {
+        let sub_id = self.streams[position].sub_id.clone();
+        let stream = &mut self.streams[position];
+        stream.subscriber = None;
+        stream.held = None;
+        stream.overflowed = true;
+        self.end_stream(&sub_id)
+    }
+
     fn advance_stream(&mut self, position: usize) -> Progress {
         let (request_id, sub_id, scope) = {
             let stream = &self.streams[position];
@@ -249,13 +260,20 @@ impl Driver {
                 Err(error) => return Progress::Failed(error),
             }
         }
+        if self.streams[position].overflowed {
+            return self.end_stream(&sub_id);
+        }
         loop {
             let item = match self.streams[position].held.take() {
                 Some(item) => item,
-                None => match self.streams[position].subscriber.next() {
-                    Ok(Some(item)) => item,
-                    Ok(None) => return Progress::Live,
-                    Err(_) => return Progress::Failed(ProtocolError::Limit),
+                None => match self.streams[position]
+                    .subscriber
+                    .as_ref()
+                    .map(Subscriber::next)
+                {
+                    Some(Ok(Some(item))) => item,
+                    Some(Ok(None)) | None => return Progress::Live,
+                    Some(Err(_)) => return self.overflow_stream(position),
                 },
             };
             let record = match event_record(

@@ -1448,3 +1448,90 @@ test("REQ-WIRE-011 a replacement connection discards events still buffered behin
     client.transport.close()
   }
 })
+
+function overflowHarness() {
+  const peer = new ScriptedPeer()
+  let subscriptions = 0
+  let sockets = 0
+  peer.onRequest = (dispatch) => {
+    if (dispatch.operation.diagnosticName === "event.subscribe") {
+      peer.subscribe(dispatch, `subscription-${++subscriptions}`)
+      return
+    }
+    if (dispatch.operation.diagnosticName === "event.unsubscribe") {
+      peer.result(dispatch, {
+        typeName: event_unsubscribe_ResultSchema.typeName,
+        payload: encodeStrict(event_unsubscribe_ResultSchema, create(event_unsubscribe_ResultSchema, { data: {} })),
+      })
+      return
+    }
+    peer.result(dispatch, { typeName: health_get_ResultSchema.typeName, payload: health() })
+  }
+  const client = make({
+    endpoint,
+    socket: () => {
+      sockets++
+      queueMicrotask(() => peer.socket.open())
+      return peer.socket
+    },
+  })
+  return { peer, client, sockets: () => sockets }
+}
+
+test("a server StreamEnd for one event.subscribe stream invalidates only that stream and leaves its sibling live", async () => {
+  const { peer, client, sockets } = overflowHarness()
+  try {
+    const first = client.event.subscribe()[Symbol.asyncIterator]()
+    const second = client.event.subscribe()[Symbol.asyncIterator]()
+    expect((await first.next()).value).toMatchObject({ type: "server.connected" })
+    expect((await second.next()).value).toMatchObject({ type: "server.connected" })
+    expect(sockets()).toBe(1)
+    expect([...peer.subscriptions.keys()]).toEqual(["subscription-1", "subscription-2"])
+
+    peer.events("subscription-1", [catalog("a_1"), catalog("a_2")])
+    peer.events("subscription-2", [catalog("b_1")])
+    peer.end("subscription-1")
+
+    expect((await first.next()).value).toMatchObject({ id: "a_1" })
+    expect((await first.next()).value).toMatchObject({ id: "a_2" })
+    const failure = await first.next().catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(V5ClientError)
+    expect(failure).toMatchObject({
+      status: "resync",
+      operation: "event.subscribe",
+      reason: "Subscription ended by the server; resume from the last durable cursor",
+    })
+    expect(client.transport.state).toBe("established")
+
+    expect((await second.next()).value).toMatchObject({ id: "b_1" })
+    peer.events("subscription-2", [catalog("b_2"), catalog("b_3")])
+    expect((await second.next()).value).toMatchObject({ id: "b_2" })
+    expect((await second.next()).value).toMatchObject({ id: "b_3" })
+    expect(client.transport.state).toBe("established")
+
+    await second.return?.()
+    peer.end("subscription-2")
+    expect(await second.next()).toEqual({ done: true, value: undefined })
+    expect((await client.health.get()).healthy).toBe(true)
+    expect(client.transport.state).toBe("established")
+    expect(sockets()).toBe(1)
+  } finally {
+    client.transport.close()
+  }
+})
+
+test("a server StreamEnd after the consumer returned an event.subscribe stream ends gracefully", async () => {
+  const { peer, client } = overflowHarness()
+  try {
+    const events = client.event.subscribe()[Symbol.asyncIterator]()
+    await events.next()
+    peer.events("subscription-1", [catalog("late_1")])
+    await events.return?.()
+    peer.end("subscription-1")
+    expect(await events.next()).toEqual({ done: true, value: undefined })
+    expect((await client.health.get()).healthy).toBe(true)
+    expect(client.transport.state).toBe("established")
+  } finally {
+    client.transport.close()
+  }
+})

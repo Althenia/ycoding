@@ -168,9 +168,13 @@ async fn coordination_updated(id: &str) {
     });
 }
 
-async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_lagging: bool) {
-    let _serial = SERIAL.lock().await;
-    catch_up().await;
+struct Session {
+    relay: Relay,
+    opening: Opening,
+    connector: Connector,
+}
+
+async fn connect() -> Session {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let origin = relay.origin();
     let control = Control::load(
@@ -213,18 +217,37 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_
         WAIT,
     )
     .await;
+    Session {
+        relay,
+        opening,
+        connector,
+    }
+}
+
+impl Session {
+    async fn close(self) {
+        self.connector.shutdown().await.unwrap();
+        self.relay.shutdown().await;
+    }
+}
+
+async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_lagging: bool) {
+    let _serial = SERIAL.lock().await;
+    catch_up().await;
+    let mut session = connect().await;
+    let generation = session.opening.generation;
     assert_eq!(
-        invalidations_within(&mut relay, opening.generation, QUIET).await,
+        invalidations_within(&mut session.relay, generation, QUIET).await,
         0
     );
 
     change(id).await;
     if pass_while_lagging {
-        nudge(&opening).await;
+        nudge(&session.opening).await;
     }
     assert!(!world().core.sessions.views_current().unwrap());
     assert_eq!(
-        invalidations_within(&mut relay, opening.generation, QUIET).await,
+        invalidations_within(&mut session.relay, generation, QUIET).await,
         0,
         "no invalidation may be pushed while the views lag"
     );
@@ -232,20 +255,19 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_
     catch_up().await;
     assert!(world().core.sessions.views_current().unwrap());
     first_invalidation(
-        &mut relay,
-        opening.generation,
+        &mut session.relay,
+        generation,
         "after the lagging views caught up",
         PUSH_WITHIN,
     )
     .await;
     assert_eq!(
-        invalidations_within(&mut relay, opening.generation, QUIET).await,
+        invalidations_within(&mut session.relay, generation, QUIET).await,
         0,
         "one change pushes exactly one invalidation"
     );
 
-    connector.shutdown().await.unwrap();
-    relay.shutdown().await;
+    session.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -277,4 +299,52 @@ async fn the_push_after_the_views_catch_up_arrives_without_any_tick() {
         true,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_connect_with_lagging_views_pushes_one_ready_invalidation_when_they_catch_up() {
+    let _serial = SERIAL.lock().await;
+    catch_up().await;
+    session_updated("ses_view_push_cold").await;
+    assert!(!world().core.sessions.views_current().unwrap());
+    let mut session = connect().await;
+    let generation = session.opening.generation;
+    assert_eq!(
+        invalidations_within(&mut session.relay, generation, QUIET).await,
+        0,
+        "nothing more is pushed while the views still lag"
+    );
+
+    catch_up().await;
+    first_invalidation(
+        &mut session.relay,
+        generation,
+        "after the cold connect's lagging views caught up",
+        PUSH_WITHIN,
+    )
+    .await;
+    assert_eq!(
+        invalidations_within(&mut session.relay, generation, QUIET).await,
+        0,
+        "the catch-up pushes exactly one ready invalidation"
+    );
+
+    session.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connect_with_current_views_pushes_no_extra_invalidation() {
+    let _serial = SERIAL.lock().await;
+    catch_up().await;
+    let mut session = connect().await;
+    let generation = session.opening.generation;
+    nudge(&session.opening).await;
+    catch_up().await;
+    assert_eq!(
+        invalidations_within(&mut session.relay, generation, QUIET).await,
+        0,
+        "only the handshake invalidation is sent"
+    );
+
+    session.close().await;
 }

@@ -583,6 +583,7 @@ pub struct Client {
     pub connection: Connection,
     started: Instant,
     pub hold: bool,
+    pub held_events: Vec<u64>,
     pub events: VecDeque<Event>,
     pub batches: VecDeque<v5::EventBatch>,
     pub ended: Vec<String>,
@@ -629,6 +630,7 @@ impl Client {
             connection,
             started: Instant::now(),
             hold: false,
+            held_events: Vec::new(),
             events: VecDeque::new(),
             batches: VecDeque::new(),
             ended: Vec::new(),
@@ -749,6 +751,9 @@ impl Client {
                 Decision::Closed(close) => self.events.push_back(Event::Closed(close)),
                 Decision::Events(batch) => {
                     let ordinal = ordinal.unwrap_or(0);
+                    if self.hold && ordinal > 0 {
+                        self.held_events.push(ordinal);
+                    }
                     if !self.hold && ordinal > 0 {
                         let now = self.now();
                         self.connection
@@ -763,6 +768,16 @@ impl Client {
                 Decision::Resync(resync) => self.resyncs.push(resync),
                 _ => {}
             }
+        }
+    }
+
+    pub fn release_held_events(&mut self) {
+        self.hold = false;
+        for ordinal in std::mem::take(&mut self.held_events) {
+            let now = self.now();
+            self.connection
+                .consume(v5::LedgerClass::Event, ordinal, now)
+                .unwrap();
         }
     }
 

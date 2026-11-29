@@ -56,6 +56,8 @@ On AGENT↔RELAY, transfer each authenticated client's complete immutable `Subsc
 
 On RELAY→REMOTE_CLIENT, `forwardEventBatch(batch, now)` reserves and queues a complete accepted batch without rewriting identity, scope, source epoch, event IDs, order or payload bytes. Its returned ticket belongs to that connection. EVENT accounting remains held through handoff until downstream cumulative consumption. `eventBatchReleased { ticket, consumed }` reports consumption or queued/connection teardown; drain `takeDecisions()` for queued removal. Hold the upstream receipt and aggregate reservation until every downstream ticket has released, then consume upstream. Never acknowledge upstream on enqueue or native handoff alone. Forwarding accepts only registered subscription identity and source epoch, and obeys the same fair scheduling, per-peer/event budgets and 30-second no-consumption deadline as locally produced batches.
 
+A producer that drops one overflowing subscriber ends only that subscription with StreamEnd. ResyncRequired is scope-wide: it invalidates every subscription on its scope, and a later StreamEnd for an invalidated subscription closes the connection, so it must not signal a single subscriber. Sibling subscriptions on the same scope and socket stay live and keep their own ordinary StreamEnd. The consumer treats the end of a subscription it did not cancel as loss and resumes from its last durable position.
+
 StreamEnd senders are exactly SERVER, AGENT and RELAY. RELAY reception releases the accepted identity but leaves its event-ledger receipt unconsumed; forward completion behind prior responsibility and consume only after downstream release. Endpoint roles retain applied-completion consumption.
 
 ## HTTP bulk ownership

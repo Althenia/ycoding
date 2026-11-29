@@ -710,8 +710,17 @@ export class LocalTransport {
       if (decision.type === "streamEnded") {
         const subscription = owner.streams.get(decision.subscriptionID)
         owner.streams.delete(decision.subscriptionID)
-        subscription?.stream.onReturn(async () => {})
-        subscription?.stream.end()
+        if (!subscription) continue
+        subscription.stream.onReturn(async () => {})
+        if (subscription.operation.diagnosticName === "event.subscribe" && !subscription.stream.consumerReturned)
+          subscription.stream.invalidate(
+            new V5ClientError(
+              "resync",
+              "event.subscribe",
+              "Subscription ended by the server; resume from the last durable cursor",
+            ),
+          )
+        else subscription.stream.end()
         continue
       }
       if (decision.type === "resync") {

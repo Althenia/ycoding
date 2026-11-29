@@ -744,6 +744,7 @@ async fn connect(
                             control.publish(intent.generation, State::On, None);
                             let body = v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::InventoryInvalidated(v5::InventoryInvalidated {})) });
                             driver.machine.enqueue(body.clone(), driver.reserve(v5::LedgerClass::Normal, body), driver.now()).map_err(protocol_error)?;
+                            invalidation_pending = !core.sessions.views_current().unwrap_or(false);
                         },
                         Decision::Request(request) => {
                             driver.consume(ordinal)?;

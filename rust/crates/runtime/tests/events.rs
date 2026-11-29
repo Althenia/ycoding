@@ -7,7 +7,9 @@ use tokio::{
     sync::Mutex,
     time::{sleep, timeout},
 };
-use ycoding_protocol::v5;
+use ycoding_core::event_feed::{Data, Ephemeral};
+use ycoding_core::ycoding_schema::parse_json;
+use ycoding_protocol::{connection::Budgets, v5};
 use ycoding_runtime::{LocalAuth, standard};
 
 static SERIAL: Mutex<()> = Mutex::const_new(());
@@ -493,6 +495,214 @@ async fn log_follow_is_driven_by_the_feed_and_releases_it_on_disconnect() {
 
         drop(client);
         subscribers_settle_at(0).await;
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+fn interaction(session: &str, index: usize) -> Ephemeral {
+    let data = Data::decode(
+        "session.interaction.changed",
+        &parse_json(&format!(
+            r#"{{"sessionID":"{session}","generation":"12345678-1234-4234-8234-{index:012}"}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    Ephemeral {
+        id: format!("evt_overflow_{session}_{index}").into(),
+        created: 42,
+        session: data.session().unwrap(),
+        data,
+        location: None,
+        metadata: None,
+    }
+}
+
+fn ephemeral_ids(client: &Client, subscription: &str) -> Vec<String> {
+    client
+        .batches
+        .iter()
+        .filter(|batch| batch.subscription_id == subscription)
+        .flat_map(|batch| &batch.events)
+        .filter(|record| record.durable.is_none())
+        .map(|record| record.event_id.clone())
+        .collect()
+}
+
+fn durable_sequences(client: &Client, subscription: &str) -> Vec<u64> {
+    client
+        .batches
+        .iter()
+        .filter(|batch| batch.subscription_id == subscription)
+        .flat_map(|batch| &batch.events)
+        .filter(|record| !record.event_id.starts_with("log-synced-"))
+        .filter_map(|record| record.durable.as_ref().map(|durable| durable.sequence))
+        .collect()
+}
+
+async fn waits(label: &str, client: &mut Client, mut done: impl FnMut(&Client) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(client) {
+        assert!(Instant::now() < deadline, "not reached in time: {label}");
+        client.run_for(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overflowing_subscription_ends_alone_and_resumes_from_the_durable_cursor() {
+    const SESSION: &str = "ses_interrupt";
+    const BEFORE_SIBLING: usize = 3_500;
+    const AFTER_SIBLING: usize = 2_000;
+    let _serial = SERIAL.lock().await;
+    bounded(async {
+        let mut configured = services(LocalAuth::disabled(), true);
+        configured.budgets = Budgets {
+            event_queue_count: 16,
+            ..Budgets::default()
+        };
+        let server = start(configured, standard().unwrap()).await;
+        let mut slow = Client::open_with(
+            server.address(),
+            &[],
+            Budgets {
+                event_window_bytes: 64 * 1024,
+                ..Budgets::default()
+            },
+        )
+        .await
+        .unwrap();
+        let scope = session_scope(SESSION);
+        let id = slow
+            .send(
+                "event.subscribe",
+                global(),
+                subscribe_request(scope.clone()),
+            )
+            .await;
+        let overflowing = slow.subscribe_events(&id, scope.clone()).await;
+        admit(&mut slow, SESSION, "msg_ev_gap_1").await;
+        waits("first durable event seen", &mut slow, |client| {
+            seen(client, "msg_ev_gap_").len() == 1
+        })
+        .await;
+        let cursor = seen(&slow, "msg_ev_gap_")[0].sequence;
+
+        slow.hold = true;
+        for index in 0..BEFORE_SIBLING {
+            world().core.events.publish(interaction(SESSION, index));
+        }
+        let id = slow
+            .send(
+                "event.subscribe",
+                global(),
+                subscribe_request(scope.clone()),
+            )
+            .await;
+        let sibling = slow.subscribe_events(&id, scope.clone()).await;
+        subscribers_settle_at(2).await;
+        for index in BEFORE_SIBLING..BEFORE_SIBLING + AFTER_SIBLING {
+            world().core.events.publish(interaction(SESSION, index));
+        }
+        subscribers_settle_at(1).await;
+
+        slow.release_held_events();
+        waits(
+            "connection closed or the overflowing stream ended",
+            &mut slow,
+            |client| client.close.is_some() || client.ended.contains(&overflowing),
+        )
+        .await;
+        assert!(
+            slow.close.is_none(),
+            "the overflow must not close the connection: {:?}",
+            slow.close
+        );
+        assert_eq!(slow.ended, vec![overflowing.clone()]);
+        assert!(slow.resyncs.is_empty(), "no scope-wide resync is allowed");
+        let delivered = ephemeral_ids(&slow, &overflowing).len();
+        assert!(delivered < BEFORE_SIBLING + AFTER_SIBLING);
+
+        admit(&mut slow, SESSION, "msg_ev_gap_2").await;
+        world()
+            .core
+            .events
+            .publish(interaction(SESSION, BEFORE_SIBLING + AFTER_SIBLING));
+        let expected = (BEFORE_SIBLING..=BEFORE_SIBLING + AFTER_SIBLING)
+            .map(|index| format!("evt_overflow_{SESSION}_{index}"))
+            .collect::<Vec<_>>();
+        waits(
+            "sibling receives its ephemeral events in order",
+            &mut slow,
+            |client| ephemeral_ids(client, &sibling).len() == expected.len(),
+        )
+        .await;
+        assert_eq!(ephemeral_ids(&slow, &sibling), expected);
+        assert!(slow.close.is_none());
+        assert_eq!(slow.ended, vec![overflowing.clone()]);
+
+        let log = slow
+            .send(
+                "session.log",
+                session_scope(SESSION),
+                log_request(SESSION, Some(cursor), Some(true)),
+            )
+            .await;
+        let replay = slow.subscribe_log(&log, session_scope(SESSION)).await;
+        waits(
+            "replay delivers the missed durable event",
+            &mut slow,
+            |client| {
+                seen(client, "msg_ev_gap_2")
+                    .iter()
+                    .any(|event| event.sequence > cursor)
+            },
+        )
+        .await;
+        admit(&mut slow, SESSION, "msg_ev_gap_3").await;
+        waits(
+            "replay and sibling both deliver the live event",
+            &mut slow,
+            |client| seen(client, "msg_ev_gap_3").len() == 2,
+        )
+        .await;
+        let sequences = durable_sequences(&slow, &replay);
+        assert!(
+            sequences.iter().all(|sequence| *sequence > cursor)
+                && sequences.windows(2).all(|pair| pair[0] < pair[1]),
+            "replay is strictly increasing and starts after the cursor: {sequences:?}"
+        );
+        let heard = seen(&slow, "msg_ev_gap_");
+        let count = |input: &str| heard.iter().filter(|event| event.input == input).count();
+        assert_eq!(count("msg_ev_gap_1"), 1, "nothing at or below the cursor");
+        assert_eq!(
+            count("msg_ev_gap_2"),
+            2,
+            "sibling stream plus the one replay"
+        );
+        assert_eq!(
+            count("msg_ev_gap_3"),
+            2,
+            "sibling stream plus the one replay"
+        );
+
+        let _: v5::EventUnsubscribeResult = success(
+            slow.call(
+                "event.unsubscribe",
+                global(),
+                v5::EventUnsubscribeRequest {
+                    subscription_id: sibling.clone(),
+                }
+                .encode_to_vec(),
+            )
+            .await,
+        );
+        waits("sibling stream ended by unsubscribe", &mut slow, |client| {
+            client.ended.contains(&sibling)
+        })
+        .await;
+        assert!(slow.close.is_none());
+        assert!(slow.resyncs.is_empty());
         server.shutdown().await.unwrap();
     })
     .await;
