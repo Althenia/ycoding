@@ -233,6 +233,7 @@ export type RemoteStoreState = {
   readonly dismissedPredictions: readonly { readonly sessionID: string; readonly scope: string; readonly source: string }[]
   /** Bumps whenever the device connection is replaced or ended; read resources are keyed by device and generation. */
   readonly generation: number
+  readonly inventoryRevision?: number
   readonly sessionCreation?: SessionCreation
   readonly activeSessionID?: string
   readonly view?: SessionView
@@ -3508,6 +3509,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         },
         onNotices: (frame) => applyNotices(created, frame, deviceID),
         onSessions: () => {
+          if (!isCurrentConnection(created)) return
+          setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })
           invalidateCoordination(created)
           applySessionsFrame(created)
         },

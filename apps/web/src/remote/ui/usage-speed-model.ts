@@ -198,12 +198,3 @@ export function speedCells(speed: UsageReportRow["speed"]) {
     ttft: latencyLabel(speed?.firstOutputP95Ms),
   }
 }
-
-export function dashboardBusy(
-  view: { readonly kind: string; readonly refreshing?: boolean; readonly stale?: boolean; readonly info?: Pick<UsageDashboardReady, "live"> },
-  manualRefresh: boolean,
-) {
-  if (view.kind === "loading" || view.kind === "preparing") return true
-  if (view.kind !== "ready" || view.refreshing !== true) return false
-  return view.stale === true || manualRefresh || (view.info?.live.active ?? 0) === 0
-}

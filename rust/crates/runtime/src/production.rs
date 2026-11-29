@@ -984,6 +984,7 @@ impl Core {
             telemetry: ycoding_core::telemetry::Service::new(client, telemetry_settings.clone()),
             keep_awake,
             provider_usage: Some(provider_usage),
+            quota_published: Some(factory.globals.composition.quota_published()),
             retention: telemetry_settings,
             state: factory.options.roots.state.clone(),
             sessions: sessions.clone(),

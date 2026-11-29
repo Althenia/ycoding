@@ -23,6 +23,7 @@ pub(super) struct Composition {
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: Wake,
     consumers: Mutex<Option<ViewConsumers>>,
+    quota_published: watch::Sender<()>,
 }
 
 struct Reports {
@@ -155,6 +156,7 @@ impl Composition {
             inputs,
             wake,
             consumers: Mutex::new(None),
+            quota_published: watch::Sender::new(()),
         })
     }
 
@@ -168,7 +170,7 @@ impl Composition {
         *self.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(Inputs {
             views,
             quota: quota.clone(),
-            locations,
+            locations: locations.clone(),
         });
         *self
             .consumers
@@ -178,7 +180,30 @@ impl Composition {
         client.observe_commits(move |_| wake.notify());
         let wake = self.wake.clone();
         quota.observe_changes(move || wake.notify());
+        let quota_published = self.quota_published.clone();
+        quota.observe_publications(move |location, generation| {
+            if locations
+                .get()
+                .and_then(|locations| locations.upgrade())
+                .is_some_and(|locations| {
+                    locations.current_sets().iter().any(|set| {
+                        set.info.directory == location.directory
+                            && set.info.workspace_id == location.workspace_id
+                            && set
+                                .production
+                                .as_ref()
+                                .is_some_and(|owner| owner.generation == generation)
+                    })
+                })
+            {
+                quota_published.send_replace(());
+            }
+        });
         self.wake.notify();
+    }
+
+    pub fn quota_published(&self) -> watch::Sender<()> {
+        self.quota_published.clone()
     }
 
     pub fn wake(&self) -> Wake {

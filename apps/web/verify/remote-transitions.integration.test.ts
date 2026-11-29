@@ -53,7 +53,7 @@ describe("remote route transitions with a slow relay", () => {
     } finally { await page.close() }
   }, 60_000)
 
-  test("returning to Usage within the stale window shows cached content on the first frame without a usage read", async () => {
+  test("returning to Usage shows staged content on the first frame and rereads once", async () => {
     const page = await requireBrowser().openPage()
     try {
       await openConversation(page, 400)
@@ -63,11 +63,11 @@ describe("remote route transitions with a slow relay", () => {
       const frames = await follow(page, usage)
       await Bun.sleep(900)
       expect(frames[0]?.content, `cached usage paints on the first frame: ${JSON.stringify(frames.slice(0, 3))}`).toBe(true)
-      expect((await drain(page)).filter((entry) => entry.operation.startsWith("usage."))).toEqual([])
+      expect((await drain(page)).map((entry) => entry.operation).filter((operation) => operation.startsWith("usage."))).toEqual(["usage.dashboard"])
     } finally { await page.close() }
   }, 60_000)
 
-  test("hovering the Usage link preloads its reads so the click paints content on the first frame", async () => {
+  test("hovering the Usage link does not read until entry", async () => {
     const page = await requireBrowser().openPage()
     try {
       await openConversation(page, 400)
@@ -75,17 +75,14 @@ describe("remote route transitions with a slow relay", () => {
       const link = await page.evaluate(`(() => {
         const box = document.querySelector('.activity-bar a[href="/remote/usage"]').getBoundingClientRect()
         return { x: box.left + box.width / 2, y: box.top + box.height / 2 }
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]) } })
-      const hoveredAt = await page.evaluate("performance.now()", decodeNumber)
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) } })
       await page.mouse("mouseMoved", link.x, link.y)
-      await until(page, `window.requestLog.some((entry) => entry.operation === "usage.dashboard")`)
-      const preloaded = await drain(page)
-      expect(preloaded.map((entry) => entry.operation).filter((operation) => operation.startsWith("usage.")), "hover preload reads Usage through one composed operation").toEqual(["usage.dashboard"])
-      expect(Math.max(...preloaded.map((entry) => entry.at)) - hoveredAt, "the hover, not the idle warm-up, issued the reads").toBeLessThan(1_000)
-      const frames = await follow(page, usage)
-      expect(frames[0]?.content, `preloaded usage paints on the first frame: ${JSON.stringify(frames.slice(0, 3))}`).toBe(true)
-      await Bun.sleep(600)
+      await until(page, `document.querySelector('.activity-bar a[href="/remote/usage"]:hover')`)
+      await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
       expect((await drain(page)).filter((entry) => entry.operation.startsWith("usage."))).toEqual([])
+      const frames = await follow(page, usage)
+      expect(frames[0]?.frame).toBe(true)
+      expect((await drain(page)).map((entry) => entry.operation).filter((operation) => operation.startsWith("usage."))).toEqual(["usage.dashboard"])
     } finally { await page.close() }
   }, 60_000)
 
@@ -126,7 +123,7 @@ describe("remote route transitions with a slow relay", () => {
         tour.push(...await drain(page))
       }
       expect(tour.map((entry) => entry.operation).filter((operation) => operation.startsWith("usage.")),
-        "Usage reads through one composed operation when its page first opens, and the second visit reuses it").toEqual(["usage.dashboard"])
+        "Usage issues one composed read per entry").toEqual(["usage.dashboard", "usage.dashboard"])
       expect(tour.map((entry) => entry.operation).filter((operation) => operation === "workspace.list"),
         "warmed workspace reads are not read again during the tour").toEqual([])
       expect(tour.map((entry) => entry.operation).filter((operation) => operation === "machine.keepAwake.get"),

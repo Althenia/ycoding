@@ -364,6 +364,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const [usageLanded, setUsageLanded] = createSignal<string>()
   const [activation, setActivation] = createSignal(0)
   const ownsUsageRoute = () => usageDevice() === undefined || usageDevice() === usageLanded()
+  const usageActive = () => view() === "/remote/usage" && routeError() === undefined && ownsUsageRoute()
   const landOnMachine = (deviceID: string, landing: string, copy: { readonly unavailable: string; readonly offline: string }) => {
     const device = state().devices.find((item) => item.id === deviceID)
     if ((device?.status !== "active" || !device.online) && deviceID !== state().activeDeviceID && reread !== landing) {
@@ -678,7 +679,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   <RoutePanel active={view() === "/remote/projects"}><ProjectsPage data={projects} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/workspaces"}><WorkspacesPage /></RoutePanel>
                   <RoutePanel active={view() === "/remote/usage" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
-                  <RoutePanel active={view() === "/remote/usage" && routeError() === undefined && ownsUsageRoute()}><UsagePage /></RoutePanel>
+                  <RoutePanel active={usageActive()}><UsagePage active={usageActive()} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/settings"}><SettingsPage office={office} phoneLayout={phoneLayout()} /></RoutePanel>
                 </>}>
                 <LoadingPlaceholder kind="screen" label="Checking account and connecting to machine…" />

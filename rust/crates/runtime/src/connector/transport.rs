@@ -512,6 +512,7 @@ async fn connect(
         })
         .map_err(|_| Error::Transport)?;
     core.sessions.wake_on_view_progress(Arc::downgrade(&wake));
+    let mut quota_published = core.quota_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completed, mut results) =
         mpsc::channel::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
@@ -538,7 +539,15 @@ async fn connect(
         }
         reap(&mut tasks.jobs).await?;
         if driver.established {
-            let woke = std::mem::take(&mut woken);
+            let quota_changed = quota_published.as_mut().is_some_and(|publication| {
+                if publication.has_changed().unwrap_or(false) {
+                    publication.borrow_and_update();
+                    true
+                } else {
+                    false
+                }
+            });
+            let woke = std::mem::take(&mut woken) || quota_changed;
             let mut raised = false;
             while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
                 driver.notification_event(core, &item)?;
@@ -547,7 +556,7 @@ async fn connect(
             while coordination.next().map_err(|_| Error::Transport)?.is_some() {
                 raised = true;
             }
-            invalidation_pending |= raised;
+            invalidation_pending |= raised || quota_changed;
             if invalidation_pending
                 && (raised || woke)
                 && core.sessions.views_current().unwrap_or(false)
@@ -674,6 +683,16 @@ async fn connect(
         tokio::select! {
             _ = &mut expiry => return Err(ConnectionFailure::CredentialRenewal.into()),
             _ = wake.notified() => { woken = true; },
+            changed = async {
+                if let Some(publication) = &mut quota_published {
+                    publication.changed().await.is_ok()
+                } else {
+                    false
+                }
+            }, if driver.established && quota_published.is_some() => {
+                invalidation_pending |= changed;
+                woken |= changed;
+            },
             _ = async { match deadline { Some(due) => tokio::time::sleep_until(due.into()).await, None => std::future::pending().await } } => {},
             result = results.recv() => {
                 let Some((id, settled)) = result else { return Err(Error::Transport); };
@@ -740,6 +759,9 @@ async fn connect(
                                 tracing::warn!(local_digest = CONTRACT_DIGEST, peer_digest, "Contract digest differs");
                             }
                             opened.store(true, Ordering::Release);
+                            if let Some(quota_published) = &mut quota_published {
+                                quota_published.borrow_and_update();
+                            }
                             driver.established = true;
                             control.publish(intent.generation, State::On, None);
                             let body = v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::InventoryInvalidated(v5::InventoryInvalidated {})) });

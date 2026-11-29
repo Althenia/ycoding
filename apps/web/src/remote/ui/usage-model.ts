@@ -1,4 +1,4 @@
-import type { RemoteUsageDashboard, RemoteUsageDashboardInput, RemoteUsageForecast, RemoteUsageProvider, RemoteUsageReportInput, RemoteUsageReportValue, RemoteUsageSummaryValue, RemoteUsageTokens } from "@ycoding-ai/remote"
+import type { RemoteUsageDashboard, RemoteUsageForecast, RemoteUsageProvider, RemoteUsageReportInput, RemoteUsageReportValue, RemoteUsageSummaryValue, RemoteUsageTokens } from "@ycoding-ai/remote"
 import type { ModelRefView } from "../projection"
 import { costText, type CostPresentation } from "./usage-accounting"
 import type { UsageFiltersPresentation, UsageGroupPresentation } from "./usage-filter-model"
@@ -11,47 +11,42 @@ export type UsageReport = RemoteUsageReportValue["data"]
 export type UsageReportRow = UsageReport["rows"][number]
 export type UsageReportInput = RemoteUsageReportInput
 
-export type UsageDashboardInput = RemoteUsageDashboardInput
 export type UsageDashboardReady = Extract<RemoteUsageDashboard, { readonly status: "ready" }>
-export type UsageDashboardSlots = Pick<UsageDashboardReady, "daily" | "monthly" | "breakdown">
-export type UsageDashboardHeld = { readonly sameRecipe: boolean; readonly accounting: UsageDashboardSlots; readonly envelope?: UsageDashboardReady }
-export type UsageDashboardView =
-  | { readonly kind: "idle" | "unsupported" | "preparing" }
-  | { readonly kind: "loading"; readonly retained?: UsageDashboardSlots }
-  | { readonly kind: "error"; readonly message: string; readonly retained?: UsageDashboardSlots }
-  | { readonly kind: "ready"; readonly info: UsageDashboardReady; readonly refreshing: boolean; readonly stale: boolean }
-
-export function usageDashboardView(
-  read: {
-    readonly status: "idle" | "loading" | "ready" | "unsupported" | "error"
-    readonly data?: RemoteUsageDashboard | undefined
-    readonly message?: string | undefined
-  },
-  held?: UsageDashboardHeld,
-): UsageDashboardView {
-  if (read.status === "unsupported") return { kind: "unsupported" }
-  if (read.status === "error") {
-    const message = read.message ?? "Usage could not be loaded."
-    return held !== undefined && !held.sameRecipe ? { kind: "error", message, retained: held.accounting } : { kind: "error", message }
-  }
-  const data = read.data
-  if (data?.status === "error") return { kind: "error", message: data.message }
-  if (data?.status === "preparing") return { kind: "preparing" }
-  if (data?.status === "ready") return { kind: "ready", info: data, refreshing: read.status === "loading", stale: false }
-  if (read.status !== "loading") return { kind: "idle" }
-  if (held === undefined) return { kind: "loading" }
-  return held.envelope === undefined ? { kind: "loading", retained: held.accounting } : { kind: "ready", info: held.envelope, refreshing: true, stale: true }
+export const usageReportSlots = ["daily", "monthly", "breakdown"] as const
+export type UsageReportSlot = (typeof usageReportSlots)[number]
+export type UsageSectionName = UsageReportSlot | "overview" | "quota"
+export type UsageSection<T> = {
+  readonly phase: "loading" | "preparing" | "ready" | "error" | "unsupported"
+  readonly data?: T
+  readonly asOf?: number
+  readonly message?: string
+}
+export type UsageOverview = Pick<UsageDashboardReady, "live" | "backfilling">
+export type UsageQuota = Extract<UsageDashboardReady["quota"], { readonly status: "ready" }>
+export type UsageStage = {
+  readonly overview?: UsageSection<UsageOverview>
+  readonly quota?: UsageSection<UsageQuota>
+  readonly reports: Readonly<Record<string, UsageSection<UsageReport>>>
 }
 
-export type UsageQuotaView =
-  | { readonly kind: "none" | "preparing" }
-  | { readonly kind: "error"; readonly message: string }
-  | { readonly kind: "ready"; readonly providers: readonly UsageProvider[]; readonly forecast: RemoteUsageForecast }
+export const usageStageReportKey = (slot: UsageReportSlot, input: UsageReportInput) => `${slot}:${reportKey(input)}`
 
-export function usageQuotaView(info: UsageDashboardReady | undefined): UsageQuotaView {
-  if (info === undefined) return { kind: "none" }
-  if (info.quota.status === "error") return { kind: "error", message: info.quota.message }
-  return info.quota.status === "ready" ? { kind: "ready", providers: info.quota.providers, forecast: info.quota.forecast } : { kind: "preparing" }
+export function settleUsageSection<T>(previous: UsageSection<T> | undefined, result: UsageSection<T>): UsageSection<T> {
+  if (result.phase !== "ready") return { ...result, data: previous?.data, asOf: previous?.asOf }
+  if (result.asOf !== undefined && previous?.asOf !== undefined && result.asOf < previous.asOf)
+    return { phase: "ready", data: previous.data, asOf: previous.asOf }
+  return result
+}
+
+export const usageProviderKey = (provider: UsageProvider) => `${provider.providerID}\u0000${provider.profile ?? ""}`
+
+export function retainFailedQuotas(previous: UsageQuota | undefined, quota: UsageQuota): UsageQuota {
+  if (previous === undefined) return quota
+  return { ...quota, providers: quota.providers.map((provider) => {
+    if (provider.status !== "error" || provider.windows.length > 0) return provider
+    const staged = previous.providers.find((item) => usageProviderKey(item) === usageProviderKey(provider))
+    return staged === undefined ? provider : { ...provider, windows: staged.windows }
+  }) }
 }
 
 export function matchingQuotaForecast(provider: UsageProvider, window: UsageWindow, forecasts: RemoteUsageForecast["quotas"] | undefined) {
@@ -258,7 +253,7 @@ export const usageZoneKey = "ycoding.remote.usage.timeZone"
 
 export type UsageBreakdown = Pick<UsageReportInput, "offset" | "sort" | "order" | "providerID" | "profile" | "modelID" | "selectedEffort" | "from" | "to"> & { readonly group: UsageGroupPresentation; readonly range?: UsageFiltersPresentation["range"] }
 
-/** The report reads the Usage page opens with; the day boundary, not the clock, keys them so a revisit or preload reuses the same reads. */
+/** The day boundary, not the display clock, defines the report recipes. */
 export function usageReportInputs(now: number, timeZone: string | undefined, breakdown: UsageBreakdown = { group: "model", offset: 0, sort: "cost", order: "desc" }) {
   const bounds = usageBounds(now, timeZone)
   const zone = timeZone === undefined ? {} : { timeZone }

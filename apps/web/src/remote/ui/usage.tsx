@@ -1,9 +1,7 @@
 import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js"
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
-import { usageRead } from "../queries"
 import { Icon } from "../../ui/icon"
-import { LoadingPlaceholder } from "./loading"
 import type { RemoteUsageForecast } from "@ycoding-ai/remote"
 import { UsageFilterControls, UsageFilterSummary, UsageGroupControl } from "./usage-filters"
 import { defaultUsageFilters, defaultUsageGroup, usageGroups, type UsageFiltersPresentation, type UsageGroupPresentation } from "./usage-filter-model"
@@ -12,10 +10,10 @@ import { ModelIncidents } from "./model-incidents"
 import { ProviderLogo } from "./provider-logo"
 import { QuotaForecastStatus, UsageDetails, UsageStatisticsDetails } from "./usage-cost"
 import { GenerationOverview, ModelSpeedComparison, UsageTrends } from "./usage-speed"
-import { UsageHeading } from "./usage-sections"
-import { dailyScopeLabel, dashboardBusy, speedCells } from "./usage-speed-model"
+import { UsageHeading, UsageSectionFeedback } from "./usage-sections"
+import { dailyScopeLabel, speedCells } from "./usage-speed-model"
 import { consumptionNeedsProfile, consumptionRow, forecastDetails, joinParts, providerProvenanceLines } from "./usage-accounting"
-import { compactUsageTotal, dailySpend, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tooltipPosition, usageReportInputs, usageZoneKey, visibleProviders, type SpendDay, usageDashboardView, usageQuotaView, type UsageDashboardInput, type UsageDashboardReady, type UsageDashboardSlots, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
+import { compactUsageTotal, dailySpend, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tooltipPosition, usageReportInputs, usageReportSlots, usageZoneKey, visibleProviders, type SpendDay, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
 import "./usage.css"
 
 const groups = usageGroups.map((group) => group.value)
@@ -29,9 +27,7 @@ const count = (value: number) => new Intl.NumberFormat().format(value)
 const distributionColors = ["var(--yc-green-ink)", "var(--yc-amber-ink)", "var(--yc-ink-secondary)", "var(--yc-mint-graphic)", "var(--yc-line-field)"]
 const tileIDs = ["today", "yesterday", "last30"] as const
 const tileLabels = { today: "Today", yesterday: "Yesterday", last30: "Last 30 days" }
-const providerKey = (provider: UsageProvider) => `${provider.providerID}\u0000${provider.profile ?? ""}`
-
-export function UsagePage() {
+export function UsagePage(props: { readonly active?: boolean }) {
   const remote = useRemote()
   const usagePhone = createUsagePhone()
   const openedAt = Date.now()
@@ -43,12 +39,10 @@ export function UsagePage() {
   const [sort, setSort] = createSignal<UsageReportInput["sort"]>("cost")
   const [order, setOrder] = createSignal<UsageReportInput["order"]>("desc")
   const [offset, setOffset] = createSignal(0)
-  const [manualRefresh, setManualRefresh] = createSignal(false)
   const [tableOpen, setTableOpen] = createSignal(false)
   const [breakdownTableOpen, setBreakdownTableOpen] = createSignal(false)
   const [distributionMetric, setDistributionMetric] = createSignal<"spend" | "tokens">("spend")
   const [compactTotal, setCompactTotal] = createSignal(true)
-  const [held, setHeld] = createSignal<{ readonly scope: string; readonly zone: string | undefined; readonly recipe: string; readonly input: BreakdownInput; readonly accounting: UsageDashboardSlots; readonly envelope?: UsageDashboardReady }>()
   const [minimumRowsHeight, setMinimumRowsHeight] = createSignal(0)
   const [activeDay, setActiveDay] = createSignal<SpendDay>()
   const [activeProvider, setActiveProvider] = createSignal<string>()
@@ -74,86 +68,88 @@ export function UsagePage() {
     return { from, to }
   }
   const reports = createMemo(() => usageReportInputs(openedAt, selectedZone(), { group: group(), offset: offset(), sort: sort(), order: order(), providerID: filters().provider, profile: filters().profile, modelID: filters().model, selectedEffort: filters().effort, range: filters().range, from: filters().from, to: filters().to }))
-  const dashboardInput = createMemo<UsageDashboardInput>(() => reports())
-  const breakdownInput = createMemo<BreakdownInput>(() => reports().breakdown)
-  const dashboardQuery = createRemoteQuery(remote.store.queryClient, () => remote.queries.usageDashboard(remote.scope(), connected(), dashboardInput()))
+  const stageQuery = createRemoteQuery(remote.store.queryClient, () => remote.queries.usageStage(remote.scope()))
+  const stage = () => stageQuery().data
   const scopeKey = () => `${remote.state().activeDeviceID}:${remote.state().generation}`
-  const recipeKey = createMemo(() => JSON.stringify(dashboardInput()))
-  const heldValue = () => {
-    const value = held()
-    return value !== undefined && value.scope === scopeKey() && value.zone === selectedZone() ? value : undefined
-  }
-  const view = createMemo(() => {
-    const value = heldValue()
-    return usageDashboardView(usageRead(dashboardQuery()), value === undefined ? undefined : { sameRecipe: value.recipe === recipeKey(), accounting: value.accounting, ...(value.envelope === undefined ? {} : { envelope: value.envelope }) })
-  })
-  const info = () => {
-    const current = view()
-    return current.kind === "ready" ? current.info : undefined
-  }
-  const slots = () => {
-    const current = view()
-    return current.kind === "ready" ? current.info : current.kind === "loading" || current.kind === "error" ? current.retained : undefined
-  }
-  const stale = () => {
-    const current = view()
-    return current.kind === "ready" ? current.stale : current.kind === "loading" || current.kind === "error"
-  }
-  const busy = () => dashboardBusy(view(), manualRefresh())
-  const waiting = () => view().kind === "loading" || view().kind === "preparing"
-  const retry = () => {
-    const scope = remote.scope()
-    if (scope === undefined) return
-    setManualRefresh(true)
-    void remote.queries.refreshUsageDashboard(scope, dashboardInput())
-  }
-  const quota = createMemo(() => usageQuotaView(info()))
-  const quotaPreparing = () => quota().kind === "preparing"
-  const quotaError = () => {
-    const current = quota()
-    return current.kind === "error" ? current.message : undefined
-  }
-  const forecastData = () => {
-    const current = quota()
-    return current.kind === "ready" ? current.forecast : undefined
-  }
-  const quotaForecastState = () => {
-    const current = view().kind
-    return current === "ready" ? quotaPreparing() ? "loading" : quotaError() !== undefined || forecastData()?.quotas === undefined ? "error" : "ready" : current
-  }
-  const providerData = () => {
-    const current = quota()
-    return current.kind === "ready" ? current.providers : undefined
-  }
-  const dailyData = () => slots()?.daily
-  const dailyScope = () => dailyScopeLabel(filters().provider, filters().model, filterProviders().find((provider) => provider.id === filters().provider)?.label)
-  const monthlyData = () => slots()?.monthly
-  const shownInput = (): BreakdownInput => (stale() ? heldValue()?.input ?? breakdownInput() : breakdownInput())
-  const displayed = () => slots()?.breakdown
-  const updating = () => displayed() !== undefined && busy()
+  let enteredScope: string | undefined
+  let enteredInput: ReturnType<typeof reports> | undefined
   createEffect(() => {
-    const current = view()
-    const result = usageRead(dashboardQuery())
-    const previous = untrack(held)
-    if (current.kind === "ready" && !current.refreshing && result.status === "ready" && result.data?.status === "ready") {
-      const scope = scopeKey()
-      const zone = selectedZone()
-      const recipe = recipeKey()
-      if (previous !== undefined && previous.envelope === current.info && previous.scope === scope && previous.zone === zone && previous.recipe === recipe) return
-      setHeld({ scope, zone, recipe, input: breakdownInput(), envelope: current.info, accounting: { daily: current.info.daily, monthly: current.info.monthly, breakdown: current.info.breakdown } })
+    const input = reports()
+    const scope = remote.scope()
+    const key = scopeKey()
+    if (props.active === false || scope === undefined) {
+      enteredScope = undefined
+      enteredInput = undefined
       return
     }
-    if (current.kind === "error") {
-      if (previous === undefined) return
-      if (previous.recipe === recipeKey()) setHeld(undefined)
-      else if (previous.envelope !== undefined) setHeld({ scope: previous.scope, zone: previous.zone, recipe: previous.recipe, input: previous.input, accounting: previous.accounting })
-      return
+    if (!connected()) return
+    if (enteredScope === key && enteredInput === input) return
+    const reason = enteredScope === key ? "filter" : "entry"
+    const requested = reason === "entry" ? input : Object.fromEntries(usageReportSlots.flatMap((slot) => {
+      const previous = enteredInput?.[slot]
+      return previous !== undefined && usageStageReportKey(slot, previous) === usageStageReportKey(slot, input[slot]) ? [] : [[slot, input[slot]]]
+    }))
+    enteredScope = key
+    enteredInput = input
+    untrack(() => void remote.queries.loadUsageDashboard(scope, requested, reason))
+  })
+  const retry = (section?: UsageSectionName) => {
+    const scope = remote.scope()
+    if (scope !== undefined && connected()) void remote.queries.loadUsageDashboard(scope, reports(), section === undefined ? "refresh" : "retry", section)
+  }
+  const overview = () => stage()?.overview
+  const info = () => overview()?.data
+  const quota = () => stage()?.quota
+  const forecastData = () => quota()?.data?.forecast
+  const quotaForecastState = () => forecastData()?.quotas !== undefined ? "ready" : quota()?.phase === "ready" ? "error" : quota()?.phase ?? "idle"
+  const providerData = () => quota()?.data?.providers
+  const report = (slot: UsageReportSlot, input: UsageReportInput = reports()[slot]) => stage()?.reports[usageStageReportKey(slot, input)]
+  const daily = () => report("daily")
+  const dailyData = () => daily()?.data
+  const dailyScope = () => dailyScopeLabel(filters().provider, filters().model, filterProviders().find((provider) => provider.id === filters().provider)?.label)
+  const monthly = () => report("monthly")
+  const monthlyData = () => monthly()?.data
+  const breakdownInput = () => reports().breakdown
+  const breakdown = () => report("breakdown")
+  const presentationScope = () => JSON.stringify([scopeKey(), selectedZone(), filters()])
+  const [lastBreakdown, setLastBreakdown] = createSignal<{ readonly scope: string; readonly input: BreakdownInput }>()
+  createEffect(() => {
+    if (breakdown()?.data !== undefined) setLastBreakdown({ scope: presentationScope(), input: breakdownInput() })
+  })
+  const shownInput = () => {
+    const previous = lastBreakdown()
+    return breakdown()?.data === undefined && breakdown()?.phase !== "unsupported" && previous?.scope === presentationScope() ? previous.input : breakdownInput()
+  }
+  const displayed = () => report("breakdown", shownInput())?.data
+  const updating = () => displayed() !== undefined && breakdown()?.phase === "loading"
+  const usagePhases = () => [overview()?.phase, quota()?.phase, daily()?.phase, monthly()?.phase, breakdown()?.phase]
+  const busy = () => usagePhases().includes("loading")
+  const inventoryRevision = remote.select((state) => state.inventoryRevision ?? 0)
+  let settlementScope: string | undefined
+  let settledRevision = inventoryRevision()
+  let supersededSettlement = false
+  createEffect(() => {
+    const scope = remote.scope()
+    const revision = inventoryRevision()
+    const activeScope = props.active === false || scope === undefined ? undefined : scopeKey()
+    if (activeScope === undefined || settlementScope !== activeScope) {
+      settlementScope = activeScope
+      settledRevision = revision
+      supersededSettlement = false
     }
-    if (current.kind === "preparing" || current.kind === "unsupported") setHeld(undefined)
+    if (scope === undefined || activeScope === undefined || !connected()) return
+    const input = reports()
+    if (untrack(() => remote.queries.selectUsageDashboardInput(scope, input))) supersededSettlement = true
+    if (revision === settledRevision && !supersededSettlement) return
+    const phases = usagePhases()
+    if (phases.includes("loading")) return
+    settledRevision = revision
+    supersededSettlement = false
+    if (phases.includes("preparing")) untrack(() => void remote.queries.loadUsageDashboard(scope, input, "settle"))
   })
   const holdRows = () => setMinimumRowsHeight(Math.max(minimumRowsHeight(), mobileRows?.offsetHeight ?? 0))
   const providers = createMemo(() => visibleProviders(providerData() ?? []))
-  const providerKeys = createMemo(() => providers().map(providerKey))
+  const providerKeys = createMemo(() => providers().map(usageProviderKey))
   const latest = createMemo(() => providers().length ? Math.max(...providers().map((provider) => provider.updatedAt)) : undefined)
   const machine = () => {
     const connection = remote.state().connection
@@ -237,9 +233,6 @@ export function UsagePage() {
     const next = Math.max(0, (shownInput().offset ?? 0) - 25)
     setOffset(next)
   }
-  createEffect(() => {
-    if (usageRead(dashboardQuery()).status !== "loading") setManualRefresh(false)
-  })
   createEffect(() => localStorage.setItem(usageZoneKey, zoneMode()))
   createEffect(() => {
     distribution().total
@@ -279,15 +272,13 @@ export function UsagePage() {
           <button type="button" aria-pressed={zoneMode() === "utc"} onClick={() => setZoneMode("utc")}>UTC</button>
           <button type="button" aria-pressed={zoneMode() === "local"} onClick={() => setZoneMode("local")}>Local</button>
         </div>
-        <button class="usage-refresh" type="button" aria-label="Refresh quotas" data-tooltip="Refresh quotas" aria-busy={busy() || quotaPreparing() ? "true" : "false"} disabled={busy() || remote.state().transport.kind !== "open"} onClick={retry}><Icon name="refresh" /><span>Refresh</span></button>
+        <button class="usage-refresh" type="button" aria-label="Refresh quotas" data-tooltip="Refresh quotas" aria-busy={busy() ? "true" : "false"} disabled={busy() || !connected()} onClick={() => retry()}><Icon name="refresh" /><span>Refresh</span></button>
       </div>
     </header>
-    <Show when={view().kind === "error" && displayed() === undefined}>{(() => { const current = view(); return <p class="usage-message" role="alert">{current.kind === "error" ? current.message : ""} <button type="button" onClick={retry}>Retry</button></p> })()}</Show>
-    <Show when={view().kind === "preparing"}><p class="usage-message" role="status">Preparing usage…</p></Show>
-
     <section class="usage-spend" aria-labelledby="usage-spend-title">
       <div class="usage-section-head"><UsageHeading level={2} id="usage-spend-title"><Icon name="usage" />Estimated spend overview</UsageHeading></div>
       <Show when={dailyScope()}>{(scope) => <p class="usage-spend__scope">Spend, daily charts and trends filtered to {scope()}</p>}</Show>
+      <UsageSectionFeedback state={daily()} connected={connected()} label="spend" retry={() => retry("daily")} />
       <Show when={dailyData()}>
         <div class="usage-tiles"><For each={tileIDs}>{(id) => <article class="usage-tile">
           <h3>{tileLabels[id]}</h3><strong>{spendCostText(tileValue(id)) || "—"}</strong>
@@ -297,27 +288,24 @@ export function UsagePage() {
       </Show>
     </section>
 
-    <Show when={info()}>{(ready) => <GenerationOverview live={ready().live} monthly={monthlyData()} />}</Show>
+    <GenerationOverview live={info()?.live} monthly={monthlyData()} feedback={<UsageSectionFeedback state={overview()} connected={connected()} label="generation overview" retry={() => retry("overview")} />} />
 
     <section class="usage-quotas" aria-labelledby="usage-allowances">
       <div class="usage-section-head"><UsageHeading level={2} id="usage-allowances"><Icon name="usage" />Provider quotas</UsageHeading><p>Account-reported limits · separate from this backend's consumption</p></div>
-      <Show when={!providerData() && view().kind === "unsupported"}><p class="usage-message" role="status">Update YCoding on this machine to see usage.</p></Show>
-      <Show when={!providerData() && remote.state().transport.kind !== "open" && view().kind === "idle"}><p class="usage-message" role="status">Connect to a machine to see usage.</p></Show>
-      <Show when={!providerData() && (waiting() || quotaPreparing())}><LoadingPlaceholder kind="usage" label={view().kind === "preparing" || quotaPreparing() ? "Preparing provider quotas…" : "Loading provider quotas…"} /></Show>
-      <Show when={quotaError()}>{(message) => <p class="usage-message" role="alert">{message()}</p>}</Show>
-      <Show when={providerData() && view().kind === "ready" && providers().length === 0}><p class="usage-message">No connected provider reports quotas.</p></Show>
+      <UsageSectionFeedback state={quota()} connected={connected()} label="provider quotas" retry={() => retry("quota")} />
+      <Show when={!providerData() && !connected() && !quota()}><p class="usage-message" role="status">Connect to a machine to see usage.</p></Show>
+      <Show when={providerData() && providers().length === 0}><p class="usage-message">No connected provider reports quotas.</p></Show>
       <div class="usage-providers"><For each={providerKeys()}>{(key) => {
-        const initial = providers().find((provider) => providerKey(provider) === key)!
-        return <ProviderCard provider={() => providers().find((provider) => providerKey(provider) === key) ?? initial} now={now()} forecasts={forecastData()?.quotas} forecastAsOf={forecastData()?.asOf} forecastState={quotaForecastState()} />
+        const initial = providers().find((provider) => usageProviderKey(provider) === key)!
+        return <ProviderCard provider={() => providers().find((provider) => usageProviderKey(provider) === key) ?? initial} now={now()} forecasts={forecastData()?.quotas} forecastAsOf={forecastData()?.asOf} forecastState={quotaForecastState()} retry={() => retry("quota")} retryDisabled={!connected() || quota()?.phase === "loading"} />
       }}</For></div>
     </section>
 
     <section class="usage-visuals" aria-label="Usage charts">
         <div class="usage-chart" ref={dayCard}>
           <div class="usage-chart__head"><div><UsageHeading level={3}><Icon name="usage" />Daily spend (last 30 {zoneLabel()} days)</UsageHeading><p>{zoneLabel()} day boundary · Today highlighted<Show when={dailyScope()}> · {dailyScope()}</Show></p></div><button type="button" aria-expanded={tableOpen()} aria-controls="usage-daily-table" onClick={() => setTableOpen(!tableOpen())}><Icon name="sessions" />{tableOpen() ? "Hide table" : "View table"}</button></div>
-          <Show when={dailyData()} fallback={<Show when={view().kind === "unsupported"} fallback={<Show when={connected() && waiting()}><LoadingPlaceholder kind="chart" label={view().kind === "preparing" ? "Preparing daily spend…" : "Loading daily spend…"} /></Show>}>
-            <p class="usage-message" role="status">Update YCoding on this machine to see usage.</p>
-          </Show>}>
+          <UsageSectionFeedback state={daily()} connected={connected()} kind="chart" label="daily spend" retry={() => retry("daily")} />
+          <Show when={dailyData()}>
             <p class="usage-chart__today">Today: {joinParts([spendCostText(tileValue("today")), `${count(days().at(-1)?.requests ?? 0)} requests`])}</p>
             <svg viewBox="0 0 900 180" role="img" aria-label="Daily cost over the last 30 days, with exact values in the table" preserveAspectRatio="none">
               <line x1="0" y1="156" x2="900" y2="156" class="usage-chart__axis" />
@@ -345,8 +333,7 @@ export function UsagePage() {
             </div></div>
           </div>
           <Show when={monthlyData() && reportCostText(monthlyData()!.total) !== ""}><p class="usage-distribution__pricing">Pricing: {reportCostText(monthlyData()!.total)}</p></Show>
-          <Show when={!monthlyData() && connected() && waiting()}><LoadingPlaceholder kind="chart" label={view().kind === "preparing" ? "Preparing monthly usage…" : "Loading monthly usage…"} /></Show>
-          <Show when={!monthlyData() && view().kind === "unsupported"}><p class="usage-distribution__empty">Update YCoding on this machine to see monthly usage.</p></Show>
+          <UsageSectionFeedback state={monthly()} connected={connected()} kind="chart" label="monthly usage" retry={() => retry("monthly")} />
           <Show when={monthlyData()}><Show when={distribution().total > 0} fallback={<p class="usage-distribution__empty">{distributionMetric() === "spend" ? reportCostText(monthlyData()!.total) === "" ? "No positive spend this month." : `Cost ${reportCostText(monthlyData()!.total)} · no positive spend this month.` : "No recorded tokens this month."}</p>}>
             <div class="usage-distribution__body">
               <div class="usage-distribution__chart" ref={distributionChart}>
@@ -384,22 +371,18 @@ export function UsagePage() {
         </div>
     </section>
 
-    <Show when={info()}><UsageTrends daily={dailyData()} now={now()} timeZone={selectedZone()} zoneLabel={zoneLabel()} scope={dailyScope()} /><ModelSpeedComparison monthly={monthlyData()} providers={providerData() ?? []} /></Show>
+    <Show when={dailyData()}><UsageTrends daily={dailyData()} now={now()} timeZone={selectedZone()} zoneLabel={zoneLabel()} scope={dailyScope()} /></Show>
+    <Show when={monthlyData()}><ModelSpeedComparison monthly={monthlyData()} providers={providerData() ?? []} /></Show>
 
     <section class="usage-breakdown-section usage-consumption" aria-label="Recorded token consumption"><div class="usage-section-head"><UsageHeading level={2}><Icon name="zap" />Recorded consumption · Backend</UsageHeading></div>
-      <Show when={forecastData()} fallback={<>
-        <Show when={waiting() || quotaPreparing() || view().kind === "idle" && connected()}><LoadingPlaceholder kind="usage" label={view().kind === "preparing" || quotaPreparing() ? "Preparing recorded consumption…" : "Loading recorded consumption…"} /></Show>
-        <Show when={quotaError()}>{(message) => <p class="usage-message" role="alert">{message()}</p>}</Show>
-        <Show when={view().kind === "idle" && !connected()}><p class="usage-message" role="status">Connect to a machine to see recorded consumption.</p></Show>
-        <Show when={view().kind === "unsupported"}><p class="usage-message" role="status">Update YCoding on this machine to see recorded consumption.</p></Show>
-      </>}>
+      <UsageSectionFeedback state={quota()} connected={connected()} label="recorded consumption" retry={() => retry("quota")} />
+      <Show when={!forecastData() && !quota() && !connected()}><p class="usage-message" role="status">Connect to a machine to see recorded consumption.</p></Show>
       <Show when={forecastData()?.localRates?.length}><ul class="usage-consumption__list"><For each={forecastData()?.localRates}>{(rate) => {
         const row = consumptionRow(rate)
         return <li class="usage-consumption__row" data-needs-profile={consumptionNeedsProfile(forecastData()?.localRates ?? [], rate) ? "" : undefined}><span class="usage-consumption__identity"><ProviderLogo providerID={rate.providerID} /><span class="usage-consumption__name"><span>{row.parts.provider}</span><Show when={row.parts.model}><span> · {row.parts.model}</span></Show><span class="usage-consumption__profile"> · {row.parts.profile}</span></span></span><span class="usage-consumption__rates"><span class="usage-consumption__tokens">{row.tokens}</span><span class="usage-consumption__cost">{row.cost}</span></span>
           <UsageDetails label={row.identity} groups={[{ lines: row.details }]} /></li>
       }}</For></ul></Show>
       <Show when={forecastData()?.localRates?.length === 0}><p class="usage-message">No recorded consumption in the observation window.</p></Show>
-      </Show>
     </section>
 
     <section class="usage-breakdown-section" aria-labelledby="usage-breakdown-title">
@@ -410,8 +393,7 @@ export function UsagePage() {
       </Show>
       <Show when={group() === "task"}><p class="usage-message">Inclusive task rows overlap; do not add them for a family total.</p></Show>
       <div id="usage-breakdown-panel" role="region" aria-label={`${names[group()]} usage breakdown`} class="usage-breakdown" aria-busy={updating() ? "true" : "false"}>
-        <Show when={!displayed() && remote.state().transport.kind === "open" && waiting()}><LoadingPlaceholder kind="usage" label={view().kind === "preparing" ? "Preparing breakdown…" : "Loading breakdown…"} /></Show>
-        <Show when={!displayed() && view().kind === "unsupported"}><p class="usage-message" role="status">Update YCoding on this machine to see usage.</p></Show>
+        <UsageSectionFeedback state={breakdown()} retained={displayed() !== undefined} connected={connected()} label="breakdown" retry={() => retry("breakdown")} />
         <Show when={displayed()}><Show when={(displayed()?.rows.length ?? 0) > 0} fallback={<p class="usage-message">No requests in this period.</p>}>
           <div class="usage-breakdown__mobile" ref={mobileRows} style={{ "min-height": `${minimumRowsHeight()}px` }}><For each={displayed()?.rows}>{(row: UsageReportRow) => {
             const identity = () => shownInput().group === "model" || row.dimensions ? reportIdentity(row, providerData() ?? []) : undefined
@@ -426,7 +408,7 @@ export function UsagePage() {
             const identity = () => shownInput().group === "model" || row.dimensions ? reportIdentity(row, providerData() ?? []) : undefined
             return <tr><th scope="row"><span>{identity()?.model ?? reportLabel(row, shownInput().group)}</span><Show when={identity()}><span class="usage-provider-chip">{identity()?.provider}</span></Show><Show when={row.dimensions?.group === "provider"}><button type="button" class="usage-drill" aria-label={`Show ${identity()?.provider} models`} onClick={() => applyFilters("provider-model", { ...filters(), provider: row.dimensions?.group === "provider" ? row.dimensions.providerID : "" })}>Models</button></Show><UsageStatisticsDetails tokens={row.tokens} speed={row.speed} cost={reportCost(row)} /></th><td>{count(row.physical)}</td><td>{count(tokenCount(row.tokens))}</td><td>{count(row.tokens.input)}</td><td>{count(row.tokens.output)}</td><td>{count(row.tokens.reasoning)}</td><td>{count(row.tokens.cache.read)}</td><td>{count(row.tokens.cache.write)}</td><td class="usage-table__cost">{reportCostText(row)}<Show when={row.costProvenance === "current_catalog"}><small>estimate</small></Show></td><td>{speedCells(row.speed).average}</td><td>{speedCells(row.speed).aggregate}</td><td>{speedCells(row.speed).ttft}</td></tr>
           }}</For></tbody></table></div>
-          <div class="usage-breakdown__feedback" aria-live="polite"><Show when={updating()}><span role="status">{view().kind === "preparing" ? "Preparing" : "Loading"} {names[group()].toLowerCase()} report…</span></Show><Show when={view().kind === "error"}>{(() => { const current = view(); return <span role="alert">{current.kind === "error" ? current.message : ""} <button type="button" onClick={retry}>Retry</button></span> })()}</Show></div>
+          <div class="usage-breakdown__feedback" aria-live="polite"><Show when={updating()}><span role="status">Loading {names[group()].toLowerCase()} report…</span></Show></div>
           <div class="usage-pagination"><span>Showing {(shownInput().offset ?? 0) + 1}–{(shownInput().offset ?? 0) + (displayed()?.rows.length ?? 0)} of {count(displayed()?.rowCount ?? 0)}</span><div><button type="button" aria-label="Previous breakdown page" data-tooltip="Previous page" disabled={updating() || (shownInput().offset ?? 0) === 0} onClick={previousPage}><Icon name="arrow-left" /><span class="usage-action-label">Previous</span></button><button type="button" aria-label="Next breakdown page" data-tooltip="Next page" disabled={updating() || displayed()?.nextOffset === undefined} onClick={nextPage}><span class="usage-action-label">Next</span><Icon name="arrow-right" /></button></div></div>
           <Show when={reportCostText(displayed()!.total) !== ""}><p class="usage-scope-total">Full scope: {reportCostText(displayed()!.total)}</p></Show>
         </Show></Show>
@@ -437,7 +419,7 @@ export function UsagePage() {
   </div>
 }
 
-function ProviderCard(props: { readonly provider: () => UsageProvider; readonly now: number; readonly forecasts?: RemoteUsageForecast["quotas"]; readonly forecastAsOf?: number; readonly forecastState: string }) {
+function ProviderCard(props: { readonly provider: () => UsageProvider; readonly now: number; readonly forecasts?: RemoteUsageForecast["quotas"]; readonly forecastAsOf?: number; readonly forecastState: string; readonly retry: () => void; readonly retryDisabled: boolean }) {
   const label = (value: string) => value.replaceAll("_", " ")
   const heading = () => providerHeading(props.provider())
   const forecastFor = (window: UsageWindow) => matchingQuotaForecast(props.provider(), window, props.forecasts)
@@ -451,7 +433,10 @@ function ProviderCard(props: { readonly provider: () => UsageProvider; readonly 
   return <article class="usage-provider" data-provider-id={props.provider().providerID}>
     <header class="usage-provider__head"><div class="usage-provider__identity"><h3><ProviderLogo providerID={props.provider().providerID} />{heading().name}</h3><span class={`usage-status usage-status--${props.provider().status}`} data-tooltip={label(props.provider().status)} aria-label={`${label(props.provider().status)} quota status`} /><Show when={heading().plan}><span class="usage-provider__plan">{heading().plan}</span></Show><Show when={props.provider().status !== "available"}><span class="usage-provider__state">{label(props.provider().status)}</span></Show></div>
       <span class="usage-provider__freshness">{props.provider().status === "error" ? "Checked" : "Synced"} <time datetime={new Date(props.provider().updatedAt).toISOString()}>{relativeFreshness(props.provider().updatedAt, props.now)}</time></span></header>
-    <Show when={props.provider().windows.length > 0} fallback={<p class="usage-provider__empty">{props.provider().message ?? "This provider has not reported any quota metrics."}</p>}>
+    <Show when={props.provider().status === "error" || props.provider().status === "stale" && props.provider().message !== undefined}>
+      <p class="usage-message" role="alert">{props.provider().message ?? "This provider's quotas are unavailable."} <button class="button button--secondary" type="button" disabled={props.retryDisabled} onClick={props.retry}>Retry</button></p>
+    </Show>
+    <Show when={props.provider().windows.length > 0} fallback={<p class="usage-provider__empty">{props.provider().status === "error" ? undefined : props.provider().message ?? "This provider has not reported any quota metrics."}</p>}>
       <div class="usage-provider__windows"><For each={props.provider().windows.map((window) => window.id)}>{(id, index) => {
         const initial = props.provider().windows.find((window) => window.id === id)!
         const window = () => props.provider().windows.find((item) => item.id === id) ?? initial

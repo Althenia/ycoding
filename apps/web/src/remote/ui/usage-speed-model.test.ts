@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import {
-  chartHeight, chartMax, chartWidth, dailyScopeLabel, dashboardBusy, fastestModels, generationFigures, latencyLabel, liveHistory, liveModels, liveRate, lineSegments, modelSpeedRows, rateLabel, speedCells, stackedBars, trendDays,
+  chartHeight, chartMax, chartWidth, dailyScopeLabel, fastestModels, generationFigures, latencyLabel, liveHistory, liveModels, liveRate, lineSegments, modelSpeedRows, rateLabel, speedCells, stackedBars, trendDays,
   type UsageLive,
 } from "./usage-speed-model"
 import type { UsageReport } from "./usage-model"
@@ -169,17 +169,4 @@ test("model speed comparison ranks by mean per-request rate and leaves unmeasura
 test("breakdown speed cells are empty for unmeasurable rows instead of zero", () => {
   expect(speedCells(undefined)).toEqual({ average: "", aggregate: "", ttft: "" })
   expect(speedCells(speed() as never)).toEqual({ average: "40 tok/s", aggregate: "36 tok/s", ttft: "1.2 s" })
-})
-
-test("live polling refreshes stay quiet while explicit and report-changing refreshes stay busy", () => {
-  const idle = { live: live() }
-  const active = { live: live({ active: 1 }) }
-  expect(dashboardBusy({ kind: "loading" }, false)).toBe(true)
-  expect(dashboardBusy({ kind: "preparing" }, false)).toBe(true)
-  expect(dashboardBusy({ kind: "idle" }, false)).toBe(false)
-  expect(dashboardBusy({ kind: "ready", refreshing: false, stale: false, info: active }, true)).toBe(false)
-  expect(dashboardBusy({ kind: "ready", refreshing: true, stale: false, info: active }, false)).toBe(false)
-  expect(dashboardBusy({ kind: "ready", refreshing: true, stale: false, info: active }, true)).toBe(true)
-  expect(dashboardBusy({ kind: "ready", refreshing: true, stale: true, info: active }, false)).toBe(true)
-  expect(dashboardBusy({ kind: "ready", refreshing: true, stale: false, info: idle }, false)).toBe(true)
 })

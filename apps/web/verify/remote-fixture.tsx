@@ -700,7 +700,7 @@ const fixtureUsageReport = (input: Readonly<Record<string, unknown>> | undefined
   const rows = group === "day"
     ? Array.from({ length: 30 }, (_, index) => {
       const key = new Date(from + index * usageDay).toISOString().slice(0, 10)
-      return { key, label: key, ...usageMetrics(1 + (index % 5), index % 7 === 0 ? undefined : 0.35 * (1 + (index % 5))) }
+      return { key, label: key, ...usageMetrics(1 + (index % 5), index < 28 && index % 7 === 0 ? undefined : 0.35 * (1 + (index % 5))) }
     })
     : [
       { key: group === "model" ? "openai/gpt-6-sol" : `${group}_a`, label: group === "model" ? "openai/gpt-6-sol" : group === "agent" ? "GSD" : group === "project" ? "ycoding" : "Stream remote output safely", ...usageMetrics(6, 18.4) },
@@ -1222,7 +1222,7 @@ function createFixtureStore(): Fixture {
       if (mode === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
       dashboardCalls += 1
       if (accountParams.get("usageDashboard") === "error") return { status: "ok", value: { data: { status: "error", message: "Synthetic dashboard failure" } } }
-      if (accountParams.get("usageDashboard") === "preparing" && dashboardCalls <= 2) return { status: "ok", value: { data: { status: "preparing" } } }
+      if (accountParams.get("usageDashboard") === "preparing" && dashboardCalls === 1) return { status: "ok", value: { data: { status: "preparing" } } }
       const forecast = paceFixture ? { asOf: paceFixtureNow, localScope: "backend", localRates: [], quotas: paceWindows.map((window, index) => ({
       providerID: "anthropic", windowID: window.id, unit: "percent", source: "provider_internal_api", stability: "best_effort", updatedAt: paceProviderUpdatedAt,
       state: "estimated", method: "quota-delta-ema", evidence: "medium", ratePerHour: 12,
