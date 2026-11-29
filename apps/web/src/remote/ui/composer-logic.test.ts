@@ -196,7 +196,8 @@ describe("composer input semantics", () => {
     const large = { ...catalog, skills: Array.from({ length: 63 }, (_, index) => ({ id: `skill-${index}`, name: `Skill ${index}`, slash: true })), commands: Array.from({ length: 24 }, (_, index) => ({ name: `command-${index}` })) }
     expect(optionsForTrigger("$", "", large, [])).toHaveLength(63)
     const commands = optionsForTrigger("/", "", large, [])
-    expect(commands).toHaveLength(94)
+    expect(commands).toHaveLength(96)
+    expect(commands.map((option) => option.label)).toEqual(expect.arrayContaining(["/always-ask", "/auto", "/yolo"]))
     expect(commands.map(option => option.label)).toContain("/defer")
     expect(commands.map(option => option.label)).not.toContain("/sleep")
     expect(commands.map(option => option.label)).not.toContain("/wake")
@@ -212,8 +213,8 @@ describe("composer input semantics", () => {
   })
 
   test("sources slash commands and skills, references/agents/resources/files, and name-filtered #", () => {
-    expect(optionsForTrigger("/", "pla", catalog, []).map((item) => item.label)).toEqual(["/plan"])
-    expect(optionsForTrigger("/", "res", catalog, []).map((item) => item.label)).toEqual(["/research", "/defer", "/suggest"])
+    expect(optionsForTrigger("/", "pla", catalog, []).map((item) => item.label)).toEqual(["/plan", "/always-ask", "/auto"])
+    expect(optionsForTrigger("/", "res", catalog, []).map((item) => item.label)).toEqual(["/research", "/defer", "/suggest", "/always-ask"])
     expect(optionsForTrigger("@", "", catalog, [{ path: "src/main.ts", uri: "file:///main", kind: "file" }]).map((item) => item.label)).toEqual(["@docs", "@guide", "@reviewer", "@src/main.ts"])
     expect(optionsForTrigger("$", "audit", catalog, []).map((item) => item.label)).toEqual(["$audit"])
     expect(optionsForTrigger("#", "review", catalog, []).map((item) => item.label)).toEqual(["Reviewer"])

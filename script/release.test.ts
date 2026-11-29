@@ -1344,19 +1344,24 @@ test("release workflow signs the desktop app with the pinned self-signed identit
   expect(desktop.indexOf("bun script/release-archive.ts create-desktop")).toBeGreaterThan(desktop.indexOf("- name: Verify desktop signature"))
 })
 
-test.each([
-  ["a self-signed root requirement", 'identifier "app.ycoding.desktop" and certificate root = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"', true],
-  ["a self-signed leaf requirement", 'identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"', true],
-  ["an ad-hoc cdhash requirement", 'cdhash H"1593f00c9269224608bcfc16986b4c7b1b09a2d5"', false],
-  ["a different certificate", `identifier "app.ycoding.desktop" and certificate leaf = H"${"0".repeat(40)}"`, false],
-  ["a different identifier", 'identifier "app.ycoding.computer-use" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"', false],
-  ["an unanchored identifier only", 'identifier "app.ycoding.desktop"', false],
-])("the desktop signature check accepts only the pinned certificate: %s", (_, requirement, accepted) => {
-  const check = darwinStep("Verify desktop signature").split("\n").find((line) => line.includes("codesign -d -r-"))?.trim()
-  expect(check).toBeDefined()
-  const command = check!.replace(/^codesign -d -r- "[^"]+" 2>&1/, 'printf "%s\\n" "designated => $REQUIREMENT"')
-  const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", command], { env: { ...process.env, REQUIREMENT: requirement }, stdout: "pipe", stderr: "pipe" })
-  expect(result.exitCode === 0, result.stderr.toString()).toBe(accepted)
+test.each([0, 42])("desktop signature verification passes the pinned requirement and propagates codesign exit %i", (status) => {
+  const run = jobStep(darwinJob, "Verify desktop signature").run
+  expect(run).toBeDefined()
+  const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", `
+codesign() { printf '%s\\n' "$@"; return "$SIGNATURE_EXIT"; }
+${run}
+printf '%s\\n' VERIFIED
+`], {
+    env: { ...process.env, RUNNER_TEMP: "/tmp/release runner", SIGNATURE_EXIT: String(status) },
+    stdout: "pipe", stderr: "pipe",
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(status)
+  expect(result.stdout.toString().trimEnd().split("\n")).toEqual([
+    "--verify", "--deep", "--strict", "-R",
+    '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"',
+    "/tmp/release runner/desktop/YCoding Desktop.app",
+    ...(status === 0 ? ["VERIFIED"] : []),
+  ])
 })
 
 test.each(["lightweight", "annotated", "moved", "deleted", "off main", "wrong checkout"].flatMap((scenario) => ["v", "desktop-v", "web-v"].map((prefix) => [scenario, prefix])))("release provenance reads main and the exact incoming tag: %s (%s)", (scenario, prefix) => {
