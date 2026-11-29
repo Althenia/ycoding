@@ -51,6 +51,8 @@ async function waitFor<T>(promise: Promise<T>, signal: AbortSignal | undefined, 
   }
 }
 
+const isInternalAbort = (failure: unknown) => failure instanceof Error && failure.name === "AbortError"
+
 const transportOf = (client: object) => {
   const transport = "transport" in client ? client.transport : undefined
   return transport instanceof LocalTransport ? transport : undefined
@@ -88,9 +90,8 @@ export function resendUnsent<Client extends object, Revision>(
               try {
                 await waitFor(policy.reconnected(signal), signal, operation)
               } catch (failure) {
-                if (signal?.aborted || failure instanceof Error && failure.name === "AbortError")
-                  throw new V5ClientError("unsent", operation, unsentReason.cancelled)
-                if (!(failure instanceof V5ClientError) || !["unsent", "unavailable", "unknown"].includes(failure.status)) throw failure
+                if (signal?.aborted) throw new V5ClientError("unsent", operation, unsentReason.cancelled)
+                if (!isInternalAbort(failure) && (!(failure instanceof V5ClientError) || !["unsent", "unavailable", "unknown"].includes(failure.status))) throw failure
                 if (!before) throw error
                 if (current() !== reconnecting || before.changeVersion !== version) continue
                 await waitFor(before.waitForChange(signal), signal, operation)
@@ -105,7 +106,11 @@ export function resendUnsent<Client extends object, Revision>(
               if (!admitted || transport?.state === "closed") {
                 const wait = policy.waitForChange ?? (transport ? (signal?: AbortSignal) => transport.waitForChange(signal) : undefined)
                 if (!wait) throw new V5ClientError("unsent", operation, unsentReason.changed)
-                await waitFor(wait(signal), signal, operation)
+                const changed = wait(signal).catch((failure: unknown) => {
+                  if (!isInternalAbort(failure) || !transport) throw failure
+                  return transport.waitForChange(signal)
+                })
+                await waitFor(changed, signal, operation)
                 continue
               }
               return attempt()

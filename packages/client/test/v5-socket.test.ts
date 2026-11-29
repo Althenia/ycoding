@@ -1138,6 +1138,135 @@ test("cancelling an interrupted read while it waits for reconnect does not resen
   }
 }, 5000)
 
+const internalAbort = () => new DOMException("The operation was aborted", "AbortError")
+
+const interruptedReads = [
+  { name: "session.outstanding", read: (api: ReturnType<typeof make>, signal?: AbortSignal) => api.session.outstanding(undefined, signal ? { signal } : undefined) },
+  { name: "location.get", read: (api: ReturnType<typeof make>, signal?: AbortSignal) => api.location.get({ location: { directory: "/fixture" } }, signal ? { signal } : undefined) },
+]
+
+test.each(interruptedReads.flatMap((entry) => [{ ...entry, signalled: false }, { ...entry, signalled: true }]))(
+  "an internal reconnect abort does not cancel $name (caller signal: $signalled) and the read resends after the connection returns",
+  async ({ name, read, signalled }) => {
+    const peers = [new ScriptedPeer("connection-1"), new ScriptedPeer("connection-2")]
+    const sockets = sequence(peers, new Set([1]))
+    const client = make({ discover: async () => endpoint, socket: sockets.socket })
+    const aborted = Promise.withResolvers<void>()
+    let waits = 0
+    const resilient = resendUnsent(() => client, {
+      reconnected: () => {
+        if (waits++ > 0) return client.transport.ready()
+        aborted.resolve()
+        return Promise.reject(internalAbort())
+      },
+      revision: () => 1,
+      admit: () => true,
+    })
+    peers[1]!.onRequest = (dispatch) => peers[1]!.reject(dispatch)
+    const controller = new AbortController()
+    try {
+      await sockets.constructed[0]
+      peers[0]!.socket.close()
+      const result = read(resilient as ReturnType<typeof make>, signalled ? controller.signal : undefined).catch((error: unknown) => error)
+      await aborted.promise
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(peers[1]!.requests).toHaveLength(0)
+      void client.transport.reconnect()
+      expect(await result).toMatchObject({ _tag: "InvalidRequestError" })
+      expect(peers[0]!.requests).toHaveLength(0)
+      expect(peers[1]!.requests.map((request) => request.operation.diagnosticName)).toEqual([name])
+    } finally {
+      client.transport.close()
+    }
+  },
+  5000,
+)
+
+test("a replaced client resends the interrupted read on its successor when the internal wait aborts", async () => {
+  const peers = [new ScriptedPeer("connection-1"), new ScriptedPeer("connection-2")]
+  const sockets = sequence(peers, new Set([1]))
+  const first = make({ discover: async () => endpoint, socket: sockets.socket })
+  const second = make({ discover: async () => endpoint, socket: sockets.socket })
+  let target = first
+  const resilient = resendUnsent(() => target, {
+    reconnected: async () => {
+      if (target === second) return second.transport.ready()
+      target = second
+      throw internalAbort()
+    },
+    revision: () => 1,
+    admit: () => true,
+  })
+  peers[1]!.onRequest = (dispatch) => peers[1]!.reject(dispatch)
+  try {
+    await sockets.constructed[0]
+    peers[0]!.socket.close()
+    expect(await resilient.location.get({ location: { directory: "/fixture" } }).catch((error: unknown) => error)).toMatchObject({ _tag: "InvalidRequestError" })
+    expect(peers[0]!.requests).toHaveLength(0)
+    expect(peers[1]!.requests.map((request) => request.operation.diagnosticName)).toEqual(["location.get"])
+  } finally {
+    first.transport.close()
+    second.transport.close()
+  }
+}, 5000)
+
+test("an internal abort while waiting for an admissible connection keeps the read waiting", async () => {
+  const peers = [new ScriptedPeer("connection-1"), new ScriptedPeer("connection-2")]
+  const sockets = sequence(peers, new Set([1]))
+  const client = make({ discover: async () => endpoint, socket: sockets.socket })
+  const rejected = Promise.withResolvers<void>()
+  let admissible = false
+  const resilient = resendUnsent(() => client, {
+    reconnected: async () => undefined,
+    waitForChange: () => { rejected.resolve(); return Promise.reject(internalAbort()) },
+    revision: () => 1,
+    admit: () => admissible,
+  })
+  peers[1]!.onRequest = (dispatch) => peers[1]!.reject(dispatch)
+  try {
+    await sockets.constructed[0]
+    peers[0]!.socket.close()
+    const result = resilient.session.outstanding().catch((error: unknown) => error)
+    await rejected.promise
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(peers[1]!.requests).toHaveLength(0)
+    admissible = true
+    void client.transport.reconnect()
+    expect(await result).toMatchObject({ _tag: "InvalidRequestError" })
+    expect(peers[1]!.requests.map((request) => request.operation.diagnosticName)).toEqual(["session.outstanding"])
+  } finally {
+    client.transport.close()
+  }
+}, 5000)
+
+test("aborting the caller while the policy wait rejects with its abort reason cancels the read and sends nothing", async () => {
+  const peer = new ScriptedPeer()
+  const client = make({ endpoint, socket: () => { queueMicrotask(() => peer.socket.open()); return peer.socket } })
+  const waiting = Promise.withResolvers<void>()
+  const resilient = resendUnsent(() => client, {
+    reconnected: (signal) => new Promise<void>((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+      waiting.resolve()
+    }),
+    revision: () => 1,
+    admit: () => true,
+  })
+  try {
+    await client.transport.ready()
+    const arrived = peer.nextRequest()
+    const controller = new AbortController()
+    const result = resilient.location.get({ location: { directory: "/fixture" } }, { signal: controller.signal }).catch((error: unknown) => error)
+    await arrived
+    peer.socket.close()
+    await waiting.promise
+    controller.abort()
+    expect(await result).toMatchObject({ status: "unsent", reason: "Request cancelled before transmission", resendable: false })
+    expect(peer.requests).toHaveLength(1)
+  } finally {
+    client.transport.close()
+  }
+}, 5000)
+
 test("an invalid request is not mistaken for temporary capacity pressure", async () => {
   const peer = new ScriptedPeer()
   const client = make({ endpoint, socket: () => { queueMicrotask(() => peer.socket.open()); return peer.socket } })
