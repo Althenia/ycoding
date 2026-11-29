@@ -7,8 +7,21 @@ const byVersion = (version: string) => RELEASES.find((item) => item.version === 
 const after = (version: string) => RELEASES[RELEASES.findIndex((item) => item.version === version) + 1]
 
 describe("release entries", () => {
-  test("lists v0.13.5 first and matches its release notes", async () => {
+  test("lists v0.13.6 first and matches its release notes", async () => {
     const entry = RELEASES[0]
+    expect(entry).toMatchObject({ version: "0.13.6", title: "Bounded storage, stored read views and OKF memory writes", tags: ["Added", "Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.13.6.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.13.6\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(`${tag}\n`))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.13.6")?.version).toBe("0.13.5")
+  })
+
+  test("retains v0.13.5 and matches its release notes", async () => {
+    const entry = byVersion("0.13.5")
     expect(entry).toMatchObject({ version: "0.13.5", title: "Cue & Recall v2, harness and autonomy defaults", tags: ["Added", "Changed", "Fixed"] })
     const notes = await Bun.file(new URL("../../../../docs/releases/v0.13.5.md", import.meta.url)).text()
     expect(notes).toStartWith("# YCoding v0.13.5\n")
@@ -1953,7 +1966,8 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 68)).toEqual([
+    expect(versions.slice(0, 69)).toEqual([
+      "0.13.6",
       "0.13.5",
       "0.13.4",
       "0.13.3",
