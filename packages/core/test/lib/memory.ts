@@ -8,6 +8,14 @@ import { Config } from "@ycoding-ai/core/config"
 import { Git } from "@ycoding-ai/core/git"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 
+async function makeWritable(target: string): Promise<void> {
+  const info = await fs.lstat(target).catch(() => undefined)
+  if (!info || info.isSymbolicLink()) return
+  await fs.chmod(target, 0o700).catch(() => undefined)
+  if (!info.isDirectory()) return
+  for (const entry of await fs.readdir(target).catch(() => [])) await makeWritable(path.join(target, entry))
+}
+
 export const note = (body = "Use the local build command.", metadata = "type: Decision\ntitle: Build guide") =>
   `---\n${metadata}\n---\n${body}\n`
 
@@ -33,6 +41,6 @@ export async function memoryFixture(settings: Record<string, unknown> = {}) {
   })
   return {
     directory, workspace, settings: resolved, make, store: make(), run: Effect.runPromise,
-    async [Symbol.asyncDispose]() { await runtime.dispose(); await fs.rm(directory, { recursive: true, force: true }) },
+    async [Symbol.asyncDispose]() { await runtime.dispose(); await makeWritable(directory); await fs.rm(directory, { recursive: true, force: true }) },
   }
 }

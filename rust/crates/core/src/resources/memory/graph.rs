@@ -25,7 +25,7 @@ pub struct Export {
 }
 impl Service {
     pub async fn graph(&self, scope: Scope) -> Result<Export, Error> {
-        let state = self.operate(scope)?;
+        let state = self.mutate(scope)?;
         create_root(&state.root)?;
         let _lock = lock(&state.root).await?;
         let repository = scan(&state, self.now())?;

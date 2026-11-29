@@ -1,6 +1,6 @@
 use super::{
-    Concept, Error, GENERATED_INDEX, Scope, State, Warning, atomic, collapse, create_root, entries,
-    okf, parse, read_bounded, read_content, safe_path, text_value, warning,
+    Concept, Error, GENERATED_INDEX, LEGACY_TRASH, Scope, State, Warning, atomic, collapse,
+    create_root, entries, okf, parse, read_bounded, read_content, safe_path, text_value, warning,
 };
 use crate::resources::filesystem::{self, Hooks};
 use chrono::{DateTime, Utc};
@@ -144,7 +144,7 @@ fn visit(
     }
     for entry in entries(directory)? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || (name == LEGACY_TRASH && directory == state.root) {
             continue;
         }
         let target = entry.path();

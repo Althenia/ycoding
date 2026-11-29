@@ -39,8 +39,26 @@ impl Fixture {
         Self { path, store }
     }
 }
+fn make_writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_symlink() {
+        return;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    if meta.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
+        make_writable(&self.path);
         fs::remove_dir_all(&self.path).unwrap();
     }
 }

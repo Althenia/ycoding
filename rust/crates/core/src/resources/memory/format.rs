@@ -47,6 +47,7 @@ fn segment_is_reserved(part: &str) -> bool {
 }
 pub fn require_id(id: &str) -> Result<(), Error> {
     if id.is_empty()
+        || id.split('/').next() == Some("trash")
         || id.split('/').any(|part| {
             segment_is_reserved(part)
                 || part.is_empty()
@@ -62,6 +63,7 @@ pub fn require_id(id: &str) -> Result<(), Error> {
 }
 pub fn require_readable_id(id: &str) -> Result<(), Error> {
     if id.is_empty()
+        || id.split('/').next() == Some("trash")
         || id.split('/').any(|part| {
             segment_is_reserved(part)
                 || part.is_empty()

@@ -185,7 +185,7 @@ async function ensureChain(base: string, root: string, includeRoot: boolean): Pr
   }
 }
 
-async function ensureDirectoryChain(base: string, root: string): Promise<void> {
+async function ensureDirectoryChain(base: string, root: string, memoryBase: string): Promise<void> {
   const relative = path.relative(base, root)
   const parts = relative.split(path.sep).filter(Boolean)
   let current = base
@@ -197,6 +197,7 @@ async function ensureDirectoryChain(base: string, root: string): Promise<void> {
       if ((await fs.realpath(current)) !== current) throw new Error("Unsafe memory path: symbolic links are not allowed")
       continue
     }
+    await assertWritable(memoryBase)
     await fs.mkdir(current, { mode: 0o700 }).catch((error: unknown) => {
       if (errorCode(error) === "EEXIST") return
       throw error
@@ -220,6 +221,35 @@ async function assertSafeTarget(root: string, target: string): Promise<void> {
     if (stat.isSymbolicLink()) throw new Error("Unsafe memory path: symbolic links are not allowed")
     if (index < parts.length - 1 && !stat.isDirectory()) throw new Error("Unsafe memory path: symbolic links are not allowed")
     if ((await fs.realpath(current)) !== current) throw new Error("Unsafe memory path: symbolic links are not allowed")
+  }
+}
+
+async function authoritativeBase(base: string): Promise<string> {
+  const pointer = path.join(base, ".cutover", "pointer")
+  const stat = await lstatOrUndefined(pointer)
+  if (!stat) return base
+  const unsafe = () => new Error("Unsafe memory path")
+  if (!stat.isFile()) throw unsafe()
+  const value = (await fs.readFile(pointer, "utf8").then(
+    (text) => JSON.parse(text) as unknown,
+    () => undefined,
+  )) as { generation?: unknown; digest?: unknown; roots?: unknown } | undefined
+  if (!value || typeof value !== "object") throw unsafe()
+  const { generation, digest, roots } = value
+  if (typeof generation !== "string" || !/^[0-9a-f]{16}$/.test(generation)) throw unsafe()
+  if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) throw unsafe()
+  if (!Array.isArray(roots) || roots.some((root) => typeof root !== "string")) throw unsafe()
+  const directory = path.join(base, ".cutover", `gen-${generation}`)
+  for (const candidate of [directory, ...(roots as string[]).map((root) => path.join(directory, root))]) {
+    const info = await lstatOrUndefined(candidate)
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) throw unsafe()
+  }
+  return directory
+}
+
+async function assertWritable(base: string): Promise<void> {
+  if (await lstatOrUndefined(path.join(base, ".cutover", "pointer"))) {
+    throw new Error("Memory root was migrated; this writer is retired.")
   }
 }
 
@@ -306,31 +336,30 @@ export function createMeetingMemoryStore(options: { directory: string; dataHome?
     if (!basePromise) basePromise = canonicalPath(rawBase)
     return basePromise
   }
-  let cachedRepositoryRoot: string | undefined
+  let cachedRepositoryKey: string | undefined
   let repositoryResolved = false
 
-  const repositoryRoot = async (): Promise<string | undefined> => {
-    if (repositoryResolved) return cachedRepositoryRoot
+  const repositoryKey = async (): Promise<string | undefined> => {
+    if (repositoryResolved) return cachedRepositoryKey
     const common = resolveRepositoryCommon(options.directory)
     if (!common) {
       repositoryResolved = true
-      cachedRepositoryRoot = undefined
+      cachedRepositoryKey = undefined
       return undefined
     }
     try {
-      const canonical = await canonicalPath(common)
-      const key = `repo_${sha256Text(canonical)}`
-      cachedRepositoryRoot = path.join(await getBase(), "repository", key)
+      cachedRepositoryKey = `repo_${sha256Text(await canonicalPath(common))}`
     } catch {
-      cachedRepositoryRoot = undefined
+      cachedRepositoryKey = undefined
     }
     repositoryResolved = true
-    return cachedRepositoryRoot
+    return cachedRepositoryKey
   }
 
   const rootFor = async (scope: Scope): Promise<string | undefined> => {
-    if (scope === "knowledge") return path.join(await getBase(), "knowledge")
-    return repositoryRoot()
+    if (scope === "knowledge") return path.join(await authoritativeBase(await getBase()), "knowledge")
+    const key = await repositoryKey()
+    return key ? path.join(await authoritativeBase(await getBase()), "repository", key) : undefined
   }
 
   const collect = async (root: string): Promise<MeetingMemoryDocument[]> => {
@@ -394,6 +423,7 @@ export function createMeetingMemoryStore(options: { directory: string; dataHome?
     await previous
     let handle: Awaited<ReturnType<typeof fs.open>> | undefined
     try {
+      await assertWritable(await getBase())
       await ensureChain(await getBase(), root, true)
       const lockDirectory = path.join(root, ".locks")
       await fs.mkdir(lockDirectory, { recursive: true, mode: 0o700 }).catch((error: unknown) => {
@@ -405,6 +435,7 @@ export function createMeetingMemoryStore(options: { directory: string; dataHome?
       const deadline = Date.now() + 5000
       for (;;) {
         try {
+          await assertWritable(await getBase())
           handle = await fs.open(lockPath, "wx", 0o600)
           await handle.writeFile(`${process.pid}\n`)
           break
@@ -509,6 +540,7 @@ export function createMeetingMemoryStore(options: { directory: string; dataHome?
     },
 
     async apply(input) {
+      await assertWritable(await getBase())
       validateConceptId(input.id)
       parseConceptMarkdown(input.id, input.content)
       if (input.operation === "create" && input.expectedRevision !== "new") {
@@ -520,7 +552,7 @@ export function createMeetingMemoryStore(options: { directory: string; dataHome?
       return withWriteLock(root, async () => {
         const target = path.join(root, `${input.id}.md`)
         const parent = path.dirname(target)
-        await ensureDirectoryChain(root, parent)
+        await ensureDirectoryChain(root, parent, await getBase())
         await assertSafeTarget(root, parent)
         if (input.operation === "create") {
           const existing = await lstatOrUndefined(target)
@@ -540,7 +572,9 @@ export function createMeetingMemoryStore(options: { directory: string; dataHome?
         }
         const temporary = path.join(parent, `.${randomUUID()}.tmp`)
         try {
+          await assertWritable(await getBase())
           await fs.writeFile(temporary, input.content, { flag: "wx", mode: 0o600 })
+          await assertWritable(await getBase())
           await fs.rename(temporary, target)
         } finally {
           await fs.rm(temporary, { force: true }).catch(() => undefined)

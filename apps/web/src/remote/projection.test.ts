@@ -1874,6 +1874,14 @@ describe("recall events", () => {
     const abstained = applyRecallEvent(base(), recorded("recall_x", 20, "candidate"))
     expect(visibleTranscriptMessages(abstained.messages).map((message) => message.id)).toEqual(["u1", "a1"])
   })
+
+  test("a cue whose recall abstains stays in the transcript once across a replayed log", () => {
+    const cue = { type: "session.cue.detected", id: "evt_c", created: 15, data: { sessionID: "ses_a", cueID: "c1", kind: "path", subject: "src/other.rs" } }
+    const missed = { ...recorded("recall_m", 20, "rejected"), data: { ...recorded("recall_m", 20, "rejected").data, cueID: "c1", abstention: "no_match" } }
+    const live = [cue, missed].reduce(applyRecallEvent, base())
+    const replayed = [cue, missed].reduce(applyRecallEvent, live)
+    expect(visibleTranscriptMessages(replayed.messages).map((message) => message.id)).toEqual(["u1", "recall_m", "a1"])
+  })
 })
 
 describe("lifecycle events", () => {

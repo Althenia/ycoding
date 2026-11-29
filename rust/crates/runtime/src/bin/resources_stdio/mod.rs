@@ -88,7 +88,7 @@ fn dispatch(input: JsonValue) -> Result<JsonValue, Error> {
 
 fn read_memory(request: &ObjectDecoder<'_>, root: &JsonPath) -> Result<JsonValue, Error> {
     let action = text(request, "action")?;
-    if !matches!(action.as_str(), "list" | "read" | "search") {
+    if !matches!(action.as_str(), "list" | "read" | "search" | "root") {
         return Err(Error::InvalidConcept);
     }
     let scope = match text(request, "scope")?.as_str() {
@@ -133,10 +133,16 @@ fn read_memory(request: &ObjectDecoder<'_>, root: &JsonPath) -> Result<JsonValue
             max_concepts: number(&limits, "max_concepts")?.ok_or(Error::InvalidConcept)?,
         },
     })?;
-    let state = service.status(scope)?;
-    if state.root.as_os_str() != approved.as_os_str() {
-        return Err(Error::UnsafePath);
+    if action == "root" {
+        let state = service.approved(scope, &approved)?;
+        return Ok(ObjectEncoder::new()
+            .field(
+                "root",
+                &LosslessString::from(state.root.to_string_lossy().into_owned()),
+            )
+            .finish());
     }
+    let state = service.open(scope, &approved)?;
     match action.as_str() {
         "list" => service
             .list_at(

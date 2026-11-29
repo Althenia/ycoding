@@ -76,9 +76,11 @@ export const SearchResult = Schema.Struct({
   warnings: Warnings,
 })
 export const ReadResult = Schema.Struct({ id: Schema.String, content: Schema.String, digest: Schema.String })
+const ReadRoot = Schema.Struct({ root: Schema.String })
 const decodeListing = Schema.decodeUnknownSync(Listing)
 const decodeSearch = Schema.decodeUnknownSync(SearchResult)
 const decodeRead = Schema.decodeUnknownSync(ReadResult)
+const decodeReadRoot = Schema.decodeUnknownSync(ReadRoot)
 
 export function make(input: {
   readonly directory: string
@@ -110,8 +112,8 @@ export function make(input: {
     )
 
   const readNative = <A>(
-    action: "list" | "read" | "search",
-    options: { scope?: Scope },
+    action: "list" | "read" | "search" | "root",
+    options: { scope?: Scope; limit?: number },
     expectedRoot: string | undefined,
     decode: (value: unknown) => A,
   ) => state(options.scope).pipe(Effect.flatMap((resolved) => {
@@ -153,6 +155,15 @@ export function make(input: {
     )
   }))
 
+  const readOperate = <A>(
+    scope: Scope | undefined,
+    expectedRoot: string | undefined,
+    use: (state: State, signal: AbortSignal) => Promise<A>,
+  ) =>
+    readNative("root", { scope }, expectedRoot, decodeReadRoot).pipe(
+      Effect.flatMap(({ root }) => operate(scope, undefined, (resolved, signal) => use({ ...resolved, root }, signal))),
+    )
+
   /**
    * Runs a committed mutation under the collection lock, then rebuilds derived files best-effort.
    * `validate` runs before any storage exists, so a refused operation leaves no trace; a derived
@@ -173,6 +184,7 @@ export function make(input: {
     }>,
   ) =>
     operate(scope, expectedRoot, async (resolved, signal) => {
+      await requireLive(resolved.base)
       if (options.validate) await options.validate(resolved)
       signal.throwIfAborted()
       if (options.ensure) await createRoot(resolved.root)
@@ -241,14 +253,15 @@ export function make(input: {
           const concepts = [...bundle.concepts.filter((item) => item.id !== options.id), concept].sort((a, b) =>
             MemoryFormat.compare(a.id, b.id),
           )
-          await createParents(resolved.root, path.dirname(target))
-          if (before !== options.content) await atomic(resolved.root, target, options.content, signal)
+          await createParents(resolved, path.dirname(target))
+          if (before !== options.content) await atomic(resolved, target, options.content, signal)
           return { result: { id: options.id, digest: concept.digest, created: !exists }, id: options.id, concepts }
         },
       ),
     graph: (options: { scope?: Scope } = {}, expectedRoot?: string) =>
       operate(options.scope, expectedRoot, async (resolved, signal) => {
         signal.throwIfAborted()
+        await requireLive(resolved.base)
         await createRoot(resolved.root)
         return Flock.withLock(
           resolved.root,
@@ -311,7 +324,7 @@ export function make(input: {
           }
           // Refuse before commit when the remaining collection cannot be read or would exceed limits.
           await scan(resolved.root, resolved.limits)
-          await createParents(resolved.root, path.dirname(stored))
+          await createParents(resolved, path.dirname(stored))
           // Receipts bind id and archived bytes, so an identical re-created concept maps to the same
           // recoverable copy: keep it and remove only the active duplicate.
           if (archived) {
@@ -328,15 +341,17 @@ export function make(input: {
                 code: "StaleContent",
                 message: "Trash receipt collides with different archived bytes; refusing to overwrite it.",
               })
+            await requireLive(resolved.base)
             await fs.rm(target, { force: false })
           } else {
             await atomic(
-              resolved.root,
+              resolved,
               path.join(resolved.root, trashDirectory, `${trashID}.json`),
               JSON.stringify({ version: 1, id: options.id }) + "\n",
               signal,
             )
             // The concept rename is the deletion commit; derived rebuilds never gate it.
+            await requireLive(resolved.base)
             await executeMutation(native, {
               operation: "rename",
               sourceRoot: resolved.root,
@@ -354,7 +369,7 @@ export function make(input: {
         },
       ),
     trash: (options: { scope?: Scope; offset?: number; limit?: number }, expectedRoot?: string) =>
-      operate(options.scope, expectedRoot, async (resolved) => {
+      readOperate(options.scope, expectedRoot, async (resolved) => {
         range(options.limit ?? 20, 1, 100)
         range(options.offset ?? 0, 0, Number.MAX_SAFE_INTEGER)
         const listing = await listTrash(resolved)
@@ -396,7 +411,8 @@ export function make(input: {
             active.bytes + Buffer.byteLength(entry.content) > resolved.limits.max_bundle_bytes
           )
             throw tooLarge()
-          await createParents(resolved.root, path.dirname(target))
+          await createParents(resolved, path.dirname(target))
+          await requireLive(resolved.base)
           await executeMutation(native, {
             operation: "rename",
             sourceRoot: resolved.root,
@@ -433,6 +449,7 @@ export function make(input: {
             })
           const stored = path.join(resolved.root, trashDirectory, `${entry.trashID}.md`)
           await safePath(resolved.root, stored)
+          await requireLive(resolved.base)
           await fs.rm(stored, { force: false })
           const warnings = await removeSidecar(resolved, entry.trashID)
           const concepts = await remaining(resolved)
@@ -445,7 +462,7 @@ export function make(input: {
         },
       ),
     vacuum: (options: { scope?: Scope; dryRun?: boolean; expectedDigest?: string }, expectedRoot?: string) =>
-      operate(
+      (options.dryRun ?? true ? readOperate : operate)(
         options.scope,
         expectedRoot,
         async (
@@ -453,6 +470,7 @@ export function make(input: {
           signal,
         ): Promise<{ dryRun: boolean; digest: string; removed: string[]; warnings: MemoryFormat.Warning[] }> => {
           const dryRun = options.dryRun ?? true
+          if (!dryRun) await requireLive(resolved.base)
           if (!(await safePath(resolved.root, resolved.root))) {
             const digest = inventoryDigest([], [], { entries: [] })
             if (!dryRun) {
@@ -488,6 +506,7 @@ export function make(input: {
               const failures: MemoryFormat.Warning[] = []
               for (const item of plan) {
                 signal.throwIfAborted()
+                await requireLive(resolved.base)
                 const target = path.join(resolved.root, item.path)
                 const committed = await safePath(resolved.root, target)
                   .then(() => fs.rm(target, { force: true }))
@@ -498,7 +517,7 @@ export function make(input: {
                 if (committed) removed.push(item.path)
                 if (!committed) failures.push({ id: item.path, code: "vacuum-incomplete" })
               }
-              await removeEmptyDirectories(resolved.root, removed)
+              await removeEmptyDirectories(resolved, removed)
               const rebuilt = await indexes(resolved, bundle.concepts, signal).then(
                 () => [],
                 () => [{ id: "", code: "index-out-of-date" }],
@@ -607,6 +626,11 @@ async function info(target: string) {
   })
 }
 
+async function requireLive(base: string) {
+  if (await info(path.join(base, ".cutover", "pointer")))
+    throw new MemoryError({ code: "Unavailable", message: "Memory root was migrated; this writer is retired." })
+}
+
 async function requireRoot(root: string) {
   if (!(await safePath(root, root))) throw notFound()
 }
@@ -646,11 +670,13 @@ async function createRoot(root: string) {
   await fs.mkdir(lock, { recursive: true, mode: 0o700 })
 }
 
-async function createParents(root: string, directory: string) {
-  const parts = path.relative(root, directory).split(path.sep).filter(Boolean)
+async function createParents(state: State, directory: string) {
+  const parts = path.relative(state.root, directory).split(path.sep).filter(Boolean)
   for (const [index] of parts.entries()) {
-    const target = path.join(root, ...parts.slice(0, index + 1))
-    if (!(await safePath(root, target))) await fs.mkdir(target, { mode: 0o700 })
+    const target = path.join(state.root, ...parts.slice(0, index + 1))
+    if (await safePath(state.root, target)) continue
+    await requireLive(state.base)
+    await fs.mkdir(target, { mode: 0o700 })
   }
 }
 
@@ -739,17 +765,19 @@ async function remaining(state: State) {
   )
 }
 
-async function atomic(root: string, target: string, content: string, signal: AbortSignal) {
-  await safePath(root, target)
+async function atomic(state: State, target: string, content: string, signal: AbortSignal) {
+  await safePath(state.root, target)
   const temporary = path.join(path.dirname(target), `.${randomUUID()}.tmp`)
   try {
     signal.throwIfAborted()
+    await requireLive(state.base)
     await fs.writeFile(temporary, content, { flag: "wx", mode: 0o600 })
     signal.throwIfAborted()
+    await requireLive(state.base)
     await executeMutation(native, {
       operation: "rename",
-      sourceRoot: root,
-      destinationRoot: root,
+      sourceRoot: state.root,
+      destinationRoot: state.root,
       source: temporary,
       destination: target,
       replace: true,
@@ -786,6 +814,7 @@ async function readSidecar(directory: string, trashID: string) {
 async function removeSidecar(state: State, trashID: string): Promise<MemoryFormat.Warning[]> {
   const target = path.join(state.root, trashDirectory, `${trashID}.json`)
   return safePath(state.root, target)
+    .then(() => requireLive(state.base))
     .then(() => fs.rm(target, { force: true }))
     .then(
       () => [],
@@ -911,6 +940,7 @@ async function invalidateGraph(state: State) {
   const target = path.join(state.root, "graph.html")
   if (!(await info(target))) return
   await safePath(state.root, target)
+  await requireLive(state.base)
   await fs.rm(target, { force: true })
 }
 
@@ -932,7 +962,7 @@ async function exportGraph(state: State, signal: AbortSignal) {
   ]
   const graph = MemoryGraph.render(nodes)
   const target = path.join(state.root, "graph.html")
-  await atomic(state.root, target, graph.html, signal)
+  await atomic(state, target, graph.html, signal)
   return { graph, html: graph.html, path: target, repository, knowledge }
 }
 
@@ -952,7 +982,7 @@ async function indexes(state: State, concepts: readonly MemoryFormat.Concept[], 
     const target = path.join(state.root, directory, "index.md")
     const disposition = await indexDisposition(state, target)
     if (disposition === "preserve") continue
-    await atomic(state.root, target, indexContent(state, directory, lines), signal)
+    await atomic(state, target, indexContent(state, directory, lines), signal)
   }
 }
 
@@ -1046,13 +1076,14 @@ async function cleanupPlan(
   return [...(await findObsolete(state, concepts)), ...orphans].sort((a, b) => MemoryFormat.compare(a.path, b.path))
 }
 
-async function removeEmptyDirectories(root: string, removed: readonly string[]) {
+async function removeEmptyDirectories(state: State, removed: readonly string[]) {
   const directories = [...new Set(removed.map((relative) => path.posix.dirname(relative)))].sort(
     (a, b) => b.length - a.length,
   )
   for (const relative of directories) {
     if (relative === "." || relative === "") continue
-    const target = path.join(root, relative)
+    await requireLive(state.base)
+    const target = path.join(state.root, relative)
     const entries = await fs.readdir(target).catch(() => undefined)
     if (entries && entries.length === 0) await fs.rmdir(target).catch(() => undefined)
   }

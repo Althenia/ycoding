@@ -22,7 +22,7 @@ const entry = foldRecallEvents([
 
 test("collapsed entry exposes the summary, elapsed time and injected tokens in one disclosure button", () => {
   const html = renderToString(() => <RecallEntryView entry={entry} />)
-  expect(html).toContain('aria-label="Recalled 1 memory · 18 ms · ~340 tokens"')
+  expect(html).toContain('aria-label="Recalled 1 memory: build/linker · command cargo build · 18 ms · ~340 tokens"')
   expect(html).toContain('aria-expanded="false"')
   expect(html).toContain("18 ms · ~340 tokens")
   expect(html).not.toContain("matched cue terms")
@@ -34,6 +34,19 @@ test("expanded body lists cue, method, relevance, provenance, trust, freshness a
   for (const text of ["command · cargo build", "cue, rrf", "bm25 1.5 · semantic 0.25 · rrf 0.03 · rank 1", "memory:repository/build/linker @ sha256:abc", "trusted", "fresh", "active", "Inspect"]) expect(html).toContain(text)
   expect(html).toContain("1 not injected · 2 candidates · 1 selected · 1 injected")
   expect(html).toContain('aria-expanded="false"')
+})
+
+test("a cue whose recall abstains renders a collapsed No match entry with the abstention in its body", () => {
+  const missed = foldRecallEvents([
+    { type: "session.cue.detected", id: "evt_c", created: 15, data: { sessionID: "ses_a", cueID: "c1", kind: "path", subject: "src/other.rs" } },
+    { type: "session.recall.recorded", id: "recall_2", created: 20, data: { sessionID: "ses_a", key: "k2", trigger: "cue", cueID: "c1", methods: ["cue"], outcome: "abstained", abstention: "no_match", elapsedMs: 4, injectedTokens: 0, items: [{ ...injected("path-guide"), kind: "skill", method: "cue", stage: "rejected", rejection: "duplicate" }] } },
+  ]).entries[0]!
+  const html = renderToString(() => <RecallEntryView entry={missed} />)
+  expect(html).toContain('aria-label="No match · path src/other.rs · 4 ms · ~0 tokens"')
+  expect(html).toContain('data-outcome="abstained"')
+  const body = renderToString(() => <RecallBody entry={missed} />)
+  expect(body).toContain("no match · no_match")
+  expect(body).toContain("path · src/other.rs")
 })
 
 const lifecycle = foldLifecycleEvents([{ type: "session.lifecycle.recorded", id: "lc_1", created: 5, data: { sessionID: "ses_a", step: 3, decision: "recover", basis: "silent", recovery: true, recalled: false } }]).entries[0]!

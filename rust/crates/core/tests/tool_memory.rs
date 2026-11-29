@@ -112,6 +112,91 @@ async fn status_and_vacuum_preview_are_read_only() {
     fixture.cleanup();
 }
 
+async fn memory_call(
+    registry: &ycoding_core::tools::registry::Registry,
+    fixture: &ToolFixture,
+    input: &str,
+) -> ycoding_core::tools::materialization::Settlement {
+    registry
+        .materialize(&[])
+        .invoke("memory", parse_json(input).unwrap(), fixture.context())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn trash_and_restore_tools_recover_a_released_bun_receipt_after_the_first_use_cutover() {
+    const TRASH_ID: &str = "trash_d715be44151b8b9b3f3f4860f3cc95b0ab74bd460c869b3429456fa27b608575";
+    const DIGEST: &str = "9b62ec419f8dfc0815be456d0c3c081ff63242687a2f706968162b4bdc280a9f";
+    let fixture = ToolFixture::new();
+    let (registry, _registration) = register_memory(&fixture);
+    let id = MemoryService::new(MemoryOptions {
+        directory: fixture.root.clone(),
+        home: fixture.root.clone(),
+        data: fixture.root.join("data"),
+        repository: Some(Repository {
+            directory: fixture.root.clone(),
+            common_directory: fixture.root.join(".git"),
+            worktrees: vec![fixture.root.clone()],
+        }),
+        limits: Limits::default(),
+    })
+    .unwrap()
+    .status(ycoding_core::resources::memory::Scope::Repository)
+    .unwrap()
+    .repository
+    .unwrap()
+    .id;
+    let legacy = fixture
+        .root
+        .join("data/memory/repository")
+        .join(&id)
+        .join("trash");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let captures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-trash");
+    for extension in ["md", "json"] {
+        let name = format!("{TRASH_ID}.{extension}");
+        std::fs::copy(captures.join(&name), legacy.join(&name)).unwrap();
+    }
+
+    let trash = memory_call(&registry, &fixture, r#"{"action":"trash"}"#).await;
+    let listed = ycoding_schema::stringify_json(&trash.output.unwrap().structured);
+    assert!(
+        listed.contains(TRASH_ID) && listed.contains(DIGEST) && listed.contains("legacy/decision"),
+        "{listed}"
+    );
+    let list = memory_call(&registry, &fixture, r#"{"action":"list"}"#).await;
+    let listed = ycoding_schema::stringify_json(&list.output.unwrap().structured);
+    assert!(
+        !listed.contains("legacy/decision") && !listed.contains("trash/"),
+        "{listed}"
+    );
+
+    let restored = memory_call(
+        &registry,
+        &fixture,
+        &format!(r#"{{"action":"restore","trashID":"{TRASH_ID}","expectedDigest":"{DIGEST}"}}"#),
+    )
+    .await;
+    assert!(matches!(restored.result, ToolResultValue::Text(_)));
+    let read = memory_call(
+        &registry,
+        &fixture,
+        r#"{"action":"read","id":"legacy/decision"}"#,
+    )
+    .await;
+    let read = ycoding_schema::stringify_json(&read.output.unwrap().structured);
+    assert!(
+        read.contains(DIGEST) && read.contains("three attempts"),
+        "{read}"
+    );
+    let after = memory_call(&registry, &fixture, r#"{"action":"trash"}"#).await;
+    let after = ycoding_schema::stringify_json(&after.output.unwrap().structured);
+    assert!(!after.contains(TRASH_ID), "{after}");
+    fixture.cleanup();
+}
+
 #[tokio::test]
 async fn write_read_delete_trash_restore_and_purge_use_digest_fences() {
     let fixture = ToolFixture::new();
@@ -611,5 +696,120 @@ async fn committed_memory_changes_mark_one_cue_for_the_calling_session_only() {
     .await
     .unwrap();
     assert_ne!(cue("ses_tool"), Some(identity));
+    fixture.cleanup();
+}
+
+const FIRST_USE_NOTE: &str = "---\ntype: Decision\ntitle: Build guide\ntags: [build]\nsources:\n  - id: s1\n    resource: repo:///docs/build.md\n    title: Build guide\nverified: []\n---\nUse the local build command.[^s1]\n\n[^s1]: Build guide\n";
+
+fn disposable_options(fixture: &ToolFixture) -> MemoryOptions {
+    std::fs::create_dir_all(fixture.root.join(".git")).unwrap();
+    MemoryOptions {
+        directory: fixture.root.clone(),
+        home: fixture.root.clone(),
+        data: fixture.root.join("data"),
+        repository: Some(Repository {
+            directory: fixture.root.clone(),
+            common_directory: fixture.root.join(".git"),
+            worktrees: vec![fixture.root.clone()],
+        }),
+        limits: Limits::default(),
+    }
+}
+
+async fn seed_legacy_store(fixture: &ToolFixture) {
+    let seed = MemoryService::new(disposable_options(fixture)).unwrap();
+    seed.write(
+        ycoding_core::resources::memory::Scope::Repository,
+        "build/guide",
+        FIRST_USE_NOTE,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let live = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".local/share/ycoding"))
+        .unwrap_or_default();
+    assert!(!fixture.root.starts_with(&live));
+}
+
+async fn invoke(
+    registry: &ycoding_core::tools::registry::Registry,
+    fixture: &ToolFixture,
+    input: &str,
+) -> (String, bool) {
+    let settlement = registry
+        .materialize(&[])
+        .invoke("memory", parse_json(input).unwrap(), fixture.context())
+        .await
+        .unwrap();
+    (
+        format!("{:?} {:?}", settlement.result, settlement.output),
+        settlement.error.is_some(),
+    )
+}
+
+#[tokio::test]
+async fn the_memory_tool_migrates_an_existing_store_on_first_use_and_verifies_it_on_reopen() {
+    let fixture = ToolFixture::new();
+    seed_legacy_store(&fixture).await;
+    let base = fixture.root.join("data/memory");
+    assert!(!base.join(".cutover/pointer").exists());
+    let (registry, _registration) = register_memory(&fixture);
+    let (listed, failed) = invoke(&registry, &fixture, r#"{"action":"list"}"#).await;
+    assert!(!failed && listed.contains("build/guide"), "{listed}");
+    assert!(base.join(".cutover/pointer").exists());
+    assert!(
+        std::fs::symlink_metadata(base.join("repository"))
+            .unwrap()
+            .is_dir()
+    );
+    let artifacts = |base: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        [".cutover/intent", ".cutover/pointer", ".cutover/journal"]
+            .map(|name| std::fs::metadata(base.join(name)).unwrap().ino())
+    };
+    let first = artifacts(&base);
+    let (reopened, _again) = register_memory(&fixture);
+    let (read, failed) = invoke(
+        &reopened,
+        &fixture,
+        r#"{"action":"read","id":"build/guide"}"#,
+    )
+    .await;
+    assert!(
+        !failed && read.contains("Use the local build command"),
+        "{read}"
+    );
+    assert_eq!(artifacts(&base), first);
+    fixture.cleanup();
+}
+
+#[tokio::test]
+async fn the_memory_tool_names_the_root_and_reason_when_first_use_is_refused_and_keeps_reads_working()
+ {
+    let fixture = ToolFixture::new();
+    seed_legacy_store(&fixture).await;
+    let base = fixture.root.join("data/memory");
+    std::fs::create_dir(base.join("repository/stray")).unwrap();
+    let (registry, _registration) = register_memory(&fixture);
+    let (listed, failed) = invoke(&registry, &fixture, r#"{"action":"list"}"#).await;
+    assert!(!failed && listed.contains("build/guide"), "{listed}");
+    let (text, failed) = invoke(
+        &registry,
+        &fixture,
+        &format!(
+            "{{\"action\":\"write\",\"id\":\"build/blocked\",\"content\":{}}}",
+            ycoding_schema::stringify_json(&JsonValue::String(FIRST_USE_NOTE.into()))
+        ),
+    )
+    .await;
+    assert!(failed);
+    assert!(
+        text.contains("repository/stray") && text.contains("cannot be migrated"),
+        "{text}"
+    );
+    assert!(!base.join(".cutover/pointer").exists());
+    assert!(!base.join(".cutover/intent").exists());
     fixture.cleanup();
 }

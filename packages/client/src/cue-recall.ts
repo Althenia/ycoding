@@ -199,11 +199,29 @@ export const foldRecallEvents = (events: readonly unknown[], state: RecallState 
   events.reduce<RecallState>(foldRecallEvent, state)
 
 export const recallVisible = (entry: RecallEntry) =>
-  entry.outcome !== "abstained" && entry.items.some((item) => delivered.has(item.stage))
+  entry.outcome === "abstained" ? entry.cue !== undefined : entry.items.some((item) => delivered.has(item.stage))
 
 const plural = (amount: number, singular: string, many: string) => `${amount} ${amount === 1 ? singular : many}`
 
 const formatElapsed = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`)
+
+const shownNames = 3
+
+const cueLabel = (cue: RecallCue) => [cue.kind, cue.subject].filter(Boolean).join(" ")
+
+function outcomeTitle(entry: RecallEntry, injected: readonly RecallItem[], memories: number, skills: number) {
+  if (entry.outcome === "abstained")
+    return entry.abstention && entry.abstention !== "no_match" ? `No match (${entry.abstention.replaceAll("_", " ")})` : "No match"
+  const parts = [
+    ...(memories > 0 ? [plural(memories, "memory", "memories")] : []),
+    ...(skills > 0 ? [plural(skills, "skill", "skills")] : []),
+  ]
+  const ordered = [...injected.filter((item) => item.kind === "memory"), ...injected.filter((item) => item.kind === "skill")]
+  const names = ordered.slice(0, shownNames).map((item) => item.id)
+  const more = ordered.length > shownNames ? ` +${ordered.length - shownNames} more` : ""
+  const verb = entry.outcome === "restored" ? "Restored" : "Recalled"
+  return parts.length > 0 ? `${verb} ${parts.join(" · ")}: ${names.join(", ")}${more}` : verb
+}
 
 export function recallSummary(entry: RecallEntry): RecallSummary {
   const injected = entry.items.filter((item) => delivered.has(item.stage))
@@ -211,12 +229,8 @@ export function recallSummary(entry: RecallEntry): RecallSummary {
   const skills = injected.filter((item) => item.kind === "skill").length
   const elapsed = formatElapsed(entry.elapsedMs)
   const tokens = `~${plural(entry.injectedTokens, "token", "tokens")}`
-  const parts = [
-    ...(memories > 0 ? [plural(memories, "memory", "memories")] : []),
-    ...(skills > 0 ? [plural(skills, "skill", "skills")] : []),
-  ]
-  const verb = entry.outcome === "restored" ? "Restored" : "Recalled"
-  const title = parts.length > 0 ? `${verb} ${parts.join(" · ")}` : verb
+  const outcome = outcomeTitle(entry, injected, memories, skills)
+  const title = escapeDisplayText(entry.cue ? `${outcome} · ${cueLabel(entry.cue)}` : outcome)
   const meta = `${elapsed} · ${tokens}`
   return { label: `${title} · ${meta}`, title, meta, memories, skills, elapsed, tokens }
 }
@@ -257,6 +271,7 @@ export function recallDetails(entry: RecallEntry): RecallDetails {
   const cue = entry.cue ? [entry.cue.kind, entry.cue.subject].filter(Boolean).join(" · ") : undefined
   const used = entry.methods.join(", ")
   const header: [string, string | undefined][] = [
+    ["outcome", entry.outcome === "abstained" ? ["no match", entry.abstention].filter(Boolean).join(" · ") : undefined],
     ["trigger", entry.trigger],
     ["cue", cue],
     ["method", used || undefined],

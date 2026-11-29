@@ -30,14 +30,14 @@ pub struct Report {
     pub initialized: Vec<PathBuf>,
 }
 
-fn kind(path: &Path) -> Result<Option<fs::Metadata>, Error> {
+pub(super) fn kind(path: &Path) -> Result<Option<fs::Metadata>, Error> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
-fn children(path: &Path) -> Result<Vec<PathBuf>, Error> {
+pub(super) fn children(path: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut entries = match fs::read_dir(path) {
         Ok(entries) => entries
             .map(|entry| entry.map(|entry| entry.path()))
@@ -186,7 +186,7 @@ fn describe(root: &Path, path: &Path, inventory: &mut Vec<u8>) -> Result<(), Err
     Ok(())
 }
 
-fn copy(source: &Path, destination: &Path) -> Result<(), Error> {
+pub(super) fn copy(source: &Path, destination: &Path) -> Result<(), Error> {
     let meta = fs::symlink_metadata(source)?;
     if meta.file_type().is_symlink() {
         return Err(Error::UnsafePath);
