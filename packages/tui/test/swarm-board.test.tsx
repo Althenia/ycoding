@@ -7,7 +7,7 @@ type Swarm = Awaited<ReturnType<typeof mountSwarm>>
 
 async function ready(swarm: Swarm) {
   recorded.forEach((event) => swarm.stream.emit(event as never))
-  await swarm.app.waitForFrame((frame) => frame.includes(expected.statusRow.text))
+  await swarm.app.waitForFrame((frame) => frame.includes("swarm-available"))
 }
 
 async function openBoard(swarm: Swarm) {
@@ -30,14 +30,16 @@ const timeOf = (eventID: string) => eventTime(events.find((event) => event.id ==
 const last = expected.feed.at(-1)!
 const visible = (frame: string, entry: { summary: string }) => frame.includes(entry.summary)
 
-test("the status row stays hidden until a swarm exists, then shows the recorded active, waiting and blocked counts", async () => {
+test("the board stays unavailable until a swarm exists, then the roster shows the recorded active, waiting and blocked counts", async () => {
   const swarm = await mountSwarm()
   try {
     await swarm.app.renderOnce()
-    expect(swarm.app.captureCharFrame()).not.toContain("SWARM")
+    expect(swarm.app.captureCharFrame()).not.toContain("swarm-available")
     await ready(swarm)
+    await openBoard(swarm)
     const frame = swarm.app.captureCharFrame()
-    expect(lineOf(frame, "SWARM")).toContain(expected.statusRow.text)
+    expect(lineOf(frame, "ROSTER")).toContain(expected.statusRow.text)
+    expect(frame).not.toContain("SWARM ")
     expect(expected.statusRow).toMatchObject({
       active: Object.values(expected.states).filter((state) => ["running", "starting", "supervising", "cancelling"].includes(state)).length,
       waiting: Object.values(expected.states).filter((state) => state === "waiting").length,
@@ -68,7 +70,7 @@ test("the shortcut opens the board with the recorded roster and Escape closes it
       await swarm.app.renderOnce()
       return !swarm.app.captureCharFrame().includes("Swarm board")
     })
-    expect(swarm.app.captureCharFrame()).toContain(expected.statusRow.text)
+    expect(swarm.app.captureCharFrame()).toContain("swarm-available")
   } finally {
     swarm.app.renderer.destroy()
   }

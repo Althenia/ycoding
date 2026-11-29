@@ -89,7 +89,7 @@ import {
   subagentSiblingEconomics,
   SubagentFooter,
 } from "./subagent-footer"
-import { SWARM_BOARD_COMMAND, SwarmBoard, SwarmStatusRow, useSwarmAvailable } from "./swarm-board"
+import { SWARM_BOARD_COMMAND, SwarmBoard, useSwarmAvailable } from "./swarm-board"
 import { SubagentSiblingSwitcher } from "./subagent-sibling-switcher"
 import { SubagentEconomicsSurface } from "./subagent-economics"
 import { SubagentAnswerComposer, SubagentBlockedSurface, SubagentQuestionNotice } from "./subagent-blocked"
@@ -2205,7 +2205,6 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
           </Switch>
         </Show>
       </box>
-      <SwarmStatusRow sessionID={route.sessionID} />
       <Switch>
         <Match when={btw() && parentID()}>
           {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} autonomy={autonomy()} />}
@@ -2219,6 +2218,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
             sessionID={route.sessionID}
             autonomy={autonomy()}
             project={projectOwner()}
+            swarm={swarmAvailable()}
             onProjectIdentity={openProjectIdentity}
             onProjectTab={openProjectsTab}
           />

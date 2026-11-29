@@ -10,7 +10,7 @@ import { DataProvider } from "../src/context/data"
 import { Keymap } from "../src/context/keymap"
 import { RouteProvider } from "../src/context/route"
 import { ThemeProvider } from "../src/context/theme"
-import { Footer, FooterAutonomy } from "../src/routes/session/footer"
+import { Footer, FooterAutonomy, footerLayout } from "../src/routes/session/footer"
 import { DEFAULT_THEMES } from "../src/theme/builtins"
 import { readableForeground, readableTint } from "../src/theme/component"
 import { resolveThemeFile } from "../src/theme/resolve"
@@ -79,6 +79,8 @@ function FooterHarness(props: {
   autonomy?: SessionAutonomyView
   project?: ProjectContext
   branch?: string
+  swarm?: boolean
+  onBoard?: () => void
   onProjectTab?: () => void
   onProjectIdentity?: () => void
 }) {
@@ -86,6 +88,7 @@ function FooterHarness(props: {
     mode: "global",
     commands: [
       { id: "project.members", title: "Project members", group: "Projects", bind: "<leader>p", run: () => props.onProjectTab?.() },
+      { id: "swarm.board", title: "Open swarm board", group: "Session", enabled: props.swarm === true, run: () => props.onBoard?.() },
       { id: "command.palette.show", title: "Commands", group: "System", bind: "ctrl+p", run: () => undefined },
     ],
     bindings: ["project.members", "command.palette.show"],
@@ -96,6 +99,7 @@ function FooterHarness(props: {
       sessionID="ses_footer"
       autonomy={props.autonomy}
       project={props.project}
+      swarm={props.swarm}
       onProjectTab={props.onProjectTab}
       onProjectIdentity={props.onProjectIdentity}
     />
@@ -108,6 +112,8 @@ async function renderFooter(input: {
   autonomy?: () => SessionAutonomyView | undefined
   project?: ProjectContext
   branch?: string
+  swarm?: boolean
+  onBoard?: () => void
   onProjectTab?: () => void
   onProjectIdentity?: () => void
 }) {
@@ -127,6 +133,8 @@ async function renderFooter(input: {
                         autonomy={input.autonomy?.()}
                         project={input.project}
                         branch={input.branch}
+                        swarm={input.swarm}
+                        onBoard={input.onBoard}
                         onProjectTab={input.onProjectTab}
                         onProjectIdentity={input.onProjectIdentity}
                       />
@@ -441,4 +449,72 @@ test("footer modes remain independent from goals, family sleep, and guardrail av
   } finally {
     app.renderer.destroy()
   }
+})
+
+for (const width of [200, 120, 60, 32]) {
+  test(`with a swarm the footer's bottom-right group carries the board hint in order and fits inside the margins at ${width} columns`, async () => {
+    const app = await renderFooter({ width, mode: "dark", autonomy: width === 200 ? delegated : () => autonomyView(), project, branch: "main", swarm: true })
+    try {
+      expectOneRow(app, width)
+      const row = footerRow(app).replace(/ +/g, " ")
+      expect(footerRow(app).trim().length).toBeLessThanOrEqual(width - 6)
+      if (width >= 120) expect(row).toMatch(/⌃x p project ⌃x ⇧u usage ⌃x w board ⌃p commands $/)
+      if (width === 60 || width === 32) expect(row).toMatch(/⌃x w ⌃p $/)
+      if (width === 60 || width === 32) expect(row).not.toMatch(/board|commands/)
+    } finally {
+      app.renderer.destroy()
+    }
+  }, 30_000)
+
+  test(`without a swarm the footer shows no board hint and is unchanged at ${width} columns`, async () => {
+    const without = await renderFooter({ width, mode: "dark", autonomy: delegated, project, branch: "main", swarm: false })
+    const absent = await renderFooter({ width, mode: "dark", autonomy: delegated, project, branch: "main" })
+    try {
+      expect(footerRow(without)).not.toMatch(/board|⌃x w/)
+      expect(footerRow(without)).toBe(footerRow(absent))
+    } finally {
+      without.renderer.destroy()
+      absent.renderer.destroy()
+    }
+  }, 30_000)
+}
+
+test("clicking the footer board hint runs the registered swarm board command and the leader then w does the same", async () => {
+  let opened = 0
+  const app = await renderFooter({ width: 160, mode: "dark", autonomy: delegated, project, swarm: true, onBoard: () => opened++ })
+  try {
+    const row = footerRow(app)
+    await app.mockMouse.click(row.indexOf("board") + 1, 1)
+    expect(opened).toBe(1)
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("w")
+    await app.renderOnce()
+    expect(opened).toBe(2)
+  } finally {
+    app.renderer.destroy()
+  }
+}, 30_000)
+
+test("footerLayout keeps every hint label at 120 columns with the board hint present and drops them last", () => {
+  const hints = [
+    { id: "project" as const, key: "ctrl+x p", label: "project" },
+    { id: "usage" as const, key: "ctrl+x shift+u", label: "usage" },
+    { id: "board" as const, key: "ctrl+x w", label: "board" },
+    { id: "palette" as const, key: "ctrl+p", label: "commands" },
+  ]
+  const layout = (terminal: number, withBoard = true) =>
+    footerLayout({
+      terminal,
+      identity: "◇ Master of Release train",
+      branch: "main",
+      subagents: 0,
+      shells: 0,
+      autonomy: autonomyView(),
+      hints: withBoard ? hints : hints.filter((hint) => hint.id !== "board"),
+    })
+  expect(layout(120).hints.map((hint) => hint.label)).toEqual(["project", "usage", "board", "commands"])
+  expect(layout(120).hints.map((hint) => hint.id)).toEqual(["project", "usage", "board", "palette"])
+  expect(layout(60).hints.map((hint) => hint.id).slice(-2)).toEqual(["board", "palette"])
+  expect(layout(60).hints.every((hint) => hint.label === "")).toBe(true)
+  expect(layout(60, false).hints.map((hint) => hint.id)).not.toContain("board")
 })

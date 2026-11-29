@@ -11,6 +11,7 @@ import { groupSessionShells } from "../../util/session"
 import { autonomyModeWord, autonomyRows } from "../../util/session-autonomy"
 import { stringWidth } from "../../util/string-width"
 import type { ProjectContext } from "../../util/coordination"
+import { SWARM_BOARD_COMMAND } from "./swarm-board"
 
 type AutonomyLevel = 0 | 1 | 2 | 3
 type AutonomyPart = { text: string; tone?: "manual" | "auto" | "yolo" | "deferred" }
@@ -70,10 +71,12 @@ export function Footer(props: {
   subagent?: boolean
   project?: ProjectContext
   autonomy?: SessionAutonomyView
+  swarm?: boolean
   onProjectIdentity?: () => void
   onProjectTab?: () => void
 }) {
   const { theme } = useTheme()
+  const keymap = Keymap.use()
   const data = useData()
   const route = useRoute()
   const dimensions = useTerminalDimensions()
@@ -81,6 +84,7 @@ export function Footer(props: {
   const paletteShortcut = Keymap.useShortcut("command.palette.show")
   const usageShortcut = Keymap.useShortcut("session.provider-usage.open")
   const projectShortcut = Keymap.useShortcut("project.members")
+  const boardShortcut = Keymap.useShortcut(SWARM_BOARD_COMMAND)
   const subagents = createMemo(() => data.session.subagent.summary(props.sessionID)?.active ?? 0)
   const shells = createMemo(() => {
     const session = data.session.get(props.sessionID)
@@ -122,11 +126,13 @@ export function Footer(props: {
       hints: [
         ...(props.project && projectShortcut() ? [{ id: "project" as const, key: projectShortcut()!, label: "project" }] : []),
         ...(usageShortcut() ? [{ id: "usage" as const, key: usageShortcut()!, label: "usage" }] : []),
+        ...(props.swarm && boardShortcut() ? [{ id: "board" as const, key: boardShortcut()!, label: "board" }] : []),
         ...(paletteShortcut() ? [{ id: "palette" as const, key: paletteShortcut()!, label: "commands" }] : []),
       ],
     }),
   )
-  const hintAction = (id: FooterHint["id"]) => (id === "project" ? props.onProjectTab : id === "usage" ? openUsage : undefined)
+  const openBoard = () => keymap.dispatch(SWARM_BOARD_COMMAND)
+  const hintAction = (id: FooterHint["id"]) => (id === "project" ? props.onProjectTab : id === "usage" ? openUsage : id === "board" ? openBoard : undefined)
 
   return (
     <box
@@ -188,7 +194,7 @@ export function ProjectFooterLine(props: { owner: ProjectContext; onIdentity?: (
   )
 }
 
-type FooterHint = { id: "project" | "usage" | "palette"; key: string; label: string }
+type FooterHint = { id: "project" | "usage" | "board" | "palette"; key: string; label: string }
 
 type FooterState = {
   gap: number
@@ -203,7 +209,7 @@ type FooterState = {
 const identityMinimum = 12
 const branchMinimum = 8
 
-function footerLayout(input: {
+export function footerLayout(input: {
   terminal: number
   identity?: string
   branch?: string
@@ -217,12 +223,12 @@ function footerLayout(input: {
     { level: 1 },
     { meta: "compact" },
     { level: 2 },
-    { hints: "keys" },
     { branch: false },
     { level: 3 },
     { gap: 1 },
     ...(input.terminal < 60 ? [{ identity: false }] : []),
     { padded: false },
+    { hints: "keys" as const },
     { hints: "palette" as const },
     { meta: "shells" as const },
   ]
@@ -237,12 +243,12 @@ function footerLayout(input: {
           ? [`sa${input.subagents}`, `sh${input.shells}`]
           : [`sh${input.shells}`]
     const hints = input.hints
-      .filter((hint) => state.hints !== "palette" || hint.id === "palette")
-      .map((hint) =>
-        state.hints === "full"
-          ? { id: hint.id, key: hint.key.replaceAll("ctrl+", "⌃"), label: hint.label }
-          : { id: hint.id, key: hint.key.replaceAll("ctrl+", "⌃").replaceAll("shift+", "⇧"), label: "" },
-      )
+      .filter((hint) => state.hints !== "palette" || hint.id === "palette" || hint.id === "board")
+      .map((hint) => ({
+        id: hint.id,
+        key: hint.key.replaceAll("ctrl+", "⌃").replaceAll("shift+", "⇧"),
+        label: state.hints === "full" ? hint.label : "",
+      }))
     const identity = state.identity && input.identity ? Math.min(stringWidth(input.identity), identityMinimum) : 0
     const branch = state.branch && input.branch ? Math.min(stringWidth(input.branch), branchMinimum) : 0
     const autonomy = autonomyWidth(input.autonomy, state.level, state.padded)

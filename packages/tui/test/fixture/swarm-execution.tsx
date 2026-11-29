@@ -8,7 +8,7 @@ import { CoordinationProvider } from "../../src/context/coordination"
 import { Keymap } from "../../src/context/keymap"
 import { RouteProvider } from "../../src/context/route"
 import { ThemeProvider } from "../../src/context/theme"
-import { SWARM_BOARD_COMMAND, SwarmBoard, SwarmStatusRow, useSwarmAvailable } from "../../src/routes/session/swarm-board"
+import { SWARM_BOARD_COMMAND, SwarmBoard, useSwarmAvailable } from "../../src/routes/session/swarm-board"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
 import { ToastProvider } from "../../src/ui/toast"
 import { createApi, createEventStream, createFetch, json } from "./tui-client"
@@ -85,7 +85,7 @@ function Board() {
       },
     ],
   }))
-  return <SwarmStatusRow sessionID={expected.masterID} />
+  return <text>{available() ? "swarm-available" : ""}</text>
 }
 
 export async function mountSwarm(body?: () => JSX.Element, size = { width: 110, height: 60 }) {
