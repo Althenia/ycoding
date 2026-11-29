@@ -1800,7 +1800,8 @@ impl Factory {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| unavailable("compaction configuration"))?;
             let harness = ycoding_core::session::harness_config::resolve(prepared.disk.values("harness"))
-                .map_err(|_| unavailable("harness configuration"))?;
+                .map_err(|_| unavailable("harness configuration"))?
+                .filter(|harness| harness.settings.mode != ycoding_core::harness::Mode::Disabled);
             let attachments = Arc::new(
                 attachment_store::Store::new(roots.data.clone())
                     .map_err(|_| unavailable("managed attachments"))?,
