@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises"
 import { WireLimit, type RemoteUsageDashboard } from "@ycoding-ai/remote"
 import { createRemoteQueries, createRemoteQueryClient, type QueryScope, type RemoteLink } from "../../../apps/web/src/remote/queries"
 import { createRemoteTransport, type RemoteRequestTiming } from "../../../apps/web/src/remote/transport"
-import { usageReportInputs } from "../../../apps/web/src/remote/ui/usage-model"
+import { usageReportInputs, usageReportSlots, usageStageReportKey } from "../../../apps/web/src/remote/ui/usage-model"
 import { createUsageFixture, createUsageRelay, day, locations, rates, round, rows, unpricedLocations } from "./support/native-usage-performance"
 
 const budget = { first: 10_000, warm: 2_000, local: 100, cold: 250 }
@@ -84,12 +84,15 @@ test("the native connector supplies the dashboard within the first-ready, warm, 
       try {
         for (;;) {
           const attempt = performance.now()
-          const value = await client.fetchQuery(queries.usageDashboard(scope, true, inputs))
-          if (value.status !== "ready") throw new Error(`Dashboard query did not settle: ${JSON.stringify({ value, failures: relay.failures })}`)
-          const info = value.data
-          attempts.push({ ms: performance.now() - attempt, status: info.status })
-          if (info.status === "error") throw new Error(`${name} dashboard preparation failed`)
-          if (info.status === "ready") return { info, ms: performance.now() - begin, attempts, connector: [...relay.connector], transport: [...timings] }
+          await queries.loadUsageDashboard(scope, inputs, attempts.length === 0 ? "entry" : "settle")
+          const info = client.getQueryData(queries.usageStage(scope).queryKey)
+          const reports = usageReportSlots.map((slot) => info?.reports[usageStageReportKey(slot, inputs[slot])])
+          const required = [info?.overview, ...reports]
+          if (!info || required.some((section) => section?.phase === "error" || section?.phase === "unsupported"))
+            throw new Error(`${name} dashboard preparation failed: ${JSON.stringify({ info, failures: relay.failures })}`)
+          const ready = required.every((section) => section?.phase === "ready")
+          attempts.push({ ms: performance.now() - attempt, status: ready ? "ready" : "preparing" })
+          if (ready) return { info, reports, ms: performance.now() - begin, attempts, connector: [...relay.connector], transport: [...timings] }
           if (performance.now() - begin >= budget.first) {
             const options = { signal: AbortSignal.timeout(budget.first) }
             const [summary, daily, monthly, breakdown, quota] = await Promise.all([
@@ -190,7 +193,7 @@ test("the native connector supplies the dashboard within the first-ready, warm, 
       const total = allTime.value.total
       const summary = await direct(runtime.client.usage.get(), "usage.get")
 
-      const evidence = ({ info, ...timing }: typeof first) => ({ ...timing, quota: info.quota.status })
+      const evidence = ({ info, reports: _, ...timing }: typeof first) => ({ ...timing, quota: info.quota?.phase })
       console.log(`usage-dashboard-performance ${JSON.stringify({
         seedMs: fixture.seedMs, serverStartMs, producerMs, locationBootMs, serverDirectWarmMs, cold, rows, locations, unpricedLocations,
         pricing: { recordedRequests, recordedCost, catalogPricedRequests, catalogCost, decisionUnpriced, costCoverage, expectedCost, observed: { logical: total.logical, costCoverage: total.costCoverage, cost: total.cost, costProvenance: total.costProvenance, summaryCost: summary.cost } },
@@ -198,6 +201,9 @@ test("the native connector supplies the dashboard within the first-ready, warm, 
       })}`)
       expect(relay.failures).toEqual([])
       expect(local.status).toBe("ready")
+      if (local.status !== "ready") throw new Error("Local dashboard did not settle")
+      expect(local.summary.logical).toBe(rows)
+      near(local.summary.cost, expectedCost)
       expect({ logical: total.logical, costCoverage: total.costCoverage, costProvenance: total.costProvenance }).toEqual({ logical: rows, costCoverage, costProvenance: "current_catalog" })
       near(total.cost, expectedCost)
       expect(summary.logical).toBe(rows)
@@ -212,11 +218,9 @@ test("the native connector supplies the dashboard within the first-ready, warm, 
         expect(value.connector.map((span) => span.outcome)).toEqual(attempts.map(() => "success"))
         expect({ name, over: value.connector.filter((span) => span.ms > budget.local).map((span) => round(span.ms)) }).toEqual({ name, over: [] })
         const info = value.info
-        expect(info.summary.logical).toBe(rows)
-        near(info.summary.cost, expectedCost)
-        expect({ daily: info.daily?.group, monthly: info.monthly?.group, breakdown: info.breakdown?.group }).toEqual({ daily: inputs.daily.group, monthly: inputs.monthly.group, breakdown: inputs.breakdown.group })
-        if (info.quota.status === "ready") expect(info.quota.forecast.localScope).toBe("backend")
-        expect(info.asOf).toBeGreaterThan(0)
+        expect(value.reports.map((report) => report?.data?.group)).toEqual(usageReportSlots.map((slot) => inputs[slot].group))
+        if (info.quota?.phase === "ready") expect(info.quota.data?.forecast.localScope).toBe("backend")
+        expect(info.overview?.asOf).toBeGreaterThan(0)
       }
     } finally {
       transport.close()

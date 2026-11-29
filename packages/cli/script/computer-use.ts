@@ -64,6 +64,7 @@ async function compileComputerHelper(plan: ComputerHelperBuild) {
     "/usr/bin/xcrun",
     "swiftc",
     "-O",
+    "-parse-as-library",
     "-target",
     plan.target,
     "-import-objc-header",

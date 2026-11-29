@@ -22,6 +22,18 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.13.7",
+    date: "2026-11-29",
+    title: "macOS desktop control and reconnect fixes",
+    tags: ["Fixed"],
+    changes: [
+      { tag: "Fixed", text: "The native runtime uses the Interaction app included in the macOS CLI package for desktop control. The desktop list reports a missing helper, a failed launch, or an invalid reply separately." },
+      { tag: "Fixed", text: "Interrupted client reads wait for a replacement connection and resume when it is ready. An aborted internal wait does not cancel the read." },
+      { tag: "Fixed", text: "Startup reclaims abandoned recovery stages and analytics spill files without removing published backups or committed Session data." },
+      { tag: "Fixed", text: "Usage resolves accounts as quota results arrive, so a slow account does not delay the other accounts or the stored usage data." },
+    ],
+  },
+  {
     version: "0.13.6",
     date: "2026-11-29",
     title: "Bounded storage, stored read views and OKF memory writes",

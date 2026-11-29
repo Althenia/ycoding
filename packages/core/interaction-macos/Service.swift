@@ -419,6 +419,14 @@ private final class Service {
 struct InteractionService {
     @MainActor
     static func main() {
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.first == "--computer-control" {
+            Task { @MainActor in
+                _exit(await runComputerControl(Array(arguments.dropFirst())))
+            }
+            dispatchMain()
+        }
+        guard arguments.isEmpty else { _exit(64) }
         let ownerPID = getppid()
         guard ownerPID > 1, pipe(STDIN_FILENO), pipe(STDOUT_FILENO) else { _exit(1) }
         signal(SIGPIPE, SIG_IGN)
