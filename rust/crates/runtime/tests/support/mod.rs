@@ -38,6 +38,7 @@ use ycoding_runtime::{
 pub mod catalog;
 #[path = "../../../core/tests/report_support/mod.rs"]
 pub mod report_support;
+pub mod ts_worker;
 pub mod usage;
 pub mod wire;
 pub use catalog::{CATALOG, record};

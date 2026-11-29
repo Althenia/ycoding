@@ -1,5 +1,5 @@
 import { YCoding as DiscoveryClient, type YCodingEvent } from "@ycoding-ai/client"
-import { YCoding, type V5Options } from "@ycoding-ai/client/v5"
+import { V5ClientError, YCoding, type V5Options } from "@ycoding-ai/client/v5"
 import { headers, type Endpoint } from "@ycoding-ai/client/service"
 import { describeError } from "./app-log"
 import { DesktopError } from "./contract"
@@ -14,6 +14,7 @@ type Options = {
   readonly log?: (line: string) => void
   readonly onEvent?: (event: YCodingEvent) => void | Promise<void>
   readonly onStatus?: (status: { readonly status: "connected"; readonly health: Health } | { readonly status: "reconnecting" }) => void
+  readonly onResync?: () => void
   readonly reconnect?: (signal: AbortSignal) => Promise<Endpoint>
 }
 
@@ -32,15 +33,18 @@ export async function connectNative(endpoint: Endpoint, options: Options) {
   let established = false
   const delays = RECONNECT_DELAYS_MS
   let attempt = 0
+  let resuming = false
   const task = (async () => {
     while (!lifetime.signal.aborted) {
       const request = new AbortController()
       const cancel = () => request.abort(lifetime.signal.reason)
       lifetime.signal.addEventListener("abort", cancel, { once: true })
       let timer: ReturnType<typeof setTimeout> | undefined
+      const resumed = resuming
+      resuming = false
       try {
         let next = api
-        if (established) {
+        if (established && !resumed) {
           const moved = await options.reconnect?.(request.signal).catch((error: unknown) => {
             if (!lifetime.signal.aborted) options.log?.(`Native backend re-resolution failed; retrying the current endpoint: ${describeError(error)}`)
             return undefined
@@ -69,7 +73,8 @@ export async function connectNative(endpoint: Endpoint, options: Options) {
         current = health
         await options.onEvent?.(first.value)
         if (lifetime.signal.aborted) break
-        options.onStatus?.({ status: "connected", health })
+        if (resumed) options.onResync?.()
+        else options.onStatus?.({ status: "connected", health })
         if (lifetime.signal.aborted) break
         ready.resolve()
         while (!lifetime.signal.aborted) {
@@ -87,7 +92,10 @@ export async function connectNative(endpoint: Endpoint, options: Options) {
           ready.reject(failure instanceof DesktopError ? failure : new DesktopError("Could not establish native backend health and events. Check the endpoint and retry."))
           return
         }
-        if (!lifetime.signal.aborted) {
+        if (!lifetime.signal.aborted && failure instanceof V5ClientError && failure.status === "resync") {
+          options.log?.(`Native backend event subscription lost events; resubscribing: ${describeError(failure)}`)
+          resuming = true
+        } else if (!lifetime.signal.aborted) {
           options.log?.(`Native backend event stream failed; reconnecting: ${describeError(failure)}`)
           options.onStatus?.({ status: "reconnecting" })
         }
@@ -96,7 +104,7 @@ export async function connectNative(endpoint: Endpoint, options: Options) {
         request.abort()
         lifetime.signal.removeEventListener("abort", cancel)
       }
-      if (!lifetime.signal.aborted) await new Promise<void>((resolve) => {
+      if (!lifetime.signal.aborted && !resuming) await new Promise<void>((resolve) => {
         const done = () => { clearTimeout(timer); lifetime.signal.removeEventListener("abort", done); resolve() }
         timer = setTimeout(done, delays[Math.min(attempt++, delays.length - 1)])
         lifetime.signal.addEventListener("abort", done, { once: true })

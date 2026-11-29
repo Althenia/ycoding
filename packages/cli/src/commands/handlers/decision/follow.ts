@@ -561,7 +561,7 @@ export async function followFamily(client: FollowClient, options: {
       let iterator: AsyncIterator<FollowEvent> | undefined
       let volatileError: unknown
       let connected = false
-      let oversizedDrop = false
+      let dropped = false
       try {
       try { iterator = client.event.subscribe({ signal: reading })[Symbol.asyncIterator]() }
       catch (error) { volatileError = error; throw error }
@@ -722,12 +722,13 @@ export async function followFamily(client: FollowClient, options: {
       }
       } catch (error) {
         const oversizedWake = error === volatileError && error instanceof ClientError && error.reason === "SseEventTooLarge"
-        if (ownedFollowAbort(error, signal) || !transport(error) && !oversizedWake || failure !== undefined) throw error
-        oversizedDrop = oversizedWake && connected
+        const resync = error === volatileError && error instanceof V5ClientError && error.status === "resync"
+        if (ownedFollowAbort(error, signal) || !transport(error) && !oversizedWake && !resync || failure !== undefined) throw error
+        dropped = (oversizedWake || resync) && connected
       } finally { stream.abort() }
       if (signal.aborted) break
-      if (!oversizedDrop && ++globalFailures >= 10) throw new FollowError("budget-exhausted")
-      globalBackoff = oversizedDrop ? Math.min(globalBackoff + 1, 4) : globalBackoff + 1
+      if (!dropped && ++globalFailures >= 10) throw new FollowError("budget-exhausted")
+      globalBackoff = dropped ? Math.min(globalBackoff + 1, 4) : globalBackoff + 1
       reconnect = true
     }
     graceful = true

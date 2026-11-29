@@ -46,6 +46,7 @@ export async function runDesktopWorker(options: {
     ...options.controller,
     onState: (state) => { if (!closing) void send({ type: "state", data: { ...state, ...(notice ? { notice } : {}) } }).catch(failDelivery) },
     onEvent: (event) => closing ? undefined : send({ type: "event", data: event }),
+    onResync: () => { if (!closing) void send({ type: "resync" }).catch(failDelivery) },
   })
   const pending = new Set<Promise<void>>()
   const close = () => {

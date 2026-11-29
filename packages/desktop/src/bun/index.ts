@@ -56,12 +56,14 @@ const controller = isolated.enabled
       log,
       onState: (state) => rpc.send.state(state),
       onEvent: (event) => forwardDesktopEvent(event, rpc.send),
+      onResync: () => rpc.send.resync(null),
     })
   : new BackendController(resources, {
       cwd: os.homedir(),
       log,
       onState: (state) => rpc.send.state(state),
       onEvent: (event) => forwardDesktopEvent(event, rpc.send),
+      onResync: () => rpc.send.resync(null),
     })
 const requests = createDesktopRPC(controller, {
   path: preferencesPath,
