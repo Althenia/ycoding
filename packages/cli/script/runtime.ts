@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { constants as fileConstants } from "node:fs"
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { brotliCompressSync, constants } from "node:zlib"
@@ -162,15 +163,19 @@ async function verifyEmbedded(frontend: string, receiptFile: string) {
 }
 
 if (import.meta.main) {
-  const [command, frontend, receipt, ...extra] = process.argv.slice(2)
-  if (command === "stage-release" && frontend && receipt === undefined) {
-    if (process.platform !== "darwin" || process.arch !== "arm64" || !path.isAbsolute(frontend))
-      throw new Error("Staging a release runtime requires an absolute output path and a native Apple Silicon host")
+  const [command, input, output, ...extra] = process.argv.slice(2)
+  if (command === "compile-release" && input && output === undefined) {
+    if (process.platform !== "darwin" || process.arch !== "arm64" || !path.isAbsolute(input) || path.basename(input) !== "ycoding-runtime")
+      throw new Error("Compiling a release runtime requires an absolute ycoding-runtime output path and a native Apple Silicon host")
     const env = runtimeEnvironment()
-    runtimeReceipt("write", [await compileRuntime(env), frontend], "darwin-arm64", env)
-  } else if (command === "verify-embedded" && frontend && receipt && !extra.length) {
-    await verifyEmbedded(frontend, receipt)
+    await copyFile(await compileRuntime(env), input, fileConstants.COPYFILE_EXCL)
+  } else if (command === "stage-release" && input && output && !extra.length) {
+    if (!path.isAbsolute(input) || !path.isAbsolute(output))
+      throw new Error("Staging a release runtime requires absolute executable and output paths")
+    runtimeReceipt("write", [input, output], "darwin-arm64", runtimeEnvironment())
+  } else if (command === "verify-embedded" && input && output && !extra.length) {
+    await verifyEmbedded(input, output)
   } else {
-    throw new Error("Use stage-release <directory> or verify-embedded <ycoding.exe> <receipt.json>")
+    throw new Error("Use compile-release <ycoding-runtime>, stage-release <ycoding-runtime> <directory>, or verify-embedded <ycoding.exe> <receipt.json>")
   }
 }

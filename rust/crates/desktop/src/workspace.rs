@@ -1,0 +1,1553 @@
+use crate::client::{Cancellation, Client};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashSet, VecDeque},
+    future::poll_fn,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+    task::Poll,
+};
+use ycoding_protocol::{
+    OPERATIONS,
+    domain_json::{self, Domain},
+    v5,
+};
+
+pub type Revision = u64;
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum WorkspaceError {
+    #[error("Not sent: {0}")]
+    NotSent(&'static str),
+    #[error("Not confirmed: {0} Refresh before deciding what to do next.")]
+    NotConfirmed(&'static str),
+    #[error("{0}")]
+    Read(&'static str),
+    #[error(
+        "Project creation was not confirmed. Reuse Master Session {0} through Existing Session."
+    )]
+    ProjectMaster(String),
+}
+
+pub(crate) const INVALID_DATA: WorkspaceError =
+    WorkspaceError::Read("The backend returned invalid workspace data.");
+pub(crate) const CHANGED: &str = "The backend connection changed.";
+const OFFLINE: &str = "Connect to a backend first.";
+const FAILED: &str = "The backend did not confirm the operation.";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtRevision<T> {
+    pub revision: Revision,
+    pub value: T,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PageInput {
+    pub search: String,
+    pub cursor: Option<(Revision, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionPage {
+    pub items: Vec<SessionItem>,
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionItem {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub directory: String,
+    pub updated: f64,
+    pub active: Option<f64>,
+    pub archived: Option<f64>,
+    pub pinned: Option<f64>,
+    pub agent: Option<String>,
+    pub model: Option<ModelIdentity>,
+    pub tokens: Tokens,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+pub struct ModelIdentity {
+    pub id: String,
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+pub struct ModelChoice {
+    #[serde(flatten)]
+    pub identity: ModelIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Tokens {
+    pub input: f64,
+    pub output: f64,
+    pub reasoning: f64,
+    pub cache: CacheTokens,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct CacheTokens {
+    pub read: f64,
+    pub write: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+    pub from_user: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub patch: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionData<T> {
+    pub session_id: String,
+    pub data: T,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    pub project_id: String,
+    pub name: Option<String>,
+    pub worktree: String,
+    pub directory: String,
+    pub strategy: Option<String>,
+    pub sessions: u64,
+    pub time_active: u64,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub children: Vec<Child>,
+    pub shells: Vec<Shell>,
+    pub total: u64,
+    pub active_total: u64,
+    pub subagent_next: Option<String>,
+    pub unattributed_shell_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Child {
+    pub session_id: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shell {
+    pub id: String,
+    pub owner_session_id: String,
+    pub status: String,
+    pub directory: String,
+    pub pid: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Projects {
+    pub settings: Value,
+    pub groups: Vec<Value>,
+    pub repositories: Vec<Repository>,
+    pub repositories_next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Usage {
+    pub summary: Value,
+    pub total: Value,
+    pub rows: Vec<Value>,
+    pub row_count: u64,
+    pub has_more_models: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelProfile {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelItem {
+    pub identity: ModelIdentity,
+    pub name: String,
+    pub status: String,
+    pub enabled: bool,
+    pub context_limit: u64,
+    pub output_limit: u64,
+    pub variants: Vec<String>,
+    pub profiles: Vec<ModelProfile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Models {
+    pub directory: String,
+    pub items: Vec<ModelItem>,
+    pub current: Option<ModelIdentity>,
+    pub default: Option<ModelItem>,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Source {
+    Session(String),
+    Directory(Option<String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DraftTarget {
+    New { directory: Option<String> },
+    Existing,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Draft {
+    pub revision: Revision,
+    pub session_id: String,
+    pub message_id: String,
+    pub target: DraftTarget,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct Lease {
+    pub(crate) revision: Revision,
+    client: Arc<dyn Client>,
+    cancel: Cancellation,
+}
+
+#[derive(Default)]
+struct Connection {
+    revision: Revision,
+    lease: Option<Lease>,
+    session_cursors: VecDeque<String>,
+    project_cursors: VecDeque<String>,
+    request: u64,
+    pending: HashSet<(Revision, &'static str, String, String)>,
+}
+
+pub(crate) struct PendingClaim<'a> {
+    workspace: &'a Workspace,
+    key: (Revision, &'static str, String, String),
+}
+
+impl Drop for PendingClaim<'_> {
+    fn drop(&mut self) {
+        self.workspace.lock().pending.remove(&self.key);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Workspace {
+    inner: Arc<Mutex<Connection>>,
+    default_directory: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionRecord {
+    pub(crate) item: SessionItem,
+    pub(crate) standalone: bool,
+    pub(crate) workspace_id: Option<String>,
+}
+
+impl Workspace {
+    pub fn new(default_directory: Option<String>) -> Result<Self, WorkspaceError> {
+        if let Some(directory) = &default_directory {
+            validate_directory(directory)?;
+        }
+        Ok(Self {
+            default_directory,
+            ..Self::default()
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn connect(
+        &self,
+        revision: Revision,
+        client: Arc<dyn Client>,
+    ) -> Result<(), WorkspaceError> {
+        let mut state = self.lock();
+        if revision <= state.revision {
+            return Err(WorkspaceError::NotSent(CHANGED));
+        }
+        if let Some(previous) = state.lease.take() {
+            previous.cancel.cancel();
+        }
+        state.session_cursors.clear();
+        state.project_cursors.clear();
+        state.revision = revision;
+        state.lease = Some(Lease {
+            revision,
+            client,
+            cancel: Cancellation::default(),
+        });
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        let mut state = self.lock();
+        if let Some(lease) = state.lease.take() {
+            lease.cancel.cancel();
+        }
+        state.session_cursors.clear();
+        state.project_cursors.clear();
+    }
+
+    pub fn revision(&self) -> Option<Revision> {
+        self.lock().lease.as_ref().map(|lease| lease.revision)
+    }
+
+    pub(crate) fn while_current<T>(
+        &self,
+        lease: &Lease,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, WorkspaceError> {
+        let state = self.lock();
+        if !current(&state, lease) {
+            return Err(WorkspaceError::NotSent(CHANGED));
+        }
+        Ok(action())
+    }
+
+    pub(crate) fn claim_pending(
+        &self,
+        lease: &Lease,
+        kind: &'static str,
+        owner: &str,
+        id: &str,
+    ) -> Result<PendingClaim<'_>, WorkspaceError> {
+        let key = (lease.revision, kind, owner.into(), id.into());
+        let mut state = self.lock();
+        if !current(&state, lease) {
+            return Err(WorkspaceError::NotSent(CHANGED));
+        }
+        if !state.pending.insert(key.clone()) {
+            return Err(WorkspaceError::NotSent(
+                "A decision for this request is already in progress.",
+            ));
+        }
+        Ok(PendingClaim {
+            workspace: self,
+            key,
+        })
+    }
+
+    pub(crate) fn lease(
+        &self,
+        revision: Option<Revision>,
+        mutation: bool,
+    ) -> Result<Lease, WorkspaceError> {
+        let state = self.lock();
+        let fail = if mutation {
+            WorkspaceError::NotSent
+        } else {
+            WorkspaceError::Read
+        };
+        let lease = state
+            .lease
+            .as_ref()
+            .ok_or_else(|| fail(if revision.is_some() { CHANGED } else { OFFLINE }))?;
+        if revision.is_some_and(|revision| revision != lease.revision) {
+            return Err(fail(CHANGED));
+        }
+        Ok(lease.clone())
+    }
+
+    pub(crate) async fn read(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Value,
+    ) -> Result<Value, WorkspaceError> {
+        self.call(lease, name, scope, input, false).await
+    }
+
+    pub(crate) async fn mutate(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Value,
+    ) -> Result<Value, WorkspaceError> {
+        self.call(lease, name, scope, input, true).await
+    }
+
+    async fn call(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Value,
+        mutation: bool,
+    ) -> Result<Value, WorkspaceError> {
+        let before = if mutation {
+            WorkspaceError::NotSent
+        } else {
+            WorkspaceError::Read
+        };
+        let after = if mutation {
+            WorkspaceError::NotConfirmed
+        } else {
+            WorkspaceError::Read
+        };
+        let descriptor = OPERATIONS
+            .iter()
+            .find(|entry| entry.diagnostic_name == name)
+            .filter(|entry| {
+                (mutation && name == "location.get")
+                    || entry.mutation
+                        == (if mutation {
+                            v5::MutationClass::Mutation
+                        } else {
+                            v5::MutationClass::Read
+                        }) as i32
+            })
+            .ok_or_else(|| before("This operation is not available in the native client."))?;
+        let mut request = Some(v5::Request {
+            request_id: String::new(),
+            operation_id: descriptor.operation_id,
+            scope: v5::Scope {
+                target: Some(scope),
+            },
+            payload: domain_json::encode(
+                &descriptor.request_type,
+                &to_domain(input),
+                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+            )
+            .map_err(|_| before("The request does not match the native operation."))?,
+        });
+        let mut in_flight = None;
+        let mut request_id = String::new();
+        let result = poll_fn(|cx| {
+            if let Some(request) = request.take() {
+                let mut state = self.lock();
+                if !current(&state, lease) {
+                    return Poll::Ready(Err(before(CHANGED)));
+                }
+                let Some(next) = state.request.checked_add(1) else {
+                    return Poll::Ready(Err(before("Native request identifiers are exhausted.")));
+                };
+                state.request = next;
+                request_id = format!("desktop-{}-{next}", lease.revision);
+                let mut request = request;
+                request.request_id.clone_from(&request_id);
+                let mut future = lease.client.request(request, lease.cancel.clone());
+                let first = future.as_mut().poll(cx);
+                in_flight = Some(future);
+                first.map_err(|_| after(FAILED))
+            } else if let Some(future) = &mut in_flight {
+                future.as_mut().poll(cx).map_err(|_| after(FAILED))
+            } else {
+                Poll::Ready(Err(before("Native request was not started.")))
+            }
+        })
+        .await?;
+        if self.revision() != Some(lease.revision) {
+            return Err(after(CHANGED));
+        }
+        let Some(v5::result::Outcome::Success(success)) = result.outcome else {
+            return Err(after(FAILED));
+        };
+        if result.request_id != request_id
+            || result.operation_id != descriptor.operation_id
+            || result.settlement != descriptor.settlement
+            || success.type_name != descriptor.result_type
+        {
+            return Err(after("The backend response did not match the request."));
+        }
+        let data = domain_json::decode(&descriptor.result_type, &success.payload)
+            .map_err(|_| after("The backend returned invalid workspace data."))?;
+        let data = from_domain(data);
+        if self.revision() != Some(lease.revision) {
+            return Err(after(CHANGED));
+        }
+        Ok(data)
+    }
+
+    pub async fn sessions(
+        &self,
+        input: PageInput,
+    ) -> Result<AtRevision<SessionPage>, WorkspaceError> {
+        let query = page_query(&input, 40)?;
+        let lease = self.lease(input.cursor.as_ref().map(|(rev, _)| *rev), false)?;
+        self.verify_cursor(&lease, &input, false)?;
+        let response = self
+            .read(&lease, "session.list", machine(), json!({"query":query}))
+            .await?;
+        let data = field(&response, "data")?;
+        let next = next_cursor(data)?;
+        let items = array(field(data, "data")?)?
+            .iter()
+            .filter_map(|item| session_record(item).ok().map(|r| r.item))
+            .collect();
+        self.remember_cursor(&lease, next.as_deref(), false)?;
+        Ok(lease.at(SessionPage { items, next }))
+    }
+
+    fn verify_cursor(
+        &self,
+        lease: &Lease,
+        input: &PageInput,
+        projects: bool,
+    ) -> Result<(), WorkspaceError> {
+        let Some((_, cursor)) = &input.cursor else {
+            return Ok(());
+        };
+        let state = self.lock();
+        let cursors = if projects {
+            &state.project_cursors
+        } else {
+            &state.session_cursors
+        };
+        if !current(&state, lease) || !cursors.contains(cursor) {
+            return Err(WorkspaceError::Read(
+                "This cursor was not returned by the current connection.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn remember_cursor(
+        &self,
+        lease: &Lease,
+        cursor: Option<&str>,
+        projects: bool,
+    ) -> Result<(), WorkspaceError> {
+        let mut state = self.lock();
+        if !current(&state, lease) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        if let Some(cursor) = cursor {
+            let cursors = if projects {
+                &mut state.project_cursors
+            } else {
+                &mut state.session_cursors
+            };
+            cursors.retain(|old| old != cursor);
+            cursors.push_back(cursor.into());
+            if cursors.len() > 64 {
+                cursors.pop_front();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn session_at(
+        &self,
+        lease: &Lease,
+        id: &str,
+    ) -> Result<SessionRecord, WorkspaceError> {
+        let response = self
+            .read(lease, "session.get", session_scope(id), session_params(id))
+            .await?;
+        let record = session_record(field(&response, "data")?)?;
+        if record.item.id != id {
+            return Err(INVALID_DATA);
+        }
+        Ok(record)
+    }
+
+    pub async fn session(&self, id: &str) -> Result<AtRevision<SessionItem>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        Ok(lease.at(self.session_at(&lease, id).await?.item))
+    }
+
+    pub async fn transcript(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Vec<Message>>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        let value = self
+            .read(
+                &lease,
+                "session.messages",
+                session_scope(id),
+                session_params(id),
+            )
+            .await?;
+        let mut messages = Vec::new();
+        for message in array(field(field(&value, "data")?, "data")?)? {
+            let id = text(message, "id")?.to_owned();
+            let role = text(message, "type")?;
+            let (author, text, from_user) = match role {
+                "user" => ("You".to_owned(), text(message, "text")?.to_owned(), true),
+                "assistant" => {
+                    let mut parts = Vec::new();
+                    for item in array(field(message, "content")?)? {
+                        if text(item, "type")? == "text" {
+                            parts.push(text(item, "text")?);
+                        }
+                    }
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    (text(message, "agent")?.to_owned(), parts.join("\n"), false)
+                }
+                _ => continue,
+            };
+            messages.push(Message {
+                id,
+                author,
+                text,
+                from_user,
+            });
+        }
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: messages,
+        }))
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, true)?;
+        self.stop_at(&lease, id).await
+    }
+
+    pub async fn stop_at_revision(
+        &self,
+        revision: Revision,
+        id: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        self.stop_at(&lease, id).await
+    }
+
+    async fn stop_at(&self, lease: &Lease, id: &str) -> Result<(), WorkspaceError> {
+        self.mutate(
+            lease,
+            "session.interrupt",
+            session_scope(id),
+            session_params(id),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn pin(
+        &self,
+        revision: Revision,
+        id: &str,
+        pinned: bool,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        self.mutate(
+            &lease,
+            if pinned {
+                "session.pin"
+            } else {
+                "session.unpin"
+            },
+            session_scope(id),
+            session_params(id),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn send(&self, draft: &Draft) -> Result<AtRevision<String>, WorkspaceError> {
+        validate_session(&draft.session_id)?;
+        if !client_id(&draft.message_id, "msg_") || draft.text.trim().is_empty() {
+            return Err(WorkspaceError::NotSent(
+                "Enter a message with a valid draft ID.",
+            ));
+        }
+        let lease = self.lease(Some(draft.revision), true)?;
+        if let DraftTarget::New { directory } = &draft.target {
+            if !client_id(&draft.session_id, "ses_") {
+                return Err(WorkspaceError::NotSent("Invalid new Session ID."));
+            }
+            let explicit = directory.as_deref().filter(|path| !path.is_empty());
+            if let Some(directory) = explicit {
+                self.admit_directory(&lease, directory)
+                    .await
+                    .map_err(not_sent)?;
+            }
+            self.create_bound(&lease, &draft.session_id, explicit, None)
+                .await?;
+        }
+        let result = self.mutate(&lease, "session.prompt", session_scope(&draft.session_id), json!({"params":{"sessionID":draft.session_id},"payload":{"id":draft.message_id,"text":draft.text}})).await?;
+        let data = field(&result, "data").map_err(not_confirmed)?;
+        if text(data, "id").ok() != Some(draft.message_id.as_str())
+            || text(data, "sessionID").ok() != Some(draft.session_id.as_str())
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend returned a different message or Session ID.",
+            ));
+        }
+        Ok(lease.at(draft.session_id.clone()))
+    }
+
+    pub(crate) async fn create_bound(
+        &self,
+        lease: &Lease,
+        id: &str,
+        explicit: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<SessionItem, WorkspaceError> {
+        let directory =
+            explicit
+                .or(self.default_directory.as_deref())
+                .ok_or(WorkspaceError::NotSent(
+                    "Choose an opened directory for New chat.",
+                ))?;
+        let mut payload = json!({"id":id,"scope":"bound"});
+        if let Some(directory) = explicit {
+            payload["location"] = json!({"directory":directory});
+        }
+        if let Some(title) = title {
+            payload["title"] = json!(title);
+        }
+        let response = self
+            .mutate(
+                lease,
+                "session.create",
+                location_scope(directory),
+                json!({"payload":payload}),
+            )
+            .await?;
+        let record = session_record(field(&response, "data").map_err(not_confirmed)?)
+            .map_err(not_confirmed)?;
+        if record.standalone
+            || record.item.id != id
+            || record.item.parent_id.is_some()
+            || explicit.is_some_and(|path| path != record.item.directory)
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend returned a different Session or placement.",
+            ));
+        }
+        Ok(record.item)
+    }
+
+    pub async fn file_changes(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Vec<FileChange>>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        let response = self
+            .read(
+                &lease,
+                "session.fileChange.list",
+                session_scope(id),
+                session_params(id),
+            )
+            .await?;
+        let items: Vec<FileChange> =
+            serde_json::from_value(field(&response, "data")?.clone()).map_err(|_| INVALID_DATA)?;
+        if items.iter().any(|item| item.path.is_empty()) {
+            return Err(INVALID_DATA);
+        }
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: items,
+        }))
+    }
+
+    async fn inventory(
+        &self,
+        lease: &Lease,
+        query: Value,
+    ) -> Result<(Vec<Repository>, Option<String>), WorkspaceError> {
+        let response = self
+            .read(
+                lease,
+                "project.inventory",
+                machine(),
+                json!({"query":query}),
+            )
+            .await?;
+        let data = field(&response, "data")?;
+        Ok((
+            array(field(data, "data")?)?
+                .iter()
+                .map(repository)
+                .collect::<Result<_, _>>()?,
+            next_cursor(data)?,
+        ))
+    }
+
+    pub async fn repositories(&self) -> Result<AtRevision<Vec<Repository>>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        Ok(lease.at(self.inventory(&lease, json!({"limit":50})).await?.0))
+    }
+
+    async fn admit_directory(&self, lease: &Lease, directory: &str) -> Result<(), WorkspaceError> {
+        validate_directory(directory)?;
+        let (items, _) = self
+            .inventory(lease, json!({"limit":50,"search":directory}))
+            .await?;
+        if items
+            .iter()
+            .any(|item| item.available && item.directory == directory)
+        {
+            Ok(())
+        } else {
+            Err(WorkspaceError::NotSent(
+                "Choose an available opened directory.",
+            ))
+        }
+    }
+
+    pub async fn projects(&self, input: PageInput) -> Result<AtRevision<Projects>, WorkspaceError> {
+        let query = page_query(&input, 50)?;
+        let lease = self.lease(input.cursor.as_ref().map(|(rev, _)| *rev), false)?;
+        self.verify_cursor(&lease, &input, true)?;
+        self.projects_at(&lease, query).await
+    }
+
+    pub(crate) async fn projects_at(
+        &self,
+        lease: &Lease,
+        query: Value,
+    ) -> Result<AtRevision<Projects>, WorkspaceError> {
+        let (settings, listed, inventory) = tokio::try_join!(
+            self.read(lease, "coordination.settings", machine(), json!({})),
+            self.read(lease, "coordination.list", machine(), json!({})),
+            self.inventory(lease, query),
+        )?;
+        let mut groups = Vec::new();
+        for group in array(field(&listed, "data")?)? {
+            let id = text(group, "id")?;
+            let detail = self
+                .read(
+                    lease,
+                    "coordination.get",
+                    machine(),
+                    json!({"params":{"groupID":id}}),
+                )
+                .await?;
+            let detail = field(&detail, "data")?;
+            if text(detail, "id")? != id {
+                return Err(INVALID_DATA);
+            }
+            groups.push(project_group(detail)?);
+        }
+        let (repositories, repositories_next) = inventory;
+        self.remember_cursor(lease, repositories_next.as_deref(), true)?;
+        Ok(lease.at(Projects {
+            settings: sanitize(field(&settings, "data")?),
+            groups,
+            repositories,
+            repositories_next,
+        }))
+    }
+
+    pub async fn activity(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Activity>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        let (record, response) = tokio::try_join!(
+            self.session_at(&lease, id),
+            self.read(
+                &lease,
+                "session.subagent.list",
+                session_scope(id),
+                json!({"params":{"parentID":id},"query":{"limit":10}})
+            )
+        )?;
+        let page = field(&response, "data")?;
+        let summary = field(page, "summary")?;
+        let children = array(field(page, "data")?)?
+            .iter()
+            .map(|child| {
+                if text(child, "parentID")? != id {
+                    return Err(INVALID_DATA);
+                }
+                let session_id = text(child, "sessionID")?.to_owned();
+                validate_session(&session_id).map_err(|_| INVALID_DATA)?;
+                Ok(Child {
+                    session_id,
+                    title: text(child, "description")?.into(),
+                    status: text(child, "state")?.into(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if children.len() > 10 {
+            return Err(INVALID_DATA);
+        }
+        let mut activity = Activity {
+            children,
+            shells: vec![],
+            total: integer(summary, "total")?,
+            active_total: integer(summary, "active")?,
+            subagent_next: next_cursor(page)?,
+            unattributed_shell_count: 0,
+        };
+        if !record.standalone && !record.item.directory.is_empty() {
+            let (scope, query) =
+                location_request(&record.item.directory, record.workspace_id.as_deref());
+            let response = self
+                .read(&lease, "shell.list", scope, json!({"query":query}))
+                .await?;
+            check_location(
+                &response,
+                &record.item.directory,
+                record.workspace_id.as_deref(),
+            )?;
+            for shell in array(field(&response, "data")?)? {
+                let Some(owner) = shell_owner(shell) else {
+                    activity.unattributed_shell_count += 1;
+                    continue;
+                };
+                if owner != id
+                    && !activity
+                        .children
+                        .iter()
+                        .any(|child| child.session_id == owner)
+                {
+                    continue;
+                }
+                activity.shells.push(Shell {
+                    id: text(shell, "id")?.into(),
+                    owner_session_id: owner.into(),
+                    status: text(shell, "status")?.into(),
+                    directory: text(shell, "cwd")?.into(),
+                    pid: optional_integer(shell, "pid")?,
+                });
+            }
+        }
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: activity,
+        }))
+    }
+
+    pub async fn usage(&self) -> Result<AtRevision<Usage>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        let (summary, report) = tokio::try_join!(
+            self.read(&lease, "usage.get", machine(), json!({})),
+            self.read(
+                &lease,
+                "usage.report",
+                machine(),
+                json!({"query":{"group":"model","sort":"cost","order":"desc","limit":25}})
+            ),
+        )?;
+        let report = field(&report, "data")?;
+        let rows = array(field(report, "rows")?)?;
+        if rows.len() > 25 {
+            return Err(INVALID_DATA);
+        }
+        let data = Usage {
+            summary: sanitize(field(&summary, "data")?),
+            total: sanitize(field(report, "total")?),
+            rows: rows.iter().map(sanitize).collect(),
+            row_count: integer(report, "rowCount")?,
+            has_more_models: optional_integer(report, "nextOffset")?.is_some(),
+        };
+        Ok(lease.at(data))
+    }
+
+    pub async fn models(&self, source: Source) -> Result<AtRevision<Models>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        let model_list = self.models_at(&lease, &source).await?;
+        Ok(lease.at(model_list))
+    }
+
+    pub(crate) async fn models_at_revision(
+        &self,
+        revision: Revision,
+        source: Source,
+    ) -> Result<AtRevision<Models>, WorkspaceError> {
+        let lease = self.lease(Some(revision), false)?;
+        Ok(lease.at(self.models_at(&lease, &source).await?))
+    }
+
+    async fn models_at(&self, lease: &Lease, source: &Source) -> Result<Models, WorkspaceError> {
+        let (directory, workspace_id, current, running) = match source {
+            Source::Session(id) => {
+                validate_session(id)?;
+                let (session, running) =
+                    tokio::try_join!(self.session_at(lease, id), self.running_at(lease, id))?;
+                (
+                    session.item.directory,
+                    session.workspace_id,
+                    session.item.model,
+                    running,
+                )
+            }
+            Source::Directory(directory) => {
+                if let Some(directory) = directory {
+                    self.admit_directory(lease, directory).await?;
+                }
+                (
+                    directory
+                        .clone()
+                        .or_else(|| self.default_directory.clone())
+                        .ok_or(WorkspaceError::Read(
+                            "Choose an opened directory to list models.",
+                        ))?,
+                    None,
+                    None,
+                    false,
+                )
+            }
+        };
+        validate_directory(&directory).map_err(|_| INVALID_DATA)?;
+        let (scope, query) = location_request(&directory, workspace_id.as_deref());
+        let (list, default) = tokio::try_join!(
+            self.read(lease, "model.list", scope.clone(), json!({"query":query})),
+            self.read(lease, "model.default", scope, json!({"query":query})),
+        )?;
+        check_location(&list, &directory, workspace_id.as_deref())?;
+        check_location(&default, &directory, workspace_id.as_deref())?;
+        let items = array(field(&list, "data")?)?
+            .iter()
+            .filter_map(|item| model_item(item).ok())
+            .collect();
+        let default = field(&default, "data")?;
+        Ok(Models {
+            directory,
+            items,
+            current,
+            default: model_item(default).ok(),
+            running,
+        })
+    }
+
+    pub(crate) async fn running_at(&self, lease: &Lease, id: &str) -> Result<bool, WorkspaceError> {
+        let result = self
+            .read(lease, "session.active", machine(), json!({}))
+            .await?;
+        Ok(field(&result, "data")?
+            .as_object()
+            .ok_or(INVALID_DATA)?
+            .contains_key(id))
+    }
+
+    pub async fn switch_model(
+        &self,
+        revision: Revision,
+        id: &str,
+        choice: ModelChoice,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        let list = self
+            .models_at(&lease, &Source::Session(id.into()))
+            .await
+            .map_err(not_sent)?;
+        if list.running {
+            return Err(WorkspaceError::NotSent(
+                "Stop the chat before switching models.",
+            ));
+        }
+        if !list.items.iter().any(|item| item.accepts(&choice)) {
+            return Err(WorkspaceError::NotSent(
+                "Choose a listed model, variant and profile.",
+            ));
+        }
+        if self.running_at(&lease, id).await.map_err(not_sent)? {
+            return Err(WorkspaceError::NotSent(
+                "Stop the chat before switching models.",
+            ));
+        }
+        self.mutate(
+            &lease,
+            "session.switchModel",
+            session_scope(id),
+            json!({"params":{"sessionID":id},"payload":{"model":choice}}),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub(crate) async fn source_at(
+        &self,
+        lease: &Lease,
+        source: &Source,
+    ) -> Result<(String, Option<String>), WorkspaceError> {
+        match source {
+            Source::Session(id) => {
+                validate_session(id)?;
+                let session = self.session_at(lease, id).await?;
+                validate_directory(&session.item.directory).map_err(|_| INVALID_DATA)?;
+                Ok((session.item.directory, session.workspace_id))
+            }
+            Source::Directory(Some(directory)) => {
+                validate_directory(directory)?;
+                Ok((directory.clone(), None))
+            }
+            Source::Directory(None) => self
+                .default_directory
+                .clone()
+                .map(|directory| (directory, None))
+                .ok_or(WorkspaceError::Read("Choose a directory first.")),
+        }
+    }
+}
+
+fn project_group(detail: &Value) -> Result<Value, WorkspaceError> {
+    let participant = |record: &Value| -> Result<Value, WorkspaceError> {
+        let id = text(record, "sessionID")?;
+        validate_session(id).map_err(|_| INVALID_DATA)?;
+        let directory = text(field(record, "location")?, "directory")?;
+        validate_directory(directory).map_err(|_| INVALID_DATA)?;
+        Ok(
+            json!({"sessionID":id,"title":text(record,"title")?,"directory":directory,"state":text(record,"state")?,"lastActivity":integer(record,"lastActivity")?}),
+        )
+    };
+    let members = array(field(detail, "members")?)?
+        .iter()
+        .map(participant)
+        .collect::<Result<Vec<_>, _>>()?;
+    let settings = field(detail, "settings")?;
+    Ok(
+        json!({"id":text(detail,"id")?,"name":text(detail,"name")?,"revision":integer(detail,"revision")?,"active":boolean(detail,"active")?,"master":participant(field(detail,"master")?)?,"members":members,"settings":pick(settings,&["concurrency","delegatedDecisions"])}),
+    )
+}
+
+pub(crate) fn pick(value: &Value, keys: &[&str]) -> Value {
+    Value::Object(
+        keys.iter()
+            .filter_map(|key| value.get(*key).map(|value| ((*key).into(), value.clone())))
+            .collect(),
+    )
+}
+
+impl Lease {
+    pub(crate) fn at<T>(&self, value: T) -> AtRevision<T> {
+        AtRevision {
+            revision: self.revision,
+            value,
+        }
+    }
+}
+
+impl ModelItem {
+    fn accepts(&self, choice: &ModelChoice) -> bool {
+        if self.identity != choice.identity {
+            return false;
+        }
+        let variants = match &choice.profile {
+            Some(profile) => match self.profiles.iter().find(|item| item.name == *profile) {
+                Some(item) => &item.variants,
+                None => return false,
+            },
+            None if self.enabled => &self.variants,
+            None => return false,
+        };
+        choice
+            .variant
+            .as_ref()
+            .is_none_or(|variant| variants.contains(variant) || self.variants.contains(variant))
+    }
+}
+
+fn current(state: &Connection, lease: &Lease) -> bool {
+    state
+        .lease
+        .as_ref()
+        .is_some_and(|active| active.revision == lease.revision)
+}
+
+pub(crate) fn machine() -> v5::scope::Target {
+    v5::scope::Target::Machine(v5::Empty {})
+}
+pub(crate) fn session_scope(id: &str) -> v5::scope::Target {
+    v5::scope::Target::Session(id.into())
+}
+pub(crate) fn location_scope(path: &str) -> v5::scope::Target {
+    v5::scope::Target::Location(v5::LosslessString {
+        encoding: Some(v5::lossless_string::Encoding::Utf8(path.into())),
+    })
+}
+pub(crate) fn session_params(id: &str) -> Value {
+    json!({"params":{"sessionID":id}})
+}
+
+pub(crate) fn location_request(path: &str, workspace: Option<&str>) -> (v5::scope::Target, Value) {
+    let mut query = json!({"location":{"directory":path}});
+    if let Some(workspace) = workspace {
+        query["location"]["workspace"] = json!(workspace);
+    }
+    (location_scope(path), query)
+}
+
+pub(crate) fn check_location(
+    response: &Value,
+    directory: &str,
+    workspace: Option<&str>,
+) -> Result<(), WorkspaceError> {
+    let location = field(response, "location")?;
+    if text(location, "directory")? != directory
+        || optional_text(location, "workspaceID")?.as_deref() != workspace
+    {
+        return Err(INVALID_DATA);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_session(id: &str) -> Result<(), WorkspaceError> {
+    if id.len() > 256
+        || !id.strip_prefix("ses_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+        || ycoding_schema::session::Id::new(id).is_err()
+    {
+        return Err(WorkspaceError::NotSent("Invalid Session ID."));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_directory(path: &str) -> Result<(), WorkspaceError> {
+    if path.len() > 4096 || !Path::new(path).is_absolute() || path.contains('\0') {
+        return Err(WorkspaceError::NotSent(
+            "Choose an absolute directory of at most 4096 UTF-8 bytes.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn client_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|id| {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+    })
+}
+
+fn page_query(input: &PageInput, limit: u64) -> Result<Value, WorkspaceError> {
+    let search = input.search.trim();
+    if search.len() > 256 {
+        return Err(WorkspaceError::Read(
+            "Search must be at most 256 UTF-8 bytes.",
+        ));
+    }
+    let mut query = json!({"limit":limit});
+    if let Some((_, cursor)) = &input.cursor {
+        if cursor.is_empty() || cursor.len() > 4096 {
+            return Err(WorkspaceError::Read("Invalid page cursor."));
+        }
+        query["cursor"] = json!(cursor);
+    } else if !search.is_empty() {
+        query["search"] = json!(search);
+    }
+    Ok(query)
+}
+
+fn next_cursor(data: &Value) -> Result<Option<String>, WorkspaceError> {
+    let cursor = field(data, "cursor")?;
+    if !cursor.is_object() {
+        return Err(INVALID_DATA);
+    }
+    for key in ["next", "previous"] {
+        if optional_text(cursor, key)?.is_some_and(|value| value.is_empty() || value.len() > 4096) {
+            return Err(INVALID_DATA);
+        }
+    }
+    optional_text(cursor, "next")
+}
+
+pub(crate) fn session_record(value: &Value) -> Result<SessionRecord, WorkspaceError> {
+    let id = text(value, "id")?.to_owned();
+    validate_session(&id).map_err(|_| INVALID_DATA)?;
+    let parent_id = optional_text(value, "parentID")?;
+    if let Some(parent) = &parent_id {
+        validate_session(parent).map_err(|_| INVALID_DATA)?;
+    }
+    let location = field(value, "location")?;
+    let directory = text(location, "directory")?.to_owned();
+    if !directory.is_empty() {
+        validate_directory(&directory).map_err(|_| INVALID_DATA)?;
+    }
+    let time = field(value, "time")?;
+    let model = value.get("model").map(model_identity).transpose()?;
+    let standalone = match text(value, "scope")? {
+        "bound" => false,
+        "standalone" => true,
+        _ => return Err(INVALID_DATA),
+    };
+    let tokens: Tokens =
+        serde_json::from_value(field(value, "tokens")?.clone()).map_err(|_| INVALID_DATA)?;
+    if [
+        tokens.input,
+        tokens.output,
+        tokens.reasoning,
+        tokens.cache.read,
+        tokens.cache.write,
+    ]
+    .into_iter()
+    .any(|n| !n.is_finite() || n < 0.0)
+    {
+        return Err(INVALID_DATA);
+    }
+    Ok(SessionRecord {
+        standalone,
+        workspace_id: optional_text(location, "workspaceID")?,
+        item: SessionItem {
+            id,
+            parent_id,
+            directory,
+            title: text(value, "title")?.into(),
+            updated: number(time, "updated")?,
+            active: optional_number(time, "active")?,
+            archived: optional_number(time, "archived")?,
+            pinned: optional_number(time, "pinned")?,
+            agent: optional_text(value, "agent")?,
+            model,
+            tokens,
+            cost: number(value, "cost")?,
+        },
+    })
+}
+
+fn repository(value: &Value) -> Result<Repository, WorkspaceError> {
+    let directory = text(value, "directory")?.to_owned();
+    let worktree = text(value, "projectWorktree")?.to_owned();
+    validate_directory(&directory).map_err(|_| INVALID_DATA)?;
+    validate_directory(&worktree).map_err(|_| INVALID_DATA)?;
+    Ok(Repository {
+        project_id: bounded(text(value, "projectID")?, 1024)?,
+        name: optional_text(value, "projectName")?,
+        worktree,
+        directory,
+        strategy: optional_text(value, "strategy")?,
+        sessions: integer(value, "sessions")?,
+        time_active: integer(value, "timeActive")?,
+        available: boolean(value, "available")?,
+    })
+}
+
+fn model_identity(value: &Value) -> Result<ModelIdentity, WorkspaceError> {
+    Ok(ModelIdentity {
+        id: bounded(text(value, "id")?, 1024)?,
+        provider_id: bounded(text(value, "providerID")?, 1024)?,
+    })
+}
+
+fn model_item(value: &Value) -> Result<ModelItem, WorkspaceError> {
+    fn profile_variants(value: &Value) -> Result<Vec<String>, WorkspaceError> {
+        array(value)?
+            .iter()
+            .map(|variant| bounded(variant.as_str().ok_or(INVALID_DATA)?, 1024))
+            .collect()
+    }
+    let limits = field(value, "limit")?;
+    let profiles = value
+        .get("profiles")
+        .map(|values| {
+            array(values)?
+                .iter()
+                .map(|profile| {
+                    let _ = boolean(profile, "active")?;
+                    Ok(ModelProfile {
+                        name: bounded(text(profile, "name")?, 256)?,
+                        variants: profile
+                            .get("variants")
+                            .map(profile_variants)
+                            .transpose()?
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect::<Result<Vec<_>, WorkspaceError>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let variants = array(field(value, "variants")?)?
+        .iter()
+        .map(|variant| bounded(text(variant, "id")?, 1024))
+        .collect::<Result<_, _>>()?;
+    Ok(ModelItem {
+        identity: model_identity(value)?,
+        name: bounded(text(value, "name")?, 1024)?,
+        status: bounded(text(value, "status")?, 1024)?,
+        enabled: boolean(value, "enabled")?,
+        context_limit: integer(limits, "context")?,
+        output_limit: integer(limits, "output")?,
+        variants,
+        profiles,
+    })
+}
+
+pub(crate) fn shell_owner(shell: &Value) -> Option<&str> {
+    shell
+        .get("metadata")?
+        .get("sessionID")?
+        .as_str()
+        .filter(|owner| !owner.is_empty())
+}
+
+pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a Value, WorkspaceError> {
+    value.get(key).ok_or(INVALID_DATA)
+}
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, WorkspaceError> {
+    field(value, key)?.as_str().ok_or(INVALID_DATA)
+}
+pub(crate) fn array(value: &Value) -> Result<&[Value], WorkspaceError> {
+    value.as_array().map(Vec::as_slice).ok_or(INVALID_DATA)
+}
+pub(crate) fn optional_text(value: &Value, key: &str) -> Result<Option<String>, WorkspaceError> {
+    value
+        .get(key)
+        .map(|v| v.as_str().map(str::to_owned).ok_or(INVALID_DATA))
+        .transpose()
+}
+pub(crate) fn boolean(value: &Value, key: &str) -> Result<bool, WorkspaceError> {
+    field(value, key)?.as_bool().ok_or(INVALID_DATA)
+}
+pub(crate) fn integer(value: &Value, key: &str) -> Result<u64, WorkspaceError> {
+    optional_integer(value, key)?.ok_or(INVALID_DATA)
+}
+fn optional_integer(value: &Value, key: &str) -> Result<Option<u64>, WorkspaceError> {
+    value
+        .get(key)
+        .map(|v| {
+            v.as_u64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|n| *n >= 0.0 && *n <= 9_007_199_254_740_991.0 && n.fract() == 0.0)
+                        .map(|n| n as u64)
+                })
+                .ok_or(INVALID_DATA)
+        })
+        .transpose()
+}
+fn number(value: &Value, key: &str) -> Result<f64, WorkspaceError> {
+    optional_number(value, key)?.ok_or(INVALID_DATA)
+}
+fn optional_number(value: &Value, key: &str) -> Result<Option<f64>, WorkspaceError> {
+    value
+        .get(key)
+        .map(|v| {
+            v.as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or(INVALID_DATA)
+        })
+        .transpose()
+}
+pub(crate) fn bounded(value: &str, limit: usize) -> Result<String, WorkspaceError> {
+    if value.is_empty() || value.len() > limit {
+        Err(INVALID_DATA)
+    } else {
+        Ok(value.into())
+    }
+}
+
+pub(crate) fn not_sent(error: WorkspaceError) -> WorkspaceError {
+    match error {
+        WorkspaceError::Read(message) => WorkspaceError::NotSent(message),
+        other => other,
+    }
+}
+pub(crate) fn not_confirmed(_: WorkspaceError) -> WorkspaceError {
+    WorkspaceError::NotConfirmed("The backend returned invalid workspace data.")
+}
+
+pub(crate) fn sanitize(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sanitize).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .filter(|(key, _)| {
+                    let key = key.to_ascii_lowercase();
+                    ![
+                        "auth",
+                        "password",
+                        "authorization",
+                        "metadata",
+                        "headers",
+                        "body",
+                        "settings",
+                        "environment",
+                        "env",
+                        "args",
+                        "command",
+                        "backendpaths",
+                        "providerstate",
+                        "apikey",
+                        "token",
+                        "secret",
+                        "profile",
+                        "profiles",
+                        "connectionkey",
+                        "pairingcode",
+                    ]
+                    .contains(&key.as_str())
+                        && !key.contains("credential")
+                        && !key.contains("config")
+                        && !key.contains("secret")
+                })
+                .map(|(key, value)| (key.clone(), sanitize(value)))
+                .collect(),
+        ),
+        value => value.clone(),
+    }
+}
+
+fn to_domain(value: Value) -> Domain {
+    match value {
+        Value::Null => Domain::Null,
+        Value::Bool(value) => Domain::Bool(value),
+        Value::Number(number) => Domain::Number(number.as_f64().unwrap_or(f64::NAN)),
+        Value::String(text) => Domain::Text(text.encode_utf16().collect()),
+        Value::Array(items) => Domain::List(items.into_iter().map(to_domain).collect()),
+        Value::Object(entries) => Domain::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.encode_utf16().collect(), to_domain(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn from_domain(value: Domain) -> Value {
+    match value {
+        Domain::Null | Domain::Bytes(_) => Value::Null,
+        Domain::Number(number)
+            if number >= 0.0 && number <= 9_007_199_254_740_991.0 && number.fract() == 0.0 =>
+        {
+            json!(number as u64)
+        }
+        Domain::Number(number) => json!(number),
+        Domain::Text(text) => String::from_utf16(&text).map_or(Value::Null, Value::String),
+        Domain::Bool(value) => Value::Bool(value),
+        Domain::List(items) => Value::Array(items.into_iter().map(from_domain).collect()),
+        Domain::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    Some((String::from_utf16(&key).ok()?, from_domain(value)))
+                })
+                .collect(),
+        ),
+    }
+}

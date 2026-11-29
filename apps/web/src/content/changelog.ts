@@ -22,6 +22,17 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.14.0",
+    date: "2026-11-30",
+    title: "Native macOS clients and remote image reads",
+    tags: ["Added", "Changed"],
+    changes: [
+      { tag: "Added", text: "On Apple Silicon Macs, `ycoding` opens the native terminal client. It keeps drafts and loaded transcript history across reconnects and stops its private runtime on exit." },
+      { tag: "Added", text: "The native YCoding Desktop app bundles its own runtime and can start a private backend or connect to a shared backend." },
+      { tag: "Changed", text: "The Web client reads remote message images over MoQ draft 16 between the relay and the browser. Devices still connect over v5, and existing HTTP callers keep their route." },
+    ],
+  },
+  {
     version: "0.13.7",
     date: "2026-11-29",
     title: "macOS desktop control and reconnect fixes",

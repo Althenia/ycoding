@@ -224,9 +224,12 @@ test.each(["workflow_dispatch", "push"] as const)("both Apple Silicon release pa
     const receiptFile = path.join(staged, "receipt.json")
     const receiptBytes = await Bun.file(receiptFile).bytes()
     const pin = new Bun.CryptoHasher("sha256").update(receiptBytes).digest("hex")
+    const lockfile = path.join(root, "rust/Cargo.lock")
+    const lockBytes = await Bun.file(lockfile).bytes()
     expect(JSON.parse(new TextDecoder().decode(receiptBytes))).toMatchObject({
       schema: "ycoding.release-runtime.receipt/1", target: "darwin-arm64", source: { commit }, version,
       run: { workflow, id: "90212", attempt: "1" },
+      lock_sha256: new Bun.CryptoHasher("sha256").update(lockBytes).digest("hex"),
     })
     for (const tool of ["cargo", "rustc"]) {
       await Bun.write(path.join(root, "shims", tool), '#!/bin/sh\necho "Unexpected compiler invocation" >&2\nexit 99\n')
@@ -263,6 +266,12 @@ test.each(["workflow_dispatch", "push"] as const)("both Apple Silicon release pa
       expect(result.stderr).not.toContain("Unexpected compiler invocation")
       expect(await Bun.file(destination).bytes()).toEqual(original)
     }
+    await Bun.write(lockfile, "# different release lockfile\n")
+    const staleLock = run(root, ["verify", staged, destination], consumer)
+    expect(staleLock.code).toBe(1)
+    expect(staleLock.stderr).toContain("receipt lock_sha256 does not match this run")
+    expect(await Bun.file(destination).bytes()).toEqual(original)
+    await Bun.write(lockfile, lockBytes)
     if (event === "push") {
       const branch = "refs/heads/main"
       const invalid = "refs/tags/v0.013.5"

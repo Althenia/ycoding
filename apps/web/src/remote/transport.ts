@@ -24,6 +24,7 @@ import {
   httpBulkQuery,
   isSessionID,
   readHttpBulk,
+  readMoqBulk,
   WireLimit,
   RemoteCloseCode,
   type Connection,
@@ -83,6 +84,7 @@ export type RemoteTransportRequest = {
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
   readonly httpBulk?: { readonly deviceID: string; readonly fetch?: BulkFetch }
+  readonly moqAttachment?: { readonly deviceID: string }
 }
 export type RemoteTransport = {
   readonly connect: () => void
@@ -106,6 +108,7 @@ export type RemoteTransportOptions = {
   readonly admit: (request: RemoteResendRequest) => boolean | Promise<boolean>
   readonly handlers?: RemoteTransportHandlers
   readonly createSocket?: (url: string) => WebSocket
+  readonly createAttachmentSocket?: Parameters<typeof readMoqBulk>[3]["createSocket"]
   readonly schedule?: (callback: () => void, ms: number) => () => void
   readonly resetDelayMs?: number
   readonly maxDelayMs?: number
@@ -134,7 +137,9 @@ type Pending = {
   readonly scope: Scope
   readonly resolve: (outcome: RemoteRequestOutcome) => void
   readonly timeout: number
-  readonly http?: { readonly path: string; readonly send: BulkFetch; readonly controller: AbortController }
+  readonly bulk?: { readonly path: string; readonly controller: AbortController } & (
+    { readonly kind: "http"; readonly fetch: BulkFetch } | { readonly kind: "moq" }
+  )
   cancel: () => void
   sent: boolean
   transmit: () => void
@@ -343,9 +348,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         continue
       }
       if (decision.type === "httpBulkStart") {
-        const http = value.pending.get(decision.start.requestId)?.http
-        if (!http) throw new Error("HTTP transfer has no request owner")
-        void readBulk(value, decision, http)
+        const bulk = value.pending.get(decision.start.requestId)?.bulk
+        if (!bulk) throw new Error("Bulk transfer has no request owner")
+        void readBulk(value, decision, bulk)
         continue
       }
       if (decision.type === "settled") {
@@ -543,15 +548,21 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       }
     }
   }
-  const readBulk = async (value: Owner, declaration: Extract<Decision, { type: "httpBulkStart" }>, http: NonNullable<Pending["http"]>) => {
-    const signal = http.controller.signal
+  const readBulk = async (value: Owner, declaration: Extract<Decision, { type: "httpBulkStart" }>, bulk: NonNullable<Pending["bulk"]>) => {
+    const signal = bulk.controller.signal
     const apply = (decisions: Decision[]) => {
       process(value, decisions)
       pump(value)
     }
     try {
-      const { send } = http
-      const response = await send(`${http.path}?${httpBulkQuery(value.connection, declaration)}`, {
+      if (bulk.kind === "moq") {
+        await readMoqBulk(value.connection, declaration, new URL(bulk.path, options.url), {
+          now, apply, signal, createSocket: options.createAttachmentSocket,
+        })
+        return
+      }
+      const { fetch: send } = bulk
+      const response = await send(`${bulk.path}?${httpBulkQuery(value.connection, declaration)}`, {
         credentials: "same-origin", mode: "same-origin", redirect: "error", cache: "no-store", signal,
       })
       if (signal.aborted) {
@@ -715,11 +726,13 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     if (value.pending.size >= (options.maxInFlight ?? 32)) return unavailable("in-flight-limit")
     const prepared = prepareRemoteRequest(operation, input)
-    const http = input.httpBulk === undefined ? undefined : {
-      path: httpBulkPath(operation, input, input.httpBulk.deviceID),
-      send: input.httpBulk.fetch ?? fetch,
+    if (input.moqAttachment && operation !== "session.attachment.read") throw new Error("MoQ bulk is only available for attachment reads")
+    const bulk: Pending["bulk"] = input.moqAttachment ? {
+      kind: "moq", path: bulkPath(operation, input, input.moqAttachment.deviceID), controller: new AbortController(),
+    } : input.httpBulk ? {
+      kind: "http", path: bulkPath(operation, input, input.httpBulk.deviceID), fetch: input.httpBulk.fetch ?? fetch,
       controller: new AbortController(),
-    }
+    } : undefined
     const admissionRequestID =
       operation === "session.snapshot" && prepared.scope.target.case === "session"
         ? [...value.pending].findLast(
@@ -741,7 +754,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       return Promise.resolve({ status: "unavailable", reason: "request-limit" })
     }
     const id = admitted.requestID
-    if (http) value.connection.expectHttpBulk(id)
+    if (bulk) value.connection.expectHttpBulk(id)
     const started = now()
     return new Promise((resolve) => {
       let transmitted: number | undefined
@@ -776,7 +789,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         operation,
         admissionRequestID,
         scope: prepared.scope,
-        http,
+        bulk,
         sent: false,
         timeout: input.timeoutMs ?? options.requestTimeoutMs ?? 30_000,
         cancel: () => {},
@@ -784,7 +797,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           if (settled) return
           settled = true
           value.pending.delete(id)
-          http?.controller.abort()
+          bulk?.controller.abort()
           if (operation === "event.subscribe" && outcome.status !== "ok") value.snapshots.delete(id)
           input.signal?.removeEventListener("abort", abort)
           if (
@@ -882,12 +895,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   }
 }
 
-function httpBulkPath(operation: string, input: RemoteTransportRequest, deviceID: string) {
+function bulkPath(operation: string, input: RemoteTransportRequest, deviceID: string) {
   const messages = operation === "session.message"
   const item = messages ? input.input?.messageID : input.input?.digest
   if ((!messages && operation !== "session.attachment.read") || !/^[A-Za-z0-9_-]{1,64}$/.test(deviceID) ||
     !isSessionID(input.sessionID) || input.sessionID.length > 128 || typeof item !== "string" ||
-    !(messages ? /^msg_[A-Za-z0-9_-]{1,124}$/ : /^[a-f0-9]{64}$/).test(item)) throw new Error("Invalid HTTP bulk target")
+    !(messages ? /^msg_[A-Za-z0-9_-]{1,124}$/ : /^[a-f0-9]{64}$/).test(item)) throw new Error("Invalid bulk target")
   return `/api/remote/devices/${deviceID}/sessions/${input.sessionID}/${messages ? "messages" : "attachments"}/${item}`
 }
 

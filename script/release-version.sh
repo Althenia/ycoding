@@ -21,6 +21,13 @@ case $target in
   full) tag_prefix=v tag_notes=docs/releases suites='["types","web","cli","tui-project","tui-runtime"]' ;;
   desktop) tag_prefix=desktop-v tag_notes=docs/releases/desktop suites='["types","cli","tui-project","tui-runtime"]' ;;
   web) tag_prefix=web-v tag_notes=docs/releases/web suites='["types","web"]' ;;
+  prepare)
+    if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || -z ${RELEASE_DEFAULT_BRANCH:-} || ${GITHUB_REF:-} != "refs/heads/$RELEASE_DEFAULT_BRANCH" ]]; then
+      echo 'Release cache preparation requires a manual run on the default branch' >&2
+      exit 1
+    fi
+    suites='[]'
+    ;;
   *) echo 'Invalid release target' >&2; exit 1 ;;
 esac
 if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then

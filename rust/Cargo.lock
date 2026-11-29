@@ -6194,6 +6194,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ycoding-client"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "prost",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
+ "ycoding-protocol",
+ "ycoding-schema",
+]
+
+[[package]]
 name = "ycoding-core"
 version = "0.1.0"
 dependencies = [
@@ -6252,6 +6269,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ycoding-desktop"
+version = "0.1.0"
+dependencies = [
+ "icu_collator",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "ycoding-client",
+ "ycoding-protocol",
+ "ycoding-schema",
+]
+
+[[package]]
 name = "ycoding-protocol"
 version = "0.1.0"
 dependencies = [
@@ -6295,6 +6329,20 @@ dependencies = [
  "redb",
  "rusqlite",
  "ycoding-schema",
+]
+
+[[package]]
+name = "ycoding-tui"
+version = "0.14.0"
+dependencies = [
+ "crossterm",
+ "libc",
+ "serde_json",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "ycoding-client",
 ]
 
 [[package]]

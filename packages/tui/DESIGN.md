@@ -1,7 +1,7 @@
 ---
 version: alpha
 name: YCoding TUI
-description: Keyboard-first terminal UI for an AI coding agent. Everything is a monospace character grid rendered by OpenTUI.
+description: Keyboard-first terminal UI for an AI coding agent, laid out on a monospace character grid.
 surface: terminal
 extends: ../../DESIGN.md
 colors:
@@ -301,6 +301,10 @@ Multiline inline-tool labels retain one terminal line per explicit text line whi
 - **Subagent picker**: cap the scrollable task body at 16 rows and reserve 16 terminal rows for surrounding chrome, inclusive-cost hints and task actions. Use one leading blank row at 24 terminal rows or fewer, two otherwise. Keep the hints outside the scrollable body. Size each task row's metadata (model, `attached`, cache hit, elapsed) to the picker's measured width, whether the composer spans the terminal or sits beside the docked rail: end the metadata at the row's right inset, drop trailing fields whole, and truncate the model only when it alone cannot fit.
 - A two-pane layout (list left, details right) is allowed only at ≥120 columns; below that, show details inline under the selected row or on a separate view.
 - Lists are virtualised: only visible rows render; long lists load more when the selection nears the end, showing a subdued `Loading more…` row.
+
+### Native terminal
+
+Keep the Session status in the chrome row and the composer on the offset surface. Use subdued text for transport recovery and receipts, info ink for live reply headings and consumed receipts, and warning ink for pending decisions. Keep the visible cursor in the composer while it owns input. Use the standard three-cell inset when it fits. Narrow frames keep the composer and abbreviated keyboard hints rather than inserting empty transcript rows. Selected request actions use primary fill with on-primary text and a `▸` marker so they stay identifiable without color. Review details scroll within the panel, with the editor and action row outside that scroll area. A request action requires an explicit selection before confirmation. Interruption uses Escape followed by Ctrl+G; an Escape repeat cannot send it. Draw only escaped text, never control codes received in event data. The native renderer cases in `../../rust/crates/tui/src/terminal.rs` and `../../rust/crates/tui/src/view.rs` cover cell width, control text, and hidden rows.
 
 ## Elevation
 

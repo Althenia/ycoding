@@ -1,0 +1,11 @@
+[package]
+name = "moq_attachment_resolution"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+moq-relay = { version = "=0.17.18", default-features = false, features = ["noq", "websocket"] }
+moq-tokio = { version = "=0.19.38", default-features = false }
+qmux = { version = "=0.5.4", default-features = false, features = ["ws"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }

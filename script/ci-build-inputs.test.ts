@@ -198,8 +198,10 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   const target = (name: string) => `needs.release-target.outputs.target == '${name}'`
   const tagPush = "github.event_name == 'push' && !github.event.deleted"
   expect(jobs["release-target"]?.if).toBe(`\${{ github.event_name == 'workflow_dispatch' || (${tagPush} && (${releaseTag})) }}`)
-  expect(jobs["verify-source"]?.if).toBeUndefined()
-  for (const job of ["build-desktop-runtime", "finalize-release"]) expect(jobs[job]?.if).toBe(`\${{ ${target("full")} || ${target("desktop")} }}`)
+  const packaging = `${target("full")} || ${target("desktop")}`
+  expect(jobs["verify-source"]?.if).toBe("needs.release-target.outputs.target != 'prepare'")
+  expect(jobs["build-desktop-runtime"]?.if).toBe(`\${{ ${packaging} || ${target("prepare")} }}`)
+  expect(jobs["finalize-release"]?.if).toBe(`\${{ ${packaging} }}`)
   expect(jobs["release-tui"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/v') && ${target("full")} }}`)
   expect(jobs["release-desktop"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/desktop-v') && ${target("desktop")} }}`)
   expect(jobs["deploy-web"]?.if).toBe(`\${{ !cancelled() && ${tagPush} && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${target("full")} && needs.release-tui.result == 'success' && needs.release-tui.outputs.web-deploy == 'true' }}`)
@@ -225,9 +227,9 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   expect(uploadWeb).toBeGreaterThan(buildWeb)
   expect(verify[buildWeb]?.if).toBe("matrix.suite == 'web'")
   expect(verify[uploadWeb]).toMatchObject({ if: "matrix.suite == 'web'", with: { name: "verified-web" } })
-  const desktop = jobs["build-desktop-runtime"]?.steps.find((step) => typeof step.run === "string" && step.run.includes("packages/desktop/script/build.sh"))
-  expect(desktop).toBeDefined()
-  expect(desktop?.if).toBeUndefined()
+  const desktop = jobs["build-desktop-runtime"]?.steps.find((step) => step.name === "Build desktop app")
+  expect(desktop?.if).toBe(packaging)
+  expect(desktop?.run).toContain("/bin/sh packages/desktop/script/build.sh")
   const directory = mkdtempSync(path.join(tmpdir(), "ycoding-release-suites-"))
   try {
     for (const [prefix, name, suites] of [

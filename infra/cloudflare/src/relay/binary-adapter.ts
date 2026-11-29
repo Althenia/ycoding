@@ -9,8 +9,10 @@ import {
   type RelayConnection,
   type RelayDeps,
 } from "./binary-core"
+import { createMoqAttachmentWire, moqAttachmentProtocol } from "./moq-attachment-wire"
 
 export const binaryRelaySocketTag = "v5"
+export const moqAttachmentSocketTag = "v5-moq-attachment"
 
 type RelayDelivery = Pick<RelayDeps, "notices" | "loadOfflineCheck" | "saveOfflineCheck" | "notifyPush" | "quota">
 type Attachment = { identity: RelayConnection; generation?: number; device?: DeviceSnapshot; peer?: PeerSnapshot }
@@ -20,6 +22,7 @@ const persistRetryMs = 1_000
 export class BinaryRelayAdapter {
   #relay: ReturnType<typeof createRelay>
   readonly #attached = new Map<string, RelayConnection>()
+  readonly #attachments = new Map<string, { wire: ReturnType<typeof createMoqAttachmentWire>; abort: AbortController }>()
   #protocolTimer?: ReturnType<typeof setTimeout>
   #protocolDeadline?: number
   #alarmAt?: number | null
@@ -120,6 +123,13 @@ export class BinaryRelayAdapter {
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const attachment = this.#attachmentID(socket)
+    if (attachment !== undefined) {
+      const transfer = this.#attachments.get(attachment)
+      if (transfer) transfer.wire.receive(message)
+      else closeSocket(socket, 1012, "EPOCH")
+      return
+    }
     const identity = this.#identity(socket)
     if (!identity) {
       closeSocket(socket, 1012, "EPOCH")
@@ -137,6 +147,18 @@ export class BinaryRelayAdapter {
   }
 
   async webSocketClose(socket: WebSocket): Promise<void> {
+    const attachment = this.#attachmentID(socket)
+    if (attachment !== undefined) {
+      const transfer = this.#attachments.get(attachment)
+      if (transfer) {
+        this.#attachments.delete(attachment)
+        if (!transfer.wire.finished) transfer.abort.abort()
+        transfer.wire.close()
+        this.#settle()
+        await this.#armAlarm()
+      }
+      return
+    }
     const identity = this.#identity(socket)
     if (!identity) return
     this.#attached.delete(identity.connectionID)
@@ -160,6 +182,8 @@ export class BinaryRelayAdapter {
     switch (pathname) {
       case "/_ycoding/v5/presence":
         return Response.json({ online: this.#relay.agentConnected() }, { headers: { "cache-control": "no-store" } })
+      case "/_ycoding/v5/moq-attachment":
+        return this.#attachMoq(request)
       case "/_ycoding/v5/stream-message":
       case "/_ycoding/v5/stream-attachment": {
         const response = await this.#relay.readContent(request, pathname === "/_ycoding/v5/stream-message")
@@ -193,6 +217,44 @@ export class BinaryRelayAdapter {
     this.#settle()
     await this.#armAlarm()
     return new Response(null, { status: 204 })
+  }
+
+  async #attachMoq(request: Request): Promise<Response> {
+    const owner = request.headers.get("x-ycoding-owner")
+    const device = request.headers.get("x-ycoding-device")
+    const track = request.headers.get("x-ycoding-transfer-id")
+    if (request.method !== "GET" || !owner || !device || !track || !this.namespace.idFromName(`v5:${owner}:${device}`).equals(this.ctx.id) ||
+      request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
+      request.headers.get("sec-websocket-protocol") !== moqAttachmentProtocol)
+      return new Response("Invalid attachment upgrade", { status: 400 })
+
+    const pair = new WebSocketPair()
+    const abort = new AbortController()
+    const response = await this.#relay.readContent(new Request(request, { signal: abort.signal }), false,
+      () => closeSocket(pair[1], 1012, "TRANSFER"))
+    if (response.status !== 200) return response
+    const body = response.body!
+    const id = crypto.randomUUID()
+    const wire = createMoqAttachmentWire({ socket: pair[1], namespace: "ycoding/attachment", track, open: () => Promise.resolve(body) })
+    try {
+      pair[1].serializeAttachment(id)
+      this.ctx.acceptWebSocket(pair[1], [moqAttachmentSocketTag])
+      this.#attachments.set(id, { wire, abort })
+      this.#settle()
+      wire.start()
+      return new Response(null, { status: 101, webSocket: pair[0], headers: { "sec-websocket-protocol": moqAttachmentProtocol } })
+    } catch (error) {
+      this.#attachments.delete(id)
+      abort.abort()
+      wire.close()
+      closeSocket(pair[1], 1012, "TRANSFER")
+      throw error
+    }
+  }
+
+  #attachmentID(socket: WebSocket): string | undefined {
+    const attachment: unknown = socket.deserializeAttachment()
+    return typeof attachment === "string" ? attachment : undefined
   }
 
   #identity(socket: WebSocket): RelayConnection | undefined {

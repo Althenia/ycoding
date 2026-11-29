@@ -432,7 +432,8 @@ export async function checkStoredUsage(root: string, origin: string, cookie: str
           async () => {
             const outcome = await socket.request("usage.report", { input: breakdown })
             if (outcome.status === "ok") return field(outcome.value, "data")
-            if (outcome.status === "failed" && outcome.error.message === "Usage store unavailable") return undefined
+            if (outcome.status === "failed" && outcome.error.message === "This Usage report is queued for preparation")
+              return undefined
             throw new Error(`usage.report: ${JSON.stringify(outcome)}, ${socket.diagnostics()}`)
           },
           30_000,
@@ -477,6 +478,8 @@ export function openWeb(
   const resyncs: string[] = []
   const transport = createRemoteTransport({
     url: socketURL(origin, "v5", deviceID),
+    revision: () => deviceID,
+    admit: () => true,
     createSocket: (url) => {
       const socket = connectSocket(url, browserHeaders(origin, cookie))
       observeSocket?.(socket)

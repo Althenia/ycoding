@@ -112,6 +112,41 @@ function jsonRequest(url: string, body: unknown, headers: Record<string, string>
   })
 }
 
+test("attachment upgrade requires the exact draft-16 token and a live owner binding", async () => {
+  const h = await harness()
+  const owner = await signIn(h)
+  const other = await signIn(h, "subject-2")
+  const { deviceID } = await enrollDevice(h, owner.userID)
+  const endpoint = `${origin}/api/remote/devices/${deviceID}/sessions/ses_1/attachments/${"a".repeat(64)}`
+  const url = `${endpoint}?connectionEpoch=epoch&requestID=1&transferID=transfer`
+  const protocol = "qmux-01.moqt-16"
+  const headers = {
+    ...sameOrigin,
+    ...sessionCookie(owner.token),
+    upgrade: "websocket",
+    "sec-websocket-protocol": protocol,
+  }
+  expect((await h.router(new Request(url, { headers: { ...headers, "sec-websocket-protocol": "qmux-02.moqt-16" } }))).status).toBe(400)
+  expect((await h.router(new Request(endpoint, { headers }))).status).toBe(400)
+  expect((await h.router(new Request(url, { headers: { ...headers, ...crossSite } }))).status).toBe(403)
+  expect((await h.router(new Request(url, { headers: { ...headers, ...sessionCookie(other.token) } }))).status).toBe(403)
+  expect(h.relayCalls).toHaveLength(0)
+
+  const response = await h.router(new Request(url, { headers: { ...headers, "x-ycoding-owner": other.userID } }))
+  expect(response.status).toBe(200)
+  expect(h.relayCalls).toHaveLength(1)
+  const { name, request } = h.relayCalls[0]!
+  expect(name).toBe(`v5:${owner.userID}:${deviceID}`)
+  expect(new URL(request.url).pathname).toBe("/_ycoding/v5/moq-attachment")
+  expect(request.headers.get("sec-websocket-protocol")).toBe(protocol)
+  expect(request.headers.get("x-ycoding-owner")).toBe(owner.userID)
+  expect(request.headers.get("x-ycoding-target-session")).toBe("ses_1")
+  expect(request.headers.get("x-ycoding-target-digest")).toBe("a".repeat(64))
+  expect(request.headers.get("x-ycoding-connection-epoch")).toBe("epoch")
+  expect(request.headers.get("x-ycoding-request-id")).toBe("1")
+  expect(request.headers.get("x-ycoding-transfer-id")).toBe("transfer")
+})
+
 describe("router: health and unknown routes", () => {
   test("reports health, rejects unknown routes, and fails closed on a remote deep link without assets", async () => {
     const h = await harness()

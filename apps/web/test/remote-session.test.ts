@@ -52,7 +52,7 @@ const flushUntilQuiet = async (test: Harness, turns = 6) => {
 }
 
 async function harness(options: {
-  fetch?: (input: string, init?: RequestInit) => Promise<Response>
+  createAttachmentSocket?: (url: string, protocol: string) => WebSocket
   handler?: (request: { operation: string; input?: Readonly<Record<string, unknown>>; sessionID?: string }) => RelayHandlerResult
   messages?: Record<string, readonly unknown[]>
   watermark?: number
@@ -109,9 +109,9 @@ async function harness(options: {
   }
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
-    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     createTransport: (deviceID, handlers) =>
       createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20, schedule, createSocket: relay.createSocket,
+        createAttachmentSocket: options.createAttachmentSocket,
         ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }) }),
     schedule,
     document: { get hidden() { return page.hidden }, addEventListener: listen, removeEventListener: unlisten },
@@ -2353,10 +2353,16 @@ describe("remote store integration", () => {
     let started = false
     const test = await harness({ handler: (request) => request.operation === "session.attachment.read"
       ? { wire: (peer, dispatch) => peer.asset(dispatch, Uint8Array.of(1), "image/png", true) } : "default",
-    fetch: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+    createAttachmentSocket: (url, protocol) => {
+      expect(new URL(url).pathname).toBe(`/api/remote/devices/dev_1/sessions/ses_a/attachments/${"a".repeat(64)}`)
+      expect(protocol).toBe("qmux-01.moqt-16")
+      class ConnectingSocket extends EventTarget {
+        readyState = 0
+        close() { this.readyState = 3; aborted = true }
+      }
       started = true
-      init?.signal?.addEventListener("abort", () => { aborted = true; reject(new DOMException("Aborted", "AbortError")) })
-    }) })
+      return new ConnectingSocket() as unknown as WebSocket
+    } })
     try {
       await test.store.load()
       await test.runUntil(() => test.store.state().connection.kind === "connected")

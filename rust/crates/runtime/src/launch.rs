@@ -241,6 +241,16 @@ pub fn parse_launch(
     args: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Parsed, LaunchError> {
+    let resolve_version = || {
+        env("YCODING_VERSION")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                option_env!("YCODING_VERSION")
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .to_string()
+            })
+    };
     let mut position = usize::from(args.first().is_some_and(|arg| arg == "serve"));
     let mut hostname = None::<String>;
     let mut port = None::<u16>;
@@ -278,13 +288,7 @@ pub fn parse_launch(
         }
         match flag {
             "-h" | "--help" => return Ok(Parsed::Help),
-            "-V" | "--version" => {
-                return Ok(Parsed::Version(
-                    env("YCODING_VERSION")
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
-                ));
-            }
+            "-V" | "--version" => return Ok(Parsed::Version(resolve_version())),
             "--hostname" => hostname = Some(take(&mut position)?),
             "--frontend-executable" => {
                 let value = take(&mut position)?;
@@ -328,9 +332,7 @@ pub fn parse_launch(
     } else {
         Mode::Default
     };
-    let version = env("YCODING_VERSION")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let version = resolve_version();
     let channel = env("YCODING_CHANNEL")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "local".to_string());

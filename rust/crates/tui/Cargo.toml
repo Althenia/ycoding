@@ -1,0 +1,23 @@
+[package]
+name = "ycoding-tui"
+version = "0.14.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ycoding-tui"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = { version = "=0.28.1", default-features = false }
+serde_json.workspace = true
+tokio.workspace = true
+unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.2"
+url.workspace = true
+ycoding-client = { path = "../client" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

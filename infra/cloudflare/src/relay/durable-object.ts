@@ -9,7 +9,7 @@ import { sendPush, sendPushToOwner } from "../push/send"
 import { createNoticeStore } from "./notice-store"
 import { createQuotaClaims, parseQuotaClaimRequest, parseQuotaReservation, type QuotaClaimRequest } from "./quota-claims"
 import { createRelay, type RelayAuthority, type RelayConnection, type RelayDeps } from "./core"
-import { BinaryRelayAdapter, binaryRelaySocketTag } from "./binary-adapter"
+import { BinaryRelayAdapter, binaryRelaySocketTag, moqAttachmentSocketTag } from "./binary-adapter"
 import { readBoundedText } from "../http"
 import { PreviewRelayError, createPreviewRelay } from "./preview"
 import { previewDirectoryName } from "../preview/directory-store"
@@ -53,7 +53,9 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
     super(ctx, env)
     const service = createAuthService(createD1AuthStore(env.DB))
     const name = ctx.id.name
-    const binary = name === undefined ? ctx.getWebSockets(binaryRelaySocketTag).length > 0 : name.startsWith("v5:")
+    const binary = name === undefined
+      ? ctx.getWebSockets(binaryRelaySocketTag).length > 0 || ctx.getWebSockets(moqAttachmentSocketTag).length > 0
+      : name.startsWith("v5:")
     const delivery = relayDelivery(ctx, env, binary ? 5 : undefined)
     this.#adapter = binary
       ? new BinaryRelayAdapter(ctx, env.DEVICE_RELAY, service, delivery)

@@ -10,7 +10,7 @@ use ycoding_store::{
     native::{DatabaseKind, catalog},
     resources::{UsageAnalyticsRequest, UsageAnalyticsRequestTable},
     session::Document,
-    usage_cells,
+    usage_cells, workspace_view,
 };
 
 const DAY: i64 = 86_400_000;
@@ -67,6 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .wait()?;
         start = end;
     }
+    while usage_cells::consume(&client)?.position.behind() > 0 {}
+    while workspace_view::consume(&client)?.position.behind() > 0 {}
     drop(client);
     store.shutdown()?;
     let reopened = Store::open(&recipe.store, Options::core(), catalog(DatabaseKind::Core))?;
@@ -199,6 +201,12 @@ fn inspect(store: &Store) -> Result<Value, Box<dyn std::error::Error>> {
     let snapshot = store.client().snapshot()?;
     if !usage_cells::ready(&snapshot)? {
         return Err("seeded Usage cell indexes are incomplete".into());
+    }
+    if usage_cells::position(&snapshot)?.behind() != 0 {
+        return Err("seeded Usage cell indexes have not consumed all Usage facts".into());
+    }
+    if workspace_view::position(&snapshot)?.behind() != 0 {
+        return Err("seeded workspace view has not consumed all facts".into());
     }
     let mut populations = BTreeMap::<String, Population>::new();
     let mut directories = BTreeSet::new();

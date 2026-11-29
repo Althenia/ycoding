@@ -1,0 +1,174 @@
+#![cfg(unix)]
+
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::PermissionsExt,
+    },
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    ptr, thread,
+    time::{Duration, Instant},
+};
+
+struct Bundle(PathBuf);
+
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Running {
+    tui: Child,
+    release: PathBuf,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, "exit\n");
+        let _ = self.tui.kill();
+        let _ = self.tui.wait();
+    }
+}
+
+fn until<T>(expectation: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(observed) = observe() {
+            return observed;
+        }
+        assert!(Instant::now() < deadline, "{expectation}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn sigterm_during_private_readiness_closes_stdin_and_reaps_before_exit() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("private-startup-{}", std::process::id()));
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::create_dir(&root).unwrap();
+    let bundle = Bundle(root);
+    let tui = bundle.0.join("ycoding-tui");
+    fs::copy(env!("CARGO_BIN_EXE_ycoding-tui"), &tui).unwrap();
+    let runtime = bundle.0.join("ycoding-runtime");
+    fs::write(
+        &runtime,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FIXTURE_DIR/invocations"
+[ "$1" = serve ] && [ "$2" = --stdio ] || exit 90
+printf '%s\n' "$$" > "$FIXTURE_DIR/pending"
+if IFS= read -r input; then exit 91; fi
+printf 'eof\n' > "$FIXTURE_DIR/eof"
+printf '{"url":"http://127.0.0.1:1"}\n' || exit 92
+printf 'written\n' > "$FIXTURE_DIR/late-readiness"
+while [ -d "$FIXTURE_DIR" ] && [ ! -f "$FIXTURE_DIR/release" ]; do sleep 0.01; done
+printf 'cleaned\n' > "$FIXTURE_DIR/cleaned"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+        -1
+    );
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        -1
+    );
+    let mut running = Running {
+        tui: Command::new(tui)
+            .arg("--standalone")
+            .env_clear()
+            .env("TERM", "xterm")
+            .env("PATH", "/usr/bin:/bin")
+            .env("FIXTURE_DIR", &bundle.0)
+            .current_dir(&bundle.0)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+        release: bundle.0.join("release"),
+    };
+    let runtime_pid = until("synthetic runtime did not start", || {
+        let pending = fs::read_to_string(bundle.0.join("pending")).ok()?;
+        pending.strip_suffix('\n')?.parse::<libc::pid_t>().ok()
+    });
+    assert!(runtime_pid > 1);
+    assert_eq!(
+        unsafe { libc::kill(running.tui.id().try_into().unwrap(), libc::SIGTERM) },
+        0
+    );
+    until(
+        "private runtime never observed stdin EOF after SIGTERM",
+        || {
+            (fs::read_to_string(bundle.0.join("eof")).as_deref().ok() == Some("eof\n"))
+                .then_some(())
+        },
+    );
+    until(
+        "private runtime could not write readiness after stdin EOF",
+        || {
+            (fs::read_to_string(bundle.0.join("late-readiness"))
+                .as_deref()
+                .ok()
+                == Some("written\n"))
+            .then_some(())
+        },
+    );
+    assert!(
+        running.tui.try_wait().unwrap().is_none(),
+        "TUI exited before the child could finish cleanup"
+    );
+    fs::write(&running.release, "exit\n").unwrap();
+    let status = until("TUI did not exit after the private child finished", || {
+        running.tui.try_wait().unwrap()
+    });
+    assert!(status.success(), "TUI exited with {status}");
+    assert_eq!(
+        fs::read_to_string(bundle.0.join("cleaned")).unwrap(),
+        "cleaned\n"
+    );
+    assert_eq!(
+        unsafe { libc::kill(runtime_pid, 0) },
+        -1,
+        "private child was still present after TUI exit"
+    );
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    let calls = fs::read_to_string(bundle.0.join("invocations")).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "unexpected bundled runtime invocations: {calls}"
+    );
+    let mut output = [0; 1];
+    match master.read(&mut output) {
+        Ok(0) => {}
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock
+                || error.raw_os_error() == Some(libc::EIO) => {}
+        result => panic!("TUI opened the session terminal after cancellation: {result:?}"),
+    }
+}

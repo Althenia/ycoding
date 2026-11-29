@@ -10,7 +10,8 @@ test("shares one validated image response by device, Session, and digest and rel
   let releases = 0
   const { store } = imageStoreFixture(async (request) => {
     requested.push(request?.sessionID)
-    expect(request?.httpBulk?.deviceID).toBe(image.deviceID)
+    expect(request?.moqAttachment).toEqual({ deviceID: image.deviceID })
+    expect(request?.httpBulk).toBeUndefined()
     expect(request?.input?.digest).toBe(image.digest)
     return imageOutcome(Uint8Array.of(0, 1, 2), image.mime, () => { releases++ })
   })

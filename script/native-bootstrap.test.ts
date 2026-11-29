@@ -178,7 +178,7 @@ test("only the default-branch Apple Silicon runtime producer writes the release 
   )
   expect(producer).toContain("- name: Save Apple Silicon release dependencies")
   expect(producer).toContain("release-cache: writer")
-  const stage = producer.split("- name: Stage Apple Silicon release runtime\n")[1]?.split("\n      - name: ")[0] ?? ""
+  const stage = producer.split("- name: Compile Apple Silicon release runtime\n")[1]?.split("\n      - name: ")[0] ?? ""
   expect(build).not.toMatch(/YCODING_(?:ANTIGRAVITY|MUSE)_(?:CLIENT_ID|CLIENT_SECRET)/)
   expect(producer).not.toContain("secrets.")
   for (const name of ["YCODING_MACOS_SIGNING_P12", "YCODING_MACOS_SIGNING_PASSWORD"]) {
@@ -188,7 +188,8 @@ test("only the default-branch Apple Silicon runtime producer writes the release 
   expect(stage).not.toContain("Missing $name Actions secret")
   expect(stage).not.toContain("The release runtime does not embed")
   expect(stage).not.toContain("A provider client value is present in the release cache path")
-  expect(stage).toContain('bun packages/cli/script/runtime.ts stage-release "$RUNNER_TEMP/release-runtime"')
+  expect(stage).toContain('bun packages/cli/script/runtime.ts compile-release "$RUNNER_TEMP/ycoding-runtime"')
+  expect(stage).not.toContain("codesign")
   expect(stage).toContain('if [ "$SAVES_RELEASE_CACHES" = true ]; then')
   expect(stage).toContain('rm -f "$release/ycoding-runtime" "$release/ycoding-runtime.d"')
   expect(packagers).not.toContain("release-cache:")

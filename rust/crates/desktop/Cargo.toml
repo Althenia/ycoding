@@ -1,0 +1,20 @@
+[package]
+name = "ycoding-desktop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ycoding-client = { path = "../client" }
+ycoding-protocol = { path = "../protocol" }
+ycoding-schema = { path = "../schema" }
+icu_collator.workspace = true
+libc.workspace = true
+ring.workspace = true
+serde = { workspace = true, features = ["alloc"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

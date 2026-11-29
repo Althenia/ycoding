@@ -10,6 +10,32 @@ fn environment(key: &str) -> Option<String> {
 }
 
 #[test]
+fn runtime_version_matches_the_compiled_release_unless_explicitly_overridden() {
+    let compiled = match option_env!("YCODING_VERSION") {
+        Some(version) if !version.is_empty() => version,
+        _ => env!("CARGO_PKG_VERSION"),
+    };
+    for (version, expected) in [
+        (None, compiled),
+        (Some(""), compiled),
+        (Some("1.2.3"), "1.2.3"),
+    ] {
+        let env = |key: &str| match key {
+            "YCODING_VERSION" => version.map(str::to_owned),
+            _ => environment(key),
+        };
+        let Parsed::Version(reported) = parse_launch(&["--version".into()], env).unwrap() else {
+            panic!("expected runtime version")
+        };
+        let Parsed::Run(config) = parse_launch(&[], env).unwrap() else {
+            panic!("expected launch configuration")
+        };
+        assert_eq!(reported, expected);
+        assert_eq!(config.version, expected);
+    }
+}
+
+#[test]
 fn runtime_accepts_the_frontend_asset_path_but_rejects_the_plugin_host_prefix() {
     let executable = home().join("ycoding").to_string_lossy().into_owned();
     let mut args = vec!["--frontend-executable".into(), executable.clone()];

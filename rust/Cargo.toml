@@ -6,6 +6,9 @@ members = [
   "crates/ai",
   "crates/core",
   "crates/runtime",
+  "crates/client",
+  "crates/tui",
+  "crates/desktop",
 ]
 resolver = "3"
 

@@ -1,0 +1,602 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use ring::digest::{Context, SHA256};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
+const EXECUTABLE: &str = "backend/ycoding-runtime";
+const MANIFEST: &str = "backend-manifest.json";
+const MANIFEST_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Bundle {
+    app: PathBuf,
+    version: String,
+    channel: String,
+}
+
+pub struct VerifiedRuntime {
+    executable: PathBuf,
+    version: String,
+    channel: String,
+}
+
+impl VerifiedRuntime {
+    #[cfg(test)]
+    pub(crate) fn fixture(version: &str, channel: &str) -> Self {
+        Self {
+            executable: PathBuf::from("/unused/ycoding-runtime"),
+            version: version.into(),
+            channel: channel.into(),
+        }
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    pub(crate) fn command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(self.executable());
+        command
+            .env("YCODING_CHANNEL", self.channel())
+            .env_remove("YCODING_PASSWORD")
+            .env_remove("YCODING_SERVER_PASSWORD")
+            .env_remove("YCODING_VERSION")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResourceError {
+    #[error(
+        "Could not verify the Desktop bundle's release signature. Reinstall the signed application."
+    )]
+    Signature,
+    #[error("The bundled backend manifest is missing or invalid. Reinstall Desktop.")]
+    Manifest,
+    #[error("The bundled backend is not from this Desktop release. Reinstall Desktop.")]
+    Version,
+    #[error(
+        "Bundled backend files or permissions do not match the bundle manifest. Reinstall Desktop."
+    )]
+    Inventory,
+}
+
+impl Bundle {
+    pub fn new(app: impl Into<PathBuf>, build_version: impl Into<String>) -> Self {
+        Self {
+            app: app.into(),
+            version: build_version.into(),
+            channel: option_env!("YCODING_CHANNEL").unwrap_or("local").into(),
+        }
+    }
+
+    pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
+        self.channel = channel.into();
+        self
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    pub async fn verify(&self) -> Result<VerifiedRuntime, ResourceError> {
+        if !valid_version(&self.version) {
+            return Err(ResourceError::Version);
+        }
+        if !self.app.is_absolute() {
+            return Err(ResourceError::Signature);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85""#;
+            let mut command = tokio::process::Command::new("/usr/bin/codesign");
+            command
+                .args(["--verify", "--deep", "--strict", "-R", REQUIREMENT])
+                .arg(&self.app)
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let status = tokio::time::timeout(Duration::from_secs(20), command.status()).await;
+            if !matches!(status, Ok(Ok(status)) if status.success()) {
+                return Err(ResourceError::Signature);
+            }
+            let bundle = self.clone();
+            let runtime = tokio::task::spawn_blocking(move || bundle.verify_inventory())
+                .await
+                .map_err(|_| ResourceError::Inventory)??;
+            let mut signed_version = tokio::process::Command::new("/usr/bin/plutil");
+            signed_version
+                .args([
+                    "-extract",
+                    "YCodingReleaseVersion",
+                    "raw",
+                    "-expect",
+                    "string",
+                    "-n",
+                    "--",
+                ])
+                .arg(self.app.join("Contents/Info.plist"));
+            if !output_matches(signed_version, runtime.version().as_bytes()).await {
+                return Err(ResourceError::Version);
+            }
+            let expected = format!("ycoding-runtime {}\n", runtime.version());
+            let mut probe = tokio::process::Command::new(runtime.executable());
+            probe.arg("--version");
+            if !output_matches(probe, expected.as_bytes()).await {
+                return Err(ResourceError::Version);
+            }
+            Ok(runtime)
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(ResourceError::Signature)
+    }
+
+    fn verify_inventory(&self) -> Result<VerifiedRuntime, ResourceError> {
+        let contents = self.app.join("Contents");
+        let resources = contents.join("Resources");
+        let backend = resources.join("backend");
+        for directory in [&self.app, &contents, &resources, &backend] {
+            let metadata = fs::symlink_metadata(directory).map_err(|_| ResourceError::Inventory)?;
+            if !metadata.is_dir() || !safe_mode(&metadata) {
+                return Err(ResourceError::Inventory);
+            }
+        }
+        let mut bytes = Vec::new();
+        open_file(&resources.join(MANIFEST))
+            .map_err(|_| ResourceError::Manifest)?
+            .take(MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ResourceError::Manifest)?;
+        if bytes.len() as u64 > MANIFEST_BYTES {
+            return Err(ResourceError::Manifest);
+        }
+        let manifest: Manifest =
+            serde_json::from_slice(&bytes).map_err(|_| ResourceError::Manifest)?;
+        if !valid_version(&manifest.version) {
+            return Err(ResourceError::Manifest);
+        }
+        if manifest.version != self.version {
+            return Err(ResourceError::Version);
+        }
+        if !manifest.files.0.contains_key(EXECUTABLE) {
+            return Err(ResourceError::Manifest);
+        }
+        let mut files = manifest.files.0;
+        let mut directories = BTreeSet::new();
+        for (name, digest) in &files {
+            if !name.starts_with("backend/")
+                || name.contains(['\\', ':'])
+                || name.chars().any(char::is_control)
+                || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            {
+                return Err(ResourceError::Manifest);
+            }
+            for (index, _) in name.match_indices('/').skip(1) {
+                directories.insert(name[..index].to_owned());
+            }
+        }
+        let mut pending = vec![backend.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).map_err(|_| ResourceError::Inventory)? {
+                let entry = entry.map_err(|_| ResourceError::Inventory)?;
+                let path = entry.path();
+                let name = path
+                    .strip_prefix(&resources)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or(ResourceError::Inventory)?;
+                let kind = entry.file_type().map_err(|_| ResourceError::Inventory)?;
+                if kind.is_dir() {
+                    let metadata =
+                        fs::symlink_metadata(&path).map_err(|_| ResourceError::Inventory)?;
+                    if !directories.remove(name) || !metadata.is_dir() || !safe_mode(&metadata) {
+                        return Err(ResourceError::Inventory);
+                    }
+                    pending.push(path);
+                } else if kind.is_file() {
+                    let expected = files.remove(name).ok_or(ResourceError::Inventory)?;
+                    let mut file = open_file(&path)?;
+                    if name == EXECUTABLE && !executable(&file)? {
+                        return Err(ResourceError::Inventory);
+                    }
+                    let mut digest = Context::new(&SHA256);
+                    let mut buffer = [0u8; 32 * 1024];
+                    loop {
+                        let size = file
+                            .read(&mut buffer)
+                            .map_err(|_| ResourceError::Inventory)?;
+                        if size == 0 {
+                            break;
+                        }
+                        digest.update(&buffer[..size]);
+                    }
+                    if !digest
+                        .finish()
+                        .as_ref()
+                        .iter()
+                        .zip(expected.as_bytes().chunks_exact(2))
+                        .all(|(&byte, pair)| {
+                            const HEX: &[u8] = b"0123456789abcdef";
+                            pair == [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]
+                        })
+                    {
+                        return Err(ResourceError::Inventory);
+                    }
+                } else {
+                    return Err(ResourceError::Inventory);
+                }
+            }
+        }
+        if !files.is_empty() || !directories.is_empty() {
+            return Err(ResourceError::Inventory);
+        }
+        Ok(VerifiedRuntime {
+            executable: resources.join(EXECUTABLE),
+            version: manifest.version,
+            channel: self.channel.clone(),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn output_matches(mut command: tokio::process::Command, expected: &[u8]) -> bool {
+    use tokio::io::AsyncReadExt;
+
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut child = command
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing probe output"))?;
+        let mut output = Vec::with_capacity(expected.len() + 1);
+        stdout
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut output)
+            .await?;
+        if output != expected {
+            return Ok::<_, std::io::Error>(false);
+        }
+        Ok(child.wait().await?.success())
+    })
+    .await;
+    matches!(result, Ok(Ok(true)))
+}
+
+fn open_file(path: &Path) -> Result<File, ResourceError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| ResourceError::Inventory)?;
+    let metadata = file.metadata().map_err(|_| ResourceError::Inventory)?;
+    if !metadata.is_file() || !safe_mode(&metadata) {
+        return Err(ResourceError::Inventory);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(ResourceError::Inventory);
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn safe_mode(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o6022 == 0
+}
+
+#[cfg(not(unix))]
+fn safe_mode(_: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn executable(file: &File) -> Result<bool, ResourceError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file
+        .metadata()
+        .map_err(|_| ResourceError::Inventory)?
+        .permissions()
+        .mode();
+    Ok(mode & 0o111 == 0o111)
+}
+
+#[cfg(not(unix))]
+fn executable(_: &File) -> Result<bool, ResourceError> {
+    Ok(false)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    version: String,
+    files: Digests,
+}
+
+struct Digests(BTreeMap<String, String>);
+
+impl<'de> Deserialize<'de> for Digests {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DigestMap;
+        impl<'de> Visitor<'de> for DigestMap {
+            type Value = Digests;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of backend file names to SHA-256 digests")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Digests, A::Error> {
+                let mut files = BTreeMap::new();
+                while let Some((name, digest)) = entries.next_entry()? {
+                    if files.insert(name, digest).is_some() {
+                        return Err(serde::de::Error::custom("duplicate backend file"));
+                    }
+                }
+                Ok(Digests(files))
+            }
+        }
+        deserializer.deserialize_map(DigestMap)
+    }
+}
+
+fn valid_version(version: &str) -> bool {
+    fn number(value: &str) -> bool {
+        !value.is_empty()
+            && (value.len() == 1 || !value.starts_with('0'))
+            && value.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn identifiers(value: &str, prerelease: bool) -> bool {
+        value.split('.').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!prerelease || part.bytes().any(|b| !b.is_ascii_digit()) || number(part))
+        })
+    }
+    if version.len() > 128 {
+        return false;
+    }
+    let (without_build, build) = version
+        .split_once('+')
+        .map_or((version, None), |(core, build)| (core, Some(build)));
+    let (core, prerelease) = without_build
+        .split_once('-')
+        .map_or((without_build, None), |(core, prerelease)| {
+            (core, Some(prerelease))
+        });
+    core.split('.').count() == 3
+        && core.split('.').all(number)
+        && build.is_none_or(|value| identifiers(value, false))
+        && prerelease.is_none_or(|value| identifiers(value, true))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut nonce = [0u8; 16];
+            SystemRandom::new().fill(&mut nonce).unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-desktop-bundle-test-{:032x}",
+                u128::from_ne_bytes(nonce)
+            ));
+            fs::create_dir(&root).unwrap();
+            let fixture = Self(root);
+            let resources = fixture.resources();
+            fs::create_dir_all(resources.join("backend/helpers")).unwrap();
+            fs::write(resources.join(EXECUTABLE), b"abc").unwrap();
+            fs::set_permissions(
+                resources.join(EXECUTABLE),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            fs::write(resources.join("backend/helpers/sealed"), b"").unwrap();
+            fixture
+        }
+
+        fn resources(&self) -> PathBuf {
+            self.0.join("Desktop.app/Contents/Resources")
+        }
+
+        fn inventory(&self) -> Result<VerifiedRuntime, ResourceError> {
+            Bundle::new(self.0.join("Desktop.app"), "0.14.0").verify_inventory()
+        }
+
+        fn manifest(&self, data: &str) {
+            fs::write(self.resources().join(MANIFEST), data).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const RUNTIME_HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const HELPER_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn manifest(version: &str) -> String {
+        format!(
+            r#"{{"version":"{version}","files":{{"backend/ycoding-runtime":"{RUNTIME_HASH}","backend/helpers/sealed":"{HELPER_HASH}"}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn bundled_runtime_stdio_readiness_and_eof_retirement() {
+        use crate::backend::{Backend, NativeBackend, Spawned};
+        use crate::client::Endpoint;
+
+        let fixture = Fixture::new();
+        let executable = fixture.resources().join(EXECUTABLE);
+        let script = br#"#!/bin/sh
+set -eu
+[ "$#" -eq 6 ]
+[ "$1" = serve ] && [ "$2" = --stdio ] && [ "$3" = --hostname ] &&
+    [ "$4" = 127.0.0.1 ] && [ "$5" = --port ] && [ "$6" = 0 ] || exit 1
+printf '%s\n' '{"url":"http://127.0.0.1:43210"}'
+input=
+if IFS= read -r input || [ -n "$input" ]; then
+    exit 1
+fi
+blocks=256
+while [ "$blocks" -gt 0 ]; do
+    printf '%04096d\n' 0
+    blocks=$((blocks - 1))
+done
+printf '%s\n' "$$" > "$0.eof"
+"#;
+        fs::write(&executable, script).unwrap();
+        let digest: String = ring::digest::digest(&SHA256, script)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fixture.manifest(&manifest("0.14.0").replace(RUNTIME_HASH, &digest));
+
+        let bundle = Bundle::new(fixture.0.join("Desktop.app"), "0.14.0");
+        let runtime = bundle.verify_inventory().unwrap();
+        let Spawned {
+            mut process,
+            readiness,
+        } = NativeBackend::new(bundle).spawn(&runtime).unwrap();
+        let endpoint = tokio::time::timeout(Duration::from_secs(5), readiness)
+            .await
+            .expect("synthetic child did not report readiness")
+            .unwrap();
+        let Endpoint::Private {
+            origin,
+            pid,
+            version,
+            ..
+        } = endpoint
+        else {
+            panic!("expected a private endpoint");
+        };
+        assert_eq!(origin.as_str(), "http://127.0.0.1:43210/");
+        assert_eq!(pid, process.id());
+        assert_eq!(version, "0.14.0");
+        let eof_marker = executable.with_extension("eof");
+        assert!(!eof_marker.exists());
+        assert!(!process.is_lost());
+
+        tokio::time::timeout(Duration::from_secs(10), process.retire())
+            .await
+            .expect("synthetic child did not retire")
+            .unwrap();
+        assert_eq!(fs::read_to_string(eof_marker).unwrap(), format!("{pid}\n"));
+        assert!(process.is_lost());
+        let root = fixture.0.clone();
+        drop(fixture);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn lifecycle_bundle_binds_exact_manifest_inventory_and_version() {
+        let fixture = Fixture::new();
+        fixture.manifest(&manifest("0.14.0"));
+        let valid = fixture.inventory().unwrap();
+        assert_eq!(valid.executable(), fixture.resources().join(EXECUTABLE));
+        assert_eq!(valid.version(), "0.14.0");
+        fixture.manifest(&manifest("0.14.1"));
+        assert_eq!(fixture.inventory().err(), Some(ResourceError::Version));
+        fixture.manifest(&manifest("00.14.0"));
+        assert_eq!(fixture.inventory().err(), Some(ResourceError::Manifest));
+        fixture.manifest(
+            &manifest("0.14.0").replace("backend/helpers/sealed", "backend/../elsewhere"),
+        );
+        assert_eq!(fixture.inventory().err(), Some(ResourceError::Manifest));
+        fixture.manifest(
+            &manifest("0.14.0").replace("backend/helpers/sealed", "backend/ycoding-runtime"),
+        );
+        assert_eq!(fixture.inventory().err(), Some(ResourceError::Manifest));
+        fixture.manifest(&manifest("0.14.0").replace("backend/ycoding-runtime", "ycoding-runtime"));
+        assert_eq!(fixture.inventory().err(), Some(ResourceError::Manifest));
+    }
+
+    #[test]
+    fn lifecycle_bundle_refuses_missing_extra_changed_non_regular_or_unsafe_entries() {
+        for violation in [
+            "missing",
+            "extra-file",
+            "extra-dir",
+            "changed",
+            "symlink",
+            "permissions",
+            "non-executable",
+        ] {
+            let fixture = Fixture::new();
+            fixture.manifest(&manifest("0.14.0"));
+            let resources = fixture.resources();
+            let helper = resources.join("backend/helpers/sealed");
+            match violation {
+                "missing" => fs::remove_file(helper).unwrap(),
+                "extra-file" => fs::write(resources.join("backend/unlisted"), b"").unwrap(),
+                "extra-dir" => fs::create_dir(resources.join("backend/unlisted")).unwrap(),
+                "changed" => fs::write(helper, b"different").unwrap(),
+                "symlink" => {
+                    fs::remove_file(&helper).unwrap();
+                    symlink(resources.join(EXECUTABLE), helper).unwrap();
+                }
+                "permissions" => {
+                    fs::set_permissions(helper, fs::Permissions::from_mode(0o666)).unwrap()
+                }
+                "non-executable" => fs::set_permissions(
+                    resources.join(EXECUTABLE),
+                    fs::Permissions::from_mode(0o644),
+                )
+                .unwrap(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                fixture.inventory().err(),
+                Some(ResourceError::Inventory),
+                "{violation}"
+            );
+        }
+    }
+}

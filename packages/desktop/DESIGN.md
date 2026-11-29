@@ -781,6 +781,21 @@ Use the owned 24-unit SVG family at 14px in dense chips, 16px in rows and action
 | Settings, dialogs, keyboard and diff | `src/renderer.tsx`, `src/keyboard-settings.tsx`, `src/responsive-layer.tsx` and `src/diff-view.css`: stable focus, genuine errors, bounded scroll, real activation and confirmations. |
 | Window, host menus and connection | `src/bun/index.ts`, `src/window-bounds.ts`, `src/backend-controller.ts`: macOS window and runtime contracts, separate from renderer presentation. |
 
+## Native AppKit surface
+
+The Rust desktop window uses the Field Notes content planes with a system title bar and traffic lights. Keep the 80-point activity rail, Session list and centered 1024-point reading and composer track inside the 1000×600-point content floor. The system draws the bezel, menu, editing behavior and focus indicator for native buttons, pop-up selectors and text inputs. Content labels use Geist when available and the system UI face otherwise. The native workspace does not animate asynchronous updates.
+
+| Surface | Native treatment |
+| --- | --- |
+| Activity rail and Session list | Keep named destinations and a current marker on the chrome plane. Search and paging remain Session reads; row activation selects the reported Session ID. |
+| Chat and composer | Keep the transcript and composer on the same canvas track. Transcript text remains selectable. Keep one fixed 44-point composer input with a single Send, Retry send or Stop slot. Enter sends only an editable draft; Shift+Enter inserts a line break. Preserve draft text and client IDs until matching admission is confirmed. |
+| Workspace views | Team, Projects, Workspaces, Usage, Files and Requests show only reported data. Loading, unavailable, failed and successfully empty reads have distinct labels. |
+| Folder and model selection | Open the single-directory Finder panel on the main thread. Cancel leaves placement unchanged; a chosen folder becomes available for placement only after registration and the inventory read. Models show the returned catalog for the selected Session or new-chat workspace. An existing Session switches only to an explicitly chosen model, profile and variant. A running Session must stop first. |
+| Connection settings | Use named own and shared modes. Show the endpoint field only in shared mode; blank means managed local. Connection changes are explicit. Put progress and actionable errors in the owning view and announce changes without moving focus. Retain the composer across connection changes. |
+| Pending requests | Show the request kind and owning Session. Controls send the selected typed decision for that exact request; changing focus, selecting an option and refreshing never answer it. Live guardrail recovery has separate Cancel and Retry controls. Retry re-presents the review and does not approve it. Keep redaction in display values separate from exact answer keys and values. |
+
+Native layout, AppKit keyboard and VoiceOver behavior require a real-window check. `rust/crates/desktop/tests/ui_state.rs` covers the offline view and intent boundary; compile/link does not replace the real-window check. The DOM-specific rules above govern the browser-rendered surface.
+
 ## Content
 
 User intent, assistant prose and real results lead the conversation. Group consecutive tool and thought activity only within one actor/model and never across prose or a user prompt. Copy preserves source text; controlled output stays in bounded scrollports. Show connection errors, pending requests and review history from their owners, not speculative results or substitute actions.
