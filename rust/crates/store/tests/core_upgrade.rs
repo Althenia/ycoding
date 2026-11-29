@@ -930,6 +930,126 @@ fn three_starts_preserve_the_first_pruning_backup_and_marker() {
     assert_eq!(std::fs::read(marker).unwrap(), completion);
 }
 
+#[cfg(unix)]
+#[test]
+fn startup_reclaims_abandoned_recovery_stage_and_keeps_committed_rows() {
+    use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+    use std::time::{Duration, SystemTime};
+
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+    seed(&store);
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+    let rows_before = dump(&path);
+    let backup = backup::path(&path);
+    let marker = backup::marker(&path);
+    let backup_before = fs::read(&backup).unwrap();
+    let marker_before = fs::read(&marker).unwrap();
+
+    let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+    let stage = |name: &str, marker: bool, bytes: &[u8]| {
+        let stage = directory.0.join(name);
+        DirBuilder::new().mode(0o700).create(&stage).unwrap();
+        let put = |name, bytes| {
+            let file = stage.join(name);
+            fs::write(&file, bytes).unwrap();
+            fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+            File::open(&file).unwrap().set_modified(old).unwrap();
+            file
+        };
+        if marker {
+            put(".owned", b"ycoding-redb-recovery\x01".as_slice());
+        }
+        let file = put("recovered.redb", bytes);
+        File::open(&stage).unwrap().set_modified(old).unwrap();
+        file
+    };
+    let legacy = stage("ycoding.redb.tmp-101-3", false, b"unmarked legacy stage");
+    let foreign = stage("ycoding.redb.tmp-foreign-1", true, b"unowned lookalike");
+    let linked = stage("ycoding.redb.tmp-101-2", true, b"retained hard link");
+    fs::hard_link(&linked, directory.0.join("other-db")).unwrap();
+    let recovered = stage("ycoding.redb.tmp-101-4", true, &vec![0x71; 8 * 1024 * 1024]);
+    let before = fs::metadata(&recovered).unwrap();
+    let lease = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(directory.0.join("ycoding.redb.storage-recovery.lock"))
+        .unwrap();
+    lease.lock().unwrap();
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert_eq!(fs::metadata(&recovered).unwrap().len(), before.len());
+    assert!(
+        dump(&path) == rows_before,
+        "canonical rows changed while the recovery lease was held"
+    );
+    let writer = open(&path);
+    writer
+        .submit(|tx| {
+            resources::KvTable::insert(
+                tx,
+                &resources::Kv {
+                    key: s("during-recovery-lease"),
+                    value: Document::new(json("true")).unwrap(),
+                    time_created: 2,
+                    time_updated: 2,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    writer.shutdown().unwrap();
+    let expected = dump(&path);
+    symlink(
+        foreign.parent().unwrap(),
+        directory.0.join("ycoding.redb.tmp-101-1"),
+    )
+    .unwrap();
+    drop(lease);
+
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    let remaining = fs::metadata(&recovered).map_or(0, |meta| meta.len());
+    assert_eq!(
+        remaining,
+        0,
+        "startup retained {remaining} of {} staged bytes",
+        before.len()
+    );
+    assert!(!recovered.parent().unwrap().exists());
+    eprintln!(
+        "reclaimed_apparent={} reclaimed_allocated={}",
+        before.len(),
+        before.blocks() * 512
+    );
+    assert_eq!(fs::read(legacy).unwrap(), b"unmarked legacy stage");
+    assert_eq!(fs::read(foreign).unwrap(), b"unowned lookalike");
+    assert_eq!(fs::read(linked).unwrap(), b"retained hard link");
+    assert!(
+        fs::symlink_metadata(directory.0.join("ycoding.redb.tmp-101-1"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert!(
+        dump(&path) == expected,
+        "canonical rows changed after restart"
+    );
+    assert!(
+        fs::read(&backup).unwrap() == backup_before,
+        "pruning backup changed"
+    );
+    assert!(
+        fs::read(&marker).unwrap() == marker_before,
+        "pruning marker changed"
+    );
+}
+
 #[test]
 fn an_unclean_store_recovers_committed_rows_at_startup() {
     let directory = Directory::new();
@@ -1026,6 +1146,9 @@ fn an_unclean_store_is_not_replaced_if_its_sealed_backup_fails_validation() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|file| file != &lock)
+        .filter(|file| {
+            !cfg!(unix) || file.file_name().unwrap() != "ycoding.redb.storage-recovery.lock"
+        })
         .collect::<BTreeSet<_>>();
     assert_eq!(remaining, files.into_iter().collect());
 }

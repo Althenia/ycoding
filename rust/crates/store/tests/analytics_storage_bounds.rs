@@ -96,6 +96,133 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn decimal_ingress_preserves_exact_values_nulls_and_key_identity() {
+    use std::sync::atomic::AtomicBool;
+    use ycoding_store::Decimal;
+
+    static DUPLICATE: AtomicBool = AtomicBool::new(false);
+    static DECIMALS: &[Source] = &[Source {
+        name: "bounded_decimals",
+        version: 1,
+        columns: &[Column {
+            name: "amount",
+            kind: ColumnType::Decimal,
+        }],
+        allowed: |_, _| Ok(true),
+        load: |snapshot, id| Ok(snapshot.get::<Facts>(id)?.map(decimal_row)),
+        page: |snapshot, after, limit| {
+            let mut rows = snapshot
+                .scan::<Facts>(
+                    after.map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    limit,
+                )?
+                .into_iter()
+                .map(decimal_row)
+                .collect::<Vec<_>>();
+            if DUPLICATE.load(Ordering::Relaxed) && rows.len() > 1 {
+                rows[1].identity = rows[0].identity.clone();
+            }
+            Ok(rows)
+        },
+    }];
+    fn decimal_row(fact: (u64, i64)) -> SourceRow {
+        let mut row = row(fact);
+        row.values[0] = match fact.1 {
+            i64::MIN => Value::Null,
+            value => Value::Blob(Decimal::from_i64(value).to_bytes().unwrap()),
+        };
+        row
+    }
+
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Fixture::new();
+    let derived = root.0.join("derived");
+    let store = Store::disposable(Options::core(), CATALOG, Metadata::new([53; 16], 1)).unwrap();
+    let engine = Engine::start(store.client(), &derived, DECIMALS).unwrap();
+    store
+        .submit(|tx| {
+            tx.put::<Facts>(&(1, 0))?;
+            tx.put::<Facts>(&(2, i64::MIN))?;
+            tx.put::<Facts>(&(3, -9_007_199_254_740_993))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    engine.rebuild().unwrap();
+    let mirror = "SELECT typeof(amount), amount FROM bounded_decimals ORDER BY source_id";
+    let staged = "SELECT typeof(amount), amount FROM report_bounded_decimals ORDER BY source_id";
+    let query = |sql| {
+        vec![Query {
+            sql,
+            parameters: vec![],
+            max_rows: 3,
+        }]
+    };
+    let expected = |first| {
+        vec![
+            vec![Some(first), None, Some(-9_007_199_254_740_993)]
+                .into_iter()
+                .map(|amount| {
+                    vec![
+                        Value::Text("ycoding_decimal".into()),
+                        amount.map_or(Value::Null, |value| {
+                            Value::Blob(Decimal::from_i64(value).to_bytes().unwrap())
+                        }),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        ]
+    };
+    assert_eq!(engine.report(query(mirror)).unwrap(), expected(0));
+    DUPLICATE.store(true, Ordering::Relaxed);
+    let failed = engine.report_snapshot(
+        store.snapshot().unwrap(),
+        &["bounded_decimals"],
+        query(staged),
+    );
+    DUPLICATE.store(false, Ordering::Relaxed);
+    assert!(matches!(failed, Err(analytics::Error::Configuration)));
+    assert_eq!(
+        engine
+            .report_snapshot(
+                store.snapshot().unwrap(),
+                &["bounded_decimals"],
+                query(staged),
+            )
+            .unwrap(),
+        expected(0)
+    );
+    store
+        .submit(|tx| {
+            tx.put::<Facts>(&(1, 9_007_199_254_740_993))?;
+            analytics::record(
+                tx,
+                analytics::Change {
+                    source: "bounded_decimals",
+                    identity: 1_u64.to_be_bytes().to_vec(),
+                    delete: false,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        engine.report(query(mirror)).unwrap(),
+        expected(9_007_199_254_740_993),
+    );
+    engine.shutdown().unwrap();
+    let engine = Engine::start(store.client(), &derived, DECIMALS).unwrap();
+    assert_eq!(
+        engine.report(query(mirror)).unwrap(),
+        expected(9_007_199_254_740_993),
+    );
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn an_over_budget_active_generation_fences_analytics_on_reopen() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let root = Fixture::new();
@@ -153,6 +280,62 @@ fn an_over_budget_active_generation_fences_analytics_on_reopen() {
             .get::<Facts>(&1_u64.to_be_bytes())
             .unwrap(),
         Some((1, 42))
+    );
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn maintenance_reclaims_spill_left_after_a_connection_closes() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Fixture::new();
+    let derived = root.0.join("derived");
+    let store = Store::disposable(Options::core(), CATALOG, Metadata::new([53; 16], 1)).unwrap();
+    store
+        .submit(|tx| tx.put::<Facts>(&(1, 42)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let engine = Engine::start(store.client(), &derived, SOURCES).unwrap();
+    engine.rebuild().unwrap();
+    let spill = derived.join("spill/mirror/duckdb_temp_block-12.block");
+    std::fs::create_dir_all(spill.parent().unwrap()).unwrap();
+    std::fs::write(&spill, vec![0x11; 1024 * 1024]).unwrap();
+    let before = std::fs::metadata(&spill).unwrap();
+    engine.maintain().unwrap();
+    assert_eq!(std::fs::metadata(&spill).unwrap().len(), before.len());
+
+    let unknown = derived.join("unknown-file");
+    std::fs::write(&unknown, b"unowned").unwrap();
+    assert!(matches!(
+        engine.maintain(),
+        Err(analytics::Error::Configuration)
+    ));
+    assert_eq!(std::fs::read(&unknown).unwrap(), b"unowned");
+    std::fs::remove_file(&unknown).unwrap();
+
+    engine.maintain().unwrap();
+    let remaining = std::fs::metadata(&spill).map_or(0, |meta| meta.len());
+    assert_eq!(remaining, 0, "maintenance retained {remaining} spill bytes");
+    assert!(!spill.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        eprintln!(
+            "reclaimed_apparent={} reclaimed_allocated={}",
+            before.len(),
+            before.blocks() * 512
+        );
+    }
+    assert_eq!(
+        engine
+            .report(vec![Query {
+                sql: "SELECT amount FROM bounded_facts",
+                parameters: vec![],
+                max_rows: 1,
+            }])
+            .unwrap(),
+        vec![vec![vec![Value::BigInt(42)]]],
     );
     engine.shutdown().unwrap();
     store.shutdown().unwrap();

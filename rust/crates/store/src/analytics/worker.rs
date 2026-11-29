@@ -128,9 +128,18 @@ fn serve<T>(
         .and_then(|_| {
             DeadlineGuard::start(cancellation.clone(), deadline).and_then(|guard| {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if worker.lease.is_none() {
-                        let lease = lock_root(&worker.root)?;
+                    let lease = worker
+                        .lease
+                        .is_none()
+                        .then(|| lock_root(&worker.root))
+                        .transpose()?;
+                    if worker.connection.is_none()
+                        && worker.progress.is_none()
+                        && worker.staged.is_none()
+                    {
                         cleanup_spill(&worker.root)?;
+                    }
+                    if let Some(lease) = lease {
                         worker.lease = Some(lease);
                     }
                     work(worker)

@@ -45,11 +45,18 @@ pub(crate) fn catalog_upgrade_path(database: &Path, version: u64) -> PathBuf {
     suffix(database, &format!(".pre-upgrade-v{version}-backup"))
 }
 
+#[cfg(unix)]
+const RECOVERY_LEASE: &str = ".storage-recovery.lock";
+#[cfg(unix)]
+const RECOVERY_OWNER: &[u8] = b"ycoding-redb-recovery\x01";
+
 pub(crate) fn recover<T>(
     database: &Path,
     budget: &Budget,
     prepare: impl FnOnce(&Path) -> Result<T, Error>,
 ) -> Result<T, Error> {
+    #[cfg(unix)]
+    let _owner = budget.lock_file(RECOVERY_LEASE)?;
     if !std::fs::symlink_metadata(database)?.is_file() {
         return Err(Error::Rejected("recovery source is not a regular file"));
     }
@@ -70,7 +77,15 @@ pub(crate) fn recover<T>(
     }
     builder.create(&directory)?;
     let staged = directory.join("recovered.redb");
+    #[cfg(unix)]
+    let marker = directory.join(".owned");
     let result = (|| -> Result<T, Error> {
+        #[cfg(unix)]
+        {
+            write_marker(budget, open_private(&marker)?, RECOVERY_OWNER)?;
+            sync_parent(&marker)?;
+            sync_parent(&directory)?;
+        }
         let bytes = source.metadata()?.len();
         budget.with_growth(bytes, || stage_recovery(&mut source, &staged, bytes))?;
         let outcome = prepare(&staged)?;
@@ -83,13 +98,162 @@ pub(crate) fn recover<T>(
         })?;
         Ok(outcome)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(staged);
+    let stage_empty = result.is_ok()
+        || match std::fs::remove_file(staged) {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+    if stage_empty {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(marker);
+        let _ = std::fs::remove_dir(directory);
     }
-    let _ = std::fs::remove_dir(directory);
     let outcome = result?;
     sync_parent(database)?;
     Ok(outcome)
+}
+
+#[cfg(unix)]
+pub(crate) fn reclaim_recovery_stages(database: &Path, budget: &Budget) -> Result<(), Error> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+
+    let parent = fs::canonicalize(
+        database
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    let name = database
+        .file_name()
+        .ok_or(Error::Rejected("database filename missing"))?;
+    let database = parent.join(name);
+    let original = fs::symlink_metadata(&database)?;
+    let directory = fs::symlink_metadata(&parent)?;
+    if !original.is_file()
+        || !directory.is_dir()
+        || directory.uid() != original.uid()
+        || directory.mode() & 0o022 != 0
+    {
+        return Ok(());
+    }
+    let mut prefix = name.as_encoded_bytes().to_vec();
+    prefix.extend(b".tmp-");
+    let owned_name = |name: &std::ffi::OsStr| {
+        let Some((pid, counter)) = name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_slice())
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .and_then(|name| name.split_once('-'))
+        else {
+            return false;
+        };
+        pid.parse::<u32>()
+            .is_ok_and(|n| n > 0 && n.to_string() == pid)
+            && counter
+                .parse::<u64>()
+                .is_ok_and(|n| n.to_string() == counter)
+    };
+    let cutoff = SystemTime::now() - Duration::from_secs(7 * 86_400);
+    let eligible = |meta: &fs::Metadata| {
+        meta.uid() == original.uid()
+            && meta.mode() & 0o077 == 0
+            && meta.modified().is_ok_and(|time| time < cutoff)
+    };
+    let same = |a: &fs::Metadata, b: &fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+    let mut entries = fs::read_dir(&parent)?;
+    let mut lease = None;
+    let mut removed = 0;
+    for entry in &mut entries {
+        let entry = entry?;
+        if !owned_name(&entry.file_name()) {
+            continue;
+        }
+        let stage = entry.path();
+        let meta = match fs::symlink_metadata(&stage) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !meta.is_dir() || !eligible(&meta) {
+            continue;
+        }
+        if lease.is_none() {
+            let Some(owner) = budget.try_lock_file(RECOVERY_LEASE)? else {
+                return Ok(());
+            };
+            let source = OpenOptions::new().read(true).write(true).open(&database)?;
+            if !same(&original, &source.metadata()?) {
+                return Ok(());
+            }
+            let locked = FileBackend::new(source)?;
+            if !locked
+                .try_lock_range(Bound::Unbounded, Bound::Unbounded)
+                .map_err(DatabaseError::from)?
+            {
+                return Ok(());
+            }
+            lease = Some((owner, locked));
+        }
+        let unlinked = budget.publish(|| {
+            let current = fs::symlink_metadata(&stage)?;
+            if !same(&original, &fs::symlink_metadata(&database)?)
+                || !same(&directory, &fs::symlink_metadata(&parent)?)
+                || !same(&meta, &current)
+                || !current.is_dir()
+                || !eligible(&current)
+            {
+                return Ok(false);
+            }
+            let mut has_marker = false;
+            let mut recovered = None;
+            for member in fs::read_dir(&stage)? {
+                let member = member?;
+                let file = fs::symlink_metadata(member.path())?;
+                if !file.is_file() || file.nlink() != 1 || !eligible(&file) {
+                    return Ok(false);
+                }
+                match member.file_name().to_str() {
+                    Some(".owned") if file.len() == RECOVERY_OWNER.len() as u64 => {
+                        has_marker = true
+                    }
+                    Some("recovered.redb") => recovered = Some(member.path()),
+                    _ => return Ok(false),
+                }
+            }
+            let marker = stage.join(".owned");
+            if !has_marker {
+                return Ok(false);
+            }
+            let mut bytes = [0_u8; RECOVERY_OWNER.len()];
+            File::open(&marker)?.read_exact(&mut bytes)?;
+            if bytes.as_slice() != RECOVERY_OWNER {
+                return Ok(false);
+            }
+            if let Some(recovered) = recovered {
+                fs::remove_file(recovered)?;
+            }
+            fs::remove_file(marker)?;
+            fs::remove_dir(&stage)?;
+            Ok(true)
+        });
+        match unlinked {
+            Ok(true) => {
+                removed += 1;
+                if removed == 64 {
+                    break;
+                }
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if removed > 0 {
+        sync_parent(&database)?;
+    }
+    Ok(())
 }
 
 fn stage_recovery(source: &mut File, staged: &Path, bytes: u64) -> io::Result<()> {

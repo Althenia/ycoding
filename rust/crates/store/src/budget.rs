@@ -112,6 +112,24 @@ impl Budget {
     }
 
     pub(crate) fn lock_file(&self, suffix: &str) -> io::Result<File> {
+        self.acquire(suffix, File::lock)?
+            .ok_or_else(|| io::ErrorKind::WouldBlock.into())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn try_lock_file(&self, suffix: &str) -> io::Result<Option<File>> {
+        self.acquire(suffix, |file| match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        })
+    }
+
+    fn acquire(
+        &self,
+        suffix: &str,
+        lock: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<Option<File>> {
         let mut name = self.root.as_os_str().to_owned();
         name.push(suffix);
         let path = PathBuf::from(name);
@@ -122,23 +140,33 @@ impl Budget {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = match opts.clone().create_new(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::symlink_metadata(&path)?.is_file() {
-                    return Err(io::ErrorKind::InvalidData.into());
+        let file = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => opts.open(&path)?,
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match opts.clone().create_new(true).open(&path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        if !fs::symlink_metadata(&path)?.is_file() {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        opts.open(&path)?
+                    }
+                    Err(error) => return Err(error),
                 }
-                opts.open(&path)?
             }
             Err(error) => return Err(error),
         };
         check_identity(&path, &file)?;
-        file.lock()?;
-        check_identity(&path, &file)?;
-        if file.metadata()?.len() != 0 {
+        match lock(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        if check_identity(&path, &file)?.len() != 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(file)
+        Ok(Some(file))
     }
 
     fn check_growth(&self, additional: u64) -> io::Result<()> {
@@ -252,14 +280,14 @@ fn is_stage(path: &Path, root: &Path) -> bool {
         })
 }
 
-fn check_identity(path: &Path, file: &File) -> io::Result<()> {
+fn check_identity(path: &Path, file: &File) -> io::Result<Metadata> {
     let path_metadata = fs::symlink_metadata(path)?;
     let file_metadata = file.metadata()?;
     if path_metadata.is_file()
         && file_metadata.is_file()
         && identity(path, None, &path_metadata)? == identity(path, Some(file), &file_metadata)?
     {
-        Ok(())
+        Ok(file_metadata)
     } else {
         Err(io::ErrorKind::InvalidData.into())
     }
@@ -343,8 +371,7 @@ impl Backend {
 
     fn change(&self, end: u64, operation: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let _lock = self.budget.lock()?;
-        check_identity(&self.path, &self.file)?;
-        let current = self.file.metadata()?.len();
+        let current = check_identity(&self.path, &self.file)?.len();
         if end > current {
             self.budget.check_growth(end - current)?;
         }
