@@ -114,7 +114,7 @@ test("composer routes every built-in command and alias before backend commands",
     const name = command.name === "themes" ? "theme" : command.name
     for (const alias of [command.name, ...command.aliases ?? []]) expect(composerSlash(`/${alias}`, [alias])).toEqual({ kind: "local", name, args: "" })
   }
-  for (const [input, name, args] of [["/rename Synthetic title", "rename", "Synthetic title"], ["/daybreak red", "daybreak", "red"], ["/find needle", "find", "needle"], ["/autonomous manual", "autonomous", "manual"], ["/theme onedark-pro", "theme", "onedark-pro"]] as const) expect(composerSlash(input, [])).toEqual({ kind: "local", name, args })
+  for (const [input, name, args] of [["/rename Synthetic title", "rename", "Synthetic title"], ["/daybreak red", "daybreak", "red"], ["/find needle", "find", "needle"], ["/theme onedark-pro", "theme", "onedark-pro"]] as const) expect(composerSlash(input, [])).toEqual({ kind: "local", name, args })
   expect(composerSlash("/build target", ["build"])).toEqual({ kind: "backend", name: "build", args: "target" })
   expect(composerSlash("/not-installed", [])).toEqual({ kind: "prompt" })
   expect(composerSlash("ordinary text", [])).toEqual({ kind: "prompt" })
@@ -319,11 +319,15 @@ test("prompt preflight and dispatch failures or connection changes block replay"
 
 test("autonomy labels distinguish independent defer, uniform, mixed and active goals", async () => {
   const { autonomyLabels } = await import("../src/renderer")
-  expect(autonomyLabels(undefined)).toEqual({ goal: "Goal · Unknown", autonomy: "Autonomy · Unknown" })
-  const view = { effective: { permissions: "auto", guardrails: "auto", answers: "auto", deferred: false }, goal: null } as const
-  expect(autonomyLabels(view)).toEqual({ goal: "Goal · Off", autonomy: "Autonomy · Auto · Defer off" })
-  expect(autonomyLabels({ ...view, goal: { text: "Example", status: "active" }, effective: { ...view.effective, deferred: true } })).toEqual({ goal: "Goal · Active", autonomy: "Autonomy · Auto · Defer on" })
-  expect(autonomyLabels({ ...view, effective: { ...view.effective, answers: "manual" } })).toEqual({ goal: "Goal · Off", autonomy: "Autonomy · Mixed · Defer off" })
+  expect(autonomyLabels(undefined)).toMatchObject({ goal: "Goal · Unknown", autonomy: "Unknown" })
+  const view = { effective: { permissions: "auto", guardrails: "auto", answers: "auto", deferred: false } }
+  expect(autonomyLabels(view)).toMatchObject({ goal: "Goal · Off", autonomy: "Auto" })
+  const deferred = autonomyLabels({ ...view, goal: { text: "Example", status: "active" }, effective: { ...view.effective, deferred: true } })
+  expect(deferred).toMatchObject({ goal: "Goal · Active", autonomy: "Auto" })
+  expect(deferred.detail).toContain("Defer on")
+  const mixed = autonomyLabels({ ...view, effective: { ...view.effective, answers: "manual" } })
+  expect(mixed.autonomy).toBe("Mixed")
+  expect(mixed.detail).toContain("Permissions auto, guardrails auto, answers manual")
 })
 
 test("YOLO consent names its risks and cancellation sends no autonomy update", async () => {
@@ -1365,7 +1369,7 @@ test("the Edited files card belongs to the turn that captured the edit, never to
 
 test("composer handles clipboard files, WKWebView paste fallback, copy and export clipboard fallback and standard edit shortcuts", async () => {
   const [source, transfer] = await Promise.all([read("src/renderer.tsx"), read("src/composer-files.ts")])
-  const imported = /import \{([^}]*)\} from "\.\/form-rules"/.exec(source)?.[1] ?? ""
+  const imported = [...source.matchAll(/import \{([^}]*)\} from "\.\/form-rules"/g)].map((match) => match[1]).join(" ")
   for (const name of ["insertTextAtSelection", "isEditableKeyboardTarget", "isStandardEditShortcut"]) {
     expect(imported).toMatch(new RegExp(`\\b${name}\\b`))
   }
@@ -1390,7 +1394,7 @@ test("composer handles clipboard files, WKWebView paste fallback, copy and expor
   expect(source).toContain("preventDefault()")
   expect(source.match(/navigator\.clipboard/g)?.length).toBe(2)
   expect(source).toMatch(/api\.writeClipboard\(\{\s*text\b/)
-  const copyExport = source.slice(source.indexOf('case "copy"'), source.indexOf('case "autonomous"'))
+  const copyExport = source.slice(source.indexOf('case "copy"'), source.indexOf('case "always-ask"'))
   expect(copyExport).not.toContain("navigator.clipboard.writeText")
 })
 

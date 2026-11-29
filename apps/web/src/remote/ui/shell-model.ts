@@ -1,5 +1,5 @@
 import { contextWindowDisplay, dotSteerDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
-import { autonomySummary } from "../autonomy"
+import { approvalModeWord } from "../autonomy"
 import type { SessionInfoView } from "../store"
 import type { RemoteTransportStatus } from "../transport"
 import type { IconName } from "../../ui/icon"
@@ -151,7 +151,7 @@ export function sessionCompanionSummary(view: SessionView | undefined, sessionMo
   const goal = autonomy?.goal?.status === "active" ? autonomy.goal : undefined
   return {
     ...(context ? { contextLabel: `${context.usedPercent}% used`, contextTokens: context.tokens, contextUsed: context.usedTokens, contextCapacity: context.capacityTokens, contextFraction: context.fraction } : {}),
-    ...(autonomy ? { autonomyLabel: autonomySummary(autonomy.effective ?? autonomy).label } : {}),
+    ...(autonomy ? { autonomyLabel: `Approval: ${approvalModeWord(autonomy.effective ?? autonomy)}` } : {}),
     ...(goal ? { goalText: goal.text, goalIteration: goal.iteration } : {}),
   }
 }

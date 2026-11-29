@@ -143,7 +143,7 @@ export const foldLifecycleEvents = (events: readonly unknown[], state: Lifecycle
   events.reduce<LifecycleState>(foldLifecycleEvent, state)
 
 export const lifecycleVisible = (entry: LifecycleEntry) =>
-  entry.kind === "harness" ? entry.notable : entry.decision === "recover" || (entry.decision === "complete" && entry.basis !== "answered")
+  entry.kind !== "harness" && (entry.decision === "recover" || (entry.decision === "complete" && entry.basis !== "answered"))
 
 const endings: Readonly<Record<LifecycleBasis, string>> = {
   tool_results: "tool results",

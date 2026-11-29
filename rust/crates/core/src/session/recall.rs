@@ -21,6 +21,12 @@ impl Appended {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub input_limit: i64,
+    pub automatic_budget: usize,
+}
+
 pub struct Context {
     pub memory: Arc<memory::Service>,
     pub permissions: Permissions,
@@ -255,9 +261,13 @@ impl Context {
         agent: &LosslessString,
         history: &[session_message::Info],
         request: &mut llm::Request,
-        input_limit: i64,
-        automatic_budget: usize,
+        window: Window,
+        delivered: &[(String, String)],
     ) -> Appended {
+        let Window {
+            input_limit,
+            automatic_budget,
+        } = window;
         if !request
             .tools
             .iter()
@@ -307,8 +317,10 @@ impl Context {
         }
         let memory = self.memory.clone();
         let approved = state.clone();
+        let delivered = delivered.to_vec();
         let gathered =
-            tokio::task::spawn_blocking(move || gather(&memory, &approved, &query)).await;
+            tokio::task::spawn_blocking(move || gather(&memory, &approved, &query, &delivered))
+                .await;
         let Ok(Some((items, candidates))) = gathered else {
             return Appended::none();
         };
@@ -340,7 +352,12 @@ type Gathered = (
     Vec<(usize, ycoding_schema::recall::Item)>,
 );
 
-fn gather(memory: &memory::Service, state: &memory::State, query: &str) -> Option<Gathered> {
+fn gather(
+    memory: &memory::Service,
+    state: &memory::State,
+    query: &str,
+    delivered: &[(String, String)],
+) -> Option<Gathered> {
     let origin = &state.repository.as_ref()?.id;
     let result = memory
         .search_at(
@@ -386,6 +403,15 @@ fn gather(memory: &memory::Service, state: &memory::State, query: &str) -> Optio
             hits.push((
                 String::new(),
                 super::activation::refused(item, ycoding_schema::recall::Rejection::Stale),
+            ));
+            continue;
+        }
+        if delivered.iter().any(|(id, revision)| {
+            *id == hit.summary.id && item.source.revision.as_str() == Some(revision.as_str())
+        }) {
+            hits.push((
+                String::new(),
+                super::activation::refused(item, ycoding_schema::recall::Rejection::Duplicate),
             ));
             continue;
         }

@@ -1,11 +1,7 @@
 use std::{sync::Arc, time::Duration};
 use ycoding_core::{
     coordination::{OwnerInput, Service},
-    event_feed::Feed,
-    resources::{
-        agent, catalog::Catalog, config, domain_state::DomainState, mcp, reference, skill,
-        tool_output_store,
-    },
+    resources::{agent, catalog::Catalog},
     session::{
         generate,
         instruction_assembly::{self, Context},
@@ -21,59 +17,15 @@ use ycoding_schema::{
     permission::{Effect, Rule},
     session,
 };
-use ycoding_store::{
-    Metadata, Options as StoreOptions, Store,
-    native::{self, DatabaseKind},
-    project as project_tables, session as tables,
-};
-
-fn row(id: &str, parent: Option<&str>) -> tables::Session {
-    tables::Session {
-        id: id.into(),
-        project_id: "prj_visibility".into(),
-        workspace_id: None,
-        parent_id: parent.map(Into::into),
-        fork_session_id: None,
-        fork_message_id: None,
-        fork_seq: None,
-        directory: "/synthetic".into(),
-        path: None,
-        title: id.into(),
-        cost: 0.0,
-        tokens_input: 0,
-        tokens_output: 0,
-        tokens_reasoning: 0,
-        tokens_cache_read: 0,
-        tokens_cache_write: 0,
-        revert: None,
-        permission: None,
-        autonomy: None,
-        autonomy_revision: 0,
-        orchestration_revision: 0,
-        agent: None,
-        model: None,
-        profile_binding: None,
-        daybreak: None,
-        time_created: 1,
-        time_updated: 1,
-        time_archived: None,
-        time_active: None,
-        time_pinned: None,
-        time_suspended: None,
-        usage_pruned_through: None,
-        origin: None,
-        scope: "bound".into(),
-    }
-}
+mod prompt_support;
 
 struct World {
-    _store: Store,
+    prompts: prompt_support::PromptWorld,
     coordination: Service,
     registry: Arc<Registry>,
     context: Context,
     runtime: Arc<std::sync::OnceLock<ycoding_core::coordination::runtime::Runtime>>,
     _scope: ycoding_core::tools::registry::Registration,
-    _mcp: Arc<mcp::Service>,
 }
 
 fn id(value: &str) -> session::Id {
@@ -109,94 +61,10 @@ fn dummy(name: &str) -> (String, Arc<dyn Tool>) {
 }
 
 async fn world() -> World {
-    let directory = std::env::temp_dir().canonicalize().unwrap();
-    let store = Store::disposable(
-        StoreOptions::core(),
-        native::catalog(DatabaseKind::Core),
-        Metadata::new([47; 16], 1),
-    )
-    .unwrap();
-    store
-        .submit(move |tx| {
-            project_tables::ProjectTable::insert(
-                tx,
-                &project_tables::Project {
-                    id: "prj_visibility".into(),
-                    worktree: directory.to_str().unwrap().into(),
-                    vcs: None,
-                    name: None,
-                    icon_url: None,
-                    icon_url_override: None,
-                    icon_color: None,
-                    time_created: 1,
-                    time_updated: 1,
-                    time_initialized: None,
-                    sandboxes: vec![],
-                    commands: None,
-                },
-            )?;
-            for (session, parent) in [
-                ("ses_master", None),
-                ("ses_member", None),
-                ("ses_other", None),
-                ("ses_scout", Some("ses_master")),
-                ("ses_supervisor", Some("ses_master")),
-                ("ses_grandchild", Some("ses_member")),
-            ] {
-                tables::SessionTable::insert(tx, &row(session, parent))?;
-            }
-            Ok(())
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
-    let feed = Feed::attach(&store.client());
-    let coordination = Service::new(store.client(), feed);
-    let group = coordination
-        .create(c::CreateInput {
-            name: "Visibility".into(),
-            master_session_id: id("ses_master"),
-            member_session_ids: vec![id("ses_member")],
-        })
-        .await
-        .unwrap();
-    coordination
-        .set_owner(
-            &group.id,
-            OwnerInput {
-                session_id: id("ses_member"),
-                owner_session_id: Some(id("ses_supervisor")),
-                reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    let roots = config::Roots::development(&std::env::temp_dir().join(format!(
-        "project-visibility-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )))
-    .unwrap();
-    let configuration = Arc::new(
-        config::Configuration::load(config::LoadOptions {
-            directory: roots.home.clone(),
-            roots: roots.clone(),
-            project: false,
-            file: None,
-            content: Some("{}".into()),
-            env: Default::default(),
-        })
-        .unwrap(),
-    );
-    let registry = Arc::new(Registry::new(
-        Arc::new(tool_output_store::Store::new(&roots)),
-        Some(configuration.clone()),
-        Default::default(),
-        Arc::new(|a, b| a.cmp(b)),
-    ));
+    let prompts = prompt_support::world().await;
+    let context = prompts.context.clone();
+    let coordination = context.coordination.clone();
+    let registry = context.registry.clone();
     let runtime = Arc::default();
     let mut tools = vec![dummy("read"), dummy("subagent"), dummy("subagent_control")];
     tools.push((
@@ -214,34 +82,13 @@ async fn world() -> World {
             },
         )
         .unwrap();
-    let mcp = Arc::new(
-        mcp::Service::new(
-            &[],
-            "/project".into(),
-            "test".into(),
-            Default::default(),
-            Default::default(),
-        )
-        .unwrap(),
-    );
-    let context = Context {
-        configuration,
-        registry: registry.clone(),
-        skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
-            &std::env::temp_dir(),
-        ))),
-        mcp: Arc::downgrade(&mcp),
-        references: DomainState::new(reference::Service::from_infos(Vec::new())),
-        coordination: coordination.clone(),
-    };
     World {
-        _store: store,
+        prompts,
         coordination,
         registry,
         context,
         runtime,
         _scope: scope,
-        _mcp: mcp,
     }
 }
 
@@ -631,7 +478,7 @@ async fn project_create_preserves_each_model_in_direct_and_nested_placements() {
         .into_os_string()
         .into_string()
         .unwrap();
-    let sessions = store::Service::new(world._store.client());
+    let sessions = store::Service::new(world.prompts.store.client());
     let jobs = job::Jobs::new();
     let execution =
         execution::Execution::install(sessions.clone(), Arc::new(NoWake), jobs.clone(), None)
@@ -814,7 +661,7 @@ async fn rendered_system_prompts_require_explicit_steer_only_for_coordinators() 
             .await
             .unwrap();
         let observed = ycoding_core::instructions::read(&sources).await.unwrap();
-        let snapshot = world._store.client().snapshot().unwrap();
+        let snapshot = world.prompts.store.client().snapshot().unwrap();
         let initial = instruction_assembly::preview(&snapshot, &session_id, &sources, observed)
             .unwrap()
             .initial;
@@ -829,4 +676,30 @@ async fn rendered_system_prompts_require_explicit_steer_only_for_coordinators() 
             );
         }
     }
+}
+
+#[tokio::test]
+async fn project_executor_effective_prompt_can_delegate_only_within_its_assignment() {
+    let world = world().await;
+    let text = prompt_support::effective_prompt(&world.prompts, "ses_member", "god").await;
+    prompt_support::assert_swarm(&text);
+    assert!(text.contains("Project role: executor."));
+    assert!(text.contains("Manage only your own direct subagents when delegation is permitted."));
+    assert!(!text.contains("Project role: Master."));
+    assert!(!text.contains("Project role: supervisor."));
+    println!("<<<executor-member>>>\n{text}\n<<<end:executor-member>>>");
+}
+
+#[tokio::test]
+async fn master_subagent_effective_prompt_remains_read_only_and_cannot_delegate() {
+    let world = world().await;
+    let text = prompt_support::effective_prompt(&world.prompts, "ses_scout", "zeus").await;
+    prompt_support::assert_swarm(&text);
+    assert!(text.contains("Project role: Master's subagent. You make no Project changes"));
+    assert!(
+        text.contains("Do read-only research, review and evidence verification for your parent")
+    );
+    assert!(text.contains("Shipped subagent modes hold no subagent tool and cannot nest."));
+    assert!(!text.contains("Project role: supervisor."));
+    println!("<<<master-subagent>>>\n{text}\n<<<end:master-subagent>>>");
 }

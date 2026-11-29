@@ -146,7 +146,7 @@ beforeAll(async () => {
         if (typeof call.body.defer === "boolean") deferred = call.body.defer
         for (const key of ["permissions", "guardrails", "answers"] as const) if (typeof call.body[key] === "string") autonomyModes[key] = String(call.body[key])
       }
-      return { data: { mode: "normal", ...autonomyModes, goal: null, defer: deferred ? {} : null, effective: { ...autonomyModes, inherited: {}, deferred, guardrailsEnabled: true } } }
+      return { data: { mode: "normal", ...autonomyModes, ...(deferred ? { defer: {} } : {}), effective: { ...autonomyModes, inherited: {}, deferred, guardrailsEnabled: true } } }
     }
     if (call.route === "/api/keep-awake") return { data: { state: "off" } }
     if (call.route === "/api/permission/saved") return { data: [] }
@@ -317,7 +317,7 @@ async function confirm(page: Page, label = "Confirm") {
   await page.pressKey("Enter", "Enter", 13, "\r")
 }
 
-test("defer toggles independently and YOLO requires explicit risk consent", async () => {
+test("approval shortcuts keep defer independent and require explicit YOLO consent", async () => {
   pending = false
   const page = await open()
   const changes = () => owned!.calls.filter((call) => call.method === "PUT" && call.route.endsWith("/autonomy"))
@@ -331,32 +331,47 @@ test("defer toggles independently and YOLO requires explicit risk consent", asyn
     await confirm(page)
     await wait(page, `document.body.textContent.includes('Defer on')`)
     expect(changes().map((call) => call.body)).toEqual([{ defer: true }])
-    await submit("Synthetic ordinary message")
+    await submit("/autonomous manual")
     await wait(page, `(window.__desktopFixture.completed.prompt ?? 0) >= 1`)
+    expect(owned!.calls.find((call) => call.method === "POST" && call.route.endsWith("/prompt"))?.body).toMatchObject({ text: "/autonomous manual" })
+    expect(changes().map((call) => call.body)).toEqual([{ defer: true }])
     expect(deferred).toBe(true)
-    await submit("/autonomous yolo")
+    await submit("/yolo")
     await wait(page, `document.querySelector('.confirm[open]')?.textContent.includes('Accept these risks')`)
     expect(await page.evaluate(`document.querySelector('.confirm').textContent`)).toContain("hard policies and custom rules")
     expect(await page.evaluate(`document.querySelector('.confirm').textContent`)).toContain("full responsibility")
     await confirm(page, "Cancel")
     expect(changes()).toHaveLength(1)
     expect(autonomyModes).toEqual({ permissions: "manual", guardrails: "manual", answers: "manual" })
-    await submit("/autonomous yolo")
+    await submit("/yolo")
     await wait(page, `document.querySelector('.confirm[open]')?.textContent.includes('Accept these risks')`)
     await page.pressKey("Escape", "Escape", 27)
     await wait(page, `!document.querySelector('.confirm[open]')`)
     expect(changes()).toHaveLength(1)
     expect(autonomyModes).toEqual({ permissions: "manual", guardrails: "manual", answers: "manual" })
-    await submit("/autonomous yolo")
-    await confirm(page)
-    await wait(page, `document.querySelector('.composer-policy-chip')?.getAttribute('aria-label') === 'Autonomous YOLO · Defer on'`)
+    await submit("/yolo")
+    await confirm(page, "Accept risk & enable YOLO")
+    await wait(page, `document.querySelector('.composer-policy-chip')?.textContent.trim() === 'YOLO'`)
     expect(changes()).toHaveLength(2)
     expect(autonomyModes).toEqual({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })
+    await command(page, "Set approval mode to Auto")
+    await confirm(page)
+    await wait(page, `document.querySelector('.composer-policy-chip')?.textContent.trim() === 'Auto'`)
+    await submit("/always-ask")
+    await confirm(page)
+    await wait(page, `document.querySelector('.composer-policy-chip')?.textContent.trim() === 'Always Ask'`)
+    expect(deferred).toBe(true)
     await submit("/defer")
     await confirm(page)
     await wait(page, `document.body.textContent.includes('Defer off')`)
-    expect(changes().map((call) => call.body)).toEqual([{ defer: true }, { permissions: "yolo", guardrails: "yolo", answers: "yolo" }, { defer: false }])
-    expect(autonomyModes.answers).toBe("yolo")
+    expect(changes().map((call) => call.body)).toEqual([
+      { defer: true },
+      { permissions: "yolo", guardrails: "yolo", answers: "yolo" },
+      { permissions: "auto", guardrails: "auto", answers: "auto" },
+      { permissions: "manual", guardrails: "manual", answers: "manual" },
+      { defer: false },
+    ])
+    expect(owned!.calls.filter((call) => call.method === "POST" && call.route.endsWith("/prompt"))).toHaveLength(1)
     expect(await page.evaluate(`window.__desktopFixture.errors`)).toEqual([])
   } finally { await page.close() }
 }, 30_000)

@@ -12,7 +12,7 @@ import { RouteProvider } from "../src/context/route"
 import { ThemeProvider } from "../src/context/theme"
 import { Footer, FooterAutonomy, footerLayout } from "../src/routes/session/footer"
 import { DEFAULT_THEMES } from "../src/theme/builtins"
-import { readableForeground, readableTint } from "../src/theme/component"
+import { readableTint } from "../src/theme/component"
 import { resolveThemeFile } from "../src/theme/resolve"
 import type { ProjectContext } from "../src/util/coordination"
 import { autonomyView } from "./fixture/autonomy"
@@ -51,12 +51,6 @@ const delegated = () =>
     {},
     { permissions: "auto", guardrails: "yolo", deferred: true, inherited: { permissions: "ses_parent", answers: "ses_root" } },
   )
-
-const formats = {
-  permissions: [/Permissions Auto/, /P Auto/, /P Auto/, /P:A/],
-  guardrails: [/Guardrails YOLO/, /G YOLO/, /G YOLO/, /G:Y/],
-  answers: [/Answers Manual/, /A Manual/, /A Manual/, /A:M/],
-}
 
 function palette(mode: "dark" | "light") {
   return resolveThemeFile(DEFAULT_THEMES.ycoding, mode, "ycoding")
@@ -189,29 +183,15 @@ function chip(app: App, fill: RGBA) {
   return rowSpans(app).filter((span) => span.bg.toInts().join() === fill.toInts().join() && span.text.trim())
 }
 
-function rank(row: string) {
-  return Math.max(
-    ...Object.values(formats).map((patterns) => patterns.findIndex((pattern) => pattern.test(row))),
-  )
-}
-
 for (const mode of ["dark", "light"] as const) {
-  test(`footer chips contain complete category-mode pairs with explicit mode colors in ${mode}`, async () => {
+  test(`the footer shows one Mixed chip with readable warning ink in ${mode}`, async () => {
     const theme = palette(mode)
     const app = await renderFooter({ width: 200, mode, autonomy: delegated })
     try {
-      const spans = app.captureSpans().lines.flatMap((line) => line.spans)
-      for (const [fill, label] of [
-        [theme.background.action.destructive.default, "Permissions Auto"],
-        [theme.text.feedback.warning.default, "Guardrails YOLO"],
-        [theme.text.feedback.success.default, "Answers Manual"],
-      ] as const) {
-        expect(spans.filter((span) => span.text.trim() && span.bg.toInts().join() === fill.toInts().join()).map((span) => span.text.trim())).toEqual([label])
-      }
-      for (const span of spans.filter((span) => /Permissions Auto|Guardrails YOLO|Answers Manual|deferred/.test(span.text))) {
-        expect(span.text.startsWith(" ")).toBe(true)
-        expect(span.text.endsWith(" ")).toBe(true)
-      }
+      const mixed = chip(app, theme.text.feedback.warning.default)
+      expect(mixed.map((span) => span.text)).toEqual([" Approval: Mixed "])
+      expect(footerRow(app)).not.toMatch(/Permissions|Guardrails|Answers/)
+      expectReadableChrome(app, mode)
     } finally {
       app.renderer.destroy()
     }
@@ -219,21 +199,19 @@ for (const mode of ["dark", "light"] as const) {
 
   test(`Project footer stays one fitted row with authority, sleep, shells and palette at every width in ${mode}`, async () => {
     const theme = palette(mode)
-    const ranks: number[] = []
     for (const width of widths) {
       const app = await renderFooter({ width, mode, autonomy: delegated, project, branch: "main" })
       try {
         expectOneRow(app, width)
         const row = footerRow(app)
-        for (const patterns of Object.values(formats)) expect(patterns.some((pattern) => pattern.test(row))).toBe(true)
-        expect(row.search(/Permissions|P[ :]/)).toBeLessThan(row.search(/Guardrails|G[ :]/))
-        expect(row.search(/Guardrails|G[ :]/)).toBeLessThan(row.search(/Answers|A [AMY]|A:/))
+        expect(row.match(/\bMixed\b/g)).toEqual(["Mixed"])
+        expect(row).not.toMatch(/Permissions|Guardrails|Answers/)
         expect(row).toMatch(/deferred|d\*/)
         expect(row).toMatch(/shells 0|sh0/)
         expect(row).toContain("⌃p")
         expect(row).not.toMatch(/ses_parent|ses_root/)
         expect(row).not.toContain("inherited")
-        expect(row.search(/shells 0|sh0/)).toBeLessThan(row.search(/Permissions|P[ :]/))
+        expect(row.search(/shells 0|sh0/)).toBeLessThan(row.indexOf("Mixed"))
         if (width <= 40) expect(row).not.toContain("Master")
         if (width >= 60) expect(row).toContain("◇ Master")
         if (width >= 60) expect(row).toMatch(/⌃x p/)
@@ -243,22 +221,13 @@ for (const mode of ["dark", "light"] as const) {
           expect(usageAt).toBeGreaterThan(projectAt)
           expect(row.lastIndexOf("⌃p")).toBeGreaterThan(usageAt)
         }
-        ranks.push(rank(row))
-        expect(chip(app, theme.background.action.destructive.default).map((span) => span.text.trim()).join("")).toMatch(/^(Permissions Auto|P Auto|P:A)$/)
-        expect(chip(app, theme.text.feedback.warning.default).map((span) => span.text.trim()).join("")).toMatch(/^(Guardrails YOLO|G YOLO|G:Y)$/)
-        expect(chip(app, theme.text.feedback.success.default).map((span) => span.text.trim()).join("")).toMatch(/^(Answers Manual|A Manual|A:M)$/)
+        expect(chip(app, theme.text.feedback.warning.default).map((span) => span.text.trim()).join("")).toMatch(/^(?:Approval: )?Mixed$/)
         expect(chip(app, theme.background.action.primary.focused).map((span) => span.text.trim())).toEqual([
           row.includes("d*") ? "d*" : "deferred",
         ])
-        expect(chip(app, theme.background.action.destructive.default)[0].fg.toInts()).toEqual(
-          readableForeground(theme.text.action.destructive.default, theme.background.action.destructive.default).toInts(),
-        )
-        expect(rowSpans(app).find((span) => /Manual|A:M/.test(span.text))?.fg.toInts()).toEqual(
-          readableForeground(theme.text.action.primary.focused, theme.text.feedback.success.default).toInts(),
-        )
         expectReadableChrome(app, mode)
         if (width === 200) {
-          for (const label of ["◇ Master of Release train", "main", "subagents 0", "shells 0", "Permissions Auto", "Guardrails YOLO", "Answers Manual", "deferred", "⌃x p project", "usage", "⌃p commands"])
+          for (const label of ["◇ Master of Release train", "main", "subagents 0", "shells 0", "Approval: Mixed", "deferred", "⌃x p project", "usage", "⌃p commands"])
             expect(row.replace(/ +/g, " ")).toContain(label)
           const spans = rowSpans(app)
           const key = spans.find((span) => span.text.includes("⌃x p"))!
@@ -271,14 +240,13 @@ for (const mode of ["dark", "light"] as const) {
           expect(row.slice(row.indexOf("project"), row.indexOf("⌃x", row.indexOf("project"))).trim()).toBe("project")
         }
         if (width === 32) {
-          expect(row).toMatch(/P:A G:Y A:M/)
+          expect(row).toContain("Mixed")
           expect(row).toContain("d*")
         }
       } finally {
         app.renderer.destroy()
       }
     }
-    for (let index = 1; index < ranks.length; index++) expect(ranks[index]).toBeLessThanOrEqual(ranks[index - 1])
   }, 60_000)
 
   test(`unknown stays subdued while known modes and disabled inheritance remain distinct in ${mode}`, async () => {
@@ -290,30 +258,25 @@ for (const mode of ["dark", "light"] as const) {
       try {
         expectOneRow(app, width)
         const unknown = footerRow(app)
-        if (width === 200) for (const label of ["Permissions unknown", "Guardrails unknown", "Answers unknown", "defer unknown"]) expect(unknown).toContain(label)
-        else expect(unknown).toMatch(/P:\? G:\? A:\? d\?/)
+        expect(unknown).toContain("Unknown")
+        expect(unknown).toMatch(/defer unknown|d\?/)
         expect(unknown).not.toMatch(/Manual|deferred|inherited/)
         expect(rowSpans(app).filter((span) => span.text.trim() && span.bg.toInts().join() !== theme.background.chrome.toInts().join())).toEqual([])
         expectReadableChrome(app, mode)
 
         setView(autonomyView())
-        await app.waitForFrame((frame) => /Manual|P:M/.test(frame))
+        await app.waitForFrame((frame) => frame.includes("Always Ask"))
         expectOneRow(app, width)
         const manual = footerRow(app)
-        if (width === 200) {
-          for (const label of ["Permissions Manual", "Guardrails Manual", "Answers Manual", "defer off"]) expect(manual).toContain(label)
-          expect(manual).not.toContain("deferred")
-        } else expect(manual).toMatch(/P:M G:M A:M d(?![*?])/)
-        expect(chip(app, theme.text.feedback.success.default).map((span) => span.text.trim())).toEqual(width === 200 ? ["Permissions Manual", "Guardrails Manual", "Answers Manual"] : ["P:M", "G:M", "A:M"])
+        expect(manual).not.toContain("deferred")
+        expect(chip(app, theme.text.feedback.success.default).map((span) => span.text.trim()).join("")).toMatch(/^(?:Approval: )?Always Ask$/)
         expectReadableChrome(app, mode)
 
         setView(autonomyView({}, { guardrails: "auto", guardrailsEnabled: false, inherited: { guardrails: "ses_root" } }))
-        await app.waitForFrame((frame) => /disabled|G:A!/.test(frame))
+        await app.waitForFrame((frame) => frame.includes("Mixed"))
         expectOneRow(app, width)
-        const disabled = footerRow(app)
-        expect(disabled).toMatch(width === 200 ? /Guardrails Auto +· disabled/ : /G:A *!/)
-        expect(disabled).not.toContain("ses_root")
-        expect(chip(app, theme.background.action.destructive.default).map((span) => span.text.trim())).toEqual([width === 200 ? "Guardrails Auto" : "G:A"])
+        expect(footerRow(app)).not.toMatch(/disabled|ses_root/)
+        expect(chip(app, theme.background.action.destructive.default).map((span) => span.text.trim()).join("")).toMatch(/^(?:Approval: )?Mixed$/)
         expectReadableChrome(app, mode)
       } finally {
         app.renderer.destroy()
@@ -329,9 +292,11 @@ test("FooterAutonomy picks the longest single-row format within its measured wid
       <TestTuiContexts>
         <ConfigProvider config={createTuiResolvedConfig()}>
           <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
-            <box width={200} height={3} flexDirection="column">
-              <FooterAutonomy autonomy={delegated()} width={budget()} />
-            </box>
+            <Keymap.Provider config={createTuiResolvedConfig()}>
+              <box width={200} height={3} flexDirection="column">
+                <FooterAutonomy autonomy={delegated()} width={budget()} />
+              </box>
+            </Keymap.Provider>
           </ThemeProvider>
         </ConfigProvider>
       </TestTuiContexts>
@@ -340,18 +305,12 @@ test("FooterAutonomy picks the longest single-row format within its measured wid
   )
   app.renderer.start()
   try {
-    const full = [" Permissions Auto ", " Guardrails YOLO ", " Answers Manual ", " deferred "].join("  ")
-    const short = [" P Auto ", " G YOLO ", " A Manual ", " deferred "].join("  ")
-    const codes = [" P:A ", " G:Y ", " A:M ", " d* "].join(" ")
-    const compact = "P:A G:Y A:M d*"
+    const full = [" Approval: Mixed ", " deferred "].join("  ")
+    const short = [" Mixed ", " deferred "].join("  ")
+    const compact = [" Mixed ", " d* "].join(" ")
     for (const [width, expected] of [
-      [200, full],
       [full.length, full],
-      [full.length - 1, short],
       [short.length, short],
-      [short.length - 1, codes],
-      [codes.length, codes],
-      [codes.length - 1, compact],
       [compact.length, compact],
     ] as const) {
       setBudget(width)
@@ -413,7 +372,9 @@ test("footer modes remain independent from goals, family sleep, and guardrail av
       <TestTuiContexts>
         <ConfigProvider config={createTuiResolvedConfig()}>
           <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
-            <FooterAutonomy autonomy={view()} />
+            <Keymap.Provider config={createTuiResolvedConfig()}>
+              <FooterAutonomy autonomy={view()} />
+            </Keymap.Provider>
           </ThemeProvider>
         </ConfigProvider>
       </TestTuiContexts>
@@ -422,29 +383,11 @@ test("footer modes remain independent from goals, family sleep, and guardrail av
   )
   app.renderer.start()
   try {
-    await app.waitForFrame((frame) => frame.includes("Permissions Manual"))
-    for (const modes of [
-      {},
-      { permissions: "yolo", guardrails: "yolo", answers: "yolo" },
-      { permissions: "auto" },
-      { guardrails: "auto" },
-      { answers: "auto" },
-      { permissions: "auto", guardrails: "yolo", answers: "yolo" },
-      { permissions: "auto", guardrails: "auto", answers: "auto" },
-    ] as const) {
-      setView(autonomyView({ ...modes, goal: { text: "Ship safely", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3 } }, { guardrailsEnabled: false, deferred: true }))
-      await app.waitForFrame((frame) => frame.includes("deferred") && (["permissions", "guardrails", "answers"] as const).every((category) => {
-        const row = category === "permissions" ? "Permissions" : category === "guardrails" ? "Guardrails" : "Answers"
-        const expected = view().effective[category]
-        return frame.includes(`${row} ${expected === "yolo" ? "YOLO" : expected === "auto" ? "Auto" : "Manual"}`)
-      }))
-      const frame = app.captureCharFrame().replace(/ +/g, " ")
-      for (const [category, title] of [["permissions", "Permissions"], ["guardrails", "Guardrails"], ["answers", "Answers"]] as const) {
-        const expected = view().effective[category]
-        expect(frame).toContain(`${title} ${expected === "yolo" ? "YOLO" : expected === "auto" ? "Auto" : "Manual"}`)
-      }
-      expect(frame).toContain(`Guardrails ${view().effective.guardrails === "yolo" ? "YOLO" : view().effective.guardrails === "auto" ? "Auto" : "Manual"} · disabled`)
-      expect(frame).not.toMatch(/review box|goal|Ship safely/)
+    await app.waitForFrame((frame) => frame.includes("Always Ask"))
+    for (const [mode, label] of [["manual", "Always Ask"], ["auto", "Auto"], ["yolo", "YOLO"]] as const) {
+      setView(autonomyView({ permissions: mode, guardrails: mode, answers: mode, goal: { text: "Ship safely", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3 } }, { guardrailsEnabled: false, deferred: true }))
+      await app.waitForFrame((frame) => frame.includes(`Approval: ${label}`) && frame.includes("deferred"))
+      expect(app.captureCharFrame()).not.toMatch(/review box|goal|Ship safely|disabled/)
     }
   } finally {
     app.renderer.destroy()

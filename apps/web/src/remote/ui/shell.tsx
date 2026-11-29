@@ -45,7 +45,7 @@ import { officeInputFromRemote } from "../office/adapter"
 import { projectOffice } from "../office/model"
 import { OfficeWorkspace } from "../office/OfficeWorkspace"
 import { createOfficeSettings, type OfficeSettingsStore, type WorkspacePresentation } from "../office/storage"
-import { Composer } from "./composer"
+import { Composer, type ComposerApproval } from "./composer"
 import { CommandPalette, focusComposerField, type PaletteHandlers } from "./command-palette"
 import type { PaletteModelBinding } from "./command-palette-model"
 import { modelSelectionKey } from "./composer-logic"
@@ -169,6 +169,11 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const sessionListToggle = () => <button type="button" class="button button--ghost button--icon session-list-toggle" aria-label={railCollapsed() ? "Show session list" : "Hide session list"} aria-expanded={!railCollapsed()} aria-controls="session-rail" onClick={toggleSessionList}><Icon name="panel-left" size={16} /></button>
   const [teamOpen, setTeamOpen] = createSignal(false)
   const [companionTab, setCompanionTab] = createSignal<"activity" | "running" | "changes" | "context">("activity")
+  const [paletteApproval, setPaletteApproval] = createSignal<ComposerApproval>()
+  const registerPaletteApproval = (approve: ComposerApproval) => {
+    setPaletteApproval(() => approve)
+    return () => setPaletteApproval((current) => current === approve ? undefined : current)
+  }
   const [paletteModels, setPaletteModels] = createSignal<ReadonlyMap<string, PaletteModelBinding>>(new Map())
   const registerPaletteModel = (binding: PaletteModelBinding) => {
     setPaletteModels((current) => new Map(current).set(binding.key, binding))
@@ -523,6 +528,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     },
     openSession,
     draft: prefillComposer,
+    approvalMode: (mode, sessionID, returnFocus) => { void paletteApproval()?.(mode, sessionID, returnFocus) },
     connectProvider: (target, returnFocus) => setProviderConnect({ target, returnFocus, deviceID: state().activeDeviceID, generation: state().generation }),
     dotsConnection: setDotsConnection,
   }
@@ -697,6 +703,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             <Show when={selected()}>
                 <RoutePanel active={!managedChild() && (view() !== "/remote/session" || ownsSessionRoute())} preserve class="composer-resident"><Composer
                   registerPaletteModel={registerPaletteModel}
+                  registerPaletteApproval={registerPaletteApproval}
                   sessionID={composerSessionID()}
                   companionContextOpen={teamOpen() && companionTab() === "context"}
                   onOpenContext={() => { setCompanionTab("context"); openTeam() }}

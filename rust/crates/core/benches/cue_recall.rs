@@ -665,7 +665,17 @@ async fn prefix_metrics(root: &std::path::Path) -> Value {
         let user = session_message::Info::decode(&parse_json(&format!(r#"{{"type":"user","id":"msg_fixture","time":{{"created":1,"consumed":2}},"text":"{text}"}}"#)).unwrap()).unwrap();
         let mut request = base.clone();
         recall
-            .append(&session, &"test".into(), &[user], &mut request, 4096, 2048)
+            .append(
+                &session,
+                &"test".into(),
+                &[user],
+                &mut request,
+                ycoding_core::session::recall::Window {
+                    input_limit: 4096,
+                    automatic_budget: 2048,
+                },
+                &[],
+            )
             .await;
         added.push(request.messages.len() - base.messages.len());
         estimates.push(compaction_gate::estimated_provider_input_tokens(&request));

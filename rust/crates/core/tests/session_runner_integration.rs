@@ -7841,3 +7841,382 @@ async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_orde
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
+
+const RECALL_CONCEPT: &str = "desktop/renderer-fixture-shared-backend";
+const RECALL_PHRASE: &str = "The renderer fixture shares one backend harness.";
+const RECALL_REVISED: &str = "The renderer fixture shared backend harness was revised.";
+const RECALL_QUERY: &str = "renderer fixture shared backend harness";
+
+fn echo_round(round: usize) -> &'static str {
+    Box::leak(
+        format!(
+            "data: {{\"id\":\"tool{round}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_round_{round}\",\"type\":\"function\",\"function\":{{\"name\":\"echo\",\"arguments\":\"{{\\\"value\\\":\\\"round-{round}\\\"}}\"}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"tool{round}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+        .into_boxed_str(),
+    )
+}
+
+struct RecallRounds {
+    root: std::path::PathBuf,
+    store: ycoding_store::Store,
+    service: Service,
+    memory: Arc<ycoding_core::resources::memory::Service>,
+    tools: Arc<Registry>,
+    rules: Arc<std::sync::Mutex<ycoding_schema::permission::Ruleset>>,
+    endpoint: String,
+    requests: mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
+    server: tokio::task::JoinHandle<()>,
+    _tool_fixture: ToolFixture,
+    _registration: ycoding_core::tools::registry::Registration,
+    _echo: ycoding_core::tools::registry::Registration,
+}
+
+impl RecallRounds {
+    async fn new(replies: Vec<&'static str>) -> Self {
+        Self::with_rewrite(replies, None).await
+    }
+
+    async fn with_rewrite(replies: Vec<&'static str>, rewrite_on_call: Option<usize>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-recall-rounds-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let git = root.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let memory = Arc::new(
+            ycoding_core::resources::memory::Service::new(
+                ycoding_core::resources::memory::Options {
+                    home: root.clone(),
+                    data: root.join("data"),
+                    directory: root.clone(),
+                    repository: Some(ycoding_core::resources::memory::Repository {
+                        directory: root.clone(),
+                        common_directory: git,
+                        worktrees: vec![root.clone()],
+                    }),
+                    limits: Default::default(),
+                },
+            )
+            .unwrap(),
+        );
+        memory
+            .write(
+                ycoding_core::resources::memory::Scope::Repository,
+                RECALL_CONCEPT,
+                &format!("---\ntype: Decision\n---\n{RECALL_PHRASE}\n"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let rules = Arc::new(std::sync::Mutex::new(ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap()));
+        let fixture = ToolFixture::new();
+        let tools = registry();
+        let registration = tools
+            .register(
+                vec![(
+                    "memory".to_owned(),
+                    Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                        service: memory.clone(),
+                        sessions: None,
+                        policy: fixture.policy.clone(),
+                    }),
+                )],
+                ycoding_core::tools::registry::Options::direct(),
+            )
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let echo_memory = memory.clone();
+        let echo = tools.register(vec![("echo".into(), Arc::new(ycoding_core::tools::registry::DynamicTool::new("Echo input", parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(), None, None, move |input, _context| {
+            let calls = calls.clone();
+            let memory = echo_memory.clone();
+            Box::pin(async move {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if rewrite_on_call == Some(call) {
+                    let scope = ycoding_core::resources::memory::Scope::Repository;
+                    let digest = memory.read(scope, RECALL_CONCEPT).unwrap().digest;
+                    memory
+                        .write(scope, RECALL_CONCEPT, &format!("---\ntype: Decision\n---\n{RECALL_REVISED}\n"), Some(digest.as_str()), false)
+                        .await
+                        .unwrap();
+                }
+                Ok(ycoding_ai::llm::ToolOutput { structured: input, content: Vec::new() })
+            })
+        })))], ycoding_core::tools::registry::Options::direct()).unwrap();
+        let store = support::store();
+        let mut record = support::record("ses_recall_rounds");
+        record.directory = root.to_str().unwrap().into();
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+        checkpoint::session(&store.client(), "ses_recall_rounds");
+        let service = Service::new(store.client());
+        let (endpoint, requests, server) = server(replies).await;
+        Self {
+            root,
+            store,
+            service,
+            memory,
+            tools,
+            rules,
+            endpoint,
+            requests,
+            server,
+            _tool_fixture: fixture,
+            _registration: registration,
+            _echo: echo,
+        }
+    }
+
+    fn coordinator(&self) -> Coordinator {
+        Coordinator::new(Arc::new(
+            Local::new(recovery_services(
+                &self.store,
+                &self.endpoint,
+                &self.root,
+                Vec::new(),
+                false,
+                self.tools.clone(),
+            ))
+            .with_recall(recovery_recall(
+                &self.store,
+                self.memory.clone(),
+                self.rules.clone(),
+            )),
+        ))
+    }
+
+    async fn turn(&self, coordinator: &Coordinator, name: &str, text: &str, now: i64) {
+        checkpoint::admit(
+            &self.service,
+            "ses_recall_rounds",
+            &format!("msg_{name}"),
+            text,
+            now,
+        )
+        .await;
+        coordinator
+            .run(&checkpoint::id("ses_recall_rounds"))
+            .await
+            .unwrap();
+    }
+
+    fn recalls(&self) -> Vec<String> {
+        cue_recall_events(&self.service, "ses_recall_rounds")
+            .into_iter()
+            .filter(|(kind, _)| kind == "session.recall.recorded")
+            .map(|(_, data)| data)
+            .collect()
+    }
+
+    async fn next_request(&mut self) -> String {
+        ycoding_schema::stringify_json(&self.requests.recv().await.unwrap())
+    }
+
+    async fn finish(self, coordinator: Coordinator) {
+        self.server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        drop(self.service);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn delivered_rows(events: &[String], concept: &str) -> usize {
+    events
+        .iter()
+        .filter(|data| {
+            data.contains(&format!("\"id\":\"{concept}\""))
+                && (data.contains("\"stage\":\"injected\"")
+                    || data.contains("\"stage\":\"restored\""))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() {
+    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), echo_round(3), TEXT]).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    for index in 0..4 {
+        let request = f.next_request().await;
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 1, "request {index}");
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 1, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 1);
+    for field in [
+        "\"elapsedMs\":",
+        "\"injectedTokens\":",
+        "\"items\":[",
+        "\"budgetTokens\":2048",
+    ] {
+        assert!(recalls[0].contains(field), "{field}: {}", recalls[0]);
+    }
+    assert!(!recalls[0].contains("\"injectedTokens\":0"));
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_second_turn_with_a_matching_query_recalls_again() {
+    let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
+    for index in 0..3 {
+        let request = f.next_request().await;
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 1, "request {index}");
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 2, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 2);
+    assert_ne!(recalls[0], recalls[1]);
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_changed_concept_revision_recalls_again_within_the_turn() {
+    let mut f = RecallRounds::with_rewrite(vec![echo_round(1), echo_round(2), TEXT], Some(1)).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    let first = f.next_request().await;
+    assert_eq!(first.matches(RECALL_PHRASE).count(), 1);
+    for index in 1..3 {
+        let request = f.next_request().await;
+        assert_eq!(
+            request.matches(RECALL_REVISED).count(),
+            1,
+            "request {index}"
+        );
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 0, "request {index}");
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 2, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 2);
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_reopened_session_resumes_without_a_duplicate_recall_event() {
+    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    for _ in 0..3 {
+        f.next_request().await;
+    }
+    let before = f.recalls();
+    assert_eq!(before.len(), 1);
+    coordinator.shutdown().await.unwrap();
+    let service = Service::new(f.store.client());
+    let reopened = f.coordinator();
+    f.service = service;
+    assert_eq!(f.recalls(), before);
+    checkpoint::admit(
+        &f.service,
+        "ses_recall_rounds",
+        "msg_turn_two",
+        RECALL_QUERY,
+        2,
+    )
+    .await;
+    reopened
+        .run(&checkpoint::id("ses_recall_rounds"))
+        .await
+        .unwrap();
+    assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
+    let after = f.recalls();
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0], before[0]);
+    let replay = f
+        .service
+        .log(&checkpoint::id("ses_recall_rounds"), None, 400)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|entry| entry.event.0.event_type.as_str() == Some("session.recall.recorded"))
+        .count();
+    assert_eq!(replay, 2);
+    f.finish(reopened).await;
+}
+
+#[tokio::test]
+async fn recall_delegated_reference_and_prompt_recall_inject_the_concept_once() {
+    let mut f = RecallRounds::new(vec![echo_round(1), TEXT]).await;
+    let parent = checkpoint::id("ses_recall_parent");
+    let mut record = support::record("ses_recall_parent");
+    record.directory = f.root.to_str().unwrap().into();
+    f.store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let mut child = support::record("ses_recall_child");
+    child.directory = f.root.to_str().unwrap().into();
+    child.parent_id = Some("ses_recall_parent".into());
+    f.store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &child))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let read = f
+        .memory
+        .read(
+            ycoding_core::resources::memory::Scope::Repository,
+            RECALL_CONCEPT,
+        )
+        .unwrap();
+    let item = ycoding_schema::recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"{RECALL_CONCEPT}","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/{RECALL_CONCEPT}","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    ycoding_core::session::activation::record(
+        &f.service,
+        ycoding_core::session::activation::Recording {
+            session: &parent,
+            identity: "parent",
+            trigger: ycoding_schema::recall::Trigger::Prompt,
+            cue: None,
+            items: vec![item],
+            elapsed_ms: 0,
+            budget: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let coordinator = f.coordinator();
+    checkpoint::admit(&f.service, "ses_recall_child", "msg_child", RECALL_QUERY, 2).await;
+    coordinator
+        .run(&checkpoint::id("ses_recall_child"))
+        .await
+        .unwrap();
+    for index in 0..2 {
+        let request = f.next_request().await;
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 1, "request {index}");
+    }
+    let rows = cue_recall_events(&f.service, "ses_recall_child")
+        .into_iter()
+        .filter(|(kind, _)| kind == "session.recall.recorded")
+        .map(|(_, data)| data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter()
+            .filter(|data| data.contains("\"stage\":\"restored\""))
+            .count(),
+        1,
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|data| data.contains("\"rejection\":\"duplicate\"")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|data| data.contains("\"trigger\":\"delegation\"")
+                && data.contains("\"stage\":\"restored\""))
+    );
+    f.finish(coordinator).await;
+}

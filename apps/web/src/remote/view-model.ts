@@ -9,7 +9,7 @@
 
 import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
 import { toolDisplayName } from "../../../../packages/client/src/tool-display"
-import { autonomySummary, autonomyTone, type AutonomyMode } from "./autonomy"
+import { approvalModeWord, autonomyTone, type AutonomyMode } from "./autonomy"
 import type { KeepAwakeState } from "./keep-awake"
 import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
@@ -499,9 +499,8 @@ export function sessionStateChips(session: RemoteSessionSummary): readonly Sessi
 
   if (session.autonomy !== undefined) {
     if (session.permissions !== undefined && session.guardrails !== undefined && session.answers !== undefined) {
-      const summary = autonomySummary({ permissions: session.permissions, guardrails: session.guardrails, answers: session.answers })
-      if (summary.chips.length === 0) chips.push({ label: summary.label, tone: autonomyTone({ permissions: session.permissions, guardrails: session.guardrails, answers: session.answers }) })
-      else chips.push(...summary.chips.map((chip) => ({ label: chip.label, tone: chip.mode === "yolo" ? "attention" as const : "neutral" as const })))
+      const modes = { permissions: session.permissions, guardrails: session.guardrails, answers: session.answers }
+      chips.push({ label: `Approval: ${approvalModeWord(modes)}`, tone: autonomyTone(modes) })
     }
     if (session.goalActive === true) chips.push({ label: "goal", tone: "neutral" })
     if (session.deferred === true) chips.push({ label: "deferred", tone: "success" })

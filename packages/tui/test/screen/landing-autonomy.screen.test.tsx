@@ -53,6 +53,7 @@ function fixture(input: {
     time: { created: 1, updated: 2 },
   })
   const route: FetchHandler = async (url, request) => {
+    if (url.pathname === "/api/autonomyDefaults") return json({ data: { permissions: "manual", guardrails: "manual", answers: "manual" } })
     if (url.pathname === "/api/location") return json(location)
     if (url.pathname === "/api/fs/list") return json({ location, data: [] })
     if (url.pathname === "/api/vcs/branch") return json({ location, data: { current: "main", default: "main" } })
@@ -223,16 +224,15 @@ test("an unavailable configured agent profile remains visible and blocks submiss
 }, 30_000)
 
 async function chooseLanding(screen: Awaited<ReturnType<typeof renderScreen>>, keys: Array<"1" | "2" | "3" | "down" | "left" | "right">) {
-  const row = screen.lines().findIndex((line) => line.includes("Message YCoding…"))
-  await screen.mouse.click(3, row)
-  await screen.input.typeText("/autonomous")
-  screen.input.pressEnter()
+  await waitFor(() => screen.frame().includes("Always Ask"), "landing approval chip")
+  const row = screen.lines().findIndex((line) => line.includes("Always Ask"))
+  await screen.mouse.click(screen.lines()[row].indexOf("Always Ask"), row)
   await waitFor(() => screen.frame().includes("1 all Manual"), "Autonomous dialog")
   for (const key of keys) {
     if (key === "down" || key === "left" || key === "right") screen.input.pressArrow(key)
     else screen.input.pressKey(key)
-    await Bun.sleep(30)
-    if (screen.frame().includes("Accept risk & enable YOLO")) {
+    if (key === "2") {
+      await waitFor(() => screen.frame().includes("Accept risk & enable YOLO"), "landing risk confirmation")
       screen.input.pressEnter()
       await waitFor(() => screen.frame().includes("1 all Manual"), "accepted risk")
     }
@@ -246,9 +246,12 @@ test("defer toggles on and survives a later prompt until toggled off", async () 
   const backend = fixture()
   const screen = await renderScreen({ width: 100, height: 40, state, route: backend.route, settle: "Message YCoding…" })
   try {
+    const row = screen.lines().findIndex((line) => line.includes("Message YCoding…"))
+    await screen.mouse.click(3, row)
     await screen.input.typeText("Start session")
+    await waitFor(() => screen.frame().includes("Start session"), "first prompt draft")
     screen.input.pressEnter()
-    await waitFor(() => backend.admissionStates.length === 1, "first prompt")
+    await waitFor(() => backend.admissionStates.length === 1, () => `first prompt:\n${screen.frame()}`)
     await screen.input.typeText("/defer")
     screen.input.pressEnter()
     await waitFor(() => backend.current().effective.deferred, "deferred state")
@@ -272,10 +275,10 @@ test("landing Autonomous modes are one durable request before the first prompt a
   const backend = fixture()
   const screen = await renderScreen({ width: 100, height: 40, state, route: backend.route, settle: "Message YCoding…" })
   try {
-    expect(screen.frame()).toContain("autonomy manual")
+    expect(screen.frame()).toContain("Always Ask")
     await chooseLanding(screen, ["2", "down", "right"])
-    await waitFor(() => screen.frame().includes("permissions yolo") && screen.frame().includes("guardrails auto") && screen.frame().includes("answers yolo"), "landing chips")
-    expect(screen.frame()).not.toContain("autonomy manual")
+    await waitFor(() => screen.frame().includes("Mixed"), "landing chips")
+    expect(screen.frame()).not.toContain("Always Ask")
     expect(backend.mutations).toEqual([])
     await screen.input.typeText("Ship with modes")
     screen.input.pressEnter()
@@ -287,7 +290,7 @@ test("landing Autonomous modes are one durable request before the first prompt a
     expect(screen.lines()[1]).not.toMatch(/YOLO|yolo|permissions|guardrails|answers/)
     screen.input.pressKey("x", { ctrl: true })
     screen.input.pressKey("n")
-    await waitFor(() => screen.frame().includes("autonomy manual") && screen.frame().includes("subagents 0") && !screen.frame().includes("shells 0"), "fresh landing state")
+    await waitFor(() => screen.frame().includes("Always Ask") && screen.frame().includes("subagents 0") && !screen.frame().includes("shells 0"), "fresh landing state")
     const nextRow = screen.lines().findIndex((line) => line.includes("Message YCoding…"))
     await screen.mouse.click(3, nextRow)
     await screen.input.typeText("Unrelated work")
@@ -308,7 +311,7 @@ test("explicit landing goal creates a Session with the displayed modes, then the
   const screen = await renderScreen({ width: 100, height: 40, state, route: backend.route, settle: "Message YCoding…" })
   try {
     await chooseLanding(screen, ["2"])
-    await waitFor(() => screen.frame().includes("permissions yolo"), "landing yolo chip")
+    await waitFor(() => screen.frame().includes("YOLO"), "landing yolo chip")
     await screen.input.typeText("/goal Validate every branch ")
     screen.input.pressEnter()
     await waitFor(() => backend.current().goal?.status === "active", "durable goal")
@@ -327,7 +330,7 @@ test("explicit landing goal creates a Session with the displayed modes, then the
     expect(backend.admissionStates[0]).toMatchObject({ permissions: "yolo", goal: { text: "Validate every branch", status: "active" } })
     screen.input.pressKey("x", { ctrl: true })
     screen.input.pressKey("n")
-    await waitFor(() => screen.frame().includes("goal off") && screen.frame().includes("autonomy manual") && !screen.frame().includes("shells 0"), "fresh landing goal state")
+    await waitFor(() => screen.frame().includes("goal off") && screen.frame().includes("Always Ask") && !screen.frame().includes("shells 0"), "fresh landing goal state")
   } finally {
     await screen.dispose()
     await rm(state, { recursive: true, force: true })
@@ -341,11 +344,11 @@ test("an autonomy-set failure retains the submitted input for receipt retry and 
   const screen = await renderScreen({ width: 100, height: 40, state, route: backend.route, settle: "Message YCoding…" })
   try {
     await chooseLanding(screen, ["2"])
-    await waitFor(() => screen.frame().includes("permissions yolo"), "landing yolo chip")
+    await waitFor(() => screen.frame().includes("YOLO"), "landing yolo chip")
     await screen.input.typeText("Needs durable autonomy")
     screen.input.pressEnter()
     await waitFor(() => backend.mutations.includes("autonomy"), "rejected autonomy set")
-    await waitFor(() => screen.frame().includes("Setting autonomy unresolved · Retry send"), "retained submission receipt")
+    await waitFor(() => screen.frame().includes("Setting autonomy unresolved · Retry send"), () => `retained submission receipt:\n${screen.frame()}`)
     expect(backend.mutations).toEqual(["create", "autonomy"])
     expect(backend.admissionStates).toEqual([])
     expect(screen.frame()).toContain("Needs durable autonomy")
@@ -361,20 +364,17 @@ test("an autonomy-set failure retains the submitted input for receipt retry and 
   }
 }, 30_000)
 
-test("the landing palette opens Autonomous without creating a Session and keeps its draft", async () => {
+test("the landing palette stages Auto without creating a Session", async () => {
   const state = await mkdtemp(path.join(os.tmpdir(), "ycoding-landing-autonomy-"))
   const backend = fixture()
   const screen = await renderScreen({ width: 100, height: 40, state, route: backend.route, settle: "Message YCoding…" })
   try {
     screen.input.pressKey("p", { ctrl: true })
     await waitFor(() => screen.frame().includes("Commands"), "command palette")
-    await screen.input.typeText("Autonomous")
-    await waitFor(() => screen.lines().some((line) => /^\s*Autonomous\b/.test(line)), "Autonomous row")
+    await screen.input.typeText("Set approval mode to Auto")
+    await waitFor(() => screen.frame().includes("Set approval mode to Auto"), "Auto palette action")
     screen.input.pressEnter()
-    await waitFor(() => screen.frame().includes("1 all Manual"), "Autonomous dialog")
-    screen.input.pressKey("3")
-    screen.input.pressEscape()
-    await waitFor(() => screen.frame().includes("permissions auto") && !screen.frame().includes("1 all Manual"), "landing auto chips")
+    await waitFor(() => screen.lines().some((line) => /main.*\bAuto\b.*subagents/.test(line)) && !screen.frame().includes("Set approval mode to Auto"), "landing Auto chip")
     expect(backend.mutations).toEqual([])
     const row = screen.lines().findIndex((line) => line.includes("Message YCoding…"))
     await screen.mouse.click(3, row)
@@ -396,7 +396,7 @@ test("a failed landing goal still carries its displayed modes to the created Ses
   const screen = await renderScreen({ width: 100, height: 40, state, route: backend.route, settle: "Message YCoding…" })
   try {
     await chooseLanding(screen, ["2"])
-    await waitFor(() => screen.frame().includes("permissions yolo"), "landing yolo chip")
+    await waitFor(() => screen.frame().includes("YOLO"), "landing yolo chip")
     await screen.input.typeText("/goal Keep this draft ")
     screen.input.pressEnter()
     await waitFor(() => backend.autonomyRequests.length === 2, "goal rejection")
@@ -404,7 +404,7 @@ test("a failed landing goal still carries its displayed modes to the created Ses
     expect(backend.current()).toMatchObject({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })
     expect(backend.current().goal).toBeUndefined()
     expect(backend.admissionStates).toEqual([])
-    expect(screen.frame()).toContain("permissions yolo")
+    expect(screen.frame()).toContain("YOLO")
     expect(screen.frame()).toContain("goal off")
   } finally {
     await screen.dispose()

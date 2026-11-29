@@ -403,14 +403,15 @@ test("a nonempty draft keeps its text and discards the generated prompt", async 
 test("the landing screen creates a Session, keeps the Autonomous draft, and fills the new composer", async () => {
   const view = await landingFixture()
   try {
-    await view.screen.input.typeText("/autonomous")
-    view.screen.input.pressEnter()
+    await view.wait(() => view.screen.frame().includes("Always Ask"))
+    const row = view.screen.lines().findIndex((line) => line.includes("Always Ask"))
+    await view.screen.mouse.click(view.screen.lines()[row].indexOf("Always Ask"), row)
     await view.wait(() => view.screen.frame().includes("1 all Manual"))
     view.screen.input.pressKey("2")
     await view.wait(() => view.screen.frame().includes("Accept risk & enable YOLO"))
     view.screen.input.pressArrow("down")
     view.screen.input.pressEnter()
-    await view.wait(() => view.screen.frame().includes("permissions yolo"))
+    await view.wait(() => !view.screen.frame().includes("Accept risk & enable YOLO"))
     view.screen.input.pressEscape()
     await view.wait(() => !view.screen.frame().includes("1 all Manual"))
     await view.screen.input.typeText("/prompt Draft the landing task ")

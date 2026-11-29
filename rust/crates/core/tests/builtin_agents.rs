@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "4994ee2af4d24d649e64d4c1996f4553267158849b5a3dcd6f99cc805600ddcb",
+            "13d64a5173827b4f2b704c5d64f60dfa44795976a88fc9e7e9f7933831665ebf",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "c31233e0778ac83970d538603d6fa7391bb10a9697470d027aee28c0e486e271",
+            "e3872cdfd103b081018c77e260d1e1ee3046163d36c51eccd18a217097fdc05d",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "3c08bb6d3afc3c18e1abe607fa2cc902a821028af3f96ef990e84579e47dbc7a",
+            "db687dfdafb229f2f184557369b2a87fa517aeabc9edd80cd24bc44fa055a797",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "a5adb6ea59f56a6e6b793f9261db0f1d1330668b6f566a1362cb0753f06cd66a",
+            "62185731430ad894d721779d0a22de01df308ef8c35fbb064e446fe817df0324",
         ),
         (
             "occam",
@@ -89,7 +89,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/occam.md"),
-            "1078700dcda42fac5d7ac4765256922b57d8648e03bb7b2243485b1830260124",
+            "89828258e314d91df5e55c35deda9df9244f06a448712bf97d3c5c47fd415bca",
         ),
         (
             "omoikane",
@@ -98,7 +98,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/omoikane.md"),
-            "e6706a4e999a9da6b68f79d1eb5127afb46a52811779f2481211d92daac3c5dd",
+            "ad1b3cc819eb067c28912c473d3e5fcde395e0c542f3d1a010ec6cb9deea1368",
         ),
         (
             "wittgenstein",
@@ -107,7 +107,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/prompts/wittgenstein.md"),
-            "a5ba8b129e69acd1efbc41f5e3380b755ac2a44633cb6040ae8334c92cf433eb",
+            "81f1ce7a6e3cc2d404c4c6dba8a40373683b7cda87e8ce5a5fdb7c8872f2722d",
         ),
         (
             "zeus",
@@ -116,7 +116,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/zeus.md"),
-            "214d339c9c6cddda365656a5080553817040e569bae38ee6c36431394883882e",
+            "cfed3f2e49cba3ddd504df68d3dada00820662e849751f4aa06e278745fe268d",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -601,15 +601,12 @@ fn primary_and_child_agents_resolve_recoverable_obstacles_within_their_authority
         let system = agent.system.as_ref().unwrap().to_utf8().unwrap();
         let shared = &system[..system.find("You are ").unwrap()];
         for rule in [
-            "As Master or a supervising owner, create member Sessions at the target repository's folder, its canonical checkout or one of its managed worktrees, with `directory` placement.",
-            "Never create them at the Project's folder unless that folder is the same repository, and never under `~/.local/share/ycoding/tasks/` or any subdirectory of it, in any case.",
             "Work agentically: judge progress by verified output and take the next productive step immediately.",
             "Work aggressively, proactively and efficiently toward the fastest correct result, and keep advancing authorized work continuously until none remains; never stop at an intermediate milestone or a status report, and never stop to ask a question that live evidence can settle.",
             "Make no mistakes: verify every change and claim against live evidence before reporting it.",
             "keep working stop asking your useless peice of shit",
             "Decide questions and reversible implementation, tooling and debugging choices from live evidence within your authority; resolve blockers and issues yourself by diagnosing root causes and trying compliant fixes for failed checks, conflicts and environment errors.",
-            "Default to full native Swarm execution for every Session, whether Project Master, Project member or standalone, and treat single-lane execution as the exception for indivisible or tightly coupled work.",
-            "Serialize only real dependencies, overlapping writes and shared integration, and keep independent work moving while only the dependent step waits, including while a request is pending.",
+            "Sequence only real dependencies and writes to the same file, ref or build output.",
             "Do not add approval gates or wait for status nudges to continue authorized work.",
             "When an enforced control or missing credential blocks a step, report the action and target, what you checked and found, and the input needed.",
             "Honor explicit pauses and cancellations.",
@@ -761,7 +758,6 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
         "Before overwriting or deleting data, check whether version control can restore it; treat untracked or ignored data as unrecoverable.",
         "Never run full-repository, full-workspace, or entire-package test suites, including through package scripts, CI wrappers, or batches that reconstruct a full suite.",
         "Use native and local tools exclusively whenever they support the required capability; use connectors only for capabilities unavailable through both. Never discover or invoke tools.chatgpt.ycoding* from a local YCoding Session.",
-        "When the coordinator is instructed to do project work, delegate it. The master coordinates and delegates to the appropriate supervisor/owner; that supervisor creates, updates, or steers suitable member sessions, and those members execute, verify, and deliver. The master does not do project work or directly create, steer, update, or manage member sessions.",
         "Never introduce ceremony, handoffs, slots, or resource-limitation throttling; run independent builds, typechecks, and selected checks directly in parallel.",
         "Give outcomes directly in turn messages as command + exit code + pass/fail counts + commit or diff stat; distinguish unrun checks from passing results.",
     ];
@@ -809,7 +805,12 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             system.contains("Act on notifications; avoid busy polling."),
             "{id}"
         );
-        assert!(system.contains("serialize only for a real dependency, shared file, or approval, never for ceremony, handoffs, slots, or resource limitations"), "{id}");
+        assert!(
+            system.contains(
+                "Sequence only real dependencies and writes to the same file, ref or build output."
+            ),
+            "{id}"
+        );
     }
     for id in ["occam", "omoikane", "wittgenstein", "zeus"] {
         let system = service
@@ -976,7 +977,7 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
     )
     .unwrap();
     let agentic = "Work agentically: judge progress by verified output and take the next productive step immediately.";
-    let swarm = "Default to full native Swarm execution for every Session, whether Project Master, Project member or standalone, and treat single-lane execution as the exception for indivisible or tightly coupled work.";
+    let swarm = "When your Session can delegate, run independent assignments together by default.";
     for id in [
         "god",
         "GSD",
@@ -1008,7 +1009,7 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             "{id}"
         );
         assert!(
-            system.find(agentic).unwrap() < system.find(swarm).unwrap(),
+            system.find(swarm).unwrap() < system.find(agentic).unwrap(),
             "{id}"
         );
         assert!(system.starts_with(prompts::PROJECT), "{id}");
@@ -1016,6 +1017,9 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             "Scale executor subagent fanout from zero to five",
             "fewest subagents",
             "Do not spawn child agents",
+            "Project member or standalone",
+            "Whoever coordinates the work",
+            "overlapping writes and shared integration",
         ] {
             assert!(!system.contains(stale), "{id}: {stale}");
         }
@@ -1050,19 +1054,30 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
 
 use ycoding_schema::session_scope::Scope;
 
+mod prompt_support;
+
+#[tokio::test]
+async fn primary_agent_effective_prompt_uses_native_delegation_outside_a_project() {
+    let world = prompt_support::world().await;
+    let text = prompt_support::effective_prompt(&world, "ses_other", "yangi").await;
+    prompt_support::assert_swarm(&text);
+    assert!(text.contains("Outside a Project, delegate through your own direct subagents."));
+    assert!(!text.contains("Project role:"));
+}
+
 const LINE: &str = "Make no mistakes. :)";
 const BASE: &str = "Work until the outcome is verified, keep independent work moving through setbacks, check your assumptions, test the real entry point, fix failures before claiming completion, and honor explicit pauses, permissions and single-writer ownership.";
-const COORDINATOR: &str = "Delegation is mandatory for executable work: you coordinate, make the decisions and give direction, and leaf subagents do the hands-on work. Run independent scopes in parallel, steer a subagent only when it is stuck, verify its evidence yourself, and never take over a leaf's hands-on work. Each child owns its assigned scope and resolves its own routine choices and blockers; step in only for a genuine blocker that needs your decision or for work that crosses an ownership boundary.";
+const COORDINATOR: &str = "Step in when an owner needs your decision or a blocker crosses ownership boundaries. Leave the assignment with its owner.";
 const NOTICE: &str = "As coordinator you act on each notification and verify the reported result yourself before relying on it.";
-const LEAF: &str = "You own and verify the hands-on work your role calls for: decide routine choices inside your scope and resolve your own blockers without waiting for the user or your parent. You are a leaf, so do the work yourself and never delegate it.";
-const GOD: &str = "As God you own the direction and the decisions: hand the hands-on work to leaf subagents, unblock one only when it is stuck, and verify its evidence against live state instead of taking the work over.";
-const GSD: &str = "As GSD you own the critical path and the deliverable: dispatch each independent lane to a leaf subagent, run the lanes in parallel, steer a stalled lane, and verify its evidence before you call anything finished; the hands-on lane work stays with the leaf.";
-const ARCHITECH: &str = "As Architech you own the architecture and its integration: have leaf subagents build each component, steer one only when it is stuck, and verify that its evidence matches the contracts you set; the hands-on building stays with the leaf.";
-const YANGI: &str = "As Yangi you own the decisions, integration and verification: leaf subagents do the hands-on work, you steer one only when it is stuck, and you check what it reports against the code before you accept it.";
-const ZEUS: &str = "As Zeus you own one task from evidence to verified result: do the work and its proof yourself, decide routine choices inside your boundary, resolve your own blockers, and never delegate.";
-const OCCAM: &str = "As Occam you own the smallest complete change and its narrowest proof: do both yourself, settle local choices from the existing code, resolve your own blockers, and never delegate.";
-const WITTGENSTEIN: &str = "As Wittgenstein you own the assigned change and its checks: do the work yourself without narration, settle local details from the code, resolve your own blockers, and never delegate.";
-const OMOIKANE: &str = "As Omoikane you own the design choice and its implementation inside your boundary: build and verify it yourself, settle routine design choices there, resolve your own blockers, and never delegate.";
+const LEAF: &str = "When assigned hands-on work, carry it out and verify it yourself. Resolve routine choices and blockers within your scope.";
+const GOD: &str = "As God, verify each owner’s evidence against live state and review the final diff before accepting delivery.";
+const GSD: &str = "As GSD, track the critical path and keep the deliverable in view. Verify the evidence before calling it finished.";
+const ARCHITECH: &str = "As Architech, verify that each component meets the contract you set and fits the rest of the system.";
+const YANGI: &str = "As Yangi, check each result against the code and remove unnecessary work within scope before accepting it.";
+const ZEUS: &str = "When assigned implementation as Zeus, follow the evidence from the reproduced problem to the verified fix.";
+const OCCAM: &str = "When assigned implementation as Occam, make the smallest complete change and prove it with the narrowest check.";
+const WITTGENSTEIN: &str = "When assigned implementation as Wittgenstein, settle local details from the code and make the change without narration.";
+const OMOIKANE: &str = "When assigned implementation as Omoikane, choose a design that fits the surrounding system and verify it within your boundary.";
 const ADVISOR: &str = "As the parent's read-only advisor you own the advice and its evidence: check each claim against the available context, settle routine choices yourself, resolve your own blockers, and never delegate.";
 const STANDALONE: &str = "In this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.";
 const COMPACTION: &str = "You own the continuation memory: check every required field and fact against the conversation before you return it.";
@@ -1523,11 +1538,11 @@ fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
             .unwrap()
     };
     let parallel = [
-        "launches every ready lane at once so independent lanes run in parallel",
-        "Serialize only real dependencies, overlapping writes and shared integration",
+        "run independent assignments together by default",
+        "Sequence only real dependencies and writes to the same file, ref or build output.",
     ];
     let ownership = [
-        "Allow one writer per file, ref or build output",
+        "Give each assignment one owner and never duplicate work.",
         "Respect enforced permissions, denies, ceilings, guardrails and hard reviews.",
     ];
     let mandatory = [
@@ -1548,7 +1563,12 @@ fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
     }
     for id in LEAVES.into_iter().chain(["btw"]) {
         let text = system(id);
-        assert!(text.contains("never delegate"), "{id}");
+        let restriction = if id == "btw" {
+            "never delegate"
+        } else {
+            "Shipped subagent modes hold no subagent tool and cannot nest."
+        };
+        assert!(text.contains(restriction), "{id}");
         for rule in mandatory {
             assert!(!text.contains(rule), "{id}: {rule}");
         }

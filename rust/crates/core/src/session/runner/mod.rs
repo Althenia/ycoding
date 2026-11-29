@@ -2089,6 +2089,7 @@ impl Local {
                     let started = std::time::Instant::now();
                     let mut automatic_remaining = automatic_budget;
                     let mut delegation_injected = false;
+                    let mut delegated_memories = Vec::new();
                     if session.parent_id.is_some()
                         && !loaded.iter().any(|message| {
                             matches!(
@@ -2114,6 +2115,22 @@ impl Local {
                             )
                             .await?;
                         delegation_injected = delegated.injected;
+                        if delegated.injected {
+                            delegated_memories = delegated
+                                .items
+                                .iter()
+                                .filter(|item| {
+                                    item.kind == recall_schema::Kind::Memory
+                                        && item.stage == recall_schema::Stage::Restored
+                                })
+                                .map(|item| {
+                                    (
+                                        item.id.to_utf8().unwrap_or_default(),
+                                        item.source.revision.to_utf8().unwrap_or_default(),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                        }
                         if delegation_injected && let Some(message) = prepared.messages.last() {
                             let used = ycoding_schema::stringify_json(
                                 &context_pressure::message_value(message),
@@ -2145,8 +2162,12 @@ impl Local {
                             &agent.id,
                             &loaded,
                             &mut prepared,
-                            context_window - services.compaction.context_safety_margin_tokens,
-                            automatic_remaining,
+                            super::recall::Window {
+                                input_limit: context_window
+                                    - services.compaction.context_safety_margin_tokens,
+                                automatic_budget: automatic_remaining,
+                            },
+                            &delegated_memories,
                         )
                         .await;
                     let user = loaded.iter().rev().find_map(|message| match message {

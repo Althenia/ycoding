@@ -8,7 +8,7 @@ import { useRoute } from "../../context/route"
 import { readableForeground, readableTint } from "../../theme/component"
 import { Locale } from "../../util/locale"
 import { groupSessionShells } from "../../util/session"
-import { autonomyModeWord, autonomyRows } from "../../util/session-autonomy"
+import { approvalChip } from "../../util/session-autonomy"
 import { stringWidth } from "../../util/string-width"
 import type { ProjectContext } from "../../util/coordination"
 import { SWARM_BOARD_COMMAND } from "./swarm-board"
@@ -16,7 +16,7 @@ import { SWARM_BOARD_COMMAND } from "./swarm-board"
 type AutonomyLevel = 0 | 1 | 2 | 3
 type AutonomyPart = { text: string; tone?: "manual" | "auto" | "yolo" | "deferred" }
 
-export function FooterAutonomy(props: { autonomy?: SessionAutonomyView; width?: number }) {
+export function FooterAutonomy(props: { autonomy?: SessionAutonomyView; width?: number; onOpenApproval?: () => void }) {
   const { theme } = useTheme()
   const dimensions = useTerminalDimensions()
   const muted = createMemo(() => readableTint(theme.text.subdued, theme.background.chrome))
@@ -49,17 +49,13 @@ export function FooterAutonomy(props: { autonomy?: SessionAutonomyView; width?: 
   return (
     <box flexDirection="row" height={1} flexShrink={0} gap={autonomyGap(level())}>
       <For each={autonomyItems(props.autonomy, level(), padded())}>
-        {(item) => (
-          <box flexDirection="row" flexShrink={0}>
-            <For each={item}>
-              {(part) => (
-                <text wrapMode="none" flexShrink={0} fg={style(part.tone).fg} bg={style(part.tone).bg}>
-                  {part.text}
-                </text>
-              )}
-            </For>
-          </box>
-        )}
+        {(item, index) => <text
+          wrapMode="none"
+          flexShrink={0}
+          fg={style(item.tone).fg}
+          bg={style(item.tone).bg}
+          onMouseUp={index() === 0 ? props.onOpenApproval : undefined}
+        >{item.text}</text>}
       </For>
     </box>
   )
@@ -72,6 +68,7 @@ export function Footer(props: {
   project?: ProjectContext
   autonomy?: SessionAutonomyView
   swarm?: boolean
+  onOpenApproval?: () => void
   onProjectIdentity?: () => void
   onProjectTab?: () => void
 }) {
@@ -163,7 +160,7 @@ export function Footer(props: {
             </text>
           )}
         </For>
-        <FooterAutonomy autonomy={props.autonomy} width={layout().autonomy} />
+        <FooterAutonomy autonomy={props.autonomy} width={layout().autonomy} onOpenApproval={props.onOpenApproval} />
       </box>
       <box flexGrow={1} minWidth={0} />
       <box flexDirection="row" gap={layout().gap} flexShrink={0}>
@@ -292,32 +289,16 @@ function autonomyGap(level: AutonomyLevel) {
 }
 
 function autonomyWidth(view: SessionAutonomyView | undefined, level: AutonomyLevel, padded: boolean) {
-  const items = autonomyItems(view, level, padded)
-  return (
-    items.reduce((sum, item) => sum + item.reduce((width, part) => width + stringWidth(part.text), 0), 0) +
-    autonomyGap(level) * (items.length - 1)
-  )
+  return autonomyItems(view, level, padded).reduce((width, part) => width + stringWidth(part.text), autonomyGap(level))
 }
 
-function autonomyItems(view: SessionAutonomyView | undefined, level: AutonomyLevel, padded: boolean): AutonomyPart[][] {
-  const words = level < 2
-  const categories = autonomyRows(view).map((row) => {
-    const label = level === 0 ? `${row.title} ` : level === 3 ? `${row.title[0]}:` : `${row.title[0]} `
-    const value = row.effective
-      ? level === 3
-        ? { manual: "M", auto: "A", yolo: "Y" }[row.effective]
-        : autonomyModeWord(row.effective)
-      : level === 3
-        ? "?"
-        : "unknown"
-    const disabled = row.category === "guardrails" && row.effective !== undefined && view?.effective?.guardrailsEnabled === false
-    const annotations = disabled ? (words ? " · disabled" : "!") : ""
-    return [
-      { text: padded && row.effective ? ` ${label}${value} ` : `${label}${value}`, tone: row.effective },
-      ...(annotations ? [{ text: annotations }] : []),
-    ]
-  })
+function autonomyItems(view: SessionAutonomyView | undefined, level: AutonomyLevel, padded: boolean): AutonomyPart[] {
+  const approval = approvalChip(view)
   const deferred = view?.effective?.deferred
-  const text = deferred === undefined ? (level === 3 ? "d?" : "defer unknown") : deferred ? (level === 3 ? "d*" : "deferred") : (level === 3 ? "d" : "defer off")
-  return [...categories, [{ text: padded && deferred ? ` ${text} ` : text, tone: deferred ? ("deferred" as const) : undefined }]]
+  const label = level === 0 ? `Approval: ${approval.label}` : approval.label
+  const defer = deferred === undefined ? (level >= 2 ? "d?" : "defer unknown") : deferred ? (level >= 2 ? "d*" : "deferred") : (level >= 2 ? "d" : "defer off")
+  return [
+    { text: padded && approval.tone ? ` ${label} ` : label, tone: approval.tone },
+    { text: padded && deferred ? ` ${defer} ` : defer, tone: deferred ? "deferred" : undefined },
+  ]
 }

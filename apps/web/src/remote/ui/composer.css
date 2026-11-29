@@ -361,7 +361,5 @@
   .app--team-open .composer__controls .model-control { flex:1 1 var(--yc-space-16); min-inline-size:var(--yc-space-16); }
   .app--team-open .composer__controls .model-control__trigger { inline-size:100%; min-inline-size:0; }
   .app--team-open .composer__controls :is(.session-status__autonomous-trigger,.session-status__goal-trigger) { padding-inline:calc(var(--yc-space-1) / 2); }
-  .app--team-open .composer__controls .session-status__autonomous-full { display:none; }
-  .app--team-open .composer__controls .session-status__autonomous-word { display:inline; }
 }
 .app--conversation.app--selected .composer { padding-inline:var(--conversation-inset, var(--yc-gutter)); }

@@ -4,7 +4,7 @@ import path from "node:path"
 import ts from "typescript"
 
 const root = path.join(import.meta.dir, "..")
-const removed = /\b(setYolo|setAutoPermission|setAutoGuardrail|setAutoAnswer|autoPermission|autoGuardrail|autoAnswer|permissionsAuto|ordinaryReviewsAuto|permissionModelReviews|yoloLabel|autonomyDeciders)\b|"auto-(permission|guardrail|answer)"|\/yolo\b/
+const removed = /\b(setYolo|setAutoPermission|setAutoGuardrail|setAutoAnswer|autoPermission|autoGuardrail|autoAnswer|permissionsAuto|ordinaryReviewsAuto|permissionModelReviews|yoloLabel|autonomyDeciders)\b|"auto-(permission|guardrail|answer)"/
 
 test("no web source reads or writes the removed independent autonomy flags or slash commands", async () => {
   const offenders: string[] = []
@@ -33,8 +33,6 @@ test("every retired symbol, control and command remains rejected beside a real a
     'const control = "auto-permission"',
     'const control = "auto-guardrail"',
     'const control = "auto-answer"',
-    'const command = "/yolo"',
-    'const command = "/yolo on"',
   ]) {
     expect(removedAutonomyLines(source)).toEqual([1])
     expect(removedAutonomyLines(`source.via === "auto-answer"; ${source}`)).toEqual([1])

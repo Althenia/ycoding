@@ -1906,6 +1906,27 @@ describe("lifecycle events", () => {
     expect(visibleTranscriptMessages(loaded.messages).map((message) => message.id)).toEqual(["u1", "lc_2", "a1", "lc_3"])
   })
 
+  test("mixed history and incoming events retain harness records outside the visible transcript", () => {
+    const history = [
+      { type: "session.harness.proposed", id: "harness_history", created: 15, data: { sessionID: "ses_a", candidates: 2 } },
+      recorded("lc_history", 20),
+      recorded("lc_quiet", 21, "complete", "answered"),
+    ].reduce(applyLifecycleEvent, base())
+    const incoming = applySessionEvent(history, {
+      type: "session.harness.adopted",
+      id: "harness_incoming",
+      created: 39,
+      data: { sessionID: "ses_a", version: "v2", parent: "v1" },
+    }, 39)
+    const updated = applySessionEvent(incoming, recorded("lc_incoming", 40, "complete", "truncated"), 40)
+    expect(history.lifecycle?.entries.map(({ id, kind }) => [id, kind])).toContainEqual(["harness_history", "harness"])
+    expect(updated.lifecycle?.entries.filter(({ kind }) => kind === "harness").map(({ id }) => id)).toEqual(["harness_history", "harness_incoming"])
+    expect([history, updated].map(({ messages }) => visibleTranscriptMessages(messages).map(({ id }) => id))).toEqual([
+      ["u1", "lc_history", "a1"],
+      ["u1", "lc_history", "a1", "lc_incoming"],
+    ])
+  })
+
   test("malformed and invisible entries produce no row", () => {
     expect(applyLifecycleEvent(base(), { type: "session.lifecycle.recorded", id: "x", data: {} })).toEqual(base())
     const quiet = applyLifecycleEvent(applyLifecycleEvent(base(), recorded("lc_c", 20, "continue", "tool_results")), recorded("lc_a", 21, "complete", "answered"))

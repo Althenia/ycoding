@@ -6,6 +6,7 @@ import { Collapsible } from "../../ui/collapsible"
 import { Modal } from "../../ui/modal"
 import { watchVisualViewport } from "../../ui/visual-viewport"
 import { catalogKey, type CatalogTarget, type CatalogView, type FileOption } from "../catalog"
+import { autonomyCategories, requiresYoloConfirmation, type AutonomyMode } from "../autonomy"
 import { useRemote } from "../context"
 import { defaultComposerModel, readPreferredModel, readRecentModels, rememberRecentModel, writePreferredModel } from "../preferences"
 import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
@@ -15,7 +16,7 @@ import { applyMention, autocompleteBound, effortLabel, effortLevel, modelSelecti
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl, ReasoningEffort } from "./model-control"
-import { requestAutonomousDialog } from "./autonomous-dialog"
+import { AutonomyRisk } from "./autonomous-dialog"
 import { ComposerStatus } from "./status-bar"
 import { composerDockCollapsed, composerReserve, type ComposerDockEvent } from "./composer-dock"
 import { SharedComposerSurface } from "./shared-workspace"
@@ -514,7 +515,7 @@ export function MiniComposer(props: {
       setAttachmentError("Remove attachments and mentions before running this slash action.")
       return
     }
-    const files = [...(requested.input && "files" in requested.input ? requested.input.files ?? [] : []), ...attachments().map((item) => ({ uri: item.uri, name: item.name }))]
+    const files = [...("input" in requested && requested.input && "files" in requested.input ? requested.input.files ?? [] : []), ...attachments().map((item) => ({ uri: item.uri, name: item.name }))]
     if (files.length > 64) { setAttachmentError("A message can contain at most 64 files. Remove an attachment before sending."); return }
     const generation = attachmentGeneration
     const submittedParts = parts()
@@ -691,9 +692,33 @@ function SuggestDialog(props: {
   </Modal>
 }
 
-export function Composer(props: { readonly sessionID?: string; readonly running: boolean; readonly canSend: boolean; readonly sendDisabled?: boolean; readonly metadataMount?: HTMLElement; readonly companionContextOpen?: boolean; readonly onOpenContext?: () => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
+export type ComposerApproval = (mode: AutonomyMode, sessionID: string, returnFocus: HTMLElement) => Promise<boolean>
+
+export function Composer(props: { readonly sessionID?: string; readonly running: boolean; readonly canSend: boolean; readonly sendDisabled?: boolean; readonly metadataMount?: HTMLElement; readonly companionContextOpen?: boolean; readonly onOpenContext?: () => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void; readonly registerPaletteApproval?: (approve: ComposerApproval) => () => void }): JSX.Element {
   const remote = useRemote()
   const [suggestion, setSuggestion] = createSignal<{ readonly hint?: string; readonly returnFocus: HTMLElement }>()
+  const [approvalRisk, setApprovalRisk] = createSignal<{ readonly sessionID: string; readonly deviceID: string; readonly generation: number; readonly returnFocus: HTMLElement; readonly draft?: string }>()
+  const approvalRiskCurrent = () => {
+    const request = approvalRisk()
+    const scope = remote.scope()
+    return request && props.sessionID === request.sessionID && remote.state().view?.id === request.sessionID && scope?.deviceID === request.deviceID && scope.generation === request.generation ? request : undefined
+  }
+  const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
+  createEffect(() => { if (!approvalRiskCurrent() || !reachable()) setApprovalRisk(undefined) })
+  let closeApprovalRisk: (() => void) | undefined
+  const approve = async (mode: AutonomyMode, sessionID: string, draft?: string, opener?: HTMLElement) => {
+    const current = remote.state().view
+    if (!reachable() || props.sessionID !== sessionID || current?.id !== sessionID || !current.autonomy || approvalRisk()) return false
+    if (autonomyCategories.every((category) => current.autonomy?.[category] === mode)) return true
+    const change = { permissions: mode, guardrails: mode, answers: mode }
+    if (!requiresYoloConfirmation(current.autonomy, change)) return remote.store.setAutonomous(change)
+    const scope = remote.scope()
+    const active = document.activeElement
+    const returnFocus = opener ?? (active instanceof HTMLElement && active !== document.body ? active : composerMount?.querySelector("textarea"))
+    if (!scope || !returnFocus) return false
+    setApprovalRisk({ ...scope, sessionID, returnFocus, draft })
+    return false
+  }
   let composerMount: HTMLDivElement | undefined
   const text = () => props.sessionID ? remote.state().drafts[props.sessionID] ?? "" : ""
   const toggleKeepAwake = async () => {
@@ -703,11 +728,10 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
     if (result.message) throw new Error(result.message)
     return result.reached
   }
-  const openAutonomous = () => {
-    if (remote.state().view?.autonomy === undefined) return false
-    requestAutonomousDialog()
-    return true
-  }
+  onMount(() => {
+    const release = props.registerPaletteApproval?.((mode, sessionID, returnFocus) => approve(mode, sessionID, undefined, returnFocus))
+    if (release) onCleanup(release)
+  })
   return <div class="mini-composer__mount" ref={composerMount}>
     <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} showStatus onInterrupt={() => void remote.store.interrupt()} onSubmit={async (value) => {
       const sessionID = props.sessionID
@@ -726,13 +750,22 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
           : value.kind === "compact" ? await remote.store.compactSession()
           : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
             : value.kind === "skill" ? await remote.store.activateSkill(value.input.skill)
-              : value.kind === "autonomous" ? openAutonomous()
+              : value.kind === "approvalMode" ? await approve(value.mode, sessionID, draft)
                 : value.kind === "defer" ? remote.state().view?.autonomy === undefined ? false : await remote.store.setDefer(!(remote.state().view?.autonomy?.effective?.deferred ?? (remote.state().view?.autonomy?.defer !== undefined)))
                   : value.kind === "keepAwake" ? await toggleKeepAwake()
                     : false
       if (result && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
       return result
     }} />
+    <Show when={approvalRiskCurrent()} keyed>{(request) => <Modal class="overlay--autonomous" label="Enable YOLO" returnFocus={request.returnFocus} onClose={() => setApprovalRisk(undefined)} requestClose={(close) => { closeApprovalRisk = close }}>
+      <AutonomyRisk reachable={reachable()} onCancel={() => closeApprovalRisk?.()} onAccept={() => {
+        if (!reachable() || approvalRiskCurrent() !== request) return
+        closeApprovalRisk?.()
+        void remote.store.setAutonomous({ permissions: "yolo", guardrails: "yolo", answers: "yolo" }).then((accepted) => {
+          if (accepted && request.draft !== undefined && remote.state().drafts[request.sessionID] === request.draft) remote.store.setDraft(request.sessionID, "")
+        })
+      }} />
+    </Modal>}</Show>
     <Show when={suggestion()} keyed>{(request) => <SuggestDialog returnFocus={request.returnFocus} onClose={() => setSuggestion(undefined)} onConfirm={(memory) => { void remote.store.requestPrediction({ memory, ...(request.hint ? { hint: request.hint } : {}) }) }} />}</Show>
   </div>
 }

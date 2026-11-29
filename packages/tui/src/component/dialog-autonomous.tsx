@@ -10,6 +10,8 @@ import {
   autonomyModeWord,
   autonomyRows,
   cycleAutonomyMode,
+  yoloAcceptLabel,
+  yoloRisk,
   type AutonomyCategory,
   type AutonomyChange,
   type AutonomyDefaults,
@@ -173,8 +175,8 @@ export function DialogAutonomous(props: {
     />}>
       {(request) => <DialogConfirm
         title={request().type === "default" ? "Save YOLO default" : "Enable YOLO"}
-        message="Each YOLO category disables its blockers. With all categories in YOLO, all blockers are disabled: hard, catastrophic and destructive guardrails, permission blocks, and all questions, including free-text and open questions. Progression is aggressive. You accept full responsibility for its actions."
-        label={request().type === "default" ? "Accept risk & save YOLO default" : "Accept risk & enable YOLO"}
+        message={yoloRisk}
+        label={request().type === "default" ? "Accept risk & save YOLO default" : yoloAcceptLabel}
         preserveLabel
         keepOpen
         onConfirm={() => {

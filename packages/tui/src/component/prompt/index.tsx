@@ -32,6 +32,7 @@ import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { promptSkillMentions, promptSkillMetadata } from "../../prompt/skill"
 import { usePromptStash } from "../../prompt/stash"
+import { DialogConfirm } from "../../ui/dialog-confirm"
 import { DialogStash } from "../dialog-stash"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
 import { useRenderer, type JSX } from "@opentui/solid"
@@ -59,7 +60,11 @@ import {
   confirmSessionCreation,
   createSessionID,
   goalToggleAction,
+  allAutonomyChange,
+  approvalShortcuts,
   autonomyAutomated,
+  yoloAcceptLabel,
+  yoloRisk,
   parseGoalCommand,
   restoreSessionSubmission,
   retainSessionSubmission,
@@ -180,6 +185,7 @@ export type PromptRef = {
   blur(): void
   focus(): void
   submit(): void
+  openApprovalSettings?(): void
 }
 
 const DRAFT_RETENTION_MIN_CHARS = 20
@@ -900,17 +906,21 @@ export function Prompt(props: PromptProps) {
           await applyGoalCommand(parsed?.goal || undefined)
         },
       },
-      {
-        title: "Autonomous",
-        description: "permissions, guardrails, and answers",
-        name: "session.autonomy.dialog",
+      ...approvalShortcuts.map(({ name, mode, title }) => ({
+        title: `Set approval mode to ${title}`,
+        name: `session.autonomy.${name}`,
         category: "Session",
         palette: true,
-        slash: { name: "autonomous" },
+        slash: { name },
         run: async () => {
-          dialog.replace(() => <DialogAutonomous autonomy={() => props.autonomy} save={saveAutonomy} defaults={autonomyDefaults} />)
+          const before = props.autonomy
+          const sessionID = props.sessionID
+          if (!before || (before.permissions === mode && before.guardrails === mode && before.answers === mode)) return
+          if (mode === "yolo" && !(await DialogConfirm.show(dialog, "Enable YOLO", yoloRisk, yoloAcceptLabel, true))) return
+          if (props.sessionID !== sessionID || !props.autonomy) return
+          try { await saveAutonomy(allAutonomyChange(mode)) } catch (error) { toast.error(error) }
         },
-      },
+      })),
       {
         title: "Toggle deferred reviews",
         name: "session.autonomy.defer",
@@ -1044,6 +1054,9 @@ export function Prompt(props: PromptProps) {
     },
     submit() {
       void submit()
+    },
+    openApprovalSettings() {
+      dialog.replace(() => <DialogAutonomous autonomy={() => props.autonomy} save={saveAutonomy} defaults={autonomyDefaults} />)
     },
   }
 
@@ -1874,10 +1887,14 @@ export function Prompt(props: PromptProps) {
       await applyGoalCommand(normalized.slice(5).trim() || undefined)
       return true
     }
-    const autonomySlash = (["defer", "autonomous"] as const).find((name) => normalized === `/${name}`)
-    if (autonomySlash) {
+    const autonomyHead = parseSlashHead(normalized)
+    if (autonomyHead && (autonomyHead.name === "defer" || approvalShortcuts.some(({ name }) => autonomyHead.name === name))) {
+      if (autonomyHead.arguments.trim()) {
+        toast.show({ message: `Use /${autonomyHead.name} without arguments.`, variant: "warning" })
+        return false
+      }
       clearPrompt()
-      const command = keymapCommands().find((item) => item.slash?.name === autonomySlash)
+      const command = keymapCommands().find((item) => item.slash?.name === autonomyHead.name)
       if (command) await command.run(undefined)
       return true
     }

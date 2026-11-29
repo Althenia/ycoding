@@ -1,7 +1,7 @@
 import { SCHEMES, SCHEME_IDS, type SchemeID } from "../../theme/schemes"
 import { themePreferenceLabel, type ThemePreference } from "../../theme/theme"
-import { autonomyLabels, type AutonomyModes } from "../autonomy"
-import { submission } from "./composer-logic"
+import type { AutonomyMode } from "../autonomy"
+import { approvalActions, submission } from "./composer-logic"
 import type { RemoteView } from "./shell-model"
 import type { ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
@@ -22,7 +22,7 @@ export type PaletteIntent =
   | { readonly type: "compact" }
   | { readonly type: "interrupt" }
   | { readonly type: "stopGoal" }
-  | { readonly type: "autonomous" }
+  | { readonly type: "approvalMode"; readonly mode: AutonomyMode }
   | { readonly type: "defer"; readonly defer: boolean }
   | { readonly type: "keepAwake" }
   | { readonly type: "refreshInteraction" }
@@ -63,7 +63,7 @@ export type PaletteContext = {
     readonly id: string
     readonly running: boolean
     readonly managedChild: boolean
-    readonly autonomous?: AutonomyModes
+    readonly canSetApproval?: boolean
     readonly goalActive: boolean
     readonly deferred?: boolean
     readonly canRefreshInteraction?: boolean
@@ -118,14 +118,13 @@ function sessionActions(context: PaletteContext): readonly PaletteAction[] {
     ...(session.goalActive
       ? [{ id: "session.goal.stop", title: "Stop goal", description: "End the active autonomous goal", group: "Session" as const, keywords: "goal autonomous cancel", intent: { type: "stopGoal" as const } }]
       : []),
-    ...(session.autonomous === undefined ? [] : [{
-      id: "session.autonomous",
-      title: "Open Autonomous controls",
-      description: autonomyLabels(session.autonomous).join(" · "),
-      group: "Session" as const,
-      keywords: "/autonomous autonomy manual yolo auto permissions guardrails answers approval",
-      intent: { type: "autonomous" as const },
-    }]),
+    ...(session.canSetApproval ? Object.entries(approvalActions).map(([name, { mode, description }]): PaletteAction => ({
+      id: `session.approval.${name}`,
+      title: description,
+      group: "Session",
+      keywords: `/${name}`,
+      intent: { type: "approvalMode", mode },
+    })) : []),
     ...(session.deferred === undefined ? [] : [{ id: "session.defer", title: session.deferred ? "Disable defer" : "Enable defer", description: "Unresolved manual decisions wait in Review; keep-awake is held while deferred", group: "Session" as const, keywords: "/defer autonomy", intent: { type: "defer" as const, defer: !session.deferred } }]),
     { id: "machine.keepAwake", title: "Toggle keep machine awake", description: "Flip this machine's manual keep-awake preference", group: "Session" as const, keywords: "/keep-awake machine sleep lid", intent: { type: "keepAwake" as const } },
   ]
@@ -135,7 +134,7 @@ function commandActions(context: PaletteContext): readonly PaletteAction[] {
   const session = context.session
   if (!session || !context.connected || session.managedChild) return []
   return context.commands
-    .filter((command) => !["compact", "goal", "autonomous", "suggest", "prompt", "sleep", "wake", "defer", "keep-awake"].includes(command.name))
+    .filter((command) => !Object.hasOwn(approvalActions, command.name) && !["compact", "goal", "suggest", "prompt", "sleep", "wake", "defer", "keep-awake"].includes(command.name))
     .filter((command) => submission(`/${command.name}`, [], {
       status: "ready",
       agents: [],

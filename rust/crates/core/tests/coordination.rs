@@ -485,27 +485,27 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
         (
             Role::Master,
             false,
-            "870bf77566eec82fb757ba844ce19e2def1c880f27f60f24a08db64b3db4145f",
+            "58a678afc4f5b99b35cc9df579554f1006930fd3c2b9b59904148fe8846c63a7",
         ),
         (
             Role::Master,
             true,
-            "870bf77566eec82fb757ba844ce19e2def1c880f27f60f24a08db64b3db4145f",
+            "58a678afc4f5b99b35cc9df579554f1006930fd3c2b9b59904148fe8846c63a7",
         ),
         (
             Role::Supervisor,
             false,
-            "9aa0883c57afc67fbe11591b1fdaadc7855b02e6b14027ae0182b3be2fc53dfc",
+            "6d9b365d243ed971967957f0aa12013ab4935f2dbd03abdba2a37b0cd1280819",
         ),
         (
             Role::Supervisor,
             true,
-            "9aa0883c57afc67fbe11591b1fdaadc7855b02e6b14027ae0182b3be2fc53dfc",
+            "6d9b365d243ed971967957f0aa12013ab4935f2dbd03abdba2a37b0cd1280819",
         ),
         (
             Role::Executor,
             false,
-            "5500abe460a073cf8c83f5a38c109e241356805af9cba6ccce214cc8235fe230",
+            "b31221e82e775fc96373970c10b56e881f9cd59c8664151886cb2b61930420e6",
         ),
         (
             Role::Executor,
@@ -527,7 +527,7 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
             let expected = if coordinating {
                 "c041987d38cfa740ce9e90c29299b41eaa18739ac350226615b89c0276e3d410"
             } else {
-                "7bdaa3c877d9a28c9fd95676a86da92554eae3a59a9496807af18883369cd173"
+                "b4919c404013baa7fbb2ccb7752d428b16ca9f023f98942167c2de087be39149"
             };
             assert_eq!(
                 digest(&(source.changed)(&previous, &value).unwrap()),
@@ -549,39 +549,16 @@ fn once(value: &LosslessString, text: &str) {
 }
 
 #[test]
-fn member_assignments_and_executor_guidance_scale_disjoint_lanes_to_the_work() {
-    for role in [Role::Master, Role::Supervisor, Role::Executor] {
-        let value = coordination::instructions::initial(role, false);
-        for clause in [
-            "Scale executor subagent fanout from 0..5 across genuinely disjoint file and check lanes",
-            "Keep small or coupled work in one Session",
-            "Never introduce ceremony, handoffs, slots, or resource-limitation throttling; run independent builds, typechecks, and selected checks directly in parallel.",
-        ] {
-            once(&value, clause);
-        }
-        let text = value.as_str().unwrap();
-        assert!(text.contains("one writer per file"));
-        for stale in [
-            "require five subagents",
-            "run five subagents",
-            "at most one heavy build",
-        ] {
-            assert!(!text.contains(stale), "{stale}");
-        }
-    }
-}
-
-#[test]
 fn every_role_honors_explicit_main_agent_versus_subagent_model_and_profile_splits() {
     let split = "Honor explicit main-agent versus subagent provider, model, variant, and profile splits: keep the main Session on its designated model and profile, switch active direct children and launch subagents on their designated subagent model and profile, and substitute no other profile.";
     for role in [Role::Master, Role::Supervisor, Role::Executor] {
         let value = coordination::instructions::initial(role, false);
         once(&value, split);
         assert!(
-            value
+            !value
                 .as_str()
                 .unwrap()
-                .contains("Scale executor subagent fanout from 0..5 across genuinely disjoint file and check lanes")
+                .contains("Scale executor subagent fanout")
         );
     }
     assert!(
@@ -597,8 +574,6 @@ fn coordination_guidance_preserves_owner_routing_native_gates_and_complete_deliv
     for role in [Role::Master, Role::Supervisor] {
         let value = coordination::instructions::initial(role, false);
         for clause in [
-            "When the coordinator is instructed to do project work, delegate it.",
-            "As Master, decompose the assigned work into independent scopes without waiting to be asked and delegate each scope (including single-member work) to the appropriate supervisor/owner, using `assign` to establish or transfer supervisor ownership.",
             "The supervising owner resolves the target repository's folder, its canonical checkout or a designated managed worktree, before enrollment. Create each repository member with `directory` placement at that folder, never at the Project's folder unless it is the same repository.",
             "verify that its Location is the target repository's folder: its canonical checkout or one of its managed worktrees. Never place a member at the Project's folder unless that folder is the same repository.",
             "Reserve `~/.local/share/ycoding/tasks/` for scratch files, logs, and evidence; never use it or any subdirectory of it as a Project member Location, in any case.",
@@ -609,7 +584,6 @@ fn coordination_guidance_preserves_owner_routing_native_gates_and_complete_deliv
             "Deny rules and permission ceilings still hold",
             "preserve Session and Project histories intact without deleting history as cleanup",
             "unfinished member work or pending family requests stay open with their recorded owner until settled",
-            "Start ready work immediately as soon as its inputs are final, without slots, handoffs, ceremony, or resource-limitation waits.",
             "Preserve the provenance of a one-lane pause or scheduling decision; never hold members on ceremony, handoffs, slots, or resource-limitation waits.",
         ] {
             once(&value, clause);
@@ -1015,10 +989,14 @@ async fn runtime_projects_controls_revokes_owner_authority_and_replays_without_w
 }
 #[test]
 fn coordinators_delegate_all_project_work_without_direct_master_defaults() {
-    let rule = "When the coordinator is instructed to do project work, delegate it. The master coordinates and delegates to the appropriate supervisor/owner; that supervisor creates, updates, or steers suitable member sessions, and those members execute, verify, and deliver. The master does not do project work or directly create, steer, update, or manage member sessions.";
+    let rule =
+        "Route each assignment through its recorded supervisor, even if it needs only one member.";
     for role in [Role::Master, Role::Supervisor] {
         let value = coordination::instructions::initial(role, false);
-        once(&value, rule);
+        assert_eq!(
+            value.as_str().unwrap().matches(rule).count(),
+            usize::from(role == Role::Master)
+        );
         for stale in [
             "Default to direct Master",
             "more than three long-running parallel members",
@@ -1051,54 +1029,32 @@ fn coordinators_delegate_all_project_work_without_direct_master_defaults() {
     }
 }
 
-#[test]
-fn project_roles_inherit_the_base_swarm_rule_without_separate_coordination_text() {
-    use std::{collections::BTreeMap, path::Path};
-    use ycoding_core::resources::{agent, config::Roots};
-    let roots = Roots::runtime(
-        Path::new("/home/fixture"),
-        Path::new("/tmp"),
-        &BTreeMap::new(),
-    )
-    .unwrap();
-    let catalog =
-        agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound).unwrap();
-    let system = |id: &str| {
-        catalog
-            .iter()
-            .find(|agent| agent.id == id.into())
-            .and_then(|agent| agent.system.as_ref())
-            .unwrap()
-            .to_utf8()
-            .unwrap()
-    };
-    let rule = "Default to full native Swarm execution for every Session, whether Project Master, Project member or standalone, and treat single-lane execution as the exception for indivisible or tightly coupled work.";
-    let sessions = [
-        ("normal", "god", None),
-        ("master", "god", Some(Role::Master)),
-        ("member", "zeus", Some(Role::Executor)),
-    ];
-    for (name, id, role) in sessions {
-        let mut text = system(id);
-        if let Some(role) = role {
-            let injected = coordination::instructions::initial(role, false);
-            let injected = injected.as_str().unwrap();
-            for separate in [
-                "swarm",
-                "Launch every ready",
-                "never launch filler",
-                "native subagents and run them concurrently",
-                "coordination.subagent.request.blocked",
-            ] {
-                assert!(!injected.contains(separate), "{name}: {separate}");
-            }
-            text.push_str("\n\n");
-            text.push_str(injected);
-        }
-        assert_eq!(text.matches(rule).count(), 1, "{name}");
-        assert!(
-            text.find("Work agentically:").unwrap() < text.find(rule).unwrap(),
-            "{name}"
-        );
-    }
+mod prompt_support;
+
+#[tokio::test]
+async fn master_effective_prompt_routes_delegation_through_recorded_owners() {
+    let world = prompt_support::world().await;
+    let text = prompt_support::effective_prompt(&world, "ses_master", "god").await;
+    prompt_support::assert_swarm(&text);
+    assert!(text.contains("Project role: Master. Route Project work through recorded owners"));
+    assert!(text.contains(
+        "As Master, send work instructions to supervisor subagents with `subagent_control`."
+    ));
+    assert!(!text.contains("Project role: supervisor."));
+    println!("<<<master>>>\n{text}\n<<<end:master>>>");
+}
+
+#[tokio::test]
+async fn supervisor_effective_prompt_routes_delegation_to_owned_members() {
+    let world = prompt_support::world().await;
+    let text = prompt_support::effective_prompt(&world, "ses_supervisor", "zeus").await;
+    prompt_support::assert_swarm(&text);
+    assert!(text.contains("Project role: supervisor. Act only on the Sessions you own"));
+    assert!(text.contains(
+        "As supervisor, send work instructions to owned Project members with `project`."
+    ));
+    assert!(text.contains("you cannot call the `project` tool's Master-only create"));
+    assert!(!text.contains("As Master or a supervising owner, create member Sessions"));
+    assert!(!text.contains("Project role: Master."));
+    println!("<<<supervisor>>>\n{text}\n<<<end:supervisor>>>");
 }

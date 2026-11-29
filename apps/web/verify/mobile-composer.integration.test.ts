@@ -45,7 +45,7 @@ for (const [width, height] of viewports) for (const theme of ["light", "dark"]) 
           escaped: [...mount.querySelectorAll('.composer__row button, .composer__row textarea, .session-status__mode')].filter(item => item.getClientRects().length > 0).filter(item => { const rect = item.getBoundingClientRect(); return rect.left < row.left - 1 || rect.right > row.right + 1 || rect.left < 0 || rect.right > innerWidth }).map(item => item.getAttribute('aria-label') ?? item.className),
           undersized: ${width < 768 ? "boxes.filter(([, rect]) => rect.width < 44 || rect.height < 44).map(([name]) => name)" : "[]"},
           words: document.querySelector('#session-companion-panel .session-status__active-goal').textContent.trim(),
-          trigger: auto.innerText.trim(),
+          trigger: auto.querySelector('.session-status__autonomous-label').textContent.trim(),
           name: auto.getAttribute('aria-label'),
           title: auto.getAttribute('data-tooltip'),
           chips: [...document.querySelectorAll('#session-companion-panel .session-status__mode')].filter(item => item.getClientRects().length > 0).map(item => item.innerText.trim()),
@@ -60,12 +60,12 @@ for (const [width, height] of viewports) for (const theme of ["light", "dark"]) 
       expect(layout.escaped).toEqual([])
       expect(layout.undersized).toEqual([])
       expect(layout.words).toBe("Goal active · Finish task")
-      expect(layout.name).toBe("Autonomous: Permissions Auto, Guardrails Auto, Answers Manual")
+      expect(layout.name).toBe("Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual")
       expect(layout.title).toBe(layout.name)
-      expect(layout.chips).toEqual(["Permissions Auto", "Guardrails Auto"])
+      expect(layout.chips).toEqual([])
       expect(layout.codes).toBe(false)
-      expect(layout.trigger).toBe(width < 768 ? "Mixed" : "Autonomous")
-      expect(layout.names).toEqual(["Attach files", "Steer mode; switch to Queue", "Interrupt the running step", "Send prompt", "Autonomous: Permissions Auto, Guardrails Auto, Answers Manual", "Goal active"])
+      expect(layout.trigger).toBe("Mixed")
+      expect(layout.names).toEqual(["Attach files", "Steer mode; switch to Queue", "Interrupt the running step", "Send prompt", "Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual", "Goal active"])
       expect(layout.draftLabel).toBe("Message your agent")
       expect(layout.draftHeight).toBeGreaterThanOrEqual(44)
       if (width < 768) expect(layout.summaryHeight).toBeLessThanOrEqual(320)
@@ -82,7 +82,7 @@ for (const [width, height] of [[768, 1024], [820, 1180], [1024, 768], [1440, 900
       await openComposer(page, theme)
       const idle = await page.evaluate(`document.querySelector('${composer} .composer__row').getBoundingClientRect().height`, decodeNumber)
       await page.evaluate(`window.composerSetGoalStatus('active')`)
-      await wait(page, `document.querySelector('#session-companion-panel .session-status__active-goal') !== null && document.querySelectorAll('#session-companion-panel .session-status__mode').length === 2`)
+      await wait(page, `document.querySelector('#session-companion-panel .session-status__active-goal') !== null`)
       await settle(page)
       const geometry = await page.evaluate(`(() => {
         const mount = document.querySelector('${composer}'), row = mount.querySelector('.composer__row'), box = row.getBoundingClientRect()
@@ -99,7 +99,7 @@ for (const [width, height] of [[768, 1024], [820, 1180], [1024, 768], [1440, 900
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, row: (decodeNumber)(record["row"]), sameLine: (decodeBoolean)(record["sameLine"]), detailsOutsideComposer: (decodeBoolean)(record["detailsOutsideComposer"]), goalText: (decodeBoolean)(record["goalText"]), words: (decodeArray(decodeString))(record["words"]) } })
       expect(geometry.sameLine).toBe(true)
       expect(geometry.detailsOutsideComposer).toBe(true)
-      expect(geometry.words).toEqual(["Permissions Auto", "Guardrails Auto"])
+      expect(geometry.words).toEqual([])
       expect(geometry.goalText).toBe(true)
       expect(geometry.row).toBeLessThanOrEqual(idle + 1)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
@@ -181,7 +181,7 @@ test("send follows the draft, a missing connection disables editing without hidi
       await type(page, `${composer} textarea`, "Check the mobile layout")
       expect(await page.evaluate(`${send}.disabled`)).toBe(false)
       await page.evaluate(`window.composerPredictionEnabled(false)`)
-      expect(await page.evaluate(`({ field: document.querySelector('${composer} textarea').disabled, send: ${send}.disabled, attach: document.querySelector('${composer} .composer__attach').disabled, autonomy: document.querySelector('${composer} .session-status__autonomous-trigger').disabled, label: document.querySelector('${composer} .session-status__autonomous-trigger').getAttribute('aria-label') })`)).toEqual({ field: true, send: true, attach: true, autonomy: false, label: "Autonomous: Autonomous Manual" })
+      expect(await page.evaluate(`({ field: document.querySelector('${composer} textarea').disabled, send: ${send}.disabled, attach: document.querySelector('${composer} .composer__attach').disabled, autonomy: document.querySelector('${composer} .session-status__autonomous-trigger').disabled, label: document.querySelector('${composer} .session-status__autonomous-trigger').getAttribute('aria-label') })`)).toEqual({ field: true, send: true, attach: true, autonomy: false, label: "Approval: Always Ask" })
       await page.evaluate(`window.composerPredictionEnabled(true); window.composerFailCatalogs()`)
       await wait(page, `document.querySelector('${composer} button[aria-label="Retry agent and model catalog"]') !== null`)
       expect(await page.evaluate(`(() => { const retry = document.querySelector('${composer} button[aria-label="Retry agent and model catalog"]').getBoundingClientRect(), row = document.querySelector('${composer} .composer__row').getBoundingClientRect(), trigger = document.querySelector('${composer} .composer__mobile-trigger'); return { height: retry.height, inside: retry.left >= row.left - 1 && retry.right <= row.right + 1, trigger: trigger === null || trigger.disabled } })()`)).toMatchObject({ inside: true, trigger: true })
@@ -205,10 +205,14 @@ test("below tablet width Autonomous and Goal open named focus-contained sheets a
       await page.evaluate(`window.composerSetGoalStatus('active')`)
       await wait(page, `document.querySelector('${composer} .session-status__goal-trigger')?.getAttribute('aria-label') === 'Goal active'`)
       const autonomy = `document.querySelector('${composer} .session-status__autonomous-trigger')`
+      const overflow = `document.querySelector('${composer} .composer-toolbar__more:not([hidden])')`
+      if (width < 768) await wait(page, `${overflow} !== null`)
+      await page.evaluate(`if (${overflow}?.getAttribute('aria-expanded') === 'false') ${overflow}.click()`)
+      await wait(page, `!${autonomy}.closest('[inert]') && getComputedStyle(${autonomy}).visibility === 'visible'`)
       await page.evaluate(`${autonomy}.focus(); ${autonomy}.click()`)
       await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
       await settle(page)
-      expect(await page.evaluate(`({ label: document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label'), rows: ['permissions','guardrails','answers'].map(category => document.querySelector('#autonomous-row-' + category).getAttribute('aria-label')), inside: (() => { const rect = document.querySelector('dialog.overlay--autonomous .overlay__surface').getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight })() })`)).toEqual({ label: "Autonomous", rows: ["Permissions: Auto", "Guardrails: Auto", "Answers: Manual"], inside: true })
+      expect(await page.evaluate(`({ label: document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label'), rows: ['permissions','guardrails','answers'].map(category => document.querySelector('#autonomous-row-' + category).getAttribute('aria-label')), inside: (() => { const rect = document.querySelector('dialog.overlay--autonomous .overlay__surface').getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight })() })`)).toEqual({ label: "Autonomous", rows: ["Permissions: Auto, default Manual", "Guardrails: Auto, default Manual", "Answers: Manual, default Manual"], inside: true })
       if (!reduced) await capture(page, `mobile-autonomous-sheet-${width}`)
       for (let step = 0; step < 8; step += 1) {
         await page.pressKey("Tab", "Tab", 9)

@@ -105,27 +105,19 @@ describe("palette availability", () => {
     expect(titles("/keep-awake")[0]).toBe("Toggle keep machine awake")
   })
 
-  test("Autonomous is one control offered only when the Session's modes are reported", () => {
-    for (const id of ["session.yolo", "session.autoPermission", "session.autoGuardrail", "session.autoAnswer", "session.autonomous"]) expect(ids(base)).not.toContain(id)
-    const reported = { ...base, session: { ...base.session!, autonomous: { permissions: "manual", guardrails: "manual", answers: "manual" } as const } }
-    const actions = paletteActions(reported).filter((action) => /yolo|auto/i.test(action.id))
-    expect(actions).toHaveLength(1)
-    expect(actions[0]).toMatchObject({
-      id: "session.autonomous",
-      title: "Open Autonomous controls",
-      description: "Autonomous Manual",
-      group: "Session",
-      intent: { type: "autonomous" },
-    })
-    expect(actions[0]?.title).not.toMatch(/[0-9]/)
-    const mixed = { ...base, session: { ...base.session!, autonomous: { permissions: "auto", guardrails: "yolo", answers: "manual" } as const } }
-    expect(paletteActions(mixed).find((action) => action.id === "session.autonomous")?.description).toBe("Permissions Auto · Guardrails YOLO · Answers Manual")
-    expect(ids({ ...reported, session: { ...reported.session, managedChild: true } })).not.toContain("session.autonomous")
-    expect(ids({ ...reported, connected: false })).not.toContain("session.autonomous")
-    const titles = (query: string) => filterPaletteActions(paletteActions(reported), query).map((action) => action.title)
-    expect(titles("/autonomous")[0]).toBe("Open Autonomous controls")
-    expect(titles("manual yolo auto")).toEqual(["Open Autonomous controls"])
-    expect(titles("yolo")).toEqual(["Open Autonomous controls"])
+  test("approval replacements are the only palette controls for a loaded Session", () => {
+    const reported = { ...base, session: { ...base.session!, canSetApproval: true } }
+    const modes = [["always-ask", "manual", "Always Ask"], ["auto", "auto", "Auto"], ["yolo", "yolo", "YOLO"]] as const
+    for (const [name, mode, title] of modes) {
+      const action = { id: `session.approval.${name}`, title: `Set approval mode to ${title}`, group: "Session", intent: { type: "approvalMode", mode } }
+      const configured = { ...reported, commands: [...reported.commands, { name }] }
+      const matches = filterPaletteActions(paletteActions(configured), `/${name}`)
+      expect(matches[0]).toMatchObject(action)
+      expect(matches.filter((entry) => entry.id === action.id)).toHaveLength(1)
+      expect(matches.some((entry) => entry.id === `command.${name}`)).toBe(false)
+      for (const context of [base, { ...reported, session: { ...reported.session, managedChild: true } }, { ...reported, connected: false }]) expect(ids(context)).not.toContain(action.id)
+    }
+    expect(filterPaletteActions(paletteActions(reported), "/autonomous").map((entry) => entry.title)).not.toContain("Open Autonomous controls")
   })
 
   test("defer holds unresolved manual decisions in Review", () => {
@@ -138,7 +130,6 @@ describe("palette availability", () => {
     expect(ids(base)).not.toContain("command.compact")
     expect(ids(base)).not.toContain("command.goal")
     expect(ids(base)).not.toContain("command.suggest")
-    expect(ids({ ...base, commands: [...base.commands, { name: "autonomous" }] })).not.toContain("command.autonomous")
   })
 
   test("slash actions unavailable in the web composer are omitted from Commands", () => {
@@ -154,8 +145,8 @@ describe("palette availability", () => {
   })
 
   test("a running Session offers interrupt and an active goal offers stop", () => {
-    const running = ids({ ...base, session: { ...base.session!, running: true, goalActive: true, autonomous: { permissions: "yolo", guardrails: "yolo", answers: "yolo" } } })
-    expect(running).toEqual(expect.arrayContaining(["session.interrupt", "session.goal.stop", "session.autonomous"]))
+    const running = ids({ ...base, session: { ...base.session!, running: true, goalActive: true, canSetApproval: true } })
+    expect(running).toEqual(expect.arrayContaining(["session.interrupt", "session.goal.stop", "session.approval.always-ask", "session.approval.auto", "session.approval.yolo"]))
   })
 
   test("a managed subagent view offers only interrupt among Session actions", () => {

@@ -89,8 +89,11 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
             &"test".into(),
             std::slice::from_ref(&user),
             &mut request,
-            4096,
-            2048,
+            ycoding_core::session::recall::Window {
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+            &[],
         )
         .await;
     assert!(appended.injected);
@@ -134,8 +137,11 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
             &"test".into(),
             &[lifecycle_user],
             &mut lifecycle_request,
-            4096,
-            2048,
+            ycoding_core::session::recall::Window {
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+            &[],
         )
         .await;
     assert!(!lifecycle.injected);
@@ -157,8 +163,11 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
             &"test".into(),
             &[weak],
             &mut abstained,
-            4096,
-            2048,
+            ycoding_core::session::recall::Window {
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+            &[],
         )
         .await;
     assert!(!appended.injected);
@@ -170,8 +179,11 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
             &"test".into(),
             std::slice::from_ref(&user),
             &mut clipped,
-            4096,
-            8,
+            ycoding_core::session::recall::Window {
+                input_limit: 4096,
+                automatic_budget: 8,
+            },
+            &[],
         )
         .await;
     assert!(!appended.injected);
@@ -185,8 +197,11 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
                 &"test".into(),
                 std::slice::from_ref(&user),
                 &mut request,
-                4096,
-                2048,
+                ycoding_core::session::recall::Window {
+                    input_limit: 4096,
+                    automatic_budget: 2048,
+                },
+                &[],
             )
             .await;
         assert_eq!(request.messages, prefix.messages);
@@ -201,7 +216,17 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
         .unwrap();
     let mut request = prefix.clone();
     recall
-        .append(&session, &"test".into(), &[user], &mut request, 4096, 2048)
+        .append(
+            &session,
+            &"test".into(),
+            &[user],
+            &mut request,
+            ycoding_core::session::recall::Window {
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+            &[],
+        )
         .await;
     assert_eq!(request.messages, prefix.messages);
 }

@@ -462,9 +462,9 @@ describe("remote responsive state behavior", () => {
       const page = await scenario("conversation-workspace", 390, "Token expiry refactor", theme)
       const status = await page.evaluate(`(() => {
         const control = document.querySelector('.composer .session-status__autonomous-trigger');
-        return { label: control?.textContent?.trim().startsWith('Autonomous Manual') ? 'Autonomous Manual' : (control?.textContent?.trim() ?? ''), visible: control instanceof HTMLElement && control.getBoundingClientRect().height > 0 && getComputedStyle(control).display !== 'none' };
+        return { label: control?.textContent?.trim() ?? '', visible: control instanceof HTMLElement && control.getBoundingClientRect().height > 0 && getComputedStyle(control).display !== 'none' };
       })()`)
-      expect(status).toEqual({ label: "Autonomous Manual", visible: true })
+      expect(status).toEqual({ label: "Always Ask", visible: true })
       expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb') !== null && document.querySelector('.conversation-breadcrumb').textContent.includes('Running') === false`)).toBe(true)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       await page.close()

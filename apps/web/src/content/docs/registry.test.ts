@@ -263,23 +263,23 @@ describe("structured decision documentation", () => {
     expect(answer).toBeUndefined()
   })
 
-  test("the Autonomous page documents the three categories, the single control, and no removed commands", () => {
+  test("the Autonomous page documents the independent settings and replacement approval commands", () => {
     const page = findDocPage("configuration/autonomous")
     expect(page?.title).toBe("Autonomous mode")
     expect(findDocPage("configuration/yolo")).toBeUndefined()
     const text = JSON.stringify(page?.sections)
-    for (const required of ["`permissions`", "`guardrails`", "`answers`", "Manual", "YOLO", "Auto", "`/autonomous`", "`1`, `2`, `3`", "--permissions", "--guardrails", "--answers", "YOLO removes every blocker", "local Manual never cancels inherited authority"]) expect(text).toContain(required)
-    for (const removed of ["/yolo", "/auto-permission", "/auto-guardrail", "/auto-answer", "--yolo", "--auto-", "autoPermission", "autoAnswer"]) expect(text).not.toContain(removed)
+    for (const required of ["`permissions`", "`guardrails`", "`answers`", "Manual", "YOLO", "Auto", "Approval chip", "command palette", "`/always-ask`", "`/auto`", "`/yolo`", "`1`, `2`, `3`", "--permissions", "--guardrails", "--answers", "YOLO removes every blocker", "local Manual never cancels inherited authority"]) expect(text).toContain(required)
+    for (const removed of ["`/autonomous`", "/auto-permission", "/auto-guardrail", "/auto-answer", "--yolo", "--auto-", "autoPermission", "autoAnswer"]) expect(text).not.toContain(removed)
     for (const slug of ["usage/tui", "usage/cli", "usage/remote", "usage/sessions", "configuration", "configuration/guardrails", "configuration/permissions", "configuration/tools", "getting-started"]) {
       const body = JSON.stringify(findDocPage(slug)?.sections)
-      for (const removed of ["/yolo", "/auto-permission", "/auto-guardrail", "/auto-answer", "/sleep", "/wake", "--yolo", "--auto-permission", "autoPermission", "autoGuardrail", "autoAnswer"]) expect(body).not.toContain(removed)
+      for (const removed of ["`/autonomous`", "/auto-permission", "/auto-guardrail", "/auto-answer", "/sleep", "/wake", "--yolo", "--auto-permission", "autoPermission", "autoGuardrail", "autoAnswer"]) expect(body).not.toContain(removed)
     }
   })
 
   test("current usage docs name the Autonomous modes and keep hard-review approval human-only", () => {
     const remote = findDocPage("usage/remote")
     const control = remote?.sections.flatMap((section) => section.blocks).find((block) => block.kind === "table" && block.head[0] === "Autonomy control")
-    expect(control?.kind === "table" ? control.rows.map((row) => row[0]) : undefined).toEqual(["All Manual", "Auto", "YOLO", "Goal"])
+    expect(control?.kind === "table" ? control.rows.map((row) => row[0]) : undefined).toEqual(["Always Ask", "Auto", "YOLO", "Goal"])
     for (const slug of ["usage/tui", "usage/cli", "usage/remote", "configuration/autonomous", "configuration/guardrails", "configuration/tools"]) {
       const text = JSON.stringify(findDocPage(slug)?.sections)
       expect(text).not.toContain("unless /sleep delegates")

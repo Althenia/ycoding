@@ -51,7 +51,7 @@ test("session navigation prioritizes needs action, running, pinned, then remaini
 test("Session companion reports only current measured context, effective autonomy and active goal", () => {
   const model = { providerID: "openai", id: "model" }
   const current = view({ model, contextWindow: { model, used: 24_000, limit: 128_000 }, autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", goal: { text: "Ship", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 5 } } })
-  expect(sessionCompanionSummary(current)).toMatchObject({ contextLabel: "19% used", contextTokens: "24K / 128K tokens", contextUsed: "24K", contextCapacity: "128K", contextFraction: 24_000 / 128_000, autonomyLabel: "Autonomous Manual", goalText: "Ship", goalIteration: 2 })
+  expect(sessionCompanionSummary(current)).toMatchObject({ contextLabel: "19% used", contextTokens: "24K / 128K tokens", contextUsed: "24K", contextCapacity: "128K", contextFraction: 24_000 / 128_000, autonomyLabel: "Approval: Always Ask", goalText: "Ship", goalIteration: 2 })
   expect(sessionCompanionSummary(undefined)).toBeUndefined()
   expect(sessionCompanionSummary(view())?.contextLabel).toBeUndefined()
   expect(sessionCompanionSummary(view())?.contextUsed).toBeUndefined()
@@ -251,9 +251,9 @@ describe("session summary", () => {
   test("includes verified project membership without changing unassociated sessions", () => {
     const pinned = session({ pinnedAt: 1_000 })
     const active = view({ autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" } })
-    expect(sessionChips(pinned, active, { role: "master", name: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Autonomous Manual"])
+    expect(sessionChips(pinned, active, { role: "master", name: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Approval: Always Ask"])
     expect(sessionChips(pinned, active, { role: "member", name: "Atlas" })).toContainEqual({ label: "Member · Atlas", tone: "neutral" })
-    expect(sessionChips(pinned, active).map((chip) => chip.label)).toEqual(["Pinned", "Autonomous Manual"])
+    expect(sessionChips(pinned, active).map((chip) => chip.label)).toEqual(["Pinned", "Approval: Always Ask"])
   })
     test("new-session composer uses a compact neutral repository picker, preserves accessible required state, and draws a green focus ring", async () => {
     const newSessionSource = await Bun.file(new URL("./new-session.tsx", import.meta.url)).text()
@@ -348,7 +348,7 @@ describe("waiting for a decision", () => {
     const items = readReviewItems({ data: ["ses_a", "ses_child"].map((sessionID, index) => ({ itemID: `rvw_${index}`, sessionID, rootSessionID: "ses_a", sessionTitle: "T", created: 1, reason: "free_text",
       kind: "subagent_question", origin: { questionID: "qst_1" }, payload: { type: "subagent_question", text: "?" } })) })!
     const loaded = view({ review: { status: "ready", items }, autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" } })
-    expect(sessionChips(session({}), loaded).map((chip) => chip.label)).toEqual(["review 2", "Autonomous Manual"])
+    expect(sessionChips(session({}), loaded).map((chip) => chip.label)).toEqual(["review 2", "Approval: Always Ask"])
     expect(sessionChips(session({ id: "ses_child" }), loaded)[0]).toEqual({ label: "review 1", tone: "attention" })
     expect(sessionChips(session({ id: "ses_b" }), loaded).map((chip) => chip.label)).not.toContain("review 2")
     expect(sessionChips(session({}), { ...loaded, requests: [permission] })[0]?.label).toBe("Waiting for approval")
@@ -364,7 +364,7 @@ describe("waiting for a decision", () => {
       session({ running: true }),
       view({ requests: [permission], autonomy: { mode: "normal", permissions: "yolo", guardrails: "yolo", answers: "yolo" } }),
     )
-    expect(chips.map((chip) => chip.label)).toEqual(["Waiting for approval", "Running", "Autonomous YOLO"])
+    expect(chips.map((chip) => chip.label)).toEqual(["Waiting for approval", "Running", "Approval: YOLO"])
     expect(chips[0]?.tone).toBe("attention")
   })
 

@@ -15,7 +15,7 @@ test("defer chips do not depend on the machine read", () => {
   const autonomy = localAutonomyView(autonomyState({ defer: {} }))
   for (const machineAwake of [undefined, true, false]) {
     const chips = modeChips({ autonomy, machineAwake })
-    expect(chips.find((chip) => chip.key === "autonomy")).toEqual({ key: "autonomy", label: "autonomy manual", tone: "off" })
+    expect(chips.find((chip) => chip.key === "autonomy")).toEqual({ key: "autonomy", label: "Always Ask", tone: "off" })
     expect(chips.find((chip) => chip.key === "defer")).toEqual({
       key: "defer",
       label: "deferred",
@@ -44,21 +44,21 @@ for (const mode of ["dark", "light"] as const) {
     app.renderer.start()
     try {
       await app.waitForFrame((frame) => frame.includes("deferred"))
-      expect(app.captureCharFrame()).toContain("autonomy manual")
+      expect(app.captureCharFrame()).toContain("Always Ask")
       expect(app.captureCharFrame()).not.toContain("machine may sleep")
       const spans = app.captureSpans().lines.flatMap((line) => line.spans)
-      const manual = spans.find((span) => span.text.includes("autonomy manual"))
+      const manual = spans.find((span) => span.text.includes("Always Ask"))
       const defer = spans.find((span) => span.text.includes("deferred"))
       expect(manual?.bg.toInts()).not.toEqual(defer?.bg.toInts())
       setDeferred(false)
-      await app.waitForFrame((frame) => frame.includes("autonomy manual") && !frame.includes("deferred"))
+      await app.waitForFrame((frame) => frame.includes("Always Ask") && !frame.includes("deferred"))
     } finally {
       app.renderer.destroy()
     }
   })
 }
 
-test("derives the goal chip from the active goal status and labels each non-manual category", () => {
+test("derives the goal chip from the active goal status and shows one approval chip", () => {
   const retained = { text: "ship", status: "active" as const, iteration: 3, noProgress: 3, maxNoProgress: 5 }
   const active = modeChips({ autonomy: localAutonomyView(autonomyState({ goal: retained })) })[0]
   expect(active).toEqual({ key: "goal", label: "goal", tone: "on" })
@@ -67,33 +67,32 @@ test("derives the goal chip from the active goal status and labels each non-manu
   const completed = { text: "ship", status: "completed" as const, iteration: 3, noProgress: 0, maxNoProgress: 5 }
   expect(modeChips({ autonomy: localAutonomyView(autonomyState({ goal: completed })) })).toEqual([
     { key: "goal", label: "goal off", tone: "off" },
-    { key: "autonomy", label: "autonomy manual", tone: "off" },
+    { key: "autonomy", label: "Always Ask", tone: "off" },
   ])
 
   expect(
     modeChips({ autonomy: localAutonomyView(autonomyState({ permissions: "yolo", guardrails: "auto", goal: retained })) }),
   ).toEqual([
     { key: "goal", label: "goal", tone: "on" },
-    { key: "permissions", label: "permissions yolo", tone: "danger" },
-    { key: "guardrails", label: "guardrails auto", tone: "warning" },
+    { key: "autonomy", label: "Mixed", tone: "danger" },
   ])
   expect(modeChips({ autonomy: localAutonomyView(autonomyState({ answers: "yolo" })), guardrailPending: true })).toEqual([
     { key: "goal", label: "goal off", tone: "off" },
-    { key: "answers", label: "answers yolo", tone: "danger" },
+    { key: "autonomy", label: "Mixed", tone: "danger" },
   ])
   expect(modeChips({ autonomy: localAutonomyView(autonomyState()) })).toEqual([
     { key: "goal", label: "goal off", tone: "off" },
-    { key: "autonomy", label: "autonomy manual", tone: "off" },
+    { key: "autonomy", label: "Always Ask", tone: "off" },
   ])
-  expect(modeChips({})[1]).toEqual({ key: "autonomy", label: "autonomy unknown", tone: "off" })
+  expect(modeChips({})[1]).toEqual({ key: "autonomy", label: "Unknown", tone: "off" })
 })
 
-test("an inherited effective mode keeps its source marker on the chip", () => {
+test("an inherited effective mode affects the chip without exposing its source", () => {
   const inherited = autonomyView({}, { permissions: "auto", inherited: { permissions: "ses_parent" } })
-  expect(modeChips({ autonomy: inherited })[1]).toEqual({ key: "permissions", label: "permissions auto (inherited)", tone: "warning" })
+  expect(modeChips({ autonomy: inherited })[1]).toEqual({ key: "autonomy", label: "Mixed", tone: "warning" })
 })
 
-test("renders the idle, goal, level, and answers-auto footer states at 80 columns", async () => {
+test("renders the idle, goal, level, and mixed footer states at 80 columns", async () => {
   const app = await testRender(
     () => (
       <TestTuiContexts>
@@ -129,25 +128,25 @@ test("renders the idle, goal, level, and answers-auto footer states at 80 column
     { width: 80, height: 12 },
   )
   app.renderer.start()
-  await app.waitForFrame((frame) => frame.includes("answers auto"))
+  await app.waitForFrame((frame) => frame.includes("Mixed"))
 
   try {
     const frame = app.captureCharFrame()
     expect(frame).toContain("goal off")
-    expect(frame).toContain("autonomy manual")
+    expect(frame).toContain("Always Ask")
     expect(frame).toContain("goal")
     expect(frame).not.toContain("goal 3/5")
-    expect(frame).toContain("answers auto")
-    expect(frame).toContain("permissions yolo")
+    expect(frame).toContain("Mixed")
+    expect(frame).toContain("YOLO")
     const answersChip = app
       .captureSpans()
       .lines.flatMap((line) => line.spans)
-      .find((span) => span.text.trim() === "answers auto")
-    if (!answersChip) throw new Error("expected the answers-auto chip")
+      .find((span) => span.text.trim() === "Mixed")
+    if (!answersChip) throw new Error("expected the mixed approval chip")
     expect(answersChip.fg.toInts()).toEqual(RGBA.fromHex("#0F1115").toInts())
     expect(answersChip.bg.toInts()).toEqual(RGBA.fromHex("#F0BE62").toInts())
     expect(modeChips({ autonomy: localAutonomyView(autonomyState({ permissions: "yolo" })) })[1]).toMatchObject({
-      label: "permissions yolo",
+      label: "Mixed",
       tone: "danger",
     })
   } finally {
@@ -155,7 +154,7 @@ test("renders the idle, goal, level, and answers-auto footer states at 80 column
   }
 })
 
-test("renders readable warning ink on the light theme's filled answers chip", async () => {
+test("renders readable warning ink on the light theme's filled approval chip", async () => {
   const app = await testRender(
     () => (
       <TestTuiContexts>
@@ -174,12 +173,12 @@ test("renders readable warning ink on the light theme's filled answers chip", as
     { width: 80, height: 4 },
   )
   app.renderer.start()
-  await app.waitForFrame((frame) => frame.includes("answers auto"))
+  await app.waitForFrame((frame) => frame.includes("Mixed"))
   try {
     const chip = app
       .captureSpans()
       .lines.flatMap((line) => line.spans)
-      .find((span) => span.text.trim() === "answers auto")
+      .find((span) => span.text.trim() === "Mixed")
     expect(chip?.bg.toInts()).toEqual(RGBA.fromHex("#d68c27").toInts())
     expect(chip?.fg.toInts()).toEqual(RGBA.fromInts(0, 0, 0).toInts())
   } finally {
@@ -206,12 +205,12 @@ test("pairs the Catppuccin warning band with readable ink instead of focused-pri
     { width: 80, height: 4 },
   )
   app.renderer.start()
-  await app.waitForFrame((frame) => frame.includes("answers auto"))
+  await app.waitForFrame((frame) => frame.includes("Mixed"))
   try {
     const chip = app
       .captureSpans()
       .lines.flatMap((line) => line.spans)
-      .find((span) => span.text.trim() === "answers auto")
+      .find((span) => span.text.trim() === "Mixed")
     expect(chip?.bg.toInts()).toEqual([223, 142, 29, 255])
     expect(chip?.fg.toInts()).toEqual([0, 0, 0, 255])
   } finally {
@@ -219,38 +218,10 @@ test("pairs the Catppuccin warning band with readable ink instead of focused-pri
   }
 })
 
-test("setting answers to Manual removes only the answers chip", async () => {
-  const [autoAnswer, setAutoAnswer] = createSignal(true)
-  const autonomy = () =>
-    localAutonomyView(autonomyState({
-      permissions: "yolo",
-      answers: autoAnswer() ? "auto" : "manual",
-      goal: { text: "ship", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
-    }))
-  const app = await testRender(
-    () => (
-      <TestTuiContexts>
-        <ConfigProvider config={createTuiResolvedConfig()}>
-          <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
-            <ModeChips autonomy={autonomy()} />
-          </ThemeProvider>
-        </ConfigProvider>
-      </TestTuiContexts>
-    ),
-    { width: 80, height: 4 },
-  )
-  app.renderer.start()
-  await app.waitForFrame((frame) => frame.includes("answers auto"))
-  setAutoAnswer(false)
-  await app.waitForFrame((frame) => frame.includes("goal") && !frame.includes("answers auto"))
-
-  try {
-    const frame = app.captureCharFrame()
-    expect(frame).toContain("goal")
-    expect(frame).not.toContain("goal off")
-    expect(frame).not.toContain("answers auto")
-    expect(frame).toContain("permissions yolo")
-  } finally {
-    app.renderer.destroy()
-  }
+test("changing one category leaves Mixed until all effective modes agree", () => {
+  const modes = { permissions: "yolo", guardrails: "yolo" } as const
+  const mixed = modeChips({ autonomy: autonomyView({ ...modes, answers: "auto" }) })
+  const uniform = modeChips({ autonomy: autonomyView({ ...modes, answers: "yolo" }) })
+  expect(mixed.filter((chip) => chip.key === "autonomy")).toEqual([{ key: "autonomy", label: "Mixed", tone: "danger" }])
+  expect(uniform.filter((chip) => chip.key === "autonomy")).toEqual([{ key: "autonomy", label: "YOLO", tone: "danger" }])
 })

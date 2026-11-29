@@ -217,6 +217,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const config = configState.data
   const { theme } = useTheme()
   const promptRef = usePromptRef()
+  const openApprovalSettings = () => promptRef.current?.openApprovalSettings?.()
   const coordination = useCoordinationOptional()
   const projectOwner = createMemo(() => coordination?.contextOf(route.sessionID))
   const swarmAvailable = useSwarmAvailable(() => route.sessionID)
@@ -2207,10 +2208,10 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       </box>
       <Switch>
         <Match when={btw() && parentID()}>
-          {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} autonomy={autonomy()} />}
+          {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} autonomy={autonomy()} onOpenApproval={openApprovalSettings} />}
         </Match>
         <Match when={subagent()}>
-          <SubagentFooter reviewing={disabled()} autonomy={autonomy()} project={projectOwner()} onProjectIdentity={openProjectIdentity} onProjectTab={openProjectsTab} />
+          <SubagentFooter reviewing={disabled()} autonomy={autonomy()} onOpenApproval={openApprovalSettings} project={projectOwner()} onProjectIdentity={openProjectIdentity} onProjectTab={openProjectsTab} />
         </Match>
         <Match when={true}>
           <Footer
@@ -2219,6 +2220,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
             autonomy={autonomy()}
             project={projectOwner()}
             swarm={swarmAvailable()}
+            onOpenApproval={openApprovalSettings}
             onProjectIdentity={openProjectIdentity}
             onProjectTab={openProjectsTab}
           />
