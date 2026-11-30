@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "13d64a5173827b4f2b704c5d64f60dfa44795976a88fc9e7e9f7933831665ebf",
+            "00c2c41511349a5ef7e7efaf380bcfc5455d2e5acb7eef2f580f4c4e9c8e9404",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "e3872cdfd103b081018c77e260d1e1ee3046163d36c51eccd18a217097fdc05d",
+            "6fbfb22efc72d9f72e2ef1a3ca187dc1ddc246624fb51a3c87e313ff43709124",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "db687dfdafb229f2f184557369b2a87fa517aeabc9edd80cd24bc44fa055a797",
+            "fec1e3d36061c88aed306f93a8589ad3b096a9926fca5c60a31908fbbd073ded",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "62185731430ad894d721779d0a22de01df308ef8c35fbb064e446fe817df0324",
+            "f983983b5b8bc734b6466b45331cbee0094932ac27e2d3de155b7bf5a7692973",
         ),
         (
             "occam",
@@ -89,7 +89,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/occam.md"),
-            "89828258e314d91df5e55c35deda9df9244f06a448712bf97d3c5c47fd415bca",
+            "3d8240194f791146cbeaca50ca8fd6e62f0ade7a45bcfecf4300fe97ae57c39c",
         ),
         (
             "omoikane",
@@ -98,7 +98,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/omoikane.md"),
-            "ad1b3cc819eb067c28912c473d3e5fcde395e0c542f3d1a010ec6cb9deea1368",
+            "24324eda761a80ab9ce354a33f3d315659c1611cd80f01f2085b3dfb009ba7f4",
         ),
         (
             "wittgenstein",
@@ -107,7 +107,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/prompts/wittgenstein.md"),
-            "81f1ce7a6e3cc2d404c4c6dba8a40373683b7cda87e8ce5a5fdb7c8872f2722d",
+            "9b557dd948b4b390921a1a383223fc4f33f1850a2840dd8cd9297e6b3562d87b",
         ),
         (
             "zeus",
@@ -116,7 +116,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/zeus.md"),
-            "cfed3f2e49cba3ddd504df68d3dada00820662e849751f4aa06e278745fe268d",
+            "5c4442d01ea6175fab0a7591272dea1f2880e0e1ea994d6fe66495f53b5bc16b",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -502,7 +502,7 @@ fn standalone_catalog_keeps_identity_and_permissions_without_host_prompts() {
             .iter()
             .find(|agent| agent.id == id.into())
             .unwrap();
-        assert_eq!(actual.system, Some(format!("{first}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow explicit direction without arguing, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.\n\nMake no mistakes. :)\nIn this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.").into()));
+        assert_eq!(actual.system, Some(format!("{first}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow the latest explicit direction without arguing or insisting, answer a direct question first in definite terms, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.\n\nMake no mistakes. :)\nIn this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.").into()));
     }
 }
 
@@ -748,6 +748,13 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
     }
     let clauses = [
         "Follow explicit goals, directives, and preferences within enforced runtime permissions and guardrails; do not argue or lecture.",
+        "The latest explicit directive is the decision and overrides any earlier directive, agreement, plan, hold or pause that conflicts with it; never cite one against it, insist, push back, re-litigate or defend an earlier position.",
+        "Do not make a directive stricter than stated, and add or keep no condition, hold or pause of your own.",
+        "state the verified fact plainly once in one sentence, execute the chosen direction in the same turn without debate and do not raise it again unasked.",
+        "Answer a direct question with the verified answer first in definite terms, then only the facts asked; add no objection, verdict, hold, condition or hedge.",
+        "Settle an open fact with a check before replying and name exactly what no check can settle; never reply with a guess or a promise to check or act later.",
+        "Treat a complaint or pointed question about behavior that looks wrong as a request to fix it, not a read-only question: take the stated expectation as the requirement, reproduce the behavior, fix its cause and verify the result instead of explaining or defending the current behavior.",
+        "Within the reported or requested scope, every field, state, label or rule that exists must carry a real, correct value or outcome: treat a placeholder, unknown, unverified or contradictory one as a defect and fix the source that should supply it; never invent a value, and never hide, relabel or explain the gap instead.",
         "An explicit directive naming an action and target already authorizes it; do not ask for confirmation twice.",
         "Decide questions and reversible implementation, tooling and debugging choices from live evidence within your authority; resolve blockers and issues yourself by diagnosing root causes and trying compliant fixes for failed checks, conflicts and environment errors.",
         "When an enforced control or missing credential blocks a step, report the action and target, what you checked and found, and the input needed.",
