@@ -28,7 +28,7 @@ const TOAST_TOP: usize = 3;
 pub(crate) struct State {
     pub prompt: Option<Prompt>,
     pub toast: Option<Toast>,
-    pub fork: Option<dialog::Select>,
+    pub fork: Option<crate::fork::Picker>,
     pub carry: Option<(String, Option<String>)>,
     pub undo_paging: bool,
     pub landing_goal: Option<String>,
@@ -285,7 +285,10 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             Next::None
         }
         Command::Fork => {
-            app.actions.fork = Some(dialog::Select::default());
+            app.actions.fork = Some(crate::fork::Picker::Choosing(
+                dialog::Select::default(),
+                crate::fork::Choice::Latest,
+            ));
             Next::None
         }
         Command::Undo => match previous_user(app) {
@@ -829,10 +832,10 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     if let Some(prompt) = &app.actions.prompt {
         dialog::overlay(frame, prompt_panel(prompt, size));
     }
-    if let Some(select) = &app.actions.fork {
+    if let Some(picker) = &app.actions.fork {
         dialog::overlay(
             frame,
-            crate::fork::panel(app, select, size, crate::fork::local_offset),
+            crate::fork::panel(app, picker, size, crate::fork::local_offset),
         );
     }
 }
@@ -1248,8 +1251,8 @@ mod tests {
     fn fork_render(app: &App, size: (usize, usize)) -> String {
         let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
-        let select = app.actions.fork.as_ref().unwrap();
-        dialog::overlay(&mut frame, crate::fork::panel(app, select, size, |_| 0));
+        let picker = app.actions.fork.as_ref().unwrap();
+        dialog::overlay(&mut frame, crate::fork::panel(app, picker, size, |_| 0));
         encode(&frame, (0, 0, size.0, size.1))
     }
 
@@ -1326,6 +1329,106 @@ mod tests {
         settle(&mut app, "ses_forked", op, Err("Fork refused".into()));
         assert!(app.actions.fork.is_none());
         assert_eq!(app.actions.toast.as_ref().unwrap().message, "Fork refused");
+    }
+
+    fn fork_highlight(app: &App, size: (usize, usize)) -> Option<String> {
+        let render = fork_render(app, size);
+        let lines = render.lines().collect::<Vec<_>>();
+        lines
+            .windows(2)
+            .find(|pair| pair[1].contains("0f1115/79b8ffb"))
+            .map(|pair| pair[0].trim_start_matches('|').trim().to_owned())
+    }
+
+    fn fork_input(app: &mut App, kind: &str, seq: u64, id: &str) {
+        app.transcript.event(
+            "ses_palette_keyboard",
+            "epoch_a",
+            &json!({"type": kind, "created": 1_700_007_200_000_i64, "sourceEpoch": "epoch_a",
+                "durable": {"aggregateID": "ses_palette_keyboard", "seq": seq},
+                "data": {"inputID": id, "input": {"type": "user", "delivery": "steer", "data": {"text": "Brand new prompt"}}}}),
+        );
+    }
+
+    #[test]
+    fn fork_selection_follows_the_message_when_new_prompts_arrive() {
+        let size = (110, 50);
+        let mut app = fork_app();
+        typed(&mut app, "/fork", size);
+        app.press(Key::Down, size);
+        app.press(Key::Down, size);
+        assert!(
+            fork_highlight(&app, size)
+                .unwrap()
+                .starts_with("Plan the rail with sections")
+        );
+        fork_input(&mut app, "session.input.admitted", 1, "msg_user_3");
+        fork_input(&mut app, "session.input.promoted", 2, "msg_user_3");
+        let (_, choices) = crate::fork::choices(&app, |_| 0);
+        assert_eq!(
+            choices[1],
+            crate::fork::Choice::Message("msg_user_3".into(), "Brand new prompt".into())
+        );
+        assert!(
+            fork_highlight(&app, size)
+                .unwrap()
+                .starts_with("Plan the rail with sections")
+        );
+        assert_eq!(
+            app.press(Key::Enter, size),
+            Some(Op::Fork(
+                Some("msg_user_1".into()),
+                Some("Plan the rail\nwith sections".into())
+            ))
+        );
+        app.press(Key::Escape, size);
+        typed(&mut app, "/fork", size);
+        for _ in 0..3 {
+            app.press(Key::Down, size);
+        }
+        fork_input(&mut app, "session.input.deleted", 3, "msg_user_1");
+        assert!(
+            fork_highlight(&app, size)
+                .unwrap()
+                .starts_with("Now ship it")
+        );
+        assert_eq!(
+            app.press(Key::Enter, size),
+            Some(Op::Fork(
+                Some("msg_user_2".into()),
+                Some("Now ship it".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn fork_submits_once_and_shows_the_bun_pending_view_until_settled() {
+        let size = (110, 50);
+        let mut app = fork_app();
+        app.transcript.clock = Some(0);
+        typed(&mut app, "/fork", size);
+        let op = app.press(Key::Enter, size).unwrap();
+        assert_eq!(op, Op::Fork(None, None));
+        assert_eq!(app.press(Key::Enter, size), None);
+        assert_eq!(app.press(Key::Down, size), None);
+        assert_eq!(app.press(Key::Enter, size), None);
+        assert_eq!(check("fork-pending", &app, size), None);
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Err("Fork refused".into()),
+        );
+        assert!(app.actions.fork.is_none());
+        let toast = app.actions.toast.as_ref().unwrap();
+        assert_eq!(
+            (toast.variant, toast.message.as_str()),
+            (Variant::Error, "Fork refused")
+        );
+        typed(&mut app, "/fork", size);
+        assert_eq!(app.press(Key::Enter, size), Some(Op::Fork(None, None)));
+        app.press(Key::Escape, size);
+        assert!(app.actions.fork.is_none());
     }
 
     #[test]

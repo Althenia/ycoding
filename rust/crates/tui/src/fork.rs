@@ -1,6 +1,7 @@
 use crate::{
     actions::{Next, Op},
     dialog::{self, Layout, Outcome, Panel, Select, SelectOption, View},
+    projects::SPINNER,
     session::App,
     terminal::Key,
     wire,
@@ -11,6 +12,11 @@ pub(crate) enum Choice {
     Latest,
     Message(String, String),
     Older,
+}
+
+pub(crate) enum Picker {
+    Choosing(Select, Choice),
+    Forking,
 }
 
 pub(crate) fn clock(ms: i64, offset: i64) -> String {
@@ -77,15 +83,19 @@ pub(crate) fn choices(app: &App, offset: impl Fn(i64) -> i64) -> (Vec<SelectOpti
 
 pub(crate) fn panel(
     app: &App,
-    select: &Select,
+    picker: &Picker,
     size: (usize, usize),
     offset: impl Fn(i64) -> i64,
 ) -> Panel {
-    let (options, _) = choices(app, offset);
+    let Picker::Choosing(select, chosen) = picker else {
+        return pending(app, size);
+    };
+    let (options, choices) = choices(app, offset);
+    let select = crate::history::followed(select, &options, size, |at| choices[at] == *chosen);
     let view = View::new(&options, &select.filter.text, &[]);
     dialog::select_panel(
         "Fork session · loaded history",
-        select,
+        &select,
         &options,
         &view,
         size,
@@ -93,23 +103,66 @@ pub(crate) fn panel(
     )
 }
 
+fn pending(app: &App, size: (usize, usize)) -> Panel {
+    let (x, _, width, _) = dialog::palette_geometry(size);
+    let subdued = dialog::style(dialog::SUBDUED, dialog::PANEL, false);
+    let status = if app.settings.animations() {
+        let now = app
+            .transcript
+            .clock
+            .unwrap_or_else(crate::session::epoch_millis);
+        let frame = SPINNER[(now / 80 % SPINNER.len() as u64) as usize];
+        vec![
+            (2, frame.to_owned(), subdued),
+            (4, "Forking session...".to_owned(), subdued),
+        ]
+    } else {
+        vec![(2, "⋯ Forking session...".to_owned(), subdued)]
+    };
+    Panel {
+        x,
+        y: (size.1 as f64 / 4.0).round() as usize,
+        width,
+        lines: vec![
+            dialog::row(width, Vec::new()),
+            dialog::row(width, status),
+            dialog::row(width, Vec::new()),
+        ],
+        cursor: None,
+    }
+}
+
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let (options, choices) = choices(app, local_offset);
-    let Some(select) = app.actions.fork.as_mut() else {
+    let Some(Picker::Choosing(select, chosen)) = app.actions.fork.as_mut() else {
+        if key == Key::Escape {
+            app.actions.fork = None;
+        }
         return Next::None;
     };
     let view = View::new(&options, &select.filter.text, &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    crate::history::follow(select, &view, viewport, |at| choices[at] == *chosen);
     match select.key(key, &view, viewport) {
         Outcome::Close => app.actions.fork = None,
         Outcome::Submit(index) => {
-            return match choices[index].clone() {
-                Choice::Latest => Next::Act(Op::Fork(None, None)),
-                Choice::Message(id, text) => Next::Act(Op::Fork(Some(id), Some(text))),
-                Choice::Older => Next::Older,
+            let op = match choices[index].clone() {
+                Choice::Latest => Op::Fork(None, None),
+                Choice::Message(id, text) => Op::Fork(Some(id), Some(text)),
+                Choice::Older => {
+                    *chosen = Choice::Older;
+                    return Next::Older;
+                }
             };
+            app.actions.fork = Some(Picker::Forking);
+            return Next::Act(op);
         }
-        Outcome::None => {}
+        Outcome::None => {
+            let view = View::new(&options, &select.filter.text, &[]);
+            if let Some(at) = view.order.get(select.selected) {
+                *chosen = choices[*at].clone();
+            }
+        }
     }
     Next::None
 }
