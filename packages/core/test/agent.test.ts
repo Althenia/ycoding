@@ -597,10 +597,7 @@ describe("Agent", () => {
         expect(item?.system).toContain(
           "Follow the recorded Session role before applying general execution or delegation guidance.",
         )
-        for (const rule of [
-          "As Master or a supervising owner, create member Sessions at the target repository's folder, its canonical checkout or one of its managed worktrees, with `directory` placement.",
-          "Never create them at the Project's folder unless that folder is the same repository, and never under `~/.local/share/ycoding/tasks/` or any subdirectory of it, in any case.",
-        ]) expect(item?.system?.split(rule)).toHaveLength(2)
+        expect(item?.system).not.toContain("create member Sessions at the target repository")
         for (const conflicting of [
           "When the coordinator is instructed to do project work",
           "`project send`",
