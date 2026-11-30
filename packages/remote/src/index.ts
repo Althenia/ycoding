@@ -4,7 +4,7 @@ export { customEndpointChoice, isBuiltInProvider, providerChoices } from "@ycodi
 export { parseProviderAuthInput, providerAuthOperations, isProviderAuthorizationURL, type ProviderAuthOperation, type ProviderAuthInput, type ProviderAuthTarget, type ProviderAuthInfo, type ProviderAuthAttempt, type ProviderAuthStatus, type ProviderAuthRefresh, type ProviderAuthPrompt } from "./provider-auth.ts"
 export { RemoteProtocolVersion, RemoteWebSocketPath, RelayLimits, remoteDescriptors, relayDescriptors, remoteEventTypes, createRelayConnection, receiveBinary, frameReservation, handoffBinary, Connection, ReservationBudget, FailureCategory, PeerRole, WireLimit } from "./binary"
 export { takeAsset } from "./asset"
-export { httpBulkQuery, readHttpBulk } from "./http"
+export { httpBulkQuery, readHttpBulk, readMoqBulk } from "./http"
 export { quotaFromWire, quotaToWire } from "./quota"
 export { createRemoteConnection, remotePayloadCodecs, encodeRemoteRequest, decodeRemoteResult, decodeRemoteEvent, encodeRemoteScope, decodeRemoteScope } from "./client"
 export type { RemoteConnectionOptions, RemotePayload } from "./client"

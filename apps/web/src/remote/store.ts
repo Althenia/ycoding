@@ -3937,7 +3937,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const token = selectionToken
       const promise = (async () => {
         const outcome = await owner.request("session.attachment.read", { sessionID: input.sessionID, input: { digest: input.digest }, timeoutMs: 120_000,
-          httpBulk: { deviceID: input.deviceID, fetch: options.fetch }, signal: controller.signal })
+          moqAttachment: { deviceID: input.deviceID }, signal: controller.signal })
         if (outcome.status !== "ok") throw new Error("Attachment unavailable")
         const asset = outcome.value
         if (typeof asset !== "object" || asset === null || !("release" in asset) || typeof asset.release !== "function")

@@ -1,7 +1,14 @@
 import type { Connection, Decision } from "@ycoding-ai/protocol/v5/connection"
 import { ContentKind, decodeLossless } from "@ycoding-ai/protocol/v5"
+import { openMoqAttachment } from "./moq-attachment"
 
-export function httpBulkQuery(connection: Connection, declaration: Extract<Decision, { type: "httpBulkStart" }>) {
+type BulkDeclaration = Extract<Decision, { type: "httpBulkStart" }>
+type BulkReadOptions = { now: () => number; apply: (decisions: Decision[]) => void; signal?: AbortSignal }
+type BulkReader = Pick<ReadableStreamDefaultReader<Uint8Array>, "cancel" | "releaseLock"> & {
+  read(): Promise<{ done: true } | { done: false; value: Uint8Array }>
+}
+
+export function httpBulkQuery(connection: Connection, declaration: BulkDeclaration) {
   return new URLSearchParams({
     connectionEpoch: connection.connectionEpoch,
     requestID: declaration.start.requestId,
@@ -9,17 +16,14 @@ export function httpBulkQuery(connection: Connection, declaration: Extract<Decis
   })
 }
 
-export async function readHttpBulk(
+export function readHttpBulk(
   connection: Connection,
-  declaration: Extract<Decision, { type: "httpBulkStart" }>,
+  declaration: BulkDeclaration,
   response: Response,
-  options: { now: () => number; apply: (decisions: Decision[]) => void; signal?: AbortSignal },
+  options: BulkReadOptions,
 ) {
-  const start = declaration.start
-  const reader = response.body?.getReader()
-  const capacity = Math.min(65536, Number(start.byteCount))
-  let reserved = false
-  try {
+  return readBulkBody(connection, declaration, options, async () => {
+    const start = declaration.start
     const mime =
       start.contentKind === ContentKind.ASSET ? decodeLossless(declaration.metadata!.mime!) : "application/x-protobuf"
     if (
@@ -28,24 +32,55 @@ export async function readHttpBulk(
       response.headers.get("x-ycoding-connection-epoch") !== connection.connectionEpoch ||
       response.headers.get("x-ycoding-transfer-id") !== start.transferId ||
       response.headers.get("content-type") !== mime ||
-      (response.headers.has("content-encoding") && response.headers.get("content-encoding") !== "identity") ||
-      (!reader && start.byteCount !== 0n)
-    )
+      (response.headers.has("content-encoding") && response.headers.get("content-encoding") !== "identity")
+    ) {
+      await response.body?.cancel()
       throw new Error("HTTP bulk declaration mismatch")
+    }
+    return response.body
+  })
+}
+
+export function readMoqBulk(
+  connection: Connection,
+  declaration: BulkDeclaration,
+  url: URL,
+  options: BulkReadOptions & { signal: AbortSignal; createSocket?: (url: string, protocol: string) => WebSocket },
+) {
+  return readBulkBody(connection, declaration, options, () => {
+    const start = declaration.start
+    if (start.contentKind !== ContentKind.ASSET) throw new Error("MoQ bulk declaration is not an attachment")
+    url.search = httpBulkQuery(connection, declaration).toString()
+    return openMoqAttachment(url, start.transferId, start.byteCount, options.signal, options.createSocket)
+  })
+}
+
+async function readBulkBody(
+  connection: Connection,
+  { start }: BulkDeclaration,
+  options: BulkReadOptions,
+  open: () => Promise<ReadableStream<Uint8Array> | null>,
+) {
+  const capacity = Math.min(65536, Number(start.byteCount))
+  let reader: BulkReader | undefined
+  let reserved = false
+  try {
+    reader = (await open())?.getReader()
+    if (!reader && start.byteCount !== 0n) throw new Error("Missing bulk body")
     options.signal?.throwIfAborted()
-    if (!connection.reservation.reserve(capacity)) throw new Error("HTTP reader reservation exceeded")
+    if (!connection.reservation.reserve(capacity)) throw new Error("Bulk reader reservation exceeded")
     reserved = true
     const piece = new Uint8Array(capacity)
     let used = 0
     let received = 0n
     options.apply(connection.beginHttpBody(start.transferId, connection.connectionEpoch, options.now()))
     requireLiveConnection(connection)
-    while (reader) {
+    if (reader) for (;;) {
       options.signal?.throwIfAborted()
       const chunk = await nextChunk(reader, options.signal)
       if (chunk.done) break
       if (received + BigInt(chunk.value.length) > start.byteCount)
-        throw new Error("HTTP bulk body exceeds declared length")
+        throw new Error("Bulk body exceeds declared length")
       received += BigInt(chunk.value.length)
       let offset = 0
       while (offset < chunk.value.length) {
@@ -59,7 +94,7 @@ export async function readHttpBulk(
         used = 0
       }
     }
-    if (received !== start.byteCount) throw new Error("HTTP bulk body is incomplete")
+    if (received !== start.byteCount) throw new Error("Bulk body is incomplete")
     if (used) {
       options.apply(connection.receiveHttpPiece(start.transferId, piece.subarray(0, used), options.now()))
       requireLiveConnection(connection)
@@ -70,9 +105,12 @@ export async function readHttpBulk(
   } catch (cause) {
     options.apply(connection.cancelTransfer(start.transferId, options.now()))
     if (reader) {
-      const cancelled = await Promise.allSettled([reader.cancel(cause)])
-      if (cancelled[0].status === "rejected")
-        throw new AggregateError([cause, cancelled[0].reason], "HTTP bulk read and cancellation failed")
+      try {
+        await reader.cancel(cause)
+      } catch (cancelError) {
+        const failure = new AggregateError([cause, cancelError], "Bulk read and cancellation failed")
+        throw failure
+      }
     }
     throw cause
   } finally {
@@ -85,7 +123,7 @@ function requireLiveConnection(connection: Connection) {
   if (connection.state === "closed") throw new Error("HTTP owning connection closed")
 }
 
-async function nextChunk(reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read">, signal?: AbortSignal) {
+async function nextChunk(reader: Pick<BulkReader, "read">, signal?: AbortSignal) {
   if (!signal) return reader.read()
   signal.throwIfAborted()
   return new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
