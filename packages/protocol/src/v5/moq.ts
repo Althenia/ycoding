@@ -172,14 +172,16 @@ export class MoqCarrier {
   start() {
     if (this.#state.started) throw new Error("MoQ carrier already started")
     this.#state.started = true
-    const limits = [
-      [4, connectionWindow],
-      [5, controlWindow],
-      [6, controlWindow],
-      [7, groupWindow],
-      [8, bidiWindow],
-      [9, uniStreams],
-    ].map(([key, value]) => join(varint(key), sized(varint(value))))
+    const limits = (
+      [
+        [4, connectionWindow],
+        [5, controlWindow],
+        [6, controlWindow],
+        [7, groupWindow],
+        [8, bidiWindow],
+        [9, uniStreams],
+      ] as const
+    ).map(([key, value]) => join(varint(key), sized(varint(value))))
     this.#emit(join(varint(parametersFrame), sized(join(...limits))))
     return this.#records()
   }
@@ -275,7 +277,7 @@ export class MoqCarrier {
       return groups
     }, [])
     this.#emitted.length = 0
-    return records.map((record) => (record.parts.length === 1 ? record.parts[0] : join(...record.parts)))
+    return records.map((record) => (record.parts.length === 1 ? record.parts[0]! : join(...record.parts)))
   }
 
   #record(message: Uint8Array) {
@@ -404,7 +406,7 @@ export class MoqCarrier {
     const next = (offset: number) => {
       const header = varintAt(bytes, offset)
       if (!header || header[1] + 2 > bytes.length) return undefined
-      const end = header[1] + 2 + ((bytes[header[1]] << 8) | bytes[header[1] + 1])
+      const end = header[1] + 2 + ((bytes[header[1]]! << 8) | bytes[header[1] + 1]!)
       if (end > bytes.length) return undefined
       handle(header[0], new Cursor(bytes.subarray(header[1] + 2, end)))
       return end
@@ -468,12 +470,12 @@ export class MoqCarrier {
         if (this.#skip === 0) this.#phase = "length"
         return at + count
       }
-      this.#pendingBytes.push(data[at])
+      this.#pendingBytes.push(data[at]!)
       if (this.#phase === "header") {
         this.#header()
         return at + 1
       }
-      if (this.#pendingBytes.length < 1 << (this.#pendingBytes[0] >> 6)) return at + 1
+      if (this.#pendingBytes.length < 1 << (this.#pendingBytes[0]! >> 6)) return at + 1
       const value = varintAt(this.#pendingBytes, 0)?.[0] ?? -1
       this.#pendingBytes = []
       this.#field(value)
@@ -767,8 +769,9 @@ export class MoqCarrier {
     const state = this.#state
     const step = (at: number) => {
       const head = queue[0]
+      if (!head) return undefined
       const room = MOQ_RECORD_BYTES - 1 - varint(id).length - varint(at).length - 2
-      const count = head ? Math.min(head.length, limit - at, state.peerData - state.sentData, room) : 0
+      const count = Math.min(head.length, limit - at, state.peerData - state.sentData, room)
       if (count <= 0) return undefined
       const last = count === head.length && queue.length === 1
       this.#emit(
@@ -798,13 +801,13 @@ function restoredState(state: MoqCarrierState): State {
     Array.isArray(state.counters) &&
     state.counters.length === counterNames.length &&
     state.counters.every(
-      (value, index) => Number.isSafeInteger(value) && value >= (optionalCounters.has(counterNames[index]) ? -1 : 0),
+      (value, index) => Number.isSafeInteger(value) && value >= (optionalCounters.has(counterNames[index]!) ? -1 : 0),
     )
   if (!valid) throw new TypeError("Invalid MoQ carrier state")
   if (state.pending) throw new Error("MoQ carrier state has pending partial input or output")
   const restored = stateFrom(
     (name) => (state.flags & (1 << flagNames.indexOf(name))) !== 0,
-    (name) => state.counters[counterNames.indexOf(name)],
+    (name) => state.counters[counterNames.indexOf(name)]!,
   )
   const consistent =
     restored.sentData <= restored.peerData &&
@@ -893,7 +896,7 @@ class Cursor {
 
   big() {
     check(this.remaining > 0)
-    const first = this.bytes[this.offset]
+    const first = this.bytes[this.offset]!
     const bytes = this.take(1 << (first >> 6))
     return bytes.subarray(1).reduce((value, byte) => (value << 8n) | BigInt(byte), BigInt(first & 63))
   }
@@ -937,11 +940,11 @@ function clamp(value: bigint) {
 
 function varintAt(bytes: ArrayLike<number>, offset: number): readonly [number, number] | undefined {
   if (offset >= bytes.length) return undefined
-  const width = 1 << (bytes[offset] >> 6)
+  const width = 1 << (bytes[offset]! >> 6)
   if (offset + width > bytes.length) return undefined
-  const value = Array.from({ length: width - 1 }, (_, index) => bytes[offset + 1 + index]).reduce(
+  const value = Array.from({ length: width - 1 }, (_, index) => bytes[offset + 1 + index]!).reduce(
     (total, byte) => total * 256 + byte,
-    bytes[offset] & 63,
+    bytes[offset]! & 63,
   )
   check(Number.isSafeInteger(value))
   return [value, offset + width]
@@ -950,7 +953,7 @@ function varintAt(bytes: ArrayLike<number>, offset: number): readonly [number, n
 function firstMessageEnd(bytes: Uint8Array) {
   const header = varintAt(bytes, 0)
   if (!header || header[1] + 2 > bytes.length) return bytes.length
-  return header[1] + 2 + ((bytes[header[1]] << 8) | bytes[header[1] + 1])
+  return header[1] + 2 + ((bytes[header[1]]! << 8) | bytes[header[1] + 1]!)
 }
 
 function varint(value: number | bigint): Bytes {
@@ -996,5 +999,5 @@ function same(left: Uint8Array, right: Uint8Array) {
 }
 
 function sameParts(left: readonly Uint8Array[], right: readonly Uint8Array[]) {
-  return left.length === right.length && left.every((part, index) => same(part, right[index]))
+  return left.length === right.length && left.every((part, index) => same(part, right[index]!))
 }
