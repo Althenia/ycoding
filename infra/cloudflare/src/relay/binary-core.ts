@@ -640,19 +640,21 @@ export function createRelay(deps: RelayDeps) {
       const id = decodeCompatible(event_unsubscribe_RequestSchema, admission.dispatch.request.payload).subscriptionId
       const subscription = peer.subscriptions.get(id)
       if (
-        !subscription ||
-        subscription.scope.target.case !== "session" ||
         admission.dispatch.request.scope?.target.case !== "session" ||
-        subscription.scope.target.value !== admission.dispatch.request.scope.target.value
+        (subscription && (subscription.scope.target.case !== "session" ||
+          subscription.scope.target.value !== admission.dispatch.request.scope.target.value))
       ) {
         drop(peer, 4403, "DIRECTION")
         return
       }
-      peer.subscriptions.delete(id)
-      budget.release(RelayLimits.forwardingMetadataBytes)
-      decisions(peer, peer.connection.releaseSubscription(id, deps.monotonic(), "send"))
-      decisions(peer, peer.connection.takeDecisions())
-      sendInterestSnapshot(peer)
+      // StreamEnd can retire this peer's interest while its unsubscribe is in flight.
+      if (subscription) {
+        peer.subscriptions.delete(id)
+        budget.release(RelayLimits.forwardingMetadataBytes)
+        decisions(peer, peer.connection.releaseSubscription(id, deps.monotonic(), "send"))
+        decisions(peer, peer.connection.takeDecisions())
+        sendInterestSnapshot(peer)
+      }
       reply(
         admission,
         event_unsubscribe_ResultSchema.typeName,

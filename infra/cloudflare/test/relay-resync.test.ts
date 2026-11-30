@@ -14,6 +14,7 @@ import {
   operations,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
+  event_unsubscribe_RequestSchema,
   session_log_RequestSchema,
   session_log_ResultSchema,
 } from "../../../packages/protocol/src/v5"
@@ -126,6 +127,15 @@ test.each([
         type: "streamEnded",
         subscriptionID: "finite-log",
       })
+      const unsubscribe = operations.find((item) => item.diagnosticName === "event.unsubscribe")!
+      const id = first.request(unsubscribe.operationId, scope("ses_affected"),
+        encodeStrict(event_unsubscribe_RequestSchema, create(event_unsubscribe_RequestSchema, {
+          subscriptionId: "finite-log",
+        })), 512, h.now()).requestID!
+      await h.send("first")
+      expect(h.receive("first").flatMap((entry) => entry.decisions)).toContainEqual(
+        expect.objectContaining({ type: "settled", requestID: id, status: "success" }),
+      )
     }
     const epochs = [first.connectionEpoch, second.connectionEpoch]
     const body = {

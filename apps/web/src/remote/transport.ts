@@ -305,7 +305,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             else if (type === "session.cue.detected" || type === "session.recall.recorded") log.recall.push(event)
             else if (lifecycleEventType(type)) log.lifecycle.push(event)
           }
-        } else handlers.onEvents?.(decision.batch.scope.target.value, events)
+        } else if (decision.batch.events[0]?.event?.typeName === PublicEventSchema.typeName)
+          handlers.onEvents?.(decision.batch.scope.target.value, events)
         if (decision.ordinal !== undefined)
           process(value, value.connection.consume(LedgerClass.EVENT, decision.ordinal, now()))
         continue
@@ -444,7 +445,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           value.logs.set(subscriptionID, { requestID: decision.requestID, entry, synced: false, recall: [], lifecycle: [] })
           if (entry.timeout > 0) entry.cancel = schedule(() => {
             value.logs.delete(subscriptionID)
-            process(value, value.connection.releaseSubscription(subscriptionID, now()))
             if (currentOwner(value) && entry.scope.target.case === "session")
               void send("event.unsubscribe", {
                 sessionID: entry.scope.target.value,
@@ -753,7 +753,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         for (const [key, log] of value.logs)
           if (log.requestID === id) {
             value.logs.delete(key)
-            process(value, value.connection.releaseSubscription(key, now()))
             if (currentOwner(value) && log.entry.scope.target.case === "session")
               void send("event.unsubscribe", {
                 sessionID: log.entry.scope.target.value,
@@ -785,6 +784,14 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           settled = true
           value.pending.delete(id)
           http?.controller.abort()
+          // The peer can already have handed off events or StreamEnd before it reads our unsubscribe.
+          // Its successful reply fences those deliveries on this ordered socket.
+          if (operation === "event.unsubscribe" && outcome.status === "ok" && typeof input.input?.subscription_id === "string") {
+            const subscriptionID = input.input.subscription_id
+            process(value, value.connection.releaseSubscription(subscriptionID, now()))
+            for (const [sessionID, subscription] of value.subscriptions)
+              if (subscription.id === subscriptionID) value.subscriptions.delete(sessionID)
+          }
           if (operation === "event.subscribe" && outcome.status !== "ok") value.snapshots.delete(id)
           input.signal?.removeEventListener("abort", abort)
           if (
@@ -837,11 +844,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           value.connection.beginHydration(subscription.id)
           subscription.hydration = "active"
         }
-      }
-      if (operation === "event.unsubscribe" && typeof input.input?.subscription_id === "string") {
-        process(value, value.connection.releaseSubscription(input.input.subscription_id, now()))
-        for (const [sessionID, subscription] of value.subscriptions)
-          if (subscription.id === input.input.subscription_id) value.subscriptions.delete(sessionID)
       }
       pump(value)
     })
