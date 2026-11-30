@@ -810,7 +810,7 @@ impl Local {
             let permissions = super::instruction_assembly::tool_permissions(agent, ceiling);
             let active = services.store.skills(&session.id, &[])?;
             let mut automatic = Vec::new();
-            let mut automatic_bytes = 0usize;
+            let mut remaining = super::recall::AUTOMATIC_TOKEN_LIMIT;
             let mut candidates = Vec::new();
             for info in &catalog {
                 let in_location = skill::in_scope(info, session, services.configuration.as_deref());
@@ -885,19 +885,22 @@ impl Local {
                 let info = candidates[index].0;
                 let text = info.content.to_utf8().unwrap_or_default();
                 let source = super::activation::source(&candidate.id, &text);
-                let tokens = super::context_pressure::estimate(&text);
-                let is_active = |id: &skill_schema::Id| {
-                    active.iter().any(|status| {
+                let mut tokens = super::context_pressure::estimate(&text);
+                let active_skill = |id: &skill_schema::Id| {
+                    active.iter().find(|status| {
                         status.id == *id
                             && status.state == ycoding_schema::session_skill_status::State::Active
                     })
                 };
-                let mut rejection = if is_active(&info.id) {
+                let mut rejection = if let Some(status) = active_skill(&info.id) {
+                    trace
+                        .activations
+                        .insert(info.id.clone(), status.activation_message_id.clone());
                     Some(recall_schema::Rejection::Duplicate)
                 } else if info.conflicts.as_ref().is_some_and(|conflicts| {
                     !conflicts.instructions.is_empty()
                         || conflicts.skills.iter().any(|id| {
-                            is_active(id)
+                            active_skill(id).is_some()
                                 || automatic.iter().any(
                                     |(other, _, _): &(skill_schema::Info, LosslessString, bool)| {
                                         other.id == *id
@@ -927,11 +930,12 @@ impl Local {
                             "Skill instructions could not be loaded",
                         )
                     })?;
-                    let size = content.to_utf8().map_or(usize::MAX, |text| text.len());
-                    if automatic_bytes.saturating_add(size) > 2048 {
+                    let size = super::recall::message_tokens(&llm::Message::user(content.clone()));
+                    tokens = size as i64;
+                    if size > remaining {
                         rejection = Some(recall_schema::Rejection::OverBudget);
                     } else {
-                        automatic_bytes += size;
+                        remaining -= size;
                         loaded = Some(content);
                     }
                 }
@@ -1017,6 +1021,7 @@ impl Local {
         session: &session::Info,
         assembly: &super::instruction_assembly::Assembly,
         skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)>,
+        mut trace: Option<&mut super::activation::Trace>,
     ) -> Outcome {
         let services = &self.0.services;
         let lock = self.ingress_lock(crate::instructions::join(
@@ -1039,6 +1044,13 @@ impl Local {
                         && status.state == ycoding_schema::session_skill_status::State::Active
                 })
             {
+                if let Some(item) = trace
+                    .as_deref_mut()
+                    .and_then(|trace| trace.items.iter_mut().find(|item| item.id == info.id))
+                {
+                    item.stage = recall_schema::Stage::Rejected;
+                    item.rejection = Some(recall_schema::Rejection::Duplicate);
+                }
                 if !automatic {
                     let key = skill::automatic_key(&session.id, &active.activation_message_id);
                     let now = services.clock.now();
@@ -1062,7 +1074,7 @@ impl Local {
                     .parent()
                     .map(|directory| directory.to_string_lossy().into_owned())
                     .unwrap_or_default();
-            super::skill::activate_with_origin(
+            let message = super::skill::activate_with_origin(
                 &services.store,
                 &session.id,
                 ObjectEncoder::new()
@@ -1076,6 +1088,9 @@ impl Local {
                 automatic,
             )
             .await?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.activations.insert(info.id, message);
+            }
         }
         Ok(())
     }
@@ -1173,6 +1188,7 @@ impl Local {
         let mut route = Route::default();
         let mut request_skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)> =
             Vec::new();
+        let mut skill_traces = Vec::new();
         loop {
             if !force
                 && !self
@@ -1481,16 +1497,23 @@ impl Local {
                         super::pending::Promotion::Missing => break,
                     }
                     promoted_skills.extend(prepared.clone());
-                    local.activate_skills(&session, &assembly, prepared).await?;
-                    super::activation::publish(
+                    local
+                        .activate_skills(&session, &assembly, prepared, Some(&mut trace))
+                        .await?;
+                    let identity = format!("skill:{}", input.id.as_str().unwrap_or_default());
+                    let message = session_message::Id::new(input.id.clone()).ok();
+                    let cue = super::activation::detect_cues(
                         &services.store,
                         &session.id,
-                        &format!("skill:{}", input.id.as_str().unwrap_or_default()),
-                        session_message::Id::new(input.id.clone()).ok().as_ref(),
-                        trace,
+                        &identity,
+                        message.as_ref(),
+                        &trace,
                         services.clock.now(),
                     )
                     .await?;
+                    if !trace.items.is_empty() {
+                        skill_traces.push((identity, cue, trace));
+                    }
                     services
                         .store
                         .client
@@ -1538,21 +1561,27 @@ impl Local {
                             &mut trace,
                         )
                         .await?;
-                    local.activate_skills(&session, &assembly, prepared).await?;
+                    local
+                        .activate_skills(&session, &assembly, prepared, Some(&mut trace))
+                        .await?;
                     let identity = lifecycle
                         .iter()
                         .map(|cue| cue.identity.as_str().unwrap_or_default())
                         .collect::<Vec<_>>()
                         .join(",");
-                    super::activation::publish(
+                    let identity = format!("skill-lifecycle:{identity}");
+                    let cue = super::activation::detect_cues(
                         &services.store,
                         &session.id,
-                        &format!("skill-lifecycle:{identity}"),
+                        &identity,
                         None,
-                        trace,
+                        &trace,
                         services.clock.now(),
                     )
                     .await?;
+                    if !trace.items.is_empty() {
+                        skill_traces.push((identity, cue, trace));
+                    }
                     services
                         .store
                         .client
@@ -1561,7 +1590,7 @@ impl Local {
                 }
             }
             local
-                .activate_skills(&session, &assembly, request_skills.clone())
+                .activate_skills(&session, &assembly, request_skills.clone(), None)
                 .await?;
             local
                 .observe_context(
@@ -1756,7 +1785,7 @@ impl Local {
             let history_had_skills = loaded
                 .iter()
                 .any(|message| matches!(message, session_message::Info::Skill(_)));
-            let mut automatic_skill_ids = Vec::new();
+            let mut automatic_skill_ids = std::collections::BTreeSet::new();
             if history_had_skills && let Some(resolver) = &services.skill_resolver {
                 let catalog = resolver.list().await.map_err(|_| {
                     error("skill.unavailable", "Session skills could not be listed")
@@ -1826,7 +1855,7 @@ impl Local {
                     if current == item.text {
                         allowed.push(item.id.clone());
                         if automatic {
-                            automatic_skill_ids.push(item.id.clone());
+                            automatic_skill_ids.insert(item.id.as_lossless().clone());
                         }
                     }
                 }
@@ -1973,33 +2002,6 @@ impl Local {
                     )
                 })
                 .collect::<Vec<_>>();
-            let mut automatic_budget = 2048usize;
-            let mut omitted = Vec::new();
-            for (message, messages) in loaded.iter().zip(&lowered) {
-                let session_message::Info::Skill(item) = message else {
-                    continue;
-                };
-                if !automatic_skill_ids.contains(&item.id) {
-                    continue;
-                }
-                let size = messages.iter().fold(0usize, |used, message| {
-                    used.saturating_add(
-                        ycoding_schema::stringify_json(&super::context_pressure::message_value(
-                            message,
-                        ))
-                        .len()
-                        .saturating_add(8),
-                    )
-                });
-                if size > automatic_budget {
-                    omitted.push(item.id.clone());
-                } else {
-                    automatic_budget -= size;
-                }
-            }
-            let mut index = 0;
-            lowered.retain(|_| { let keep = !matches!(&loaded[index], session_message::Info::Skill(item) if omitted.contains(&item.id)); index += 1; keep });
-            loaded.retain(|message| !matches!(message, session_message::Info::Skill(item) if omitted.contains(&item.id)));
             prepared.messages = lowered.iter().flatten().cloned().collect();
             if promoted == 0 {
                 without_unfinished_assistant_tail(&mut prepared.messages, &loaded);
@@ -2084,6 +2086,18 @@ impl Local {
                 .max_tokens
                 .or(prepared.model.defaults.output_limit);
             let context_window = resolved.info.limit.context.get();
+            let (automatic_budget, omitted) = super::recall::fit_skills(
+                &mut prepared,
+                &automatic_skill_ids,
+                context_window - services.compaction.context_safety_margin_tokens,
+            );
+            if !omitted.is_empty() {
+                let keep = |message: &session_message::Info| !matches!(message, session_message::Info::Skill(item) if omitted.contains(item.id.as_lossless()));
+                let mut entries = loaded.iter();
+                lowered
+                    .retain(|_| keep(entries.next().expect("one lowered group per history entry")));
+                loaded.retain(keep);
+            }
             let recalled = match &local.0.recall {
                 Some(recall) => {
                     let started = std::time::Instant::now();
@@ -2132,11 +2146,7 @@ impl Local {
                                 .collect::<Vec<_>>();
                         }
                         if delegation_injected && let Some(message) = prepared.messages.last() {
-                            let used = ycoding_schema::stringify_json(
-                                &context_pressure::message_value(message),
-                            )
-                            .len()
-                            .saturating_add(8);
+                            let used = super::recall::message_tokens(message);
                             automatic_remaining = automatic_remaining.saturating_sub(used);
                         }
                         if !delegated.items.is_empty() {
@@ -2283,6 +2293,25 @@ impl Local {
             }
             if overflow == Some(Overflow::Pending) {
                 overflow = Some(Overflow::Used);
+            }
+            if !skill_traces.is_empty() {
+                let visible: BTreeMap<_, _> = prepared
+                    .messages
+                    .iter()
+                    .filter_map(|message| Some((message.id.as_ref()?, message)))
+                    .collect();
+                for (identity, cue, mut trace) in skill_traces.drain(..) {
+                    trace.resolve_delivery(&visible, &omitted);
+                    super::activation::publish(
+                        &services.store,
+                        &session.id,
+                        &identity,
+                        cue.as_deref(),
+                        trace,
+                        services.clock.now(),
+                    )
+                    .await?;
+                }
             }
             let begin = provider_request::Begin {
                 session: session.id.clone(),

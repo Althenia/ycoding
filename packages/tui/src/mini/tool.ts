@@ -417,9 +417,10 @@ function runTask(p: ToolProps): ToolInline {
 
 function runSkill(p: ToolProps): ToolInline {
   const name = p.input.name ?? p.input.id ?? ""
+  const status = p.input.resource ? "Resource read" : p.metadata.alreadyActive === true ? "Already present" : "Loaded"
   return {
     icon: p.frame.status === "completed" ? "✦" : "→",
-    title: `Skill "${name}"${p.frame.status === "completed" ? "  Loaded" : ""}`,
+    title: `Skill "${name}"${p.frame.status === "completed" ? `  ${status}` : ""}`,
   }
 }
 

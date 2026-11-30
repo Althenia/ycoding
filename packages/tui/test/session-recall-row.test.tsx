@@ -129,3 +129,16 @@ test("an abstained recall with a cue keeps its transcript row; one without a cue
   const rows = reduceSessionRows(messages, new Set(), false, undefined, foldRecallEvents(events).entries)
   expect(rows.map((row) => (row.type === "recall" ? row.entry.id : row.type === "message" ? row.messageID : row.type))).toEqual(["first", "recall_miss", "part"])
 })
+
+test("explicit skill activity reports a load and keeps its measured size", async () => {
+  const loaded = foldRecallEvents([recorded("explicit-load", 20, {
+    trigger: "explicit", methods: ["explicit"], items: [{ ...injected, kind: "skill", method: "explicit", id: "review" }],
+    injectedTokens: 8090, budgetTokens: 2048,
+  })]).entries[0]!
+  const app = await render([], loaded, "Loaded 1 skill: review")
+  try {
+    expect(app.captureCharFrame()).toContain("~8090 tokens")
+  } finally {
+    app.renderer.destroy()
+  }
+})
