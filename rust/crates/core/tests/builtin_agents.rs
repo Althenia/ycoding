@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "4b0ced5ab9f94a1eab949f1328af546eef06e380f987f226492fdeb7fcc0702a",
+            "7ceb875d89cadc8493d00c23be4d91af42ac3f9c3ebeb7608d7c1c69f061e1b2",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "0f8191dfb978a250ccee6652935ac46f1237cdae6f140a1e47824ab73455ade0",
+            "1388130c73d761642f1a21cd9fe7a0641434442a91c246894e30d313247a21d7",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "61c157ee08a427d48cf87f83fe482609bbfeeac045735cc9c1c81626266fe362",
+            "2213a132d9896383943f86c059723a40a8c7364acc949c0a44136e9944348b90",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "10d118860f381c25c6546697375a609be6e2a3b7f0b7cd6ffad0cdaa8b0bd39f",
+            "72ff2ec2bcfee5e89e535100f996da490111f423d655ab895daecf1f1db39ffd",
         ),
         (
             "occam",
@@ -89,7 +89,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/occam.md"),
-            "3d8240194f791146cbeaca50ca8fd6e62f0ade7a45bcfecf4300fe97ae57c39c",
+            "02b05a8d57afbf450abde83ed2f6c6561c30b2cf5c77b6eef7f225d66da17599",
         ),
         (
             "omoikane",
@@ -98,7 +98,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/omoikane.md"),
-            "24324eda761a80ab9ce354a33f3d315659c1611cd80f01f2085b3dfb009ba7f4",
+            "dc636914eccf2594d970b0dc3dcc31dc4d78c595922045c13cc5f6c077df1e90",
         ),
         (
             "wittgenstein",
@@ -107,7 +107,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/prompts/wittgenstein.md"),
-            "9b557dd948b4b390921a1a383223fc4f33f1850a2840dd8cd9297e6b3562d87b",
+            "f88cfc89a29d0f1891f3de6fb10443b88773587cf39e8479a60aaff033e3c991",
         ),
         (
             "zeus",
@@ -116,7 +116,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/zeus.md"),
-            "5c4442d01ea6175fab0a7591272dea1f2880e0e1ea994d6fe66495f53b5bc16b",
+            "69ee4ce307eefc8d629b6389ffd9a68d7f7d419f2b88de30fbdd27a5a297b1b4",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -762,6 +762,7 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
         "Route external writes, purchases, destructive or irreversible actions, dependency changes, data or schema migrations, CI/CD changes, public-contract breaks and material scope expansion through native approval. If your permission ceiling prevents asking, do not act; report the blocker.",
         "Before overwriting or deleting data, check whether version control can restore it; treat untracked or ignored data as unrecoverable.",
         "Never run full-repository, full-workspace, or entire-package test suites, including through package scripts, CI wrappers, or batches that reconstruct a full suite.",
+        "Never run live verification unless the task explicitly authorizes it: do not verify a change by exercising a production or deployed system, the installed service, an external service, a real account or real data. Verify with deterministic offline checks, and report live behavior as not verified.",
         "Use native and local tools exclusively whenever they support the required capability; use connectors only for capabilities unavailable through both. Never discover or invoke tools.chatgpt.ycoding* from a local YCoding Session.",
         "Never introduce ceremony, handoffs, slots, or resource-limitation throttling; run independent builds, typechecks, and selected checks directly in parallel.",
         "Give outcomes directly in turn messages as command + exit code + pass/fail counts + commit or diff stat; distinguish unrun checks from passing results.",
