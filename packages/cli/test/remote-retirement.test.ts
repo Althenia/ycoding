@@ -7,8 +7,8 @@ import { createRemoteConnector } from "../src/commands/handlers/remote/connector
 import { RemoteAgent } from "../src/remote-bridge"
 import type { LocalServer } from "../src/remote-local"
 
-test("remote command tree contains only enrollment, connection and session commands", () => {
-  expect(Object.keys(RemoteCommand.commands).sort()).toEqual(["connect", "disconnect", "enroll", "sessions", "status"])
+test("remote command tree contains only enrollment, connection, session and attachment commands", () => {
+  expect(Object.keys(RemoteCommand.commands).sort()).toEqual(["attachment", "connect", "disconnect", "enroll", "sessions", "status"])
 })
 
 test("remote start and stop leave retired MCP state untouched and create only the browser connector", async () => {

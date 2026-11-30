@@ -24,12 +24,14 @@ export const RELEASES: readonly ReleaseEntry[] = [
   {
     version: "0.14.0",
     date: "2026-11-30",
-    title: "Native macOS clients and remote image reads",
-    tags: ["Added", "Changed"],
+    title: "Verified Remote attachments and session recovery",
+    tags: ["Added", "Fixed", "Changed"],
     changes: [
-      { tag: "Added", text: "On Apple Silicon Macs, `ycoding` opens the native terminal client. It keeps drafts and loaded transcript history across reconnects and stops its private runtime on exit." },
-      { tag: "Added", text: "The native YCoding Desktop app bundles its own runtime and can start a private backend or connect to a shared backend." },
-      { tag: "Changed", text: "The Web client reads remote message images over MoQ draft 16 between the relay and the browser. Devices still connect over v5, and existing HTTP callers keep their route." },
+      { tag: "Added", text: "Download managed Remote attachments in Web, the terminal CLI, the interactive TUI, and Desktop. Downloads verify the declared length and SHA-256 digest before exposing the file." },
+      { tag: "Fixed", text: "Captured changes keeps visible files and the transcript scroll position steady while child changes load." },
+      { tag: "Fixed", text: "OpenAI Responses preserves the original user input before changing recall observations so the earlier prompt prefix can be reused." },
+      { tag: "Fixed", text: "Remote keeps the connection open when events arrive during unsubscribe and settles each pending command and resubscription once." },
+      { tag: "Changed", text: "Coordination guidance assigns enrollment and recovery to the recorded controller and keeps fallback instructions with the roles that use them." },
     ],
   },
   {
