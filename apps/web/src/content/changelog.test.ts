@@ -1990,7 +1990,8 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 70)).toEqual([
+    expect(versions.slice(0, 71)).toEqual([
+      "0.13.8",
       "0.13.7",
       "0.13.6",
       "0.13.5",
