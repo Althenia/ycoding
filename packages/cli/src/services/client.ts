@@ -7,7 +7,7 @@ export function createClient(endpoint: Endpoint) {
   return YCoding.make({
     endpoint,
     location: { directory: process.cwd() },
-    socket: (url, headers) => new WebSocket(url, { headers }),
+    socket: (url, headers, protocols) => new WebSocket(url, [...protocols], { headers }),
   })
 }
 

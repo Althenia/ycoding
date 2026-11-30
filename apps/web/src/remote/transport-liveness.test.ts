@@ -10,13 +10,12 @@ test("a mismatched Ready revision reports both versions and does not open the br
   const f = transportFixture({ open: false })
   try {
     const socket = f.sockets[0]!
-    const receive = socket.message.bind(socket)
-    socket.message = (data) => {
-      if (typeof data === "string") throw new Error("Expected binary Ready")
-      const frame = decodeStrict(FrameSchema, new Uint8Array(data))
+    const deliver = socket.deliver.bind(socket)
+    socket.deliver = (bytes) => {
+      const frame = decodeStrict(FrameSchema, bytes)
       if (frame.body.case !== "ready") throw new Error("Expected Ready")
       frame.body.value.revision = 6
-      receive(encodeStrict(FrameSchema, frame).slice().buffer)
+      deliver(encodeStrict(FrameSchema, frame))
     }
     socket.open()
     expect(f.statuses.some((status) => status.kind === "open")).toBe(false)

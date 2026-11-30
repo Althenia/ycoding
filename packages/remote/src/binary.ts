@@ -13,8 +13,8 @@ import type { Frame } from "@ycoding-ai/protocol/v5"
 
 export const RemoteProtocolVersion = 5
 export const RemoteWebSocketPath = {
-  client: "/ws/v5/client",
-  agent: "/ws/v5/agent",
+  client: "/moq/v5/client",
+  agent: "/moq/v5/agent",
 } as const
 
 export const RelayLimits = Object.freeze({
@@ -50,7 +50,7 @@ export function createRelayConnection(
 
 export function receiveBinary(
   connection: Connection,
-  data: ArrayBuffer | string,
+  data: ArrayBuffer | Uint8Array | string,
   now: number,
 ): { frame?: Frame; decisions: Decision[] } {
   if (typeof data === "string") {

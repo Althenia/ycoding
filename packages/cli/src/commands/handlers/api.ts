@@ -70,7 +70,10 @@ async function runNamed(
     const { binding, data, stream } = namedOperation(name, params, body, headers)
     const transport = new LocalTransport({
       endpoint,
-      socket: (url, auth) => new WebSocket(url, { headers: { ...Object.fromEntries(new Headers(auth)), ...Object.fromEntries(headers) } }),
+      socket: (url, auth, protocols) =>
+        new WebSocket(url, [...protocols], {
+          headers: { ...Object.fromEntries(new Headers(auth)), ...Object.fromEntries(headers) },
+        }),
     })
     try {
       const options = { headers, signal }

@@ -1,6 +1,7 @@
 // Socket adapter for the CLI subprocess. Both the v5 peer and QMux publisher
 // run in memory so the subprocess cannot connect to a real relay.
 import assert from "node:assert/strict"
+import { MOQ_SUBPROTOCOL, RemoteWebSocketPath } from "@ycoding-ai/remote"
 import { BinarySocket } from "./wire-peer"
 import { createMoqAttachmentWire, moqAttachmentProtocol } from "../../../infra/cloudflare/src/relay/moq-attachment-wire"
 
@@ -13,7 +14,8 @@ class RelaySocket {
     const url = new URL(href)
     assert.equal(url.origin, "wss://relay.example.test")
     assert.deepEqual(options.headers, { Origin: origin, Cookie: "yc_session=" + "a".repeat(43) })
-    if (!options.protocols.length) {
+    if (url.pathname === RemoteWebSocketPath.client) {
+      assert.deepEqual(options.protocols, [MOQ_SUBPROTOCOL])
       control = new BinarySocket(Date.now, (request, dispatch, socket) => {
         assert.equal(request.operation, "session.attachment.read")
         assert.equal(request.sessionID, "ses_fixture")

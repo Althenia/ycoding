@@ -183,7 +183,7 @@ test.skipIf(!busyRelease && !forceRelease)(
         }, `relay device online=${value}`)
       await online(true)
       const browser = new TestPeer(
-        `${relay.origin.replace("http", "ws")}/ws/v5/client?device=${device.deviceID}`,
+        `${relay.origin.replace("http", "ws")}/moq/v5/client?device=${device.deviceID}`,
         { cookie: relay.cookie, origin: relay.origin },
         PeerRole.REMOTE_CLIENT,
       )
@@ -298,7 +298,7 @@ test.skipIf(!busyRelease && !forceRelease)(
       expect((await cli(["remote", "connect"])).stdout).toContain("Remote connection on.")
       await online(true)
       const reconnected = new TestPeer(
-        `${relay.origin.replace("http", "ws")}/ws/v5/client?device=${device.deviceID}`,
+        `${relay.origin.replace("http", "ws")}/moq/v5/client?device=${device.deviceID}`,
         { cookie: relay.cookie, origin: relay.origin },
         PeerRole.REMOTE_CLIENT,
       )

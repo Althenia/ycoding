@@ -6,6 +6,8 @@ import {
   FrameSchema,
   ResultSchema,
   TypedPayloadSchema,
+  WireLimit,
+  MoqCarrier,
   type Frame,
 } from "@ycoding-ai/remote"
 import { createRemoteTransport } from "../src/remote/transport"
@@ -45,9 +47,8 @@ function observedClient(options: { readonly confirming: boolean }) {
   const socket = fixture.sockets[0]!
   if (options.confirming) {
     // The client reports open, but the relay peer has not yet received its first ping.
-    let forwarded = 0
     socket.send = (data: Uint8Array) => {
-      if (forwarded++ === 0) return BinarySocket.prototype.send.call(socket, data)
+      if (!socket.sent.length) return BinarySocket.prototype.send.call(socket, data)
       held.push(data)
     }
     socket.open()
@@ -152,9 +153,15 @@ test("a log reply to a closed relay peer is dropped", () => {
 test("an intentional relay close while the peer is confirming delivers no queued push", async () => {
   const relay = await startRelayDouble({ advertisedSessions: [] })
   const socket = relay.createSocket(relay.wsURL("dev_1"))
+  const carrier = MoqCarrier.create({ side: "initiator", maxIncomingFrameBytes: WireLimit.SERVER_FRAME_BYTES })
   const frames: Frame[] = []
   socket.binaryType = "arraybuffer"
-  socket.addEventListener("message", (event) => frames.push(decodeStrict(FrameSchema, new Uint8Array(event.data))))
+  socket.addEventListener("open", () => carrier.start().forEach((bytes) => socket.send(bytes)))
+  socket.addEventListener("message", (event) => {
+    const received = carrier.receive(new Uint8Array(event.data))
+    received.send.forEach((bytes) => socket.send(bytes))
+    frames.push(...received.frames.map((bytes) => decodeStrict(FrameSchema, bytes)))
+  })
   const closed = new Promise((resolve) => socket.addEventListener("close", resolve))
   try {
     await waitFor(() => relay.connections === 1)

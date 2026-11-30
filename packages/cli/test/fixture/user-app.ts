@@ -15,6 +15,7 @@ import {
   PublicEvent_catalog_updatedSchema,
 } from "@ycoding-ai/protocol/v5"
 import { defaultBudgets } from "@ycoding-ai/protocol/v5/connection"
+import { MOQ_SUBPROTOCOL } from "@ycoding-ai/protocol/v5/moq"
 import { ScriptedPeer } from "../../../client/test/fixture/v5-peer"
 import { fakePacket } from "./user-app-packet"
 import { InstallationVersion } from "../../src/version"
@@ -38,7 +39,7 @@ const captures: {
   ensure: unknown[]
   stop: number
   private: { cwd?: string; command?: readonly string[] }[]
-  socket: { url: string; options: unknown }[]
+  socket: { url: string; protocols: readonly string[]; options: unknown }[]
   socketClose: number
   run: unknown[]
 } = {
@@ -73,9 +74,10 @@ function failure(error: unknown, code: string) {
 class FakeWebSocket extends EventEmitter {
   readyState = 0
   binaryType = "arraybuffer"
-  constructor(url: string, options: unknown) {
+  protocol = ""
+  constructor(url: string, protocols: readonly string[], options: unknown) {
     super()
-    captures.socket.push({ url, options })
+    captures.socket.push({ url, protocols, options })
     peer.socket.addEventListener("message", (event) => {
       if (!(event instanceof MessageEvent) || !(event.data instanceof ArrayBuffer))
         throw new Error("Invalid synthetic binary event")
@@ -94,12 +96,14 @@ class FakeWebSocket extends EventEmitter {
         return
       }
       this.readyState = 1
+      this.protocol = protocols.includes(MOQ_SUBPROTOCOL) ? MOQ_SUBPROTOCOL : ""
       peer.socket.readyState = 1
+      peer.start()
       this.emit("open")
     })
   }
   send(bytes: Uint8Array) {
-    peer.receive(bytes)
+    peer.accept(bytes)
   }
   close() {
     captures.socketClose++
@@ -134,8 +138,8 @@ mock.module(socketIOModulePath, () => ({ openNodeSocket: forbiddenSocket }))
 const { openNodeSocket }: typeof import("../../src/user-app-node-socket") = await import(socketIOModulePath)
 expect(openNodeSocket).toBe(forbiddenSocket)
 const { userAppSocket }: typeof import("../../src/user-app-socket") = await import(socketModulePath)
-const syntheticSocket = (url: string, headers: Readonly<Record<string, string>>) =>
-  userAppSocket(url, headers, (url, options) => new FakeWebSocket(url, options))
+const syntheticSocket = (url: string, headers: Readonly<Record<string, string>>, protocols: readonly string[]) =>
+  userAppSocket(url, headers, protocols, (url, protocols, options) => new FakeWebSocket(url, protocols, options))
 mock.module(socketModulePath, () => ({ userAppSocket: syntheticSocket }))
 expect(await import(socketModulePath)).toMatchObject({ userAppSocket: syntheticSocket })
 mock.module(path.join(root, "src/paths.ts"), () => ({
@@ -392,7 +396,8 @@ try {
       opening.abort(new Error(poison))
       if (scenario === "socket-headers") {
         expect(captures.socket[0]).toEqual({
-          url: "ws://127.0.0.1:19371/ws/v5/local",
+          url: "ws://127.0.0.1:19371/moq/v5/local",
+          protocols: [MOQ_SUBPROTOCOL],
           options: {
             headers: { Authorization: "Basic " + Buffer.from("ycoding:synthetic-main-password").toString("base64") },
             maxPayload: defaultBudgets.serverFrameBytes,

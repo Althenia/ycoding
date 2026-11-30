@@ -1024,7 +1024,7 @@ describe("remote operations", () => {
     expect(requireSession("machine.latency.append")).toBe(false)
     expect(requireSession("machine.latency.list")).toBe(false)
     expect(RemoteProtocolVersion).toBe(5)
-    expect(RemoteWebSocketPath).toEqual({ client: "/ws/v5/client", agent: "/ws/v5/agent" })
+    expect(RemoteWebSocketPath).toEqual({ client: "/moq/v5/client", agent: "/moq/v5/agent" })
     expect(parseClientMessage('{"type":"request","id":"r","operation":"session.question.list","sessionID":"ses_1"}').ok).toBe(false)
   })
 

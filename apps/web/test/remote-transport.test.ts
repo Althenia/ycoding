@@ -158,12 +158,11 @@ describe("remote transport integration", () => {
         if (request.operation !== "session.messages") return { ok: true, value: null }
         return {
           wire: (peer, dispatch) => {
-            const send = peer.message.bind(peer)
-            peer.message = (raw) => {
-              if (typeof raw === "string") throw new Error("Binary fixture required")
-              const frame = decodeStrict(FrameSchema, new Uint8Array(raw))
+            const send = peer.deliver.bind(peer)
+            peer.deliver = (raw) => {
+              const frame = decodeStrict(FrameSchema, raw)
               if (frame.body.case === "bulkPiece" && frame.body.value.index === 0) frame.body.value.index = 1
-              send(encodeStrict(FrameSchema, frame).slice().buffer)
+              send(encodeStrict(FrameSchema, frame))
             }
             peer.result(dispatch, {
               data: { data: [{ id: "msg_1", type: "system", text: "x".repeat(100_000), time: { created: 1 } }] },
@@ -212,13 +211,12 @@ describe("remote transport integration", () => {
     const relay = await startRelayDouble({
       handler: () => ({
         wire: (peer, dispatch) => {
-          const send = peer.message.bind(peer)
-          peer.message = (raw) => {
-            if (typeof raw === "string") throw new Error("Binary fixture required")
-            const frame = decodeStrict(FrameSchema, new Uint8Array(raw))
+          const send = peer.deliver.bind(peer)
+          peer.deliver = (raw) => {
+            const frame = decodeStrict(FrameSchema, raw)
             if (frame.body.case === "result" && frame.body.value.outcome.case === "success")
               frame.body.value.outcome.value.payload = Uint8Array.of(255)
-            send(encodeStrict(FrameSchema, frame).slice().buffer)
+            send(encodeStrict(FrameSchema, frame))
           }
           peer.result(dispatch, { data: { data: [] } })
         },
@@ -286,10 +284,9 @@ describe("remote transport integration", () => {
     const relay = await startRelayDouble({
       handler: () => ({
         wire: (peer, dispatch) => {
-          const send = peer.message.bind(peer)
-          peer.message = (raw) => {
-            if (typeof raw === "string") throw new Error("Binary fixture required")
-            const frame = decodeStrict(FrameSchema, new Uint8Array(raw))
+          const send = peer.deliver.bind(peer)
+          peer.deliver = (raw) => {
+            const frame = decodeStrict(FrameSchema, raw)
             if (frame.body.case !== "bulkPiece" || frame.body.value.index !== 0) send(raw)
           }
           peer.result(dispatch, {
@@ -400,7 +397,7 @@ describe("remote transport integration", () => {
   })
 
   test("refuses work while the socket is not open", async () => {
-    const transport = createRemoteTransport({ ...noResend, url: "ws://127.0.0.1:1/ws/v5/client", resetDelayMs: 10 })
+    const transport = createRemoteTransport({ ...noResend, url: "ws://127.0.0.1:1/moq/v5/client", resetDelayMs: 10 })
     expect(await transport.request("session.list")).toEqual({ status: "unavailable", reason: "not-connected" })
     transport.close()
   })

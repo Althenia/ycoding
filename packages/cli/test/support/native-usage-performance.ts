@@ -4,6 +4,7 @@ import {
   create, createRelayConnection, frameReservation, handoffBinary, receiveBinary,
   type Frame,
 } from "@ycoding-ai/remote"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "@ycoding-ai/protocol/v5/moq"
 import { Schema } from "effect"
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { constants } from "node:fs"
@@ -234,7 +235,11 @@ async function startRuntime(runtimeExecutable: string, root: string, workspace: 
 }
 
 type RelayRole = PeerRole.AGENT | PeerRole.REMOTE_CLIENT
-type RelayPeer = Bun.ServerWebSocket<{ role: RelayRole; connection: ReturnType<typeof createRelayConnection> }>
+type RelayPeer = Bun.ServerWebSocket<{
+  role: RelayRole
+  connection: ReturnType<typeof createRelayConnection>
+  carrier: MoqCarrier
+}>
 
 export function createUsageRelay(deviceID: string) {
   const accessToken = crypto.randomUUID()
@@ -245,7 +250,11 @@ export function createUsageRelay(deviceID: string) {
   const failures: string[] = []
   const now = () => performance.now()
   const flush = (peer: RelayPeer) => {
-    const decisions = handoffBinary(peer.data.connection, (bytes) => { peer.send(bytes) }, now())
+    const decisions = handoffBinary(
+      peer.data.connection,
+      (bytes) => peer.data.carrier.send(bytes).forEach((message) => peer.send(message)),
+      now(),
+    )
     for (const decision of decisions) {
       if (decision.type === "closed") throw new Error(`Relay handoff closed (${decision.category})`)
     }
@@ -273,12 +282,22 @@ export function createUsageRelay(deviceID: string) {
           ? PeerRole.REMOTE_CLIENT
           : undefined
       if (role === undefined) return new Response(null, { status: 404 })
+      if (!request.headers.get("sec-websocket-protocol")?.split(",").map((token) => token.trim()).includes(MOQ_SUBPROTOCOL))
+        return new Response(null, { status: 426 })
       const connection = createRelayConnection(role, crypto.randomUUID(), "usage-performance", now(), reservation)
-      if (server.upgrade(request, { data: { role, connection } })) return undefined
+      const carrier = MoqCarrier.create({
+        side: "responder",
+        maxIncomingFrameBytes: role === PeerRole.AGENT ? connection.budgets.serverFrameBytes : connection.budgets.clientFrameBytes,
+      })
+      if (server.upgrade(request, { data: { role, connection, carrier }, headers: { "Sec-WebSocket-Protocol": MOQ_SUBPROTOCOL } }))
+        return undefined
       return new Response(null, { status: 426 })
     },
     websocket: {
-      open(peer) { peers.set(peer.data.role, peer) },
+      open(peer) {
+        peers.set(peer.data.role, peer)
+        peer.data.carrier.start().forEach((message) => peer.send(message))
+      },
       close(peer) {
         peer.data.connection.close()
         if (peers.get(peer.data.role) === peer) peers.delete(peer.data.role)
@@ -286,50 +305,56 @@ export function createUsageRelay(deviceID: string) {
       message(peer, raw) {
         const { connection, role } = peer.data
         try {
-          const { frame, decisions } = receiveBinary(connection, typeof raw === "string" ? raw : Uint8Array.from(raw).buffer, now())
-          for (const decision of decisions) {
-            if (decision.type === "closed") throw new Error(`Relay ingress closed (${decision.category})`)
-            if (decision.type === "dispatch") {
-              if (role !== PeerRole.REMOTE_CLIENT || decision.operation.diagnosticName !== "usage.dashboard") {
-                throw new Error(`Unexpected relay request: ${decision.operation.diagnosticName}`)
+          if (typeof raw === "string") throw new Error("Relay ingress requires binary MoQ records")
+          const received = peer.data.carrier.receive(Uint8Array.from(raw))
+          received.send.forEach((message) => peer.send(message))
+          if (received.failure) throw new Error(`Relay ingress carrier ${received.failure} failure`)
+          for (const bytes of received.frames) {
+            const { frame, decisions } = receiveBinary(connection, bytes, now())
+            for (const decision of decisions) {
+              if (decision.type === "closed") throw new Error(`Relay ingress closed (${decision.category})`)
+              if (decision.type === "dispatch") {
+                if (role !== PeerRole.REMOTE_CLIENT || decision.operation.diagnosticName !== "usage.dashboard") {
+                  throw new Error(`Unexpected relay request: ${decision.operation.diagnosticName}`)
+                }
+                const agent = peers.get(PeerRole.AGENT)
+                if (!agent || !decision.request.scope) throw new Error("Usage connector is not ready")
+                const start = now()
+                const requested = agent.data.connection.request(decision.operation.operationId, decision.request.scope, decision.request.payload, decision.request.payload.byteLength + 512, start)
+                if (!requested.requestID) throw new Error("Usage connector request was refused")
+                pending.set(requested.requestID, { browserID: decision.requestID, start })
+                flush(agent)
               }
-              const agent = peers.get(PeerRole.AGENT)
-              if (!agent || !decision.request.scope) throw new Error("Usage connector is not ready")
-              const start = now()
-              const requested = agent.data.connection.request(decision.operation.operationId, decision.request.scope, decision.request.payload, decision.request.payload.byteLength + 512, start)
-              if (!requested.requestID) throw new Error("Usage connector request was refused")
-              pending.set(requested.requestID, { browserID: decision.requestID, start })
-              flush(agent)
-            }
-            if (role !== PeerRole.AGENT) continue
-            const browser = peers.get(PeerRole.REMOTE_CLIENT)
-            if (decision.type === "bulkForward") {
-              if (!browser) throw new Error("Usage result has no browser")
-              const body = decision.frame.body
-              if (body.case === "bulkStart") {
-                const request = pending.get(body.value.requestId)
-                if (!request) throw new Error("Usage result has no request")
-                forward(browser, { ...body, value: { ...body.value, requestId: request.browserID } })
-              } else {
-                forward(browser, body)
-              }
-              flush(browser)
-            }
-            if (decision.type === "settled") {
-              const request = pending.get(decision.requestID)
-              if (!browser || !request || !decision.settlement) throw new Error(`Unmatched connector outcome: ${decision.status}`)
-              pending.delete(decision.requestID)
-              connector.push({ ms: now() - request.start, outcome: decision.status })
-              if (frame?.body.case === "result") {
-                const body = { case: "result", value: create(ResultSchema, { ...frame.body.value, requestId: request.browserID }) } as const
-                forward(browser, body)
+              if (role !== PeerRole.AGENT) continue
+              const browser = peers.get(PeerRole.REMOTE_CLIENT)
+              if (decision.type === "bulkForward") {
+                if (!browser) throw new Error("Usage result has no browser")
+                const body = decision.frame.body
+                if (body.case === "bulkStart") {
+                  const request = pending.get(body.value.requestId)
+                  if (!request) throw new Error("Usage result has no request")
+                  forward(browser, { ...body, value: { ...body.value, requestId: request.browserID } })
+                } else {
+                  forward(browser, body)
+                }
                 flush(browser)
               }
+              if (decision.type === "settled") {
+                const request = pending.get(decision.requestID)
+                if (!browser || !request || !decision.settlement) throw new Error(`Unmatched connector outcome: ${decision.status}`)
+                pending.delete(decision.requestID)
+                connector.push({ ms: now() - request.start, outcome: decision.status })
+                if (frame?.body.case === "result") {
+                  const body = { case: "result", value: create(ResultSchema, { ...frame.body.value, requestId: request.browserID }) } as const
+                  forward(browser, body)
+                  flush(browser)
+                }
+              }
             }
-          }
-          if (frame && (frame.ledger === LedgerClass.BULK || frame.ledger === LedgerClass.NORMAL) &&
-              ["request", "result", "control", "bulkStart", "bulkPiece", "bulkEnd"].includes(frame.body.case ?? "")) {
-            connection.consume(frame.ledger, frame.deliveryOrdinal, now())
+            if (frame && (frame.ledger === LedgerClass.BULK || frame.ledger === LedgerClass.NORMAL) &&
+                ["request", "result", "control", "bulkStart", "bulkPiece", "bulkEnd"].includes(frame.body.case ?? "")) {
+              connection.consume(frame.ledger, frame.deliveryOrdinal, now())
+            }
           }
           flush(peer)
         } catch (error) {
