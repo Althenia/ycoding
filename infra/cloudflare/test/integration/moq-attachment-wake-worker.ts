@@ -10,8 +10,13 @@ function sockets(ctx: DurableObjectState) {
     control: ctx
       .getWebSockets(binaryRelaySocketTag)
       .map((socket) => {
-        const saved: { identity: RelayConnection; generation?: number; device?: DeviceSnapshot; peer?: PeerSnapshot } =
-          socket.deserializeAttachment()
+        const saved: {
+          identity: RelayConnection
+          carrier?: unknown
+          generation?: number
+          device?: DeviceSnapshot
+          peer?: PeerSnapshot
+        } = socket.deserializeAttachment()
         return {
           role: saved.identity.role,
           connectionID: saved.identity.connectionID,
@@ -19,6 +24,7 @@ function sockets(ctx: DurableObjectState) {
           epoch: saved.peer?.connection.epoch,
           sourceEpoch: saved.device?.sourceEpoch,
           generation: saved.generation,
+          carrier: typeof saved.carrier === "object" && saved.carrier !== null,
         }
       })
       .sort((left, right) => left.role.localeCompare(right.role)),

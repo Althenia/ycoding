@@ -17,19 +17,27 @@ import {
   encodeLossless,
   session_attachment_read_RequestSchema,
   session_attachment_read_ResultSchema,
+  WireLimit,
 } from "../../../packages/protocol/src/v5"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../packages/protocol/src/v5/moq"
 import type { Frame } from "../../../packages/protocol/src/v5"
 import { frameReservation, RemoteWebSocketPath } from "../../../packages/remote/src/index"
 import { createMoqAttachmentWire, moqAttachmentProtocol } from "../src/relay/moq-attachment-wire"
 import { harness } from "./support/relay"
 
+/** The browser's v5 relay socket, terminated by a responder MoQ carrier exactly as the relay Worker does. */
 class LocalSocket extends EventTarget {
   readyState = 0
   binaryType = "arraybuffer"
+  readonly protocol = MOQ_SUBPROTOCOL
   readonly sent: Frame["body"][] = []
   readonly received: Frame["body"][] = []
   holdTerminal = false
   heldTerminal?: Uint8Array
+  readonly #carrier = MoqCarrier.create({ side: "responder", maxIncomingFrameBytes: WireLimit.CLIENT_FRAME_BYTES })
+  // The relay starts its carrier when it accepts the upgrade, before the browser sees the socket open.
+  readonly #outbox: Uint8Array[] = this.#carrier.start()
+  #delivering = false
 
   constructor(
     readonly id: string,
@@ -41,12 +49,18 @@ class LocalSocket extends EventTarget {
   open() {
     this.readyState = 1
     this.dispatchEvent(new Event("open"))
+    this.#deliver([])
   }
 
-  send(bytes: Uint8Array) {
+  send(message: Uint8Array) {
     assert.equal(this.readyState, 1)
-    this.sent.push(decodeStrict(FrameSchema, bytes).body)
-    this.ingress(this.id, Uint8Array.from(bytes).buffer)
+    const received = this.#carrier.receive(Uint8Array.from(message))
+    assert.equal(received.failure, undefined)
+    for (const bytes of received.frames) {
+      this.sent.push(decodeStrict(FrameSchema, bytes).body)
+      this.ingress(this.id, Uint8Array.from(bytes).buffer)
+    }
+    this.#deliver(received.send)
   }
 
   receive(bytes: Uint8Array) {
@@ -58,12 +72,25 @@ class LocalSocket extends EventTarget {
       return
     }
     this.received.push(body)
-    this.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }))
+    this.#deliver(this.#carrier.send(bytes))
   }
 
   close(code = 1000, reason = "") {
     this.readyState = 3
     this.dispatchEvent(new CloseEvent("close", { code, reason }))
+  }
+
+  // Carrier output reaches the browser in order and never re-entrantly, as WebSocket messages do.
+  #deliver(messages: readonly Uint8Array[]) {
+    this.#outbox.push(...messages)
+    if (this.#delivering) return
+    this.#delivering = true
+    try {
+      for (let message = this.#outbox.shift(); message; message = this.#outbox.shift())
+        if (this.readyState === 1) this.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(message).buffer }))
+    } finally {
+      this.#delivering = false
+    }
   }
 }
 
@@ -138,7 +165,8 @@ test.each(["HTTP", "draft-16"] as const)(
           reconnects++
         },
       },
-      createSocket() {
+      createSocket(_url, protocol) {
+        expect(protocol).toBe(MOQ_SUBPROTOCOL)
         const socket = new LocalSocket(`web-${sockets.length + 1}`, (id, data) => {
           ingress = ingress.then(() => h.relay.handleClientMessage(id, data))
         })

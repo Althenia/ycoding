@@ -25,6 +25,8 @@ test("adopts the existing production Worker, only the requested Cloudflare resou
       "/.well-known/*",
       "/ws",
       "/ws/*",
+      "/moq",
+      "/moq/*",
       "/health",
       "/remote",
       "/remote/*",

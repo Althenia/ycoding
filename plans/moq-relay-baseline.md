@@ -1,14 +1,27 @@
 # Verify the Remote attachment transports
 
-The Web app reads Session attachments over MoQ draft-16 on QMux WebSocket. The authenticated v5 control sockets still carry requests, declarations, consumption credit, and terminal settlement. The agent still supplies the original pieces over its v5 socket. Existing HTTP body callers and v4 peers keep their routes.
+The v5 relay control sockets and the Web attachment reader both use MoQ draft-16 on QMux WebSocket (`qmux-01.moqt-16`). The authenticated v5 control sockets carry requests, declarations, consumption credit, and terminal settlement as one v5 Frame per MoQ object. The agent supplies the original pieces over its v5 control socket. Existing HTTP body callers and v4 peers keep their routes.
 
 ## Relay contract
 
-- The browser requests `session.attachment.read` with a Session ID and attachment digest over `/ws/v5/client`. The relay forwards the read to the owning device's agent on `/ws/v5/agent`. The agent declares the attachment MIME type and byte count and supplies the bytes and terminal result. The read does not modify the attachment or Session.
+- The browser requests `session.attachment.read` with a Session ID and attachment digest over `/moq/v5/client`. The relay forwards the read to the owning device's agent on `/moq/v5/agent`. The agent declares the attachment MIME type and byte count and supplies the bytes and terminal result. The read does not modify the attachment or Session.
 - After receiving the bulk declaration, the browser upgrades the same-origin attachment URL with `qmux-01.moqt-16` and exactly one each of `connectionEpoch`, `requestID`, and `transferID`. The relay binds the read to the live browser connection, authorized owner and device, Session, digest, and declared transfer. The Web app exposes the image only after the group finishes cleanly, the byte count matches, and the v5 transfer settles successfully. A separate HTTP caller can instead bind the same declaration once and receive `200` with the original bytes and the declared MIME type and length. A valid-looking transfer associated with a different owner gets `409` at the v5 core boundary, without attachment bytes.
-- Keep the `/ws/v4/client` and `/ws/v4/agent` JSON sockets and the `/ws/v5/client` and `/ws/v5/agent` protobuf sockets unchanged. The browser needs a same-origin session and access to the device; the agent needs a valid device bearer credential. The versions use separate relay objects and never pair or translate peers. On the attachment URL, no transfer selectors means the existing v4 read; incomplete or invalid selectors fail instead of falling back to v4.
+- The `/ws/v4/client` and `/ws/v4/agent` sockets carry JSON. The `/moq/v5/client` and `/moq/v5/agent` sockets require an upgrade offering exactly `qmux-01.moqt-16` and select it in the `101` response; any other offer returns `400` without a socket, and `/ws/v5/*` returns `404`. The relay is the MoQ responder on both v5 legs, decodes each object into a v5 Frame for the relay core and encodes each outgoing Frame through the other leg's carrier. The browser needs a same-origin session and access to the device; the agent needs a valid device bearer credential. The versions use separate relay objects and never pair or translate peers. On the attachment URL, no transfer selectors means the existing v4 read; incomplete or invalid selectors fail instead of falling back to v4.
 
 The [Remote contract](../packages/remote/CONTRACT.md#3-relay-transport) defines authentication, admission, and settlement.
+
+## MoQ control legs
+
+Run `bun test test/relay-moq.test.ts test/relay-request-budget.test.ts` from `infra/cloudflare`. These cases run the production Durable Object with in-memory storage, fake timers and synthetic sockets. Each peer is a v5 Connection wrapped in an initiator MoQ carrier; the relay terminates its own responder carrier per socket. They cover:
+
+- an upgrade without exactly `qmux-01.moqt-16` (absent, empty, another draft, or a list) returns `400` and creates no socket;
+- `session.list`, `event.subscribe` and an event batch cross both MoQ legs;
+- `dots.get` round-trips agent and browser, `dots.set`, `dots.attach`, `dots.detach` and `dots.remove` reach the agent unchanged, and a browser that claims `dots.threads` or `dots.resume` is closed with `1002` before the agent sees it;
+- two reconstructions of the object restore both carriers and complete `session.list` on the original sockets;
+- a partially received object keeps the object awake with a retry timer and no restorable snapshot until the rest arrives, and a wake that finds it closes the device's sockets with `1012`;
+- a relay snapshot that does not fit the attachment limit beside the carrier state leaves identity and carrier state only, and the wake closes with `1012`;
+- a text message or an undecodable QMux record sends the QMux close for `1008` before establishment and `1002` after, and the WebSocket closes with that code 250 ms later; a peer's QMux close is handled as its WebSocket close;
+- an idle agent and browser send one WebSocket message each per 20 s ping interval after the handshake.
 
 ## HTTP acceptance
 
@@ -61,4 +74,4 @@ From `infra/cloudflare`, run:
 bun test test/integration/moq-attachment-wake.test.ts --test-name-pattern '^idle hibernation restores v5 control sockets and fences the settled draft-16 attachment$'
 ```
 
-Miniflare evicts the idle object with `webSockets: "hibernate"`. The test keeps the settled attachment socket open so it can observe the stale socket after wake. It checks that the constructor runs again and recovers the serialized v5 connection IDs and epochs, that `session.list` completes on the original control sockets, and that the stale attachment socket closes with `1012 EPOCH`. The old selectors return `409` for both HTTP and WebSocket. This case tests an idle relay after settlement; an active transfer is covered by the forced reset test.
+Miniflare evicts the idle object with `webSockets: "hibernate"`. The agent and the Web transport connect over MoQ on `/moq/v5/*`. The test keeps the settled attachment socket open so it can observe the stale socket after wake. It checks that the constructor runs again and recovers the serialized v5 connection IDs, epochs and carrier state, that `session.list` completes on the original control sockets, and that the stale attachment socket closes with `1012 EPOCH`. The old selectors return `409` for both HTTP and WebSocket. This case tests an idle relay after settlement; an active transfer is covered by the forced reset test.

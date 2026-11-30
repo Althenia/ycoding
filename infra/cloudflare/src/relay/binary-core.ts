@@ -1737,6 +1737,12 @@ export function createRelay(deps: RelayDeps) {
     },
     handleClientMessage: (connectionID: string, data: string | ArrayBuffer) => message("client", connectionID, data),
     handleAgentMessage: (connectionID: string, data: string | ArrayBuffer) => message("agent", connectionID, data),
+    /** Closes a peer whose carrier failed with the v5 application-protocol close for its lifecycle state. */
+    fail(connectionID: string, category: FailureCategory.MALFORMED | FailureCategory.LIMIT) {
+      const peer = peers.get(connectionID)
+      if (peer) decisions(peer, peer.connection.close(category))
+      flushAll()
+    },
     detach(connectionID: string) {
       const peer = peers.get(connectionID)
       if (peer) drop(peer, 1000, "EPOCH")

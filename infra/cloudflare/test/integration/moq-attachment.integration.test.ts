@@ -22,10 +22,10 @@ import {
   session_attachment_read_RequestSchema,
   session_attachment_read_ResultSchema,
 } from "../../../../packages/protocol/src/v5"
-import { TestPeer } from "../../../../packages/remote/test/peer"
 import { createD1AuthStore } from "../../src/auth/d1-store"
 import { createAuthService } from "../../src/auth/service"
 import type { WorkerEnv } from "../../src/env"
+import { MoqPeer } from "./moq-peer"
 import { browserHeaders, connectSocket, enrollProbe, socketURL } from "./versioned-relay-peers"
 import { eventually, record } from "./versioned-relay-worker"
 
@@ -44,7 +44,7 @@ test("the Worker accepts one authenticated draft-16 upgrade and fences it after 
     const profile: unknown = await (await fetch(`${origin}/api/me`, { headers: { cookie: owner } })).json()
     assert.ok(record(profile) && record(profile.user) && typeof profile.user.id === "string")
     const relayName = `v5:${profile.user.id}:${device.deviceID}`
-    const agent = new TestPeer(
+    const agent = new MoqPeer(
       socketURL(origin, "v5"),
       { authorization: `Bearer ${device.accessToken}` },
       PeerRole.AGENT,
@@ -53,7 +53,7 @@ test("the Worker accepts one authenticated draft-16 upgrade and fences it after 
       url: socketURL(origin, "v5", device.deviceID),
       revision: () => device.deviceID,
       admit: () => true,
-      createSocket: (url) => connectSocket(url, browserHeaders(origin, owner)),
+      createSocket: (url, protocol) => connectSocket(url, { ...browserHeaders(origin, owner), "sec-websocket-protocol": protocol }),
     })
     try {
       await agent.ready
@@ -115,7 +115,7 @@ test("draft-16 attachment completes once after a forced relay reset and never re
   const executable = Bun.env.YCODING_MOQ_ATTACHMENT_PEER
   assert.ok(executable && isAbsolute(executable), "Set YCODING_MOQ_ATTACHMENT_PEER to the standalone Rust probe")
   const probes: ReturnType<typeof startNativeRead>[] = []
-  const agents: TestPeer[] = []
+  const agents: MoqPeer[] = []
   const worker = await startWorker()
   try {
     const { origin } = worker
@@ -126,7 +126,7 @@ test("draft-16 attachment completes once after a forced relay reset and never re
     assert.ok(record(profile) && record(profile.user) && typeof profile.user.id === "string")
     const relayName = `v5:${profile.user.id}:${device.deviceID}`
     const startAgent = () => {
-      const agent = new TestPeer(
+      const agent = new MoqPeer(
         socketURL(origin, "v5"),
         { authorization: `Bearer ${device.accessToken}` },
         PeerRole.AGENT,
@@ -139,8 +139,8 @@ test("draft-16 attachment completes once after a forced relay reset and never re
       url: socketURL(origin, "v5", device.deviceID),
       revision: () => device.deviceID,
       admit: () => true,
-      createSocket(url) {
-        const socket = connectSocket(url, browserHeaders(origin, owner))
+      createSocket(url, protocol) {
+        const socket = connectSocket(url, { ...browserHeaders(origin, owner), "sec-websocket-protocol": protocol })
         sockets.push(socket)
         return socket
       },
@@ -279,7 +279,7 @@ test.each(["terminal", "interactive TUI", "desktop"] as const)(
         { mode: 0o600 },
       )
       const openAgent = () =>
-        new TestPeer(socketURL(worker.origin, "v5"), { authorization: `Bearer ${device.accessToken}` }, PeerRole.AGENT)
+        new MoqPeer(socketURL(worker.origin, "v5"), { authorization: `Bearer ${device.accessToken}` }, PeerRole.AGENT)
       let agent = openAgent()
       try {
         await agent.ready
@@ -478,7 +478,7 @@ async function upgradeStatus(url: URL, origin: string, cookie: string, protocol 
   return response.status
 }
 
-async function declare(agent: TestPeer, transferId: string) {
+async function declare(agent: MoqPeer, transferId: string) {
   const dispatch = await agent.next("dispatch")
   const { requestID, operation, request } = dispatch
   assert.equal(operation.diagnosticName, "session.attachment.read")
@@ -517,7 +517,7 @@ async function declare(agent: TestPeer, transferId: string) {
   })
 }
 
-function piece(agent: TestPeer, transferId: string, index: number, content = bytes) {
+function piece(agent: MoqPeer, transferId: string, index: number, content = bytes) {
   const offset = index * 65_536
   agent.send({
     case: "bulkPiece",

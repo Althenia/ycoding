@@ -480,8 +480,8 @@ export function openWeb(
     url: socketURL(origin, "v5", deviceID),
     revision: () => deviceID,
     admit: () => true,
-    createSocket: (url) => {
-      const socket = connectSocket(url, browserHeaders(origin, cookie))
+    createSocket: (url, protocol) => {
+      const socket = connectSocket(url, { ...browserHeaders(origin, cookie), "sec-websocket-protocol": protocol })
       observeSocket?.(socket)
       socket.addEventListener("open", () => opened++, { once: true })
       socket.addEventListener(

@@ -19,10 +19,10 @@ import {
   session_attachment_read_ResultSchema,
   session_list_ResultSchema,
 } from "../../../../packages/protocol/src/v5"
-import { TestPeer } from "../../../../packages/remote/test/peer"
 import { createD1AuthStore } from "../../src/auth/d1-store"
 import { createAuthService } from "../../src/auth/service"
 import type { WorkerEnv } from "../../src/env"
+import { MoqPeer } from "./moq-peer"
 import { browserHeaders, connectSocket, enrollProbe, socketURL } from "./versioned-relay-peers"
 import { eventually, record } from "./versioned-relay-worker"
 
@@ -44,7 +44,7 @@ test("idle hibernation restores v5 control sockets and fences the settled draft-
     const headers = browserHeaders(origin, `yc_session=${owner.token}`)
     const device = await enrollProbe(origin, headers.cookie, "Attachment wake fixture")
     const relayName = `v5:${owner.userID}:${device.deviceID}`
-    const agent = new TestPeer(
+    const agent = new MoqPeer(
       socketURL(origin, "v5"),
       { authorization: `Bearer ${device.accessToken}` },
       PeerRole.AGENT,
@@ -55,8 +55,9 @@ test("idle hibernation restores v5 control sockets and fences the settled draft-
       url: socketURL(origin, "v5", device.deviceID),
       revision: () => device.deviceID,
       admit: () => true,
-      createSocket(url) {
-        const socket = connectSocket(url, headers)
+      createSocket(url, protocol) {
+        assert.equal(protocol, subprotocol)
+        const socket = connectSocket(url, { ...headers, "sec-websocket-protocol": subprotocol })
         sockets.push(socket)
         return socket
       },
@@ -119,7 +120,7 @@ test("idle hibernation restores v5 control sockets and fences the settled draft-
         ["agent", "client"],
       )
       for (const peer of saved) {
-        assert.ok(peer.connectionID && peer.sourceEpoch && peer.generation)
+        assert.ok(peer.connectionID && peer.sourceEpoch && peer.generation && peer.carrier)
         assert.equal(peer.peerConnectionID, peer.connectionID)
       }
       const [savedAgent, savedBrowser] = saved
@@ -193,6 +194,7 @@ type Snapshot = {
   epoch: string
   sourceEpoch: string
   generation: number
+  carrier: boolean
 }
 
 function snapshot(peer: unknown): peer is Snapshot {
@@ -203,7 +205,8 @@ function snapshot(peer: unknown): peer is Snapshot {
     typeof peer.peerConnectionID === "string" &&
     typeof peer.epoch === "string" &&
     typeof peer.sourceEpoch === "string" &&
-    typeof peer.generation === "number"
+    typeof peer.generation === "number" &&
+    typeof peer.carrier === "boolean"
   )
 }
 
@@ -245,7 +248,7 @@ async function bounded<T>(label: string, promise: Promise<T>): Promise<T> {
   }
 }
 
-async function declare(agent: TestPeer) {
+async function declare(agent: MoqPeer) {
   const dispatch = await agent.next("dispatch")
   assert.equal(dispatch.operation.diagnosticName, "session.attachment.read")
   agent.send({
