@@ -1967,13 +1967,14 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                               label="Captured changes"
                               collapsed
                               incomplete={!!capture().hydration}
+                              loading={capture().hydration?.loading && capture().files.length > 0}
                             />
-                            <Show when={capture().hydration?.loading || (capture().hydration?.failed ?? 0) > 0 || capture().hydration?.error}>
+                            <Show when={(capture().hydration?.loading && capture().files.length === 0) || (capture().hydration?.failed ?? 0) > 0 || capture().hydration?.error}>
                               <box paddingLeft={8} flexDirection="column">
                                 <text
-                                  fg={capture().hydration?.loading ? theme.text.subdued : theme.text.feedback.warning.default}
+                                  fg={capture().hydration?.loading && !capture().hydration?.failed ? theme.text.subdued : theme.text.feedback.warning.default}
                                 >
-                                  {capture().hydration?.loading
+                                  {capture().hydration?.loading && !capture().hydration?.failed
                                     ? "Child changes loading…"
                                     : (capture().hydration?.failed ?? 0) > 0
                                       ? `${capture().hydration?.failed} ${capture().hydration?.failed === 1 ? "child" : "children"} unavailable`
@@ -3920,7 +3921,7 @@ function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean; 
  * reader can scan — one header plus one row per file — and only opens into the full diff on the
  * transcript's usual expand interaction.
  */
-function FileChangeBlock(props: { files: InlineDiffFile[]; label?: string; collapsed?: boolean; incomplete?: boolean }) {
+function FileChangeBlock(props: { files: InlineDiffFile[]; label?: string; collapsed?: boolean; incomplete?: boolean; loading?: boolean }) {
   const { theme } = useTheme()
   const renderer = useRenderer()
   const files = createMemo(() => groupCapturedPatches(props.files.flatMap((file) => {
@@ -3929,7 +3930,7 @@ function FileChangeBlock(props: { files: InlineDiffFile[]; label?: string; colla
   })))
   const summary = createMemo(
     () =>
-      `${props.label ?? "Edited"} ${files().length}${props.incomplete ? " known" : ""} ${files().length === 1 ? "file" : "files"}${props.incomplete ? " · incomplete" : ""}`,
+      `${props.label ?? "Edited"} ${files().length}${props.incomplete ? " known" : ""} ${files().length === 1 ? "file" : "files"}${props.incomplete ? " · incomplete" : ""}${props.loading ? " · loading" : ""}`,
   )
   const [expanded, setExpanded] = createSignal(!props.collapsed)
   const counts = createMemo(() => {
