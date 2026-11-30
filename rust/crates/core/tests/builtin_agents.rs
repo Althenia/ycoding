@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "00c2c41511349a5ef7e7efaf380bcfc5455d2e5acb7eef2f580f4c4e9c8e9404",
+            "4b0ced5ab9f94a1eab949f1328af546eef06e380f987f226492fdeb7fcc0702a",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "6fbfb22efc72d9f72e2ef1a3ca187dc1ddc246624fb51a3c87e313ff43709124",
+            "0f8191dfb978a250ccee6652935ac46f1237cdae6f140a1e47824ab73455ade0",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "fec1e3d36061c88aed306f93a8589ad3b096a9926fca5c60a31908fbbd073ded",
+            "61c157ee08a427d48cf87f83fe482609bbfeeac045735cc9c1c81626266fe362",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "f983983b5b8bc734b6466b45331cbee0094932ac27e2d3de155b7bf5a7692973",
+            "10d118860f381c25c6546697375a609be6e2a3b7f0b7cd6ffad0cdaa8b0bd39f",
         ),
         (
             "occam",
@@ -806,8 +806,12 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             .and_then(|item| item.system.as_ref())
             .map(|system| system.to_utf8().unwrap())
             .unwrap_or_else(|| panic!("expected {id} with a system prompt"));
-        let clause = "use bounded low-frequency observation needed to supervise active work and detect stalls early";
-        assert_eq!(system.matches(clause).count(), 1, "{id}");
+        for clause in [
+            "use bounded low-frequency observation needed to supervise active work and detect stalls early",
+            "Handle every instruction at once. When several arrive together, or a new one arrives while work is running, read them as a set: fragments that continue one thought form one instruction, and each separate outcome is its own. Start every independent one in the same turn alongside the running work; none waits behind another or behind running work, and none is dropped. Account for each one in the reply.",
+        ] {
+            assert_eq!(system.matches(clause).count(), 1, "{id}: {clause}");
+        }
         assert!(
             system.contains("Act on notifications; avoid busy polling."),
             "{id}"
