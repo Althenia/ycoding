@@ -567,27 +567,7 @@ pub(crate) fn remove_automatic(
     tx: &mut ycoding_store::Write<'_>,
     session_id: &ycoding_schema::session::Id,
 ) -> Result<(), ycoding_store::Error> {
-    use std::ops::Bound;
-    use ycoding_store::{TableSpec, resources::KvTable};
-    let prefix = automatic_prefix(session_id);
-    let mut after = None;
-    loop {
-        let rows = tx.scan::<KvTable>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            128,
-        )?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        after = rows.last().map(KvTable::primary_key);
-        for row in rows
-            .into_iter()
-            .filter(|row| row.key.as_str().is_some_and(|key| key.starts_with(&prefix)))
-        {
-            ycoding_store::resources::remove_kv(tx, &row.key)?;
-        }
-    }
+    ycoding_store::resources::remove_kv_prefix(tx, &automatic_prefix(session_id).into())
 }
 
 pub(crate) fn mark_origin(

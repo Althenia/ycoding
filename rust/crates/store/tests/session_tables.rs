@@ -2422,6 +2422,212 @@ fn task_identities_lookup_and_delete_cascade_notifications_not_child_session() {
     );
 }
 
+#[test]
+fn session_delete_succeeds_beside_more_unrelated_notifications_than_one_transaction_reads() {
+    const UNRELATED: i64 = 70_000;
+    const BATCH: i64 = 5_000;
+    let store = store();
+    store
+        .submit(|tx| {
+            for id in ["s", "child", "other", "other_child"] {
+                session::SessionTable::put(tx, &record(id))?;
+            }
+            session::TaskTable::insert(tx, &task("child"))?;
+            session::TaskTable::insert(
+                tx,
+                &session::Task {
+                    parent_id: "other".into(),
+                    input_id: "other_input".into(),
+                    ..task("other_child")
+                },
+            )?;
+            session::NotificationTable::insert(tx, &notification("n"))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let unrelated = |n: i64| session::Notification {
+        task_session_id: "other_child".into(),
+        parent_id: "other".into(),
+        revision: n,
+        ..notification(&format!("other-{n}"))
+    };
+    for start in (0..UNRELATED).step_by(BATCH as usize) {
+        store
+            .submit(move |tx| {
+                for n in start..start + BATCH {
+                    session::NotificationTable::insert(tx, &unrelated(n))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    assert!(
+        store
+            .submit(|tx| session::delete(tx, &"s".into()))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot
+            .get::<session::NotificationTable>(&s("n"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<session::TaskTable>(&s("child"))
+            .unwrap()
+            .is_none()
+    );
+    for n in [0, UNRELATED - 1] {
+        assert!(
+            snapshot
+                .get::<session::NotificationTable>(&s(&format!("other-{n}")))
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(
+        snapshot
+            .get::<session::TaskTable>(&s("other_child"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn session_delete_succeeds_beside_more_unrelated_compaction_jobs_than_one_transaction_reads() {
+    const UNRELATED: i64 = 70_000;
+    const PENDING: i64 = 100;
+    const BATCH: i64 = 5_000;
+    fn with_status(session: &str, id: &str, status: &str, revision: i64) -> session::Job {
+        let base = session::Job {
+            id: id.into(),
+            session_id: session.into(),
+            base_context_revision: revision,
+            ..job()
+        };
+        match status {
+            "pending" => base,
+            "running" => session::Job {
+                status: "running".into(),
+                lease_owner: Some("owner".into()),
+                lease_expires_at: Some(10),
+                time_started: Some(0),
+                ..base
+            },
+            "ended" => session::Job {
+                status: "ended".into(),
+                time_started: Some(0),
+                time_ended: Some(0),
+                manifest_digest: Some(hash()),
+                ..base
+            },
+            _ => session::Job {
+                status: "failed".into(),
+                time_ended: Some(0),
+                error_code: Some("failed".into()),
+                ..base
+            },
+        }
+    }
+    fn unrelated(n: i64) -> session::Job {
+        let status = match n {
+            n if n < PENDING => "pending",
+            n if n % 2 == 0 => "ended",
+            _ => "failed",
+        };
+        with_status(
+            "other",
+            &format!("cmp_other_{n}"),
+            status,
+            n.min(PENDING - 1),
+        )
+    }
+    let own = ["pending", "running", "ended", "failed"]
+        .map(|status| with_status("s", &format!("cmp_s_{status}"), status, 0));
+    let unrelated_running = with_status("other", "cmp_other_running", "running", 0);
+    let store = store();
+    store
+        .submit({
+            let (own, unrelated_running) = (own.clone(), unrelated_running.clone());
+            move |tx| {
+                session::ManifestTable::put(tx, &manifest())?;
+                for id in ["s", "other"] {
+                    session::SessionTable::put(tx, &record(id))?;
+                }
+                session::RevisionTable::put(tx, &revision(0))?;
+                for n in 0..PENDING {
+                    session::RevisionTable::put(
+                        tx,
+                        &session::Revision {
+                            session_id: "other".into(),
+                            ..revision(n)
+                        },
+                    )?;
+                }
+                for row in own.iter().chain([&unrelated_running]) {
+                    session::JobTable::insert(tx, row)?;
+                }
+                Ok(())
+            }
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    for start in (0..UNRELATED).step_by(BATCH as usize) {
+        store
+            .submit(move |tx| {
+                for n in start..start + BATCH {
+                    session::JobTable::insert(tx, &unrelated(n))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    assert!(
+        store
+            .submit(|tx| session::delete(tx, &"s".into()))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+
+    let snapshot = store.snapshot().unwrap();
+    for row in &own {
+        assert!(
+            snapshot
+                .get::<session::JobTable>(&session::JobTable::primary_key(row))
+                .unwrap()
+                .is_none()
+        );
+    }
+    for row in [
+        unrelated_running,
+        unrelated(0),
+        unrelated(PENDING),
+        unrelated(PENDING + 1),
+        unrelated(UNRELATED - 1),
+    ] {
+        assert!(
+            snapshot
+                .get::<session::JobTable>(&session::JobTable::primary_key(&row))
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
 fn check_failure<T: TableSpec>(record: T::Record, name: &'static str) {
     assert!(
         matches!(T::encode(&record),Err(Error::Domain{kind:"check",message}) if message==name),
