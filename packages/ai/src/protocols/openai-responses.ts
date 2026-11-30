@@ -702,7 +702,7 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
       }
       const part = yield* ProviderShared.wrappedSystemUpdate("OpenAI Responses", message)
       const previous = input.at(-1)
-      if (previous && Schema.is(OpenAIResponsesUserInputItem)(previous))
+      if (!message.volatile && previous && Schema.is(OpenAIResponsesUserInputItem)(previous))
         input[input.length - 1] = {
           role: "user",
           content: [...previous.content, { type: "input_text", text: part.text }],

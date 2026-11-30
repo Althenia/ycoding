@@ -1109,10 +1109,12 @@ describe("snapshot synchronization", () => {
       await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.snapshot"))
       delta(0, "lo")
       delta(1, "Next")
-      await test.runUntil(() => textOf(test.store.state().view).includes("Next"))
-      expect(textOf(test.store.state().view)).toEqual(["lo", "Next"])
+      await test.relay.delivered()
+      // The binary subscription buffers these frames until snapshot hydration completes.
+      expect(textOf(test.store.state().view)).not.toContain("Next")
       reply.resolve()
       await selection
+      await test.runUntil(() => textOf(test.store.state().view).includes("Next"))
       expect(test.store.state().view?.watermark).toBe(11)
       expect(textOf(test.store.state().view)).toEqual(["Hello", "Next"])
       delta(0, " stale")

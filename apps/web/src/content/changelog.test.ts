@@ -18,7 +18,20 @@ describe("release entries", () => {
     for (const heading of ["Native terminal client", "Native Desktop", "Remote Web attachments"]) {
       expect(notes).toContain(`## ${heading}\n`)
     }
-    expect(after("0.14.0")?.version).toBe("0.13.7")
+    expect(after("0.14.0")?.version).toBe("0.13.8")
+  })
+
+  test("retains v0.13.8 and matches its release notes", async () => {
+    const entry = byVersion("0.13.8")
+    expect(entry).toMatchObject({ version: "0.13.8", title: "Cue & Recall and built-in agent direction", tags: ["Fixed", "Changed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.13.8.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.13.8\n")
+    const [, fixes, changes] = notes.split(/^## (?:Fixed|Changed)\n/m)
+    expect(entry?.changes).toEqual([
+      ...[...(fixes ?? "").matchAll(/^- (.+)$/gm)].map((match) => ({ tag: "Fixed" as const, text: match[1]! })),
+      ...[...(changes ?? "").matchAll(/^- (.+)$/gm)].map((match) => ({ tag: "Changed" as const, text: match[1]! })),
+    ])
+    expect(after("0.13.8")?.version).toBe("0.13.7")
   })
 
   test("retains v0.13.7 and matches its release notes", async () => {
@@ -1991,8 +2004,9 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 71)).toEqual([
+    expect(versions.slice(0, 72)).toEqual([
       "0.14.0",
+      "0.13.8",
       "0.13.7",
       "0.13.6",
       "0.13.5",
