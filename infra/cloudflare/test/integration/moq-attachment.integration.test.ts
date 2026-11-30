@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { readdir } from "node:fs/promises"
+import { readdir, writeFile, rm } from "node:fs/promises"
+import { BackendController } from "../../../../packages/desktop/src/backend-controller"
+import { syntheticBundle, launch, peer } from "../../../../packages/desktop/test/synthetic-backend"
 import { createRequire } from "node:module"
 import { isAbsolute, resolve } from "node:path"
 import { test } from "bun:test"
@@ -248,6 +250,151 @@ test("draft-16 attachment completes once after a forced relay reset and never re
   }
 }, 120_000)
 
+test.each(["terminal", "interactive TUI", "desktop"] as const)(
+  "Bun %s reads an attachment after an interrupted MoQ transfer",
+  async (client) => {
+    const resources = await syntheticBundle()
+    const worker = await startWorker()
+    using backend = peer([], () => 101)
+    const profile = resolve(resources, "relay.json")
+    const controller = new BackendController(resources, {
+      launch,
+      env: { ...process.env, YCODING_REMOTE_ATTACHMENT_PROFILE: profile },
+    })
+    try {
+      const cookie = await worker.signIn("owner")
+      const device = await enrollProbe(worker.origin, cookie, "Bun client")
+      const me = await (await fetch(new URL("/api/me", worker.origin), { headers: { cookie } })).json()
+      assert(record(me) && record(me.user) && typeof me.user.id === "string")
+      const bindings = new URL("/__test/attachment-bindings", worker.origin)
+      bindings.searchParams.set("name", `v5:${me.user.id}:${device.deviceID}`)
+      await writeFile(
+        profile,
+        JSON.stringify({
+          origin: worker.origin,
+          deviceID: device.deviceID,
+          sessionToken: cookie.slice("yc_session=".length),
+          backendURL: backend.url.href,
+        }),
+        { mode: 0o600 },
+      )
+      const openAgent = () =>
+        new TestPeer(socketURL(worker.origin, "v5"), { authorization: `Bearer ${device.accessToken}` }, PeerRole.AGENT)
+      let agent = openAgent()
+      try {
+        await agent.ready
+        if (client === "desktop") await controller.connect({ mode: "shared", server: backend.url.href })
+        const read = async () => {
+          if (client === "desktop") {
+            return controller.sessionAttachment({ sessionID, digest })
+          }
+          const tui = resolve(import.meta.dirname, "../../../../packages/tui")
+          const args =
+            client === "interactive TUI"
+              ? ["--no-install", "test", "./test-integration/remote-attachment.test.ts"]
+              : [resolve(tui, "../cli/src/tui.ts"), "remote", "attachment", "--profile", profile, sessionID, digest]
+          const child = Bun.spawn([process.execPath, ...args], {
+            cwd: tui,
+            env: {
+              ...process.env,
+              XDG_DATA_HOME: resources,
+              YCODING_MOQ_TEST_PROFILE: profile,
+              YCODING_MOQ_TEST_SESSION: sessionID,
+              YCODING_MOQ_TEST_DIGEST: digest,
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          })
+          try {
+            const [code, stdout, stderr] = await Promise.all([
+              child.exited,
+              new Response(child.stdout).text(),
+              new Response(child.stderr).text(),
+            ])
+            assert.equal(code, 0, stderr)
+            return client === "interactive TUI" ? undefined : JSON.parse(stdout)
+          } finally {
+            child.kill()
+          }
+        }
+        async function waitForBinding(consumedPiece = false) {
+          await eventually("one accepted MoQ upgrade", async () => {
+            const response = await fetch(bindings, { method: "POST" })
+            const state = await response.json()
+            return (record(state) && state.bindings === 1 && state.consumedPiece === consumedPiece) || undefined
+          })
+        }
+        await Promise.all([
+          assert.rejects(read(), /Remote attachment read did not complete|The attachment could not be read/),
+          (async () => {
+            await agent.wait(() => agent.queue.some((item) => item.decision.type === "dispatch"), 30_000)
+            await declare(agent, "interrupted")
+            await waitForBinding()
+            piece(agent, "interrupted", 0)
+            await waitForBinding(true)
+            await worker.reset(bindings.searchParams.get("name")!)
+            await agent.closed
+          })(),
+        ])
+        agent.stop()
+        agent = openAgent()
+        await agent.ready
+        const [file] = await Promise.all([
+          read(),
+          (async () => {
+            await agent.wait(() => agent.queue.some((item) => item.decision.type === "dispatch"), 30_000)
+            await declare(agent, "bun-read")
+            await waitForBinding()
+            piece(agent, "bun-read", 0)
+            piece(agent, "bun-read", 1)
+            agent.send({
+              case: "bulkEnd",
+              value: create(BulkEndSchema, {
+                transferId: "bun-read",
+                byteCount: BigInt(bytes.length),
+                outcome: { case: "success", value: {} },
+              }),
+            })
+          })(),
+        ])
+        if (client !== "interactive TUI") {
+          assert.equal(file.mime, "image/png")
+          assert.equal(file.bytes, bytes.length)
+          assert.equal(file.data, Buffer.from(bytes).toString("base64"))
+        }
+        assert.equal(agent.raw.filter((frame) => frame.body.case === "request").length, 1)
+        if (client === "terminal") {
+          const corrupted = bytes.slice()
+          corrupted[0] = 255
+          await Promise.all([
+            assert.rejects(read(), /Remote attachment digest mismatch/),
+            (async () => {
+              await declare(agent, "corrupted")
+              piece(agent, "corrupted", 0, corrupted)
+              piece(agent, "corrupted", 1, corrupted)
+              agent.send({
+                case: "bulkEnd",
+                value: create(BulkEndSchema, {
+                  transferId: "corrupted",
+                  byteCount: BigInt(bytes.length),
+                  outcome: { case: "success", value: {} },
+                }),
+              })
+            })(),
+          ])
+        }
+      } finally {
+        agent.stop()
+      }
+    } finally {
+      await controller.disconnect()
+      await worker.close()
+      await rm(resources, { recursive: true, force: true })
+    }
+  },
+  90_000,
+)
+
 type MiniflareModule = {
   Miniflare: new (options: unknown) => {
     ready: Promise<URL>
@@ -370,7 +517,7 @@ async function declare(agent: TestPeer, transferId: string) {
   })
 }
 
-function piece(agent: TestPeer, transferId: string, index: number) {
+function piece(agent: TestPeer, transferId: string, index: number, content = bytes) {
   const offset = index * 65_536
   agent.send({
     case: "bulkPiece",
@@ -378,7 +525,7 @@ function piece(agent: TestPeer, transferId: string, index: number) {
       transferId,
       index,
       offset: BigInt(offset),
-      data: bytes.subarray(offset, offset + 65_536),
+      data: content.subarray(offset, offset + 65_536),
     }),
   })
 }

@@ -8,6 +8,14 @@ import { ServerParams } from "./run"
 export const RemoteCommand = Spec.make("remote", {
   description: "Control this machine's YCoding agent from the YCoding web app",
   commands: [
+    Spec.make("attachment", {
+      description: "Read a managed attachment from an authenticated Remote device as JSON",
+      params: {
+        profile: Flag.string("profile"),
+        sessionID: Argument.string("sessionID"),
+        digest: Argument.string("digest"),
+      },
+    }),
     Spec.make("enroll", {
       description: "Enroll this machine with the YCoding relay",
       params: {

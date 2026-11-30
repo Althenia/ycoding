@@ -57,6 +57,7 @@ if (!await runPrivateEntry()) {
     meeting: () => import("./commands/handlers/meeting"),
     pair: () => import("./commands/handlers/pair"),
     remote: {
+      attachment: () => import("./commands/handlers/remote/attachment"),
       enroll: () => import("./commands/handlers/remote/enroll"),
       connect: () => import("./commands/handlers/remote/connect"),
       disconnect: () => import("./commands/handlers/remote/disconnect"),
