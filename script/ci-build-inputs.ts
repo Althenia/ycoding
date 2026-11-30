@@ -1,7 +1,7 @@
 import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "..")
-const full = { desktop: true, web: true, native: true }
+const full = { desktop: true, web: true, native: true, clients: true, appkit: true }
 const sha = /^(?!0{40}$)[0-9a-f]{40}$/
 
 function git(...args: string[]) {
@@ -55,6 +55,13 @@ const native = [
   "rust/", "protocol/", "packages/", "extensions/", "assets/", "patches/", ".github/actions/setup-rust/",
   "script/ycoding-workspace.ts", "script/release-version.sh", "script/runtime-receipt.sh",
 ]
+// The native Desktop crate closure; its AppKit code compiles only on macOS.
+const appkit = [
+  "rust/Cargo.toml", "rust/Cargo.lock", "rust/vendor/", "protocol/", ".github/actions/setup-rust/",
+  ...["schema", "jsonc", "protocol", "moq", "client", "desktop"].map((name) => `rust/crates/${name}/`),
+]
+// The native TUI tests compare frames with oracle fixtures captured from the Bun TUI in the same job.
+const clients = [...appkit, "rust/crates/tui/", "packages/tui/", "script/tui-oracle-fixtures.sh"]
 const sourceTest = /^(?:apps\/web|packages\/[^/]+|infra\/cloudflare)\/src\/.*\.test(?:-helper)?\.[cm]?[jt]sx?$/
 
 async function desktopWebSources() {
@@ -103,16 +110,20 @@ async function selectBuilds() {
     if (changed.some((file) => workspaceManifests.has(file) || matches(file, shared))) return full
     const inputs = changed.filter((file) => !sourceTest.test(file))
     const needsDesktop = inputs.some((file) => matches(file, desktop))
-    const needsWeb = inputs.some((file) => matches(file, web))
-    const needsNative = inputs.some((file) => matches(file, native))
-    if (needsDesktop || !inputs.some((file) => file.startsWith("apps/web/"))) return { desktop: needsDesktop, web: needsWeb, native: needsNative }
+    const rest = {
+      web: inputs.some((file) => matches(file, web)),
+      native: inputs.some((file) => matches(file, native)),
+      clients: inputs.some((file) => matches(file, clients)),
+      appkit: inputs.some((file) => matches(file, appkit)),
+    }
+    if (needsDesktop || !inputs.some((file) => file.startsWith("apps/web/"))) return { desktop: needsDesktop, ...rest }
     const borrowed = await desktopWebSources()
-    return { desktop: inputs.some((file) => borrowed.has(file)), web: needsWeb, native: needsNative }
+    return { desktop: inputs.some((file) => borrowed.has(file)), ...rest }
   } catch (error) {
-    console.error(`Build input selection is uncertain; running both builds: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`Build input selection is uncertain; running every build: ${error instanceof Error ? error.message : String(error)}`)
     return full
   }
 }
 
 const selected = await selectBuilds()
-console.log(`desktop=${selected.desktop}\nweb=${selected.web}\nnative=${selected.native}`)
+console.log(Object.entries(selected).map(([name, value]) => `${name}=${value}`).join("\n"))

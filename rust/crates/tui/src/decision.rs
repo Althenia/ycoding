@@ -39,6 +39,18 @@ pub(crate) struct Call {
 }
 
 impl Pending {
+    pub(crate) fn is_review(&self) -> bool {
+        self.identity.kind == Kind::Review
+    }
+
+    pub(crate) fn blocks_prompt(&self) -> bool {
+        self.location.is_none()
+            && matches!(
+                self.identity.kind,
+                Kind::Guardrail | Kind::Permission | Kind::Form
+            )
+    }
+
     pub fn control(&self, selected: usize, draft: &str) -> io::Result<Call> {
         let invalid = || io::Error::other("that action is not available for this request");
         let action = *self.actions.get(selected).ok_or_else(invalid)?;
@@ -504,12 +516,7 @@ pub(crate) async fn read(client: &Client, id: &str) -> io::Result<Vec<Pending>> 
         ),
         wire::read(client, "session.question.list", session(), params()),
         wire::read(client, "session.review.list", session(), params()),
-        wire::read(
-            client,
-            "session.subagent.list",
-            session(),
-            json!({"params":{"parentID":id},"query":{"limit":100}})
-        ),
+        children(client, id),
     )?;
     let mut pending = Vec::new();
     for (kind, items) in [
@@ -518,7 +525,7 @@ pub(crate) async fn read(client: &Client, id: &str) -> io::Result<Vec<Pending>> 
         (Kind::Form, &form["data"]),
         (Kind::Question, &question["data"]),
         (Kind::Review, &review["data"]),
-        (Kind::ChildQuestion, &child["data"]["data"]),
+        (Kind::ChildQuestion, &child),
     ] {
         let items = items
             .as_array()
@@ -532,6 +539,32 @@ pub(crate) async fn read(client: &Client, id: &str) -> io::Result<Vec<Pending>> 
     let mut seen = BTreeSet::new();
     pending.retain(|item| seen.insert(item.identity.clone()));
     Ok(pending)
+}
+
+async fn children(client: &Client, id: &str) -> io::Result<Value> {
+    let mut tasks = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..50 {
+        let mut page = wire::read(
+            client,
+            "session.subagent.list",
+            Scope::Session(id.to_owned()),
+            crate::composer::tasks_request(id, cursor.as_deref()),
+        )
+        .await?;
+        let page = &mut page["data"];
+        tasks.extend(
+            page["data"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .ok_or_else(|| io::Error::other("pending decisions are not representable"))?,
+        );
+        cursor = field(&page["cursor"], "next").map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(Value::Array(tasks))
 }
 
 #[cfg(test)]

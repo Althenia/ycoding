@@ -2,7 +2,7 @@ name: "Setup Rust"
 description: "Select the pinned Rust toolchain with rustfmt and clippy, and install a checksum-verified protoc"
 inputs:
   cache-profile:
-    description: "Cargo build profile key (release or dev)"
+    description: "Cache key name for the Cargo dependency cache (release, dev or a job name)"
     required: false
     default: "release"
   release-cache:
@@ -165,9 +165,9 @@ runs:
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
           rust/target
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**') }}
         restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-
+          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-
 
     - name: Restore Apple Silicon release dependencies
       if: inputs.release-cache != ''

@@ -10,6 +10,9 @@ use ring::digest::{Context, SHA256};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+#[cfg(all(feature = "local-bundle", not(debug_assertions)))]
+compile_error!("local-bundle is only available in debug builds");
+
 const EXECUTABLE: &str = "backend/ycoding-runtime";
 const MANIFEST: &str = "backend-manifest.json";
 const MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -109,6 +112,9 @@ impl Bundle {
         }
         #[cfg(target_os = "macos")]
         {
+            #[cfg(feature = "local-bundle")]
+            const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop.local""#;
+            #[cfg(not(feature = "local-bundle"))]
             const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85""#;
             let mut command = tokio::process::Command::new("/usr/bin/codesign");
             command
@@ -180,6 +186,15 @@ impl Bundle {
         }
         if manifest.version != self.version {
             return Err(ResourceError::Version);
+        }
+        #[cfg(all(target_os = "macos", feature = "local-bundle"))]
+        if manifest.files.0.get(EXECUTABLE).map(String::as_str)
+            != Some(env!(
+                "YCODING_LOCAL_RUNTIME_SHA256",
+                "build local Desktop with script/build-local-native.sh"
+            ))
+        {
+            return Err(ResourceError::Inventory);
         }
         if !manifest.files.0.contains_key(EXECUTABLE) {
             return Err(ResourceError::Manifest);

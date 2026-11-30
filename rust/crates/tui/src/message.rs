@@ -1,0 +1,3410 @@
+use crate::{
+    chrome,
+    dialog::style,
+    session::App,
+    terminal::{self, Hit, Ink, Line},
+    wire::field,
+};
+use crossterm::style::Color;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+const BACKGROUND: Color = rgb(21, 24, 29);
+const SURFACE: Color = rgb(29, 33, 40);
+const TEXT: Color = chrome::BACKGROUND_TEXT;
+const SUBDUED: Color = rgb(152, 162, 179);
+const INFO: Color = rgb(121, 184, 255);
+const SUCCESS: Color = rgb(103, 215, 164);
+const ERROR: Color = rgb(239, 125, 132);
+const WARNING: Color = rgb(240, 190, 98);
+const BORDER: Color = rgb(59, 66, 77);
+const HEADING: Color = rgb(157, 124, 216);
+const STRONG: Color = rgb(245, 167, 66);
+const CODE: Color = rgb(127, 216, 143);
+const LIST: Color = rgb(250, 178, 131);
+const EMPHASIS: Color = rgb(229, 192, 123);
+const LINK: Color = rgb(86, 182, 194);
+const URL: Color = rgb(250, 178, 131);
+const CODE_BLOCK: Color = rgb(238, 238, 238);
+const RULE: Color = rgb(136, 136, 136);
+
+type Glyph = (String, Color, bool);
+
+const ORIGIN: usize = 3;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const WHITE: Color = rgb(255, 255, 255);
+const ADDED: Color = rgb(103, 215, 164);
+const HINT: Color = rgb(93, 102, 115);
+const GUTTER: Color = rgb(15, 17, 21);
+const ADDED_ROW: Color = rgb(29, 43, 43);
+const ADDED_GUTTER: Color = rgb(27, 43, 52);
+const REMOVED_ROW: Color = rgb(43, 34, 40);
+const REMOVED_GUTTER: Color = rgb(45, 31, 38);
+
+struct Canvas {
+    cells: Vec<(String, Color, Color, bool)>,
+}
+
+impl Canvas {
+    fn new(width: usize) -> Self {
+        Self {
+            cells: vec![(" ".into(), TEXT, BACKGROUND, false); width],
+        }
+    }
+
+    fn fill(&mut self, from: usize, to: usize, bg: Color) {
+        self.paint(from + ORIGIN, to + ORIGIN, bg);
+    }
+
+    fn paint(&mut self, from: usize, to: usize, bg: Color) {
+        for cell in self.cells.iter_mut().take(to).skip(from) {
+            cell.2 = bg;
+        }
+    }
+
+    fn put(&mut self, x: usize, text: &str, fg: Color, bold: bool) -> usize {
+        let glyphs = glyphs(text, fg, bold);
+        self.glyphs(x, &glyphs)
+    }
+
+    fn glyphs(&mut self, x: usize, glyphs: &[Glyph]) -> usize {
+        self.at(x + ORIGIN, glyphs) - ORIGIN
+    }
+
+    fn at(&mut self, mut x: usize, glyphs: &[Glyph]) -> usize {
+        for (text, fg, bold) in glyphs {
+            let cells = text.width();
+            if cells == 0 {
+                continue;
+            }
+            if x + cells > self.cells.len() {
+                break;
+            }
+            let bg = self.cells[x].2;
+            self.cells[x] = (text.clone(), *fg, bg, *bold);
+            for offset in 1..cells {
+                self.cells[x + offset].0 = String::new();
+            }
+            x += cells;
+        }
+        x
+    }
+
+    fn line(self) -> Line {
+        let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
+        let mut last = None;
+        for (text, fg, bg, bold) in self.cells {
+            let key = (fg, bg, bold);
+            match spans.last_mut() {
+                Some((_, current)) if last == Some(key) => current.push_str(&text),
+                _ => {
+                    spans.push((style(fg, bg, bold), text));
+                    last = Some(key);
+                }
+            }
+        }
+        let mut line = Line::new(
+            spans
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<String>(),
+            Ink::Normal,
+        );
+        line.spans = spans;
+        line
+    }
+}
+
+fn glyphs(text: &str, fg: Color, bold: bool) -> Vec<Glyph> {
+    terminal::safe(text)
+        .graphemes(true)
+        .map(|part| (part.to_owned(), fg, bold))
+        .collect()
+}
+
+fn glyph_width(glyphs: &[Glyph]) -> usize {
+    glyphs.iter().map(|(text, _, _)| text.width()).sum()
+}
+
+fn wrap(glyphs: &[Glyph], width: usize) -> Vec<Vec<Glyph>> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current: Vec<Glyph> = Vec::new();
+    let mut words: Vec<(usize, Vec<Glyph>)> = Vec::new();
+    let mut gap = 0;
+    let mut word = Vec::new();
+    for glyph in glyphs {
+        if glyph.0 == " " {
+            if !word.is_empty() {
+                words.push((gap, std::mem::take(&mut word)));
+                gap = 0;
+            }
+            gap += 1;
+        } else {
+            word.push(glyph.clone());
+        }
+    }
+    if !word.is_empty() {
+        words.push((gap, word));
+    }
+    for (gap, word) in words {
+        let used = glyph_width(&current);
+        let size = glyph_width(&word);
+        if !current.is_empty() && used + gap + size <= width {
+            let space = (" ".to_owned(), word[0].1, false);
+            current.extend(std::iter::repeat_n(space, gap));
+            current.extend(word);
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        } else if lines.is_empty() && gap + size <= width {
+            current.extend(std::iter::repeat_n((" ".to_owned(), word[0].1, false), gap));
+        }
+        for glyph in word {
+            if glyph_width(&current) + glyph.0.width() > width {
+                lines.push(std::mem::take(&mut current));
+            }
+            current.push(glyph);
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn wrap_text(text: &str, fg: Color, bold: bool, width: usize) -> Vec<Vec<Glyph>> {
+    text.split('\n')
+        .flat_map(|line| wrap(&glyphs(line, fg, bold), width))
+        .collect()
+}
+
+fn inline(text: &str, base: Color) -> Vec<Glyph> {
+    let mut result = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let marked = [
+            ("**", STRONG, true),
+            ("__", STRONG, true),
+            ("`", CODE, false),
+        ]
+        .into_iter()
+        .chain([("*", EMPHASIS, false), ("_", EMPHASIS, false)])
+        .find_map(|(mark, fg, bold)| {
+            let body = rest.strip_prefix(mark)?;
+            let end = body.find(mark).filter(|end| *end > 0)?;
+            Some((mark.len() * 2 + end, &body[..end], fg, bold))
+        });
+        if let Some((consumed, body, fg, bold)) = marked {
+            let body = if fg == CODE {
+                glyphs(body, fg, bold)
+            } else {
+                inline(body, fg)
+                    .into_iter()
+                    .map(|(text, color, strong)| {
+                        (text, if color == base { fg } else { color }, strong || bold)
+                    })
+                    .collect()
+            };
+            result.extend(body);
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some(link) = rest.strip_prefix('[')
+            && let Some(close) = link.find("](")
+            && let Some(end) = link[close + 2..].find(')')
+        {
+            result.extend(glyphs(&link[..close], LINK, false));
+            result.push((" ".into(), TEXT, false));
+            result.extend(glyphs(
+                &format!("({})", &link[close + 2..close + 2 + end]),
+                URL,
+                false,
+            ));
+            rest = &link[close + 3 + end..];
+            continue;
+        }
+        let next = rest
+            .char_indices()
+            .skip(1)
+            .find(|(_, ch)| matches!(ch, '*' | '_' | '`' | '['))
+            .map_or(rest.len(), |(index, _)| index);
+        result.extend(glyphs(&rest[..next], base, false));
+        rest = &rest[next..];
+    }
+    result
+}
+
+enum Block {
+    Heading(String),
+    Paragraph(String),
+    List(Vec<(String, String)>),
+    Code(String, Vec<String>),
+    Quote(Vec<String>),
+    Rule,
+}
+
+fn rule(line: &str) -> bool {
+    let compact = line.trim().replace(' ', "");
+    compact.len() >= 3
+        && ["-", "*", "_"]
+            .into_iter()
+            .any(|mark| compact.chars().all(|ch| ch.to_string() == mark))
+}
+
+fn list_item(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(text) = trimmed.strip_prefix(bullet) {
+            return Some((bullet[..1].to_owned(), text.trim().to_owned()));
+        }
+    }
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    let rest = &trimmed[digits..];
+    if digits > 0 && (rest.starts_with(". ") || rest.starts_with(") ")) {
+        return Some((
+            trimmed[..digits + 1].to_owned(),
+            rest[2..].trim().to_owned(),
+        ));
+    }
+    None
+}
+
+fn blocks(text: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fence = &trimmed[..3];
+            let info = trimmed.trim_start_matches(['`', '~']).trim().to_owned();
+            let mut code = Vec::new();
+            for line in lines.by_ref() {
+                if line.trim().starts_with(fence) {
+                    break;
+                }
+                code.push(line.to_owned());
+            }
+            blocks.push(Block::Code(info, code));
+            continue;
+        }
+        let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+        if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+            blocks.push(Block::Heading(trimmed[hashes..].trim().to_owned()));
+            continue;
+        }
+        if rule(trimmed) {
+            blocks.push(Block::Rule);
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix('>') {
+            let mut quoted = vec![quote.trim().to_owned()];
+            while let Some(next) = lines.peek().map(|next| next.trim()) {
+                let Some(quote) = next.strip_prefix('>') else {
+                    break;
+                };
+                quoted.push(quote.trim().to_owned());
+                lines.next();
+            }
+            blocks.push(Block::Quote(quoted));
+            continue;
+        }
+        if let Some(item) = list_item(line) {
+            let mut items = vec![item];
+            while let Some(next) = lines.peek() {
+                if next.trim().is_empty() {
+                    break;
+                }
+                if let Some(item) = list_item(next) {
+                    items.push(item);
+                } else if let Some(last) = items.last_mut() {
+                    last.1.push(' ');
+                    last.1.push_str(next.trim());
+                }
+                lines.next();
+            }
+            blocks.push(Block::List(items));
+            continue;
+        }
+        let mut paragraph = trimmed.to_owned();
+        while let Some(next) = lines.peek() {
+            let next = next.trim();
+            if next.is_empty()
+                || next.starts_with('#')
+                || next.starts_with("```")
+                || next.starts_with('>')
+                || rule(next)
+                || list_item(next).is_some()
+            {
+                break;
+            }
+            paragraph.push('\n');
+            paragraph.push_str(next);
+            lines.next();
+        }
+        blocks.push(Block::Paragraph(paragraph));
+    }
+    blocks
+}
+
+fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
+    let mut rows = Vec::new();
+    for (index, block) in blocks(text).into_iter().enumerate() {
+        if index > 0 {
+            rows.push(Vec::new());
+        }
+        match block {
+            Block::Heading(text) => rows.extend(wrap(
+                &inline(&text, HEADING)
+                    .into_iter()
+                    .map(|(text, fg, _)| (text, fg, true))
+                    .collect::<Vec<_>>(),
+                width,
+            )),
+            Block::Paragraph(text) => {
+                for line in text.split('\n') {
+                    rows.extend(wrap(&inline(line, TEXT), width));
+                }
+            }
+            Block::Quote(lines) => {
+                for line in lines {
+                    let mut quoted = glyphs("│ ", TEXT, false);
+                    quoted.extend(inline(&line, TEXT));
+                    rows.extend(wrap(&quoted, width));
+                }
+            }
+            Block::Rule => rows.push(glyphs(&"─".repeat(width), RULE, false)),
+            Block::List(items) => {
+                for (marker, text) in items {
+                    let mut item = glyphs(&marker, LIST, false);
+                    item.push((" ".into(), TEXT, false));
+                    item.extend(inline(&text, TEXT));
+                    rows.extend(wrap(&item, width));
+                }
+            }
+            Block::Code(info, lines) => {
+                let styled = crate::highlight::fence(&info).and_then(|filetype| {
+                    crate::highlight::lines(filetype, &lines.join("\n"), theme)
+                });
+                let lines = match styled {
+                    Some(styled) => styled
+                        .iter()
+                        .map(|runs| {
+                            runs.iter()
+                                .flat_map(|(text, ink)| glyphs(text, ink.fg, ink.bold))
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>(),
+                    None => lines
+                        .iter()
+                        .map(|line| glyphs(line, CODE_BLOCK, false))
+                        .collect(),
+                };
+                for code in lines {
+                    if code.is_empty() {
+                        rows.push(Vec::new());
+                    }
+                    for chunk in code.chunks(width.max(1)) {
+                        rows.push(chunk.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn concealed(text: &str, width: usize) -> Vec<Vec<Glyph>> {
+    text.split('\n')
+        .flat_map(|line| wrap(&inline(line, TEXT), width))
+        .collect()
+}
+
+struct Frame<'a> {
+    width: usize,
+    lines: Vec<Line>,
+    now: u64,
+    still: bool,
+    badge: Option<Color>,
+    message: &'a str,
+    toggled: &'a BTreeSet<Hit>,
+    shells: &'a [crate::shell::Shell],
+    fill: Option<Color>,
+    clipped: bool,
+}
+
+impl Frame<'_> {
+    fn hit(&self, part: &str, target: &str) -> Hit {
+        Hit::Toggle {
+            message: self.message.to_owned(),
+            part: part.to_owned(),
+            target: target.to_owned(),
+        }
+    }
+
+    fn toggled(&self, part: &str, target: &str) -> bool {
+        self.toggled.contains(&self.hit(part, target))
+    }
+
+    fn push(&mut self, canvas: Canvas, hit: Option<Hit>) {
+        let mut line = canvas.line();
+        line.hit = hit;
+        self.lines.push(line);
+    }
+
+    fn canvas(&self) -> Canvas {
+        let mut canvas = Canvas::new(self.width + 4);
+        if let Some(fill) = self.fill {
+            canvas.paint(ORIGIN - 1, self.width + 2, fill);
+        }
+        canvas
+    }
+
+    fn span(&self) -> usize {
+        self.width.saturating_sub(1)
+    }
+
+    fn blank(&mut self) {
+        let canvas = self.canvas();
+        self.lines.push(canvas.line());
+    }
+
+    fn row(&mut self, x: usize, glyphs: &[Glyph]) {
+        let mut canvas = self.canvas();
+        canvas.glyphs(x, glyphs);
+        self.lines.push(canvas.line());
+    }
+
+    fn text(&mut self, x: usize, text: &str, fg: Color) {
+        for row in wrap_text(text, fg, false, self.span().saturating_sub(x)) {
+            self.row(x, &row);
+        }
+    }
+
+    fn activity(&mut self, marker: (&str, Color), label: &[Glyph], status: &[Glyph]) {
+        let mut border = self.canvas();
+        border.put(0, &"─".repeat(self.span()), BORDER, false);
+        self.lines.push(border.line());
+        let mut row = self.canvas();
+        row.put(0, marker.0, marker.1, false);
+        if marker.0 == ".." {
+            let frame = if self.still {
+                "⋯"
+            } else {
+                SPINNER[(self.now / 80 % SPINNER.len() as u64) as usize]
+            };
+            row.put(2, frame, marker.1, false);
+        }
+        let mut extra = Vec::new();
+        let label = match label.iter().position(|glyph| glyph.0 == "\n") {
+            Some(split) => {
+                let mut rest = &label[split + 1..];
+                while let Some(next) = rest.iter().position(|glyph| glyph.0 == "\n") {
+                    extra.push(rest[..next].to_vec());
+                    rest = &rest[next + 1..];
+                }
+                extra.push(rest.to_vec());
+                &label[..split]
+            }
+            None => label,
+        };
+        let status_width = glyph_width(status);
+        let room = self
+            .width
+            .saturating_sub(9 + status_width)
+            .max(1)
+            .min(self.span().saturating_sub(7 + status_width));
+        let label = if glyph_width(label) > room {
+            let mut kept = Vec::new();
+            for glyph in label {
+                if glyph_width(&kept) + glyph.0.width() + 1 > room {
+                    break;
+                }
+                kept.push(glyph.clone());
+            }
+            kept.push(("…".into(), label[0].1, false));
+            kept
+        } else {
+            label.to_vec()
+        };
+        row.glyphs(7, &label);
+        let start = self.span().saturating_sub(status_width);
+        if let Some(bg) = self.badge {
+            row.fill(start, start + status_width, bg);
+        }
+        row.glyphs(start, status);
+        self.lines.push(row.line());
+        for line in extra {
+            let mut row = self.canvas();
+            row.glyphs(7, &line);
+            self.lines.push(row.line());
+        }
+    }
+}
+
+pub(crate) struct Receipt {
+    pub label: String,
+    pub color: Color,
+}
+
+pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
+    let id = field(message, "id");
+    if let Some(receipt) = app
+        .receipt
+        .as_ref()
+        .filter(|receipt| Some(receipt.id.as_str()) == id)
+        && message["time"]["consumed"].is_null()
+    {
+        use crate::session::SendState;
+        let label = match receipt.state {
+            SendState::Sent => "✓",
+            _ => receipt.label(),
+        };
+        let color = if matches!(receipt.state, SendState::Uncertain | SendState::Rejected) {
+            ERROR
+        } else {
+            SUBDUED
+        };
+        return Receipt {
+            label: label.into(),
+            color,
+        };
+    }
+    if message["time"]["consumed"].is_number() {
+        return Receipt {
+            label: "✓✓".into(),
+            color: INFO,
+        };
+    }
+    if message["delivery"] == "queue" {
+        return Receipt {
+            label: "✓ Queued".into(),
+            color: SUBDUED,
+        };
+    }
+    Receipt {
+        label: "✓".into(),
+        color: SUBDUED,
+    }
+}
+
+pub(crate) fn user(text: &str, receipt: &Receipt, root: bool, width: usize) -> Vec<Line> {
+    let none = BTreeSet::new();
+    let mut frame = Frame {
+        width,
+        lines: Vec::new(),
+        now: 0,
+        still: true,
+        badge: None,
+        message: "",
+        toggled: &none,
+        shells: &[],
+        fill: None,
+        clipped: false,
+    };
+    if text.trim().is_empty() {
+        return frame.lines;
+    }
+    frame.blank();
+    let cap = ((width * 515 / 1000).saturating_sub(4)).max(20);
+    let longest = text
+        .split('\n')
+        .map(|line| terminal::cell_width(&terminal::safe(line)).min(cap))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let inner = longest.min(cap);
+    let rows = wrap_text(text, TEXT, false, inner);
+    let right = frame.span().saturating_sub(1);
+    let left = (right + 1).saturating_sub(inner + 4);
+    let edge = |canvas: &mut Canvas, open: &str, close: &str| {
+        canvas.fill(left, right + 1, SURFACE);
+        canvas.put(left, open, SURFACE, false);
+        canvas.put(right, close, SURFACE, false);
+    };
+    let mut top = frame.canvas();
+    edge(&mut top, "╭", "╮");
+    top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
+    frame.lines.push(top.line());
+    for row in rows {
+        let mut canvas = frame.canvas();
+        edge(&mut canvas, "│", "│");
+        canvas.glyphs(left + 2, &row);
+        frame.lines.push(canvas.line());
+    }
+    let mut bottom = frame.canvas();
+    edge(&mut bottom, "╰", "╯");
+    bottom.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
+    frame.lines.push(bottom.line());
+    let mut status = frame.canvas();
+    let label = terminal::cell_width(&receipt.label);
+    status.put(
+        (right + 1).saturating_sub(label),
+        &receipt.label,
+        receipt.color,
+        false,
+    );
+    frame.lines.push(status.line());
+    if root {
+        frame.blank();
+        frame.blank();
+    }
+    frame.lines
+}
+
+fn duration(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms}ms"),
+        1_000..60_000 => format!("{}s", ms / 1_000),
+        60_000..3_600_000 => format!("{}m{:02}s", ms / 60_000, ms % 60_000 / 1_000),
+        3_600_000..86_400_000 => format!("{}h {}m", ms / 3_600_000, ms % 3_600_000 / 60_000),
+        _ => format!("{}d {}h", ms / 86_400_000, ms % 86_400_000 / 3_600_000),
+    }
+}
+
+fn words(key: &str) -> Vec<String> {
+    let mut spaced = String::new();
+    let mut previous = None::<char>;
+    for ch in key.chars() {
+        if previous.is_some_and(|p| p.is_ascii_lowercase()) && ch.is_ascii_uppercase() {
+            spaced.push('_');
+        }
+        spaced.push(ch);
+        previous = Some(ch);
+    }
+    spaced
+        .to_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn omitted(key: &str) -> bool {
+    let words = words(key);
+    let has = |word: &str| words.iter().any(|item| item == word);
+    has("headers")
+        || has("header")
+        || has("raw")
+        || (has("request") && has("id"))
+        || [
+            "key",
+            "token",
+            "secret",
+            "password",
+            "authorization",
+            "cookie",
+            "credential",
+        ]
+        .into_iter()
+        .any(has)
+}
+
+fn sensitive(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let compact = |value: &str| {
+        lower
+            .replace(['_', '-', ' '], "")
+            .contains(&value.replace(['_', '-', ' '], ""))
+    };
+    compact("requestid")
+        || compact("apikey")
+        || lower.contains("authorization")
+        || lower.contains("credential")
+        || lower.contains("password")
+        || lower.contains("cookie")
+        || lower.contains("secret")
+        || lower
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair[0] == "bearer" || (pair[0] == "invalid" && pair[1] == "x-api-key"))
+}
+
+fn safe_detail(text: &str) -> String {
+    let text = text.trim();
+    if sensitive(text) {
+        return "Sensitive response detail omitted.".into();
+    }
+    text.to_owned()
+}
+
+fn display_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "null".into(),
+        Value::Array(items) => items
+            .iter()
+            .map(display_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
+        other => other.to_string(),
+    }
+}
+
+fn summary(input: &Value) -> String {
+    let entries = input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !omitted(key))
+        .map(|(key, value)| format!("{key}={}", safe_detail(&display_string(value))))
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", entries.join(", "))
+    }
+}
+
+struct Lifecycle {
+    label: &'static str,
+    color: Color,
+    status: String,
+}
+
+impl Lifecycle {
+    fn marker(&self) -> &'static str {
+        match self.label {
+            "failed" | "cancelled" => "!!",
+            "pending" | "running" => "..",
+            _ => "ok",
+        }
+    }
+
+    fn errored(&self) -> bool {
+        matches!(self.label, "failed" | "cancelled")
+    }
+
+    fn status(&self) -> Vec<Glyph> {
+        glyphs(
+            &self.status,
+            if self.errored() { self.color } else { SUBDUED },
+            false,
+        )
+    }
+}
+
+fn lifecycle(
+    status: &str,
+    time: (Option<u64>, Option<u64>, Option<u64>),
+    error: &Value,
+    summary: Option<&str>,
+    failed: bool,
+    now: u64,
+) -> Lifecycle {
+    let cancelled = error["type"] == "aborted";
+    let (label, color) = match status {
+        "streaming" => ("pending", INFO),
+        "running" => ("running", INFO),
+        _ if cancelled => ("cancelled", WARNING),
+        _ if failed || status == "error" => ("failed", ERROR),
+        _ => ("done", SUCCESS),
+    };
+    let (created, ran, completed) = time;
+    let start = if status == "streaming" {
+        created
+    } else {
+        ran.or(created)
+    };
+    let end = if matches!(status, "completed" | "error") {
+        completed
+    } else {
+        Some(now)
+    };
+    let mut text = label.to_owned();
+    if let Some(summary) = summary
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty() && *summary != label)
+    {
+        text.push_str(&format!(" · {summary}"));
+    }
+    if let (Some(start), Some(end)) = (start, end)
+        && end >= start
+    {
+        text.push_str(&format!(" · {}", duration(end - start)));
+    }
+    Lifecycle {
+        label,
+        color,
+        status: text,
+    }
+}
+
+fn part_lifecycle(part: &Value, summary: Option<&str>, now: u64) -> Lifecycle {
+    tool_lifecycle(part, None, summary, false, now)
+}
+
+fn tool_lifecycle(
+    part: &Value,
+    status: Option<&str>,
+    summary: Option<&str>,
+    failed: bool,
+    now: u64,
+) -> Lifecycle {
+    let time = &part["time"];
+    lifecycle(
+        status.unwrap_or(field(&part["state"], "status").unwrap_or("completed")),
+        (
+            time["created"].as_u64(),
+            time["ran"].as_u64(),
+            time["completed"].as_u64(),
+        ),
+        &part["state"]["error"],
+        summary,
+        failed,
+        now,
+    )
+}
+
+fn group_lifecycle(parts: &[&Value], now: u64) -> Lifecycle {
+    let status = |kind: &str| parts.iter().any(|part| part["state"]["status"] == kind);
+    let state = if status("running") {
+        "running"
+    } else if status("streaming") {
+        "streaming"
+    } else if status("error") {
+        "error"
+    } else {
+        "completed"
+    };
+    let created = parts
+        .iter()
+        .filter_map(|part| part["time"]["created"].as_u64())
+        .min();
+    let ran = parts
+        .iter()
+        .filter_map(|part| {
+            part["time"]["ran"]
+                .as_u64()
+                .or(part["time"]["created"].as_u64())
+        })
+        .min();
+    let completions = parts
+        .iter()
+        .filter_map(|part| part["time"]["completed"].as_u64())
+        .collect::<Vec<_>>();
+    let completed = (completions.len() == parts.len())
+        .then(|| completions.iter().copied().max())
+        .flatten();
+    let error = parts
+        .iter()
+        .find(|part| part["state"]["status"] == "error")
+        .map_or(&Value::Null, |part| &part["state"]["error"]);
+    lifecycle(state, (created, ran, completed), error, None, false, now)
+}
+
+fn lines_glyphs(text: &str, fg: Color) -> Vec<Glyph> {
+    let mut result = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            result.push(("\n".into(), fg, false));
+        }
+        result.extend(glyphs(line, fg, false));
+    }
+    result
+}
+
+fn input_of(part: &Value) -> Value {
+    if part["state"]["input"].is_object() {
+        part["state"]["input"].clone()
+    } else {
+        Value::Object(Default::default())
+    }
+}
+
+fn output_of(part: &Value) -> Option<String> {
+    let state = &part["state"];
+    match field(state, "status") {
+        Some("streaming") => None,
+        Some("error") => Some(
+            field(&state["error"], "message")
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        _ => Some(
+            state["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    if item["type"] == "text" {
+                        field(item, "text").unwrap_or_default()
+                    } else {
+                        field(item, "name")
+                            .or(field(item, "uri"))
+                            .unwrap_or_default()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
+}
+
+struct Patch {
+    path: String,
+    additions: usize,
+    deletions: usize,
+    status: &'static str,
+    lines: Vec<(char, String, usize)>,
+}
+
+fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> {
+    let diff = diff.replace("\r\n", "\n");
+    let lines = diff.split('\n').collect::<Vec<_>>();
+    let (mut old_path, mut new_path) = (None::<String>, None::<String>);
+    let (mut hunk, mut found) = (false, false);
+    let (mut old_expected, mut new_expected, mut old_used, mut new_used) = (0, 0, 0, 0);
+    let (mut additions, mut deletions) = (0, 0);
+    let (mut first, mut old_line, mut new_line, mut rows) = (true, 0, 0, Vec::new());
+    let header = |line: &str| -> Option<(usize, usize, usize, usize)> {
+        let rest = line.strip_prefix("@@ -")?;
+        let (ranges, _) = rest.split_once(" @@")?;
+        let (old, new) = ranges.split_once(" +")?;
+        let range = |range: &str| -> Option<(usize, usize)> {
+            let mut parts = range.split(',');
+            let start = parts.next()?.parse::<usize>().ok()?;
+            Some((
+                start,
+                parts.next().map_or(Some(1), |count| count.parse().ok())?,
+            ))
+        };
+        let (old_start, old) = range(old)?;
+        let (new_start, new) = range(new)?;
+        Some((old_start, old, new_start, new))
+    };
+    for (index, line) in lines.iter().enumerate() {
+        if !hunk && let Some(path) = line.strip_prefix("--- ") {
+            old_path = path.split('\t').next().map(str::to_owned);
+            continue;
+        }
+        if !hunk && let Some(path) = line.strip_prefix("+++ ") {
+            new_path = path.split('\t').next().map(str::to_owned);
+            continue;
+        }
+        if line.starts_with("@@") {
+            let (old_start, old, new_start, new) = header(line)?;
+            if hunk && (old_used != old_expected || new_used != new_expected) {
+                return None;
+            }
+            (old_expected, new_expected, old_used, new_used) = (old, new, 0, 0);
+            (old_line, new_line) = (old_start, new_start);
+            hunk = true;
+            found = true;
+            continue;
+        }
+        if hunk
+            && old_used == old_expected
+            && new_used == new_expected
+            && (line.starts_with("diff --git ")
+                || line.starts_with("Index: ")
+                || line.starts_with("--- "))
+        {
+            hunk = false;
+            first = false;
+            if let Some(path) = line.strip_prefix("--- ") {
+                old_path = path.split('\t').next().map(str::to_owned);
+            }
+            continue;
+        }
+        if !hunk
+            || *line == "\\ No newline at end of file"
+            || (line.is_empty() && index == lines.len() - 1)
+        {
+            continue;
+        }
+        let kind = line
+            .chars()
+            .next()
+            .filter(|kind| matches!(kind, ' ' | '-' | '+'))?;
+        let number = if kind == '-' { old_line } else { new_line };
+        if first {
+            rows.push((kind, line[1..].to_owned(), number));
+        }
+        if kind != '+' {
+            old_used += 1;
+            old_line += 1;
+        }
+        if kind != '-' {
+            new_used += 1;
+            new_line += 1;
+        }
+        match kind {
+            '-' => deletions += 1,
+            '+' => additions += 1,
+            _ => {}
+        }
+    }
+    if !found || (hunk && (old_used != old_expected || new_used != new_expected)) {
+        return None;
+    }
+    let path = path.map(str::to_owned).unwrap_or_else(|| {
+        [new_path.as_deref(), old_path.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|path| *path != "/dev/null")
+            .map(|path| {
+                path.strip_prefix("a/")
+                    .or(path.strip_prefix("b/"))
+                    .unwrap_or(path)
+                    .to_owned()
+            })
+            .unwrap_or_else(|| "unknown".into())
+    });
+    let status = if matches!(status, Some("added" | "created"))
+        || old_path.as_deref() == Some("/dev/null")
+    {
+        "created"
+    } else if matches!(status, Some("deleted" | "removed"))
+        || new_path.as_deref() == Some("/dev/null")
+    {
+        "deleted"
+    } else {
+        "modified"
+    };
+    Some(Patch {
+        path,
+        additions,
+        deletions,
+        status,
+        lines: rows,
+    })
+}
+
+fn structured_patches(part: &Value) -> Vec<Patch> {
+    part["state"]["structured"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            patch(
+                field(file, "patch")?,
+                field(file, "file"),
+                field(file, "status"),
+            )
+        })
+        .collect()
+}
+
+fn format_path(input: &str, base: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let absolute = if input.starts_with('/') {
+        input.to_owned()
+    } else {
+        format!("{}/{input}", base.trim_end_matches('/'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in absolute.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let absolute = format!("/{}", parts.join("/"));
+    let base = base.trim_end_matches('/');
+    if absolute == base {
+        return ".".into();
+    }
+    if let Some(relative) = absolute.strip_prefix(&format!("{base}/")) {
+        return relative.to_owned();
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = absolute.strip_prefix(&format!("{}/", home.trim_end_matches('/')))
+    {
+        return format!("~/{rest}");
+    }
+    absolute
+}
+
+fn display(name: &str) -> &'static str {
+    match name {
+        "bash" | "shell" => "shell",
+        "task" | "subagent" => "subagent",
+        "apply_patch" | "patch" => "patch",
+        "glob" => "glob",
+        "read" => "read",
+        "grep" => "grep",
+        "webfetch" => "webfetch",
+        "websearch" => "websearch",
+        "write" => "write",
+        "edit" => "edit",
+        "execute" => "execute",
+        "question" => "question",
+        "decision" => "decision",
+        "todowrite" => "todowrite",
+        "skill" => "skill",
+        _ => "generic",
+    }
+}
+
+fn exploration(name: &str) -> bool {
+    matches!(name.to_lowercase().as_str(), "read" | "glob" | "grep")
+}
+
+enum Outcome {
+    Tests(u64, u64),
+    Errors(u64),
+}
+
+impl Outcome {
+    fn failed(&self) -> bool {
+        match self {
+            Self::Tests(_, fail) => *fail > 0,
+            Self::Errors(errors) => *errors > 0,
+        }
+    }
+
+    fn status(&self) -> String {
+        match self {
+            Self::Tests(pass, fail) => format!("{pass} pass · {fail} fail"),
+            Self::Errors(1) => "1 error".into(),
+            Self::Errors(errors) => format!("{errors} errors"),
+        }
+    }
+}
+
+fn word(ch: Option<char>) -> bool {
+    ch.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn digits_before(text: &str, end: usize) -> Option<(usize, u64)> {
+    let start = text[..end]
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_digit())
+        .last()
+        .map(|(index, _)| index)?;
+    Some((start, text[start..end].parse().ok()?))
+}
+
+fn outcome(output: &str) -> Option<Outcome> {
+    let tests = output.match_indices(" pass").find_map(|(index, _)| {
+        let (_, pass) = digits_before(output, index)?;
+        let rest = &output[index + 5..];
+        let trimmed = rest.trim_start();
+        let after = match trimmed.strip_prefix('·') {
+            Some(dot) => dot.trim_start(),
+            None if trimmed.len() < rest.len() => trimmed,
+            None => return None,
+        };
+        let count = after.chars().take_while(char::is_ascii_digit).count();
+        let tail = after[count..].strip_prefix(" fail")?;
+        (count > 0 && !word(tail.chars().next()))
+            .then(|| Some(Outcome::Tests(pass, after[..count].parse().ok()?)))
+            .flatten()
+    });
+    tests.or_else(|| {
+        output.match_indices(" error").find_map(|(index, _)| {
+            let (start, errors) = digits_before(output, index)?;
+            let tail = &output[index + 6..];
+            let tail = tail
+                .strip_prefix('s')
+                .filter(|rest| !word(rest.chars().next()))
+                .unwrap_or(tail);
+            (!word(output[..start].chars().next_back()) && !word(tail.chars().next()))
+                .then_some(Outcome::Errors(errors))
+        })
+    })
+}
+
+fn activity_tool(frame: &mut Frame, part: &Value) {
+    let name = field(part, "name").unwrap_or("tool");
+    let input = input_of(part);
+    let status = field(&part["state"], "status").unwrap_or("completed");
+    let command = field(&input, "command").filter(|_| display(name) == "shell");
+    let result = command
+        .filter(|_| !matches!(status, "error" | "streaming"))
+        .and_then(|_| output_of(part))
+        .and_then(|output| outcome(&output));
+    let background = display(name) == "shell"
+        && field(&part["state"]["structured"], "shellID")
+            .filter(|_| status != "streaming")
+            .is_some_and(|id| frame.shells.iter().any(|shell| shell.id == id));
+    let (tool, detail) = if display(name) == "shell" {
+        (
+            match (&result, command) {
+                (Some(_), Some(command)) => command.to_owned(),
+                _ => safe_detail(command.unwrap_or("shell")),
+            },
+            String::new(),
+        )
+    } else if display(name) == "subagent" {
+        (
+            "subagent".to_owned(),
+            [
+                field(&input, "agent").or(field(&input, "subagent_type")),
+                field(&input, "description"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · "),
+        )
+    } else {
+        (name.to_owned(), summary(&input))
+    };
+    let text = if detail.is_empty() {
+        tool
+    } else {
+        format!("{tool} {detail}")
+    };
+    let summary = if background {
+        Some("background".to_owned())
+    } else {
+        result.as_ref().map(Outcome::status)
+    };
+    let lifecycle = tool_lifecycle(
+        part,
+        background.then_some("running"),
+        summary.as_deref(),
+        result.as_ref().is_some_and(Outcome::failed),
+        frame.now,
+    );
+    frame.activity(
+        (lifecycle.marker(), lifecycle.color),
+        &lines_glyphs(&text, TEXT),
+        &lifecycle.status(),
+    );
+}
+
+fn decision(frame: &mut Frame, part: &Value) {
+    let state = &part["state"];
+    let input = input_of(part);
+    let provider = field(&input, "provider").unwrap_or("unknown provider");
+    let questions = input["request"]["questions"].as_array().map_or(0, Vec::len);
+    let error = (state["status"] == "error").then(|| {
+        let message = safe_detail(field(&state["error"], "message").unwrap_or_default());
+        let first = message.lines().next().unwrap_or_default().to_owned();
+        if first.is_empty() {
+            "Decision failed".to_owned()
+        } else {
+            first
+        }
+    });
+    let detail = error.unwrap_or_else(|| {
+        format!(
+            "· {provider} · {questions} {}",
+            if questions == 1 {
+                "question"
+            } else {
+                "questions"
+            }
+        )
+    });
+    let lifecycle = part_lifecycle(part, None, frame.now);
+    frame.activity(
+        (lifecycle.marker(), lifecycle.color),
+        &glyphs(&format!("Decision {detail}"), TEXT, false),
+        &lifecycle.status(),
+    );
+}
+
+fn inline_tool(frame: &mut Frame, part: &Value, complete: bool, pending: &str, label: &str) {
+    let lifecycle = part_lifecycle(part, None, frame.now);
+    let running = !complete
+        || part["state"]["status"] == "running"
+            && display(field(part, "name").unwrap_or_default()) == "read";
+    let (marker, color) = if running {
+        ("..", INFO)
+    } else {
+        ("ok", SUCCESS)
+    };
+    frame.activity(
+        (marker, color),
+        &glyphs(if running { pending } else { label }, SUBDUED, false),
+        &lifecycle.status(),
+    );
+}
+
+fn file_changes(frame: &mut Frame, patches: Vec<Patch>, base: &str, part: &str) {
+    let mut files: Vec<Patch> = Vec::new();
+    for patch in patches {
+        if let Some(group) = files.iter_mut().find(|file| file.path == patch.path) {
+            group.additions += patch.additions;
+            group.deletions += patch.deletions;
+            group.lines.extend(patch.lines);
+            if group.status != patch.status {
+                group.status = "modified";
+            }
+            continue;
+        }
+        files.push(patch);
+    }
+    let expanded = !frame.toggled(part, "changes");
+    let summary = format!(
+        "Edited {} {}",
+        files.len(),
+        if files.len() == 1 { "file" } else { "files" }
+    );
+    let breakdown = ["created", "modified", "deleted"]
+        .into_iter()
+        .filter_map(|status| {
+            let count = files.iter().filter(|file| file.status == status).count();
+            (count > 0).then(|| format!("{count} {status}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let right = frame.span();
+    let mut row = frame.canvas();
+    row.put(5, if expanded { "-" } else { "+" }, SUBDUED, false);
+    row.put(7, &summary, SUBDUED, false);
+    row.put(
+        right - terminal::cell_width(&breakdown),
+        &breakdown,
+        SUBDUED,
+        false,
+    );
+    let hit = frame.hit(part, "changes");
+    frame.push(row, Some(hit));
+    if !expanded {
+        return;
+    }
+    for file in files {
+        let target = format!("file:{}", file.path);
+        let open = frame.toggled(part, &target);
+        let mut row = frame.canvas();
+        row.put(7, if open { "-" } else { "+" }, SUBDUED, false);
+        row.put(9, &format_path(&file.path, base), TEXT, false);
+        let deletions = format!("−{}", file.deletions);
+        let removed = if file.deletions > 0 {
+            terminal::cell_width(&deletions)
+        } else {
+            0
+        };
+        if file.deletions > 0 {
+            row.put(right - removed, &deletions, ERROR, true);
+        }
+        if file.additions > 0 {
+            let additions = format!("+{}", file.additions);
+            row.put(
+                right - removed - 3 - additions.len(),
+                &additions,
+                ADDED,
+                true,
+            );
+        }
+        let hit = frame.hit(part, &target);
+        frame.push(row, Some(hit));
+        if open {
+            inline_diff(frame, &file.lines);
+        }
+    }
+}
+
+fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
+    let (left, right) = (1, frame.span().saturating_sub(2));
+    frame.blank();
+    frame.blank();
+    for (kind, text, number) in lines {
+        let (fg, row_bg, gutter_bg, body) = match kind {
+            '+' => (
+                ADDED,
+                Some(ADDED_ROW),
+                ADDED_GUTTER,
+                format!("+ {}", text.trim_start()),
+            ),
+            '-' => (
+                ERROR,
+                Some(REMOVED_ROW),
+                REMOVED_GUTTER,
+                format!("- {}", text.trim_start()),
+            ),
+            _ => (SUBDUED, None, GUTTER, text.clone()),
+        };
+        let gutter = format!("{number}    ").chars().take(6).collect::<String>();
+        let mut content = glyphs(" ", fg, false);
+        content.extend(glyphs(&gutter, HINT, false));
+        content.extend(glyphs(&format!("  {body}"), fg, false));
+        let rows = if frame.clipped { 1 } else { usize::MAX };
+        for (index, row) in wrap(&content, right - left)
+            .into_iter()
+            .take(rows)
+            .enumerate()
+        {
+            let mut canvas = frame.canvas();
+            if let Some(bg) = row_bg {
+                canvas.fill(left, right, bg);
+            }
+            if index == 0 {
+                canvas.fill(left + 1, left + 1 + gutter.len(), gutter_bg);
+            }
+            canvas.glyphs(left, &row);
+            frame.lines.push(canvas.line());
+        }
+    }
+    frame.blank();
+    frame.blank();
+}
+
+fn block_tool(frame: &mut Frame, label: &str, path: &str, part: &Value, body: &[Vec<Glyph>]) {
+    let lifecycle = part_lifecycle(part, None, frame.now);
+    let right = frame.span();
+    let block = |frame: &Frame| {
+        let mut canvas = frame.canvas();
+        canvas.paint(2, ORIGIN + right, SURFACE);
+        canvas.at(2, &glyphs("┃", SURFACE, false));
+        canvas
+    };
+    let blank = block(frame);
+    frame.lines.push(blank.line());
+    let mut header = block(frame);
+    let next = header.put(2, label, SUBDUED, false);
+    header.put(next + 1, path, SUBDUED, false);
+    let status = lifecycle.status();
+    header.glyphs(right - glyph_width(&status), &status);
+    frame.lines.push(header.line());
+    if !body.is_empty() {
+        frame.lines.push(block(frame).line());
+    }
+    for line in body {
+        let mut row = block(frame);
+        row.glyphs(2, line);
+        frame.lines.push(row.line());
+    }
+    if part["state"]["status"] == "error" {
+        let message = safe_detail(field(&part["state"]["error"], "message").unwrap_or_default());
+        frame.lines.push(block(frame).line());
+        let mut row = block(frame);
+        row.put(2, &message, ERROR, false);
+        frame.lines.push(row.line());
+    }
+    frame.lines.push(block(frame).line());
+}
+
+fn tool_output(frame: &mut Frame, output: &str, error: bool, part: &str) {
+    if output.trim().is_empty() {
+        return;
+    }
+    let max_chars = 4 * frame.width.saturating_sub(6).max(20);
+    let lines = output.split('\n').collect::<Vec<_>>();
+    let chars = output.chars().count();
+    let (preview, expandable) = if lines.len() <= 4 && chars <= max_chars {
+        (output.to_owned(), false)
+    } else {
+        let mut visible = lines
+            .iter()
+            .take(4)
+            .map(|line| (*line).to_owned())
+            .collect::<Vec<_>>();
+        if lines.len() > 4
+            && let Some(last) = visible.last_mut()
+        {
+            last.push('…');
+        }
+        let preview = visible.join("\n");
+        if preview.chars().count() > max_chars {
+            let kept = preview
+                .graphemes(true)
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>();
+            (format!("{kept}…"), true)
+        } else {
+            (preview, true)
+        }
+    };
+    let expandable = expandable || preview != output;
+    let expanded = expandable && frame.toggled(part, "output");
+    let shown = if expanded { output } else { preview.as_str() };
+    let hit = expandable.then(|| frame.hit(part, "output"));
+    let color = if error { ERROR } else { SUBDUED };
+    for (index, line) in shown.split('\n').enumerate() {
+        let prefix = match (index, expandable, expanded) {
+            (0, true, true) => "- ",
+            (0, true, false) => "+ ",
+            (0, false, _) => "↳ ",
+            _ => "  ",
+        };
+        for row in wrap_text(
+            &format!("{prefix}{line}"),
+            color,
+            false,
+            frame.span().saturating_sub(2),
+        ) {
+            let mut canvas = frame.canvas();
+            canvas.glyphs(2, &row);
+            frame.push(canvas, hit.clone());
+        }
+    }
+}
+
+fn tool(frame: &mut Frame, part: &Value, base: &str) {
+    let name = field(part, "name").unwrap_or("tool");
+    let kind = display(name);
+    let state = &part["state"];
+    let status = field(state, "status").unwrap_or("completed");
+    if kind == "decision" {
+        return decision(frame, part);
+    }
+    let output = output_of(part);
+    let input = input_of(part);
+    let patches = if status == "error" {
+        Vec::new()
+    } else {
+        let structured = structured_patches(part);
+        if structured.is_empty() {
+            output
+                .as_deref()
+                .and_then(|output| patch(output, None, None))
+                .into_iter()
+                .collect()
+        } else {
+            structured
+        }
+    };
+    let id = field(part, "id").unwrap_or_default();
+    if status == "completed" && !patches.is_empty() {
+        return file_changes(frame, patches, base, id);
+    }
+    if status == "error" || matches!(kind, "generic" | "shell" | "subagent") {
+        return activity_tool(frame, part);
+    }
+    let path = format_path(field(&input, "path").unwrap_or_default(), base);
+    match kind {
+        "write" => inline_tool(
+            frame,
+            part,
+            field(&input, "path").is_some(),
+            "Preparing write...",
+            &format!("Write {path}"),
+        ),
+        "edit" if matches!(status, "streaming" | "running") => {
+            let lifecycle = part_lifecycle(part, None, frame.now);
+            let detail = if path.is_empty() {
+                "Preparing edit...".to_owned()
+            } else {
+                path
+            };
+            frame.activity(
+                (lifecycle.marker(), lifecycle.color),
+                &glyphs(&format!("Edit {detail}"), TEXT, false),
+                &lifecycle.status(),
+            );
+        }
+        "edit" if path.is_empty() => block_tool(frame, "# Preparing edit...", "", part, &[]),
+        "edit" => block_tool(frame, "← Edit", &path, part, &[]),
+        "patch" => {
+            let applied = state["structured"]["applied"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| Some((field(item, "type")?, field(item, "resource")?)))
+                .collect::<Vec<_>>();
+            if applied.is_empty() {
+                let targets = field(&input, "patchText")
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| {
+                        ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
+                            .into_iter()
+                            .find_map(|prefix| line.strip_prefix(prefix))
+                    })
+                    .map(str::trim)
+                    .collect::<Vec<_>>();
+                let lifecycle = part_lifecycle(part, None, frame.now);
+                let detail = if targets.len() == 1 {
+                    format_path(targets[0], base)
+                } else {
+                    String::new()
+                };
+                let label = if detail.is_empty() {
+                    "Patching".to_owned()
+                } else {
+                    format!("Patching {detail}")
+                };
+                frame.activity(
+                    (lifecycle.marker(), lifecycle.color),
+                    &glyphs(&label, TEXT, false),
+                    &lifecycle.status(),
+                );
+                return;
+            }
+            for (index, (kind, resource)) in applied.into_iter().enumerate() {
+                if index > 0 {
+                    frame.blank();
+                }
+                let label = match kind {
+                    "add" => "# Created",
+                    "delete" => "# Deleted",
+                    _ => "← Patched",
+                };
+                let color = if kind == "delete" { ERROR } else { SUBDUED };
+                block_tool(
+                    frame,
+                    label,
+                    &format_path(resource, base),
+                    part,
+                    &[glyphs(resource, color, false)],
+                );
+            }
+        }
+        "webfetch" => {
+            let url = field(&input, "url");
+            inline_tool(
+                frame,
+                part,
+                url.is_some(),
+                "Fetching from the web...",
+                &format!("WebFetch {}", url.unwrap_or_default()),
+            );
+        }
+        "websearch" => {
+            let query = field(&input, "query");
+            let provider = match field(&state["structured"], "provider") {
+                Some("parallel") => "Parallel Web Search",
+                Some("exa") => "Exa Web Search",
+                _ => "Web Search",
+            };
+            let results = state["structured"]["numResults"]
+                .as_f64()
+                .map_or(String::new(), |count| format!("({count} results)"));
+            inline_tool(
+                frame,
+                part,
+                query.is_some(),
+                "Searching web...",
+                format!("{provider} \"{}\" {results}", query.unwrap_or_default()).trim_end(),
+            );
+        }
+        "read" => inline_tool(
+            frame,
+            part,
+            field(&input, "path").is_some(),
+            "Reading file...",
+            &format!("Read {path}"),
+        ),
+        "glob" | "grep" => {
+            let pattern = field(&input, "pattern");
+            let (title, pending, key) = if kind == "glob" {
+                ("Glob", "Finding files...", "count")
+            } else {
+                ("Grep", "Searching content...", "matches")
+            };
+            let scope = if path.is_empty() {
+                String::new()
+            } else {
+                format!("in {path} ")
+            };
+            let count = state["structured"][key]
+                .as_u64()
+                .map_or(String::new(), |count| {
+                    format!("({count} {})", if count == 1 { "match" } else { "matches" })
+                });
+            inline_tool(
+                frame,
+                part,
+                pattern.is_some(),
+                pending,
+                format!("{title} \"{}\" {scope}{count}", pattern.unwrap_or_default()).trim_end(),
+            );
+        }
+        "question" => question(frame, part),
+        "todowrite" if matches!(status, "streaming" | "running") => {
+            let lifecycle = part_lifecycle(part, None, frame.now);
+            frame.activity(
+                (lifecycle.marker(), lifecycle.color),
+                &glyphs(&format!("◆ {name}"), TEXT, false),
+                &lifecycle.status(),
+            );
+        }
+        "todowrite" => block_tool(frame, &format!("◆ {name}"), "", part, &[]),
+        "execute" => execute(frame, part),
+        _ => activity_tool(frame, part),
+    }
+    if !matches!(
+        kind,
+        "shell"
+            | "write"
+            | "edit"
+            | "patch"
+            | "question"
+            | "subagent"
+            | "skill"
+            | "todowrite"
+            | "decision"
+    ) {
+        let output = output.unwrap_or_default();
+        let output = if kind == "execute" {
+            crate::shell::EscapeState::default().plain(&output)
+        } else {
+            output
+        };
+        let error = kind == "execute" && state["structured"]["error"] == true;
+        tool_output(frame, &output, error, id);
+    }
+}
+
+fn question(frame: &mut Frame, part: &Value) {
+    let input = input_of(part);
+    let metadata = metadata(part);
+    let questions = input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| field(item, "question"))
+        .collect::<Vec<_>>();
+    let Some(answers) = metadata["answers"].as_array() else {
+        let count = questions.len();
+        return inline_tool(
+            frame,
+            part,
+            count > 0,
+            "Asking questions...",
+            &format!(
+                "Asked {count} question{}",
+                if count == 1 { "" } else { "s" }
+            ),
+        );
+    };
+    let answers = answers
+        .iter()
+        .map(|answer| {
+            answer
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let timed_out = metadata["timedOutAfterSeconds"].is_number();
+    let width = frame.span().saturating_sub(2);
+    let mut body = Vec::new();
+    for (index, question) in questions.into_iter().enumerate() {
+        if index > 0 {
+            body.push(Vec::new());
+        }
+        let answer = answers.get(index).filter(|answer| !answer.is_empty());
+        let text = if timed_out {
+            "(timed out)".to_owned()
+        } else if !metadata["deferredItemID"].is_null() {
+            "(awaiting review)".to_owned()
+        } else if metadata["reviewFull"] == true {
+            "(review box full)".to_owned()
+        } else {
+            answer.map_or("(no answer)".into(), |answer| answer.join(", "))
+        };
+        body.extend(wrap_text(question, SUBDUED, false, width));
+        body.extend(wrap_text(
+            &text,
+            if timed_out { WARNING } else { TEXT },
+            false,
+            width,
+        ));
+        if answer.is_some() || !metadata["source"].is_null() {
+            body.extend(wrap_text(
+                &settlement(&metadata, answer.is_some()),
+                WARNING,
+                false,
+                width,
+            ));
+        }
+    }
+    block_tool(frame, "# Questions", "", part, &body);
+}
+
+fn settlement(metadata: &Value, settled: bool) -> String {
+    let source = &metadata["source"];
+    if !settled {
+        return "awaiting an authorized client decision".into();
+    }
+    let text = |key: &str| terminal::safe(field(source, key).unwrap_or_default());
+    match field(source, "kind") {
+        Some("dots-delegation" | "dots-client") => format!(
+            "answered by external client via Dots delegation {} · anchor {}",
+            text("delegationID"),
+            text("anchorSessionID")
+        ),
+        Some("dots-native") => format!(
+            "answered by native Dots client · root {}",
+            text("rootSessionID")
+        ),
+        Some("coordinator") => format!(
+            "answered by coordinator {}{}",
+            text("coordinatorSessionID"),
+            match field(source, "via") {
+                Some("goal") => " via Goal agent",
+                Some("yolo") => " via Answers YOLO",
+                Some("auto-answer") => " via Answers Auto",
+                _ => "",
+            }
+        ),
+        _ if !source.is_null() => "answer source unreported".into(),
+        _ if metadata["automatic"] == true => "automatically answered".into(),
+        _ => "answered by client".into(),
+    }
+}
+
+fn execute(frame: &mut Frame, part: &Value) {
+    let metadata = metadata(part);
+    let status = field(&part["state"], "status").unwrap_or("completed");
+    let failed = metadata["error"] == true;
+    let mut lines = vec!["execute".to_owned()];
+    for call in metadata["toolCalls"].as_array().into_iter().flatten() {
+        let (Some(tool), Some(state)) = (field(call, "tool"), field(call, "status")) else {
+            continue;
+        };
+        let state = match state {
+            "running" => "running",
+            "completed" => "done",
+            "error" => "failed",
+            _ => continue,
+        };
+        let args = primitive_summary(&call["input"]);
+        let args = if args.is_empty() {
+            args
+        } else {
+            format!(" {args}")
+        };
+        lines.push(format!("↳ {tool}{args} · {state}"));
+    }
+    let lifecycle = tool_lifecycle(part, None, None, failed, frame.now);
+    let running = matches!(status, "streaming" | "running") && !failed;
+    let (marker, color) = if failed {
+        ("!!", ERROR)
+    } else if running {
+        ("..", INFO)
+    } else {
+        ("ok", SUCCESS)
+    };
+    frame.activity(
+        (marker, color),
+        &lines_glyphs(&lines.join("\n"), if failed { ERROR } else { SUBDUED }),
+        &lifecycle.status(),
+    );
+}
+
+fn metadata(part: &Value) -> Value {
+    let structured = &part["state"]["structured"];
+    if part["state"]["status"] == "streaming" || !structured.is_object() {
+        return Value::Object(Default::default());
+    }
+    structured.clone()
+}
+
+pub(crate) fn primitive_summary(input: &Value) -> String {
+    let entries = input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| match value {
+            Value::String(text) => Some(format!("{key}={text}")),
+            Value::Number(_) | Value::Bool(_) => Some(format!("{key}={value}")),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", entries.join(", "))
+    }
+}
+
+fn explored(frame: &mut Frame, parts: &[&Value], completed: bool, ungrouped: Option<&str>) {
+    if let [part] = parts
+        && completed
+        && field(part, "name").is_some_and(|name| name.eq_ignore_ascii_case("grep"))
+        && part["state"]["status"] == "completed"
+        && let Some(pattern) = field(&part["state"]["input"], "pattern")
+        && let Some(matches) = part["state"]["structured"]["matches"].as_u64()
+    {
+        let summary = format!(
+            "{matches} {}",
+            if matches == 1 { "match" } else { "matches" }
+        );
+        let lifecycle = part_lifecycle(part, Some(&summary), frame.now);
+        return frame.activity(
+            (lifecycle.marker(), lifecycle.color),
+            &glyphs(&format!("grep \"{pattern}\""), TEXT, false),
+            &lifecycle.status(),
+        );
+    }
+    if let Some(base) = ungrouped {
+        for part in parts {
+            tool(frame, part, base);
+        }
+        return;
+    }
+    let lifecycle = group_lifecycle(parts, frame.now);
+    let active = matches!(lifecycle.label, "pending" | "running");
+    let label = format!(
+        "{} — {} {}",
+        if active { "Exploring" } else { "Explored" },
+        parts.len(),
+        if parts.len() == 1 {
+            "search"
+        } else {
+            "searches"
+        }
+    );
+    let (marker, color, fg) = match lifecycle.label {
+        "failed" => ("!!", ERROR, WHITE),
+        "cancelled" => ("!!", WARNING, SUBDUED),
+        "pending" | "running" => ("..", INFO, SUBDUED),
+        _ => ("ok", SUCCESS, SUBDUED),
+    };
+    frame.activity(
+        (marker, color),
+        &glyphs(&label, fg, false),
+        &lifecycle.status(),
+    );
+}
+
+fn reasoning(frame: &mut Frame, part: &Value, message: &Value) {
+    let content = field(part, "text")
+        .unwrap_or_default()
+        .replace("[REDACTED]", "");
+    let content = content.trim();
+    let done = part["time"]["completed"].is_number() || message["time"]["completed"].is_number();
+    let end = part["time"]["completed"]
+        .as_u64()
+        .or_else(|| message["time"]["completed"].as_u64());
+    let start = part["time"]["created"]
+        .as_u64()
+        .or_else(|| message["time"]["created"].as_u64());
+    let elapsed = match (start, end) {
+        (Some(start), Some(end)) => end.saturating_sub(start),
+        _ => 0,
+    };
+    let title = content
+        .strip_prefix("**")
+        .and_then(|rest| rest.split_once("**"))
+        .filter(|(title, rest)| {
+            !title.contains('\n')
+                && !title.trim().is_empty()
+                && (rest.is_empty() || rest.starts_with("\n\n") || rest.starts_with("\r\n\r\n"))
+        })
+        .map(|(title, _)| title.trim().to_owned());
+    let label = if done {
+        "Thought".to_owned()
+    } else {
+        title.map_or("Thinking".into(), |title| format!("Thinking: {title}"))
+    };
+    let status = if done && elapsed > 0 {
+        glyphs(&duration(elapsed), SUBDUED, false)
+    } else {
+        Vec::new()
+    };
+    let marker = if done { ("ok", SUCCESS) } else { ("..", INFO) };
+    frame.activity(marker, &glyphs(&label, SUBDUED, false), &status);
+    frame.blank();
+    for row in concealed(content, frame.span().saturating_sub(9)) {
+        let mut canvas = frame.canvas();
+        canvas.put(7, "┃", SURFACE, false);
+        canvas.glyphs(9, &row);
+        frame.lines.push(canvas.line());
+    }
+}
+
+fn reasoning_title(part: &Value) -> Option<String> {
+    let content = field(part, "text")
+        .unwrap_or_default()
+        .replace("[REDACTED]", "");
+    content
+        .trim()
+        .strip_prefix("**")
+        .and_then(|rest| rest.split_once("**"))
+        .filter(|(title, rest)| {
+            !title.contains('\n')
+                && !title.trim().is_empty()
+                && (rest.is_empty() || rest.starts_with("\n\n") || rest.starts_with("\r\n\r\n"))
+        })
+        .map(|(title, _)| title.trim().to_owned())
+}
+
+fn thought(frame: &mut Frame, parts: &[&Value], message: &Value) {
+    let done = |part: &Value| {
+        part["time"]["completed"].is_number() || message["time"]["completed"].is_number()
+    };
+    let completed = parts.iter().all(|part| done(part));
+    let latest = parts.iter().fold(None, |previous, part| {
+        reasoning_title(part).or(if done(part) { None } else { previous })
+    });
+    let elapsed = parts
+        .iter()
+        .filter_map(|part| {
+            let start = part["time"]["created"].as_u64()?;
+            let end = part["time"]["completed"].as_u64()?;
+            Some(end.saturating_sub(start))
+        })
+        .sum::<u64>();
+    let label = if completed {
+        let mut label = "Thought".to_owned();
+        if let Some(title) = &latest {
+            label.push_str(": ");
+            label.push_str(title);
+        }
+        if parts.len() > 1 {
+            label.push_str(&format!(" · {} steps", parts.len()));
+        }
+        label
+    } else {
+        latest.map_or("Thinking".into(), |title| format!("Thinking: {title}"))
+    };
+    let status = if completed && elapsed > 0 {
+        glyphs(&duration(elapsed), SUBDUED, false)
+    } else {
+        Vec::new()
+    };
+    let marker = if completed {
+        ("ok", SUCCESS)
+    } else {
+        ("..", INFO)
+    };
+    frame.activity(marker, &glyphs(&label, SUBDUED, false), &status);
+}
+
+fn model_name(app: &App, model: &Value) -> String {
+    let provider = field(model, "providerID").unwrap_or_default();
+    let id = field(model, "id").unwrap_or_default();
+    app.models
+        .iter()
+        .find(|item| field(item, "providerID") == Some(provider) && field(item, "id") == Some(id))
+        .and_then(|item| field(item, "name"))
+        .map_or_else(|| format!("{provider}/{id}"), str::to_owned)
+}
+
+fn provider_error(error: &Value) -> String {
+    let message = safe_detail(field(error, "message").unwrap_or_default());
+    if !message.is_empty() && message != "Sensitive response detail omitted." {
+        return message;
+    }
+    match field(error, "type") {
+        Some("provider.auth") => "Provider authentication failed. Check the provider connection.",
+        Some("provider.internal") => {
+            "The provider encountered an internal error. Retry the request."
+        }
+        Some("provider.transport") => "The provider connection was interrupted. Retry the request.",
+        Some("provider.rate-limit") => "The provider rate limit was reached. Try again later.",
+        Some("provider.quota") => "The provider quota was exhausted. Check the provider account.",
+        Some("provider.content-filter") => "The provider blocked the response.",
+        Some("provider.invalid-request") => {
+            "The provider rejected the request. Sensitive details omitted."
+        }
+        Some("provider.invalid-output") => {
+            "The provider returned an incomplete or invalid response. Retry the request."
+        }
+        _ => "Provider request failed. Sensitive details omitted.",
+    }
+    .into()
+}
+
+fn footer(frame: &mut Frame, app: &App, message: &Value) {
+    let agent = chrome::titlecase(field(message, "agent").unwrap_or_default());
+    let model = model_name(app, &message["model"]);
+    let time = &message["time"];
+    let elapsed = match (time["created"].as_u64(), time["completed"].as_u64()) {
+        (Some(start), Some(end)) if end > start => Some(duration(end - start)),
+        _ => None,
+    };
+    let error = &message["error"];
+    let interrupted = field(error, "message") == Some("Step interrupted");
+    let failed = !error.is_null() && !interrupted;
+    if failed {
+        frame.text(2, &agent, ERROR);
+        frame.text(2, &provider_error(error), ERROR);
+    }
+    for reroute in message["reroutes"].as_array().into_iter().flatten() {
+        frame.blank();
+        let text = format!(
+            "↪ Switched from {} to {}: {}",
+            model_name(app, &reroute["from"]),
+            model_name(app, &reroute["model"]),
+            provider_error(&reroute["error"])
+        );
+        frame.text(2, &text, WARNING);
+    }
+    if failed {
+        frame.blank();
+    }
+    let mut row = Vec::new();
+    if failed {
+        row.extend(glyphs(&model, SUBDUED, false));
+    } else {
+        let color = if error.is_null() {
+            chrome::agent_color(&app.agents, field(message, "agent").unwrap_or_default())
+        } else {
+            SUBDUED
+        };
+        row.extend(glyphs(&agent, color, false));
+        row.extend(glyphs(&format!(" · {model}"), SUBDUED, false));
+    }
+    if let Some(elapsed) = elapsed {
+        row.extend(glyphs(&format!(" · {elapsed}"), SUBDUED, false));
+    }
+    if interrupted {
+        row.extend(glyphs(" · interrupted", SUBDUED, false));
+    }
+    for line in wrap(&row, frame.span().saturating_sub(2)) {
+        frame.row(2, &line);
+    }
+}
+
+pub(crate) fn tool_visible(part: &Value, root: bool) -> bool {
+    let name = field(part, "name").unwrap_or_default();
+    if root && display(name) == "subagent" {
+        return false;
+    }
+    if name == "goal" || (name != "execute" && !structured_patches_completed(part).is_empty()) {
+        return false;
+    }
+    if name == "skill" && part["state"]["structured"]["alreadyActive"] == true {
+        return false;
+    }
+    true
+}
+
+fn structured_patches_completed(part: &Value) -> Vec<Patch> {
+    if part["state"]["status"] == "completed"
+        && matches!(field(part, "name"), Some("edit" | "patch" | "apply_patch"))
+    {
+        structured_patches(part)
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) struct Assistant<'a> {
+    pub app: &'a App,
+    pub root: bool,
+    pub closing: bool,
+    pub now: u64,
+    pub still: bool,
+}
+
+enum Row<'a> {
+    Text(&'a Value, usize),
+    Reasoning(Vec<&'a Value>),
+    Explore(Vec<&'a Value>, bool),
+    Tool(&'a Value),
+}
+
+fn complete(rows: &mut [Row]) {
+    if let Some(Row::Explore(_, completed)) = rows.last_mut() {
+        *completed = true;
+    }
+}
+
+pub(crate) fn assistant(context: &Assistant, message: &Value, width: usize) -> Vec<Line> {
+    let mut frame = Frame {
+        width,
+        lines: Vec::new(),
+        now: context.now,
+        still: context.still,
+        badge: None,
+        message: field(message, "id").unwrap_or_default(),
+        toggled: &context.app.expanded_changes,
+        shells: &context.app.shells,
+        fill: None,
+        clipped: !context.app.settings.diff_wrap(),
+    };
+    let mut rows: Vec<Row> = Vec::new();
+    let mut texts = 0;
+    for part in message["content"].as_array().into_iter().flatten() {
+        match field(part, "type").unwrap_or_default() {
+            "text" => {
+                let index = texts;
+                texts += 1;
+                if field(part, "text").unwrap_or_default().trim().is_empty() {
+                    continue;
+                }
+                complete(&mut rows);
+                rows.push(Row::Text(part, index));
+            }
+            "reasoning" => {
+                if field(part, "text").unwrap_or_default().trim().is_empty() {
+                    continue;
+                }
+                if let Some(Row::Reasoning(parts)) = rows.last_mut() {
+                    parts.push(part);
+                    continue;
+                }
+                complete(&mut rows);
+                rows.push(Row::Reasoning(vec![part]));
+            }
+            "tool" if exploration(field(part, "name").unwrap_or_default()) => {
+                if let Some(Row::Explore(parts, _)) = rows.last_mut() {
+                    parts.push(part);
+                    continue;
+                }
+                complete(&mut rows);
+                rows.push(Row::Explore(vec![part], false));
+            }
+            "tool" => {
+                complete(&mut rows);
+                rows.push(Row::Tool(part));
+            }
+            _ => {}
+        }
+    }
+    let footer_row = field(message, "finish")
+        .is_some_and(|finish| !matches!(finish, "tool-calls" | "unknown"))
+        || !message["error"].is_null()
+        || !message["retry"].is_null()
+        || message["reroutes"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        || context.closing;
+    if footer_row {
+        complete(&mut rows);
+    }
+    let base = context.app.location.directory.as_str();
+    for row in rows {
+        match row {
+            Row::Text(part, index) => {
+                frame.blank();
+                frame.fill = crate::find::active(context.app)
+                    .filter(|found| {
+                        found.message == frame.message && found.part == format!("text:{index}")
+                    })
+                    .map(|_| crate::find::ACTIVE);
+                if index == 0 {
+                    let (label, color) = if context.root {
+                        ("YCODING".to_owned(), SUCCESS)
+                    } else {
+                        (
+                            format!(
+                                "{} SUBAGENT",
+                                field(&context.app.transcript.info, "title")
+                                    .unwrap_or("Subagent")
+                                    .to_uppercase()
+                            ),
+                            INFO,
+                        )
+                    };
+                    frame.row(0, &glyphs(&label, color, true));
+                    frame.blank();
+                }
+                for row in markdown(
+                    field(part, "text").unwrap_or_default(),
+                    frame.span(),
+                    crate::history::theme(context.app),
+                ) {
+                    frame.row(0, &row);
+                }
+                frame.fill = None;
+            }
+            Row::Reasoning(parts) => {
+                frame.blank();
+                if context.app.settings.thinking_hidden() {
+                    thought(&mut frame, &parts, message);
+                    continue;
+                }
+                for part in parts {
+                    reasoning(&mut frame, part, message);
+                }
+            }
+            Row::Explore(parts, completed) => {
+                let visible = parts
+                    .into_iter()
+                    .filter(|part| tool_visible(part, context.root))
+                    .collect::<Vec<_>>();
+                if visible.is_empty() {
+                    continue;
+                }
+                frame.blank();
+                let ungrouped = (!context.app.settings.grouping()).then_some(base);
+                explored(&mut frame, &visible, completed, ungrouped);
+            }
+            Row::Tool(part) => {
+                if !tool_visible(part, context.root) {
+                    continue;
+                }
+                frame.blank();
+                tool(&mut frame, part, base);
+            }
+        }
+    }
+    if footer_row {
+        frame.blank();
+        footer(&mut frame, context.app, message);
+    }
+    frame.lines
+}
+
+pub(crate) fn history(label: &str, width: usize) -> Line {
+    let mut canvas = Canvas::new(width + 4);
+    canvas.put(0, label, SUBDUED, false);
+    canvas.line()
+}
+
+fn internal(message: &Value) -> bool {
+    let metadata = &message["metadata"];
+    if matches!(
+        field(metadata, "contextSource"),
+        Some("session-state" | "team-view")
+    ) || !metadata["compactionCheckpoint"].is_null()
+        || !metadata["decisionInputID"].is_null()
+    {
+        return true;
+    }
+    let text = field(message, "text").unwrap_or_default().trim_start();
+    let guardrail = text
+        .trim_start_matches('#')
+        .trim_start()
+        .strip_prefix("Guardrail decision history")
+        .is_some_and(|rest| {
+            rest.trim_start_matches([' ', '\t', '\r']).starts_with('\n')
+                && rest.trim_start().starts_with("Family root:")
+        });
+    [
+        "Authoritative current Session state (JSON):",
+        "Internal orchestration context (JSON).",
+        "<system-update>",
+        "<conversation-checkpoint>",
+        "Instructions from: ",
+    ]
+    .into_iter()
+    .any(|prefix| text.starts_with(prefix))
+        || guardrail
+}
+
+fn number(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(ch);
+    }
+    result
+}
+
+fn compaction_visible(message: &Value) -> bool {
+    if message["jobID"].is_string() {
+        return message["status"] != "failed"
+            || matches!(field(message, "code"), Some("cancelled" | "superseded"));
+    }
+    message["status"] != "failed" || message["error"]["type"] == "aborted"
+}
+
+fn shown_compaction(messages: &[Value]) -> Option<&str> {
+    let latest = |current: bool| {
+        messages.iter().rev().find(|message| {
+            message["type"] == "compaction"
+                && message["jobID"].is_string() == current
+                && compaction_visible(message)
+        })
+    };
+    let created = |message: &Value| message["time"]["created"].as_u64().unwrap_or(0);
+    match (latest(true), latest(false)) {
+        (Some(lifecycle), Some(legacy)) if created(lifecycle) < created(legacy) => {
+            field(legacy, "id")
+        }
+        (Some(lifecycle), _) => field(lifecycle, "id"),
+        (None, legacy) => legacy.and_then(|legacy| field(legacy, "id")),
+    }
+}
+
+fn rule_label(frame: &mut Frame, label: &str) {
+    let rest = frame.span().saturating_sub(terminal::cell_width(label) + 2);
+    let left = rest.div_ceil(2);
+    let mut row = glyphs(&"─".repeat(left), HINT, false);
+    row.extend(glyphs(&format!(" {label} "), HINT, false));
+    row.extend(glyphs(&"─".repeat(rest - left), HINT, false));
+    frame.row(0, &row);
+}
+
+fn tokens(value: u64) -> String {
+    if value < 1_000 {
+        return value.to_string();
+    }
+    format!("{}k", (value + 500) / 1_000)
+}
+
+fn compaction_lifecycle(frame: &mut Frame, message: &Value, zone: Option<i64>) {
+    let metrics = &message["metrics"];
+    let measured = (|| {
+        Some((
+            metrics["excludedMessages"].as_u64()?,
+            metrics["inputTokens"].as_u64()?,
+            metrics["retainedTokens"].as_u64()?,
+        ))
+    })();
+    let status = field(message, "status").unwrap_or_default();
+    let label = match (status, measured) {
+        ("pending", _) => "~ compaction pending".to_owned(),
+        ("running", _) => field(message, "trigger").map_or("~ compacting".into(), |trigger| {
+            format!("~ compacting · {trigger}")
+        }),
+        ("completed", Some((excluded, input, retained))) => format!(
+            "~ compacted · {excluded} items excluded · {} → {} tokens",
+            tokens(input),
+            tokens(retained)
+        ),
+        ("completed", None) => "~ compacted".to_owned(),
+        _ => match field(message, "code") {
+            Some("cancelled") => "~ compaction cancelled".to_owned(),
+            Some("superseded") => "~ compaction superseded".to_owned(),
+            _ => String::new(),
+        },
+    };
+    rule_label(frame, &label);
+    let (Some((excluded, input, retained)), "completed") = (measured, status) else {
+        return;
+    };
+    frame.blank();
+    let (x, right) = (3, frame.span());
+    let inner = right.saturating_sub(x + 2);
+    let kept = if input == 0 {
+        0
+    } else {
+        ((retained * 48 + input) / (2 * input)).min(24) as usize
+    };
+    let (removed_text, kept_text) = if input == 0 {
+        (String::new(), String::new())
+    } else {
+        ("█".repeat(24 - kept), "▓".repeat(kept))
+    };
+    let grow = (input.saturating_sub(retained).max(1), retained.max(1));
+    let free = inner.saturating_sub(if input == 0 { 0 } else { 24 }) as u64;
+    let split = (24 - kept as u64) * u64::from(input > 0)
+        + (2 * free * grow.0 + grow.0 + grow.1) / (2 * (grow.0 + grow.1));
+    let split = (split as usize).min(inner);
+    let edge = |frame: &mut Frame, open: &str, close: &str| {
+        let mut canvas = frame.canvas();
+        canvas.put(
+            x,
+            &format!("{open}{}{close}", "─".repeat(inner)),
+            BORDER,
+            false,
+        );
+        frame.lines.push(canvas.line());
+    };
+    edge(frame, "┌", "┐");
+    let mut bar = frame.canvas();
+    bar.put(x, "│", BORDER, false);
+    bar.fill(x + 1, x + 1 + split, SUBDUED);
+    bar.fill(x + 1 + split, x + 1 + inner, SURFACE);
+    bar.put(x + 1, &removed_text, BACKGROUND, false);
+    bar.put(x + 1 + split, &kept_text, SUBDUED, false);
+    bar.put(x + 1 + inner, "│", BORDER, false);
+    frame.lines.push(bar.line());
+    edge(frame, "└", "┘");
+    let reduction = if input == 0 {
+        0
+    } else {
+        (input.saturating_sub(retained) * 200 + input) / (2 * input)
+    };
+    frame.text(
+        x,
+        &format!(
+            "(~{} tokens removed, {reduction}% reduction)",
+            tokens(input.saturating_sub(retained))
+        ),
+        TEXT,
+    );
+    let created = message["time"]["created"].as_i64().unwrap_or(0);
+    let now = frame.now as i64;
+    let offset = |at: i64| zone.unwrap_or_else(|| crate::fork::local_offset(at));
+    let day = |at: i64| {
+        let (year, month, day, ..) = crate::usage::civil((at + offset(at) * 1_000) as f64);
+        (year, month, day)
+    };
+    let clock = crate::fork::clock(created, offset(created));
+    let when = if day(created) == day(now) {
+        clock
+    } else {
+        let (year, month, date) = day(created);
+        format!("{clock} · {month}/{date}/{year}")
+    };
+    frame.text(
+        x,
+        &format!("Items: {excluded} messages compressed · {when}"),
+        SUBDUED,
+    );
+}
+
+pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<Line> {
+    let mut frame = Frame {
+        width,
+        lines: Vec::new(),
+        now: context.now,
+        still: context.still,
+        badge: None,
+        message: field(message, "id").unwrap_or_default(),
+        toggled: &context.app.expanded_changes,
+        shells: &context.app.shells,
+        fill: None,
+        clipped: !context.app.settings.diff_wrap(),
+    };
+    let kind = field(message, "type").unwrap_or_default();
+    if matches!(kind, "system" | "synthetic") && internal(message) {
+        return frame.lines;
+    }
+    match kind {
+        "system" | "synthetic" => {
+            let metadata = &message["metadata"];
+            let text = if kind == "system" {
+                field(message, "text").unwrap_or_default()
+            } else {
+                field(message, "description").unwrap_or_default()
+            };
+            if kind == "synthetic" && text.trim().is_empty() {
+                return frame.lines;
+            }
+            frame.blank();
+            let source = field(metadata, "source");
+            if matches!(source, Some("subagent" | "shell")) {
+                let state = field(metadata, "state");
+                let actor = if source == Some("shell") {
+                    "Shell".to_owned()
+                } else {
+                    chrome::titlecase(field(metadata, "agent").unwrap_or("Subagent"))
+                };
+                let status = match state {
+                    Some("completed") | None => "finished",
+                    Some("error") => "failed",
+                    Some(other) => other,
+                };
+                let heading = format!(
+                    "{} {actor} {status}",
+                    if state == Some("completed") {
+                        "↳"
+                    } else {
+                        "!"
+                    }
+                );
+                let color = match state {
+                    Some("error") => ERROR,
+                    Some("cancelled") => WARNING,
+                    _ => INFO,
+                };
+                let description = if source == Some("shell") {
+                    text.split_whitespace().collect::<Vec<_>>().join(" ")
+                } else {
+                    text.to_owned()
+                };
+                let suffix = terminal::trim_cells(
+                    &format!(" · {description}"),
+                    width.saturating_sub(3 + terminal::cell_width(&heading)),
+                );
+                let mut row = glyphs(&heading, color, false);
+                row.extend(glyphs(&suffix, SUBDUED, false));
+                frame.row(2, &row);
+                return frame.lines;
+            }
+            frame.activity(("ok", SUCCESS), &glyphs("Notice", SUBDUED, false), &[]);
+            frame.blank();
+            for row in markdown(
+                text,
+                frame.span().saturating_sub(2),
+                crate::history::theme(context.app),
+            ) {
+                frame.row(2, &row);
+            }
+        }
+        "skill" => {
+            frame.blank();
+            let name = field(message, "name").unwrap_or_default();
+            frame.badge = Some(SURFACE);
+            frame.activity(
+                ("ok", SUCCESS),
+                &glyphs(&format!("Skill \"{name}\""), TEXT, false),
+                &glyphs(" Loaded ", SUCCESS, false),
+            );
+            frame.badge = None;
+        }
+        "agent-switched" => {
+            frame.blank();
+            frame.text(
+                2,
+                &format!(
+                    "Switched agent to {}",
+                    field(message, "agent").unwrap_or_default()
+                ),
+                SUBDUED,
+            );
+        }
+        "model-switched" => {
+            frame.blank();
+            let model = &message["model"];
+            let previous = &message["previous"];
+            let variant = field(model, "variant");
+            let same = !previous.is_null()
+                && previous["providerID"] == model["providerID"]
+                && previous["id"] == model["id"];
+            let text = if same && previous["profile"] != model["profile"] {
+                let change = if previous["variant"] == model["variant"] {
+                    String::new()
+                } else {
+                    variant.map_or(" (variant cleared)".into(), |variant| {
+                        format!(" (variant {variant})")
+                    })
+                };
+                format!(
+                    "Switched profile to {}{change}",
+                    field(model, "profile").unwrap_or("provider default")
+                )
+            } else if same {
+                variant.map_or("Cleared variant selection".into(), |variant| {
+                    format!("Switched variant to {variant}")
+                })
+            } else {
+                let name = context.app.models.iter().find(|item| {
+                    item["providerID"] == model["providerID"] && item["id"] == model["id"]
+                });
+                match name.and_then(|item| field(item, "name")) {
+                    Some(name) => format!(
+                        "Switched model to {name}{}",
+                        variant.map_or(String::new(), |variant| format!(" ({variant})"))
+                    ),
+                    None => {
+                        let mut reference = format!(
+                            "{}/{}",
+                            field(model, "providerID").unwrap_or_default(),
+                            field(model, "id").unwrap_or_default()
+                        );
+                        if let Some(variant) = variant {
+                            reference.push_str(&format!(":{variant}"));
+                        }
+                        format!("Switched model to {reference}")
+                    }
+                }
+            };
+            frame.text(2, &text, SUBDUED);
+        }
+        "shell" => {
+            frame.blank();
+            let status = field(message, "status").unwrap_or("running");
+            let exit = message["exit"].as_i64();
+            let state = match status {
+                "running" => "running",
+                "exited" => "completed",
+                _ => "error",
+            };
+            let failed = status == "exited" && exit.is_some_and(|exit| exit != 0);
+            let summary = match (status, exit) {
+                ("exited", Some(exit)) => Some(format!("exit {exit}")),
+                ("running", _) => None,
+                (other, _) => Some(other.to_owned()),
+            };
+            let error = if status == "killed" {
+                serde_json::json!({"type": "aborted"})
+            } else {
+                Value::Null
+            };
+            let lifecycle = lifecycle(
+                state,
+                (
+                    message["time"]["created"].as_u64(),
+                    None,
+                    message["time"]["completed"].as_u64(),
+                ),
+                &error,
+                summary.as_deref(),
+                failed,
+                frame.now,
+            );
+            frame.activity(
+                (lifecycle.marker(), lifecycle.color),
+                &glyphs(
+                    &format!("$ {}", field(message, "command").unwrap_or_default()),
+                    TEXT,
+                    false,
+                ),
+                &lifecycle.status(),
+            );
+            let output = crate::shell::EscapeState::default().plain(
+                field(&message["output"], "output")
+                    .unwrap_or_default()
+                    .trim(),
+            );
+            tool_output(
+                &mut frame,
+                &output,
+                matches!(status, "timeout" | "memory-limit") || failed,
+                field(message, "id").unwrap_or_default(),
+            );
+        }
+        "compaction"
+            if shown_compaction(&context.app.transcript.messages) != field(message, "id") => {}
+        "compaction" if message["jobID"].is_string() => {
+            frame.blank();
+            compaction_lifecycle(&mut frame, message, context.app.transcript.zone);
+        }
+        "compaction" if !message["reason"].is_null() => {
+            let status = field(message, "status").unwrap_or_default();
+            let cancelled = status == "failed" && message["error"]["type"] == "aborted";
+            frame.blank();
+            let mut label = if status == "completed" {
+                "~ compacted"
+            } else {
+                "Compaction"
+            }
+            .to_owned();
+            if status == "completed" {
+                if let Some(messages) = message["messages"].as_u64() {
+                    label.push_str(&format!(" · {messages} messages"));
+                }
+                let tokens = &message["tokens"];
+                if tokens.is_object() {
+                    let total = ["input", "output", "reasoning"]
+                        .into_iter()
+                        .filter_map(|key| tokens[key].as_u64())
+                        .sum::<u64>()
+                        + tokens["cache"]["read"].as_u64().unwrap_or(0)
+                        + tokens["cache"]["write"].as_u64().unwrap_or(0);
+                    label.push_str(&format!(" → {} tokens", number(total)));
+                }
+            }
+            if status == "running" {
+                label = format!(
+                    "{} {label}",
+                    if frame.still {
+                        "⋯"
+                    } else {
+                        SPINNER[(frame.now / 80 % 10) as usize]
+                    }
+                );
+            }
+            if cancelled {
+                label.push_str(" · cancelled");
+            }
+            rule_label(&mut frame, &label);
+        }
+        _ => {}
+    }
+    frame.lines
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        session::App,
+        terminal::Key,
+        testing::{compare, encode, fixture},
+        view,
+    };
+    use serde_json::{Value, json};
+    use ycoding_client::Location;
+
+    fn app(messages: Value) -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/palette-keyboard".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_palette_keyboard".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.info = json!({
+            "id": "ses_palette_keyboard",
+            "title": "Palette keyboard",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test-model"},
+        });
+        app.transcript.messages = messages.as_array().cloned().unwrap_or_default();
+        app.models = vec![json!({"providerID": "test", "id": "test-model", "name": "Test Model"})];
+        app.agents =
+            vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
+        app.branch = Some("main".into());
+        app.autonomy = json!({
+            "mode": "normal", "permissions": "manual", "guardrails": "manual", "answers": "manual",
+            "effective": {"permissions": "manual", "guardrails": "manual", "answers": "manual",
+                "inherited": {}, "deferred": false, "guardrailsEnabled": true},
+        });
+        app
+    }
+
+    fn model() -> Value {
+        json!({"providerID": "test", "id": "test-model"})
+    }
+
+    fn chat() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Summarise the cache work in the provider layer", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [{"type": "text", "text": "Cache accounting is now normalised across every provider adapter, so the usage report reads the same fields whether the response came from a streaming or a buffered call."}],
+                "finish": "stop", "time": {"created": 2000, "completed": 4000}},
+            {"id": "msg_user_2", "type": "user", "text": "Thanks", "time": {"created": 5000, "consumed": 5001}},
+        ])
+    }
+
+    fn tools() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Run the provider audit", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(), "content": [],
+                "error": {"type": "provider.auth", "message": "Invalid API key"}, "finish": "error", "time": {"created": 1000, "completed": 2000}},
+            {"id": "msg_user_2", "type": "user", "text": "Try again", "time": {"created": 2500, "consumed": 2501}},
+            {"id": "msg_assistant_2", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    {"type": "text", "text": "Starting the provider audit."},
+                    {"type": "tool", "id": "call_audit", "name": "project_audit", "state": {"status": "completed", "input": {"scope": "providers"}, "content": [{"type": "text", "text": "Audit finished."}], "structured": {}}, "time": {"created": 3000, "ran": 3000, "completed": 4000}},
+                    {"type": "tool", "id": "call_lint", "name": "lint", "state": {"status": "error", "input": {"path": "src"}, "content": [], "structured": {}, "error": {"type": "tool.failed", "message": "Lint crashed"}}, "time": {"created": 4000, "ran": 4000, "completed": 4500}},
+                    {"type": "tool", "id": "call_stop", "name": "deploy", "state": {"status": "error", "input": {}, "content": [], "structured": {}, "error": {"type": "aborted", "message": "Tool execution interrupted"}}, "time": {"created": 4500, "ran": 4500, "completed": 5000}},
+                ],
+                "error": {"type": "aborted", "message": "Step interrupted"}, "finish": "error", "time": {"created": 3000, "completed": 5000}},
+        ])
+    }
+
+    fn reasoning() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Why is the cache cold?", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    {"type": "reasoning", "text": "**Checking the cache layer**\n\nThe adapters skip the warm path.", "time": {"created": 1000, "completed": 3000}},
+                    {"type": "text", "text": "The warm path is skipped by every adapter."},
+                ],
+                "finish": "stop", "time": {"created": 1000, "completed": 4000}},
+        ])
+    }
+
+    fn markdown() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Explain the change", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [{"type": "text", "text": "## Summary\n\nThe cache now uses **normalised** fields and the `usage` report.\n\n- First change\n- Second change with `code`\n\n1. Ordered one\n2. Ordered two\n\nDone."}],
+                "finish": "stop", "time": {"created": 2000, "completed": 4000}},
+        ])
+    }
+
+    fn edges() -> Value {
+        let other = json!({"providerID": "test", "id": "other-model"});
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Please review the provider adapters and explain why the warm cache path is skipped on every streaming call.\nAlso list the files.", "time": {"created": 1}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": other,
+                "reroutes": [{"from": model(), "model": other, "error": {"type": "provider.quota", "message": "Quota exhausted for this billing period"}}],
+                "content": [
+                    {"type": "reasoning", "text": "First pass over adapters.", "time": {"created": 1000, "completed": 1500}},
+                    {"type": "reasoning", "text": "Second pass with *emphasis* and `code`.", "time": {"created": 1500, "completed": 2500}},
+                    {"type": "tool", "id": "call_ls", "name": "bash", "state": {"status": "completed", "input": {"command": "ls -la src"}, "content": [{"type": "text", "text": "total 0"}], "structured": {}}, "time": {"created": 2500, "ran": 2500, "completed": 2700}},
+                    {"type": "text", "text": "# Findings\n\nThe *warm* path is skipped; see [the adapter](https://example.com/adapter) for details.\n\n- A long list item that keeps going well past the edge of a narrow terminal so that it has to wrap onto another line\n- Short"},
+                ],
+                "finish": "stop", "time": {"created": 1000, "completed": 65000}},
+        ])
+    }
+
+    fn blocks() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Show blocks", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [{"type": "text", "text": "Intro line\nsecond source line\n\n```\nplain code\n  indented\n```\n\n> quoted text\n\n---\n\n### Third\n\nEnd."}],
+                "finish": "stop", "time": {"created": 2000, "completed": 4000}},
+        ])
+    }
+
+    fn fenced(user: &str, sections: &[(&str, &str, &[&str])]) -> Value {
+        let text = sections
+            .iter()
+            .map(|(title, lang, lines)| format!("{title}\n\n```{lang}\n{}\n```", lines.join("\n")))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": user, "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [{"type": "text", "text": text}],
+                "finish": "stop", "time": {"created": 2000, "completed": 4000}},
+        ])
+    }
+
+    fn code() -> Value {
+        fenced(
+            "Show the loaders",
+            &[
+                (
+                    "TypeScript:",
+                    "ts",
+                    &[
+                        "import { join } from \"node:path\"",
+                        "export async function load(dir: string): Promise<number> {",
+                        "  // read the cache",
+                        "  const file = Bun.file(join(dir, \"cache.json\"))",
+                        "  return (await file.json()).count ?? 0",
+                        "}",
+                    ],
+                ),
+                (
+                    "Rust:",
+                    "rust",
+                    &[
+                        "use std::collections::HashMap;",
+                        "fn main() {",
+                        "    let mut map: HashMap<&str, u32> = HashMap::new();",
+                        "    map.insert(\"warm\", 1); // count",
+                        "    println!(\"{}\", map.len());",
+                        "}",
+                    ],
+                ),
+                (
+                    "Python:",
+                    "python",
+                    &[
+                        "import os",
+                        "def load(path: str) -> int:",
+                        "    \"\"\"Read the cache.\"\"\"",
+                        "    if not os.path.exists(path):",
+                        "        return None",
+                        "    return len(open(path).read()) + 1",
+                    ],
+                ),
+            ],
+        )
+    }
+
+    fn data() -> Value {
+        fenced(
+            "Show the data",
+            &[
+                (
+                    "JSON:",
+                    "json",
+                    &["{\"name\": \"cache\", \"count\": 3, \"warm\": true, \"tags\": [null, 1.5]}"],
+                ),
+                (
+                    "Shell:",
+                    "bash",
+                    &[
+                        "#!/usr/bin/env bash",
+                        "for file in src/*.ts; do",
+                        "  echo \"checking $file\" | grep -c cache",
+                        "done",
+                        "export MODE=warm",
+                    ],
+                ),
+                (
+                    "Patch:",
+                    "diff",
+                    &[
+                        "--- a/src/a.ts",
+                        "+++ b/src/a.ts",
+                        "@@ -1,2 +1,2 @@",
+                        "-const stale = 1",
+                        "+const fresh = 2",
+                    ],
+                ),
+                ("Plain:", "text", &["plain words 42"]),
+            ],
+        )
+    }
+
+    fn provider() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Run the provider audit", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(), "content": [],
+                "error": {"type": "provider.rate-limit", "message": ""}, "finish": "error", "time": {"created": 1000, "completed": 2000}},
+        ])
+    }
+
+    fn tool(id: &str, name: &str, input: Value, extra: Value, at: u64) -> Value {
+        let mut state =
+            json!({"status": "completed", "input": input, "content": [], "structured": {}});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            state[key] = value.clone();
+        }
+        json!({"type": "tool", "id": id, "name": name, "state": state,
+            "time": {"created": at, "ran": at, "completed": at + 300}})
+    }
+
+    fn exploring() -> Value {
+        let root = "/tmp/ycoding/palette-keyboard";
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Find the cache code", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    tool("call_read", "read", json!({"path": format!("{root}/src/cache.ts")}), json!({}), 2000),
+                    tool("call_glob", "glob", json!({"pattern": "**/*.ts", "path": format!("{root}/src")}), json!({"structured": {"count": 12}}), 2400),
+                    tool("call_grep", "grep", json!({"pattern": "warmPath"}), json!({"structured": {"matches": 3}}), 2800),
+                    {"type": "text", "text": "Found it."},
+                    tool("call_grep_2", "grep", json!({"pattern": "coldStart"}), json!({"structured": {"matches": 1}}), 3200),
+                    {"type": "text", "text": "One more."},
+                    tool("call_fetch", "webfetch", json!({"url": "https://example.com/docs"}), json!({"content": [{"type": "text", "text": "line one\nline two"}]}), 3600),
+                    tool("call_custom", "project_audit", json!({"scope": "all"}), json!({"content": [{"type": "text", "text": "Audit output first\nsecond\nthird\nfourth\nfifth"}]}), 4000),
+                    tool("call_fail", "read", json!({"path": format!("{root}/missing.ts")}), json!({"status": "error", "error": {"type": "tool.failed", "message": "File not found"}}), 4400),
+                ],
+                "finish": "stop", "time": {"created": 2000, "completed": 5000}},
+        ])
+    }
+
+    fn editing() -> Value {
+        let root = "/tmp/ycoding/palette-keyboard";
+        let usage = [
+            "--- a/src/usage.ts",
+            "+++ b/src/usage.ts",
+            "@@ -1,2 +1,3 @@",
+            " const usage = normalize(raw)",
+            "-const stale = usage.cached",
+            "+const fresh = usage.cacheRead",
+            "+const total = usage.input + fresh",
+        ]
+        .join("\n");
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Change the files", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    tool("call_write", "write", json!({"path": format!("{root}/src/new.ts"), "content": "export {}"}), json!({}), 2000),
+                    tool("call_patch", "apply_patch", json!({"patchText": "*** Begin Patch\n*** Update File: src/a.ts\n*** End Patch"}), json!({"status": "error", "error": {"type": "tool.failed", "message": "Patch did not apply"}}), 2400),
+                    tool("call_diff", "edit", json!({"path": format!("{root}/src/usage.ts")}), json!({"content": [{"type": "text", "text": usage}]}), 2800),
+                    tool("call_edit", "edit", json!({"path": format!("{root}/src/plain.ts")}), json!({}), 3200),
+                ],
+                "finish": "stop", "time": {"created": 2000, "completed": 5000}},
+        ])
+    }
+
+    const CLOCK: u64 = 10_000_000_000;
+
+    fn running() -> Value {
+        let started = CLOCK - 9_020_000;
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Fix the cache", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    {"type": "reasoning", "text": "**Planning the fix**\n\nLooking at the adapters.", "time": {"created": started}},
+                    {"type": "tool", "id": "call_audit", "name": "project_audit", "state": {"status": "running", "input": {"scope": "all"}, "content": [], "structured": {}}, "time": {"created": started, "ran": started}},
+                    {"type": "tool", "id": "call_read", "name": "read", "state": {"status": "running", "input": {"path": "/tmp/ycoding/palette-keyboard/src/a.ts"}, "content": [], "structured": {}}, "time": {"created": started, "ran": started}},
+                ],
+                "time": {"created": started}},
+        ])
+    }
+
+    fn notices() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Show notices", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_system_1", "type": "system", "text": "Step limit reached for **build**.", "time": {"created": 10}},
+            {"id": "msg_synthetic_1", "type": "synthetic", "text": "internal", "description": "Shell sh_1 completed with exit 0", "metadata": {"source": "shell", "state": "completed"}, "time": {"created": 20}},
+            {"id": "msg_skill_1", "type": "skill", "skill": "release", "name": "release", "text": "Skill body", "time": {"created": 30}},
+            {"id": "msg_agent_1", "type": "agent-switched", "agent": "plan", "time": {"created": 40}},
+            {"id": "msg_model_1", "type": "model-switched", "model": {"providerID": "test", "id": "test-model"}, "time": {"created": 50}},
+            {"id": "msg_shell_1", "type": "shell", "shellID": "sh_1", "command": "bun test", "status": "exited", "exit": 1, "output": {"output": "1 fail\nsee log", "cursor": 14, "size": 14, "truncated": false}, "time": {"created": 60, "completed": 1060}},
+            {"id": "msg_user_2", "type": "user", "text": "Done", "time": {"created": 90, "consumed": 91}},
+        ])
+    }
+
+    fn renderers() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Ask and run", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    tool("call_question", "question", json!({"questions": [
+                        {"question": "Which cache layer?", "header": "Cache", "options": [{"label": "Warm"}, {"label": "Cold"}]},
+                        {"question": "Run the suite?", "header": "Tests", "options": [{"label": "Yes"}]},
+                    ]}), json!({"structured": {"answers": [["Warm"], []]}}), 2000),
+                    tool("call_ask", "question", json!({"questions": [{"question": "Retry?"}]}), json!({}), 2200),
+                    tool("call_todo", "todowrite", json!({"todos": [{"content": "Normalise cache", "status": "completed"}]}), json!({}), 2400),
+                    tool("call_exec", "execute", json!({"code": "await read()"}), json!({"structured": {"toolCalls": [
+                        {"tool": "read", "status": "completed", "input": {"path": "src/a.ts"}},
+                        {"tool": "grep", "status": "error", "input": {"pattern": "warm"}},
+                    ]}, "content": [{"type": "text", "text": "Read 1 file"}]}), 2600),
+                    tool("call_test", "bash", json!({"command": "bun test"}), json!({"content": [{"type": "text", "text": "12 pass 1 fail\nRan 13 tests"}]}), 2800),
+                    tool("call_types", "bash", json!({"command": "bun typecheck"}), json!({"content": [{"type": "text", "text": "Found 2 errors"}]}), 3000),
+                    tool("call_clean", "bash", json!({"command": "bun lint"}), json!({"content": [{"type": "text", "text": "0 errors"}]}), 3200),
+                ],
+                "finish": "stop", "time": {"created": 2000, "completed": 5000}},
+        ])
+    }
+
+    fn expanding() -> Value {
+        let usage = [
+            "--- a/src/usage.ts",
+            "+++ b/src/usage.ts",
+            "@@ -1,2 +1,3 @@",
+            " const usage = normalize(raw)",
+            "-const stale = usage.cached",
+            "+const fresh = usage.cacheRead",
+            "+const total = usage.input + fresh",
+        ]
+        .join("\n");
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Change usage", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    tool("call_diff", "edit", json!({"path": "/tmp/ycoding/palette-keyboard/src/usage.ts"}), json!({"content": [{"type": "text", "text": usage}]}), 2000),
+                    tool("call_fetch", "webfetch", json!({"url": "https://example.com/docs"}), json!({"content": [{"type": "text", "text": "Fetched first\nsecond\nthird\nfourth\nfifth"}]}), 2400),
+                ],
+                "finish": "stop", "time": {"created": 2000, "completed": 5000}},
+        ])
+    }
+
+    fn compaction() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Compact it", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_compaction_1", "type": "compaction", "reason": "manual", "status": "completed", "summary": "Summary", "recent": "", "messages": 12,
+                "tokens": {"input": 1200, "output": 300, "reasoning": 0, "cache": {"read": 40, "write": 0}}, "time": {"created": 10, "completed": 20}},
+            {"id": "msg_compaction_2", "type": "compaction", "reason": "auto", "status": "failed", "error": {"type": "aborted", "message": "Compaction interrupted"}, "time": {"created": 30, "completed": 40}},
+            {"id": "msg_compaction_3", "type": "compaction", "reason": "auto", "status": "failed", "error": {"type": "provider.internal", "message": "boom"}, "time": {"created": 50, "completed": 60}},
+            {"id": "msg_compaction_4", "type": "compaction", "reason": "auto", "status": "running", "summary": "", "recent": "", "time": {"created": 70}},
+            {"id": "msg_user_2", "type": "user", "text": "After", "time": {"created": 90, "consumed": 91}},
+        ])
+    }
+
+    fn compacted() -> Value {
+        json!([
+            {"id": "msg_user_0", "type": "user", "text": "Earlier work", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_compaction_1", "type": "compaction", "jobID": "cmp_1", "trigger": "manual", "status": "completed", "revision": 1,
+                "boundary": {"messageID": "msg_user_0", "seq": 1},
+                "metrics": {"excludedMessages": 12, "excludedParts": 30, "inputTokens": 48000, "retainedTokens": 12000},
+                "time": {"created": 1_700_000_000_000_u64}},
+            {"id": "msg_user_1", "type": "user", "text": "After compaction", "time": {"created": 1_700_000_100_000_u64, "consumed": 1_700_000_100_001_u64}},
+        ])
+    }
+
+    fn compacting() -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Long work", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_compaction_1", "type": "compaction", "jobID": "cmp_2", "trigger": "advised", "status": "running", "time": {"created": 10}},
+            {"id": "msg_user_2", "type": "user", "text": "Queued after", "time": {"created": 20, "consumed": 21}},
+        ])
+    }
+
+    fn snapshot(messages: Value) -> App {
+        let mut app = app(json!([]));
+        let info = app.transcript.info.clone();
+        app.transcript
+            .latest(
+                "ses_palette_keyboard",
+                "epoch",
+                json!({"sourceEpoch": "epoch", "session": info, "messages": messages,
+                    "watermark": {"aggregateID": "ses_palette_keyboard", "seq": 1}}),
+            )
+            .unwrap();
+        app.transcript.clock = Some(CLOCK);
+        app.transcript.zone = Some(0);
+        app.transcript.still = true;
+        app
+    }
+
+    fn matches(app: &App, name: &str, failures: &mut Vec<String>) {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        for size in [(110, 50), (80, 24)] {
+            let frame = view::session_frame(app, size, "local", None, &hints, 0);
+            let label = format!("transcript-{name}-{}x{}", size.0, size.1);
+            failures.extend(compare(
+                &label,
+                &fixture(&format!("{label}.panel")),
+                &encode(&frame, (0, 0, size.0, size.1)),
+            ));
+        }
+    }
+
+    #[test]
+    fn compaction_rows_match_the_bun_oracle() {
+        let mut failures = Vec::new();
+        for (name, messages) in [
+            ("compaction", compaction()),
+            ("compacted", compacted()),
+            ("compacting", compacting()),
+        ] {
+            matches(&snapshot(messages), name, &mut failures);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn clicked_edit_and_output_blocks_match_the_bun_oracle() {
+        let mut failures = Vec::new();
+        for (name, labels) in [
+            ("expanded", ["+ src/usage.ts", "+ Fetched first"].as_slice()),
+            ("collapsed", ["- Edited 1 file"].as_slice()),
+        ] {
+            for size in [(110, 50), (80, 24)] {
+                let mut app = snapshot(expanding());
+                for label in labels {
+                    let row = view::frame(&app, size)
+                        .lines
+                        .iter()
+                        .position(|line| line.text.contains(label))
+                        .unwrap_or_else(|| panic!("{name} {size:?}: {label}"));
+                    app.press(Key::Click { row, col: 12 }, size);
+                }
+                let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+                let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+                let label = format!("transcript-{name}-{}x{}", size.0, size.1);
+                failures.extend(compare(
+                    &label,
+                    &fixture(&format!("{label}.panel")),
+                    &encode(&frame, (0, 0, size.0, size.1)),
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn expanded_blocks_collapse_on_a_second_click() {
+        let size = (110, 50);
+        let mut app = snapshot(expanding());
+        let rows = |app: &App, label: &str| {
+            view::frame(app, size)
+                .lines
+                .iter()
+                .position(|line| line.text.contains(label))
+        };
+        for label in ["+ src/usage.ts", "- src/usage.ts"] {
+            let row = rows(&app, label).unwrap();
+            app.press(Key::Click { row, col: 12 }, size);
+        }
+        assert!(rows(&app, "+ src/usage.ts").is_some());
+        assert!(rows(&app, "const fresh").is_none());
+    }
+
+    #[test]
+    fn spinner_frames_advance_with_the_wall_clock() {
+        let mut app = app(running());
+        app.transcript.clock = None;
+        let spinner = |app: &App| {
+            let frame = view::session_frame(app, (110, 50), "local", None, &[], 0);
+            let line = frame
+                .lines
+                .iter()
+                .find(|line| line.text.contains("project_audit"))
+                .unwrap()
+                .text
+                .clone();
+            line.chars().nth(5).unwrap()
+        };
+        let first = spinner(&app);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let second = spinner(&app);
+        assert!(super::SPINNER.contains(&first.to_string().as_str()));
+        assert_ne!(first, second);
+        app.transcript.still = true;
+        assert_eq!(spinner(&app), '⋯');
+    }
+
+    #[test]
+    fn shell_outcomes_follow_the_bun_command_patterns() {
+        let status = |output: &str| super::outcome(output).map(|outcome| outcome.status());
+        assert_eq!(
+            status("12 pass 1 fail").as_deref(),
+            Some("12 pass · 1 fail")
+        );
+        assert_eq!(
+            status(" 3 pass · 0 fail\n").as_deref(),
+            Some("3 pass · 0 fail")
+        );
+        assert_eq!(status("Found 1 error.").as_deref(), Some("1 error"));
+        assert_eq!(status("x2 errors"), None);
+        assert_eq!(status("2 errorsx"), None);
+        assert_eq!(status("5 passed 3 failed"), None);
+    }
+
+    #[test]
+    fn history_label_matches_the_bun_oracle() {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut failures = Vec::new();
+        for size in [(110, 50), (80, 24)] {
+            let mut app = app(chat());
+            app.transcript.before = Some("cursor_older".into());
+            let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+            let label = format!("transcript-history-{}x{}", size.0, size.1);
+            failures.extend(compare(
+                &label,
+                &fixture(&format!("{label}.panel")),
+                &encode(&frame, (0, 0, size.0, size.1)),
+            ));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn running_rows_animate_with_the_injected_clock() {
+        let mut app = app(running());
+        app.transcript.clock = Some(CLOCK + 160);
+        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+        let row = frame
+            .lines
+            .iter()
+            .find(|line| line.text.contains("project_audit"))
+            .unwrap();
+        assert!(row.text.starts_with("   ..⠹    project_audit"));
+        assert!(row.text.trim_end().ends_with("running · 2h 30m"));
+    }
+
+    #[test]
+    fn hidden_thinking_collapses_reasoning_like_the_bun_oracle() {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut failures = Vec::new();
+        for (name, messages) in [("reasoning-hidden", reasoning()), ("edges-hidden", edges())] {
+            for size in [(110, 50), (80, 24)] {
+                let mut app = app(messages.clone());
+                app.settings
+                    .update(&["session", "thinking"], serde_json::json!("hide"))
+                    .unwrap();
+                app.transcript.clock = Some(CLOCK);
+                app.transcript.still = true;
+                let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+                let label = format!("transcript-{name}-{}x{}", size.0, size.1);
+                failures.extend(compare(
+                    &label,
+                    &fixture(&format!("{label}.panel")),
+                    &encode(&frame, (0, 0, size.0, size.1)),
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn transcript_cells_match_the_bun_oracle() {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut failures = Vec::new();
+        for (name, messages) in [
+            ("chat", chat()),
+            ("tools", tools()),
+            ("reasoning", reasoning()),
+            ("markdown", markdown()),
+            ("edges", edges()),
+            ("blocks", blocks()),
+            ("code", code()),
+            ("data", data()),
+            ("provider", provider()),
+            ("exploring", exploring()),
+            ("editing", editing()),
+            ("running", running()),
+            ("notices", notices()),
+            ("renderers", renderers()),
+        ] {
+            for size in [(110, 50), (80, 24)] {
+                let mut app = app(messages.clone());
+                app.transcript.clock = Some(CLOCK);
+                app.transcript.still = true;
+                let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+                let label = format!("transcript-{name}-{}x{}", size.0, size.1);
+                failures.extend(compare(
+                    &label,
+                    &fixture(&format!("{label}.panel")),
+                    &encode(&frame, (0, 0, size.0, size.1)),
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn ungrouped_tools_match_the_bun_oracle() {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut app = app(exploring());
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"session": {"grouping": "none"}}),
+        ));
+        app.transcript.clock = Some(CLOCK);
+        app.transcript.still = true;
+        let size = (110, 50);
+        let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+        let label = "transcript-ungrouped-110x50";
+        let failure = compare(
+            label,
+            &fixture(&format!("{label}.panel")),
+            &encode(&frame, (0, 0, size.0, size.1)),
+        );
+        assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+    }
+}

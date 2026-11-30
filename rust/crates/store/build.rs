@@ -11,18 +11,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/analytics/numeric.cpp");
     println!("cargo:rerun-if-changed=src/analytics/storage.cpp");
     let mut build = cc::Build::new();
+    build.cpp(true);
+    if env::var("CARGO_CFG_TARGET_ENV")? == "msvc" {
+        build.include(&include).flag("/EHsc");
+    } else {
+        // A system include keeps warnings from the bundled DuckDB headers out of the build log
+        // while the repository's own translation units still report theirs.
+        build.flag("-isystem").flag(&include);
+    }
     build
-        .cpp(true)
-        .include(include)
         .file("src/analytics/numeric.cpp")
         .file("src/analytics/storage.cpp")
         .define("DUCKDB_STATIC_BUILD", None)
         .std("c++17")
         .flag_if_supported("/utf-8")
         .flag_if_supported("/bigobj");
-    if env::var("CARGO_CFG_TARGET_ENV")? == "msvc" {
-        build.flag("/EHsc");
-    }
     let debug = env::var("DEBUG").is_ok_and(|value| value != "false" && value != "0");
     if !debug {
         build.define("NDEBUG", None);

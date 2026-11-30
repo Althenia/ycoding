@@ -9,7 +9,6 @@ mod account_connectors;
 mod autonomy;
 pub mod capabilities;
 mod coordination;
-mod jsonc;
 mod native_dots;
 mod operations;
 mod roots;
@@ -214,7 +213,7 @@ pub struct DecodedDocument {
 }
 
 pub fn decode_document(text: &str, target: &str) -> DecodedDocument {
-    match jsonc::parse(text) {
+    match ycoding_jsonc::parse(text) {
         Ok(input) => validation::recover(input, target),
         Err(message) => DecodedDocument {
             info: None,

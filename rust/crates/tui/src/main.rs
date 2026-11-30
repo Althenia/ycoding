@@ -1,15 +1,98 @@
 #[cfg(unix)]
+mod actions;
+#[cfg(unix)]
+mod authorize;
+#[cfg(unix)]
+mod browse;
+#[cfg(unix)]
+mod chrome;
+#[cfg(unix)]
+mod composer;
+#[cfg(unix)]
+mod confirm;
+#[cfg(unix)]
+mod connect;
+#[cfg(unix)]
+mod cycle;
+#[cfg(unix)]
 mod decision;
+#[cfg(unix)]
+mod dialog;
+#[cfg(unix)]
+mod diff;
+#[cfg(unix)]
+mod drafting;
+#[cfg(unix)]
+mod export;
+#[cfg(unix)]
+mod find;
+#[cfg(unix)]
+mod fork;
+mod fuzzy;
+#[cfg(unix)]
+mod highlight;
+#[cfg(unix)]
+mod history;
+#[cfg(unix)]
+mod inspector;
+#[cfg(unix)]
+mod keymap;
 mod launch;
 #[cfg(unix)]
+mod listing;
+#[cfg(unix)]
+mod mcp;
+#[cfg(unix)]
+mod message;
+#[cfg(unix)]
+mod model;
+#[cfg(unix)]
+mod navigate;
+#[cfg(unix)]
+mod palette;
+#[cfg(unix)]
+mod project_form;
+#[cfg(unix)]
+mod project_members;
+#[cfg(unix)]
+mod project_views;
+#[cfg(unix)]
+mod projects;
+#[cfg(unix)]
+mod rail;
+#[cfg(unix)]
+mod services;
+#[cfg(unix)]
 mod session;
+#[cfg(unix)]
+mod settings;
+#[cfg(unix)]
+mod shell;
+#[cfg(unix)]
+mod skills;
+#[cfg(unix)]
+mod slash;
+#[cfg(unix)]
+mod switcher;
+#[cfg(unix)]
+mod system;
+#[cfg(unix)]
+mod target;
 mod terminal;
+#[cfg(test)]
+mod testing;
+#[cfg(unix)]
+mod theme;
 #[cfg(unix)]
 mod transcript;
+#[cfg(unix)]
+mod usage;
 #[cfg(unix)]
 mod view;
 #[cfg(unix)]
 mod wire;
+#[cfg(unix)]
+mod workspaces;
 
 use std::{io, process::ExitCode};
 

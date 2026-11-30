@@ -1,5 +1,31 @@
 {
-  "package": "ycoding-runtime",
+  "binaries": [
+    {
+      "package": "ycoding-runtime",
+      "artifacts": [
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-x64",
+        "windows-x64"
+      ]
+    },
+    {
+      "package": "ycoding-tui",
+      "artifacts": [
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-x64",
+        "windows-x64"
+      ]
+    },
+    {
+      "package": "ycoding-desktop",
+      "artifacts": [
+        "darwin-arm64",
+        "darwin-x64"
+      ]
+    }
+  ],
   "targets": [
     {
       "artifact": "darwin-arm64",
@@ -150,6 +176,12 @@
       "path": "src/spin/LICENSE",
       "action": "include",
       "reason": "vendored spin code is compiled into tracing-core"
+    },
+    {
+      "crate": "tree-sitter",
+      "path": "src/unicode/LICENSE",
+      "action": "include",
+      "reason": "vendored ICU UTF headers are compiled into the tree-sitter runtime"
     }
   ],
   "supplements": [
@@ -323,6 +355,182 @@
       "crates": [
         "uuid-simd 0.8.0",
         "vsimd 0.8.0"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/moq",
+      "revision": "b2f26b920f617c033ef7a393bcc894f0bb9b350b",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/moq-dev/moq/b2f26b920f617c033ef7a393bcc894f0bb9b350b/LICENSE-APACHE",
+      "file": "texts/apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "crates": [
+        "kio 0.5.9"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/moq",
+      "revision": "b2f26b920f617c033ef7a393bcc894f0bb9b350b",
+      "path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/moq-dev/moq/b2f26b920f617c033ef7a393bcc894f0bb9b350b/LICENSE-MIT",
+      "file": "texts/moq-LICENSE-MIT.txt",
+      "sha256": "a1073dd45800c01420a85b3cf3ed705d53162b3cc05b461d9336960c812716e3",
+      "crates": [
+        "kio 0.5.9"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/web-transport",
+      "revision": "3625c961cccaf24e48b8fd252f44a1e9e1d9df90",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/moq-dev/web-transport/3625c961cccaf24e48b8fd252f44a1e9e1d9df90/LICENSE-APACHE",
+      "file": "texts/apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "crates": [
+        "qmux 0.5.4"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/web-transport",
+      "revision": "3625c961cccaf24e48b8fd252f44a1e9e1d9df90",
+      "path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/moq-dev/web-transport/3625c961cccaf24e48b8fd252f44a1e9e1d9df90/LICENSE-MIT",
+      "file": "texts/moq-LICENSE-MIT.txt",
+      "sha256": "a1073dd45800c01420a85b3cf3ed705d53162b3cc05b461d9336960c812716e3",
+      "crates": [
+        "qmux 0.5.4"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/web-transport",
+      "revision": "c878557faabdc1faf2052959c30949ff1c90f182",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/moq-dev/web-transport/c878557faabdc1faf2052959c30949ff1c90f182/LICENSE-APACHE",
+      "file": "texts/apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "crates": [
+        "web-transport-proto 0.6.4"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/web-transport",
+      "revision": "c878557faabdc1faf2052959c30949ff1c90f182",
+      "path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/moq-dev/web-transport/c878557faabdc1faf2052959c30949ff1c90f182/LICENSE-MIT",
+      "file": "texts/moq-LICENSE-MIT.txt",
+      "sha256": "a1073dd45800c01420a85b3cf3ed705d53162b3cc05b461d9336960c812716e3",
+      "crates": [
+        "web-transport-proto 0.6.4"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/web-transport",
+      "revision": "9e79dd65aa133cf3b6ab87692197934ec3252bbc",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/moq-dev/web-transport/9e79dd65aa133cf3b6ab87692197934ec3252bbc/LICENSE-APACHE",
+      "file": "texts/apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "crates": [
+        "web-transport-trait 0.4.0"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/web-transport",
+      "revision": "9e79dd65aa133cf3b6ab87692197934ec3252bbc",
+      "path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/moq-dev/web-transport/9e79dd65aa133cf3b6ab87692197934ec3252bbc/LICENSE-MIT",
+      "file": "texts/moq-LICENSE-MIT.txt",
+      "sha256": "a1073dd45800c01420a85b3cf3ed705d53162b3cc05b461d9336960c812716e3",
+      "crates": [
+        "web-transport-trait 0.4.0"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/noq",
+      "revision": "79070726cbae339553765897250e9561f91ab95b",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/moq-dev/noq/79070726cbae339553765897250e9561f91ab95b/LICENSE-APACHE",
+      "file": "texts/noq-LICENSE-APACHE.txt",
+      "sha256": "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15",
+      "crates": [
+        "web-transport-moq 1.3.5"
+      ]
+    },
+    {
+      "source": "https://github.com/moq-dev/noq",
+      "revision": "79070726cbae339553765897250e9561f91ab95b",
+      "path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/moq-dev/noq/79070726cbae339553765897250e9561f91ab95b/LICENSE-MIT",
+      "file": "texts/noq-LICENSE-MIT.txt",
+      "sha256": "9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0",
+      "crates": [
+        "web-transport-moq 1.3.5"
+      ]
+    },
+    {
+      "source": "https://github.com/tree-sitter/tree-sitter",
+      "revision": "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter/da6fe9beb4f7f67beb75914ca8e0d48ae48d6406/LICENSE",
+      "file": "texts/tree-sitter-LICENSE.txt",
+      "sha256": "5f9cf9fb6acb1972b35ae29119ce563bb60ec097656bc4b69b9bac2d04c7a147",
+      "crates": [
+        "tree-sitter 0.25.10"
+      ]
+    },
+    {
+      "source": "https://github.com/tree-sitter/tree-sitter-json",
+      "revision": "ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-json/ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24/LICENSE",
+      "file": "texts/tree-sitter-json-LICENSE.txt",
+      "sha256": "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1",
+      "crates": [
+        "tree-sitter-json 0.24.8"
+      ]
+    },
+    {
+      "source": "https://github.com/tree-sitter-grammars/tree-sitter-markdown",
+      "revision": "2dfd57f547f06ca5631a80f601e129d73fc8e9f0",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-markdown/2dfd57f547f06ca5631a80f601e129d73fc8e9f0/LICENSE",
+      "file": "texts/tree-sitter-markdown-LICENSE.txt",
+      "sha256": "52ec8a1bf8256511e2a92613e0bb41ffefba3897f16fa958d7bb28c466dd4804",
+      "crates": [
+        "tree-sitter-md 0.5.1"
+      ]
+    },
+    {
+      "source": "https://github.com/tree-sitter/tree-sitter-python",
+      "revision": "bffb65a8cfe4e46290331dfef0dbf0ef3679de11",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-python/bffb65a8cfe4e46290331dfef0dbf0ef3679de11/LICENSE",
+      "file": "texts/tree-sitter-python-LICENSE.txt",
+      "sha256": "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f",
+      "crates": [
+        "tree-sitter-python 0.23.6"
+      ]
+    },
+    {
+      "source": "https://github.com/tree-sitter/tree-sitter-rust",
+      "revision": "18b0515fca567f5a10aee9978c6d2640e878671a",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-rust/18b0515fca567f5a10aee9978c6d2640e878671a/LICENSE",
+      "file": "texts/tree-sitter-rust-LICENSE.txt",
+      "sha256": "31d5b6f4243d5c7c6e1c4ebbbb9f6407bd1457a08bcc4f706521710341acba36",
+      "crates": [
+        "tree-sitter-rust 0.24.0"
+      ]
+    },
+    {
+      "source": "https://github.com/tree-sitter/tree-sitter-typescript",
+      "revision": "f975a621f4e7f532fe322e13c4f79495e0a7b2e7",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-typescript/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE",
+      "file": "texts/tree-sitter-typescript-LICENSE.txt",
+      "sha256": "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559",
+      "crates": [
+        "tree-sitter-typescript 0.23.2"
       ]
     }
   ],
@@ -580,6 +788,114 @@
       "path": "rust/crates/ai/src/cursor/LICENSE"
     }
   ],
+  "vendored": {
+    "directory": "rust/crates/tui/queries",
+    "licenses": [
+      {
+        "license": "Apache-2.0",
+        "source": "https://github.com/nvim-treesitter/nvim-treesitter",
+        "revision": "cf12346a3414fa1b06af75c79faebe7f76df080a",
+        "path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/LICENSE",
+        "file": "texts/nvim-treesitter-LICENSE.txt",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "files": [
+          {
+            "file": "bash.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/queries/bash/highlights.scm"
+          },
+          {
+            "file": "json.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/queries/json/highlights.scm"
+          },
+          {
+            "file": "markdown-injections.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/queries/markdown/injections.scm"
+          },
+          {
+            "file": "markdown.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/queries/markdown/highlights.scm"
+          },
+          {
+            "file": "rust.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/queries/rust/highlights.scm"
+          },
+          {
+            "file": "typescript.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/queries/ecma/highlights.scm"
+          },
+          {
+            "file": "typescript.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/cf12346a3414fa1b06af75c79faebe7f76df080a/queries/typescript/highlights.scm"
+          }
+        ]
+      },
+      {
+        "license": "Apache-2.0",
+        "source": "https://github.com/nvim-treesitter/nvim-treesitter",
+        "revision": "99ddf573531c4dbe53f743ecbc1595af5eb1d32f",
+        "path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/99ddf573531c4dbe53f743ecbc1595af5eb1d32f/LICENSE",
+        "file": "texts/nvim-treesitter-LICENSE.txt",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "files": [
+          {
+            "file": "markdown_inline.scm",
+            "url": "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/99ddf573531c4dbe53f743ecbc1595af5eb1d32f/queries/markdown_inline/highlights.scm"
+          }
+        ]
+      },
+      {
+        "license": "MIT",
+        "source": "https://github.com/anomalyco/opentui",
+        "revision": "f6673a04ccb671b9207da358c57152bfd27c781f",
+        "path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/anomalyco/opentui/f6673a04ccb671b9207da358c57152bfd27c781f/LICENSE",
+        "file": "texts/opentui-LICENSE.txt",
+        "sha256": "d9c397a5dc5ac77a2a08fc967ea06a65317a4b5b8de48f6f732ffcb21737e3d2",
+        "files": [
+          {
+            "file": "markdown.scm",
+            "url": "https://raw.githubusercontent.com/anomalyco/opentui/f6673a04ccb671b9207da358c57152bfd27c781f/packages/core/src/lib/tree-sitter/assets/markdown/highlights.scm"
+          },
+          {
+            "file": "markdown_inline.scm",
+            "url": "https://raw.githubusercontent.com/anomalyco/opentui/f6673a04ccb671b9207da358c57152bfd27c781f/packages/core/src/lib/tree-sitter/assets/markdown_inline/highlights.scm"
+          }
+        ]
+      },
+      {
+        "license": "MIT",
+        "source": "https://github.com/tree-sitter/tree-sitter-javascript",
+        "revision": "58404d8cf191d69f2674a8fd507bd5776f46cb11",
+        "path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-javascript/58404d8cf191d69f2674a8fd507bd5776f46cb11/LICENSE",
+        "file": "texts/tree-sitter-javascript-LICENSE.txt",
+        "sha256": "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1",
+        "files": [
+          {
+            "file": "javascript.scm",
+            "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-javascript/58404d8cf191d69f2674a8fd507bd5776f46cb11/queries/highlights.scm"
+          }
+        ]
+      },
+      {
+        "license": "MIT",
+        "source": "https://github.com/tree-sitter/tree-sitter-python",
+        "revision": "26855eabccb19c6abf499fbc5b8dc7cc9ab8bc64",
+        "path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-python/26855eabccb19c6abf499fbc5b8dc7cc9ab8bc64/LICENSE",
+        "file": "texts/tree-sitter-python-LICENSE.txt",
+        "sha256": "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f",
+        "files": [
+          {
+            "file": "python.scm",
+            "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-python/26855eabccb19c6abf499fbc5b8dc7cc9ab8bc64/queries/highlights.scm"
+          }
+        ]
+      }
+    ]
+  },
   "models": {
     "component": "models.dev model catalog snapshot (packages/cli/script/models-dev.snapshot.json)",
     "url": "https://raw.githubusercontent.com/anomalyco/models.dev/cfdcac88ddf30ba5217fd3e20df4b660759b1b68/LICENSE",
@@ -729,6 +1045,14 @@
       "file": "lmdb/libraries/liblmdb/midl.h",
       "start": "This work is part of OpenLDAP Software",
       "end": "<http://www.OpenLDAP.org/license.html>."
+    },
+    {
+      "crate": "qrcodegen",
+      "version": "1.8.0",
+      "component": "QR Code generator library MIT License",
+      "file": "src/lib.rs",
+      "start": "QR Code generator library (Rust)",
+      "end": "*   Software."
     }
   ]
 }

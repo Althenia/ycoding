@@ -60,6 +60,7 @@ impl Connection {
 pub enum Page {
     #[default]
     Chat,
+    Sessions,
     Team,
     Projects,
     Workspaces,
@@ -94,6 +95,218 @@ pub struct State {
     pub opened_directory: Option<AtRevision<Directory>>,
     pub send: Option<SendResult>,
     pub notice: Option<String>,
+    pub composer: Read<AtRevision<crate::slash::ComposerCatalog>>,
+    pub composer_files: Option<FileSearch>,
+    pub session_action: SessionAction,
+    pub pin_note: Option<Note>,
+    pub preferences_error: Option<String>,
+    pub team: Read<AtRevision<Team>>,
+    pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
+    pub system: Read<AtRevision<SystemView>>,
+    pub system_busy: bool,
+    pub project_busy: bool,
+}
+
+pub const NEEDS_SESSION: &str = "Open a Session to use this command.";
+pub const NOT_RUNNING: &str = "This Session is not running.";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Participant {
+    pub session_id: String,
+    pub title: String,
+    pub directory: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectGroup {
+    pub id: String,
+    pub name: String,
+    pub revision: u64,
+    pub active: bool,
+    pub master: Participant,
+    pub members: Vec<Participant>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Team {
+    pub session_id: String,
+    pub total: u64,
+    pub active: u64,
+    pub more: bool,
+    pub unattributed_shells: usize,
+    pub children: Vec<TeamChild>,
+    pub shells: Vec<TeamShell>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TeamChild {
+    pub session_id: String,
+    pub title: String,
+    pub status: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub variant: Option<String>,
+    pub profile: Option<String>,
+    pub created: Option<u64>,
+    pub updated: Option<u64>,
+    pub progress: Option<String>,
+    pub question: Option<String>,
+    pub background: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TeamShell {
+    pub id: String,
+    pub owner_session_id: String,
+    pub status: String,
+    pub directory: String,
+    pub pid: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemView {
+    pub source: ModelSource,
+    pub sections: BTreeMap<String, DisplayValue>,
+    pub notices: Vec<String>,
+    pub pairing: Option<Pairing>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Pairing {
+    pub secret: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SystemChange {
+    BrowserStart,
+    BrowserForget,
+    IsolatedBrowserStart { url: String },
+    IsolatedBrowserStop,
+    RemoteSet(bool),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MemberChange {
+    Attach {
+        project: String,
+        session_id: String,
+    },
+    Detach {
+        project: String,
+        session_id: String,
+    },
+    New {
+        project: String,
+        project_revision: u64,
+        directory: String,
+        title: Option<String>,
+    },
+    Delete {
+        project: String,
+        project_revision: u64,
+        session_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileSearch {
+    pub revision: u64,
+    pub source: ModelSource,
+    pub query: String,
+    pub read: Read<Vec<crate::slash::FileEntry>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionManage {
+    Archive,
+    Unarchive,
+    Background,
+    Delete,
+    Compact,
+    Fork,
+    Rename(String),
+    Move(String),
+    Daybreak(Option<Daybreak>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Daybreak {
+    Blue,
+    Red,
+}
+
+impl SessionManage {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "archive" => Some(Self::Archive),
+            "unarchive" => Some(Self::Unarchive),
+            "background" => Some(Self::Background),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    pub fn command(name: &str, args: &str) -> Option<Self> {
+        let args = args.trim();
+        Some(match name {
+            "compact" => Self::Compact,
+            "fork" => Self::Fork,
+            "rename" if !args.is_empty() => Self::Rename(args.to_owned()),
+            "cd" if !args.is_empty() => Self::Move(args.to_owned()),
+            "daybreak" => Self::Daybreak(match args {
+                "blue" => Some(Daybreak::Blue),
+                "red" => Some(Daybreak::Red),
+                "off" => None,
+                _ => return None,
+            }),
+            _ => return Self::parse(name),
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Unarchive => "unarchive",
+            Self::Background => "background",
+            Self::Delete => "delete",
+            Self::Compact => "compact",
+            Self::Fork => "fork",
+            Self::Rename(_) => "rename",
+            Self::Move(_) => "move",
+            Self::Daybreak(_) => "daybreak",
+        }
+    }
+
+    pub fn prompt(&self) -> String {
+        match self {
+            Self::Delete => "Permanently delete this Session and its descendants?".into(),
+            Self::Compact => {
+                "Compact this Session now? Earlier messages are replaced by a summary.".into()
+            }
+            Self::Fork => "Fork this Session?".into(),
+            Self::Rename(title) => format!("Rename this Session to {title}?"),
+            Self::Move(directory) => format!("Move this Session to {directory}?"),
+            _ => format!("{}?", self.name()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionAction {
+    pub busy: bool,
+    pub uncertain: Option<String>,
+    pub note: Option<String>,
+    pub started: u64,
+    pub completed: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Note {
+    pub text: String,
+    pub failed: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -107,7 +320,12 @@ pub struct SessionRow {
     pub id: String,
     pub title: String,
     pub directory: Option<String>,
+    pub parent_id: Option<String>,
+    pub activity: u64,
+    pub archived: bool,
     pub pinned: bool,
+    pub ordinary: bool,
+    pub status_known: bool,
     pub running: bool,
     pub waiting: bool,
 }
@@ -333,9 +551,37 @@ pub struct DraftIds {
     pub message_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Autonomy {
+    Manual,
+    Auto,
+    Yolo,
+}
+
+impl Autonomy {
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Yolo => "yolo",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Always Ask",
+            Self::Auto => "Auto",
+            Self::Yolo => "YOLO",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DraftTarget {
-    New { directory: Option<String> },
+    New {
+        directory: Option<String>,
+        model: Option<ModelChoice>,
+        autonomy: Option<Autonomy>,
+    },
     Existing,
 }
 
@@ -346,6 +592,7 @@ pub struct Draft {
     pub ids: DraftIds,
     pub target: DraftTarget,
     pub text: String,
+    pub picks: Vec<crate::slash::MentionPick>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -401,6 +648,10 @@ pub enum Intent {
         revision: u64,
         source: ModelSource,
     },
+    ReadComposer {
+        revision: u64,
+        source: ModelSource,
+    },
     SwitchModel {
         revision: u64,
         session_id: String,
@@ -409,5 +660,34 @@ pub enum Intent {
     OpenDirectory {
         revision: u64,
         directory: String,
+    },
+    ManageSession {
+        revision: u64,
+        session_id: String,
+        change: SessionManage,
+    },
+    FindFiles {
+        revision: u64,
+        source: ModelSource,
+        query: String,
+    },
+    OpenSibling {
+        revision: u64,
+        session_id: String,
+        parent_id: Option<String>,
+        forward: bool,
+    },
+    ReadSystem {
+        revision: u64,
+        source: ModelSource,
+    },
+    ManageSystem {
+        revision: u64,
+        source: ModelSource,
+        change: SystemChange,
+    },
+    ChangeMember {
+        revision: u64,
+        change: MemberChange,
     },
 }

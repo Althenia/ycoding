@@ -264,7 +264,13 @@ async fn boot(health_source: &str, server_source: &str) -> (Result<Client, Error
     let (client, ()) = tokio::join!(
         timeout(
             GUARD,
-            Client::from_carrier(local, health_source.into(), "test-v5".into(), PID)
+            Client::from_carrier(
+                local,
+                url::Url::parse("http://127.0.0.1/").unwrap(),
+                health_source.into(),
+                "test-v5".into(),
+                PID
+            )
         ),
         async {
             assert!(peer.receive().await.is_empty());

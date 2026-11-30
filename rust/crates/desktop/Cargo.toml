@@ -6,8 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+local-bundle = []
+
 [dependencies]
 ycoding-client = { path = "../client" }
+ycoding-jsonc = { path = "../jsonc" }
 ycoding-protocol = { path = "../protocol" }
 ycoding-schema = { path = "../schema" }
 icu_collator.workspace = true

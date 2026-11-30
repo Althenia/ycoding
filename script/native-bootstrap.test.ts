@@ -66,15 +66,15 @@ test("optional sccache installation verifies pinned archives before use", () => 
   for (const cache of [restore, save]) expect(cache).toContain("path: ${{ runner.temp }}/sccache-archive-0.19.0")
 })
 
-test("generic Rust dependency cache keys on lockfile and vendor and saves only through the purging composite", () => {
+test("generic Rust dependency cache keys on toolchain, lockfile and vendor and saves only through the purging composite", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const save = readFileSync(path.join(root, ".github/actions/setup-rust/save/action.yml"), "utf8")
   const restore = action.split("- name: Restore Rust dependencies and build artifacts\n")[1]?.split("\n    - name: ")[0] ?? ""
   expect(restore).toContain("if: inputs.release-cache == ''")
   expect(restore).toContain("id: cargo-cache")
   expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**') }}\n")
-  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-\n")
+  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**') }}\n")
+  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-\n")
   expect(restore).not.toContain("**/*.rs")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-hit }}")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-primary-key }}")

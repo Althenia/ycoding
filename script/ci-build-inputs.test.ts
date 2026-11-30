@@ -4,14 +4,17 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "..")
-const selection = (desktop: boolean, web: boolean, native: boolean) => `desktop=${desktop}\nweb=${web}\nnative=${native}\n`
-const all = selection(true, true, true)
+const selection = (desktop: boolean, web: boolean, native: boolean, clients = false, appkit = false) =>
+  `desktop=${desktop}\nweb=${web}\nnative=${native}\nclients=${clients}\nappkit=${appkit}\n`
+const all = selection(true, true, true, true, true)
 const nothing = selection(false, false, false)
 const desktopNative = selection(true, false, true)
 const webNative = selection(false, true, true)
 const webOnly = selection(false, true, false)
 const frontends = selection(true, true, false)
 const nativeOnly = selection(false, false, true)
+const nativeClients = selection(false, false, true, true, true)
+const nativeTui = selection(false, false, true, true)
 
 function withHistory(entries: string, verify: (run: (event: string, options?: Record<string, string>) => string) => void, depth?: number) {
   const cwd = mkdtempSync(path.join(tmpdir(), "ycoding-ci-inputs-"))
@@ -57,7 +60,7 @@ const added = (file: string) => `M 100644 inline "${file}"\ndata 1\nx\n`
 
 test.each([
   ["a Desktop renderer source", "packages/desktop/src/responsive-layer.tsx", desktopNative],
-  ["a TUI sound bundled by Desktop", "packages/tui/src/assets/audio/bip-bop-01.mp3", desktopNative],
+  ["a TUI sound bundled by Desktop", "packages/tui/src/assets/audio/bip-bop-01.mp3", selection(true, false, true, true)],
   ["a Web-only source", "apps/web/src/remote/office/OfficeScene.ts", webOnly],
   ["a Web public asset", "apps/web/public/robots.txt", webOnly],
   ["a test-named file copied as a public asset", "apps/web/public/src/example.test.js", webOnly],
@@ -75,13 +78,19 @@ test.each([
   ["a release-only workflow", ".github/workflows/release.yml", nothing],
   ["a Web test", "apps/web/src/theme/schemes.test.ts", nothing],
   ["a Rust crate source", "rust/crates/core/src/lib.rs", nativeOnly],
-  ["the Rust lockfile", "rust/Cargo.lock", nativeOnly],
-  ["the Rust release profile", "rust/Cargo.toml", nativeOnly],
-  ["a Protocol definition", "protocol/ycoding/v5/service.proto", nativeOnly],
+  ["the Rust lockfile", "rust/Cargo.lock", nativeClients],
+  ["the Rust release profile", "rust/Cargo.toml", nativeClients],
+  ["a Protocol definition", "protocol/ycoding/v5/service.proto", nativeClients],
+  ["a native client crate source", "rust/crates/client/src/lib.rs", nativeClients],
+  ["a native Desktop AppKit source", "rust/crates/desktop/src/appkit.rs", nativeClients],
+  ["a native TUI source", "rust/crates/tui/src/main.rs", nativeTui],
+  ["a Bun TUI source captured by the native TUI oracle", "packages/tui/src/routes/home.tsx", nativeTui],
+  ["a Bun TUI oracle capture script", "packages/tui/test/oracle-capture/home.capture.ts", nativeTui],
+  ["the TUI oracle fixture script", "script/tui-oracle-fixtures.sh", selection(false, false, false, true)],
   ["a native build script", "packages/cli/script/runtime.ts", nativeOnly],
   ["a Codemode source read by the runtime build", "packages/codemode/src/limits.ts", nativeOnly],
   ["the bundled model snapshot", "packages/cli/script/models-dev.snapshot.json", nativeOnly],
-  ["the Rust setup action", ".github/actions/setup-rust/action.yml", nativeOnly],
+  ["the Rust setup action", ".github/actions/setup-rust/action.yml", nativeClients],
   ["a bundled meeting extension asset", "extensions/meeting/view/app.js", nativeOnly],
   ["the runtime receipt script", "script/runtime-receipt.sh", nativeOnly],
   ["a CLI source test", "packages/cli/src/example.test.ts", nothing],
@@ -91,7 +100,7 @@ test.each([
 
 test("selects both sides of a rename and does not drop deleted inputs", () => {
   withHistory('R "packages/desktop/src/old.ts" "apps/web/public/new name.txt"\n', (run) => {
-    expect(run("pull_request")).toBe(all)
+    expect(run("pull_request")).toBe(selection(true, true, true))
   })
   withHistory('D "packages/desktop/src/old.ts"\n', (run) => {
     expect(run("pull_request")).toBe(desktopNative)
@@ -164,6 +173,8 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
     ["desktop", "desktop", ["bun run --cwd packages/desktop build:frontend"]],
     ["build", "native", ["bun run script/build.ts --single", "bun run script/build-node.ts --single --skip-install --outdir=dist/node"]],
     ["native-windows", "native", ['bun run build:tui --target=win32-x64 --runtime-receipt="$RUNNER_TEMP/windows-runtime"']],
+    ["native-clients", "clients", ["./script/tui-oracle-fixtures.sh"]],
+    ["native-desktop-macos", "appkit", ["cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop"]],
   ] as const) {
     const check = jobs[job]!
     expect(check.needs).toBe("build-inputs")
@@ -176,11 +187,11 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
     const skip = check.steps.find((step) => step.if === `needs.build-inputs.outputs.${target} == 'false'` && typeof step.run === "string" && step.run.startsWith("echo "))
     expect(skip).toBeDefined()
   }
-  for (const job of ["build", "native-windows"] as const) {
+  for (const [job, target] of [["build", "native"], ["native-windows", "native"], ["native-clients", "clients"], ["native-desktop-macos", "appkit"]] as const) {
     const steps = jobs[job]!.steps
     expect(steps.find((step) => step.name === "Setup Rust")?.id).toBe("rust")
     const save = steps.find((step) => step.name === "Save Rust dependencies")
-    expect(save?.if).toBe("always() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'")
+    expect(save?.if).toBe(`always() && needs.build-inputs.outputs.${target} != 'false' && steps.rust.outcome == 'success'`)
     expect(save?.uses).toBe("./.github/actions/setup-rust/save")
     expect(yamlFields(save?.with)).toEqual({
       "cache-key": "${{ steps.rust.outputs.cargo-cache-key }}",

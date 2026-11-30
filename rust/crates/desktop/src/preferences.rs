@@ -117,35 +117,16 @@ impl Preferences {
     pub fn selection(&self) -> Selection {
         match self.mode {
             Some(Mode::Own) => Selection::Own,
+            #[cfg(feature = "local-bundle")]
+            None => Selection::Own,
             _ => Selection::Shared(self.shared_endpoint.clone()),
         }
     }
 
     pub fn load(path: &Path) -> Result<Self, PreferenceError> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = match options.open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(_) => return Err(PreferenceError::Read),
+        let Some(bytes) = read_bounded(path).map_err(|()| PreferenceError::Read)? else {
+            return Ok(Self::default());
         };
-        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            return Err(PreferenceError::Read);
-        }
-        let mut bytes = Vec::new();
-        file.take(PREFERENCES_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| PreferenceError::Read)?;
-        if bytes.len() as u64 > PREFERENCES_BYTES {
-            return Err(PreferenceError::Read);
-        }
         let saved: Saved = serde_json::from_slice(&bytes).map_err(|_| PreferenceError::Read)?;
         let shared_endpoint = match saved.shared_endpoint {
             Some(endpoint) => SharedOrigin::parse(&endpoint).map_err(|_| PreferenceError::Read)?,
@@ -171,39 +152,165 @@ impl Preferences {
         };
         let mut bytes = serde_json::to_vec(&saved).map_err(|_| PreferenceError::Save)?;
         bytes.push(b'\n');
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent).map_err(|_| PreferenceError::Save)?;
-        let mut nonce = [0u8; 16];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| PreferenceError::Save)?;
-        let temporary = parent.join(format!(
-            ".backend-preferences-{:032x}",
-            u128::from_ne_bytes(nonce)
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .map_err(|_| PreferenceError::Save)?;
-        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        if result.and_then(|()| fs::rename(&temporary, path)).is_err() {
-            let _ = fs::remove_file(&temporary);
-            return Err(PreferenceError::Save);
-        }
+        write_atomic(path, &bytes, "backend-preferences").map_err(|()| PreferenceError::Save)?;
         Ok(Self {
             mode: Some(saved.mode),
             shared_endpoint,
         })
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], prefix: &str) -> Result<(), ()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|_| ())?;
+    let mut nonce = [0u8; 16];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| ())?;
+    let temporary = parent.join(format!(".{prefix}-{:032x}", u128::from_ne_bytes(nonce)));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).map_err(|_| ())?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if result.and_then(|()| fs::rename(&temporary, path)).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(());
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    file.take(PREFERENCES_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() as u64 > PREFERENCES_BYTES {
+        return Err(());
+    }
+    Ok(Some(bytes))
+}
+
+pub const LIST_MIN_WIDTH: u16 = 232;
+pub const LIST_MAX_WIDTH: u16 = 360;
+pub const LIST_WIDTH_STEP: u16 = 8;
+
+pub fn default_list_width(window_width: f64) -> u16 {
+    if window_width <= 1180.0 { 256 } else { 280 }
+}
+
+pub fn clamp_list_width(width: f64) -> u16 {
+    width
+        .round()
+        .clamp(f64::from(LIST_MIN_WIDTH), f64::from(LIST_MAX_WIDTH)) as u16
+}
+
+pub fn list_width_for_key(width: u16, key: &str) -> Option<u16> {
+    match key {
+        "ArrowLeft" => Some(clamp_list_width(
+            f64::from(width) - f64::from(LIST_WIDTH_STEP),
+        )),
+        "ArrowRight" => Some(clamp_list_width(
+            f64::from(width) + f64::from(LIST_WIDTH_STEP),
+        )),
+        "Home" => Some(LIST_MIN_WIDTH),
+        "End" => Some(LIST_MAX_WIDTH),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LayoutError {
+    #[error("The Session list width could not be read.")]
+    Read,
+    #[error("The Session list width applies to this window but could not be saved.")]
+    Width,
+    #[error("The Session list state applies to this window but could not be saved.")]
+    State,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub list_width: Option<u16>,
+    pub list_collapsed: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedLayout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list_width: Option<f64>,
+    #[serde(default)]
+    list_collapsed: bool,
+}
+
+impl Layout {
+    pub fn width(&self, window_width: f64) -> u16 {
+        self.list_width
+            .unwrap_or_else(|| default_list_width(window_width))
+    }
+
+    pub fn load(path: &Path) -> Result<Self, LayoutError> {
+        let Some(bytes) = read_bounded(path).map_err(|()| LayoutError::Read)? else {
+            return Ok(Self::default());
+        };
+        let saved: SavedLayout = serde_json::from_slice(&bytes).unwrap_or_default();
+        Ok(Self {
+            list_width: saved
+                .list_width
+                .filter(|width| width.is_finite() && *width > 0.0)
+                .map(clamp_list_width),
+            list_collapsed: saved.list_collapsed,
+        })
+    }
+
+    pub fn save_width(path: &Path, width: u16) -> Result<Self, LayoutError> {
+        let next = Self {
+            list_width: Some(clamp_list_width(f64::from(width))),
+            ..Self::load(path).unwrap_or_default()
+        };
+        next.write(path).map_err(|()| LayoutError::Width)?;
+        Ok(next)
+    }
+
+    pub fn save_collapsed(path: &Path, collapsed: bool) -> Result<Self, LayoutError> {
+        let next = Self {
+            list_collapsed: collapsed,
+            ..Self::load(path).unwrap_or_default()
+        };
+        next.write(path).map_err(|()| LayoutError::State)?;
+        Ok(next)
+    }
+
+    fn write(&self, path: &Path) -> Result<(), ()> {
+        let saved = SavedLayout {
+            list_width: self.list_width.map(f64::from),
+            list_collapsed: self.list_collapsed,
+        };
+        let mut bytes = serde_json::to_vec(&saved).map_err(|_| ())?;
+        bytes.push(b'\n');
+        write_atomic(path, &bytes, "layout-preferences")
     }
 }
 
@@ -264,7 +371,11 @@ mod tests {
         let path = fixture.0.join("preferences.json");
         assert_eq!(
             Preferences::load(&path).unwrap().selection(),
-            Selection::Shared(None)
+            if cfg!(feature = "local-bundle") {
+                Selection::Own
+            } else {
+                Selection::Shared(None)
+            }
         );
         let longest = format!(
             "https://{}/",
@@ -286,5 +397,81 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), invalid);
         assert_eq!(Preferences::load(&fixture.0), Err(PreferenceError::Read));
+    }
+
+    #[test]
+    fn layout_width_clamps_steps_by_eight_and_survives_a_reload() {
+        assert_eq!(default_list_width(1440.0), 280);
+        assert_eq!(default_list_width(1180.0), 256);
+        assert_eq!(clamp_list_width(100.0), LIST_MIN_WIDTH);
+        assert_eq!(clamp_list_width(999.0), LIST_MAX_WIDTH);
+        assert_eq!(clamp_list_width(300.4), 300);
+        assert_eq!(list_width_for_key(280, "ArrowLeft"), Some(272));
+        assert_eq!(list_width_for_key(280, "ArrowRight"), Some(288));
+        assert_eq!(list_width_for_key(236, "ArrowLeft"), Some(232));
+        assert_eq!(list_width_for_key(356, "ArrowRight"), Some(360));
+        assert_eq!(list_width_for_key(300, "Home"), Some(232));
+        assert_eq!(list_width_for_key(300, "End"), Some(360));
+        assert_eq!(list_width_for_key(300, "ArrowUp"), None);
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-layout-test-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(directory);
+        let path = fixture.0.join("layout.json");
+        let empty = Layout::load(&path).unwrap();
+        assert_eq!(empty, Layout::default());
+        assert_eq!(empty.width(1000.0), 256);
+        assert_eq!(empty.width(1440.0), 280);
+        assert_eq!(
+            Layout::save_width(&path, 304).unwrap().list_width,
+            Some(304)
+        );
+        let collapsed = Layout::save_collapsed(&path, true).unwrap();
+        assert_eq!(
+            collapsed,
+            Layout {
+                list_width: Some(304),
+                list_collapsed: true
+            }
+        );
+        assert_eq!(Layout::load(&path).unwrap(), collapsed);
+        assert_eq!(Layout::load(&path).unwrap().width(1000.0), 304);
+        fs::write(&path, br#"{"listWidth":9000}"#).unwrap();
+        assert_eq!(
+            Layout::load(&path).unwrap().list_width,
+            Some(LIST_MAX_WIDTH)
+        );
+        for ignored in [
+            &br#"{"listWidth":-4}"#[..],
+            b"not json",
+            br#"{"listWidth":"wide"}"#,
+        ] {
+            fs::write(&path, ignored).unwrap();
+            assert_eq!(Layout::load(&path).unwrap(), Layout::default());
+        }
+        assert_eq!(Layout::load(&fixture.0), Err(LayoutError::Read));
+        assert_eq!(
+            LayoutError::Read.to_string(),
+            "The Session list width could not be read."
+        );
+        assert_eq!(Layout::save_width(&fixture.0, 300), Err(LayoutError::Width));
+        assert_eq!(
+            Layout::save_collapsed(&fixture.0, true),
+            Err(LayoutError::State)
+        );
+        assert_eq!(
+            LayoutError::State.to_string(),
+            "The Session list state applies to this window but could not be saved."
+        );
     }
 }

@@ -1,0 +1,2078 @@
+use crate::{
+    actions::{Variant, toast},
+    chrome::ERROR,
+    dialog::{self, PANEL, Panel, SUBDUED, TEXT, row, style},
+    listing::{Glyph, Item, List, Outcome, Spec, item},
+    palette::Command,
+    session::{App, Modal},
+    terminal::Key,
+    wire,
+};
+use crossterm::style::ContentStyle;
+use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
+use serde_json::{Value, json};
+use std::{ops::Range, time::Duration};
+use tokio::time::timeout;
+use ycoding_client::{Client, Location, Scope};
+
+pub(crate) const DOCS: &str = "https://ycoding.althenia.app/docs";
+const DOTS_TIMEOUT: Duration = Duration::from_secs(30);
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(90);
+const KEEP_AWAKE: &str = "Keep machine awake";
+const REMOTE_HINT: &str =
+    "Run `ycoding service set hostname 0.0.0.0` to access the service remotely.";
+
+pub(crate) struct State {
+    pub keep_awake: Option<Value>,
+    pub remote: Value,
+    pub telemetry: bool,
+    pub diagnostics: Vec<Value>,
+    pub info: Info,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            keep_awake: None,
+            remote: json!({"state":"off"}),
+            telemetry: false,
+            diagnostics: Vec::new(),
+            info: Info::detect(),
+        }
+    }
+}
+
+pub(crate) struct Info {
+    pub version: String,
+    pub channel: String,
+    pub bun: String,
+    pub os: String,
+    pub terminal: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl Info {
+    fn detect() -> Self {
+        let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let program = variable("TERM_PROGRAM")
+            .or_else(|| variable("TERM"))
+            .unwrap_or_else(|| "unknown".into());
+        let version = variable("TERM_PROGRAM_VERSION")
+            .map(|version| format!(" {version}"))
+            .unwrap_or_default();
+        let multiplexer = if variable("TMUX").is_some() {
+            " in tmux"
+        } else if variable("STY").is_some() {
+            " in screen"
+        } else {
+            ""
+        };
+        Self {
+            version: crate::launch::VERSION.into(),
+            channel: option_env!("YCODING_CHANNEL").unwrap_or("local").into(),
+            bun: "unknown".into(),
+            os: describe_os(),
+            terminal: format!("{program}{version}{multiplexer}"),
+            username: "ycoding".into(),
+            password: String::new(),
+        }
+    }
+}
+
+fn describe_os() -> String {
+    let name = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{name} {} ({arch})", release())
+}
+
+fn release() -> String {
+    let mut name = unsafe { std::mem::zeroed::<libc::utsname>() };
+    if unsafe { libc::uname(&mut name) } != 0 {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(crate) enum Dialog {
+    Status(List),
+    Debug {
+        list: List,
+        date: String,
+        copied: bool,
+    },
+    Settings {
+        list: List,
+        values: Value,
+    },
+    Dots(Box<Dots>),
+    Pair(Pair),
+    Connect(Box<crate::connect::Connect>),
+}
+
+#[derive(Default)]
+pub(crate) struct Dots {
+    pub list: List,
+    pub status: Option<Value>,
+    pub ready: bool,
+    pub pending: bool,
+    pub failure: Option<String>,
+    pub attach_failure: Option<String>,
+    pub detach_failure: Option<String>,
+    pub confirm: Option<(Confirm, List)>,
+    pub target: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    Attach,
+    Detach,
+}
+
+pub(crate) enum Pair {
+    Loading,
+    Failed(String),
+    Loaded {
+        urls: Vec<String>,
+        revealed: bool,
+        scroll: usize,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum Request {
+    KeepAwakeGet,
+    KeepAwakeSet(bool),
+    Remote,
+    Telemetry,
+    Diagnostics,
+    DotsGet,
+    DotsSet(bool, u64),
+    DotsAttach(Option<Value>),
+    DotsDetach(Option<Value>),
+    Server,
+    Connect(crate::connect::Request),
+}
+
+pub(crate) enum Response {
+    KeepAwake(Option<bool>, Result<Value, String>),
+    Remote(Result<Value, String>),
+    Telemetry(Result<Value, String>),
+    Diagnostics(Result<Value, String>),
+    Dots(
+        Option<Confirm>,
+        Option<Result<Value, String>>,
+        Result<Value, String>,
+    ),
+    Server(Result<Value, String>),
+    Connect(crate::connect::Response),
+}
+
+pub(crate) enum Next {
+    None,
+    Requests(Vec<Request>),
+    Copy(String),
+    Mcp,
+}
+
+pub(crate) fn startup() -> Vec<Request> {
+    vec![Request::KeepAwakeGet]
+}
+
+pub(crate) fn open(app: &mut App, command: Command) -> Next {
+    let (dialog, requests) = match command {
+        Command::Status => (
+            Dialog::Status(List::default()),
+            vec![
+                Request::Remote,
+                Request::Telemetry,
+                Request::Diagnostics,
+                Request::KeepAwakeGet,
+            ],
+        ),
+        Command::Debug => (
+            Dialog::Debug {
+                list: List::default(),
+                date: iso(crate::session::epoch_millis()),
+                copied: false,
+            },
+            Vec::new(),
+        ),
+        Command::Settings => (
+            Dialog::Settings {
+                list: List::default(),
+                values: saved(),
+            },
+            Vec::new(),
+        ),
+        Command::Dots => (Dialog::Dots(Box::default()), vec![Request::DotsGet]),
+        Command::Pair => (Dialog::Pair(Pair::Loading), vec![Request::Server]),
+        Command::Connect => (
+            Dialog::Connect(Box::default()),
+            vec![Request::Connect(crate::connect::Request::Load)],
+        ),
+        Command::KeepAwake => return keep_awake(app),
+        Command::Docs => {
+            if let Err(error) = browse(DOCS) {
+                toast(app, Variant::Error, None, error.to_string(), 5000);
+            }
+            return Next::None;
+        }
+        _ => return Next::None,
+    };
+    app.modal = Modal::Service(Box::new(dialog));
+    Next::Requests(requests)
+}
+
+pub(crate) fn browse(url: &str) -> std::io::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
+fn keep_awake(app: &mut App) -> Next {
+    let Some(current) = &app.services.keep_awake else {
+        return Next::None;
+    };
+    if current["state"] == "unsupported" {
+        let message = wire::field(current, "message")
+            .unwrap_or("Not supported on this machine.")
+            .to_owned();
+        toast(app, Variant::Info, Some(KEEP_AWAKE), message, 6000);
+        return Next::None;
+    }
+    let enabled = !current["manual"]
+        .as_bool()
+        .unwrap_or(current["state"] == "on");
+    Next::Requests(vec![Request::KeepAwakeSet(enabled)])
+}
+
+pub(crate) fn keep_awake_label(status: Option<&Value>) -> String {
+    let Some(status) = status else {
+        return "Checking".into();
+    };
+    let state = status["state"].as_str().unwrap_or_default();
+    let lid = match status["lid"].as_str() {
+        Some("held") => "held elsewhere".to_owned(),
+        Some(value) => value.to_owned(),
+        None => "unreported".to_owned(),
+    };
+    let defer = status["deferHold"] == true;
+    let system = status["system"].as_str();
+    if state != "on" {
+        return format!(
+            "{state} · lid {lid}{}{}",
+            if defer { " · defer-held" } else { "" },
+            match system {
+                Some(system @ ("on" | "error")) => format!(" · system {system}"),
+                _ => String::new(),
+            }
+        );
+    }
+    let mut parts = vec!["idle".to_owned()];
+    if status["lid"] == "on" {
+        parts.push("lid".into());
+    } else {
+        parts.push(format!("lid {lid}"));
+    }
+    if defer {
+        parts.push("defer-held".into());
+    }
+    if let Some(system) = match system {
+        Some("on") => Some("system"),
+        Some("setup") => Some("system needs setup"),
+        Some("held") => Some("system held elsewhere"),
+        Some("error") => Some("system error"),
+        _ => None,
+    } {
+        parts.push(system.into());
+    }
+    format!("on · {}", parts.join(" + "))
+}
+
+fn assertion(status: Option<&Value>) -> String {
+    let field = |key: &str| {
+        status
+            .and_then(|status| status[key].as_str())
+            .unwrap_or("unreported")
+            .to_owned()
+    };
+    format!(
+        "Display {}; activity {}.",
+        field("display"),
+        field("activity")
+    )
+}
+
+fn settled_awake(app: &mut App, enabled: bool, result: Result<Value, String>) {
+    let next = match result {
+        Ok(next) => next,
+        Err(message) => {
+            app.services.keep_awake = Some(json!({"state":"error","message":message}));
+            toast(app, Variant::Error, Some(KEEP_AWAKE), message, 6000);
+            return;
+        }
+    };
+    let state = next["state"].as_str().unwrap_or_default().to_owned();
+    if state == "on" && !enabled && next["deferHold"] == true {
+        toast(
+            app,
+            Variant::Info,
+            Some(KEEP_AWAKE),
+            "Manual keep-awake is off. Session deferrals still prevent idle sleep.",
+            6000,
+        );
+    }
+    if state == "on" && enabled {
+        let message = format!(
+            "{}. Use /keep-awake again to turn off the manual setting. {} {} Deliberate locks and managed policy apply; verify automatic-lock prevention on this Mac. On battery this drains the battery and a closed lid traps heat.",
+            if next["lid"] == "on" {
+                "Idle and lid-closed sleep held off"
+            } else {
+                "Idle sleep held off; closing the lid may still sleep this machine"
+            },
+            assertion(Some(&next)),
+            if next["system"] == "on" {
+                "System sleep disabled; choosing Sleep does not sleep."
+            } else {
+                "System sleep is not confirmed disabled."
+            }
+        );
+        toast(app, Variant::Info, Some(KEEP_AWAKE), message, 6000);
+    }
+    if state == "error" || state == "unsupported" {
+        let message = wire::field(&next, "message")
+            .unwrap_or("Keep machine awake is unavailable.")
+            .to_owned();
+        toast(app, Variant::Error, Some(KEEP_AWAKE), message, 6000);
+    }
+    app.services.keep_awake = Some(next);
+}
+
+const SETTINGS: &[(&str, &str, &[&str], &str)] = &[
+    ("Theme", "Appearance", &["theme", "name"], "ycoding"),
+    ("Color mode", "Appearance", &["theme", "mode"], "system"),
+    ("Animations", "Appearance", &["animations"], "true"),
+    ("Onboarding", "Appearance", &["hints", "onboarding"], "true"),
+    ("Sidebar", "Session", &["session", "sidebar"], "auto"),
+    ("Scrollbar", "Session", &["session", "scrollbar"], "false"),
+    ("Thinking", "Session", &["session", "thinking"], "hide"),
+    ("Grouping", "Session", &["session", "grouping"], "auto"),
+    ("Layout", "Diffs", &["diffs", "view"], "auto"),
+    ("Wrapping", "Diffs", &["diffs", "wrap"], "word"),
+    ("File tree", "Diffs", &["diffs", "tree"], "true"),
+    ("Single patch", "Diffs", &["diffs", "single"], "false"),
+    ("Scroll speed", "Input", &["scroll", "speed"], "3"),
+    (
+        "Acceleration",
+        "Input",
+        &["scroll", "acceleration"],
+        "false",
+    ),
+    ("Mouse", "Input", &["mouse"], "true"),
+    ("Editor context", "Input", &["prompt", "editor"], "true"),
+    ("Large pastes", "Input", &["prompt", "paste"], "compact"),
+    ("Leader timeout", "Input", &["leader", "timeout"], "2000"),
+    ("Attention", "Alerts", &["attention", "enabled"], "false"),
+    (
+        "Notifications",
+        "Alerts",
+        &["attention", "notifications"],
+        "true",
+    ),
+    ("Sounds", "Alerts", &["attention", "sound"], "true"),
+    ("Volume", "Alerts", &["attention", "volume"], "0.4"),
+    ("Window title", "Terminal", &["terminal", "title"], "true"),
+    (
+        "Dialog copy on select",
+        "Terminal",
+        &["terminal", "copy_on_select"],
+        "true",
+    ),
+    ("DevTools", "Debug", &["debug", "devtools"], "false"),
+    ("Timing", "Debug", &["debug", "timing"], "false"),
+];
+
+const CANONICAL: &[&str] = &[
+    "Theme",
+    "Color mode",
+    "Animations",
+    "Sidebar",
+    "Thinking",
+    "Layout",
+    "File tree",
+];
+
+fn choices(title: &str) -> Option<Vec<Value>> {
+    let text = |values: &[&str]| Some(values.iter().map(|value| json!(value)).collect());
+    match title {
+        "Theme" => text(&["ycoding"]),
+        "Color mode" => text(&["system", "dark", "light"]),
+        "Sidebar" => text(&["hide", "auto"]),
+        "Thinking" => text(&["hide", "show"]),
+        "Grouping" => text(&["none", "auto"]),
+        "Layout" => text(&["auto", "split", "unified"]),
+        "Wrapping" => text(&["none", "word"]),
+        "Large pastes" => text(&["compact", "full"]),
+        "Scroll speed" | "Leader timeout" | "Volume" => None,
+        _ => Some(vec![json!(false), json!(true)]),
+    }
+}
+
+fn range(title: &str) -> (f64, f64, f64) {
+    match title {
+        "Scroll speed" => (0.25, 0.25, 10.0),
+        "Leader timeout" => (250.0, 250.0, 10_000.0),
+        _ => (0.1, 0.0, 1.0),
+    }
+}
+
+fn setting_value(values: &Value, index: usize) -> Value {
+    let (_, _, path, default) = SETTINGS[index];
+    let current = path.iter().try_fold(values, |node, key| node.get(*key));
+    match current {
+        Some(value) if !value.is_null() => value.clone(),
+        _ => serde_json::from_str(default).unwrap_or_else(|_| json!(default)),
+    }
+}
+
+fn display(index: usize, value: &Value) -> String {
+    match (SETTINGS[index].0, value) {
+        ("Scroll speed", value) => format!("{:.2}", value.as_f64().unwrap_or_default()),
+        ("Leader timeout", value) => format!("{value} ms"),
+        ("Volume", value) => format!("{}%", (value.as_f64().unwrap_or_default() * 100.0).round()),
+        (_, Value::Bool(true)) => "on".into(),
+        (_, Value::Bool(false)) => "off".into(),
+        (_, Value::String(text)) => text.clone(),
+        (_, value) => value.to_string(),
+    }
+}
+
+fn saved() -> Value {
+    crate::settings::Settings::path_from(|name| std::env::var_os(name))
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|text| ycoding_jsonc::parse(text.trim_start_matches('\u{feff}')).ok())
+        .and_then(|value| serde_json::from_str(&ycoding_schema::stringify_json(&value)).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn settings_items(values: &Value, query: &str) -> (Vec<Item>, Vec<usize>) {
+    SETTINGS
+        .iter()
+        .enumerate()
+        .filter(|(_, (title, ..))| !query.is_empty() || CANONICAL.contains(title))
+        .map(|(index, (title, category, ..))| {
+            (
+                item(*title)
+                    .category(category)
+                    .footer(display(index, &setting_value(values, index))),
+                index,
+            )
+        })
+        .unzip()
+}
+
+fn change(app: &mut App, values: &mut Value, index: usize, direction: i32) {
+    let (title, _, path, _) = SETTINGS[index];
+    let current = setting_value(values, index);
+    let next = match choices(title) {
+        Some(list) => {
+            let at = list.iter().position(|value| *value == current).unwrap_or(0) as i32;
+            list[(at + direction).rem_euclid(list.len() as i32) as usize].clone()
+        }
+        None => {
+            let (step, min, max) = range(title);
+            let value = (current.as_f64().unwrap_or_default() + f64::from(direction) * step)
+                .clamp(min, max);
+            let value = (value * 1000.0).round() / 1000.0;
+            if value.fract() == 0.0 {
+                json!(value as i64)
+            } else {
+                json!(value)
+            }
+        }
+    };
+    if next == current {
+        return;
+    }
+    if let Err(error) = app.settings.update(path, next.clone()) {
+        toast(app, Variant::Error, None, error, 5000);
+        return;
+    }
+    let parent = path[..path.len() - 1].iter().fold(values, |node, key| {
+        if !node[*key].is_object() {
+            node[*key] = json!({});
+        }
+        &mut node[*key]
+    });
+    parent[path[path.len() - 1]] = next;
+    app.rail.hidden = app.settings.sidebar_hidden();
+}
+
+fn status_items(app: &App) -> Vec<Item> {
+    let info = &app.services.info;
+    let awake = app.services.keep_awake.as_ref();
+    let remote = &app.services.remote;
+    let remote_state = remote["state"].as_str().unwrap_or("off");
+    let mcp = &app.mcp;
+    let count = |status: &str| {
+        mcp.iter()
+            .filter(|server| crate::mcp::status(server) == status)
+            .count()
+    };
+    let attention = count("failed") + count("needs_auth") + count("needs_client_registration");
+    let mut items = vec![
+        item("YCoding")
+            .describe(info.version.clone())
+            .footer("Connected")
+            .category("Runtime"),
+        item("Bun").footer(info.bun.clone()).category("Runtime"),
+        Item {
+            description: wire::field(remote, "message").map(str::to_owned),
+            ..item("Remote")
+                .footer(remote_state)
+                .category("Services")
+                .state(match remote_state {
+                    "error" => Some(Glyph::Error),
+                    "on" => Some(Glyph::Connected),
+                    _ => None,
+                })
+        },
+        item("Keep awake")
+            .details(
+                std::iter::once(assertion(awake))
+                    .chain(
+                        awake.and_then(|status| wire::field(status, "message").map(str::to_owned)),
+                    )
+                    .collect(),
+            )
+            .footer(keep_awake_label(awake))
+            .category("Services")
+            .state(match awake.and_then(|status| status["state"].as_str()) {
+                Some("error") => Some(Glyph::Error),
+                Some("on") => Some(Glyph::Connected),
+                _ => None,
+            }),
+        item("Telemetry")
+            .footer(if app.services.telemetry { "on" } else { "off" })
+            .category("Services"),
+        item("MCP servers")
+            .describe(format!("{} configured", mcp.len()))
+            .footer(format!("{} connected", count("connected")))
+            .category("Services")
+            .state(Some(if attention > 0 {
+                Glyph::Error
+            } else if count("pending") > 0 {
+                Glyph::Connecting
+            } else {
+                Glyph::Connected
+            })),
+    ];
+    items.extend(
+        mcp.iter()
+            .filter(|server| {
+                matches!(
+                    crate::mcp::status(server),
+                    "failed" | "needs_auth" | "needs_client_registration"
+                )
+            })
+            .map(|server| Item {
+                description: wire::field(server, "transport").map(str::to_owned),
+                keywords: "mcp".into(),
+                ..item(crate::mcp::name(server))
+                    .footer(crate::mcp::presentation(crate::mcp::status(server)).0)
+                    .category("Services")
+                    .state((crate::mcp::status(server) != "needs_auth").then_some(Glyph::Error))
+            }),
+    );
+    items.extend(app.services.diagnostics.iter().map(|diagnostic| {
+        item(wire::field(diagnostic, "path").unwrap_or_default())
+            .details(
+                wire::field(diagnostic, "jsonPath")
+                    .into_iter()
+                    .chain(wire::field(diagnostic, "message"))
+                    .map(str::to_owned)
+                    .collect(),
+            )
+            .footer(format!(
+                "{}{}",
+                wire::field(diagnostic, "reason").unwrap_or_default(),
+                if diagnostic["failClosed"] == true {
+                    " · fails closed"
+                } else {
+                    ""
+                }
+            ))
+            .category("Configuration")
+            .state(Some(Glyph::Error))
+    }));
+    items.push(
+        item("Plugins")
+            .describe("0 loaded")
+            .footer("Healthy")
+            .category("Services")
+            .state(Some(Glyph::Connected)),
+    );
+    items.push(
+        item("Durable store")
+            .footer("Healthy")
+            .category("Session")
+            .state(Some(Glyph::Connected)),
+    );
+    items
+}
+
+fn debug_entries(app: &App, date: &str) -> Vec<(&'static str, String)> {
+    let info = &app.services.info;
+    let model = &app.transcript.info["model"];
+    vec![
+        ("Version", format!("{} ({})", info.version, info.channel)),
+        ("Date", date.to_owned()),
+        ("OS", info.os.clone()),
+        ("Terminal", info.terminal.clone()),
+        ("Session ID", app.id.clone().unwrap_or_else(|| "n/a".into())),
+        (
+            "Model",
+            match (
+                wire::field(model, "providerID"),
+                wire::field(model, "id").or_else(|| wire::field(model, "modelID")),
+            ) {
+                (Some(provider), Some(id)) => format!("{provider}/{id}"),
+                _ => "n/a".into(),
+            },
+        ),
+    ]
+}
+
+fn debug_items(app: &App, date: &str, copied: bool) -> Vec<Item> {
+    let mut items = ["Renderer stats", "Event log", "Heap snapshot", "Console"]
+        .into_iter()
+        .map(|title| item(title).category("Panels"))
+        .collect::<Vec<_>>();
+    items.extend(
+        debug_entries(app, date)
+            .into_iter()
+            .map(|(label, value)| item(label).describe(value).category("Information")),
+    );
+    items.push(
+        item(if copied {
+            "Copied debug info"
+        } else {
+            "Copy debug info"
+        })
+        .category("Information"),
+    );
+    items
+}
+
+fn dots_action(dots: &Dots) -> &'static str {
+    if dots
+        .status
+        .as_ref()
+        .is_some_and(|status| status["access"]["enabled"] == true)
+    {
+        "Disconnect"
+    } else {
+        "Connect"
+    }
+}
+
+fn can_toggle(dots: &Dots, online: bool) -> bool {
+    online
+        && dots.ready
+        && !dots.pending
+        && dots.status.as_ref().is_some_and(|status| {
+            status["access"]["enabled"] == true || status["configuration"]["ready"] == true
+        })
+}
+
+fn computer(dots: &Dots, state: &str, online: bool) -> bool {
+    online
+        && !dots.pending
+        && dots.failure.is_none()
+        && dots.status.as_ref().is_some_and(|status| {
+            status["access"]["enabled"] == true && status["computer"]["state"] == state
+        })
+}
+
+fn dots_items(dots: &Dots, online: bool) -> (Vec<Item>, Vec<&'static str>) {
+    let status = dots.status.as_ref();
+    let unreported = |value: Option<&str>| value.unwrap_or("Unreported").to_owned();
+    let enabled = status.is_some_and(|status| status["access"]["enabled"] == true);
+    let computer_value = status
+        .filter(|_| enabled)
+        .map(|status| &status["computer"])
+        .filter(|computer| computer.is_object());
+    let mut details = vec![
+        "All existing and future eligible Sessions on this backend.".to_owned(),
+        "Disconnect does not interrupt admitted work.".to_owned(),
+        format!(
+            "Access: {}",
+            match status {
+                Some(_) if enabled => "On",
+                Some(_) => "Off",
+                None => "Unreported",
+            }
+        ),
+        format!(
+            "Configuration: {}",
+            match status {
+                Some(status) if status["configuration"]["ready"] == true => "Ready",
+                Some(_) => "Not ready",
+                None => "Unreported",
+            }
+        ),
+        format!(
+            "Profile: {}",
+            unreported(status.and_then(|status| wire::field(&status["configuration"], "profile")))
+        ),
+        format!(
+            "Computer: {}",
+            unreported(status.and_then(|status| wire::field(&status["connection"], "hostname")))
+        ),
+    ];
+    if let Some(name) = status.and_then(|status| wire::field(&status["connection"], "name")) {
+        details.push(format!("Name: {name}"));
+    }
+    if let Some(computer) = computer_value {
+        if let Some(name) = wire::field(computer, "name") {
+            details.push(format!("Executor name: {name}"));
+        }
+        details.push(format!(
+            "Executor: {}",
+            match computer["state"].as_str() {
+                Some("attached") => "Attached",
+                Some("detached") => "Not attached",
+                Some("unavailable") => "Unavailable",
+                _ => "Removed",
+            }
+        ));
+        if let Some(readiness) = computer["readiness"].as_str() {
+            details.push(format!(
+                "Cloud readiness: {}",
+                match readiness {
+                    "connected" => "Connected",
+                    "offline" => "Offline",
+                    _ => "Unknown",
+                }
+            ));
+        }
+        if let Some(usable) = computer["usableForTasks"].as_bool() {
+            details.push(format!(
+                "Usable for Dot threads: {}",
+                if usable { "Yes" } else { "No" }
+            ));
+        }
+        if let Some(environment) = computer["dotEnvironment"].as_object() {
+            let mut parts = vec![
+                environment
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ];
+            parts.extend(
+                environment
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|item| {
+                        format!(
+                            "{} {}",
+                            item["type"].as_str().unwrap_or_default(),
+                            item["status"].as_str().unwrap_or_default()
+                        )
+                    }),
+            );
+            details.push(format!("Dot environment: {}", parts.join(" · ")));
+        }
+        if let Some(message) = wire::field(computer, "message") {
+            details.push(message.to_owned());
+        }
+    }
+    let reported = status.and_then(|status| wire::field(&status["connection"], "state"));
+    details.push(format!(
+        "Connection: {}{}",
+        reported.map_or_else(
+            || "Unreported".to_owned(),
+            |state| {
+                let mut chars = state.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect())
+                    .unwrap_or_default()
+            }
+        ),
+        if status.is_some() && !dots.ready && !dots.pending {
+            " (last reported)"
+        } else {
+            ""
+        }
+    ));
+    if !online {
+        details.push("Backend disconnected. Reconnect to refresh status.".into());
+    }
+    for key in ["configuration", "connection"] {
+        if let Some(message) = status.and_then(|status| wire::field(&status[key], "message")) {
+            details.push(message.to_owned());
+        }
+    }
+    if let Some(failure) = &dots.attach_failure {
+        details.push(format!("Could not use this computer: {failure}"));
+    }
+    if let Some(failure) = &dots.detach_failure {
+        details.push(format!("Could not detach this computer: {failure}"));
+    }
+    if let Some(failure) = &dots.failure {
+        details.push(format!("Status unavailable: {failure}"));
+        details.push("Press r to refresh.".into());
+    }
+    let main = Item {
+        description: if dots.pending {
+            Some("Updating access…".into())
+        } else if !dots.ready {
+            Some("Waiting for current status".into())
+        } else {
+            None
+        },
+        ..item(if status.is_some() {
+            dots_action(dots)
+        } else {
+            "Dots access unavailable"
+        })
+        .details(details)
+    };
+    let mut items = vec![main];
+    let mut values = vec!["access"];
+    if computer(dots, "detached", online) {
+        items.push(item("Use this computer for Dot threads").describe("Asks to confirm first"));
+        values.push("attach");
+    }
+    if computer(dots, "attached", online) {
+        items.push(item("Detach this computer from Dot threads").describe("Asks to confirm first"));
+        values.push("detach");
+    }
+    (items, values)
+}
+
+fn confirm_items(confirm: Confirm) -> Vec<Item> {
+    match confirm {
+        Confirm::Attach => vec![
+            item("Use this computer").details(vec![
+                "Other computers stay connected. Choose which computer runs a Dot thread in ChatGPT."
+                    .into(),
+            ]),
+            item("Cancel"),
+        ],
+        Confirm::Detach => vec![
+            item("Detach this computer").details(vec![
+                "This computer will stop running Dot threads. Other computers stay connected."
+                    .into(),
+            ]),
+            item("Cancel"),
+        ],
+    }
+}
+
+fn confirm_title(confirm: Confirm) -> &'static str {
+    match confirm {
+        Confirm::Attach => "Use this computer for Dot threads?",
+        Confirm::Detach => "Detach this computer from Dot threads?",
+    }
+}
+
+fn dots_footer(dots: &Dots, online: bool) -> String {
+    format!(
+        "{}r refresh · esc close",
+        if can_toggle(dots, online) {
+            format!("enter {} · ", dots_action(dots).to_lowercase())
+        } else {
+            String::new()
+        }
+    )
+}
+
+pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    let Modal::Service(mut dialog) = std::mem::take(&mut app.modal) else {
+        return Next::None;
+    };
+    let (keep, next) = handle(app, &mut dialog, key, size);
+    if keep && matches!(app.modal, Modal::None) {
+        app.modal = Modal::Service(dialog);
+    }
+    next
+}
+
+fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) -> (bool, Next) {
+    match dialog {
+        Dialog::Status(list) => {
+            let items = status_items(app);
+            let spec = spec("Status", &items);
+            match list.key(key, &spec, size) {
+                Outcome::Close => (false, Next::None),
+                Outcome::Submit(index)
+                    if items[index].title == "MCP servers" || items[index].keywords == "mcp" =>
+                {
+                    (false, Next::Mcp)
+                }
+                _ => (true, Next::None),
+            }
+        }
+        Dialog::Debug { list, date, copied } => {
+            let items = debug_items(app, date, *copied);
+            match list.key(key, &spec("Debug", &items), size) {
+                Outcome::Close => (false, Next::None),
+                Outcome::Submit(index) if index < 4 => (false, Next::None),
+                Outcome::Submit(index) if index == items.len() - 1 => {
+                    let text = debug_entries(app, date)
+                        .into_iter()
+                        .map(|(label, value)| format!("{label}: {value}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    *copied = true;
+                    toast(
+                        app,
+                        Variant::Info,
+                        None,
+                        "Debug info copied to clipboard",
+                        5000,
+                    );
+                    (true, Next::Copy(text))
+                }
+                _ => (true, Next::None),
+            }
+        }
+        Dialog::Settings { list, values } => {
+            let (items, indices) = settings_items(values, &list.filter.text);
+            let footer = crate::listing::keyed("←/→", "change");
+            let spec = Spec {
+                footer,
+                ..spec("Settings", &items)
+            };
+            let focused = list.focused(&spec, size).map(|at| indices[at]);
+            match key {
+                Key::Left | Key::Right => {
+                    if let Some(index) = focused {
+                        change(app, values, index, if key == Key::Left { -1 } else { 1 });
+                    }
+                    return (true, Next::None);
+                }
+                _ => {}
+            }
+            match list.key(key, &spec, size) {
+                Outcome::Close => (false, Next::None),
+                Outcome::Submit(at) => {
+                    change(app, values, indices[at], 1);
+                    (true, Next::None)
+                }
+                Outcome::None => (true, Next::None),
+            }
+        }
+        Dialog::Dots(dots) => dots_key(app.online, dots, key, size),
+        Dialog::Pair(pair) => pair_key(&app.services.info, pair, key, size),
+        Dialog::Connect(connect) => crate::connect::key(app, connect, key, size),
+    }
+}
+
+fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
+    Spec {
+        title,
+        items,
+        filter: true,
+        locked: false,
+        footer: Vec::new(),
+    }
+}
+
+fn dots_key(online: bool, dots: &mut Dots, key: Key, size: (usize, usize)) -> (bool, Next) {
+    if let Some((confirm, list)) = &mut dots.confirm {
+        let confirm = *confirm;
+        let items = confirm_items(confirm);
+        let spec = Spec {
+            filter: false,
+            ..spec(confirm_title(confirm), &items)
+        };
+        return match list.key(key, &spec, size) {
+            Outcome::Close => (false, Next::None),
+            Outcome::Submit(0) => {
+                dots.confirm = None;
+                let target = dots.target.take();
+                if !computer(
+                    dots,
+                    if confirm == Confirm::Attach {
+                        "detached"
+                    } else {
+                        "attached"
+                    },
+                    online,
+                ) {
+                    return (true, Next::None);
+                }
+                dots.pending = true;
+                dots.ready = false;
+                match confirm {
+                    Confirm::Attach => dots.attach_failure = None,
+                    Confirm::Detach => dots.detach_failure = None,
+                }
+                (
+                    true,
+                    Next::Requests(vec![match confirm {
+                        Confirm::Attach => Request::DotsAttach(target),
+                        Confirm::Detach => Request::DotsDetach(target),
+                    }]),
+                )
+            }
+            Outcome::Submit(_) => {
+                dots.confirm = None;
+                (true, Next::None)
+            }
+            Outcome::None => (true, Next::None),
+        };
+    }
+    let (items, values) = dots_items(dots, online);
+    let locked = !can_toggle(dots, online)
+        && !computer(dots, "detached", online)
+        && !computer(dots, "attached", online);
+    if key == Key::Char('r') {
+        if dots.pending || !online {
+            return (true, Next::None);
+        }
+        return (true, Next::Requests(vec![Request::DotsGet]));
+    }
+    let spec = Spec {
+        filter: false,
+        locked,
+        ..spec("Dots connection", &items)
+    };
+    match dots.list.key(key, &spec, size) {
+        Outcome::Close => (false, Next::None),
+        Outcome::Submit(at) => match values[at] {
+            "attach" | "detach" => {
+                let confirm = if values[at] == "attach" {
+                    Confirm::Attach
+                } else {
+                    Confirm::Detach
+                };
+                match confirm {
+                    Confirm::Attach => dots.attach_failure = None,
+                    Confirm::Detach => dots.detach_failure = None,
+                }
+                dots.target = dots
+                    .status
+                    .as_ref()
+                    .map(|status| status["computer"]["target"].clone())
+                    .filter(|target| !target.is_null());
+                dots.confirm = Some((confirm, List::default()));
+                (true, Next::None)
+            }
+            _ => {
+                if !can_toggle(dots, online) {
+                    return (true, Next::None);
+                }
+                let Some(status) = &dots.status else {
+                    return (true, Next::None);
+                };
+                let enabled = status["access"]["enabled"] != true;
+                let revision = status["access"]["revision"].as_u64().unwrap_or_default();
+                dots.pending = true;
+                dots.ready = false;
+                (
+                    true,
+                    Next::Requests(vec![Request::DotsSet(enabled, revision)]),
+                )
+            }
+        },
+        Outcome::None => (true, Next::None),
+    }
+}
+
+pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
+    match dialog {
+        Dialog::Status(list) => {
+            let items = status_items(app);
+            crate::listing::panel(&spec("Status", &items), list, size)
+        }
+        Dialog::Debug { list, date, copied } => {
+            let items = debug_items(app, date, *copied);
+            crate::listing::panel(&spec("Debug", &items), list, size)
+        }
+        Dialog::Settings { list, values } => {
+            let (items, _) = settings_items(values, &list.filter.text);
+            let spec = Spec {
+                footer: crate::listing::keyed("←/→", "change"),
+                ..spec("Settings", &items)
+            };
+            crate::listing::panel(&spec, list, size)
+        }
+        Dialog::Dots(dots) => {
+            if let Some((confirm, list)) = &dots.confirm {
+                let items = confirm_items(*confirm);
+                let spec = Spec {
+                    filter: false,
+                    footer: crate::listing::hint("enter choose · esc close"),
+                    ..spec(confirm_title(*confirm), &items)
+                };
+                return crate::listing::panel(&spec, list, size);
+            }
+            let (items, _) = dots_items(dots, app.online);
+            let locked = !can_toggle(dots, app.online)
+                && !computer(dots, "detached", app.online)
+                && !computer(dots, "attached", app.online);
+            let spec = Spec {
+                filter: false,
+                locked,
+                footer: crate::listing::hint(&dots_footer(dots, app.online)),
+                ..spec("Dots connection", &items)
+            };
+            crate::listing::panel(&spec, &dots.list, size)
+        }
+        Dialog::Pair(pair) => pair_panel(&app.services.info, pair, size).0,
+        Dialog::Connect(connect) => crate::connect::panel(connect, size),
+    }
+}
+
+pub(crate) fn clickable(app: &App) -> bool {
+    matches!(&app.modal, Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Pair(_)))
+}
+
+fn pair_key(info: &Info, pair: &mut Pair, key: Key, size: (usize, usize)) -> (bool, Next) {
+    let (panel, password, overflow) = pair_panel(info, pair, size);
+    let close = panel.x + panel.width.saturating_sub(5)..panel.x + panel.width.saturating_sub(2);
+    match (key, pair) {
+        (Key::Escape, _) => (false, Next::None),
+        (Key::Click { col, row }, _) if row == panel.y + 1 && close.contains(&col) => {
+            (false, Next::None)
+        }
+        (Key::Click { col, row }, Pair::Loaded { revealed, .. }) => {
+            if password.is_some_and(|(rows, columns)| rows.contains(&row) && columns.contains(&col))
+            {
+                *revealed = !*revealed;
+            }
+            (true, Next::None)
+        }
+        (Key::Up, Pair::Loaded { scroll, .. }) => {
+            *scroll = (*scroll).min(overflow).saturating_sub(1);
+            (true, Next::None)
+        }
+        (Key::Down, Pair::Loaded { scroll, .. }) => {
+            *scroll = (*scroll + 1).min(overflow);
+            (true, Next::None)
+        }
+        _ => (true, Next::None),
+    }
+}
+
+type Target = Option<(Range<usize>, Range<usize>)>;
+
+fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target, usize) {
+    let (x, _, width, _) = dialog::palette_geometry(size);
+    let blank = || row(width, Vec::new());
+    let subdued = style(SUBDUED, PANEL, false);
+    let text = style(TEXT, PANEL, false);
+    let mut lines = vec![
+        blank(),
+        row(
+            width,
+            vec![
+                (2, "Pair".into(), style(TEXT, PANEL, true)),
+                (width.saturating_sub(5), "esc".into(), subdued),
+            ],
+        ),
+        blank(),
+    ];
+    let mut password = None;
+    let mut overflow = 0;
+    match pair {
+        Pair::Loading => lines.push(row(
+            width,
+            vec![(2, "Loading server information…".into(), subdued)],
+        )),
+        Pair::Failed(message) => {
+            lines.push(row(
+                width,
+                vec![(
+                    2,
+                    "Could not load server information".into(),
+                    style(ERROR, PANEL, true),
+                )],
+            ));
+            lines.extend(
+                crate::rail::words(message, width.saturating_sub(4))
+                    .into_iter()
+                    .map(|line| row(width, vec![(2, line, subdued)])),
+            );
+            lines.push(row(
+                width,
+                vec![(2, "Close and reopen Pair to try again.".into(), subdued)],
+            ));
+        }
+        Pair::Loaded {
+            urls,
+            revealed,
+            scroll,
+        } => {
+            let horizontal = size.0 >= 96;
+            let column = if horizontal {
+                29
+            } else {
+                width.saturating_sub(4)
+            };
+            let wrap = |value: &str, ink: ContentStyle| {
+                crate::rail::words(value, column)
+                    .into_iter()
+                    .map(move |line| (line, ink))
+            };
+            let mut left = vec![("URLs".to_owned(), subdued)];
+            left.extend(urls.iter().flat_map(|url| wrap(url, text)));
+            left.extend([(String::new(), text), ("Username".into(), subdued)]);
+            left.extend(wrap(&info.username, text));
+            left.extend([(String::new(), text), ("Password".into(), subdued)]);
+            let start = left.len();
+            left.extend(wrap(
+                if *revealed {
+                    &info.password
+                } else {
+                    "************"
+                },
+                subdued,
+            ));
+            let end = left.len();
+            let local = urls.iter().any(|url| {
+                url::Url::parse(url).ok().is_some_and(|url| {
+                    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+                })
+            });
+            if local {
+                left.push((String::new(), text));
+                left.extend(wrap(REMOTE_HINT, subdued));
+            }
+            let code = qr(&format!(
+                "{{\"urls\":{},\"username\":{},\"password\":{}}}",
+                json!(urls),
+                json!(info.username),
+                json!(info.password)
+            ));
+            let side = code.first().map_or(0, |line| line.chars().count());
+            let content = if horizontal {
+                let at = width.saturating_sub(2 + side);
+                (0..left.len().max(code.len()))
+                    .map(|index| {
+                        let cells = left
+                            .get(index)
+                            .map(|(value, ink)| (2, value.clone(), *ink))
+                            .into_iter()
+                            .chain(code.get(index).map(|value| (at, value.clone(), text)))
+                            .collect();
+                        row(width, cells)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let at = 2 + column.saturating_sub(side) / 2;
+                left.iter()
+                    .map(|(value, ink)| row(width, vec![(2, value.clone(), *ink)]))
+                    .chain([blank(), blank()])
+                    .chain(
+                        code.iter()
+                            .map(|value| row(width, vec![(at, value.clone(), text)])),
+                    )
+                    .collect()
+            };
+            let window = if size.1 >= 36 {
+                content.len()
+            } else {
+                size.1.saturating_sub(size.1 / 4 + 6).max(8)
+            };
+            overflow = content.len().saturating_sub(window);
+            let scroll = (*scroll).min(overflow);
+            let top = lines.len();
+            password = Some((
+                top + start.saturating_sub(scroll)
+                    ..top + end.min(scroll + window).saturating_sub(scroll),
+                x + 2..x + 2 + column,
+            ));
+            lines.extend(
+                content
+                    .into_iter()
+                    .skip(scroll)
+                    .chain(std::iter::repeat_with(blank))
+                    .take(window),
+            );
+        }
+    }
+    lines.push(blank());
+    lines.truncate(size.1);
+    let y = size.1.saturating_sub(lines.len()).div_ceil(2);
+    let password = password.map(|(rows, columns)| (rows.start + y..rows.end + y, columns));
+    (
+        Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor: None,
+        },
+        password,
+        overflow,
+    )
+}
+
+fn qr(text: &str) -> Vec<String> {
+    let Some(code) = encode_qr(text) else {
+        return Vec::new();
+    };
+    let size = code.size() + 2;
+    let dark = |x: i32, y: i32| y >= size || code.get_module(x - 1, y - 1);
+    (0..size)
+        .step_by(2)
+        .map(|y| {
+            (0..size)
+                .map(|x| match (dark(x, y), dark(x, y + 1)) {
+                    (false, false) => '█',
+                    (false, true) => '▀',
+                    (true, false) => '▄',
+                    (true, true) => ' ',
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn encode_qr(text: &str) -> Option<QrCode> {
+    QrCode::encode_segments_advanced(
+        &QrSegment::make_segments(text),
+        QrCodeEcc::Low,
+        Version::MIN,
+        Version::MAX,
+        None,
+        false,
+    )
+    .ok()
+}
+
+pub(crate) async fn perform(client: &Client, location: &Location, request: Request) -> Response {
+    let machine = |operation: &'static str, input: Value| async move {
+        call(client, operation, Scope::Machine, input, DOTS_TIMEOUT).await
+    };
+    let data = |result: Result<Value, String>| {
+        result.map(|mut value| {
+            if value["data"].is_null() {
+                value
+            } else {
+                value["data"].take()
+            }
+        })
+    };
+    match request {
+        Request::KeepAwakeGet => {
+            Response::KeepAwake(None, data(machine("keepAwake.get", json!({})).await))
+        }
+        Request::KeepAwakeSet(enabled) => Response::KeepAwake(
+            Some(enabled),
+            data(machine("keepAwake.set", json!({"payload":{"enabled":enabled}})).await),
+        ),
+        Request::Remote => Response::Remote(data(machine("remote.get", json!({})).await)),
+        Request::Telemetry => {
+            Response::Telemetry(machine("telemetry.consent.get", json!({})).await)
+        }
+        Request::Diagnostics => Response::Diagnostics(data(
+            call(
+                client,
+                "config.diagnostics",
+                Scope::Location(location.clone()),
+                json!({"query":{}}),
+                DOTS_TIMEOUT,
+            )
+            .await,
+        )),
+        Request::DotsGet => Response::Dots(None, None, data(machine("dots.get", json!({})).await)),
+        Request::DotsSet(enabled, revision) => {
+            let changed = data(
+                machine(
+                    "dots.set",
+                    json!({"payload":{"enabled":enabled,"expectedRevision":revision}}),
+                )
+                .await,
+            );
+            let current = data(machine("dots.get", json!({})).await);
+            Response::Dots(None, Some(changed), current)
+        }
+        Request::DotsAttach(target) => {
+            let mut payload = json!({"replaceOthers":false});
+            if let Some(target) = target {
+                payload["expectedTarget"] = target;
+            }
+            let changed = data(
+                call(
+                    client,
+                    "dots.attach",
+                    Scope::Machine,
+                    json!({"payload":payload}),
+                    ATTACH_TIMEOUT,
+                )
+                .await,
+            );
+            let current = data(machine("dots.get", json!({})).await);
+            Response::Dots(Some(Confirm::Attach), Some(changed), current)
+        }
+        Request::DotsDetach(target) => {
+            let mut payload = json!({});
+            if let Some(target) = target {
+                payload["expectedTarget"] = target;
+            }
+            let changed = data(
+                call(
+                    client,
+                    "dots.detach",
+                    Scope::Machine,
+                    json!({"payload":payload}),
+                    ATTACH_TIMEOUT,
+                )
+                .await,
+            );
+            let current = data(machine("dots.get", json!({})).await);
+            Response::Dots(Some(Confirm::Detach), Some(changed), current)
+        }
+        Request::Server => Response::Server(machine("server.get", json!({})).await),
+        Request::Connect(request) => {
+            Response::Connect(crate::connect::perform(client, location, request).await)
+        }
+    }
+}
+
+pub(crate) async fn call(
+    client: &Client,
+    operation: &'static str,
+    scope: Scope,
+    request: Value,
+    limit: Duration,
+) -> Result<Value, String> {
+    let result = timeout(limit, client.call(operation, scope, wire::encode(request)))
+        .await
+        .map_err(|_| format!("{operation} timed out"))?
+        .map_err(crate::actions::failure)?;
+    wire::decode(result).map_err(|error| error.to_string())
+}
+
+pub(crate) fn settle(app: &mut App, response: Response) {
+    match response {
+        Response::KeepAwake(None, result) => {
+            app.services.keep_awake =
+                Some(result.unwrap_or_else(|message| json!({"state":"error","message":message})));
+        }
+        Response::KeepAwake(Some(enabled), result) => settled_awake(app, enabled, result),
+        Response::Remote(result) => {
+            app.services.remote =
+                result.unwrap_or_else(|message| json!({"state":"error","message":message}));
+        }
+        Response::Telemetry(result) => {
+            app.services.telemetry = result.ok().is_some_and(|value| {
+                value["consent"]["enabled"] == true || value["data"]["consent"]["enabled"] == true
+            });
+        }
+        Response::Diagnostics(result) => {
+            if let Ok(Value::Array(list)) = result {
+                app.services.diagnostics = list;
+            }
+        }
+        Response::Dots(confirm, changed, current) => {
+            let online = app.online;
+            let Modal::Service(dialog) = &mut app.modal else {
+                return;
+            };
+            let Dialog::Dots(dots) = dialog.as_mut() else {
+                return;
+            };
+            let mut failed = None;
+            if let Some(Err(message)) = &changed {
+                match confirm {
+                    Some(Confirm::Attach) => dots.attach_failure = Some(message.clone()),
+                    Some(Confirm::Detach) => dots.detach_failure = Some(message.clone()),
+                    None => dots.failure = Some(message.clone()),
+                }
+                failed = Some(message.clone());
+            }
+            if let Some(Ok(next)) = changed {
+                accept(dots, next);
+            }
+            match current {
+                Ok(next) if online => accept(dots, next),
+                Ok(_) => {}
+                Err(message) => {
+                    dots.ready = false;
+                    if failed.is_none() {
+                        dots.failure = Some(message);
+                    }
+                }
+            }
+            dots.pending = false;
+            if let Some(message) = failed {
+                toast(app, Variant::Error, None, message, 5000);
+            }
+        }
+        Response::Server(result) => {
+            let Modal::Service(dialog) = &mut app.modal else {
+                return;
+            };
+            if let Dialog::Pair(pair) = dialog.as_mut() {
+                *pair = match result {
+                    Ok(value) => Pair::Loaded {
+                        urls: value["urls"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        revealed: false,
+                        scroll: 0,
+                    },
+                    Err(message) => Pair::Failed(message),
+                };
+            }
+        }
+        Response::Connect(response) => crate::connect::settle(app, response),
+    }
+}
+
+fn accept(dots: &mut Dots, next: Value) {
+    let revision = |status: &Value| status["access"]["revision"].as_u64().unwrap_or_default();
+    if dots
+        .status
+        .as_ref()
+        .is_some_and(|current| revision(&next) < revision(current))
+    {
+        dots.failure = Some("Dots access changed. Refresh to read the current state.".into());
+        dots.ready = false;
+        return;
+    }
+    dots.failure = None;
+    dots.ready = true;
+    dots.status = Some(next);
+}
+
+fn iso(ms: u64) -> String {
+    let (year, month, day, hour, minute, second, milli) = crate::usage::civil(ms as f64);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+}
+
+pub(crate) fn palette_status(app: &App) -> String {
+    format!("● {}", keep_awake_label(app.services.keep_awake.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        App, Command, Dialog, Info, Key, Location, Modal, Next, Request, Response, Value, dialog,
+        encode_qr, json, key, open, palette_status, panel, settle,
+    };
+    use crate::{
+        launch::Selection,
+        testing::{compare, encode, fixture},
+        view,
+    };
+
+    const SIZE: (usize, usize) = (110, 50);
+
+    fn app() -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/palette-keyboard".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_palette_keyboard".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.info = json!({
+            "id": "ses_palette_keyboard",
+            "title": "Palette keyboard",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test-model"},
+            "cost": 0,
+        });
+        app.models = vec![json!({"providerID": "test", "id": "test-model", "name": "Test Model"})];
+        app.agents =
+            vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
+        app.branch = Some("main".into());
+        app.autonomy = json!({
+            "mode": "normal",
+            "permissions": "manual",
+            "guardrails": "manual",
+            "answers": "manual",
+            "effective": {"permissions": "manual", "guardrails": "manual", "answers": "manual", "inherited": {}, "deferred": false},
+        });
+        app.services.keep_awake = Some(json!({"state": "off"}));
+        app.services.info = Info {
+            version: "local".into(),
+            channel: "local".into(),
+            bun: "1.4.4".into(),
+            os: "Linux 6.18.44-fc-v880 (x64)".into(),
+            terminal: "linux".into(),
+            username: "ycoding".into(),
+            password: String::new(),
+        };
+        app
+    }
+
+    fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {
+        for key in keys {
+            app.press(key.clone(), size);
+        }
+    }
+
+    fn render(app: &App, size: (usize, usize)) -> String {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        crate::actions::overlay(app, &mut frame, size);
+        if let Modal::Service(dialog) = &app.modal {
+            dialog::overlay(&mut frame, panel(app, dialog, size));
+        }
+        encode(&frame, (0, 0, size.0, size.1))
+    }
+
+    fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
+        let name = format!("services-{name}-{}x{}", size.0, size.1);
+        compare(
+            &name,
+            &fixture(&format!("{name}.panel")),
+            &render(app, size),
+        )
+    }
+
+    fn open_in(mut app: App, command: Command, size: (usize, usize)) -> App {
+        let name = crate::palette::slash_entries(&app)
+            .into_iter()
+            .find(|(entry, ..)| *entry == command)
+            .map(|(_, _, names)| names[0])
+            .unwrap();
+        for ch in format!("/{name}").chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size);
+        if let Modal::Service(dialog) = &mut app.modal {
+            match dialog.as_mut() {
+                Dialog::Settings { values, .. } => *values = json!({}),
+                Dialog::Debug { date, .. } => *date = "2026-01-02T03:04:05.678Z".into(),
+                _ => {}
+            }
+        }
+        app
+    }
+
+    fn opened(command: Command, size: (usize, usize)) -> App {
+        open_in(app(), command, size)
+    }
+
+    fn dots(status: Value) -> Response {
+        Response::Dots(None, None, Ok(status))
+    }
+
+    fn unready() -> Value {
+        json!({"access": {"enabled": false, "revision": 0}, "configuration": {"ready": false}, "connection": {"state": "unavailable"}})
+    }
+
+    fn ready() -> Value {
+        json!({"access": {"enabled": true, "revision": 2}, "configuration": {"ready": true, "profile": "work"}, "connection": {"state": "connected", "hostname": "devbox"}, "computer": {"state": "detached", "name": "devbox", "readiness": "connected", "usableForTasks": false}})
+    }
+
+    fn integrations() -> Response {
+        Response::Connect(crate::connect::Response::Loaded(Ok((
+            vec![
+                json!({"id": "openai", "name": "OpenAI", "methods": [{"type": "oauth", "id": "chatgpt", "label": "ChatGPT Plus/Pro"}, {"type": "key"}], "connections": []}),
+                json!({"id": "anthropic", "name": "Anthropic", "methods": [{"type": "key"}], "connections": [{"type": "credential", "id": "cred_1", "label": "default", "active": true, "kind": "key", "status": "connected"}]}),
+                json!({"id": "openrouter", "name": "OpenRouter", "methods": [{"type": "key"}], "connections": []}),
+            ],
+            vec!["openai".into(), "anthropic".into(), "openrouter".into()],
+        ))))
+    }
+
+    fn connect(keys: &[Key]) -> App {
+        let mut app = opened(Command::Connect, SIZE);
+        settle(&mut app, integrations());
+        self::keys(&mut app, keys, SIZE);
+        app
+    }
+
+    #[test]
+    fn service_dialogs_match_the_bun_oracle() {
+        let mut failures = Vec::new();
+        for size in [(110, 50), (80, 24)] {
+            failures.extend(check("status", &opened(Command::Status, size), size));
+            failures.extend(check("settings", &opened(Command::Settings, size), size));
+            let mut app = opened(Command::Dots, size);
+            settle(&mut app, dots(unready()));
+            failures.extend(check("dots", &app, size));
+            let mut app = opened(Command::Connect, size);
+            settle(&mut app, integrations());
+            failures.extend(check("connect", &app, size));
+        }
+        let mut app = opened(Command::Status, SIZE);
+        keys(&mut app, &[Key::Down, Key::Down], SIZE);
+        failures.extend(check("status-down", &app, SIZE));
+        let mut attention = app_with_mcp();
+        attention = open_in(attention, Command::Status, SIZE);
+        failures.extend(check("status-attention", &attention, SIZE));
+        failures.extend(check("debug", &opened(Command::Debug, SIZE), SIZE));
+        let mut app = opened(Command::Settings, SIZE);
+        keys(&mut app, &[Key::Down, Key::Down, Key::Down], SIZE);
+        failures.extend(check("settings-down", &app, SIZE));
+        let mut app = opened(Command::Settings, SIZE);
+        keys(
+            &mut app,
+            &"scroll".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        failures.extend(check("settings-filter", &app, SIZE));
+        let mut app = opened(Command::Dots, SIZE);
+        settle(&mut app, dots(ready()));
+        failures.extend(check("dots-ready", &app, SIZE));
+        keys(&mut app, &[Key::Down, Key::Enter], SIZE);
+        failures.extend(check("dots-attach", &app, SIZE));
+        failures.extend(check("connect-methods", &connect(&[Key::Enter]), SIZE));
+        failures.extend(check(
+            "connect-manage",
+            &connect(&[Key::Down, Key::Enter]),
+            SIZE,
+        ));
+        failures.extend(check(
+            "connect-profile",
+            &connect(&[Key::Down, Key::Down, Key::Enter]),
+            SIZE,
+        ));
+        let mut sequence = vec![Key::Down, Key::Down, Key::Enter, Key::Enter];
+        sequence.extend("sk-abc".chars().map(Key::Char));
+        failures.extend(check("connect-key", &connect(&sequence), SIZE));
+        let mut app = opened(Command::Pair, SIZE);
+        failures.extend(check("pair-loading", &app, SIZE));
+        settle(&mut app, Response::Server(Err("UnexpectedStatus".into())));
+        failures.extend(check("pair-failed", &app, SIZE));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn paired(size: (usize, usize)) -> App {
+        let mut app = opened(Command::Pair, size);
+        settle(
+            &mut app,
+            Response::Server(Ok(
+                json!({"urls": ["http://192.168.1.20:4096", "http://127.0.0.1:4096"]}),
+            )),
+        );
+        app
+    }
+
+    fn locate(app: &App, text: &str, size: (usize, usize)) -> Key {
+        render(app, size)
+            .lines()
+            .filter_map(|line| line.strip_prefix('|'))
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find(text).map(|at| Key::Click {
+                    col: line[..at].chars().count(),
+                    row,
+                })
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn pair_qr_code_matches_the_bun_oracle() {
+        let mut failures = Vec::new();
+        for size in [(110, 50), (80, 24), (80, 60)] {
+            failures.extend(check("pair", &paired(size), size));
+        }
+        let mut app = paired((80, 24));
+        keys(&mut app, &vec![Key::Down; 5], (80, 24));
+        failures.extend(check("pair-scrolled", &app, (80, 24)));
+        keys(&mut app, &vec![Key::Down; 30], (80, 24));
+        app.press(Key::Click { col: 4, row: 10 }, (80, 24));
+        assert!(render(&app, (80, 24)).contains("▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"));
+        let mut app = paired(SIZE);
+        let click = locate(&app, "************", SIZE);
+        app.press(click, SIZE);
+        failures.extend(check("pair-revealed", &app, SIZE));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn pair_password_reveals_on_click_and_esc_closes() {
+        let mut app = paired(SIZE);
+        app.services.info.password = "hunter2".into();
+        let click = locate(&app, "************", SIZE);
+        app.press(click.clone(), SIZE);
+        assert!(render(&app, SIZE).contains("hunter2"));
+        app.press(click, SIZE);
+        assert!(!render(&app, SIZE).contains("hunter2"));
+        app.press(Key::Click { col: 20, row: 2 }, SIZE);
+        assert!(matches!(app.modal, Modal::Service(_)));
+        let close = locate(&app, "esc", SIZE);
+        app.press(close, SIZE);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn pair_qr_matrix_matches_uqr() {
+        for line in crate::testing::fixture("pair-qr-uqr.tsv").lines() {
+            let cells = line.split('\t').collect::<Vec<_>>();
+            let input = serde_json::from_str::<String>(cells[0]).unwrap();
+            let code = encode_qr(&input).unwrap();
+            let size = code.size() + 2;
+            let matrix = (0..size)
+                .map(|y| {
+                    (0..size)
+                        .map(|x| {
+                            if code.get_module(x - 1, y - 1) {
+                                '1'
+                            } else {
+                                '0'
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            assert_eq!(
+                (
+                    code.version().value().to_string(),
+                    code.mask().value().to_string(),
+                    matrix
+                ),
+                (cells[1].into(), cells[2].into(), cells[3].to_owned()),
+                "{input}"
+            );
+        }
+    }
+
+    fn app_with_mcp() -> App {
+        let mut app = app();
+        app.mcp = vec![
+            json!({"name": "browser", "status": {"status": "connected"}}),
+            json!({"name": "linear", "status": {"status": "failed", "error": "spawn npx ENOENT"}}),
+            json!({"name": "github", "status": {"status": "needs_auth"}}),
+        ];
+        app
+    }
+
+    #[test]
+    fn keep_awake_toggles_and_reports_like_the_bun_oracle() {
+        let mut failures = Vec::new();
+        let mut app = app();
+        assert_eq!(
+            crate::palette::slash(&app, "keep-awake"),
+            Some(Command::KeepAwake)
+        );
+        let Next::Requests(requests) = open(&mut app, Command::KeepAwake) else {
+            panic!("keep-awake did not request a change");
+        };
+        assert!(matches!(requests[..], [Request::KeepAwakeSet(true)]));
+        settle(
+            &mut app,
+            Response::KeepAwake(
+                Some(true),
+                Ok(
+                    json!({"state": "on", "manual": true, "lid": "off", "display": "off", "activity": "on", "system": "off"}),
+                ),
+            ),
+        );
+        failures.extend(check("keep-awake-on", &app, SIZE));
+        assert_eq!(palette_status(&app), "● on · idle + lid off");
+        let mut app = self::app();
+        app.services.keep_awake =
+            Some(json!({"state": "unsupported", "message": "Not supported on Linux."}));
+        assert!(matches!(open(&mut app, Command::KeepAwake), Next::None));
+        failures.extend(check("keep-awake-unsupported", &app, SIZE));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn dots_toggle_waits_for_readiness_and_sends_the_revision() {
+        let mut app = opened(Command::Dots, SIZE);
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        settle(&mut app, dots(ready()));
+        assert!(matches!(
+            &key(&mut app, Key::Enter, SIZE),
+            Next::Requests(requests) if matches!(requests[..], [Request::DotsSet(false, 2)])
+        ));
+        assert!(matches!(key(&mut app, Key::Char('r'), SIZE), Next::None));
+        settle(
+            &mut app,
+            Response::Dots(None, Some(Err("Revision conflict".into())), Ok(ready())),
+        );
+        assert_eq!(
+            app.actions
+                .toast
+                .as_ref()
+                .map(|toast| toast.message.as_str()),
+            Some("Revision conflict")
+        );
+        assert!(matches!(
+            &key(&mut app, Key::Char('r'), SIZE),
+            Next::Requests(requests) if matches!(requests[..], [Request::DotsGet])
+        ));
+        key(&mut app, Key::Escape, SIZE);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn settings_cycle_values_and_status_opens_mcp() {
+        let mut app = opened(Command::Settings, SIZE);
+        keys(&mut app, &[Key::Down, Key::Right], SIZE);
+        let Modal::Service(dialog) = &app.modal else {
+            panic!("settings closed");
+        };
+        let Dialog::Settings { values, .. } = dialog.as_ref() else {
+            panic!("settings replaced");
+        };
+        assert_eq!(values["theme"]["mode"], "dark");
+        let mut app = opened(Command::Status, SIZE);
+        keys(&mut app, &vec![Key::Down; 5], SIZE);
+        app.press(Key::Enter, SIZE);
+        assert!(matches!(app.modal, Modal::Mcp(_)));
+    }
+
+    #[test]
+    fn connect_key_submits_the_profile_and_reports_failures() {
+        let mut app = connect(&[Key::Down, Key::Down, Key::Enter, Key::Enter]);
+        keys(
+            &mut app,
+            &"sk-abc".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+            panic!("no connect request");
+        };
+        assert!(matches!(
+            &requests[..],
+            [Request::Connect(crate::connect::Request::Key { integration, key, label: Some(label), credential: None, .. })]
+                if integration == "openrouter" && key == "sk-abc" && label == "default"
+        ));
+        settle(
+            &mut app,
+            Response::Connect(crate::connect::Response::Key(
+                "OpenRouter".into(),
+                Err("Invalid key".into()),
+            )),
+        );
+        assert!(matches!(app.modal, Modal::Service(_)));
+        settle(
+            &mut app,
+            Response::Connect(crate::connect::Response::Key("OpenRouter".into(), Ok(()))),
+        );
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(
+            app.actions
+                .toast
+                .as_ref()
+                .map(|toast| toast.message.as_str()),
+            Some("Connected OpenRouter")
+        );
+    }
+
+    #[test]
+    fn service_palette_rows_and_slash_names_follow_the_bun_catalog() {
+        let bun = fixture("palette-catalog-session.tsv")
+            .lines()
+            .map(|line| {
+                let cells = line.split('\t').collect::<Vec<_>>();
+                (
+                    cells[0].to_owned(),
+                    cells[1].to_owned(),
+                    cells[2].to_owned(),
+                    cells[3].to_owned(),
+                    cells[4].to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let app = app();
+        let (options, promoted, _) = crate::palette::options(&app, 110);
+        assert!(
+            promoted
+                .iter()
+                .any(|&index| options[index].title == "Open settings")
+        );
+        let view = dialog::View::new(&options, "", &[]);
+        let titles = [
+            "Connect integration",
+            "Open settings",
+            "View status",
+            "Pair device",
+            "View debug info",
+            "Open documentation",
+            "Dots connection",
+            "Keep machine awake",
+        ];
+        let rows = view
+            .order
+            .iter()
+            .map(|&index| &options[index])
+            .filter(|option| titles.contains(&option.title.as_str()))
+            .map(|option| {
+                (
+                    option.category.clone(),
+                    option.title.clone(),
+                    option.description.clone().unwrap_or_default(),
+                    option.footer.clone(),
+                    option.keywords.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let expected = bun
+            .iter()
+            .filter(|row| titles.contains(&row.1.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+        let catalog = fixture("slash-catalog.tsv");
+        for name in [
+            "connect",
+            "settings",
+            "status",
+            "pair",
+            "debug",
+            "dots",
+            "keep-awake",
+            "docs",
+        ] {
+            let description = catalog
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("/{name}\t")))
+                .unwrap();
+            let entry = crate::palette::slash_entries(&app)
+                .into_iter()
+                .find(|(_, _, names)| names[0] == name)
+                .unwrap();
+            assert_eq!(entry.1, description, "/{name}");
+        }
+    }
+
+    #[test]
+    fn status_leader_opens_the_status_dialog() {
+        let mut app = app();
+        keys(&mut app, &[Key::Ctrl('x'), Key::Char('s')], SIZE);
+        assert!(matches!(
+            &app.modal,
+            Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Status(_))
+        ));
+    }
+}

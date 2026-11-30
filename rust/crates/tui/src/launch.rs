@@ -1,6 +1,9 @@
 use std::{ffi::OsString, io};
 
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = match option_env!("YCODING_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 pub(crate) const USAGE: &str = "\
 Usage: ycoding-tui [--server <url> | --standalone] [-c | -s <session>] [--workspace <id>] [directory]
 
@@ -142,7 +145,7 @@ mod unix {
     pub(crate) enum Target {
         Explicit(Endpoint),
         Managed(Managed),
-        Private(Private),
+        Private(Box<Private>),
     }
 
     pub(crate) struct Managed {
@@ -260,7 +263,7 @@ mod unix {
                     let Some(private) = Private::start(&Bundle::resolve()?, shutdown).await? else {
                         return Ok(None);
                     };
-                    Self::Private(private)
+                    Self::Private(Box::new(private))
                 }
             };
             Ok(Some((target, location, options.selection)))

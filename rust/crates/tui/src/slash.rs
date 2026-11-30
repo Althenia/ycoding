@@ -1,0 +1,297 @@
+use crate::{
+    chrome::{LABEL, SUBDUED, SUCCESS, TEXT},
+    dialog::style,
+    palette::Command,
+    terminal::{Ink, Line},
+};
+use crossterm::style::{Color, ContentStyle};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+const BORDER: Color = rgb(59, 66, 77);
+const OFFSET: Color = rgb(29, 33, 40);
+const SELECTED: Color = rgb(121, 184, 255);
+const SELECTED_TEXT: Color = rgb(15, 17, 21);
+const FOOTER: &str = "↑↓ move Enter accept Tab complete Esc close";
+
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub name: String,
+    pub description: String,
+    pub aliases: Vec<String>,
+    pub command: Option<Command>,
+}
+
+pub(crate) fn catalog(entries: Vec<(Command, &str, &[&str])>) -> Vec<Entry> {
+    let mut result = entries
+        .into_iter()
+        .map(|(command, title, names)| Entry {
+            name: names[0].into(),
+            description: title.into(),
+            aliases: names[1..].iter().map(|alias| (*alias).to_owned()).collect(),
+            command: Some(command),
+        })
+        .collect::<Vec<_>>();
+    result.sort_by(|left, right| left.name.cmp(&right.name));
+    result
+}
+
+pub(crate) fn search(text: &str, cursor: usize) -> &str {
+    text.get(1..cursor.max(1)).unwrap_or_default()
+}
+
+pub(crate) fn matches(entries: &[Entry], search: &str) -> Vec<usize> {
+    if search.is_empty() {
+        return (0..entries.len()).collect();
+    }
+    let displays = entries
+        .iter()
+        .map(|entry| format!("/{}", entry.name))
+        .collect::<Vec<_>>();
+    let aliases = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .aliases
+                .iter()
+                .map(|alias| format!("/{alias}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>();
+    let items = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            vec![
+                displays[index].as_str(),
+                entry.description.as_str(),
+                aliases[index].as_str(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let prefix = format!("/{search}");
+    let boosted = displays
+        .iter()
+        .map(|display| display.starts_with(&prefix))
+        .collect::<Vec<_>>();
+    crate::fuzzy::rank(search, &items, |index, _, combined| {
+        if boosted[index] {
+            combined * 2.0
+        } else {
+            combined
+        }
+    })
+}
+
+pub(crate) fn window(count: usize, selected: usize, rows: usize) -> usize {
+    if rows == 0 || count == 0 {
+        return 0;
+    }
+    let index = selected.min(count - 1);
+    (index + 1)
+        .saturating_sub(rows)
+        .min(count.saturating_sub(rows))
+}
+
+pub(crate) fn rows(count: usize, anchor: usize) -> usize {
+    10.min(count.max(1)).min(anchor.saturating_sub(5).max(1))
+}
+
+pub(crate) struct Popup {
+    pub top: usize,
+    pub lines: Vec<Line>,
+}
+
+struct Row {
+    cells: Vec<(ContentStyle, String)>,
+}
+
+impl Row {
+    fn new(width: usize, fill: Color) -> Self {
+        let mut cells = vec![(style(TEXT, OFFSET, false), " ".to_owned()); width];
+        for cell in cells.iter_mut().take(width.saturating_sub(1)).skip(1) {
+            cell.0 = style(TEXT, fill, false);
+        }
+        for index in [0, width.saturating_sub(1)] {
+            if let Some(cell) = cells.get_mut(index) {
+                *cell = (style(BORDER, OFFSET, false), "┃".into());
+            }
+        }
+        Self { cells }
+    }
+
+    fn put(&mut self, mut col: usize, text: &str, fg: Color, bold: bool, end: usize) {
+        for part in text.graphemes(true) {
+            let width = part.width();
+            if width == 0 {
+                continue;
+            }
+            if col + width > end {
+                break;
+            }
+            let bg = self.cells[col].0.background_color.unwrap_or(OFFSET);
+            let cell = style(fg, bg, bold);
+            self.cells[col] = (cell, part.to_owned());
+            for index in 1..width {
+                self.cells[col + index] = (cell, String::new());
+            }
+            col += width;
+        }
+    }
+
+    fn line(self) -> Line {
+        let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+        for (cell, text) in self.cells {
+            match spans.last_mut() {
+                Some((last, value)) if *last == cell => value.push_str(&text),
+                _ => spans.push((cell, text)),
+            }
+        }
+        let mut line = Line::new(
+            spans
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<String>(),
+            Ink::Normal,
+        );
+        line.spans = spans;
+        line
+    }
+}
+
+pub(crate) fn popup(
+    entries: &[Entry],
+    shown: &[usize],
+    selected: usize,
+    search: &str,
+    width: usize,
+    anchor: usize,
+) -> Popup {
+    let height = rows(shown.len(), anchor);
+    let top = anchor.saturating_sub(height + 5);
+    let end = width.saturating_sub(3);
+    let mut lines = Vec::new();
+    let mut header = Row::new(width, OFFSET);
+    header.put(4, "/ COMMANDS", LABEL, false, end);
+    let count = format!("{} of {}", shown.len(), entries.len());
+    header.put(end.saturating_sub(count.width()), &count, LABEL, false, end);
+    lines.push(header.line());
+    lines.push(separator(width));
+    if shown.is_empty() {
+        let mut row = Row::new(width, OFFSET);
+        row.put(
+            2,
+            "No matching commands",
+            SUBDUED,
+            false,
+            width.saturating_sub(1),
+        );
+        lines.push(row.line());
+    }
+    let pad = entries
+        .iter()
+        .map(|entry| entry.name.width() + 1)
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let column = (((width.saturating_sub(2)) as f64 * 244.0 / 992.0).round() as usize)
+        .saturating_sub(5)
+        .max(1);
+    let start = window(shown.len(), selected, height);
+    let prefix = format!("/{}", search.to_lowercase());
+    for (offset, index) in shown.iter().skip(start).take(height).enumerate() {
+        let entry = &entries[*index];
+        let active = start + offset == selected;
+        let mut row = Row::new(width, if active { SELECTED } else { OFFSET });
+        let display = format!("{:<pad$}", format!("/{}", entry.name));
+        let matched = if display.to_lowercase().starts_with(&prefix) {
+            prefix.chars().count()
+        } else {
+            0
+        };
+        let base = if active { SELECTED_TEXT } else { TEXT };
+        let accent = if active { SELECTED_TEXT } else { SUCCESS };
+        let limit = (4 + column).min(end);
+        let head = display.chars().take(matched).collect::<String>();
+        let tail = display.chars().skip(matched).collect::<String>();
+        row.put(4, &head, accent, true, limit);
+        row.put(4 + head.width(), &tail, base, false, limit);
+        let description = format!(" {}", entry.description.trim_start());
+        let fg = if active { SELECTED_TEXT } else { SUBDUED };
+        row.put(4 + column, &description, fg, false, end);
+        lines.push(row.line());
+    }
+    lines.push(separator(width));
+    let mut footer = Row::new(width, OFFSET);
+    footer.put(4, FOOTER, SUBDUED, false, end);
+    lines.push(footer.line());
+    Popup { top, lines }
+}
+
+fn separator(width: usize) -> Line {
+    let mut row = Row::new(width, OFFSET);
+    row.put(
+        1,
+        &"─".repeat(width.saturating_sub(2)),
+        BORDER,
+        false,
+        width.saturating_sub(1),
+    );
+    row.line()
+}
+
+pub(crate) fn splice(base: &Line, width: usize, popup: Line, cols: usize) -> Line {
+    let mut spans = popup.spans;
+    for (cell, text) in crate::terminal::cells(base, width).into_iter().skip(cols) {
+        match spans.last_mut() {
+            Some((last, value)) if *last == cell => value.push_str(&text),
+            _ => spans.push((cell, text)),
+        }
+    }
+    let mut line = Line::new(
+        spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>(),
+        base.ink,
+    );
+    line.spans = spans;
+    line
+}
+
+pub(crate) fn hidden_text(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let first = parts.next();
+    let second = parts.next();
+    first.is_some()
+        && second.is_some()
+        && parts.next().is_none()
+        && text.starts_with(|ch: char| !ch.is_whitespace())
+        && text.contains(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_keeps_the_selection_resident() {
+        assert_eq!(window(42, 0, 10), 0);
+        assert_eq!(window(42, 12, 10), 3);
+        assert_eq!(window(42, 41, 10), 32);
+        assert_eq!(window(3, 2, 10), 0);
+    }
+
+    #[test]
+    fn two_token_commands_close_the_menu() {
+        assert!(hidden_text("/cd src"));
+        assert!(hidden_text("/cd src "));
+        assert!(!hidden_text("/mo "));
+        assert!(!hidden_text("/cd src more"));
+    }
+}

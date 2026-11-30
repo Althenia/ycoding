@@ -189,7 +189,7 @@ async fn recovery_review_targets_listed_item_and_owning_session() {
             Ok(match operation(&request).diagnostic_name.as_str() {
                 "session.review.list" => success(
                     request,
-                    json!({"data":[{"itemID":"rev_recovery","kind":"recovery","reason":"restart","origin":{"requestID":"req_recovery"},"payload":{"type":"recovery","tools":[]},"sessionID":"ses_child","rootSessionID":"ses_selected","sessionTitle":"Child","created":1}]}),
+                    json!({"data":[{"itemID":"rvw_recovery","kind":"recovery","reason":"restart","origin":{"requestID":"req_recovery"},"payload":{"type":"recovery","tools":[{"messageID":"msg_interrupted","callID":"call_edit","name":"edit"}]},"sessionID":"ses_child","rootSessionID":"ses_selected","sessionTitle":"Child","created":1}]}),
                 ),
                 "session.review.decide" => success(request, json!({"data":{}})),
                 operation => panic!("unexpected {operation}"),
@@ -201,7 +201,7 @@ async fn recovery_review_targets_listed_item_and_owning_session() {
     workspace
         .answer(PendingAnswer {
             owner_session_id: "ses_child".into(),
-            request_id: "rev_recovery".into(),
+            request_id: "rvw_recovery".into(),
             decision: Decision::Review(ReviewDecision::ContinueRecovery),
             ..permission(1)
         })
@@ -218,7 +218,7 @@ async fn recovery_review_targets_listed_item_and_owning_session() {
     let request = request_data(&calls[1]);
     assert_eq!(
         get(get(&request, "params"), "itemID"),
-        &json_domain(json!("rev_recovery"))
+        &json_domain(json!("rvw_recovery"))
     );
     assert_eq!(
         get(get(get(&request, "payload"), "decision"), "choice"),

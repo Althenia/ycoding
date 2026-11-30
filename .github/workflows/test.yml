@@ -26,6 +26,8 @@ jobs:
       desktop: ${{ steps.select.outputs.desktop }}
       web: ${{ steps.select.outputs.web }}
       native: ${{ steps.select.outputs.native }}
+      clients: ${{ steps.select.outputs.clients }}
+      appkit: ${{ steps.select.outputs.appkit }}
     steps:
       - name: Checkout comparison history
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -108,11 +110,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
 
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
@@ -223,12 +220,6 @@ jobs:
         if: needs.build-inputs.outputs.native != 'false'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Setup Node
-        if: needs.build-inputs.outputs.native != 'false'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-
       - name: Setup Bun
         if: needs.build-inputs.outputs.native != 'false'
         uses: ./.github/actions/setup-bun
@@ -326,6 +317,113 @@ jobs:
         if: needs.build-inputs.outputs.native != 'false'
         timeout-minutes: 5
         run: bun packages/cli/script/runtime.ts verify-embedded dist/tui/tui-windows-x64/bin/ycoding.exe "$RUNNER_TEMP/windows-runtime/receipt.json"
+
+  native-clients:
+    name: native client verification (linux)
+    needs: build-inputs
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Report native client skip
+        if: needs.build-inputs.outputs.clients == 'false'
+        run: echo "Native client inputs are unchanged."
+
+      - name: Checkout repository
+        if: needs.build-inputs.outputs.clients != 'false'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        id: rust
+        if: needs.build-inputs.outputs.clients != 'false'
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-profile: clients
+
+      - name: Check native client formatting
+        if: needs.build-inputs.outputs.clients != 'false'
+        run: cargo fmt --manifest-path rust/Cargo.toml --check -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop
+
+      # Desktop's AppKit callers are macOS-only, so Linux reports their helpers as dead code;
+      # its warnings stay visible here without failing the job.
+      - name: Lint native clients
+        if: needs.build-inputs.outputs.clients != 'false'
+        run: |
+          cargo clippy --locked --manifest-path rust/Cargo.toml -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --all-targets
+
+      - name: Setup Bun
+        if: needs.build-inputs.outputs.clients != 'false'
+        uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile
+
+      - name: Capture Bun TUI oracle fixtures
+        if: needs.build-inputs.outputs.clients != 'false'
+        timeout-minutes: 30
+        run: ./script/tui-oracle-fixtures.sh
+
+      # The client's WebTransport carrier tests bind a loopback listener and stay local.
+      - name: Test native clients
+        if: needs.build-inputs.outputs.clients != 'false'
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
+          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
+
+      - name: Save Rust dependencies
+        if: always() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success'
+        uses: ./.github/actions/setup-rust/save
+        with:
+          cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
+          cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
+
+  native-desktop-macos:
+    name: native Desktop verification (macos)
+    needs: build-inputs
+    if: ${{ !cancelled() }}
+    # The Apple Silicon release runner; AppKit code compiles only here.
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Report native Desktop skip
+        if: needs.build-inputs.outputs.appkit == 'false'
+        run: echo "Native Desktop inputs are unchanged."
+
+      - name: Checkout repository
+        if: needs.build-inputs.outputs.appkit != 'false'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        id: rust
+        if: needs.build-inputs.outputs.appkit != 'false'
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-profile: clients
+
+      - name: Test native Desktop
+        if: needs.build-inputs.outputs.appkit != 'false'
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop
+
+      - name: Save Rust dependencies
+        if: always() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success'
+        uses: ./.github/actions/setup-rust/save
+        with:
+          cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
+          cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
 
   portability:
     # Temporarily disabled until the Rust release; remove this job-level if to restore.

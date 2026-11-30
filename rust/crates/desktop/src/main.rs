@@ -34,12 +34,13 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("Open YCoding Desktop from its installed application bundle.")?;
     let preferences = preference_path(env::home_dir().as_deref())
         .ok_or("Could not locate the home directory for Desktop preferences.")?;
+    let layout = preferences.with_file_name("layout.json");
     let application = DesktopApplication::new(
         app_root.to_path_buf(),
         preferences,
         Arc::new(NativeClientFactory::new()),
     )?;
-    appkit::run(Box::new(application))?;
+    appkit::run(Box::new(application), layout)?;
     Ok(())
 }
 
@@ -56,9 +57,15 @@ fn bundle_root(executable: &Path) -> Option<&Path> {
 
 #[cfg(target_os = "macos")]
 fn preference_path(home: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(feature = "local-bundle")]
+    let directory = "app.ycoding.desktop.local";
+    #[cfg(not(feature = "local-bundle"))]
+    let directory = "app.ycoding.desktop";
     Some(
         home.filter(|path| path.is_absolute())?
-            .join("Library/Application Support/app.ycoding.desktop/backend-preferences.json"),
+            .join("Library/Application Support")
+            .join(directory)
+            .join("backend-preferences.json"),
     )
 }
 
@@ -87,9 +94,11 @@ mod tests {
     fn startup_keeps_preferences_under_an_absolute_home() {
         assert_eq!(
             preference_path(Some(Path::new("/Users/synthetic"))).as_deref(),
-            Some(Path::new(
+            Some(Path::new(if cfg!(feature = "local-bundle") {
+                "/Users/synthetic/Library/Application Support/app.ycoding.desktop.local/backend-preferences.json"
+            } else {
                 "/Users/synthetic/Library/Application Support/app.ycoding.desktop/backend-preferences.json"
-            ))
+            }))
         );
         assert_eq!(preference_path(Some(Path::new("relative"))), None);
         assert_eq!(preference_path(None), None);

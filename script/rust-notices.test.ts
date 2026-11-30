@@ -97,7 +97,7 @@ async function build(specs: Spec[], patch: (data: Data) => void = () => {}, opti
     repository: null,
   }
   const data: Data = {
-    package: "ycoding-runtime",
+    binaries: [{ package: "ycoding-runtime", artifacts: [...triples] }],
     targets: triples.map((triple) => ({ artifact: triple, triple })),
     nested: [],
     supplements: [],
@@ -124,6 +124,7 @@ async function build(specs: Spec[], patch: (data: Data) => void = () => {}, opti
       sqlite: { crate: "libsqlite3-sys", version: "2.0.0", file: "sqlite3/sqlite3.c" },
     },
     embedded: [],
+    vendored: { directory: "queries", licenses: [] },
     models: { component: "model catalog", url: "https://example.test/models", file: "texts/models.txt", sha256: "" },
     embeddingModel: { component: "embedding model", url: "https://example.test/embedding", file: "texts/embedding.txt", sha256: "" },
   }
@@ -133,12 +134,13 @@ async function build(specs: Spec[], patch: (data: Data) => void = () => {}, opti
   const embedding = "embedding model license\n"
   await writeFile(path.join(dataDirectory, "texts/embedding.txt"), embedding)
   data.embeddingModel.sha256 = createHash("sha256").update(embedding).digest("hex")
+  await mkdir(path.join(base, "queries"), { recursive: true })
   patch(data)
   const shipped = (triple: string) =>
     ["libduckdb-sys 1.0.0", "libsqlite3-sys 2.0.0", ...specs.filter((spec) => spec.targets === undefined || spec.targets.includes(triple)).map((spec) => `${spec.name} ${spec.version ?? "1.0.0"}`)]
   const trees = Object.fromEntries(
     triples.map((triple) => [
-      triple,
+      `ycoding-runtime ${triple}`,
       ["0ycoding-runtime v0.1.0 (/ws)", ...shipped(triple).map((entry) => `1${entry.replace(" ", " v")}`)].join("\n") + "\n",
     ]),
   )
@@ -171,7 +173,7 @@ describe("closure", () => {
   })
 
   test("asks cargo for locked offline normal edges of the runtime per target without deduplication", () => {
-    const args = treeArguments({ package: "ycoding-runtime" } as Data, "x86_64-unknown-linux-gnu")
+    const args = treeArguments("ycoding-runtime", "x86_64-unknown-linux-gnu")
     expect(args).toEqual(expect.arrayContaining(["--offline", "--locked", "-p", "ycoding-runtime", "--no-dedupe"]))
     expect(args.join(" ")).toContain("-e normal")
     expect(args.join(" ")).toContain("--target x86_64-unknown-linux-gnu")
@@ -201,17 +203,51 @@ describe("closure", () => {
 
   test("fails closed for unknown packages, foreign sources, outside path dependencies, and missing trees", async () => {
     const unknown = await build([{ name: "a", files: { LICENSE: mit("A") } }])
-    const tree = unknown.input.trees[triples[0]]
+    const tree = unknown.input.trees[`ycoding-runtime ${triples[0]}`]
     if (tree === undefined) throw new Error("fixture has no tree")
-    unknown.input.trees[triples[0]] = `${tree}1ghost v9.9.9\n`
+    unknown.input.trees[`ycoding-runtime ${triples[0]}`] = `${tree}1ghost v9.9.9\n`
     expect(() => shippedPackages(unknown.input)).toThrow(/ghost 9\.9\.9/)
     const git = await build([{ name: "a", source: "git+https://example.test/a#abc", files: { LICENSE: mit("A") } }])
     expect(() => shippedPackages(git.input)).toThrow(/unsupported source/)
     const path_ = await build([{ name: "a", source: null, files: { LICENSE: mit("A") } }])
     expect(() => shippedPackages(path_.input)).toThrow(/outside the workspace/)
     const missing = await build([])
-    delete missing.input.trees[triples[1]]
-    expect(() => shippedPackages(missing.input)).toThrow(/missing cargo tree/)
+    delete missing.input.trees[`ycoding-runtime ${triples[1]}`]
+    expect(() => shippedPackages(missing.input)).toThrow(/missing cargo tree output for ycoding-runtime on x86_64-pc-windows-msvc/)
+  })
+
+  test("unions the closures of every shipped binary on its own artifacts and names them", async () => {
+    const { input, current } = await build([{ name: "everywhere", files: { LICENSE: mit("A") } }])
+    input.data.binaries.push({ package: "ycoding-tui", artifacts: [triples[1]] })
+    input.packages.push({ ...input.packages[0]!, id: "tui", name: "ycoding-tui" })
+    input.workspaceMembers.push("tui")
+    input.packages.push({
+      id: "tui-only 1.0.0",
+      name: "tui-only",
+      version: "1.0.0",
+      source: "registry+https://github.com/rust-lang/crates.io-index",
+      license: "MIT",
+      manifest_path: path.join(input.root, "registry", "everywhere-1.0.0", "Cargo.toml"),
+      authors: [],
+      repository: null,
+    })
+    expect(() => shippedPackages(input)).toThrow(/missing cargo tree output for ycoding-tui on x86_64-pc-windows-msvc/)
+    input.trees[`ycoding-tui ${triples[1]}`] = "0ycoding-tui v0.1.0 (/ws)\n1tui-only v1.0.0\n1everywhere v1.0.0\n"
+    expect(shippedPackages(input).map((item) => item.name)).toContain("tui-only")
+    const notice = await buildNotice(current, input)
+    expect(notice).toContain("Closure: 4 crates from the union of `cargo tree -p <package> -e normal` for:")
+    expect(notice).toContain(`  ycoding-runtime: ${triples.map((triple) => `${triple} (${triple})`).join(", ")}\n  ycoding-tui: ${triples[1]} (${triples[1]})\n`)
+    input.data.binaries.push({ package: "ycoding-desktop", artifacts: ["solaris"] })
+    await expect(buildNotice(current, input)).rejects.toThrow(/ycoding-desktop names unknown artifact solaris/)
+  })
+
+  test("rejects an empty binary list, a binary without artifacts, and a duplicate binary", async () => {
+    const none = await build([], (data) => (data.binaries = []))
+    await expect(buildNotice(none.current, none.input)).rejects.toThrow(/names no shipped binaries/)
+    const empty = await build([], (data) => data.binaries.push({ package: "ycoding-tui", artifacts: [] }))
+    await expect(buildNotice(empty.current, empty.input)).rejects.toThrow(/binary ycoding-tui names no artifacts/)
+    const twice = await build([], (data) => data.binaries.push({ package: "ycoding-runtime", artifacts: [triples[0]] }))
+    await expect(buildNotice(twice.current, twice.input)).rejects.toThrow(/duplicate binary for ycoding-runtime/)
   })
 })
 
@@ -406,11 +442,11 @@ describe("bundled native and embedded code", () => {
   test("omits SQLite only when it is absent from the shipped closure", async () => {
     const { input, current } = await build([])
     delete input.data.native.sqlite
-    for (const triple of Object.keys(input.trees)) input.trees[triple] = input.trees[triple]!.replace(/^1libsqlite3-sys v2\.0\.0\n/m, "")
+    for (const key of Object.keys(input.trees)) input.trees[key] = input.trees[key]!.replace(/^1libsqlite3-sys v2\.0\.0\n/m, "")
     const notice = await buildNotice(current, input)
     expect(notice).toContain("DuckDB third_party/fmt/LICENSE")
     expect(notice).not.toContain("SQLite (bundled by")
-    input.trees[triples[0]] += "1libsqlite3-sys v2.0.0\n"
+    input.trees[`ycoding-runtime ${triples[0]}`] += "1libsqlite3-sys v2.0.0\n"
     await expect(buildNotice(current, input)).rejects.toThrow(/SQLite native evidence/)
   })
 
@@ -513,6 +549,59 @@ describe("bundled native and embedded code", () => {
   test("rejects model catalog evidence whose digest differs", async () => {
     const { input, current } = await build([], (data) => (data.models.sha256 = "1".repeat(64)))
     await expect(buildNotice(current, input)).rejects.toThrow(/digest/)
+  })
+})
+
+describe("vendored queries", () => {
+  const revision = "0123456789abcdef0123456789abcdef01234567"
+  const queryURL = `https://raw.githubusercontent.com/owner/grammar/${revision}/queries/highlights.scm`
+  const setup = async (url = queryURL) => {
+    const fixture = await build([])
+    const text = mit("Grammar Authors")
+    await writeFile(path.join(fixture.input.dataDirectory, "texts/grammar.txt"), text)
+    await writeFile(path.join(fixture.base, "queries/grammar.scm"), `; Query from: ${url}\n(identifier) @variable\n`)
+    fixture.input.data.vendored.licenses.push({
+      license: "MIT",
+      source: "https://github.com/owner/grammar",
+      revision,
+      path: "LICENSE",
+      url: `https://raw.githubusercontent.com/owner/grammar/${revision}/LICENSE`,
+      file: "texts/grammar.txt",
+      sha256: createHash("sha256").update(text).digest("hex"),
+      files: [{ file: "grammar.scm", url }],
+    })
+    return fixture
+  }
+
+  test("reproduces the pinned license of each vendored query with its source", async () => {
+    const { input, current } = await setup()
+    const notice = await buildNotice(current, input)
+    expect(notice).toContain("  queries/grammar.scm (queries/highlights.scm @ https://github.com/owner/grammar 0123456789ab; LICENSE)")
+    expect(notice).toContain(`Source:\n  ${queryURL}\n`)
+    expect(notice).toContain("Copyright (c) Grammar Authors")
+  })
+
+  test("rejects an unlisted query, a stale entry, and a query naming an unpinned source", async () => {
+    const unlisted = await setup()
+    await writeFile(path.join(unlisted.base, "queries/extra.scm"), "(comment) @comment\n")
+    await expect(buildNotice(unlisted.current, unlisted.input)).rejects.toThrow(/unlicensed: extra\.scm; stale: none/)
+    const stale = await setup()
+    await rm(path.join(stale.base, "queries/grammar.scm"))
+    await expect(buildNotice(stale.current, stale.input)).rejects.toThrow(/unlicensed: none; stale: grammar\.scm/)
+    const unpinned = await setup()
+    await writeFile(
+      path.join(unpinned.base, "queries/grammar.scm"),
+      "; Query from: https://raw.githubusercontent.com/owner/grammar/refs/heads/master/queries/highlights.scm\n",
+    )
+    await expect(buildNotice(unpinned.current, unpinned.input)).rejects.toThrow(/grammar\.scm names sources .*refs\/heads\/master/)
+  })
+
+  test("rejects a source at another revision and license text that does not evidence the declared license", async () => {
+    const moved = await setup(queryURL.replace(revision, "f".repeat(40)))
+    await expect(buildNotice(moved.current, moved.input)).rejects.toThrow(/is not pinned to https:\/\/github\.com\/owner\/grammar/)
+    const mislabeled = await setup()
+    mislabeled.input.data.vendored.licenses[0]!.license = "Apache-2.0"
+    await expect(buildNotice(mislabeled.current, mislabeled.input)).rejects.toThrow(/does not evidence Apache-2\.0/)
   })
 })
 
@@ -622,6 +711,17 @@ describe("approved elections, corrections, and source headers", () => {
     expect(notice).not.toContain("int main;")
   })
 
+  test("accepts a source-header notice as the only license text of a crate", async () => {
+    const header = ["/*", " * Copyright (c) Header Author", " * Permission is hereby granted, free of charge, to any person", " * - The above copyright notice and this permission notice shall be included in", " *   all copies.", " */", "fn main() {}"].join("\n")
+    const { input, current } = await build([{ name: "headed", files: { "src/lib.rs": header } }], (data) =>
+      data.headers.push({ crate: "headed", version: "1.0.0", component: "MIT header", file: "src/lib.rs", start: "Copyright (c) Header Author", end: "all copies." }),
+    )
+    const notice = await buildNotice(current, input)
+    expect(notice).toContain("headed 1.0.0 (src/lib.rs header: MIT header)")
+    expect(notice).toContain("Copyright (c) Header Author")
+    expect(notice).not.toContain("fn main")
+  })
+
   test("rejects a source header whose markers are missing or whose crate is not shipped", async () => {
     const missing = await build([{ name: "vendor", files: { LICENSE: mit("Top"), "lmdb/mdb.c": "int main;" } }], (data) => data.headers.push(header))
     await expect(buildNotice(missing.current, missing.input)).rejects.toThrow(/lmdb\/mdb\.c does not contain/)
@@ -698,10 +798,25 @@ describe("repository data", () => {
 
   test("covers the native release targets", async () => {
     const workflow = Bun.YAML.parse(await readFile(path.join(root, ".github/workflows/release.yml"), "utf8")) as {
-      jobs: { build: { strategy: { matrix: { include: { target: string }[] } } } }
+      jobs: Record<string, { steps?: { run?: string }[] }>
     }
-    const targets = workflow.jobs.build.strategy.matrix.include
-    expect(data.targets.map((target) => target.artifact).sort()).toEqual(targets.map((target) => target.target).sort())
+    const scripts = Object.values(workflow.jobs).flatMap((job) => (job.steps ?? []).flatMap((step) => step.run ?? []))
+    // The release workflow archives each published target through `release-archive.ts create <target>`
+    // and the Desktop app through `create-desktop`, which packages the Apple Silicon build.
+    const archived = scripts.flatMap((script) => [...script.matchAll(/release-archive\.ts create ([a-z0-9-]+)/g)].map((match) => match[1]!))
+    expect(archived.length).toBeGreaterThan(0)
+    const artifacts = data.targets.map((target) => target.artifact)
+    expect(artifacts).toEqual(expect.arrayContaining(archived))
+    if (scripts.some((script) => script.includes("release-archive.ts create-desktop")))
+      expect(data.binaries.find((binary) => binary.package === "ycoding-desktop")?.artifacts).toContain("darwin-arm64")
+  })
+
+  test("covers the runtime and TUI on every target and the Desktop app on macOS", () => {
+    const artifacts = data.targets.map((target) => target.artifact).sort()
+    expect(data.binaries.map((binary) => binary.package)).toEqual(["ycoding-runtime", "ycoding-tui", "ycoding-desktop"])
+    expect([...data.binaries[0]!.artifacts].sort()).toEqual(artifacts)
+    expect([...data.binaries[1]!.artifacts].sort()).toEqual(artifacts)
+    expect([...data.binaries[2]!.artifacts].sort()).toEqual(artifacts.filter((artifact) => artifact.startsWith("darwin-")))
   })
 
   test("records a matching digest for every committed license text", async () => {
@@ -709,6 +824,7 @@ describe("repository data", () => {
       ...data.supplements,
       ...data.native.duckdb.licenses,
       ...(data.native.onnxruntime?.licenses ?? []),
+      ...data.vendored.licenses,
       data.models,
       data.embeddingModel,
     ]
@@ -740,6 +856,7 @@ describe("repository data", () => {
       "lmdb-master-sys lmdb/libraries/liblmdb/mdb.c",
       "lmdb-master-sys lmdb/libraries/liblmdb/midl.c",
       "lmdb-master-sys lmdb/libraries/liblmdb/midl.h",
+      "qrcodegen src/lib.rs",
     ])
     for (const entry of data.elections.filter((item) => item.crate.startsWith("objc2-"))) {
       const caveats = entry.caveats.join(" ")
@@ -794,6 +911,12 @@ describe("repository NOTICE", () => {
       "lmdb-master-sys 0.2.6 (lmdb/libraries/liblmdb/LICENSE)",
       "SQLite (bundled by libsqlite3-sys 0.38.2; sqlite3/sqlite3.c)",
       "The author disclaims copyright to this source code.",
+      "  ycoding-tui: darwin-arm64 (aarch64-apple-darwin)",
+      "  ycoding-desktop: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin)\n",
+      "tree-sitter 0.25.10 (src/unicode/LICENSE)",
+      "qrcodegen 1.8.0 (src/lib.rs header: QR Code generator library MIT License)",
+      "rust/crates/tui/queries/bash.scm (queries/bash/highlights.scm @ https://github.com/nvim-treesitter/nvim-treesitter cf12346a3414; LICENSE)",
+      "rust/crates/tui/queries/markdown.scm (packages/core/src/lib/tree-sitter/assets/markdown/highlights.scm @ https://github.com/anomalyco/opentui f6673a04ccb6; LICENSE)",
     ])
       expect(notice).toContain(included)
     for (const excluded of ["serde_derive 1", "bindgen 0", "syn 2", "quinn 0", "libz-sys 1.1.29 (src/zlib-ng"])

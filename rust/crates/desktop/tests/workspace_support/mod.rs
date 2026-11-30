@@ -68,7 +68,8 @@ pub fn get<'a>(domain: &'a Domain, key: &str) -> &'a Domain {
 
 pub fn success(request: v5::Request, data: Value) -> v5::Result {
     let op = operation(&request);
-    let payload = domain_json::encode(&op.result_type, &json_domain(data), 1024 * 1024).unwrap();
+    let payload = domain_json::encode(&op.result_type, &json_domain(data), 1024 * 1024)
+        .unwrap_or_else(|e| panic!("{} fixture: {e:?}", op.diagnostic_name));
     v5::Result {
         request_id: request.request_id,
         operation_id: op.operation_id,

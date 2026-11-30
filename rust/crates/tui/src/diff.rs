@@ -1,0 +1,844 @@
+use crate::{
+    dialog::style,
+    highlight::Run,
+    terminal::{self, Frame, Ink, Key, Line},
+};
+use crossterm::style::{Attribute, Color, ContentStyle};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+const TREE: usize = 32;
+const BACKGROUND: Color = rgb(21, 24, 29);
+const TEXT: Color = rgb(242, 244, 247);
+const SUBDUED: Color = rgb(152, 162, 179);
+const BORDER: Color = rgb(59, 66, 77);
+const GUIDE: Color = rgb(76, 79, 84);
+const NUMBER: Color = rgb(93, 102, 115);
+const ADDED: Color = rgb(103, 215, 164);
+const REMOVED: Color = rgb(239, 125, 132);
+const ADDED_SIGN: Color = rgb(184, 219, 135);
+const REMOVED_SIGN: Color = rgb(226, 106, 117);
+const ADDED_ROW: Color = rgb(29, 43, 43);
+const REMOVED_ROW: Color = rgb(43, 34, 40);
+const ADDED_GUTTER: Color = rgb(27, 43, 52);
+const REMOVED_GUTTER: Color = rgb(45, 31, 38);
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+pub(crate) struct File {
+    pub name: String,
+    pub patch: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub status: String,
+}
+
+pub(crate) enum Load {
+    Loading,
+    Failed,
+    Ready(Vec<File>),
+}
+
+pub(crate) struct Diff {
+    pub mode: &'static str,
+    pub load: Load,
+    pub scroll: usize,
+    pub reviewed: BTreeSet<String>,
+}
+
+pub(crate) enum Outcome {
+    None,
+    Close,
+    Reload,
+}
+
+impl Diff {
+    pub(crate) fn new() -> Self {
+        Self {
+            mode: "working",
+            load: Load::Loading,
+            scroll: 0,
+            reviewed: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn loaded(&mut self, result: Result<Value, String>) {
+        self.scroll = 0;
+        self.load = match result {
+            Ok(value) => Load::Ready(
+                value["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|item| File {
+                        name: item["file"].as_str().unwrap_or_default().to_owned(),
+                        patch: item["patch"].as_str().unwrap_or_default().to_owned(),
+                        additions: item["additions"].as_u64().unwrap_or_default(),
+                        deletions: item["deletions"].as_u64().unwrap_or_default(),
+                        status: item["status"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect(),
+            ),
+            Err(_) => Load::Failed,
+        };
+    }
+
+    fn files(&self) -> &[File] {
+        match &self.load {
+            Load::Ready(files) => files,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn key(&mut self, key: &Key, size: (usize, usize)) -> Outcome {
+        let rows = self.rows(size.0).len();
+        let page = size.1.saturating_sub(6).max(1);
+        let max = rows.saturating_sub(page);
+        match key {
+            Key::Escape | Key::Char('q') => return Outcome::Close,
+            Key::Char('d') => {
+                self.mode = if self.mode == "working" {
+                    "branch"
+                } else {
+                    "working"
+                };
+                self.load = Load::Loading;
+                return Outcome::Reload;
+            }
+            Key::Up | Key::Char('k') => self.scroll = self.scroll.saturating_sub(1),
+            Key::Down | Key::Char('j') => self.scroll = (self.scroll + 1).min(max),
+            Key::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            Key::PageDown => self.scroll = (self.scroll + page).min(max),
+            Key::Wheel { up: true, .. } => self.scroll = self.scroll.saturating_sub(3),
+            Key::Wheel { up: false, .. } => self.scroll = (self.scroll + 3).min(max),
+            Key::Home => self.scroll = 0,
+            Key::End => self.scroll = max,
+            Key::Char(symbol @ ('n' | 'p' | ']' | '[')) => {
+                let marks = self
+                    .rows(size.0)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| match symbol {
+                        'n' | 'p' => matches!(row, Row::Header(_)),
+                        _ => matches!(row, Row::Header(_) | Row::Hunk),
+                    })
+                    .map(|(at, _)| at)
+                    .collect::<Vec<_>>();
+                let next = if matches!(symbol, 'n' | ']') {
+                    marks.iter().find(|at| **at > self.scroll).copied()
+                } else {
+                    marks.iter().rev().find(|at| **at < self.scroll).copied()
+                };
+                if let Some(at) = next {
+                    self.scroll = at.min(max);
+                }
+            }
+            Key::Char('m') => {
+                let current = self
+                    .rows(size.0)
+                    .iter()
+                    .take(self.scroll + 1)
+                    .rev()
+                    .find_map(|row| match row {
+                        Row::Header(index) => Some(*index),
+                        _ => None,
+                    });
+                if let Some(name) = current.and_then(|index| self.files().get(index)) {
+                    let name = name.name.clone();
+                    if !self.reviewed.remove(&name) {
+                        self.reviewed.insert(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Outcome::None
+    }
+
+    fn highlight(&self, files: &[File], rows: &[Row], theme: &str) -> Vec<Option<Vec<Run>>> {
+        let mut texts: Vec<Vec<&str>> = vec![Vec::new(); files.len()];
+        let mut owner = None;
+        let places = rows
+            .iter()
+            .map(|row| match row {
+                Row::Header(index) => {
+                    owner = Some(*index);
+                    None
+                }
+                Row::Line(_, _, text) => owner.map(|file| {
+                    texts[file].push(text);
+                    (file, texts[file].len() - 1)
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let styled = files
+            .iter()
+            .zip(texts)
+            .map(|(file, lines)| {
+                if self.reviewed.contains(&file.name) {
+                    return None;
+                }
+                crate::highlight::lines(
+                    crate::highlight::path(&file.name)?,
+                    &lines.join("\n"),
+                    theme,
+                )
+            })
+            .collect::<Vec<_>>();
+        places
+            .into_iter()
+            .map(|place| {
+                let (file, line) = place?;
+                styled[file].as_ref()?.get(line).cloned()
+            })
+            .collect()
+    }
+
+    fn rows(&self, _width: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let files = self.files();
+        let order = flatten(files)
+            .into_iter()
+            .filter_map(|(_, _, file)| file)
+            .collect::<Vec<_>>();
+        for (position, index) in order.into_iter().enumerate() {
+            let file = &files[index];
+            if position > 0 {
+                rows.push(Row::Rule);
+            }
+            rows.push(Row::Header(index));
+            rows.push(Row::Rule);
+            if file.patch.is_empty() {
+                rows.push(Row::Empty);
+                continue;
+            }
+            let (mut old, mut new) = (0u64, 0u64);
+            let mut first = true;
+            for line in file.patch.lines() {
+                if let Some(rest) = line.strip_prefix("@@") {
+                    let (from, to) = hunk(rest);
+                    old = from;
+                    new = to;
+                    if !first {
+                        rows.push(Row::Hunk);
+                    }
+                    first = false;
+                    continue;
+                }
+                if first {
+                    continue;
+                }
+                match line.chars().next() {
+                    Some('+') => {
+                        rows.push(Row::Line(new, '+', line[1..].to_owned()));
+                        new += 1;
+                    }
+                    Some('-') => {
+                        rows.push(Row::Line(old, '-', line[1..].to_owned()));
+                        old += 1;
+                    }
+                    Some('\\') => {}
+                    _ => {
+                        rows.push(Row::Line(
+                            new,
+                            ' ',
+                            line.get(1..).unwrap_or_default().to_owned(),
+                        ));
+                        old += 1;
+                        new += 1;
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    pub(crate) fn render(&self, (width, height): (usize, usize), theme: &str) -> Frame {
+        let files = self.files();
+        let tree = files.len() > 1 && width >= TREE + 20;
+        let mut lines = Vec::new();
+        let label = if self.mode == "branch" {
+            "main branch"
+        } else {
+            "working tree"
+        };
+        let mut header = vec![
+            (1, "Diff".to_owned(), style(TEXT, BACKGROUND, false)),
+            (6, label.to_owned(), style(SUBDUED, BACKGROUND, false)),
+        ];
+        if let Load::Ready(files) = &self.load {
+            let count = format!(
+                "{} file{}",
+                files.len(),
+                if files.len() == 1 { "" } else { "s" }
+            );
+            header.push((
+                width.saturating_sub(terminal::cell_width(&count)),
+                count,
+                style(SUBDUED, BACKGROUND, false),
+            ));
+        }
+        lines.push(row(width, header));
+        let rule = |joint: &str| {
+            if tree {
+                format!(
+                    "{}{joint}{}",
+                    "─".repeat(TREE),
+                    "─".repeat(width - TREE - 1)
+                )
+            } else {
+                "─".repeat(width)
+            }
+        };
+        lines.push(row(
+            width,
+            vec![(0, rule("┬"), style(BORDER, BACKGROUND, false))],
+        ));
+        let body = height.saturating_sub(5);
+        match &self.load {
+            Load::Loading => lines.push(row(
+                width,
+                vec![(1, "Loading diff…".into(), style(SUBDUED, BACKGROUND, false))],
+            )),
+            Load::Failed => lines.push(row(
+                width,
+                vec![(
+                    1,
+                    "Could not load diff. Reopen the diff viewer to try again.".into(),
+                    style(REMOVED, BACKGROUND, false),
+                )],
+            )),
+            Load::Ready(files) if files.is_empty() => lines.push(row(
+                width,
+                vec![(
+                    1,
+                    "No changes to show".into(),
+                    style(SUBDUED, BACKGROUND, false),
+                )],
+            )),
+            Load::Ready(files) => {
+                let left = if tree { TREE + 1 } else { 0 };
+                let tree_rows = if tree {
+                    tree_rows(files, &self.reviewed)
+                } else {
+                    Vec::new()
+                };
+                let rows = self.rows(width);
+                let painted = self.highlight(files, &rows, theme);
+                for at in 0..body {
+                    let mut cells = Vec::new();
+                    if let Some((parts, status)) = tree_rows.get(at) {
+                        for (column, text, color) in parts {
+                            cells.push((*column, text.clone(), style(*color, BACKGROUND, false)));
+                        }
+                        if !status.is_empty() {
+                            cells.push((
+                                TREE - 2,
+                                status.clone(),
+                                style(SUBDUED, BACKGROUND, false),
+                            ));
+                        }
+                    }
+                    let item = rows.get(self.scroll + at);
+                    let runs = painted.get(self.scroll + at).cloned().flatten();
+                    let joint = if matches!(item, Some(Row::Rule)) {
+                        "├"
+                    } else {
+                        "│"
+                    };
+                    if tree {
+                        cells.push((TREE, joint.into(), style(BORDER, BACKGROUND, false)));
+                    }
+                    let room = width - left;
+                    match item {
+                        Some(Row::Rule) => {
+                            cells.push((left, "─".repeat(room), style(BORDER, BACKGROUND, false)))
+                        }
+                        Some(Row::Header(index)) => {
+                            let file = &files[*index];
+                            let reviewed = self.reviewed.contains(&file.name);
+                            let fg = |color| if reviewed { SUBDUED } else { color };
+                            let add = format!("+{}", file.additions);
+                            let del = format!("-{}", file.deletions);
+                            let end = width - 1;
+                            let del_at = end - del.len();
+                            let add_at = del_at - 1 - add.len();
+                            cells.push((
+                                left + 1,
+                                terminal::safe(&file.name),
+                                style(fg(TEXT), BACKGROUND, false),
+                            ));
+                            cells.push((add_at, add, style(fg(ADDED), BACKGROUND, false)));
+                            cells.push((del_at, del, style(fg(REMOVED), BACKGROUND, false)));
+                        }
+                        Some(Row::Hunk) => {
+                            cells.push((left + 1, "⋯".into(), style(NUMBER, BACKGROUND, false)))
+                        }
+                        Some(Row::Empty) => cells.push((
+                            left + 1,
+                            "No patch available for this file.".into(),
+                            style(SUBDUED, BACKGROUND, false),
+                        )),
+                        Some(Row::Line(number, sign, text)) => {
+                            let (gutter, fill, mark) = match sign {
+                                '+' => (ADDED_GUTTER, ADDED_ROW, ADDED_SIGN),
+                                '-' => (REMOVED_GUTTER, REMOVED_ROW, REMOVED_SIGN),
+                                _ => (BACKGROUND, BACKGROUND, NUMBER),
+                            };
+                            cells.push((left, format!(" {number} "), style(NUMBER, gutter, false)));
+                            let at = left + 2 + number.to_string().len();
+                            cells.push((at, sign.to_string(), style(mark, gutter, false)));
+                            cells.push((at + 1, " ".into(), style(TEXT, gutter, false)));
+                            let runs = match &runs {
+                                Some(runs) => runs
+                                    .iter()
+                                    .map(|(text, ink)| {
+                                        let mut cell =
+                                            style(ink.fg, ink.bg.unwrap_or(fill), ink.bold);
+                                        if ink.italic {
+                                            cell.attributes.set(Attribute::Italic);
+                                        }
+                                        if ink.underline {
+                                            cell.attributes.set(Attribute::Underlined);
+                                        }
+                                        (text.as_str(), cell)
+                                    })
+                                    .collect::<Vec<_>>(),
+                                None => vec![(text.as_str(), style(TEXT, fill, false))],
+                            };
+                            let mut column = at + 2;
+                            for (text, style) in runs {
+                                let text = terminal::safe(&text.replace('\t', "    "));
+                                let next = column + terminal::cell_width(&text);
+                                cells.push((column, text, style));
+                                column = next;
+                            }
+                            cells.push((
+                                column,
+                                " ".repeat(width.saturating_sub(column)),
+                                style(TEXT, fill, false),
+                            ));
+                        }
+                        None => {}
+                    }
+                    lines.push(row(width, cells));
+                }
+            }
+        }
+        while lines.len() < height.saturating_sub(3) {
+            let mut cells = Vec::new();
+            if tree {
+                cells.push((TREE, "│".into(), style(BORDER, BACKGROUND, false)));
+            }
+            lines.push(row(width, cells));
+        }
+        lines.truncate(height.saturating_sub(3));
+        lines.push(row(
+            width,
+            vec![(0, rule("┴"), style(BORDER, BACKGROUND, false))],
+        ));
+        let hints = [
+            ("tab", "focus file tree"),
+            ("n", "next file"),
+            ("]", "next hunk"),
+            ("[", "previous hunk"),
+            ("p", "previous file"),
+            ("d", "switch source"),
+            ("m", "mark reviewed"),
+            ("?", "all"),
+        ];
+        let mut cells = Vec::new();
+        let mut at = 1;
+        for (key, title) in hints {
+            let span = key.len() + 1 + title.len();
+            if at + span > width {
+                break;
+            }
+            cells.push((at, key.to_owned(), style(TEXT, BACKGROUND, false)));
+            cells.push((
+                at + key.len() + 1,
+                title.to_owned(),
+                style(SUBDUED, BACKGROUND, false),
+            ));
+            at += span + 2;
+        }
+        lines.push(row(width, cells));
+        lines.push(row(width, Vec::new()));
+        while lines.len() < height {
+            lines.push(row(width, Vec::new()));
+        }
+        lines.truncate(height);
+        Frame {
+            width,
+            lines,
+            cursor: None,
+        }
+    }
+}
+
+enum Row {
+    Header(usize),
+    Rule,
+    Hunk,
+    Empty,
+    Line(u64, char, String),
+}
+
+fn hunk(rest: &str) -> (u64, u64) {
+    let start = |prefix: char| {
+        rest.split_whitespace()
+            .find_map(|part| part.strip_prefix(prefix))
+            .and_then(|part| part.split(',').next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1)
+    };
+    (start('-'), start('+'))
+}
+
+type Cells = Vec<(usize, String, Color)>;
+
+struct Node {
+    name: String,
+    file: Option<usize>,
+    children: Vec<usize>,
+}
+
+fn flatten(files: &[File]) -> Vec<(usize, String, Option<usize>)> {
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut roots = Vec::new();
+    let mut directories: Vec<(String, usize)> = Vec::new();
+    let mut add = |nodes: &mut Vec<Node>, parent: Option<usize>, name: &str, file| {
+        nodes.push(Node {
+            name: name.to_owned(),
+            file,
+            children: Vec::new(),
+        });
+        let id = nodes.len() - 1;
+        match parent {
+            Some(parent) => nodes[parent].children.push(id),
+            None => roots.push(id),
+        }
+        id
+    };
+    for (index, file) in files.iter().enumerate() {
+        let segments = file
+            .name
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>();
+        let Some((last, parents)) = segments.split_last() else {
+            continue;
+        };
+        let mut parent = None;
+        for (depth, segment) in parents.iter().enumerate() {
+            let path = parents[..=depth].join("/");
+            let id = match directories.iter().find(|(item, _)| *item == path) {
+                Some((_, id)) => *id,
+                None => {
+                    let id = add(&mut nodes, parent, segment, None);
+                    directories.push((path, id));
+                    id
+                }
+            };
+            parent = Some(id);
+        }
+        add(&mut nodes, parent, last, Some(index));
+    }
+    let order = |nodes: &[Node], ids: &mut Vec<usize>| {
+        ids.sort_by(|a, b| {
+            let key = |id: &usize| (nodes[*id].file.is_some(), nodes[*id].name.clone(), *id);
+            key(a).cmp(&key(b))
+        })
+    };
+    order(&nodes, &mut roots);
+    for id in 0..nodes.len() {
+        let mut children = std::mem::take(&mut nodes[id].children);
+        order(&nodes, &mut children);
+        nodes[id].children = children;
+    }
+    let mut flat = Vec::new();
+    let mut stack = roots.iter().rev().map(|id| (*id, 0)).collect::<Vec<_>>();
+    while let Some((id, depth)) = stack.pop() {
+        let node = &nodes[id];
+        if node.file.is_some() {
+            flat.push((depth, node.name.clone(), node.file));
+            continue;
+        }
+        let mut names = vec![node.name.clone()];
+        let mut last = id;
+        while let [child] = nodes[last].children[..]
+            && nodes[child].file.is_none()
+        {
+            names.push(nodes[child].name.clone());
+            last = child;
+        }
+        flat.push((depth, names.join("/"), None));
+        stack.extend(
+            nodes[last]
+                .children
+                .iter()
+                .rev()
+                .map(|child| (*child, depth + 1)),
+        );
+    }
+    flat
+}
+
+fn tree_rows(files: &[File], reviewed: &BTreeSet<String>) -> Vec<(Cells, String)> {
+    let flat = flatten(files);
+    let later = |index: usize, depth: usize| {
+        flat[index + 1..]
+            .iter()
+            .find(|(item, ..)| *item <= depth)
+            .is_some_and(|(item, ..)| *item == depth)
+    };
+    flat.iter()
+        .enumerate()
+        .map(|(index, (depth, name, file))| {
+            let directory = file.is_none();
+            let indentation = (0..*depth)
+                .map(|level| {
+                    if level == 0 && !later(0, 0) {
+                        " "
+                    } else if later(index, level) {
+                        "│  "
+                    } else {
+                        "   "
+                    }
+                })
+                .collect::<String>();
+            let branch = if index == 0 && *depth == 0 {
+                " "
+            } else if later(index, *depth) {
+                "├─ "
+            } else {
+                "└─ "
+            };
+            let marker = if directory { "▾ " } else { "" };
+            let prefix = format!("{indentation}{branch}{marker}");
+            let at = prefix.chars().count();
+            let file = file.map(|index| &files[index]);
+            let faded = directory || file.is_some_and(|file| reviewed.contains(&file.name));
+            let status = file.map_or(String::new(), |file| {
+                let marker = match file.status.as_str() {
+                    "added" => "A",
+                    "deleted" => "D",
+                    "modified" => "M",
+                    _ => "?",
+                };
+                let check = if reviewed.contains(&file.name) {
+                    "✓"
+                } else {
+                    " "
+                };
+                format!("{check}{marker}")
+            });
+            let name = terminal::trim_cells(&terminal::safe(name), (TREE - 2).saturating_sub(at));
+            (
+                vec![
+                    (0, prefix, GUIDE),
+                    (at, name, if faded { SUBDUED } else { TEXT }),
+                ],
+                status,
+            )
+        })
+        .collect()
+}
+
+fn row(width: usize, cells: Vec<(usize, String, ContentStyle)>) -> Line {
+    let fill = style(TEXT, BACKGROUND, false);
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (column, text, style) in cells {
+        if column >= width || column < at {
+            continue;
+        }
+        if column > at {
+            spans.push((fill, " ".repeat(column - at)));
+            at = column;
+        }
+        let text = terminal::trim_cells(&text, width - at);
+        at += terminal::cell_width(&text);
+        spans.push((style, text));
+    }
+    if at < width {
+        spans.push((fill, " ".repeat(width - at)));
+    }
+    let mut line = Line::new(
+        spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>(),
+        Ink::Normal,
+    );
+    line.spans = spans;
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const DEFAULT: &str = crate::theme::DEFAULT;
+
+    fn cells(name: &str, rows: usize) -> Vec<String> {
+        crate::testing::fixture(&format!("{name}.panel"))
+            .lines()
+            .skip(1)
+            .take(rows * 2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn panel(diff: &Diff, size: (usize, usize), rows: usize) -> Vec<String> {
+        crate::testing::encode(&diff.render(size, DEFAULT), (0, 0, size.0, rows))
+            .lines()
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn text(frame: &Frame) -> Vec<String> {
+        frame
+            .lines
+            .iter()
+            .map(|line| line.text.trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn diff_viewer_lists_patches_with_loading_empty_and_error_states() {
+        let mut diff = Diff::new();
+        assert_eq!(text(&diff.render((110, 50), DEFAULT))[2], " Loading diff…");
+        diff.loaded(Ok(json!({"data": []})));
+        let lines = text(&diff.render((110, 50), DEFAULT));
+        assert!(lines[0].starts_with(" Diff working tree"));
+        assert!(lines[0].ends_with("0 files"));
+        assert_eq!(lines[2], " No changes to show");
+        let fixture = |name: &str| {
+            crate::testing::fixture(&format!("history-diff-{name}-110x50.panel"))
+                .lines()
+                .filter_map(|line| line.strip_prefix('|'))
+                .take(4)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fixture("empty"), lines[..4]);
+        diff.loaded(Err("boom".into()));
+        assert_eq!(
+            fixture("error"),
+            text(&diff.render((110, 50), DEFAULT))[..4]
+        );
+        assert_eq!(
+            text(&diff.render((110, 50), DEFAULT))[2],
+            " Could not load diff. Reopen the diff viewer to try again."
+        );
+        diff.loaded(Ok(json!({"data": [
+            {"file": "src/app.ts", "patch": "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,3 @@\n import a\n-const b = 1\n+const b = 2\n export a\n", "additions": 1, "deletions": 1, "status": "modified"},
+            {"file": "README.md", "patch": "@@ -0,0 +1,2 @@\n+# Title\n+Body\n", "additions": 2, "deletions": 0, "status": "added"},
+        ]})));
+        let lines = text(&diff.render((110, 50), DEFAULT));
+        assert!(lines[0].ends_with("2 files"));
+        assert!(lines[2].starts_with(" ▾ src"));
+        assert!(lines[2].ends_with(
+            "│ src/app.ts                                                            +1 -1"
+        ));
+        assert!(lines[4].ends_with("A│ 1   import a"));
+        assert!(lines[5].ends_with("│ 2 - const b = 1"));
+        assert!(lines[6].ends_with("│ 2 + const b = 2"));
+        assert!(lines[9].ends_with(
+            "│ README.md                                                             +2 -0"
+        ));
+        assert!(lines[11].ends_with("│ 1 + # Title"));
+        for (size, name) in [
+            ((110, 50), "history-diff-110x50"),
+            ((80, 24), "history-diff-80x24"),
+        ] {
+            let expected = crate::testing::fixture(&format!("{name}.panel"))
+                .lines()
+                .filter_map(|line| line.strip_prefix('|'))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let actual = text(&diff.render(size, DEFAULT));
+            let body = if size.0 < 100 { 13 } else { size.1 - 2 };
+            assert_eq!(expected[..body], actual[..body], "{name}");
+            let failure = crate::testing::compare(
+                name,
+                &cells(name, body).join("\n"),
+                &panel(&diff, size, body).join("\n"),
+            );
+            assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+        }
+        assert!(lines[47].starts_with("────────────────────────────────┴"));
+        assert!(lines[48].starts_with(" tab focus file tree"));
+        assert!(matches!(
+            diff.key(&Key::Char('n'), (110, 12)),
+            Outcome::None
+        ));
+        assert_eq!(diff.scroll, 5);
+        assert!(matches!(
+            diff.key(&Key::Char('d'), (110, 50)),
+            Outcome::Reload
+        ));
+        assert_eq!(diff.mode, "branch");
+        assert!(matches!(diff.key(&Key::Escape, (110, 50)), Outcome::Close));
+    }
+
+    #[test]
+    fn diff_viewer_highlights_each_language_like_the_bun_oracle() {
+        let mut diff = Diff::new();
+        diff.loaded(Ok(json!({"data": [
+            {"file": "src/cache.rs", "patch": "--- a/src/cache.rs\n+++ b/src/cache.rs\n@@ -1,3 +1,3 @@\n pub fn warm(map: &mut Vec<u32>) -> bool {\n-    map.is_empty()\n+    map.len() > 0 // warm\n }\n", "additions": 1, "deletions": 1, "status": "modified"},
+            {"file": "tools/load.py", "patch": "--- a/tools/load.py\n+++ b/tools/load.py\n@@ -1,2 +1,2 @@\n def load(path):\n-    return None\n+    return open(path).read()\n", "additions": 1, "deletions": 1, "status": "modified"},
+            {"file": "tools/config.json", "patch": "--- a/tools/config.json\n+++ b/tools/config.json\n@@ -1,1 +1,1 @@\n-{\"warm\": false}\n+{\"warm\": true, \"count\": 2}\n", "additions": 1, "deletions": 1, "status": "modified"},
+            {"file": "run.sh", "patch": "--- a/run.sh\n+++ b/run.sh\n@@ -1,1 +1,1 @@\n-echo \"cold\"\n+echo \"warm $HOME\"\n", "additions": 1, "deletions": 1, "status": "modified"},
+        ]})));
+        let mut frame = diff.render((110, 50), "dracula");
+        crate::theme::apply(&mut frame, "dracula");
+        let row = frame
+            .lines
+            .iter()
+            .find(|line| line.text.contains("pub fn warm"))
+            .unwrap();
+        let painted = crate::terminal::cells(row, 110)
+            .into_iter()
+            .skip(38)
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(style, text)| format!("{text}{}", crate::testing::hex(style.foreground_color)))
+            .collect::<String>();
+        let expected = [
+            ("pub", "ff79c6"),
+            ("fn", "50fa7b"),
+            ("warm", "50fa7b"),
+            ("(", "f8f8f2"),
+            ("map", "f8f8f2"),
+            (":", "ff79c6"),
+            ("&", "ff79c6"),
+            ("mut", "ff79c6"),
+            ("Vec", "8be9fd"),
+            ("<", "f8f8f2"),
+            ("u32", "ff5555"),
+            (">", "f8f8f2"),
+            (")", "f8f8f2"),
+            ("->", "ff79c6"),
+            ("bool", "ff5555"),
+            ("{", "f8f8f2"),
+        ]
+        .iter()
+        .flat_map(|(text, color)| text.chars().map(move |ch| format!("{ch}{color}")))
+        .collect::<String>();
+        assert_eq!(painted, expected);
+        let name = "history-diff-languages-110x50";
+        let failure = crate::testing::compare(
+            name,
+            &cells(name, 48).join("\n"),
+            &panel(&diff, (110, 50), 48).join("\n"),
+        );
+        assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+    }
+}

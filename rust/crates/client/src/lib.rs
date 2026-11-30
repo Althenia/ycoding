@@ -90,6 +90,8 @@ impl fmt::Debug for Error {
 #[derive(Clone)]
 pub struct Client {
     owner: driver::Owner,
+    origin: url::Url,
+    password: Option<Arc<str>>,
     source_epoch: Arc<str>,
     version: Arc<str>,
     pid: u32,
@@ -98,14 +100,22 @@ pub struct Client {
 impl Client {
     pub async fn connect(endpoint: Endpoint) -> Result<Self, Error> {
         let (health, carrier) = endpoint.open().await?;
-        let client =
-            Self::from_carrier(carrier, health.source_epoch, health.version, health.pid).await?;
+        let mut client = Self::from_carrier(
+            carrier,
+            endpoint.origin.clone(),
+            health.source_epoch,
+            health.version,
+            health.pid,
+        )
+        .await?;
         endpoint.verify_registration().await?;
+        client.password = endpoint.password.as_deref().map(Arc::from);
         Ok(client)
     }
 
     async fn from_carrier(
         carrier: ycoding_moq::Carrier,
+        origin: url::Url,
         source_epoch: String,
         version: String,
         pid: u32,
@@ -114,10 +124,21 @@ impl Client {
         let owner = driver::open(carrier, source_epoch.clone()).await?;
         Ok(Self {
             owner,
+            origin,
+            password: None,
             source_epoch,
             version: version.into(),
             pid,
         })
+    }
+
+    /// Validated HTTP origin of the connected runtime, without authentication data.
+    pub fn origin(&self) -> &url::Url {
+        &self.origin
+    }
+
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
     }
 
     pub fn source_epoch(&self) -> &str {
