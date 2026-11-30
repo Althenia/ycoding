@@ -13,6 +13,7 @@ crate::schema::literal_enum_type!(Abstention,{NoMatch=>"no_match",BelowThreshold
 crate::schema::literal_enum_type!(Outcome,{Injected=>"injected",Abstained=>"abstained",Restored=>"restored"});
 crate::schema::literal_enum_type!(Trust,{Trusted=>"trusted",Unverified=>"unverified"});
 crate::schema::literal_enum_type!(Freshness,{Fresh=>"fresh",Stale=>"stale",Unknown=>"unknown"});
+crate::schema::literal_enum_type!(FreshnessReason,{MissingDeadline=>"missing_deadline",InvalidDeadline=>"invalid_deadline",NonExpiring=>"non_expiring",ReviewDue=>"review_due"});
 crate::schema::literal_enum_type!(Lifecycle,{Active=>"active",Draft=>"draft",Deprecated=>"deprecated",Superseded=>"superseded",Archived=>"archived",Unknown=>"unknown"});
 
 pub fn bounded(
@@ -86,6 +87,8 @@ pub struct Okf {
     pub kind: LosslessString,
     pub trust: Trust,
     pub freshness: Freshness,
+    pub freshness_reason: Option<FreshnessReason>,
+    pub current_verifications: Option<NonNegativeInt>,
     pub lifecycle: Lifecycle,
 }
 impl DomainDecode for Okf {
@@ -95,6 +98,8 @@ impl DomainDecode for Okf {
             kind: bounded(&o.field("type")?, 1, 128, &p.key("type"))?,
             trust: o.field("trust")?,
             freshness: o.field("freshness")?,
+            freshness_reason: o.optional("freshnessReason")?,
+            current_verifications: o.optional("currentVerifications")?,
             lifecycle: o.field("lifecycle")?,
         })
     }
@@ -105,6 +110,8 @@ impl DomainEncode for Okf {
             .field("type", &self.kind)
             .field("trust", &self.trust)
             .field("freshness", &self.freshness)
+            .optional("freshnessReason", &self.freshness_reason)
+            .optional("currentVerifications", &self.current_verifications)
             .field("lifecycle", &self.lifecycle)
             .finish()
     }

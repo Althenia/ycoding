@@ -252,7 +252,7 @@ pub struct SearchHit {
     pub summary: Summary,
     pub score: f64,
     pub snippet: ycoding_schema::LosslessString,
-    pub(crate) automatic: Option<crate::resources::recall::candidate::Candidate>,
+    pub(crate) candidate: crate::resources::recall::candidate::Candidate,
 }
 #[derive(Debug)]
 pub struct SearchResult {
@@ -571,6 +571,21 @@ impl Service {
         self.search_at(&self.describe(scope)?, options)
     }
     pub fn search_at(&self, state: &State, options: Search<'_>) -> Result<SearchResult, Error> {
+        self.search_ranked(state, options, false)
+    }
+    pub(crate) fn automatic_search(
+        &self,
+        state: &State,
+        options: Search<'_>,
+    ) -> Result<SearchResult, Error> {
+        self.search_ranked(state, options, true)
+    }
+    fn search_ranked(
+        &self,
+        state: &State,
+        options: Search<'_>,
+        automatic: bool,
+    ) -> Result<SearchResult, Error> {
         self.require_current(state)?;
         let limit = options.limit.unwrap_or(10);
         if !(1..=50).contains(&limit)
@@ -608,6 +623,7 @@ impl Service {
                     limit,
                     type_: options.type_,
                     tag: options.tag,
+                    automatic,
                 },
             )?,
             warnings: bundle.warnings,

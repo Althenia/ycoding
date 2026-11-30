@@ -15,8 +15,8 @@ pub struct Template {
 pub const TEMPLATES: [Template; 10] = [
     Template {
         kind: "fact",
-        type_name: "Verified Fact",
-        purpose: "A durable fact about the system, checked against live evidence.",
+        type_name: "Fact",
+        purpose: "A factual claim about the system. Verification is recorded separately.",
         fields: &[("x-ycoding-subject", "<what the fact is about>")],
         sections: &["Fact", "Evidence"],
         sourced: true,
@@ -156,6 +156,7 @@ pub fn skeleton(template: &Template) -> String {
         ]);
     }
     lines.push("verified: []".into());
+    lines.push("stale_after: <review deadline; replace this field with x-ycoding-non-expiring: true only for non-expiring claims>".into());
     lines.extend(
         template
             .fields
@@ -202,7 +203,7 @@ pub fn advise(concept: &Concept) -> Vec<Diagnostic> {
     let Some(template) = by_type(&meta.type_) else {
         note(
             "Y300",
-            "use a canonical type: Verified Fact, Decision, Constraint, Preference, Lesson, Troubleshooting, Procedure, Reference, Known Issue, or Experience",
+            "use a canonical type: Fact, Decision, Constraint, Preference, Lesson, Troubleshooting, Procedure, Reference, Known Issue, or Experience",
         );
         return advice;
     };

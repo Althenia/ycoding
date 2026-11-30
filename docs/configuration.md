@@ -24,6 +24,10 @@ The `memory` runtime object enables explicit repository-memory and shared-knowle
 
 Setting `enabled: false` preserves existing files. Enabling memory does not create storage, extract transcripts, or recall concepts into prompts. See [Workspace knowledge memory](./memory.md) for examples, workspace identity, permissions, update conflicts, retrieval bounds, and offline graph use.
 
+## Automatic recall budget
+
+`recall.automatic_budget_tokens` sets the maximum estimated input tokens that automatic skills, repository recall, and delegated references can add to a provider request. It accepts a non-negative integer and defaults to `8192`. Set it to `0` to disable automatic additions. References must also fit the provider’s remaining input capacity. The estimate includes each reference’s message envelope and provenance; a reference that does not fit is skipped whole.
+
 ## Configuration surfaces
 
 YCoding has three independent configuration surfaces:

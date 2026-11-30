@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "ecd657030f6ae6863853b699e30d4d31e27a3485d06f72cd4dc1ea0df2a88813"
+export const CONTRACT_DIGEST = "f9d6da2a21b6ff75e4e33667a10b27fd19a3b89228da54c17d7cb822d4f58f34"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -39436,6 +39436,27 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.Recall_Lifecycle",
+      },
+      {
+        tag: 5,
+        name: "freshnessReason",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Recall_FreshnessReason",
+      },
+      {
+        tag: 6,
+        name: "currentVerifications",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/schema/src/recall.ts#Recall.Okf"],
+        },
       },
     ],
   },
@@ -84508,6 +84529,7 @@ export const enums = {
   "ycoding.v5.Recall_Rejection": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   "ycoding.v5.Recall_Trust": [1, 2],
   "ycoding.v5.Recall_Freshness": [1, 2, 3],
+  "ycoding.v5.Recall_FreshnessReason": [1, 2, 3, 4],
   "ycoding.v5.Recall_Lifecycle": [1, 2, 3, 4, 5, 6],
   "ycoding.v5.SessionLogItemValue78_type": [1],
   "ycoding.v5.Lifecycle_Decision": [1, 2, 3],

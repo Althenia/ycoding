@@ -22,7 +22,7 @@ const entry = foldRecallEvents([
 
 test("collapsed entry exposes the summary, elapsed time and injected tokens in one disclosure button", () => {
   const html = renderToString(() => <RecallEntryView entry={entry} />)
-  expect(html).toContain('aria-label="Recalled 1 memory: build/linker · command cargo build · 18 ms · ~340 tokens"')
+  expect(html).toContain('aria-label="Recalled 1 memory: build/linker · command cargo build · 18 ms · ~340 tokens · old/note: stale"')
   expect(html).toContain('aria-expanded="false"')
   expect(html).toContain("18 ms · ~340 tokens")
   expect(html).not.toContain("matched cue terms")
@@ -42,7 +42,7 @@ test("a cue whose recall abstains renders a collapsed No match entry with the ab
     { type: "session.recall.recorded", id: "recall_2", created: 20, data: { sessionID: "ses_a", key: "k2", trigger: "cue", cueID: "c1", methods: ["cue"], outcome: "abstained", abstention: "no_match", elapsedMs: 4, injectedTokens: 0, items: [{ ...injected("path-guide"), kind: "skill", method: "cue", stage: "rejected", rejection: "duplicate" }] } },
   ]).entries[0]!
   const html = renderToString(() => <RecallEntryView entry={missed} />)
-  expect(html).toContain('aria-label="No match · path src/other.rs · 4 ms · ~0 tokens"')
+  expect(html).toContain('aria-label="No match · path src/other.rs · 4 ms · ~0 tokens · path-guide: duplicate"')
   expect(html).toContain('data-outcome="abstained"')
   const body = renderToString(() => <RecallBody entry={missed} />)
   expect(body).toContain("no match · no_match")

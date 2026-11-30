@@ -458,6 +458,7 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deadline {
     Absent,
+    NonExpiring,
     At(DateTime<Utc>),
     Malformed(String),
 }
@@ -507,10 +508,12 @@ impl Meta {
         if self.malformed_generated_at {
             return Vec::new();
         }
-        let content = self.content_time();
+        let Some(content) = self.content_time() else {
+            return Vec::new();
+        };
         self.verified
             .iter()
-            .filter(|event| content.is_none_or(|content| event.at >= content))
+            .filter(|event| event.at >= content)
             .collect()
     }
     pub fn trust(&self) -> Trust {
@@ -528,7 +531,7 @@ impl Meta {
     }
     pub fn stale(&self, now: DateTime<Utc>) -> bool {
         match &self.stale_after {
-            Deadline::Absent => false,
+            Deadline::Absent | Deadline::NonExpiring => false,
             Deadline::At(deadline) => now >= *deadline,
             Deadline::Malformed(_) => true,
         }
@@ -832,18 +835,19 @@ fn extract(yaml: &Yaml, type_: &str, body: &str) -> (Meta, Vec<Diagnostic>) {
         );
     }
     let stale_value = field(yaml, "stale_after");
-    let stale_after = if blank(stale_value) {
-        Deadline::Absent
-    } else {
-        match timestamp_value(stale_value) {
-            Some(deadline) => Deadline::At(deadline),
-            None => {
-                warn(
-                    "W101",
-                    "stale_after does not parse, so consumers never treat the concept as fresh (section 5.5)".into(),
-                );
-                Deadline::Malformed(scalar(stale_value).unwrap_or_default())
-            }
+    let non_expiring = field(yaml, "x-ycoding-non-expiring");
+    let stale_after = match (stale_value, non_expiring) {
+        (Yaml::BadValue, Yaml::BadValue) => Deadline::Absent,
+        (Yaml::BadValue, Yaml::Boolean(true)) => Deadline::NonExpiring,
+        (value, Yaml::BadValue) if timestamp_value(value).is_some() => {
+            Deadline::At(timestamp_value(value).expect("validated timestamp"))
+        }
+        _ => {
+            warn(
+                "W101",
+                "choose exactly one freshness policy: a valid stale_after timestamp or x-ycoding-non-expiring: true".into(),
+            );
+            Deadline::Malformed(scalar(stale_value).unwrap_or_default())
         }
     };
     let runtime = text(field(yaml, "runtime")).map(Into::into);
@@ -913,7 +917,7 @@ fn extract(yaml: &Yaml, type_: &str, body: &str) -> (Meta, Vec<Diagnostic>) {
     (meta, found)
 }
 
-pub(crate) const KNOWN: [&str; 18] = [
+pub(crate) const KNOWN: [&str; 19] = [
     "type",
     "title",
     "description",
@@ -926,6 +930,7 @@ pub(crate) const KNOWN: [&str; 18] = [
     "status",
     "superseded_by",
     "stale_after",
+    "x-ycoding-non-expiring",
     "runtime",
     "parameters",
     "computation",
@@ -1364,6 +1369,7 @@ pub struct Signals {
     pub stale: bool,
     pub stale_after: Option<String>,
     pub malformed_stale_after: bool,
+    pub non_expiring: bool,
     pub generated_at: Option<DateTime<Utc>>,
     pub superseded_by: Option<String>,
     pub replacement: Option<String>,
@@ -1380,11 +1386,12 @@ pub fn signals(doc: &Doc, replacement: Option<String>, now: DateTime<Utc>) -> Si
         trust: meta.trust(),
         stale: meta.stale(now),
         stale_after: match &meta.stale_after {
-            Deadline::Absent => None,
+            Deadline::Absent | Deadline::NonExpiring => None,
             Deadline::At(_) => scalar(field(&doc.yaml, "stale_after")),
-            Deadline::Malformed(raw) => Some(raw.clone()),
+            Deadline::Malformed(raw) => (!raw.is_empty()).then(|| raw.clone()),
         },
         malformed_stale_after: matches!(meta.stale_after, Deadline::Malformed(_)),
+        non_expiring: matches!(meta.stale_after, Deadline::NonExpiring),
         generated_at: meta.content_time(),
         superseded_by: meta.superseded_by.clone(),
         replacement,

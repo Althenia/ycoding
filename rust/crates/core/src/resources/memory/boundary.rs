@@ -258,7 +258,7 @@ pub async fn execute(
             allow_human_actor,
         } => Output::Write(
             service
-                .write(scope, id, content, expected_digest, allow_human_actor)
+                .write_managed(scope, id, content, expected_digest, allow_human_actor)
                 .await?,
         ),
         Input::Supersede {

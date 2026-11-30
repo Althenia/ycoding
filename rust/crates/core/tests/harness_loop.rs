@@ -130,6 +130,32 @@ async fn supervisor_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_supervisor_input_runs_harness_only_when_enabled() {
+    use ycoding_core::harness::Mode;
+    bounded(async {
+        for mode in [Mode::Parallel, Mode::Disabled] {
+            let fake = Fake::new();
+            two_candidates(&fake);
+            let rig = Rig::with_mode(fake.clone(), vec![TEXT, TEXT], |_, _| registry(), mode).await;
+            rig.supervise().await;
+            rig.run("ses_one", "start", "Coordinate the members").await;
+            if mode == Mode::Parallel {
+                assert_five_stages(&rig.settled_events("ses_one").await);
+                assert!(fake.sources().contains(&"harness-probe"));
+            } else {
+                assert!(fake.sources().is_empty(), "{:?}", fake.sources());
+                assert!(
+                    !rig.events("ses_one")
+                        .iter()
+                        .any(|(kind, _)| kind == "session.harness.probed.1")
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probes_are_dry_no_tool_runs_and_nothing_is_written_outside_the_store() {
     bounded(async {
         let executions = Arc::new(AtomicUsize::new(0));

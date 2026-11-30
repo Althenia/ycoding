@@ -457,6 +457,10 @@ const ROOT: Shape = Shape::Object(&[
         ]),
     ),
     optional(
+        "recall",
+        Shape::Object(&[optional("automatic_budget_tokens", NONNEGATIVE)]),
+    ),
+    optional(
         "memory",
         Shape::Object(&[
             optional("enabled", Shape::Bool),

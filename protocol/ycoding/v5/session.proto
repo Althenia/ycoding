@@ -1649,6 +1649,13 @@ enum Recall_Freshness {
   RECALL_FRESHNESS_UNKNOWN = 3 [(ycoding.v5.domain_label) = "unknown"];
 }
 
+enum Recall_FreshnessReason {
+  RECALL_FRESHNESS_REASON_MISSING_DEADLINE = 1 [(ycoding.v5.domain_label) = "missing_deadline"];
+  RECALL_FRESHNESS_REASON_INVALID_DEADLINE = 2 [(ycoding.v5.domain_label) = "invalid_deadline"];
+  RECALL_FRESHNESS_REASON_NON_EXPIRING = 3 [(ycoding.v5.domain_label) = "non_expiring"];
+  RECALL_FRESHNESS_REASON_REVIEW_DUE = 4 [(ycoding.v5.domain_label) = "review_due"];
+}
+
 enum Recall_Lifecycle {
   RECALL_LIFECYCLE_ACTIVE = 1 [(ycoding.v5.domain_label) = "active"];
   RECALL_LIFECYCLE_DRAFT = 2 [(ycoding.v5.domain_label) = "draft"];
@@ -8489,6 +8496,8 @@ message Recall_Okf {
   required Recall_Trust trust = 2;
   required Recall_Freshness freshness = 3;
   required Recall_Lifecycle lifecycle = 4;
+  optional Recall_FreshnessReason freshnessReason = 5;
+  optional uint64 currentVerifications = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Okf" integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message SessionLogItemValue78 {

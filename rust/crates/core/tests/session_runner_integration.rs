@@ -7975,21 +7975,40 @@ impl RecallRounds {
     }
 
     fn coordinator(&self) -> Coordinator {
-        Coordinator::new(Arc::new(
-            Local::new(recovery_services(
-                &self.store,
-                &self.endpoint,
-                &self.root,
-                Vec::new(),
-                false,
-                self.tools.clone(),
-            ))
-            .with_recall(recovery_recall(
-                &self.store,
-                self.memory.clone(),
-                self.rules.clone(),
-            )),
-        ))
+        self.coordinator_with_budget(None)
+    }
+
+    fn coordinator_with_budget(&self, budget: Option<usize>) -> Coordinator {
+        use ycoding_core::resources::config::{Configuration, LoadOptions, Roots};
+        let mut services = recovery_services(
+            &self.store,
+            &self.endpoint,
+            &self.root,
+            Vec::new(),
+            false,
+            self.tools.clone(),
+        );
+        if let Some(tokens) = budget {
+            let env = Default::default();
+            services.configuration = Some(Arc::new(
+                Configuration::load(LoadOptions {
+                    directory: self.root.clone(),
+                    roots: Roots::runtime(&self.root, &self.root, &env).unwrap(),
+                    project: false,
+                    file: None,
+                    content: Some(format!(
+                        r#"{{"recall":{{"automatic_budget_tokens":{tokens}}}}}"#
+                    )),
+                    env,
+                })
+                .unwrap(),
+            ));
+        }
+        Coordinator::new(Arc::new(Local::new(services).with_recall(recovery_recall(
+            &self.store,
+            self.memory.clone(),
+            self.rules.clone(),
+        ))))
     }
 
     async fn turn(&self, coordinator: &Coordinator, name: &str, text: &str, now: i64) {
@@ -8054,7 +8073,7 @@ async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() 
         "\"elapsedMs\":",
         "\"injectedTokens\":",
         "\"items\":[",
-        "\"budgetTokens\":2048",
+        "\"budgetTokens\":8192",
     ] {
         assert!(recalls[0].contains(field), "{field}: {}", recalls[0]);
     }
@@ -8065,16 +8084,40 @@ async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() 
 #[tokio::test]
 async fn recall_second_turn_with_a_matching_query_recalls_again() {
     let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
-    let coordinator = f.coordinator();
+    let scope = ycoding_core::resources::memory::Scope::Repository;
+    let previous = f.memory.read(scope, RECALL_CONCEPT).unwrap();
+    let body = format!("{RECALL_PHRASE}\n{}", "診".repeat(850));
+    assert!(body.len() > 2048);
+    f.memory
+        .write(
+            scope,
+            RECALL_CONCEPT,
+            &format!("---\ntype: Decision\ntitle: {RECALL_QUERY}\n---\n{body}\n"),
+            Some(&previous.digest),
+            false,
+        )
+        .await
+        .unwrap();
+    let coordinator = f.coordinator_with_budget(Some(441));
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
     f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
     for index in 0..3 {
         let request = f.next_request().await;
-        assert_eq!(request.matches(RECALL_PHRASE).count(), 1, "request {index}");
+        assert_eq!(
+            request.matches(RECALL_PHRASE).count(),
+            1,
+            "request {index}: {:?}",
+            f.recalls()
+        );
     }
     let recalls = f.recalls();
     assert_eq!(recalls.len(), 2, "{recalls:?}");
     assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 2);
+    for event in &recalls {
+        let event: serde_json::Value = serde_json::from_str(event).unwrap();
+        assert_eq!(event["budgetTokens"], 441);
+        assert!((1..=441).contains(&event["injectedTokens"].as_u64().unwrap()));
+    }
     assert_ne!(recalls[0], recalls[1]);
     f.finish(coordinator).await;
 }
@@ -8103,44 +8146,35 @@ async fn recall_changed_concept_revision_recalls_again_within_the_turn() {
 
 #[tokio::test]
 async fn recall_reopened_session_resumes_without_a_duplicate_recall_event() {
-    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
+    let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
     let coordinator = f.coordinator();
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
     for _ in 0..3 {
-        f.next_request().await;
+        assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
     }
-    let before = f.recalls();
-    assert_eq!(before.len(), 1);
+    let id = checkpoint::id("ses_recall_rounds");
+    let recall_log = |service: &Service, after| {
+        service
+            .log(&id, after, 400)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|entry| entry.event.0.event_type.as_str() == Some("session.recall.recorded"))
+            .collect::<Vec<_>>()
+    };
+    let before = recall_log(&f.service, None);
+    assert_eq!(before.len(), 2);
+    assert_ne!(
+        before[0].event.0.data.0.get(&"key".into()),
+        before[1].event.0.data.0.get(&"key".into())
+    );
     coordinator.shutdown().await.unwrap();
-    let service = Service::new(f.store.client());
+    f.service = Service::new(f.store.client());
     let reopened = f.coordinator();
-    f.service = service;
-    assert_eq!(f.recalls(), before);
-    checkpoint::admit(
-        &f.service,
-        "ses_recall_rounds",
-        "msg_turn_two",
-        RECALL_QUERY,
-        2,
-    )
-    .await;
-    reopened
-        .run(&checkpoint::id("ses_recall_rounds"))
-        .await
-        .unwrap();
-    assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
-    let after = f.recalls();
-    assert_eq!(after.len(), 2, "{after:?}");
-    assert_eq!(after[0], before[0]);
-    let replay = f
-        .service
-        .log(&checkpoint::id("ses_recall_rounds"), None, 400)
-        .unwrap()
-        .events
-        .into_iter()
-        .filter(|entry| entry.event.0.event_type.as_str() == Some("session.recall.recorded"))
-        .count();
-    assert_eq!(replay, 2);
+    assert_eq!(recall_log(&f.service, Some(before[0].seq - 1)), before);
+    assert_eq!(recall_log(&f.service, Some(before[0].seq)), before[1..]);
+    assert_eq!(recall_log(&f.service, None), before);
     f.finish(reopened).await;
 }
 

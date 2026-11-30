@@ -57,7 +57,7 @@ test("detail exposes trigger, cue, methods, relevance, provenance, trust, freshn
     { label: "method", value: "cue, rrf" },
     { label: "budget", value: "340 of 2048 tokens" },
   ])
-  const [first, second] = detail.items
+  const [first] = detail.items
   expect(first!.title).toBe("memory build/linker")
   expect(first!.rows).toEqual([
     { label: "method", value: "rrf" },
@@ -96,7 +96,7 @@ test("a cue whose recall abstains is a transcript row that reads No match with t
   const duplicate = { ...skill, stage: "rejected", rejection: "duplicate" }
   const missed = entry({ outcome: "abstained", abstention: "no_match", items: [duplicate], injectedTokens: 0 })
   expect(recallVisible(missed)).toBe(true)
-  expect(recallSummary(missed)).toMatchObject({ title: "No match · command cargo build", memories: 0, skills: 0, label: "No match · command cargo build · 18 ms · ~0 tokens" })
+  expect(recallSummary(missed)).toMatchObject({ title: "No match · command cargo build", memories: 0, skills: 0, label: "No match · command cargo build · 18 ms · ~0 tokens · rust-build: duplicate" })
   expect(recallDetails(missed).header).toContainEqual({ label: "outcome", value: "no match · no_match" })
   expect(recallDetails(missed).withheld.map((item) => item.title)).toEqual(["skill rust-build"])
   const budget = entry({ outcome: "abstained", abstention: "out_of_budget", items: [{ ...skill, stage: "rejected", rejection: "over_budget" }], injectedTokens: 0 })

@@ -45,7 +45,7 @@ impl Tool for Memory {
     fn definition(&self, name: &str) -> ToolDefinition {
         ToolDefinition {
             name: name.into(),
-            description: "Durable OKF v0.3 Markdown knowledge for the active workspace. Relevant concepts are recalled automatically; use this tool to record or maintain knowledge, not to search for it.\nscope defaults to the active Git repository and may be 'knowledge' for concepts shared across repositories; outside Git only the knowledge scope is available.\nwrite stores one concept as complete Markdown: frontmatter with a nonempty type, then a body. A new or meaningfully changed concept needs sources cited by [^id] footnotes in prose, an explicit verified field (verified: [] when nothing was verified) and at least one tag; a write missing any of these is refused with an error that names the gap. Call template with a kind (fact, decision, constraint, preference, lesson, troubleshooting, procedure, reference, known-issue, experience) for the canonical shape. The harness stamps generated authorship, never accepts new verified events or human actors from the agent, rejects credentials, and answers a near-duplicate with duplicateOf instead of storing it. Replace an existing concept by passing its current digest; read it first.\nmodel-install downloads the pinned embedding model for semantic recall once, verifies every file against its pinned SHA-256 and size, and needs authorized true; recall loads it offline afterwards.\nsupersede points a concept at its current replacement and retire marks it deprecated; both keep the file and need the current digest. review lists stale, deprecated, unverified, draft, conflicting, and invalid knowledge. delete moves an entry to recoverable trash, trash lists it, restore returns it without overwriting, purge permanently removes one exact trash entry, and vacuum previews derived cleanup (dryRun defaults true). graph exports an offline HTML graph.\nIDs are lowercase paths without extensions; index and log are reserved. Store only verified, durable, non-obvious knowledge that cites its sources; never store transient task state, transcripts, logs, secrets, credentials, private URLs, or speculation.".into(),
+            description: "Durable OKF v0.3 Markdown knowledge for the active workspace. Relevant concepts are recalled automatically; use this tool to record or maintain knowledge, not to search for it.\nscope defaults to the active Git repository and may be 'knowledge' for concepts shared across repositories; outside Git only the knowledge scope is available.\nwrite stores one concept as complete Markdown: frontmatter with a nonempty type, then a body. A new or meaningfully changed concept needs sources cited by [^id] footnotes in prose, an explicit verified field (verified: [] when nothing was verified) at least one tag, and either a valid stale_after deadline or x-ycoding-non-expiring: true; a write missing any of these is refused with an error that names the gap. Call template with a kind (fact, decision, constraint, preference, lesson, troubleshooting, procedure, reference, known-issue, experience) for the canonical shape. The harness stamps generated authorship, never accepts new verified events or human actors from the agent, rejects credentials, and answers a near-duplicate with duplicateOf instead of storing it. Replace an existing concept by passing its current digest; read it first.\nmodel-install downloads the pinned embedding model for semantic recall once, verifies every file against its pinned SHA-256 and size, and needs authorized true; recall loads it offline afterwards.\nsupersede points a concept at its current replacement and retire marks it deprecated; both keep the file and need the current digest. review lists stale, deprecated, unverified, draft, conflicting, and invalid knowledge. delete moves an entry to recoverable trash, trash lists it, restore returns it without overwriting, purge permanently removes one exact trash entry, and vacuum previews derived cleanup (dryRun defaults true). graph exports an offline HTML graph.\nIDs are lowercase paths without extensions; index and log are reserved. Store only verified, durable, non-obvious knowledge that cites its sources; never store transient task state, transcripts, logs, secrets, credentials, private URLs, or speculation.".into(),
             input_schema: parse_json(include_str!("memory.input-schema.json")).unwrap(),
             output_schema: Some(parse_json(include_str!("memory.output-schema.json")).unwrap()),
             cache: None,
@@ -558,6 +558,18 @@ fn signals_output(signals: &memory::okf::Signals) -> JsonValue {
     fields.insert("current".into(), JsonValue::Bool(signals.current));
     fields.insert("trust".into(), json_string(signals.trust.name()));
     fields.insert("stale".into(), JsonValue::Bool(signals.stale));
+    fields.insert(
+        "freshnessPolicy".into(),
+        json_string(if signals.malformed_stale_after {
+            "invalid".to_owned()
+        } else if signals.non_expiring {
+            "non_expiring".to_owned()
+        } else if signals.stale_after.is_some() {
+            "deadline".to_owned()
+        } else {
+            "missing".to_owned()
+        }),
+    );
     if let Some(deadline) = &signals.stale_after {
         fields.insert("staleAfter".into(), json_string(deadline.clone()));
     }

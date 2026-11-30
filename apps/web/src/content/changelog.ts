@@ -22,6 +22,21 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.13.8",
+    date: "2026-11-30",
+    title: "Cue & Recall and built-in agent direction",
+    tags: ["Fixed", "Changed"],
+    changes: [
+      { tag: "Fixed", text: "Fit whole references to the provider request, with an automatic budget of 8,192 tokens by default." },
+      { tag: "Fixed", text: "Show why references were skipped and separate a memory’s type, verification, and freshness." },
+      { tag: "Fixed", text: "Keep separate recall rows for separate turns, including after reopening a session." },
+      { tag: "Fixed", text: "Require cited sources, an explicit verification state, and a freshness policy when saving a new or changed memory." },
+      { tag: "Changed", text: "Built-in agents follow the latest explicit direction within the active permissions and guardrails, without reviving earlier plans or pauses." },
+      { tag: "Changed", text: "Agents lead with the verified answer to direct questions and check open facts before replying." },
+      { tag: "Changed", text: "Agents treat reports of wrong behavior as defects to reproduce and fix, including missing or contradictory values in existing fields." },
+    ],
+  },
+  {
     version: "0.13.7",
     date: "2026-11-29",
     title: "macOS desktop control and reconnect fixes",

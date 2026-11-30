@@ -29,6 +29,8 @@ export type RecallItem = {
     readonly type: string
     readonly trust: string
     readonly freshness: string
+    readonly freshnessReason?: "missing_deadline" | "invalid_deadline" | "non_expiring" | "review_due"
+    readonly currentVerifications?: number
     readonly lifecycle: string
   }
   readonly tokens?: number
@@ -68,7 +70,7 @@ export type RecallTarget = {
 export type RecallItemDetail = {
   readonly title: string
   readonly rows: readonly RecallRow[]
-  readonly target: RecallTarget
+  readonly target?: RecallTarget
 }
 
 export type RecallDetails = {
@@ -86,6 +88,7 @@ export type RecallSummary = {
   readonly skills: number
   readonly elapsed: string
   readonly tokens: string
+  readonly skips: readonly string[]
 }
 
 const methods: readonly string[] = ["explicit", "cue", "exact", "bm25", "semantic", "rrf"]
@@ -124,6 +127,7 @@ function readItem(value: unknown): RecallItem | undefined {
   if (item.kind !== "memory" && item.kind !== "skill") return undefined
   if (!stage || !stages.includes(stage) || !method || !methods.includes(method)) return undefined
   const okf = record(item.okf)
+  const freshnessReason = okf?.freshnessReason
   const scores = readScores(item.scores)
   return {
     kind: item.kind,
@@ -135,7 +139,10 @@ function readItem(value: unknown): RecallItem | undefined {
     ...(text(item.rejection) ? { rejection: text(item.rejection)! } : {}),
     source: { id: sourceID, revision },
     ...(okf && text(okf.type) && text(okf.trust) && text(okf.freshness) && text(okf.lifecycle)
-      ? { okf: { type: text(okf.type)!, trust: text(okf.trust)!, freshness: text(okf.freshness)!, lifecycle: text(okf.lifecycle)! } }
+      ? { okf: { type: text(okf.type)!, trust: text(okf.trust)!, freshness: text(okf.freshness)!, lifecycle: text(okf.lifecycle)!,
+          ...(freshnessReason === "missing_deadline" || freshnessReason === "invalid_deadline" || freshnessReason === "non_expiring" || freshnessReason === "review_due" ? { freshnessReason } : {}),
+          ...(count(okf.currentVerifications) === undefined ? {} : { currentVerifications: count(okf.currentVerifications)! }),
+        } }
       : {}),
     ...(count(item.tokens) === undefined ? {} : { tokens: count(item.tokens)! }),
   }
@@ -188,8 +195,10 @@ export function foldRecallEvent(state: RecallState, value: unknown): RecallState
   }
   if (event.type !== "session.recall.recorded") return state
   const entry = readRecall(event, data, state.cues)
-  if (!entry) return state
-  const entries = [...state.entries.filter((item) => item.id !== entry.id && item.key !== entry.key), entry].toSorted(
+  if (!entry || state.entries.some((item) => item.id === entry.id)) return state
+  const prior = state.entries.find((item) => item.key === entry.key)
+  if (prior && (prior.created > entry.created || (prior.created === entry.created && prior.id.localeCompare(entry.id) >= 0))) return state
+  const entries = [...state.entries.filter((item) => item.key !== entry.key), entry].toSorted(
     (a, b) => a.created - b.created || a.id.localeCompare(b.id),
   )
   return { ...state, entries }
@@ -209,6 +218,25 @@ const shownNames = 3
 
 const cueLabel = (cue: RecallCue) => [cue.kind, cue.subject].filter(Boolean).join(" ")
 
+const protectedSkip = (item: RecallItem) => !delivered.has(item.stage) &&
+  (item.rejection === "denied" || item.rejection === "disabled" || item.rejection === "out_of_scope" || item.rejection === "untrusted")
+
+function skipReason(item: RecallItem) {
+  const reason = (item.rejection ?? item.stage).replaceAll("_", " ")
+  if (item.rejection !== "stale") return reason
+  switch (item.okf?.lifecycle) {
+    case "deprecated": return "deprecated; review or replace the concept"
+    case "superseded": return "superseded; use the replacement"
+    case "archived": return "archived; use a current concept"
+    case "unknown": return "unknown lifecycle; set a recognized status"
+  }
+  switch (item.okf?.freshnessReason) {
+    case "invalid_deadline": return "invalid freshness policy; set a valid deadline or mark the concept non-expiring"
+    case "review_due": return "stale; review the claim before setting a new deadline"
+    default: return reason
+  }
+}
+
 function outcomeTitle(entry: RecallEntry, injected: readonly RecallItem[], memories: number, skills: number) {
   if (entry.outcome === "abstained")
     return entry.abstention && entry.abstention !== "no_match" ? `No match (${entry.abstention.replaceAll("_", " ")})` : "No match"
@@ -216,9 +244,8 @@ function outcomeTitle(entry: RecallEntry, injected: readonly RecallItem[], memor
     ...(memories > 0 ? [plural(memories, "memory", "memories")] : []),
     ...(skills > 0 ? [plural(skills, "skill", "skills")] : []),
   ]
-  const ordered = [...injected.filter((item) => item.kind === "memory"), ...injected.filter((item) => item.kind === "skill")]
-  const names = ordered.slice(0, shownNames).map((item) => item.id)
-  const more = ordered.length > shownNames ? ` +${ordered.length - shownNames} more` : ""
+  const names = injected.slice(0, shownNames).map((item) => item.id)
+  const more = injected.length > shownNames ? ` +${injected.length - shownNames} more` : ""
   const verb = entry.outcome === "restored" ? "Restored" : "Recalled"
   return parts.length > 0 ? `${verb} ${parts.join(" · ")}: ${names.join(", ")}${more}` : verb
 }
@@ -230,9 +257,11 @@ export function recallSummary(entry: RecallEntry): RecallSummary {
   const elapsed = formatElapsed(entry.elapsedMs)
   const tokens = `~${plural(entry.injectedTokens, "token", "tokens")}`
   const outcome = outcomeTitle(entry, injected, memories, skills)
-  const title = escapeDisplayText(entry.cue ? `${outcome} · ${cueLabel(entry.cue)}` : outcome)
+  const skips = entry.items.filter((item) => !delivered.has(item.stage) && item.rejection)
+    .map((item) => escapeDisplayText(protectedSkip(item) ? skipReason(item) : `${item.id}: ${skipReason(item)}`))
+  const title = escapeDisplayText([outcome, entry.cue && cueLabel(entry.cue)].filter(Boolean).join(" · "))
   const meta = `${elapsed} · ${tokens}`
-  return { label: `${title} · ${meta}`, title, meta, memories, skills, elapsed, tokens }
+  return { label: [title, meta, ...skips].join(" · "), title, meta, memories, skills, elapsed, tokens, skips }
 }
 
 function relevance(item: RecallItem) {
@@ -248,15 +277,18 @@ function relevance(item: RecallItem) {
 }
 
 function itemDetail(item: RecallItem, withheld: boolean): RecallItemDetail {
+  if (protectedSkip(item)) return { title: "Protected item", rows: [{ label: "outcome", value: skipReason(item) }] }
   const rows: [string, string | undefined][] = [
     ["outcome", withheld ? [item.stage, item.rejection].filter(Boolean).join(" · ") : undefined],
     ["method", item.method],
     ["relevance", relevance(item)],
     ["reason", item.reason || undefined],
     ["source", `${item.source.id} @ ${item.source.revision}`],
-    ["type", item.okf?.type],
+    ["type", item.okf?.type === "Verified Fact" ? "Fact" : item.okf?.type],
     ["trust", item.okf?.trust],
+    ["verification evidence", item.okf?.currentVerifications === undefined ? undefined : plural(item.okf.currentVerifications, "current recorded event", "current recorded events")],
     ["freshness", item.okf?.freshness],
+    ["freshness reason", item.okf?.freshnessReason?.replaceAll("_", " ")],
     ["lifecycle", item.okf?.lifecycle],
     ["tokens", item.tokens === undefined ? undefined : `~${item.tokens}`],
   ]
