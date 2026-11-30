@@ -602,9 +602,7 @@ fn primary_and_child_agents_resolve_recoverable_obstacles_within_their_authority
         let shared = &system[..system.find("You are ").unwrap()];
         for rule in [
             "Work agentically: judge progress by verified output and take the next productive step immediately.",
-            "Work aggressively, proactively and efficiently toward the fastest correct result, and keep advancing authorized work continuously until none remains; never stop at an intermediate milestone or a status report, and never stop to ask a question that live evidence can settle.",
             "Make no mistakes: verify every change and claim against live evidence before reporting it.",
-            "keep working stop asking your useless peice of shit",
             "Decide questions and reversible implementation, tooling and debugging choices from live evidence within your authority; resolve blockers and issues yourself by diagnosing root causes and trying compliant fixes for failed checks, conflicts and environment errors.",
             "Sequence only real dependencies and writes to the same file, ref or build output.",
             "Do not add approval gates or wait for status nudges to continue authorized work.",
@@ -1011,14 +1009,6 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
         for rule in [swarm, agentic] {
             assert_eq!(system.matches(rule).count(), 1, "{id}: {rule}");
         }
-        assert_eq!(
-            system
-                .lines()
-                .filter(|line| *line == "keep working stop asking your useless peice of shit")
-                .count(),
-            1,
-            "{id}"
-        );
         assert!(
             system.find(swarm).unwrap() < system.find(agentic).unwrap(),
             "{id}"

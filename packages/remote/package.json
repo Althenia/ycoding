@@ -6,7 +6,11 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./transport": "./src/transport.ts",
+    "./wire": "./src/wire.ts",
+    "./endpoint": "./src/endpoint.ts",
+    "./bun-attachment": "./src/bun-attachment.ts"
   },
   "scripts": {
     "test": "bun test test/*.test.ts",

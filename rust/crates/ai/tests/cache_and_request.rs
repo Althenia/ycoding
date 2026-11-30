@@ -569,6 +569,36 @@ fn public_openai_responses_endpoint_marks_every_candidate_without_prefix_reserve
 }
 
 #[test]
+fn public_responses_keeps_early_wire_breakpoints_when_recall_changes() {
+    let route = Route::openai_responses();
+    let mut request = gpt_request(route.clone(), None, 70, "implicit");
+    request.tools.push(tool("lookup"));
+    let wire = |request: &Request| -> serde_json::Value {
+        serde_json::from_str(&route.prepare(request).unwrap().encoded_body).unwrap()
+    };
+    let mut recall = Message::user("First repository reference");
+    recall.volatile = true;
+    request.messages.push(recall);
+    let first = wire(&request);
+    request.messages.pop();
+    request.messages.extend([
+        Message::assistant(vec![Part::Text("First answer".into())]),
+        Message::user("Next question"),
+    ]);
+    let mut recall = Message::user("Second repository reference");
+    recall.volatile = true;
+    request.messages.push(recall);
+    let second = wire(&request);
+    let prior = first["input"].as_array().unwrap();
+    assert_eq!(prior.len(), 72);
+    assert_eq!(&second["input"].as_array().unwrap()[..71], &prior[..71]);
+    assert!(prior[70].to_string().contains("prompt_cache_breakpoint"));
+    assert!(!prior[71].to_string().contains("prompt_cache_breakpoint"));
+    assert_eq!(first["tools"], second["tools"]);
+    assert_eq!(second["prompt_cache_options"]["mode"], "explicit");
+}
+
+#[test]
 fn volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes() {
     use ycoding_ai::providers;
 

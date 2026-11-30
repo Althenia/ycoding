@@ -117,6 +117,7 @@ export async function renderScreen(input: {
   }
 
   return {
+    backendURL: server.url.href,
     events,
     renderer: setup.renderer,
     /**

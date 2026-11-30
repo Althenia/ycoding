@@ -7,18 +7,29 @@ const byVersion = (version: string) => RELEASES.find((item) => item.version === 
 const after = (version: string) => RELEASES[RELEASES.findIndex((item) => item.version === version) + 1]
 
 describe("release entries", () => {
-  test("lists v0.14.0 first and covers the shipping clients and remote attachments", async () => {
+  test("lists the retained-client v0.14.0 first and matches its release notes", async () => {
     const entry = RELEASES[0]
-    expect(entry).toMatchObject({ version: "0.14.0", title: "Native macOS clients and remote image reads", tags: ["Added", "Changed"] })
+    expect(entry?.version).toBe("0.14.0")
     const notes = await Bun.file(new URL("../../../../docs/releases/v0.14.0.md", import.meta.url)).text()
-    expect(notes).toStartWith("# YCoding v0.14.0\n")
-    for (const term of ["native terminal client", "native YCoding Desktop app", "MoQ draft 16"]) {
-      expect(entry?.changes.some((change) => change.text.includes(term))).toBe(true)
-    }
-    for (const heading of ["Native terminal client", "Native Desktop", "Remote Web attachments"]) {
-      expect(notes).toContain(`## ${heading}\n`)
-    }
-    expect(after("0.14.0")?.version).toBe("0.13.7")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.14.0")?.version).toBe("0.13.8")
+  })
+
+  test("retains v0.13.8 and matches its release notes", async () => {
+    const entry = byVersion("0.13.8")
+    expect(entry).toMatchObject({ version: "0.13.8", title: "Cue & Recall and built-in agent direction", tags: ["Fixed", "Changed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.13.8.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.13.8\n")
+    const [, fixes, changes] = notes.split(/^## (?:Fixed|Changed)\n/m)
+    expect(entry?.changes).toEqual([
+      ...[...(fixes ?? "").matchAll(/^- (.+)$/gm)].map((match) => ({ tag: "Fixed" as const, text: match[1]! })),
+      ...[...(changes ?? "").matchAll(/^- (.+)$/gm)].map((match) => ({ tag: "Changed" as const, text: match[1]! })),
+    ])
+    expect(after("0.13.8")?.version).toBe("0.13.7")
   })
 
   test("retains v0.13.7 and matches its release notes", async () => {
@@ -1991,8 +2002,9 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 71)).toEqual([
+    expect(versions.slice(0, 72)).toEqual([
       "0.14.0",
+      "0.13.8",
       "0.13.7",
       "0.13.6",
       "0.13.5",
