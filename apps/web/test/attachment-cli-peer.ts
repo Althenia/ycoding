@@ -47,8 +47,8 @@ class RelaySocket {
       },
       socket: {
         send(message) {
-          assert(message instanceof Uint8Array)
-          const bytes = message.slice().buffer
+          if (!(message instanceof Uint8Array)) throw new TypeError("Expected binary QMux record")
+          const bytes = Uint8Array.from(message as Uint8Array).buffer
           queueMicrotask(() => {
             if (closed) return
             // Cut a multi-record group before FIN or publisher termination.
