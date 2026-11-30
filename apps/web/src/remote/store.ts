@@ -811,7 +811,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (scope === undefined) return
     invalidateUsage()
     void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
-    void queryClient.invalidateQueries({ queryKey: remoteKeys.autonomyDefaults(scope) }, { cancelRefetch: false })
     void queryClient.invalidateQueries({ queryKey: remoteKeys.dots(scope) }, { cancelRefetch: false })
   }
 
