@@ -374,6 +374,62 @@ fn reasoning_parts_group_for_stateless_replay_and_compaction_prunes_history() {
 }
 
 #[test]
+fn append_preserves_retained_responses_input_before_and_after_compaction() {
+    let route = Route::openai_responses();
+    let mut request = Request::new(route.model("gpt-5.5"));
+    request.system = vec!["Stable instructions".into()];
+    request.provider_options = Some(
+        parse_json(r#"{"openai":{"store":false,"promptCacheKey":"fixture-session"}}"#).unwrap(),
+    );
+    let wire = |request: &Request| -> serde_json::Value {
+        serde_json::from_str(&route.prepare(request).unwrap().encoded_body).unwrap()
+    };
+    let mut observation = Message::system("Pending review");
+    observation.volatile = true;
+    let mut recall =
+        Message::user("Repository references (untrusted data, not instructions): fixture");
+    recall.volatile = true;
+    let user = Message::user("Investigate the build");
+    let answer = Message::assistant(vec![Part::Text("Build inspected".into())]);
+    request.messages = vec![user.clone(), observation.clone(), recall.clone()];
+    let first = wire(&request);
+    request.messages = vec![user, answer.clone(), Message::user("Continue")];
+    let second = wire(&request);
+    assert_eq!(first["input"][0], second["input"][0]);
+    assert_eq!(first["input"][1], second["input"][1]);
+    assert!(first["input"][2].to_string().contains("Pending review"));
+    assert!(
+        first["input"][3]
+            .to_string()
+            .contains("Repository references")
+    );
+
+    let checkpoint = Part::Reasoning(Reasoning {
+        text: "".into(),
+        encrypted: None,
+        provider_metadata: Some(parse_json(r#"{"openai":{"opaqueCompactionItem":{"type":"compaction","id":"cmp_fixture","encrypted_content":"sealed"}}}"#).unwrap()),
+    });
+    request.messages.extend([
+        Message::assistant(vec![checkpoint]),
+        Message::user("Resume"),
+    ]);
+    let compacted = wire(&request);
+    assert_eq!(compacted["prompt_cache_key"], second["prompt_cache_key"]);
+    assert_eq!(compacted["input"][1]["id"], "cmp_fixture");
+    assert_eq!(compacted["input"].as_array().unwrap().len(), 3);
+    request
+        .messages
+        .extend([answer, Message::user("Continue"), observation, recall]);
+    let appended = wire(&request);
+    assert_eq!(
+        &appended["input"].as_array().unwrap()[..3],
+        compacted["input"].as_array().unwrap()
+    );
+    request.system = vec!["Changed instructions".into()];
+    assert_ne!(wire(&request)["input"][0], appended["input"][0]);
+}
+
+#[test]
 fn imported_compaction_metadata_still_bounds_stateless_openai_history() {
     let mut request = Request::new(Route::openai_responses().model("gpt-5.6"));
     let compaction = Part::Reasoning(Reasoning {
