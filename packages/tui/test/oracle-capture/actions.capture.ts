@@ -2,7 +2,7 @@ import { test } from "bun:test"
 import { AutonomyFixture } from "../fixture/autonomy"
 import { json, sessionSnapshot } from "../fixture/tui-client"
 import { renderScreen } from "../screen/harness"
-import { encode, fixtures, idle, stableRoute, route, sessionID, type Screen } from "./common"
+import { encode, fixtures, freezeSpinners, idle, stableRoute, route, sessionID, type Screen } from "./common"
 
 type Step = (screen: Screen) => Promise<void>
 type Handler = (url: URL, request: Request) => Promise<Response | undefined> | Response | undefined
@@ -73,6 +73,9 @@ const forkRoute: Handler = (url) => url.pathname === `/api/session/${sessionID}/
 test("fork dialog", () => capture("fork", 110, 50, [type("/fork"), key("RETURN")], forkRoute), 40_000)
 test("fork dialog narrow", () => capture("fork", 80, 24, [type("/fork"), key("RETURN")], forkRoute), 40_000)
 test("fork dialog down", () => capture("fork-down", 110, 50, [type("/fork"), key("RETURN"), async (screen) => screen.input.pressArrow("down")], forkRoute), 40_000)
+const forkHeld: Handler = (url, request) =>
+  request.method !== "GET" && url.pathname === `/api/session/${sessionID}/fork` ? new Promise<Response>(() => {}) : forkRoute(url, request)
+test("fork pending", () => capture("fork-pending", 110, 50, [type("/fork"), key("RETURN"), key("RETURN"), key("RETURN"), freezeSpinners], forkHeld), 40_000)
 
 const arrow = (direction: "up" | "down" | "left" | "right"): Step => async (screen) => screen.input.pressArrow(direction)
 test("subagent picker", () => capture("subagents", 110, 50, [arrow("down")]), 40_000)

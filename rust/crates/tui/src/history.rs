@@ -384,31 +384,26 @@ fn timeline(
     (options, targets)
 }
 
-fn followed(
+pub(crate) fn followed(
     select: &Select,
-    message: Option<&str>,
     options: &[SelectOption],
-    targets: &[Option<(String, String)>],
     size: (usize, usize),
+    matches: impl Fn(usize) -> bool,
 ) -> Select {
     let mut select = select.clone();
     let view = View::new(options, &select.filter.text, &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
-    follow(&mut select, message, &view, targets, viewport);
+    follow(&mut select, &view, viewport, matches);
     select
 }
 
-fn follow(
+pub(crate) fn follow(
     select: &mut Select,
-    message: Option<&str>,
     view: &View,
-    targets: &[Option<(String, String)>],
     viewport: usize,
+    matches: impl Fn(usize) -> bool,
 ) {
-    let found = view
-        .order
-        .iter()
-        .position(|at| targets[*at].as_ref().map(|(id, _)| id.as_str()) == message);
+    let found = view.order.iter().position(|at| matches(*at));
     let index = found.unwrap_or_else(|| select.selected.min(view.order.len().saturating_sub(1)));
     if index != select.selected {
         select.move_to(index, view, viewport, false);
@@ -510,7 +505,9 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let (options, targets) = timeline(app, crate::fork::local_offset);
             let view = View::new(&options, &select.filter.text, &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            follow(&mut select, message.as_deref(), &view, &targets, viewport);
+            follow(&mut select, &view, viewport, |at| {
+                targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+            });
             match select.key(key, &view, viewport) {
                 Outcome::Close => {}
                 Outcome::Submit(index) => match targets[index].clone() {
@@ -551,6 +548,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         failure: "Failed to copy to clipboard",
                     }),
                     "Fork from here" => {
+                        app.actions.fork = Some(crate::fork::Picker::Forking);
                         Next::Act(actions::Next::Act(actions::Op::Fork(Some(id), Some(text))))
                     }
                     "Revert to here" => Next::Act(actions::Next::Act(actions::Op::Undo(id, text))),
@@ -896,7 +894,9 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     let panel = match dialog {
         Dialog::Timeline(select, message) => {
             let (options, targets) = timeline(app, crate::fork::local_offset);
-            let select = followed(select, message.as_deref(), &options, &targets, size);
+            let select = followed(select, &options, size, |at| {
+                targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+            });
             panel(
                 "Session timeline · loaded history",
                 &select,
@@ -982,7 +982,9 @@ pub(crate) fn timeline_panel(
         return None;
     };
     let (options, targets) = timeline(app, offset);
-    let select = followed(select, message.as_deref(), &options, &targets, size);
+    let select = followed(select, &options, size, |at| {
+        targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+    });
     Some(panel(
         "Session timeline · loaded history",
         &select,
@@ -1659,7 +1661,9 @@ mod tests {
                 panic!("Timeline is open");
             };
             let (options, targets) = timeline(app, |_| 0);
-            let select = followed(select, message.as_deref(), &options, &targets, size);
+            let select = followed(select, &options, size, |at| {
+                targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+            });
             targets[select.selected].clone().map(|(id, _)| id)
         };
         app.press(Key::Ctrl('x'), size);
@@ -1724,7 +1728,10 @@ mod tests {
             ))
         );
         assert!(app.history.dialog.is_none());
-        assert!(app.actions.fork.is_none());
+        assert!(matches!(
+            app.actions.fork,
+            Some(crate::fork::Picker::Forking)
+        ));
     }
 
     #[test]
