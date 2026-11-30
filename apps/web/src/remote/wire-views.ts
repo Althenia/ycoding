@@ -2,8 +2,6 @@ import {
   RemoteLimits,
   WireLimit,
   type RemoteNotice,
-  type RemoteAlertDetail,
-  type RemoteQuota,
   type ParseResult,
 } from "@ycoding-ai/remote"
 import type { LatencySample } from "./latency"
@@ -420,24 +418,13 @@ export type AuthStatusView = {
   readonly message?: string
   readonly time: { readonly created: number; readonly expires: number }
 }
-export type NoticePresentationView =
-  | { readonly kind: "notice"; readonly notice: RemoteNotice; readonly detail?: RemoteAlertDetail }
-  | { readonly kind: "offline"; readonly at: number }
-  | (RemoteQuota & { readonly kind: "quota" })
 export type NoticePageView = {
   readonly notices: readonly RemoteNotice[]
   readonly total: number
   readonly next?: string
   readonly unavailable: boolean
 }
-export type NoticeFrame =
-  | { readonly type: "notice.added"; readonly notices: readonly RemoteNotice[]; readonly total: number }
-  | { readonly type: "notice.removed"; readonly ids: readonly string[]; readonly total: number }
-  | { readonly type: "notice.cleared" }
-  | { readonly type: "notice.unavailable" }
-  | { readonly type: "notice.offline"; readonly at: number }
-  | (RemoteQuota & { readonly type: "notice.quota"; readonly at: number })
-  | { readonly type: "notice.present"; readonly items: readonly NoticePresentationView[] }
+
 
 export function validReviewItemID(value: unknown): value is string {
   return typeof value === "string" && value.length <= 128 && /^rvw_[A-Za-z0-9_-]+$/.test(value)
@@ -602,3 +589,5 @@ export function readNoticePageView(value: unknown): ParseResult<NoticePageView> 
     },
   }
 }
+
+export type { NoticeFrame, NoticePresentationView } from "./transport"

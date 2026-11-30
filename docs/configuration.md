@@ -445,6 +445,16 @@ Relay sign-in is restricted by a server-only allowlist. `GOOGLE_ALLOWED_EMAILS` 
 
 Provisioning is an operator action in `infra/cloudflare`. `wrangler.jsonc` selects the Durable Object and D1 bindings, the static-assets binding for the built web client, and the custom domain; the Google secrets are set with `wrangler secret put`.
 
+### Remote attachments in the Bun clients
+
+The Bun terminal launcher reads a managed attachment with
+`ycoding remote attachment --profile /absolute/path/to/profile.json <sessionID> <digest>`.
+It writes JSON containing the MIME type, byte count and base64 data after the relay settles the read and the SHA-256 digest matches.
+
+Keep the profile in a private file readable only by the client user. Set `origin` to the HTTPS relay origin, `deviceID` to the enrolled device, and `sessionToken` to the current signed-in owner's `yc_session` cookie value. To use this route for the Bun Desktop attachment view or the interactive TUI’s **Export Remote attachment** command, set `backendURL` in the profile to the exact local backend URL for that device and set `YCODING_REMOTE_ATTACHMENT_PROFILE` to the profile's absolute path when launching the client. The TUI saves the selected attachment to a private temporary file and shows its path. Other backend selections use their ordinary local attachment reader. Refresh the profile when the owner's session expires.
+
+Each Remote read opens an authenticated v5 client connection to the device and consumes the declared attachment over draft-16 QMux WebSocket. A failed read requires a fresh request. Session events and mutations continue on their existing connections.
+
 ## Rejected configuration keys
 
 A rejected key is dropped with a diagnostic; the rest of its document still loads. Rejected keys are:

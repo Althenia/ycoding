@@ -174,6 +174,8 @@ Owns the macOS Electrobun application: the Bun main process (`src/bun/index.ts`)
 
 `infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId` and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory. The Worker authenticates browser users and enrolled devices before forwarding closed relay operations.
 
+The Remote package owns the v5 relay client transport, request encoding and managed attachment carrier shared by Web and Bun. Web supplies browser visibility and network events. The Bun terminal and Desktop clients open a separate, owner-authenticated relay connection for an explicitly configured Remote attachment read. Their local backend connection continues to own Session subscriptions, replay cursors and writes.
+
 The native runtime owns the outbound remote connector and its device credentials. The CLI and TUI use authenticated revision-5 operations to enroll the backend, read its connection state, and change its remote access preference. The connector forwards the closed operation set to the local runtime, which resolves each Session's Location and enforces its authority. The TUI remains a client and does not own the remote connection's agent Session.
 
 ## Runtime flow

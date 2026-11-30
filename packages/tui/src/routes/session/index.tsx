@@ -15,7 +15,7 @@ import {
 } from "solid-js"
 import path from "node:path"
 import { EOL, tmpdir } from "node:os"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, unlink, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
 import { useCoordinationOptional } from "../../context/coordination"
 import { useProjectClock } from "./project-members"
@@ -824,6 +824,8 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   createEffect(() => { if (history()?.before) setLoadedOlderHistory(true) })
   const [following, setFollowing] = createSignal(props.viewports?.get(mountedSessionID)?.follow !== false)
   const [paging, setPaging] = createSignal(false)
+  const attachmentLifetime = new AbortController()
+  onCleanup(() => attachmentLifetime.abort())
   let disposed = false
   let positioned = false
   onCleanup(() => { disposed = true })
@@ -1665,6 +1667,58 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
           toast.show({ message: "Failed to copy session transcript", variant: "error" })
         }
         dialog.clear()
+      },
+    },
+    {
+      title: "Export Remote attachment",
+      id: "session.attachment.export",
+      group: "Session",
+      enabled: !!process.env.YCODING_REMOTE_ATTACHMENT_PROFILE && !!client.baseUrl(),
+      run: () => {
+        const profile = process.env.YCODING_REMOTE_ATTACHMENT_PROFILE
+        const backend = client.baseUrl()
+        if (!profile || !backend) return
+        const sessionID = route.sessionID
+        const epoch = client.api.transport.connectionEpoch
+        const current = () =>
+          !disposed &&
+          route.sessionID === sessionID &&
+          epoch === client.api.transport.connectionEpoch &&
+          client.connection.status() === "connected"
+        const options = messages().flatMap((message) =>
+          message.type === "user"
+            ? (message.files ?? []).map((file) => ({
+                title: escapeTerminalText(file.name ?? file.content.digest),
+                value: file.content.digest,
+              }))
+            : [],
+        )
+        dialog.replace(() => (
+          <DialogSelect
+            title="Export Remote attachment"
+            options={options}
+            onSelect={async ({ value: digest }) => {
+              dialog.clear()
+              try {
+                const { readRelayAttachment } = await import("../../../../remote/src/bun-attachment")
+                const file = await readRelayAttachment(
+                  profile,
+                  { sessionID, digest },
+                  attachmentLifetime.signal,
+                  backend,
+                )
+                if (!current()) return
+                if (!file) throw new Error("The Remote attachment profile belongs to a different backend.")
+                const filepath = path.join(tmpdir(), `attachment-${crypto.randomUUID()}`)
+                await writeFile(filepath, Buffer.from(file.data, "base64"), { flag: "wx", mode: 0o600 })
+                if (!current()) return await unlink(filepath)
+                await DialogExportResult.show(dialog, filepath)
+              } catch (error) {
+                if (current()) toast.error(error)
+              }
+            }}
+          />
+        ))
       },
     },
     {
