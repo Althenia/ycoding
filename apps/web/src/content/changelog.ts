@@ -27,6 +27,7 @@ export const RELEASES: readonly ReleaseEntry[] = [
     title: "Cue & Recall and built-in agent direction",
     tags: ["Fixed", "Changed"],
     changes: [
+      { tag: "Fixed", text: "Captured changes keeps visible files and the transcript scroll position steady while child changes load." },
       { tag: "Fixed", text: "Fit whole references to the provider request, with an automatic budget of 8,192 tokens by default." },
       { tag: "Fixed", text: "Show why references were skipped and separate a memory’s type, verification, and freshness." },
       { tag: "Fixed", text: "Keep separate recall rows for separate turns, including after reopening a session." },
