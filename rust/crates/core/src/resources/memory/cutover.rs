@@ -260,7 +260,12 @@ pub fn published(base: &Path) -> Result<Option<PathBuf>, Error> {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    // Windows cannot open a directory as a flushable file; NTFS journals the rename metadata.
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn sync_tree(path: &Path) -> Result<(), Error> {
@@ -293,6 +298,8 @@ fn writable(path: &Path) {
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn remove_tree(path: &Path) -> Result<(), Error> {
@@ -318,6 +325,8 @@ fn seal(path: &Path) -> Result<(), Error> {
             fs::Permissions::from_mode(sealed_mode(meta.permissions().mode())),
         )?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -624,6 +633,7 @@ fn discover(base: &Path) -> Result<Vec<Root>, Stop> {
     Ok(roots)
 }
 
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
@@ -636,6 +646,26 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // Like EPERM from kill(pid, 0), a denied handle means another user's process exists.
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) != WAIT_OBJECT_0 }
+}
+
+#[cfg(unix)]
 fn hostname() -> Option<String> {
     let mut buffer = [0u8; 256];
     if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
@@ -643,6 +673,14 @@ fn hostname() -> Option<String> {
     }
     let end = buffer.iter().position(|byte| *byte == 0)?;
     String::from_utf8(buffer[..end].to_vec()).ok()
+}
+
+#[cfg(not(unix))]
+fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
 }
 
 fn age(path: &Path) -> Option<Duration> {
@@ -1169,6 +1207,7 @@ struct Identity {
     ino: u64,
 }
 
+#[cfg(unix)]
 fn identity(path: &Path) -> Result<Option<Identity>, Error> {
     use std::os::unix::fs::MetadataExt;
     match fs::symlink_metadata(path) {
@@ -1179,6 +1218,34 @@ fn identity(path: &Path) -> Result<Option<Identity>, Error> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(windows)]
+fn identity(path: &Path) -> Result<Option<Identity>, Error> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    };
+    // Backup semantics open a directory; the reparse-point flag identifies a link itself, as
+    // `symlink_metadata` does on Unix.
+    let file = match fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(Some(Identity {
+        dev: u64::from(info.dwVolumeSerialNumber),
+        ino: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    }))
 }
 
 fn is_directory(path: &Path) -> bool {
@@ -1337,15 +1404,29 @@ fn remove_intent(base: &Path) -> Result<(), Error> {
 }
 
 fn swap_stop(label: &str, error: io::Error) -> Stop {
-    let reason = match error.raw_os_error() {
-        Some(libc::EXDEV) => Reason::FenceUnavailable(
-            "the retained location is on another filesystem than the root".into(),
+    #[cfg(unix)]
+    let (crosses, unsupported) = (
+        error.raw_os_error() == Some(libc::EXDEV),
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)
         ),
-        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-            Reason::LegacyWriterMayReopen
-        }
-        _ if error.kind() == io::ErrorKind::Unsupported => Reason::LegacyWriterMayReopen,
-        _ => return Stop::Fail(error.into()),
+    );
+    // Windows reports ERROR_NOT_SAME_DEVICE as `CrossesDevices` and ERROR_INVALID_PARAMETER as
+    // `InvalidInput`; ERROR_NOT_SUPPORTED and the missing exchange report `Unsupported` below.
+    #[cfg(not(unix))]
+    let (crosses, unsupported) = (
+        error.kind() == io::ErrorKind::CrossesDevices,
+        error.kind() == io::ErrorKind::InvalidInput,
+    );
+    let reason = if crosses {
+        Reason::FenceUnavailable(
+            "the retained location is on another filesystem than the root".into(),
+        )
+    } else if unsupported || error.kind() == io::ErrorKind::Unsupported {
+        Reason::LegacyWriterMayReopen
+    } else {
+        return Stop::Fail(error.into());
     };
     Stop::Refuse(Refusal {
         root: label.to_owned(),
