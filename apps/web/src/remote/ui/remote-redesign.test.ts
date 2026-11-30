@@ -853,10 +853,9 @@ describe("tonal Sessions status labels", () => {
 })
 
 describe("borderless remote component planes", () => {
-  test("keeps carousel cells, autonomy rows, notification rows and Office chrome free of spreadsheet rules", async () => {
+  test("keeps carousel cells, notification rows and Office chrome free of spreadsheet rules", async () => {
     for (const [file, selectors] of [
       ["running-sessions.css", [".running-sessions__list", ".running-sessions__list li", ".running-sessions__item"]],
-      ["autonomous-panel.css", [".autonomous__row", ".autonomous__failure"]],
       ["notifications.css", [".yc-notification", ".yc-notification-panel__head", ".yc-notification-panel__foot"]],
       ["dots-connection.css", [".dots-connection__facts > div"]],
       ["../office/office.css", [".office-roster", ".office-roster__list", ".office-roster__row", ".office-attention"]],

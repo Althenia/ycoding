@@ -1,12 +1,11 @@
-import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { useRemote } from "../context"
-import { approvalModeWord, autonomyLabels } from "../autonomy"
+import { approvalModeWord, approvalWord, autonomyLabels, nextApprovalMode } from "../autonomy"
 import { goalProgressLabel, reviewItemsInScope } from "../projection"
 import { createRemoteQuery } from "../query"
-import { AutonomousDialog, autonomousDialogRequests } from "./autonomous-dialog"
 import { DotTrail } from "./dot-trail"
 import "./status-bar.css"
 
@@ -35,16 +34,14 @@ export function SessionStatusDetails() {
   </div>
 }
 
-export function ComposerStatus() {
+export function ComposerStatus(props: { readonly onCycleApproval: (trigger: HTMLElement) => void }) {
   const remote = useRemote()
   const [open, setOpen] = createSignal<"goal">()
-  const [autonomousOpen, setAutonomousOpen] = createSignal(false)
   const [phone, setPhone] = createSignal(false)
   const [goalSheet, setGoalSheet] = createSignal(false)
   const [leaving, setLeaving] = createSignal(false)
   const [draft, setDraft] = createSignal("")
   const [position, setPosition] = createSignal({ left: 8, top: 8, width: 320 })
-  let autonomousTrigger: HTMLButtonElement | undefined
   let goalTrigger: HTMLButtonElement | undefined
   let popover: HTMLDivElement | undefined
   let closeGoalSheet: (() => void) | undefined
@@ -53,6 +50,7 @@ export function ComposerStatus() {
   const goal = () => autonomy()?.goal
   const goalActive = () => goal()?.status === "active"
   const goalSetting = () => remote.state().mutations.some((mutation) => mutation.sessionID === view()?.id && mutation.operation === "session.goal.set" && mutation.state === "sending")
+  const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
   const modes = () => autonomy()?.effective ?? autonomy()
   const approval = () => approvalModeWord(modes())
   const details = () => {
@@ -60,6 +58,7 @@ export function ComposerStatus() {
     const label = approvalModeWord(current)
     return current && label === "Mixed" ? `Approval: ${label} · ${autonomyLabels(current).join(", ")}` : `Approval: ${label}`
   }
+  const switchTo = () => `Switch to ${approvalWord(nextApprovalMode(modes()))}`
   const close = (focus = false) => {
     if (!open() || leaving()) return
     const trigger = goalTrigger
@@ -102,7 +101,6 @@ export function ComposerStatus() {
       else popover?.querySelector<HTMLButtonElement>("button")?.focus()
     })
   }
-  createEffect(on(autonomousDialogRequests, () => { if (view()?.autonomy !== undefined) setAutonomousOpen(true) }, { defer: true }))
   onMount(() => {
     const media = window.matchMedia("(max-width: 767px)")
     const follow = () => {
@@ -130,7 +128,7 @@ export function ComposerStatus() {
   const goalPanel = () => <Show when={goal()?.status === "active"} fallback={<form onSubmit={(event) => { event.preventDefault(); if (!draft().trim()) return; void remote.store.setGoal(draft().trim()).then((accepted) => { if (!accepted) return; setDraft(""); dismissGoal() }) }}><label for="session-status-goal">Goal</label><input id="session-status-goal" type="text" aria-label="Goal" placeholder="Describe the objective" autofocus value={draft()} onInput={(event) => setDraft(event.currentTarget.value)} /><button type="submit" disabled={!draft().trim() || goalSetting()}>Set goal</button></form>}><p>{goal()?.text}</p><Show when={goal()}>{(current) => <span>{goalProgressLabel(current())}</span>}</Show><button type="button" onClick={() => { dismissGoal(); void remote.store.stopGoal() }}>Stop goal</button></Show>
   return <div class="session-status" role="group" aria-label="Session status and autonomy">
     <Show when={view()}>
-    <button ref={autonomousTrigger} type="button" class="session-status__autonomous-trigger" aria-label={details()} data-tooltip={details()} disabled={!autonomy()} aria-haspopup={autonomy() ? "dialog" : undefined} aria-expanded={autonomy() ? autonomousOpen() : undefined} onClick={() => setAutonomousOpen(true)}><span class="session-status__autonomous-icon"><Icon name="shield" size={16} /></span><span class="session-status__autonomous-label">{approval()}</span></button>
+    <button type="button" class="session-status__autonomous-trigger" aria-label={details()} aria-description={switchTo()} data-tooltip={`${details()} · ${switchTo()}`} disabled={!autonomy() || !reachable()} onClick={(event) => props.onCycleApproval(event.currentTarget)}><span class="session-status__autonomous-icon"><Icon name="shield" size={16} /></span><span class="session-status__autonomous-label">{approval()}</span></button>
     </Show>
     <Show when={autonomy()}>
     <button ref={goalTrigger} type="button" class="session-status__goal-trigger" classList={{ "session-status__goal-trigger--active": goalActive() || goalSetting() }} aria-label={goalSetting() ? "Setting goal" : goalActive() ? "Goal active" : "Goal off"} aria-busy={goalSetting() ? "true" : undefined} aria-haspopup="dialog" aria-expanded={goalControlExpanded({ popover: open() === "goal", leaving: leaving(), sheet: goalSheet() })} onClick={toggle}><span class="session-status__goal-label">Goal</span><Show when={goalActive()}>{" "}<span class="session-status__goal-count" aria-hidden="true">{goal()?.iteration}</span></Show><Show when={goalSetting()}><span class="session-status__goal-progress" aria-hidden="true"><span>Goal…</span><DotTrail /></span></Show></button>
@@ -138,7 +136,6 @@ export function ComposerStatus() {
       <Show when={open() === "goal"}>{goalPanel()}</Show>
     </div></Portal></Show>
     <Show when={goalSheet()}><Modal class="overlay--confirm" label="Goal" returnFocus={goalTrigger!} onClose={() => setGoalSheet(false)} requestClose={(handoff) => { closeGoalSheet = handoff }}><div class="session-status__goal-sheet">{goalPanel()}</div></Modal></Show>
-    <Show when={autonomousOpen()}><AutonomousDialog returnFocus={autonomousTrigger!} onClose={() => setAutonomousOpen(false)} /></Show>
     </Show>
     <span class="visually-hidden session-status__announce" role="status">{goalSetting() ? "Setting goal…" : ""}</span>
   </div>

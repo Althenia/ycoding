@@ -209,12 +209,14 @@ test("below tablet width Autonomous and Goal open named focus-contained sheets a
       if (width < 768) await wait(page, `${overflow} !== null`)
       await page.evaluate(`if (${overflow}?.getAttribute('aria-expanded') === 'false') ${overflow}.click()`)
       await wait(page, `!${autonomy}.closest('[inert]') && getComputedStyle(${autonomy}).visibility === 'visible'`)
+      await page.evaluate(`window.composerSetModes({ permissions: 'auto', guardrails: 'auto', answers: 'auto' })`)
+      await wait(page, `${autonomy}.querySelector('.session-status__autonomous-label')?.textContent === 'Auto'`)
       await page.evaluate(`${autonomy}.focus(); ${autonomy}.click()`)
       await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
       await settle(page)
-      expect(await page.evaluate(`({ label: document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label'), rows: ['permissions','guardrails','answers'].map(category => document.querySelector('#autonomous-row-' + category).getAttribute('aria-label')), inside: (() => { const rect = document.querySelector('dialog.overlay--autonomous .overlay__surface').getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight })() })`)).toEqual({ label: "Autonomous", rows: ["Permissions: Auto, default Manual", "Guardrails: Auto, default Manual", "Answers: Manual, default Manual"], inside: true })
-      if (!reduced) await capture(page, `mobile-autonomous-sheet-${width}`)
-      for (let step = 0; step < 8; step += 1) {
+      expect(await page.evaluate(`({ label: document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label'), alert: document.querySelector('dialog.overlay--autonomous [role="alert"]') !== null, inside: (() => { const rect = document.querySelector('dialog.overlay--autonomous .overlay__surface').getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight })() })`)).toEqual({ label: "Enable YOLO", alert: true, inside: true })
+      if (!reduced) await capture(page, `mobile-approval-risk-${width}`)
+      for (let step = 0; step < 4; step += 1) {
         await page.pressKey("Tab", "Tab", 9)
         expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous').contains(document.activeElement)`)).toBe(true)
       }

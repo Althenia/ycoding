@@ -327,12 +327,15 @@ describe("remote shell layout", () => {
   test("records goal inputs and keeps the selected Autonomous modes through goal set and stop", async () => {
     const page = await fixture("view=chat", 1440, "Stream remote output safely")
     try {
-      await page.evaluate(`document.querySelector('.workspace__main .session-status__autonomous-trigger')?.click()`)
+      const chip = `document.querySelector('.workspace__main .session-status__autonomous-trigger')`
+      for (const next of ["Always Ask", "Auto"]) {
+        await page.evaluate(`${chip}?.click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`${chip}?.textContent?.trim() === ${JSON.stringify(next)}`); attempt += 1) await Bun.sleep(50)
+      }
+      await page.evaluate(`${chip}?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--autonomous[open]') !== null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('[aria-label="Set all to YOLO"]')?.click()`)
       await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.session-status__autonomous-trigger')?.textContent?.includes('YOLO') === true`); attempt += 1) await Bun.sleep(50)
-      await page.pressEscape()
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--autonomous') === null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await page.evaluate(`(() => { const input = document.querySelector('.session-status__goal-popover input[aria-label="Goal"]'); input.value = 'Ship a reliable Session'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
