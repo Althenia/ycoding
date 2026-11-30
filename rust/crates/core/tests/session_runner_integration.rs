@@ -8123,6 +8123,81 @@ async fn recall_second_turn_with_a_matching_query_recalls_again() {
 }
 
 #[tokio::test]
+async fn recall_metadata_matches_the_managed_write_and_readback() {
+    use ycoding_core::resources::memory::{Error, Scope};
+
+    let mut f = RecallRounds::new(vec![TEXT]).await;
+    let scope = Scope::Repository;
+    let previous = f.memory.read(scope, RECALL_CONCEPT).unwrap();
+    let content = format!(
+        "---\ntype: Fact\ntitle: {RECALL_QUERY}\ntags: [fixture]\nsources: [{{ id: evidence, resource: 'example.md' }}]\nverified: []\nx-ycoding-non-expiring: true\n---\n{RECALL_PHRASE} [^evidence]\n"
+    );
+    for invalid in [
+        content.replace(" [^evidence]", ""),
+        content.replace("verified: []\n", ""),
+        content.replace("x-ycoding-non-expiring: true\n", ""),
+        content.replace(
+            "verified: []",
+            "verified: [{by: tool/1, at: '2026-01-01T00:00:00Z'}]",
+        ),
+    ] {
+        assert!(matches!(
+            f.memory
+                .write_managed(
+                    scope,
+                    RECALL_CONCEPT,
+                    &invalid,
+                    Some(&previous.digest),
+                    false
+                )
+                .await,
+            Err(Error::Incomplete(_) | Error::Rejected("verified-requires-evidence"))
+        ));
+        assert_eq!(
+            f.memory.read(scope, RECALL_CONCEPT).unwrap().digest,
+            previous.digest
+        );
+    }
+    f.memory
+        .write_managed(
+            scope,
+            RECALL_CONCEPT,
+            &content,
+            Some(&previous.digest),
+            false,
+        )
+        .await
+        .unwrap();
+    let saved = f.memory.read(scope, RECALL_CONCEPT).unwrap();
+    assert!(saved.content.contains("verified: []"));
+    assert!(saved.content.contains("x-ycoding-non-expiring: true"));
+    assert!(saved.content.contains("generated:"));
+    assert!(saved.content.contains("[^evidence]"));
+
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_metadata", RECALL_QUERY, 1).await;
+    assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
+    let records = f.recalls();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].contains(RECALL_PHRASE));
+    let record: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
+    let item = &record["items"][0];
+    assert_eq!(
+        item["source"]["revision"],
+        format!("sha256:{}", saved.digest)
+    );
+    assert_eq!(item["stage"], "injected");
+    assert_eq!(
+        item["okf"],
+        serde_json::json!({
+            "type": "Fact", "trust": "unverified", "currentVerifications": 0,
+            "freshness": "fresh", "freshnessReason": "non_expiring", "lifecycle": "active"
+        })
+    );
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
 async fn recall_changed_concept_revision_recalls_again_within_the_turn() {
     let mut f = RecallRounds::with_rewrite(vec![echo_round(1), echo_round(2), TEXT], Some(1)).await;
     let coordinator = f.coordinator();
