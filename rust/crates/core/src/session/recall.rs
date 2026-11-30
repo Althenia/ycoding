@@ -3,9 +3,61 @@ use crate::{
     resources::memory::{self, Scope},
     tools::policy::{Effect, permissions::Permissions},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use ycoding_ai::llm;
 use ycoding_schema::{DomainDecode, LosslessString, session, session_message};
+
+pub const AUTOMATIC_TOKEN_LIMIT: usize = 2048;
+
+pub fn message_tokens(message: &llm::Message) -> usize {
+    context_pressure::estimate_json(&context_pressure::message_value(message)) as usize + 8
+}
+
+pub(super) fn fit_skills(
+    request: &mut llm::Request,
+    automatic: &BTreeSet<LosslessString>,
+    input_limit: i64,
+) -> (usize, BTreeSet<LosslessString>) {
+    let mut omitted = BTreeSet::new();
+    if automatic.is_empty() {
+        return (AUTOMATIC_TOKEN_LIMIT, omitted);
+    }
+    let mut optional = Vec::new();
+    for (index, message) in std::mem::take(&mut request.messages)
+        .into_iter()
+        .enumerate()
+    {
+        if message.id.as_ref().is_some_and(|id| automatic.contains(id)) {
+            optional.push((index, message));
+        } else {
+            request.messages.push(message);
+        }
+    }
+    let headroom =
+        input_limit.saturating_sub(compaction_gate::estimated_provider_input_tokens(request));
+    let mut remaining = AUTOMATIC_TOKEN_LIMIT.min(headroom.max(0) as usize);
+    // Merge in original order without cloning mandatory messages and their attachments.
+    let mut mandatory = std::mem::take(&mut request.messages).into_iter();
+    let mut index = 0;
+    for (position, message) in optional {
+        request
+            .messages
+            .extend(mandatory.by_ref().take(position - index));
+        index = position + 1;
+        let cost = message_tokens(&message);
+        if cost > remaining {
+            omitted.insert(message.id.expect("automatic skill message has an id"));
+        } else {
+            remaining -= cost;
+            request.messages.push(message);
+        }
+    }
+    request.messages.extend(mandatory);
+    (remaining, omitted)
+}
 
 pub struct Appended {
     pub injected: bool,
@@ -97,7 +149,7 @@ impl Context {
         }
         let remaining = input_limit
             .saturating_sub(compaction_gate::estimated_provider_input_tokens(request))
-            .clamp(0, 2048) as usize;
+            .clamp(0, AUTOMATIC_TOKEN_LIMIT as i64) as usize;
         let remaining = remaining.min(automatic_budget);
         if remaining == 0 {
             return Ok(Appended::none());
@@ -208,9 +260,7 @@ impl Context {
             );
             let mut message = llm::Message::user(text.as_str());
             message.volatile = true;
-            if ycoding_schema::stringify_json(&context_pressure::message_value(&message)).len() + 8
-                > remaining
-            {
+            if message_tokens(&message) > remaining {
                 values.pop();
                 item =
                     super::activation::refused(item, ycoding_schema::recall::Rejection::OverBudget);
@@ -290,7 +340,7 @@ impl Context {
         }
         let remaining = input_limit
             .saturating_sub(compaction_gate::estimated_provider_input_tokens(request))
-            .clamp(0, 2048) as usize;
+            .clamp(0, AUTOMATIC_TOKEN_LIMIT as i64) as usize;
         let remaining = remaining.min(automatic_budget);
         if remaining == 0 {
             return Appended::none();
@@ -509,9 +559,7 @@ fn suffix(
         );
         let mut message = llm::Message::user(text.as_str());
         message.volatile = true;
-        if ycoding_schema::stringify_json(&context_pressure::message_value(&message)).len() + 8
-            <= budget
-        {
+        if message_tokens(&message) <= budget {
             accepted = Some(message);
             fitted.push(group);
         } else {
@@ -665,6 +713,37 @@ mod tests {
     }
 
     #[test]
+    fn automatic_skills_share_token_headroom_and_leave_explicit_history_intact() {
+        let mut request =
+            llm::Request::new(ycoding_ai::route::Route::openai_responses().model("fixture"));
+        let skill = |id: &str, text: &str| {
+            let mut message = llm::Message::user(text);
+            message.id = Some(id.into());
+            message
+        };
+        let explicit = skill("msg_selected", &"x".repeat(9000));
+        let fitting = skill("msg_fitting", &"語".repeat(2500));
+        let oversized = skill("msg_large", &"a".repeat(9000));
+        request.messages = vec![explicit.clone()];
+        let mandatory = compaction_gate::estimated_provider_input_tokens(&request);
+        let cost = message_tokens(&fitting);
+        let ids = ["msg_large".into(), "msg_fitting".into()]
+            .into_iter()
+            .collect();
+        for (headroom, fits) in [(cost, true), (cost - 1, false)] {
+            request.messages = vec![oversized.clone(), explicit.clone(), fitting.clone()];
+            let (_, omitted) = fit_skills(&mut request, &ids, mandatory + headroom as i64);
+            assert!(omitted.contains(&LosslessString::from("msg_large")));
+            assert_eq!(
+                omitted.contains(&LosslessString::from("msg_fitting")),
+                !fits
+            );
+            assert_eq!(request.messages.first(), Some(&explicit));
+            assert_eq!(request.messages.contains(&fitting), fits);
+        }
+    }
+
+    #[test]
     fn oversized_first_group_does_not_claim_later_delivery() {
         let large = serde_json::json!({"id":"large","content":"x".repeat(4096)});
         let small = serde_json::json!({"matches":["small","small-alias"],"content":"fits"});
@@ -706,8 +785,7 @@ mod tests {
         let full = suffix(vec![item.clone()], vec![(0, candidate.clone())], 2048)
             .0
             .unwrap();
-        let used =
-            ycoding_schema::stringify_json(&context_pressure::message_value(&full)).len() + 8;
+        let used = message_tokens(&full);
         let (message, candidates) = suffix(vec![item.clone()], vec![(0, candidate.clone())], used);
         assert_eq!(message, Some(full));
         assert_eq!(candidates[0].stage, ycoding_schema::recall::Stage::Injected);

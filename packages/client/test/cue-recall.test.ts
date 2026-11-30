@@ -138,3 +138,22 @@ test("a cue arriving after its record does not attach, and control characters ar
   expect(detail.items[0]!.title).toBe("memory a\\u0007b")
   expect(detail.items[0]!.rows).toContainEqual({ label: "reason", value: "x\\u001b[2Jy" })
 })
+
+test("explicit loads report their origin and already-present skills consume no automatic budget", () => {
+  const view = entry({
+    trigger: "explicit", cueID: undefined, methods: ["explicit"], injectedTokens: 8090,
+    items: [
+      { ...skill, method: "explicit", tokens: 8090 },
+      { ...skill, id: "resident", method: "explicit", stage: "rejected", rejection: "duplicate" },
+    ],
+  })
+  expect(recallSummary(view).title).toBe("Loaded 1 skill: rust-build")
+  const details = recallDetails(view)
+  expect(details.header.some((row) => row.label === "budget")).toBe(false)
+  expect(details.withheld[0]?.rows).toContainEqual({ label: "outcome", value: "already present" })
+  expect(recallDetails(entry({ items: [{ ...skill, stage: "rejected", rejection: "over_budget" }] })).withheld[0]?.rows)
+    .toContainEqual({ label: "outcome", value: "rejected · over budget" })
+  const reuse = { ...view, outcome: "abstained" as const, items: view.items.slice(1), injectedTokens: 0 }
+  expect(recallSummary(reuse).title).toBe("Already present")
+  expect(recallDetails(reuse).header).toContainEqual({ label: "outcome", value: "already present" })
+})

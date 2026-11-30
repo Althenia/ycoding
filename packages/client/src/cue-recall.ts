@@ -209,7 +209,12 @@ const shownNames = 3
 
 const cueLabel = (cue: RecallCue) => [cue.kind, cue.subject].filter(Boolean).join(" ")
 
+const explicitReuse = (entry: RecallEntry) =>
+  entry.outcome === "abstained" && entry.trigger === "explicit" && entry.items.length > 0 &&
+  entry.items.every((item) => item.kind === "skill" && item.rejection === "duplicate")
+
 function outcomeTitle(entry: RecallEntry, injected: readonly RecallItem[], memories: number, skills: number) {
+  if (explicitReuse(entry)) return "Already present"
   if (entry.outcome === "abstained")
     return entry.abstention && entry.abstention !== "no_match" ? `No match (${entry.abstention.replaceAll("_", " ")})` : "No match"
   const parts = [
@@ -219,7 +224,7 @@ function outcomeTitle(entry: RecallEntry, injected: readonly RecallItem[], memor
   const ordered = [...injected.filter((item) => item.kind === "memory"), ...injected.filter((item) => item.kind === "skill")]
   const names = ordered.slice(0, shownNames).map((item) => item.id)
   const more = ordered.length > shownNames ? ` +${ordered.length - shownNames} more` : ""
-  const verb = entry.outcome === "restored" ? "Restored" : "Recalled"
+  const verb = entry.outcome === "restored" ? "Restored" : entry.trigger === "explicit" ? "Loaded" : "Recalled"
   return parts.length > 0 ? `${verb} ${parts.join(" · ")}: ${names.join(", ")}${more}` : verb
 }
 
@@ -248,8 +253,11 @@ function relevance(item: RecallItem) {
 }
 
 function itemDetail(item: RecallItem, withheld: boolean): RecallItemDetail {
+  const outcome = item.kind === "skill" && item.rejection === "duplicate"
+    ? "already present"
+    : [item.stage, item.rejection?.replaceAll("_", " ")].filter(Boolean).join(" · ")
   const rows: [string, string | undefined][] = [
-    ["outcome", withheld ? [item.stage, item.rejection].filter(Boolean).join(" · ") : undefined],
+    ["outcome", withheld ? outcome : undefined],
     ["method", item.method],
     ["relevance", relevance(item)],
     ["reason", item.reason || undefined],
@@ -271,11 +279,11 @@ export function recallDetails(entry: RecallEntry): RecallDetails {
   const cue = entry.cue ? [entry.cue.kind, entry.cue.subject].filter(Boolean).join(" · ") : undefined
   const used = entry.methods.join(", ")
   const header: [string, string | undefined][] = [
-    ["outcome", entry.outcome === "abstained" ? ["no match", entry.abstention].filter(Boolean).join(" · ") : undefined],
+    ["outcome", explicitReuse(entry) ? "already present" : entry.outcome === "abstained" ? ["no match", entry.abstention].filter(Boolean).join(" · ") : undefined],
     ["trigger", entry.trigger],
     ["cue", cue],
     ["method", used || undefined],
-    ["budget", entry.budgetTokens === undefined ? undefined : `${entry.injectedTokens} of ${entry.budgetTokens} tokens`],
+    ["budget", entry.budgetTokens === undefined || entry.trigger === "explicit" ? undefined : `${entry.injectedTokens} of ${entry.budgetTokens} tokens`],
   ]
   return {
     header: header.flatMap(([label, value]) => (value === undefined ? [] : [{ label, value: escapeDisplayText(value) }])),
