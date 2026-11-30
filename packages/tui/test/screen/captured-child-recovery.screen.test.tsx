@@ -63,7 +63,7 @@ function session(id: string): SessionInfo {
   }
 }
 
-function fixture(input?: { secondPrompt?: boolean; noRootEdit?: boolean; live?: "root" | "child"; older?: boolean }) {
+function fixture(input?: { deferredDispatches?: boolean; secondPrompt?: boolean; noRootEdit?: boolean; live?: "root" | "child"; older?: boolean }) {
   const failures = new Set<string>()
   const gates = new Map<string, Promise<void>>()
   const requests: string[] = []
@@ -82,11 +82,11 @@ function fixture(input?: { secondPrompt?: boolean; noRootEdit?: boolean; live?: 
     type: "tool",
     id: `call_launch_${sessionID}`,
     name: "subagent",
-    state: { status: "running", input: {}, structured: { sessionID, status: "running" }, content: [] },
+    state: { status: "running", input: {}, structured: input?.deferredDispatches ? {} : { sessionID, status: "running" }, content: [] },
     time: { created: 2, ran: 2 },
   })
   const root: SessionMessageInfo[] = [
-    { id: "msg_root_user", type: "user", text: "First prompt", time: { created: 1 } },
+    { id: "msg_root_user", type: "user", text: input?.deferredDispatches ? "Earlier line\n".repeat(50) + "First prompt" : "First prompt", time: { created: 1 } },
     assistant(
       "msg_root",
       input?.live === "root"
@@ -109,7 +109,7 @@ function fixture(input?: { secondPrompt?: boolean; noRootEdit?: boolean; live?: 
           `msg_${id}`,
           input?.live === "child" && id === childIDs[0]
             ? [edit("child"), edit("two", "running"), edit("three", "running")]
-            : [edit(id === childIDs[0] ? "good" : "recovered")],
+            : input?.deferredDispatches ? [] : [edit(id === childIDs[0] ? "good" : "recovered")],
         ),
       ],
     ]),
@@ -286,7 +286,7 @@ test("retries on the failed child's task update and coalesces duplicate updates 
       }),
     )
     screen.events.emit(updated(childIDs[1], 1))
-    await text(screen, "Child changes loading")
+    await text(screen, "2 known files · incomplete · loading")
     screen.events.emit(updated(childIDs[1], 2))
     screen.events.emit(updated(childIDs[1], 3))
     await screen.renderOnce()
@@ -302,15 +302,57 @@ test("retries on the failed child's task update and coalesces duplicate updates 
   }
 }, 30_000)
 
+test("keeps expanded files and transcript position stable across successive child reads", async () => {
+  const state = fixture({ deferredDispatches: true, secondPrompt: true })
+  const screen = await mount(state, "Captured changes 1 file")
+  const row = (value: string) => screen.lines().findIndex((line) => line.includes(value))
+  const scroll = screen.scrollbox()!
+  const position = () => [row("src/root.ts"), row("Second prompt"), scroll.scrollHeight, scroll.scrollTop]
+  let gate = Promise.withResolvers<void>()
+  try {
+    await screen.mouse.click(12, row("Captured changes 1 file"))
+    await text(screen, "src/root.ts")
+    expect(row("Second prompt")).toBeGreaterThan(row("src/root.ts"))
+    expect(scroll.scrollTop).toBeGreaterThan(0)
+    const before = position()
+    for (const [index, id] of childIDs.entries()) {
+      gate = Promise.withResolvers<void>()
+      state.gates.set(id, gate.promise)
+      screen.events.emit({
+        id: `evt_launch_${id}`,
+        created: 10 + index,
+        durable: { aggregateID: parentID, seq: 10 + index, version: 1 },
+        type: "session.tool.success",
+        data: { sessionID: parentID, assistantMessageID: "msg_root", callID: `call_launch_${id}`,
+          structured: { sessionID: id, status: "running" }, content: [], executed: true },
+      })
+      await text(screen, "1 known file · incomplete · loading", () => state.reads(id) > 0)
+      expect(screen.frame()).not.toContain("Child changes loading")
+      expect(position()).toEqual(before)
+      gate.resolve()
+      await text(screen, "src/root.ts", () => !screen.frame().includes("incomplete"))
+      expect(position()).toEqual(before)
+    }
+  } finally {
+    gate.resolve()
+    await screen.dispose()
+  }
+}, 30_000)
+
 test("shows an incomplete placeholder when no completed file is yet known", async () => {
   const state = fixture({ noRootEdit: true })
   childIDs.forEach((id) => state.failures.add(id))
+  const gate = Promise.withResolvers<void>()
+  childIDs.forEach((id) => state.gates.set(id, gate.promise))
   const screen = await mount(state, "Message YCoding…")
   try {
     await text(screen, "Captured changes 0 known files · incomplete")
+    await text(screen, "Child changes loading…")
+    gate.resolve()
     await text(screen, "2 children unavailable")
     expect(screen.frame()).toContain("Retry child changes")
   } finally {
+    gate.resolve()
     await screen.dispose()
   }
 }, 30_000)
@@ -329,10 +371,9 @@ test("keyboard command retries failed captured reads in a narrow Session without
     await text(screen, "Retry child changes")
     const initialReads = childIDs.map((id) => state.reads(id))
     screen.input.pressKey("p", { ctrl: true })
-    await text(screen, "Commands")
+    await text(screen, "Commands", () => screen.renderer.currentFocusedRenderable instanceof InputRenderable)
     await screen.input.typeText("Retry captured changes")
-    await screen.renderOnce()
-    expect(screen.frame()).toContain("Retry captured changes")
+    await text(screen, "Retry captured changes", () => !screen.frame().includes("Switch session"))
     state.failures.clear()
     screen.input.pressEnter()
     await text(screen, "Captured changes 3 files")
