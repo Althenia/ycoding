@@ -3,6 +3,7 @@ import type { WebSocketOptions } from "bun"
 import { Connection, defaultBudgets } from "@ycoding-ai/protocol/v5/connection"
 import type { Decision, ConfigurableBudgets } from "@ycoding-ai/protocol/v5/connection"
 import { sameScope } from "@ycoding-ai/protocol/v5/connection/subscription"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "@ycoding-ai/protocol/v5/moq"
 import {
   create,
   encodeStrict,
@@ -36,6 +37,7 @@ import type { Binding } from "./surface.js"
 
 export type Socket = {
   readonly readyState: number
+  readonly protocol: string
   binaryType: string
   send(bytes: Uint8Array): unknown
   close(code?: number, reason?: string): void
@@ -48,7 +50,7 @@ export type V5Options = {
   discover?: () => Promise<Discovery>
   connect?: () => Socket | Promise<Socket>
   location?: { directory: string; workspaceID?: string }
-  socket?: (url: string, headers: Readonly<Record<string, string>>) => Socket
+  socket?: (url: string, headers: Readonly<Record<string, string>>, protocols: readonly string[]) => Socket
   budgets?: Partial<ConfigurableBudgets>
 }
 type Pending = {
@@ -66,6 +68,8 @@ type Owner = {
   reject: (error: unknown) => void
   connection?: Connection
   socket?: Socket | WebSocket
+  carrier?: MoqCarrier
+  started: boolean
   timer?: ReturnType<typeof setInterval>
   detach?: () => void
   pending: Map<string, Pending>
@@ -214,6 +218,7 @@ export class LocalTransport {
       opening: 0,
       queue: [],
       capacityRevision: 0,
+      started: false,
     }
     void owner.ready.catch(() => {})
     queueMicrotask(() => {
@@ -245,7 +250,7 @@ export class LocalTransport {
     let url: URL | undefined
     let headers: Readonly<Record<string, string>> = {}
     if (endpoint) {
-      url = new URL("/ws/v5/local", endpoint.url)
+      url = new URL("/moq/v5/local", endpoint.url)
       if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
         throw new Error("Invalid local endpoint")
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
@@ -274,61 +279,46 @@ export class LocalTransport {
     } else {
       const NativeSocket = WebSocket as typeof WebSocket & { new (url: string, options: WebSocketOptions): WebSocket }
       socket = this.#options.socket
-        ? this.#options.socket(url!.toString(), headers)
-        : new NativeSocket(url!.toString(), { headers })
+        ? this.#options.socket(url!.toString(), headers, [MOQ_SUBPROTOCOL])
+        : new NativeSocket(url!.toString(), { headers, protocols: [MOQ_SUBPROTOCOL] })
     }
     owner.socket = socket
     socket.binaryType = "arraybuffer"
     const live = () => owner === this.#owner && owner.active
     const open: EventListener = () => {
-      if (!live()) return
-      this.process(owner, connection.start(performance.now()))
-      this.pump(owner)
+      if (!live() || owner.carrier) return
+      if (socket.protocol !== MOQ_SUBPROTOCOL) {
+        this.shutdown(owner, new V5ClientError("protocol", undefined, "Server did not select the MoQ subprotocol"))
+        return
+      }
+      const carrier = MoqCarrier.create({ side: "initiator", maxIncomingFrameBytes: connection.budgets.serverFrameBytes })
+      owner.carrier = carrier
+      for (const bytes of carrier.start()) socket.send(bytes)
     }
     const message: EventListener = (event) => {
-      if (!live()) return
+      if (!live() || !owner.carrier) return
       const data: unknown = (event as MessageEvent<unknown>).data
       if (!(data instanceof ArrayBuffer) && !(data instanceof Uint8Array)) {
         this.process(owner, connection.close(FailureCategory.MALFORMED))
         return
       }
-      const token = connection.admitIncoming(data.byteLength)
-      if (!token) {
-        this.process(owner, connection.takeDecisions())
-        return
+      const received = owner.carrier.receive(data instanceof Uint8Array ? data : new Uint8Array(data))
+      for (const bytes of received.send) socket.send(bytes)
+      if (received.ready && !owner.started) {
+        owner.started = true
+        this.process(owner, connection.start(performance.now()))
       }
-      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
-      const frame = (() => {
-        try {
-          return decodeStrict(FrameSchema, bytes)
-        } catch {
-          this.process(owner, connection.rejectIncoming(token))
-          return undefined
-        }
-      })()
-      if (!frame) return
-      try {
-        const decisions = connection.acceptIncoming(token, frame, performance.now())
-        this.process(owner, decisions, bytes.length)
-        if (
-          owner.active &&
-          ((frame.body.case === "result" && decisions.some((decision) => decision.type === "settled")) ||
-            (frame.ledger === LedgerClass.NORMAL && decisions.some((decision) => decision.type === "control")))
+      for (const frame of received.frames) if (live()) this.receive(owner, connection, frame)
+      if (received.failure && live())
+        this.process(
+          owner,
+          connection.close(received.failure === "limit" ? FailureCategory.LIMIT : FailureCategory.MALFORMED),
         )
-          this.process(owner, connection.consume(frame.ledger, frame.deliveryOrdinal, performance.now()))
-      } catch {
-        this.process(owner, connection.state === "closed" ? [] : connection.close(FailureCategory.MALFORMED))
-      }
+      if (received.close && live()) this.shutdown(owner, disconnected(received.close.code))
       this.pump(owner)
     }
-    const close: EventListener = (event) => {
-      if (!live()) return
-      const code = event.type === "close" && "code" in event && typeof event.code === "number" ? event.code : undefined
-      const reason =
-        code !== undefined && Number.isInteger(code) && code >= 1000 && code <= 4999
-          ? `Socket closed (code ${code})`
-          : "Socket disconnected"
-      this.shutdown(owner, new V5ClientError("unavailable", undefined, reason))
+    const close: EventListener = () => {
+      if (live()) this.shutdown(owner, disconnected())
     }
     socket.addEventListener("open", open)
     socket.addEventListener("message", message)
@@ -346,6 +336,35 @@ export class LocalTransport {
       this.pump(owner)
     }, 25)
     if (socket.readyState === 1) open(new Event("open"))
+  }
+
+  private receive(owner: Owner, connection: Connection, bytes: Uint8Array) {
+    const token = connection.admitIncoming(bytes.byteLength)
+    if (!token) {
+      this.process(owner, connection.takeDecisions())
+      return
+    }
+    const frame = (() => {
+      try {
+        return decodeStrict(FrameSchema, bytes)
+      } catch {
+        this.process(owner, connection.rejectIncoming(token))
+        return undefined
+      }
+    })()
+    if (!frame) return
+    try {
+      const decisions = connection.acceptIncoming(token, frame, performance.now())
+      this.process(owner, decisions, bytes.length)
+      if (
+        owner.active &&
+        ((frame.body.case === "result" && decisions.some((decision) => decision.type === "settled")) ||
+          (frame.ledger === LedgerClass.NORMAL && decisions.some((decision) => decision.type === "control")))
+      )
+        this.process(owner, connection.consume(frame.ledger, frame.deliveryOrdinal, performance.now()))
+    } catch {
+      this.process(owner, connection.state === "closed" ? [] : connection.close(FailureCategory.MALFORMED))
+    }
   }
 
   private async execute(
@@ -736,9 +755,17 @@ export class LocalTransport {
   }
 
   private pump(owner: Owner) {
-    if (this.#pumping || !owner.active || owner !== this.#owner || owner.socket?.readyState !== 1 || !owner.connection)
+    if (
+      this.#pumping ||
+      !owner.active ||
+      owner !== this.#owner ||
+      owner.socket?.readyState !== 1 ||
+      !owner.connection ||
+      !owner.carrier ||
+      !owner.started
+    )
       return
-    const { connection, normalSentAt } = owner
+    const { connection, normalSentAt, carrier, socket } = owner
     const { clientRate, agentRate, rateWindowMs } = connection.budgets
     const normalRate = Math.min(clientRate, agentRate)
     this.#pumping = true
@@ -763,7 +790,7 @@ export class LocalTransport {
           if (normalSentAt.length === normalRate) normalSentAt.shift()
           normalSentAt.push(now)
         }
-        owner.socket.send(new Uint8Array(bytes))
+        for (const message of carrier.send(bytes)) socket.send(message)
       }
     } catch {
       this.shutdown(owner, new V5ClientError("unknown", undefined, "Socket handoff failed"))
@@ -790,6 +817,26 @@ export class LocalTransport {
     owner.pending.clear()
     owner.streams.forEach((subscription) => subscription.stream.fail(error))
     owner.streams.clear()
-    owner.socket?.close(code, error.status === "protocol" ? error.reason : "connection_closed")
+    const reason = error.status === "protocol" && error.reason ? error.reason : "connection_closed"
+    const socket = owner.socket
+    if (!owner.carrier || socket?.readyState !== 1) {
+      socket?.close(code, reason)
+      return
+    }
+    for (const bytes of owner.carrier.close(code, reason)) socket.send(bytes)
+    // The runtime's QMux reader drops the session close when the WebSocket close follows in the same tick.
+    setTimeout(() => socket.close(code, reason), closeDelayMs).unref?.()
   }
+}
+
+const closeDelayMs = 250
+
+function disconnected(code?: number) {
+  return new V5ClientError(
+    "unavailable",
+    undefined,
+    code !== undefined && Number.isInteger(code) && code >= 1000 && code <= 4999
+      ? `Socket closed (code ${code})`
+      : "Socket disconnected",
+  )
 }

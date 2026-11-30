@@ -28,7 +28,7 @@ async function cli(args: string[], command = ["decision", "list"], respond?: (re
     throw new Error(`Unexpected operation: ${name}`)
   }, { http: (request) => {
     const path = new URL(request.url).pathname
-    if (path === "/ws/v5/local") return undefined
+    if (path === "/moq/v5/local") return undefined
     requests.push(path)
     expect(request.headers.has("x-ycoding-directory")).toBe(false)
     return respond?.(request)

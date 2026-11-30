@@ -151,7 +151,7 @@ jobs:
           bun test --cwd apps/web ./src/remote/catalog.test.ts ./src/remote/keep-awake.test.ts
           bun test --cwd apps/web ./test/remote-http.test.ts ./test/remote-http-bulk.test.ts
           bun test --cwd apps/web ./test/remote-sync.test.ts -t 'oversized live invalidations'
-          bun test --cwd packages/protocol ./test/http-bulk.test.ts
+          bun test --cwd packages/protocol ./test/http-bulk.test.ts ./test/moq.test.ts
           bun test --cwd apps/web ./test/dots.test.ts ./src/remote/ui/dots-composer.test.ts
           bun test --cwd apps/web ./test/remote-todo.test.ts -t "a connector that never answers todo.list does not hold Session hydration or raise a state notice|a superseded same-Session read cannot overwrite reconnect's newer todo list"
           bun test --cwd apps/web ./test/remote-guardrail.test.ts -t "preserves inspectable guardrail metadata in the family read"
@@ -162,7 +162,7 @@ jobs:
           bun test --cwd infra/cloudflare ./test/mcp-boundary.test.ts ./test/relay-core.test.ts ./test/auth-service.test.ts ./test/push-coordination-filter.test.ts ./test/device-alias.test.ts
           bun test --cwd infra/cloudflare ./test/router.test.ts -t 'websocket upgrades|message stream forwards|v5 message and attachment bulk selectors|relay presence|closes every device|after rotation|revokes an owned device|static asset delegation'
           bun test --cwd infra/cloudflare ./test/config.test.ts ./test/push-send.test.ts ./test/push-router.test.ts
-          bun test --cwd infra/cloudflare ./test/relay-authority.test.ts ./test/relay-handoff.test.ts ./test/relay-http.test.ts ./test/relay-mcp.test.ts ./test/relay-resync.test.ts
+          bun test --cwd infra/cloudflare ./test/relay-authority.test.ts ./test/relay-handoff.test.ts ./test/relay-http.test.ts ./test/relay-mcp.test.ts ./test/relay-resync.test.ts ./test/relay-moq.test.ts ./test/relay-request-budget.test.ts
           bun run build:cloudflare
 
       - name: Verify CLI suites

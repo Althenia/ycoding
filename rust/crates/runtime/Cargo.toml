@@ -15,7 +15,9 @@ tokio-tungstenite.workspace = true
 url.workspace = true
 tracing.workspace = true
 ycoding-core = { path = "../core" }
+ycoding-moq = { path = "../moq" }
 ycoding-protocol = { path = "../protocol" }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+ycoding-client = { path = "../client" }

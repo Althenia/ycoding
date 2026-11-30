@@ -9,6 +9,7 @@ declare module "ws" {
   export interface NodeWebSocket extends EventEmitter {
     binaryType: "nodebuffer" | "arraybuffer" | "fragments"
     readonly readyState: number
+    readonly protocol: string
     readonly bufferedAmount: number
     readonly isPaused: boolean
     on(type: "message", listener: (data: Buffer, isBinary: boolean) => void): this

@@ -44,6 +44,7 @@ struct Fake {
     readiness: Mutex<Option<(u16, String)>>,
     environment: Mutex<Option<(u16, String)>>,
     changes: Mutex<VecDeque<Change>>,
+    held_disconnect: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl Fake {
@@ -59,6 +60,7 @@ impl Fake {
             readiness: Mutex::new(None),
             environment: Mutex::new(None),
             changes: Mutex::new(VecDeque::new()),
+            held_disconnect: Mutex::new(None),
         })
     }
 
@@ -153,6 +155,10 @@ impl Fake {
                 }
             }
             (Method::Post, path) if path == disconnect => {
+                let held = self.held_disconnect.lock().unwrap().take();
+                if let Some(held) = held {
+                    let _ = held.await;
+                }
                 self.change(|fake| *fake.attached.lock().unwrap() = false)
             }
             (Method::Delete, path) if path == delete => {
@@ -511,12 +517,26 @@ async fn concurrent_detaches_share_one_post_and_attach_never_shares_with_detach(
     assert_eq!(second, first);
     assert_eq!(fake.requests(Method::Post).len(), 1);
 
+    // The disconnect stays pending until attach settles, so attach observes the
+    // pre-detach state under every scheduling order. An attach that joined the
+    // detach flight would wait on that disconnect and time out instead.
     let (_fixture, fake, control) = arrange().await;
+    let (release, held) = tokio::sync::oneshot::channel();
+    *fake.held_disconnect.lock().unwrap() = Some(held);
     let (attached, detached) = tokio::join!(
-        control.attach(ComputerAttach {
-            replace_others: false,
-            expected_target: None,
-        }),
+        async {
+            let attached = tokio::time::timeout(
+                Duration::from_secs(10),
+                control.attach(ComputerAttach {
+                    replace_others: false,
+                    expected_target: None,
+                }),
+            )
+            .await
+            .expect("attach waited on the pending detach");
+            release.send(()).unwrap();
+            attached
+        },
         control.detach(detach(None))
     );
     assert_eq!(attached.state, ComputerState::Attached);

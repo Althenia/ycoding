@@ -28,7 +28,7 @@ export const PRECACHE_URLS = [
  * Request paths the service worker never intercepts, caches, or replays.
  * API, authentication, socket, and discovery traffic always reaches the network.
  */
-export const BLOCKED_PATH_PREFIXES = ["/api", "/auth", "/ws", "/oauth", "/.well-known"] as const
+export const BLOCKED_PATH_PREFIXES = ["/api", "/auth", "/ws", "/moq", "/oauth", "/.well-known"] as const
 
 export type CacheableRequest = {
   readonly url: string

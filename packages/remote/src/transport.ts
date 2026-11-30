@@ -37,6 +37,7 @@ import {
   type Scope,
   type Presentation,
 } from "./index"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "@ycoding-ai/protocol/v5/moq"
 import { lifecycleEventType } from "../../client/src/lifecycle"
 import { prepareRemoteRequest, readWireMessage } from "./wire"
 
@@ -122,7 +123,7 @@ export type RemoteTransportOptions = {
   /** Fence for the one resend of a request that was never written; false means the connection changed. */
   readonly admit: (request: RemoteResendRequest) => boolean | Promise<boolean>
   readonly handlers?: RemoteTransportHandlers
-  readonly createSocket?: (url: string) => WebSocket
+  readonly createSocket?: (url: string, protocol: string) => WebSocket
   readonly createAttachmentSocket?: Parameters<typeof readMoqBulk>[3]["createSocket"]
   readonly schedule?: (callback: () => void, ms: number) => () => void
   readonly resetDelayMs?: number
@@ -169,6 +170,10 @@ type Owner = {
   readonly subscriptions: Map<string, { readonly id: string; hydration: "active" | "idle" | "invalidated" }>
   readonly sentAt: number[]
   readonly assets: ReservationBudget
+  carrier?: MoqCarrier
+  started: boolean
+  readonly outbox: Uint8Array<ArrayBuffer>[]
+  writing: boolean
   active: boolean
   sourceEpoch?: string
   cancelTick?: () => void
@@ -179,6 +184,7 @@ type Owner = {
 }
 
 const neverWritten = new WeakSet<RemoteRequestOutcome>()
+const noCloseCode = 1006
 const resendWaitMs = 10_000
 
 function unsentOutcome(): RemoteRequestOutcome {
@@ -238,6 +244,21 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           openWaiters.add(finish)
         })
   const currentOwner = (value: Owner) => value.active && owner === value && !closedByUs
+  // A synchronous socket can deliver a reply inside send; the outbox keeps carrier output in production order.
+  const write = (value: Owner, messages: readonly Uint8Array<ArrayBuffer>[]) => {
+    value.outbox.push(...messages)
+    if (value.writing) return
+    value.writing = true
+    try {
+      while (value.outbox.length && value.socket.readyState === 1) value.socket.send(value.outbox.shift()!)
+    } finally {
+      value.writing = false
+    }
+  }
+  const hangUp = (value: Owner, code: number, reason: string) => {
+    if (value.carrier && value.socket.readyState === 1) write(value, value.carrier.close(code, reason))
+    value.socket.close(code, reason)
+  }
   const stopListening = () => {
     visibility?.removeEventListener("visibilitychange", followVisibility)
     network?.removeEventListener("online", resume)
@@ -290,7 +311,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (decision.type === "closed") {
         const reason = decision.reason ?? FailureCategory[decision.category]
         end(value, decision.code, reason)
-        value.socket.close(decision.code, reason)
+        hangUp(value, decision.code, reason)
         continue
       }
       if (decision.type === "ready") {
@@ -528,7 +549,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
   }
   const pump = (value: Owner) => {
-    if (!currentOwner(value) || value.socket.readyState !== 1) return
+    if (!currentOwner(value) || value.socket.readyState !== 1 || !value.carrier || !value.started) return
+    const carrier = value.carrier
     for (;;) {
       const prepared = value.connection.prepareHandoff(now())
       process(value, value.connection.takeDecisions())
@@ -557,7 +579,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           value.ping = { id: prepared.frame.body.value.kind.value.id, at: now() }
           startProbe(value)
         }
-        value.socket.send(bytes)
+        write(value, carrier.send(bytes))
       } finally {
         value.connection.reservation.release(prepared.reservedBytes)
       }
@@ -620,7 +642,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     value.cancelProbe = schedule(() => {
       if (!currentOwner(value) || visibility?.hidden) return
       end(value, 4000, "Relay heartbeat timed out")
-      value.socket.close(4000, "Relay heartbeat timed out")
+      hangUp(value, 4000, "Relay heartbeat timed out")
     }, options.pongTimeoutMs ?? 10_000)
   }
   const followVisibility = () => {
@@ -650,7 +672,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     visibility?.addEventListener("visibilitychange", followVisibility)
     network?.addEventListener("online", resume)
     publish({ kind: "connecting", attempt })
-    const socket = (options.createSocket ?? ((url) => new WebSocket(url)))(options.url)
+    const socket = (options.createSocket ?? ((url, protocol) => new WebSocket(url, protocol)))(
+      options.url,
+      MOQ_SUBPROTOCOL,
+    )
     socket.binaryType = "arraybuffer"
     const value: Owner = {
       socket,
@@ -665,48 +690,77 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       subscriptions: new Map(),
       sentAt: [],
       assets: new ReservationBudget(32 * 1024 * 1024),
+      started: false,
+      outbox: [],
+      writing: false,
       active: true,
     }
     owner = value
     const opened = () => {
-      if (!currentOwner(value)) return
-      process(value, value.connection.start(now()))
-      pump(value)
+      if (!currentOwner(value) || value.carrier) return
+      if (socket.protocol !== MOQ_SUBPROTOCOL) {
+        end(value, 1002, "The relay did not select the MoQ subprotocol")
+        socket.close()
+        return
+      }
+      value.carrier = MoqCarrier.create({ side: "initiator", maxIncomingFrameBytes: WireLimit.SERVER_FRAME_BYTES })
+      write(value, value.carrier.start())
+    }
+    const receiveFrame = (bytes: Uint8Array) => {
+      const incoming = receiveBinary(value.connection, bytes, now())
+      value.cancelProbe?.()
+      value.cancelProbe = undefined
+      if (
+        incoming.frame?.body.case === "control" &&
+        incoming.frame.body.value.kind.case === "pong" &&
+        value.ping?.id === incoming.frame.body.value.kind.value.id
+      ) {
+        const rtt = Math.max(0, now() - value.ping.at)
+        value.rtt = value.rtt === undefined ? rtt : 0.3 * rtt + 0.7 * value.rtt
+        value.ping = undefined
+        if (current.kind === "open") publish({ kind: "open", rttMs: Math.round(value.rtt) })
+      }
+      process(value, incoming.decisions)
+      if (
+        incoming.frame?.ledger === LedgerClass.NORMAL &&
+        ["request", "result", "control"].includes(incoming.frame.body.case ?? "") &&
+        !incoming.decisions.some(
+          (decision) => decision.type === "assetMetadata" || decision.type === "resync" || decision.type === "dropped",
+        )
+      )
+        process(value, value.connection.consume(LedgerClass.NORMAL, incoming.frame.deliveryOrdinal, now()))
     }
     const received = (event: MessageEvent) => {
-      if (!currentOwner(value)) return
+      if (!currentOwner(value) || !value.carrier) return
+      if (!(event.data instanceof ArrayBuffer)) {
+        process(value, value.connection.close(FailureCategory.MALFORMED))
+        return
+      }
       try {
-        const incoming = receiveBinary(value.connection, event.data, now())
-        value.cancelProbe?.()
-        value.cancelProbe = undefined
-        if (
-          incoming.frame?.body.case === "control" &&
-          incoming.frame.body.value.kind.case === "pong" &&
-          value.ping?.id === incoming.frame.body.value.kind.value.id
-        ) {
-          const rtt = Math.max(0, now() - value.ping.at)
-          value.rtt = value.rtt === undefined ? rtt : 0.3 * rtt + 0.7 * value.rtt
-          value.ping = undefined
-          if (current.kind === "open") publish({ kind: "open", rttMs: Math.round(value.rtt) })
+        const incoming = value.carrier.receive(new Uint8Array(event.data))
+        write(value, incoming.send)
+        if (incoming.ready && !value.started) {
+          value.started = true
+          process(value, value.connection.start(now()))
         }
-        process(value, incoming.decisions)
-        if (
-          incoming.frame?.ledger === LedgerClass.NORMAL &&
-          ["request", "result", "control"].includes(incoming.frame.body.case ?? "") &&
-          !incoming.decisions.some(
-            (decision) =>
-              decision.type === "assetMetadata" || decision.type === "resync" || decision.type === "dropped",
+        for (const bytes of incoming.frames) if (currentOwner(value)) receiveFrame(bytes)
+        if (incoming.failure && currentOwner(value))
+          process(
+            value,
+            value.connection.close(incoming.failure === "limit" ? FailureCategory.LIMIT : FailureCategory.MALFORMED),
           )
-        )
-          process(value, value.connection.consume(LedgerClass.NORMAL, incoming.frame.deliveryOrdinal, now()))
+        if (incoming.close && currentOwner(value)) {
+          end(value, incoming.close.code ?? noCloseCode, incoming.close.reason || "The relay connection dropped.")
+          socket.close()
+        }
         pump(value)
       } catch {
         const code = value.connection.state === "established" ? 1002 : 1008
         end(value, code, "MALFORMED")
-        socket.close(code, "MALFORMED")
+        hangUp(value, code, "MALFORMED")
       }
     }
-    const closed = (event: CloseEvent) => end(value, event.code, event.reason || "The relay connection dropped.")
+    const closed = () => end(value, noCloseCode, "The relay connection dropped.")
     const errored = () => {
       end(value, 1006, "The relay connection failed")
       socket.close()
@@ -906,7 +960,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (owner) {
         const value = owner
         end(value, code, reason)
-        value.socket.close(code, reason)
+        hangUp(value, code, reason)
       } else publish({ kind: "closed", code, reason, retryable: false })
     },
   }

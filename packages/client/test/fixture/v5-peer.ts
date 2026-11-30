@@ -1,5 +1,7 @@
 import { Connection } from "@ycoding-ai/protocol/v5/connection"
 import type { Decision, ConfigurableBudgets } from "@ycoding-ai/protocol/v5/connection"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "@ycoding-ai/protocol/v5/moq"
+import type { MoqClose } from "@ycoding-ai/protocol/v5/moq"
 import {
   create,
   encodeStrict,
@@ -24,15 +26,18 @@ import {
   encodeLossless,
   session_attachment_read_ResultSchema,
   EventRecordSchema,
+  WireLimit,
 } from "@ycoding-ai/protocol/v5"
 import type { Scope } from "@ycoding-ai/protocol/v5"
 import type { Socket } from "../../src/v5/socket.js"
 
 export type Dispatch = Extract<Decision, { type: "dispatch" }>
 
+/** In-process WebSocket whose server end is a MoQ responder carrying the peer's v5 Frames. */
 export class ScriptedSocket extends EventTarget implements Socket {
   readyState = 0
   binaryType = "arraybuffer"
+  protocol = MOQ_SUBPROTOCOL
   constructor(readonly peer: ScriptedPeer) {
     super()
   }
@@ -40,10 +45,16 @@ export class ScriptedSocket extends EventTarget implements Socket {
     this.readyState = 1
     this.dispatchEvent(new Event("open"))
   }
+  /** One WebSocket message from the client. */
   send(bytes: Uint8Array) {
-    this.peer.receive(bytes)
+    this.peer.accept(bytes)
   }
+  /** One complete v5 Frame from the peer, handed to its MoQ carrier. */
   deliver(bytes: Uint8Array) {
+    this.peer.emit(this.peer.carrier.send(bytes))
+  }
+  /** One WebSocket message to the client; a served fixture replaces this with its socket write. */
+  transmit(bytes: Uint8Array) {
     this.dispatchEvent(
       new MessageEvent("message", { data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) }),
     )
@@ -56,7 +67,11 @@ export class ScriptedSocket extends EventTarget implements Socket {
 
 export class ScriptedPeer {
   readonly connection: Connection
+  readonly carrier = MoqCarrier.create({ side: "responder", maxIncomingFrameBytes: WireLimit.CLIENT_FRAME_BYTES })
   readonly socket = new ScriptedSocket(this)
+  readonly messages: Uint8Array[] = []
+  closed?: MoqClose
+  private started = false
   readonly requests: Dispatch[] = []
   readonly cancellations: string[] = []
   readonly subscriptions = new Map<string, Scope>()
@@ -76,6 +91,33 @@ export class ScriptedPeer {
       now: this.time,
       budgets,
     })
+  }
+
+  /** Sends the responder's opening records once; an in-process socket starts on the client's first message, after its listeners exist. */
+  start() {
+    if (this.started) return
+    this.started = true
+    this.emit(this.carrier.start())
+  }
+
+  /** Carrier output keeps its production order; delivery stays asynchronous so a client never re-enters itself. */
+  emit(messages: readonly Uint8Array[]) {
+    for (const message of messages) queueMicrotask(() => this.socket.transmit(message))
+  }
+
+  accept(message: Uint8Array) {
+    this.start()
+    this.messages.push(message)
+    const received = this.carrier.receive(message)
+    this.emit(received.send)
+    if (received.failure) throw new Error(`peer carrier ${received.failure} failure`)
+    for (const frame of received.frames) this.receive(frame)
+    if (received.close) this.closed = received.close
+  }
+
+  /** Ends the MoQ session with a v5 close code, as the runtime does before closing its WebSocket. */
+  terminate(code: number, reason: string) {
+    this.emit(this.carrier.close(code, reason))
   }
 
   nextRequest() {
@@ -304,7 +346,7 @@ export class ScriptedPeer {
           this.subscriptions.set(id.value, scope)
         }
       }
-      queueMicrotask(() => this.socket.deliver(this.transform ? this.transform(bytes) : bytes))
+      this.socket.deliver(this.transform ? this.transform(bytes) : bytes)
     }
   }
 }

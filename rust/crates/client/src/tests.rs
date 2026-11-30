@@ -1,5 +1,4 @@
 use crate::{Client, Domain, Error, Location, Scope, from_json, to_json, wire};
-use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use std::{
     collections::BTreeSet,
@@ -7,14 +6,8 @@ use std::{
     task::{Context, Waker},
     time::Duration,
 };
-use tokio::{
-    io::{DuplexStream, duplex},
-    time::timeout,
-};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{Message, protocol::Role},
-};
+use tokio::time::timeout;
+use ycoding_moq::{Carrier, Incoming, LOCAL_PATH, Listener, dial_webtransport};
 use ycoding_protocol::{
     OPERATIONS,
     connection::{Budgets, Config, Connection, Decision, Direction, EventMetadata},
@@ -29,7 +22,7 @@ const PID: u32 = 713;
 const GUARD: Duration = Duration::from_secs(5);
 
 struct Peer {
-    socket: WebSocketStream<DuplexStream>,
+    socket: Carrier,
     connection: Connection,
     now: u64,
     last_tiny: u64,
@@ -39,25 +32,15 @@ struct Peer {
 
 impl Peer {
     async fn frame(&mut self) -> v5::Frame {
-        let message = timeout(GUARD, self.socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let Message::Binary(bytes) = message else {
-            panic!("expected a binary v5 frame");
+        let Incoming::Frame(bytes) = timeout(GUARD, self.socket.recv()).await.unwrap() else {
+            panic!("expected a v5 frame");
         };
         decode_strict::<v5::Frame>(&bytes).unwrap()
     }
 
     async fn receive(&mut self) -> Vec<Decision> {
-        let message = timeout(GUARD, self.socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let Message::Binary(bytes) = message else {
-            panic!("expected a binary v5 frame");
+        let Incoming::Frame(bytes) = timeout(GUARD, self.socket.recv()).await.unwrap() else {
+            panic!("expected a v5 frame");
         };
         let token = self.connection.admit_incoming(bytes.len() as u64).unwrap();
         let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
@@ -111,10 +94,7 @@ impl Peer {
             if frame.ledger == Some(v5::LedgerClass::Normal as i32) {
                 self.normal_sent = frame.delivery_ordinal.unwrap();
             }
-            self.socket
-                .send(Message::Binary(bytes.into()))
-                .await
-                .unwrap();
+            assert!(self.socket.send(bytes));
         }
     }
 
@@ -238,9 +218,22 @@ impl Peer {
 }
 
 async fn boot(health_source: &str, server_source: &str) -> (Result<Client, Error>, Peer) {
-    let (local, remote) = duplex(1 << 20);
-    let local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
-    let socket = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+    let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
+    let url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
+        .parse()
+        .unwrap();
+    let digest = listener.certificate_sha256()[0].clone();
+    let pin = std::array::from_fn(|index| {
+        u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap()
+    });
+    let (local, socket) = tokio::join!(
+        dial_webtransport(url, vec![pin], None, limits::SERVER_FRAME_BYTES),
+        async {
+            let request = listener.accept().await.unwrap();
+            request.accept(limits::CLIENT_FRAME_BYTES).await.unwrap()
+        }
+    );
+    let local = local.unwrap();
     let connection = Connection::new(
         Config {
             local_role: v5::PeerRole::Server,
@@ -271,7 +264,7 @@ async fn boot(health_source: &str, server_source: &str) -> (Result<Client, Error
     let (client, ()) = tokio::join!(
         timeout(
             GUARD,
-            Client::from_socket(local, health_source.into(), "test-v5".into(), PID)
+            Client::from_carrier(local, health_source.into(), "test-v5".into(), PID)
         ),
         async {
             assert!(peer.receive().await.is_empty());
@@ -531,9 +524,9 @@ async fn shutdown_retires_socket_once_despite_waiter_cancellation_and_live_clone
     ));
     timeout(GUARD, async {
         loop {
-            match peer.socket.next().await {
-                None | Some(Err(_)) => break,
-                Some(Ok(Message::Binary(bytes))) => assert!(matches!(
+            match peer.socket.recv().await {
+                Incoming::Closed { .. } => break,
+                Incoming::Frame(bytes) => assert!(matches!(
                     decode_strict::<v5::Frame>(&bytes).unwrap().body,
                     Some(v5::frame::Body::Control(v5::Control {
                         kind: Some(v5::control::Kind::Credit(_))
@@ -672,10 +665,7 @@ async fn dropped_sent_call_emits_one_cancel_and_discards_late_result() {
     }
     assert_eq!(cancelled, 1);
     late.tiny_consumed_through = Some(peer.last_tiny);
-    peer.socket
-        .send(Message::Binary(late.encode_to_vec().into()))
-        .await
-        .unwrap();
+    assert!(peer.socket.send(late.encode_to_vec()));
     let (result, ()) = tokio::join!(client.call("health.stop", Scope::Machine, stop()), async {
         let second = loop {
             match peer.frame().await.body.unwrap() {
@@ -691,10 +681,7 @@ async fn dropped_sent_call_emits_one_cancel_and_discards_late_result() {
         if let Some(v5::frame::Body::Result(result)) = &mut late.body {
             result.request_id = second.request_id;
         }
-        peer.socket
-            .send(Message::Binary(late.encode_to_vec().into()))
-            .await
-            .unwrap();
+        assert!(peer.socket.send(late.encode_to_vec()));
     });
     assert_eq!(result.unwrap(), value(r#"{"data":{"accepted":true}}"#));
 }
@@ -902,10 +889,7 @@ async fn stale_source_batch_and_stale_connection_result_are_not_delivered() {
                     ))),
                 })),
             };
-            peer.socket
-                .send(Message::Binary(stale.encode_to_vec().into()))
-                .await
-                .unwrap();
+            assert!(peer.socket.send(stale.encode_to_vec()));
         }
     );
     assert!(matches!(result, Err(Error::Unknown)));

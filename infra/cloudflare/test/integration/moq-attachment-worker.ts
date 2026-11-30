@@ -1,4 +1,5 @@
 import { FrameSchema, decodeStrict } from "../../../../packages/protocol/src/v5"
+import { MoqCarrier } from "../../../../packages/protocol/src/v5/moq"
 import production, { DeviceRelay as ProductionRelay, PreviewDirectory } from "../../src/index"
 import type { WorkerEnv } from "../../src/env"
 
@@ -7,24 +8,37 @@ export { PreviewDirectory }
 const bindingPath = "/__test/attachment-bindings"
 const resetPath = "/__test/reset-relay"
 
+// The relay decodes a socket's MoQ input synchronously at the start of webSocketMessage, so the browser's
+// v5 Frames are observed by tapping the carrier only while that call is being entered.
+let observe: ((frame: Uint8Array) => void) | undefined
+const receive = MoqCarrier.prototype.receive
+MoqCarrier.prototype.receive = function (message: Uint8Array) {
+  const received = receive.call(this, message)
+  for (const frame of received.frames) observe?.(frame)
+  return received
+}
+
 export class DeviceRelay extends ProductionRelay {
   private bindings = 0
   private consumedPiece = false
 
-  override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {
-    await super.webSocketMessage(socket, message)
-    if (message instanceof ArrayBuffer && this.ctx.getTags(socket).includes("client")) {
-      const { body } = decodeStrict(FrameSchema, new Uint8Array(message))
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {
+    observe = this.ctx.getTags(socket).includes("client") ? (frame) => {
+      const { body } = decodeStrict(FrameSchema, frame)
       if (body.case === "control" && body.value.kind.case === "credit" &&
           body.value.kind.value.transferId && body.value.kind.value.consumedThrough === 1n) this.consumedPiece = true
-    }
+    } : undefined
+    const handled = super.webSocketMessage(socket, message)
+    observe = undefined
+    return handled
   }
 
   override async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).pathname === resetPath) this.ctx.abort("Isolated attachment relay reset")
-    if (new URL(request.url).pathname === bindingPath) return Response.json({ bindings: this.bindings, consumedPiece: this.consumedPiece })
+    const pathname = new URL(request.url).pathname
+    if (pathname === resetPath) this.ctx.abort("Isolated attachment relay reset")
+    if (pathname === bindingPath) return Response.json({ bindings: this.bindings, consumedPiece: this.consumedPiece })
     const response = await super.fetch(request)
-    if (response.status === 101 && response.headers.get("sec-websocket-protocol") === "qmux-01.moqt-16") this.bindings++
+    if (pathname === "/_ycoding/v5/moq-attachment" && response.status === 101) this.bindings++
     return response
   }
 }

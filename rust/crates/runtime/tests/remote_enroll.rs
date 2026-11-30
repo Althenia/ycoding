@@ -176,7 +176,7 @@ async fn local_enrollment_persists_and_remote_get_reports_the_redacted_device() 
     let dispatcher = standard().unwrap();
     assert!(matches!(
         Credentials::enrolled(control.device()).await,
-        Err(Error::Setup)
+        Err(Error::NotEnrolled)
     ));
 
     let absent: v5::RemoteGetResult = success(
@@ -247,7 +247,7 @@ async fn local_enrollment_persists_and_remote_get_reports_the_redacted_device() 
     let enrolled = Credentials::enrolled(control.device()).await.unwrap();
     assert_eq!(
         enrolled.url(),
-        format!("ws://{}/ws/v5/agent", origin.trim_start_matches("http://"))
+        format!("ws://{}/moq/v5/agent", origin.trim_start_matches("http://"))
     );
 
     let identity = std::fs::read_to_string(state.join("remote-device.json")).unwrap();
@@ -365,11 +365,13 @@ async fn enrollment_failures_settle_with_declared_codes_and_stay_local_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persistence_failure_after_relay_enrollment_returns_the_partial_device() {
     logs();
-    use std::os::unix::fs::PermissionsExt;
     let (_relay, origin) = Relay::start().await;
     let state = state("partial");
     let control = Control::open(&state).await.unwrap();
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // A dangling link in place of the state directory reads as unenrolled but
+    // cannot hold the identity file, for every caller including root.
+    std::fs::remove_dir(&state).unwrap();
+    std::os::unix::fs::symlink(state.with_extension("missing"), &state).unwrap();
     let settled = standard()
         .unwrap()
         .invoke(
@@ -378,7 +380,6 @@ async fn persistence_failure_after_relay_enrollment_returns_the_partial_device()
             request("remote.enroll", enrollment(&origin, CODE, false)),
         )
         .await;
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     let error = rejection(settled);
     assert_eq!(
         error.type_name,
@@ -389,4 +390,6 @@ async fn persistence_failure_after_relay_enrollment_returns_the_partial_device()
     assert_eq!(partial.device.device_id, text("device-1"));
     assert_eq!(partial.device.credential_state, 1);
     assert!(!Path::new(&state).join("remote-device.json").exists());
+    assert!(!state.with_extension("missing").exists());
+    std::fs::remove_file(&state).unwrap();
 }

@@ -23,6 +23,10 @@ import {
   encodeLossless,
   FailureCategory,
   remotePayloadCodecs,
+  WireLimit,
+  MOQ_SUBPROTOCOL,
+  MoqCarrier,
+  type MoqClose,
   type Connection,
   type Decision,
   type Frame,
@@ -95,10 +99,14 @@ export function requestView(dispatch: Extract<Decision, { type: "dispatch" }>): 
   }
 }
 
+/** A relay double that answers a browser transport as a MoQ responder and carries v5 Frames over it. */
 export class BinarySocket extends EventTarget {
   readyState = 0
   binaryType = "arraybuffer"
+  protocol: string = MOQ_SUBPROTOCOL
+  readonly carrier = MoqCarrier.create({ side: "responder", maxIncomingFrameBytes: WireLimit.CLIENT_FRAME_BYTES })
   readonly CLOSED = 3
+  moqClose?: MoqClose
   readonly sent: Frame[] = []
   readonly closes: { code?: number; reason?: string }[] = []
   readonly callbacks = new Map<string, EventListener>()
@@ -108,7 +116,10 @@ export class BinarySocket extends EventTarget {
   readonly connection: Connection
   quiet = false
   holdMessages = false
-  private readonly heldMessages: (string | ArrayBuffer)[] = []
+  private readonly heldMessages: Uint8Array[] = []
+  private readonly outbox: (string | ArrayBuffer)[] = []
+  private draining = false
+  private started = false
   private readonly heldBodies: Frame["body"][] = []
   private readonly subscriptions = new Map<string, string>()
   private readonly transfers: {
@@ -153,6 +164,13 @@ export class BinarySocket extends EventTarget {
   open() {
     this.readyState = 1
     this.dispatchEvent(new Event("open"))
+    this.start()
+  }
+  /** Sends the responder's opening records once, before any reply to the client's first message. */
+  start() {
+    if (this.started) return
+    this.started = true
+    this.transmit(this.carrier.start())
   }
   close(code?: number, reason?: string) {
     this.readyState = 3
@@ -164,23 +182,55 @@ export class BinarySocket extends EventTarget {
     this.connection.close(5)
     this.dispatchEvent(Object.assign(new Event("close"), { code: code ?? 1000, reason: reason ?? "" }))
   }
+  /** Ends the relay leg; any code but 1006 travels as the MoQ session close before the WebSocket closes. */
   drop(code = 1006, reason = "") {
+    if (code !== 1006 && this.readyState === 1) this.transmit(this.carrier.close(code, reason))
     this.close(code, reason)
   }
-  message(data: string | ArrayBuffer) {
+  transmit(messages: readonly Uint8Array[]) {
+    for (const message of messages) this.message(message.slice().buffer)
+  }
+  /** One complete v5 Frame to the client. A held Frame has no MoQ object yet, so dropping it leaves no gap. */
+  deliver(frame: Uint8Array) {
     if (this.holdMessages) {
-      this.heldMessages.push(data)
+      this.heldMessages.push(frame)
       return
     }
-    this.dispatchEvent(new MessageEvent("message", { data }))
+    this.transmit(this.carrier.send(frame))
+  }
+  /** One WebSocket message to the client. A synchronous double drains in order so a re-entrant reply never overtakes earlier output. */
+  message(data: string | ArrayBuffer) {
+    this.outbox.push(data)
+    if (this.draining) return
+    this.draining = true
+    try {
+      while (this.outbox.length) this.dispatchEvent(new MessageEvent("message", { data: this.outbox.shift() }))
+    } finally {
+      this.draining = false
+    }
   }
   releaseMessages() {
     this.holdMessages = false
-    for (const data of this.heldMessages.splice(0)) this.message(data)
+    for (const frame of this.heldMessages.splice(0)) this.deliver(frame)
   }
   send(data: Uint8Array) {
-    this.receive(data.slice().buffer)
+    this.accept(data.slice().buffer)
   }
+  /** One WebSocket message from the client. */
+  accept(data: string | ArrayBuffer) {
+    if (this.quiet) return
+    if (typeof data === "string") {
+      this.receive(data)
+      return
+    }
+    this.start()
+    const received = this.carrier.receive(new Uint8Array(data))
+    this.transmit(received.send)
+    if (received.failure) this.failures.push(new Error(`Fixture carrier ${received.failure} failure`))
+    if (received.close) this.moqClose = received.close
+    for (const frame of received.frames) this.receive(frame.slice().buffer)
+  }
+  /** One complete v5 Frame from the client. */
   receive(data: string | ArrayBuffer) {
     if (this.quiet) return
     const incoming = receiveBinary(this.connection, data, this.now())
@@ -293,7 +343,7 @@ export class BinarySocket extends EventTarget {
           this.failures.push(new Error(`Fixture send closed: ${closed.category}`))
           return
         }
-        this.message(bytes.slice().buffer)
+        this.deliver(bytes)
       } finally {
         this.connection.reservation.release(prepared.reservedBytes)
       }
@@ -383,7 +433,7 @@ export class BinarySocket extends EventTarget {
       (frame) => frame.body.case === "request" && frame.body.value.requestId === dispatch.requestID,
     )
     if (!request) throw new Error("Malformed result fixture requires its observed request frame")
-    this.message(
+    this.deliver(
       encodeStrict(
         FrameSchema,
         create(FrameSchema, {
@@ -405,7 +455,7 @@ export class BinarySocket extends EventTarget {
             }),
           },
         }),
-      ).slice().buffer,
+      ),
     )
   }
   asset(dispatch: Extract<Decision, { type: "dispatch" }>, data: Uint8Array, mime = "image/png", http = false) {
@@ -665,7 +715,7 @@ export function transportFixture(
     sockets.forEach((socket) => socket.flush())
   }
   const transport = createRemoteTransport({
-    url: "wss://fixture.invalid/ws/v5/client",
+    url: "wss://fixture.invalid/moq/v5/client",
     document,
     window,
     now: () => clock.now,

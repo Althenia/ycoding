@@ -297,3 +297,68 @@ test("the interval between a ping and the next frame is published as a smoothed 
     expect(f.transport.status()).toEqual({ kind: "open", rttMs: 130 })
   } finally { f.transport.close() }
 })
+
+test("a relay that does not select the MoQ subprotocol is closed before any message is sent", () => {
+  const f = transportFixture({ open: false })
+  const socket = f.sockets[0]!
+  const messages: Uint8Array[] = []
+  socket.send = (data: Uint8Array) => { messages.push(data) }
+  socket.protocol = ""
+  try {
+    socket.open()
+    expect(messages).toEqual([])
+    expect(f.statuses).toContainEqual({ kind: "closed", code: 1002, reason: "The relay did not select the MoQ subprotocol", retryable: true })
+  } finally { f.transport.close() }
+})
+
+test("v5 Hello waits for the MoQ session to be ready", () => {
+  const f = transportFixture({ open: false })
+  const socket = f.sockets[0]!
+  try {
+    const held: (string | ArrayBuffer)[] = []
+    const message = socket.message.bind(socket)
+    socket.message = (data) => { held.push(data) }
+    socket.open()
+    expect(held.length).toBeGreaterThan(0)
+    expect(socket.sent).toEqual([])
+    expect(f.transport.status().kind).toBe("connecting")
+    socket.message = message
+    held.splice(0).forEach(message)
+    expect(socket.sent[0]?.body.case).toBe("hello")
+    expect(f.transport.status()).toMatchObject({ kind: "open" })
+  } finally { f.transport.close() }
+})
+
+test("a coded MoQ close is the relay's close code and a bare WebSocket close carries none", () => {
+  const coded = transportFixture()
+  const bare = transportFixture()
+  try {
+    coded.sockets[0]!.drop(4401, "credential refused")
+    expect(coded.transport.status()).toEqual({ kind: "closed", code: 4401, reason: "credential refused", retryable: false })
+    bare.sockets[0]!.close(4401, "credential refused")
+    expect(bare.statuses).toContainEqual({ kind: "closed", code: 1006, reason: "The relay connection dropped.", retryable: true })
+  } finally {
+    coded.transport.close()
+    bare.transport.close()
+  }
+})
+
+test("a reconnect opens a fresh MoQ session and never replays sent work", async () => {
+  const f = transportFixture()
+  try {
+    const sent = f.transport.request("session.interrupt", { sessionID: "ses_a", timeoutMs: 0 })
+    expect(f.sockets[0]!.requests().map((request) => request.operation)).toEqual(["session.interrupt"])
+    f.sockets[0]!.drop()
+    expect(await sent).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
+    f.advance(2)
+    const replacement = f.sockets[1]!
+    replacement.open()
+    expect(f.transport.status()).toMatchObject({ kind: "open" })
+    expect(replacement.failures).toEqual([])
+    expect(replacement.sent[0]?.body.case).toBe("hello")
+    expect(replacement.requests()).toEqual([])
+    const read = f.transport.request("session.list", { timeoutMs: 0 })
+    replacement.result(replacement.dispatches[0]!, { data: { data: [], cursor: {} } })
+    expect(await read).toMatchObject({ status: "ok" })
+  } finally { f.transport.close() }
+})

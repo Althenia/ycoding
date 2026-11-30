@@ -93,6 +93,7 @@ describe("built web output", () => {
     expect(source).toContain('"/api"')
     expect(source).toContain('"/auth"')
     expect(source).toContain('"/ws"')
+    expect(source).toContain('"/moq"')
     // Nothing in the worker opens a cache by a literal name or runs background work.
     expect(source.includes('caches.open("')).toBe(false)
     expect(source.includes("indexedDB")).toBe(false)

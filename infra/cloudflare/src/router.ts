@@ -38,6 +38,7 @@ import { authorizationUrl, exchangeCode, verifyIdToken } from "./auth/google"
 import { createJwksCache, type JwksCache } from "./auth/jwks"
 import type { createInviteService } from "./invite/service"
 import { moqAttachmentProtocol } from "./relay/moq-attachment-wire"
+import { MOQ_SUBPROTOCOL } from "../../../packages/protocol/src/v5/moq"
 import {
   apiError,
   clearCookie,
@@ -640,7 +641,8 @@ async function deleteRevokedDevices(deps: RouterDeps, request: Request, deviceID
 }
 
 async function connectClient(deps: RouterDeps, request: Request, url: URL, protocol: RelayProtocol): Promise<Response> {
-  if (!isWebSocketUpgrade(request)) return apiError(426, "invalid_message", "WebSocket upgrade required")
+  const refused = refuseUpgrade(request, protocol)
+  if (refused) return refused
   if (isCrossSiteRequest(request) || !isSameOrigin(request))
     return apiError(403, "forbidden", "WebSocket upgrade requires a same-origin browser request")
   const token = readCookie(request.headers.get("cookie"), sessionCookieName)
@@ -717,7 +719,8 @@ async function streamSessionContent(deps: RouterDeps, request: Request, deviceID
 }
 
 async function connectAgent(deps: RouterDeps, request: Request, protocol: RelayProtocol): Promise<Response> {
-  if (!isWebSocketUpgrade(request)) return apiError(426, "invalid_message", "WebSocket upgrade required")
+  const refused = refuseUpgrade(request, protocol)
+  if (refused) return refused
   const token = parseBearerToken(request.headers.get("authorization"))
   if (token === undefined) return apiError(401, "unauthorized", "Device credential is required")
   const credential = await deps.service.authorizeAgentToken(token)
@@ -729,6 +732,14 @@ async function connectAgent(deps: RouterDeps, request: Request, protocol: RelayP
     browserSessionID: credential.value.deviceID,
     credentialExpiresAt: credential.value.expiresAt,
   })
+}
+
+/** v5 sockets carry MoQ draft-16 over QMux and must offer exactly its subprotocol; v4 sockets offer none. */
+function refuseUpgrade(request: Request, protocol: RelayProtocol): Response | undefined {
+  if (!isWebSocketUpgrade(request)) return apiError(426, "invalid_message", "WebSocket upgrade required")
+  if (protocol === 5 && request.headers.get("sec-websocket-protocol") !== MOQ_SUBPROTOCOL)
+    return apiError(400, "invalid_message", `v5 relay upgrades require exactly the ${MOQ_SUBPROTOCOL} subprotocol`)
+  return undefined
 }
 
 type TrustedRelayHeaders = {
@@ -899,6 +910,8 @@ function isRelayPath(pathname: string): boolean {
     pathname.startsWith("/api/") ||
     pathname === "/ws" ||
     pathname.startsWith("/ws/") ||
+    pathname === "/moq" ||
+    pathname.startsWith("/moq/") ||
     pathname === "/health" ||
     pathname.startsWith("/health/")
   )

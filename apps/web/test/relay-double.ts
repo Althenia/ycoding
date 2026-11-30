@@ -1,4 +1,5 @@
 import {
+  MOQ_SUBPROTOCOL,
   RemoteWebSocketPath,
   remotePayloadCodecs,
   PublicEventSchema,
@@ -82,7 +83,7 @@ export type RelayDouble = {
   readonly connections: number
   readonly closeEvents: readonly { readonly code: number; readonly reason: string }[]
   readonly rejectedFrames: readonly string[]
-  readonly createSocket: (url: string) => WebSocket
+  readonly createSocket: (url: string, protocol?: string) => WebSocket
   readonly readHttp: (url: string) => Response
   readonly diagnostics: () => Promise<Readonly<Record<string, unknown>>>
   setMe: (value: unknown, status?: number) => void
@@ -469,7 +470,10 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
       record({ kind: "http", path: url.pathname })
       if (url.pathname === RemoteWebSocketPath.client) {
         const deviceID = url.searchParams.get("device") ?? ""
-        const accepted = self.upgrade(request, { data: { deviceID } })
+        const offered = request.headers.get("sec-websocket-protocol")?.split(",").map((token) => token.trim()) ?? []
+        const accepted =
+          offered.includes(MOQ_SUBPROTOCOL) &&
+          self.upgrade(request, { data: { deviceID }, headers: { "Sec-WebSocket-Protocol": MOQ_SUBPROTOCOL } })
         record({ kind: "upgrade", accepted })
         if (accepted) return undefined
         return new Response("upgrade failed", { status: 400 })
@@ -569,6 +573,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
           if (socket.readyState === 1) socket.send(data)
         }
         peer.close = (code, reason) => {
+          if (socket.readyState === 1) peer.transmit(peer.carrier.close(code ?? 1000, reason ?? ""))
           BinarySocket.prototype.close.call(peer, code, reason)
           socket.close(code ?? 1000, reason ?? "")
         }
@@ -579,12 +584,13 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
       message(socket, raw) {
         const peer = socket.data.peer!
         const before = peer.sent.length
-        peer.receive(typeof raw === "string" ? raw : Uint8Array.from(raw).buffer)
+        peer.accept(typeof raw === "string" ? raw : Uint8Array.from(raw).buffer)
         pongs += peer.sent
           .slice(before)
           .filter((frame) => frame.body.case === "control" && frame.body.value.kind.case === "pong").length
         if (peer.connection.state === "closed") {
           rejectedFrames.push("Invalid binary frame")
+          peer.transmit(peer.carrier.close(1002, "MALFORMED"))
           socket.close(1002, "MALFORMED")
         }
       },
@@ -624,8 +630,8 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     requests,
     noticeRequests,
     diagnostics,
-    createSocket: (url) => {
-      const socket = new WebSocket(url)
+    createSocket: (url, protocol = MOQ_SUBPROTOCOL) => {
+      const socket = new WebSocket(url, protocol)
       socket.addEventListener("error", (event) => {
         if (connections > 0 || startupProbe !== undefined) return
         const error = {

@@ -2,6 +2,7 @@ import { WebSocket } from "ws"
 
 export type NodeSocket = {
   readonly readyState: number
+  readonly protocol: string
   binaryType: string
   on(event: "open" | "close" | "error", listener: () => void): unknown
   on(event: "message", listener: (data: unknown, binary: boolean) => void): unknown
@@ -20,4 +21,5 @@ export type SocketOptions = {
   readonly followRedirects: false
 }
 
-export const openNodeSocket = (url: string, options: SocketOptions): NodeSocket => new WebSocket(url, options)
+export const openNodeSocket = (url: string, protocols: readonly string[], options: SocketOptions): NodeSocket =>
+  new WebSocket(url, [...protocols], options)

@@ -10,6 +10,7 @@ export { createRemoteConnection, remotePayloadCodecs, encodeRemoteRequest, decod
 export type { RemoteConnectionOptions, RemotePayload } from "./client"
 export * from "./payloads"
 export type { Decision, Options, EventMetadata, Prepared, Incoming } from "@ycoding-ai/protocol/v5/connection"
+export { MOQ_SUBPROTOCOL, MoqCarrier, type MoqClose } from "@ycoding-ai/protocol/v5/moq"
 export { create, encodeStrict, decodeStrict, encodeLossless, decodeLossless, FrameSchema, ScopeSchema, LosslessStringSchema, ControlSchema, TypedPayloadSchema, ResultSchema, PublicEventSchema, SessionLogItemSchema, EventRecordSchema, EventBatchSchema, StreamEndSchema, BulkStartSchema, BulkPieceSchema, BulkEndSchema, LedgerClass, ContentKind, Streaming, MutationClass, Settlement, ScopeKind, PriorityMode, AttentionNeed, NoticeCategory } from "@ycoding-ai/protocol/v5"
 export type { Frame, Scope, LosslessString, Control, TypedPayload, PublicEvent, SessionLogItem, EventRecord, EventBatch, BulkStart, BulkPiece, BulkEnd, AssetMetadataResult, OperationDescriptor, Notice, Presentation, Status, Completion } from "@ycoding-ai/protocol/v5"
 export { isSessionDirectoryPath } from "./session-directory.ts"

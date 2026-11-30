@@ -47,7 +47,8 @@ test("hydration, inventory updates, search and reconnect keep helpers out of ord
     const connections = relay.connections
     revision = 2
     relay.dropConnections(1012, "synthetic reconnect")
-    await waitFor(() => relay.connections > connections && store.state().sessions.some(row => row.title === "Compaction planning 2"))
+    await waitFor(() => relay.connections > connections && store.state().carouselStatus === "ready" &&
+      store.state().sessions.some(row => row.title === "Compaction planning 2"))
     check()
     const reads = relay.requests.filter(request => request.operation === "session.list")
     expect(reads.every(request => request.input?.parentID === null && request.input?.background === "exclude")).toBe(true)

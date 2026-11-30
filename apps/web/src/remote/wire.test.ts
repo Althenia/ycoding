@@ -126,7 +126,7 @@ test("autonomy state and per-category controls cross the wire without retired co
     guardrails: "manual",
     answers: "auto",
     inherited: { permissions: "ses_parent" },
-    asleep: true,
+    deferred: true,
     guardrailsEnabled: true,
   }
   const state = {
@@ -134,7 +134,7 @@ test("autonomy state and per-category controls cross the wire without retired co
     permissions: "manual",
     guardrails: "auto",
     answers: "yolo",
-    sleep: {},
+    defer: {},
     effective,
   }
   expect(readWireMessage(codec, writeWireMessage(codec, { data: state }))).toEqual({ data: state })
@@ -164,6 +164,7 @@ test("the canonical snapshot wrapper and lossless strings reach the presentation
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         time: { created: 1, updated: 1 },
         location: { directory: "/work" },
+        scope: "bound",
       },
       messages: [],
       watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },
@@ -335,6 +336,7 @@ test("snapshot generation-speed history carries the estimated flag, its model an
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
           time: { created: 1, updated: 1 },
           location: { directory: "/work" },
+          scope: "bound",
         },
         messages: [],
         watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },

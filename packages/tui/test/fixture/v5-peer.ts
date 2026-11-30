@@ -3,6 +3,7 @@ import * as ProviderRequest from "@ycoding-ai/schema/provider-request"
 import { Schema } from "effect"
 import { Buffer } from "node:buffer"
 import { Connection, type Decision } from "../../../protocol/src/v5/connection"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../protocol/src/v5/moq"
 import {
   schemas,
   create,
@@ -28,6 +29,7 @@ import {
   BulkPieceSchema,
   BulkEndSchema,
   ContentKind,
+  WireLimit,
   model_default_ResultSchema,
   Location_InfoSchema,
   type Scope,
@@ -41,6 +43,7 @@ export const fixtureBudgets = { agentRate: 1_000_000, clientRate: 1_000_000 }
 class ScriptedSocket extends EventTarget {
   readyState = 0
   binaryType = "arraybuffer"
+  protocol = MOQ_SUBPROTOCOL
   constructor(readonly peer: ScriptedPeer) {
     super()
   }
@@ -49,9 +52,9 @@ class ScriptedSocket extends EventTarget {
     this.dispatchEvent(new Event("open"))
   }
   send(bytes: Uint8Array) {
-    this.peer.receive(bytes)
+    this.peer.accept(bytes)
   }
-  deliver(bytes: Uint8Array) {
+  transmit(bytes: Uint8Array) {
     this.dispatchEvent(
       new MessageEvent("message", { data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) }),
     )
@@ -64,6 +67,7 @@ class ScriptedSocket extends EventTarget {
 
 export class ScriptedPeer {
   readonly connection: Connection
+  readonly carrier = MoqCarrier.create({ side: "responder", maxIncomingFrameBytes: WireLimit.CLIENT_FRAME_BYTES })
   readonly socket = new ScriptedSocket(this)
   readonly requests: Dispatch[] = []
   readonly subscriptions = new Map<string, Scope>()
@@ -87,6 +91,27 @@ export class ScriptedPeer {
   private now() {
     this.time = Math.max(this.time, performance.now())
     return this.time
+  }
+  private started = false
+  /** Sends the responder's opening records once; an in-process socket starts on the client's first message. */
+  start() {
+    if (this.started) return
+    this.started = true
+    this.emit(this.carrier.start())
+  }
+  /** Carrier output keeps its production order and reaches the client asynchronously, never re-entering it. */
+  emit(messages: readonly Uint8Array[]) {
+    for (const message of messages)
+      queueMicrotask(() => {
+        if (this.socket.readyState !== 3) this.socket.transmit(message)
+      })
+  }
+  accept(message: Uint8Array) {
+    this.start()
+    const received = this.carrier.receive(message)
+    this.emit(received.send)
+    if (received.failure) throw new Error(`Scripted peer carrier ${received.failure} failure`)
+    for (const frame of received.frames) this.receive(frame)
   }
   receive(bytes: Uint8Array) {
     const token = this.connection.admitIncoming(bytes.length)
@@ -261,9 +286,7 @@ export class ScriptedPeer {
           this.subscriptions.set(id.value, scope)
         }
       }
-      queueMicrotask(() => {
-        if (this.socket.readyState !== 3) this.socket.deliver(bytes)
-      })
+      if (this.socket.readyState !== 3) this.emit(this.carrier.send(bytes))
     }
   }
 }
@@ -737,16 +760,19 @@ export function scriptedTransport(run: Scenario, events: EventSource) {
       const server = Bun.serve<ScriptedPeer>({
         port: 0,
         fetch(request, server) {
-          if (new URL(request.url).pathname !== "/ws/v5/local") return fallback?.(request) ?? new Response(null, { status: 404 })
-          if (server.upgrade(request, { data: peer() })) return
+          if (new URL(request.url).pathname !== "/moq/v5/local") return fallback?.(request) ?? new Response(null, { status: 404 })
+          if (!request.headers.get("sec-websocket-protocol")?.split(",").map((token) => token.trim()).includes(MOQ_SUBPROTOCOL))
+            return new Response(null, { status: 400 })
+          if (server.upgrade(request, { data: peer(), headers: { "Sec-WebSocket-Protocol": MOQ_SUBPROTOCOL } })) return
           return new Response(null, { status: 400 })
         },
         websocket: {
           open(socket) {
             socket.data.socket.readyState = 1
-            socket.data.socket.deliver = (bytes) => {
+            socket.data.socket.transmit = (bytes) => {
               socket.send(bytes)
             }
+            socket.data.start()
             socket.data.socket.close = () => {
               socket.data.socket.readyState = 3
               socket.close()
@@ -758,7 +784,7 @@ export function scriptedTransport(run: Scenario, events: EventSource) {
               socket.close()
               return
             }
-            socket.data.receive(new Uint8Array(message))
+            socket.data.accept(new Uint8Array(message))
           },
           close(socket) {
             socket.data.socket.close()

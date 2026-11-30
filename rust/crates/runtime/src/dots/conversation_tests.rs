@@ -1,6 +1,5 @@
 use super::*;
 use crate::filesystem_fixture;
-use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{BTreeSet, VecDeque},
     future::pending,
@@ -8,11 +7,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, sync::Notify, time::timeout};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Error as WsError, Message as Frame, client::IntoClientRequest, http},
-};
+use tokio::{sync::Notify, time::timeout};
+use tokio_tungstenite::tungstenite::{Message as Frame, client::IntoClientRequest, http};
 use ycoding_core::{
     process::guardrails::{Paths, Settings as Guardrails},
     resources::agent,
@@ -151,10 +147,10 @@ fn upstream(
     (connect, rest)
 }
 
-type Wire = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Wire = ycoding_moq::Carrier;
 
 async fn connect(address: SocketAddr, authorization: Option<&str>) -> Result<Wire, u16> {
-    let mut request = format!("ws://{address}/ws/v5/local")
+    let mut request = format!("ws://{address}{}", ycoding_moq::LOCAL_PATH)
         .into_client_request()
         .unwrap();
     if let Some(value) = authorization {
@@ -162,10 +158,10 @@ async fn connect(address: SocketAddr, authorization: Option<&str>) -> Result<Wir
             .headers_mut()
             .insert("authorization", value.parse().unwrap());
     }
-    match connect_async(request).await {
-        Ok((socket, _)) => Ok(socket),
-        Err(WsError::Http(reply)) => Err(reply.status().as_u16()),
-        Err(error) => panic!("local WebSocket upgrade failed: {error}"),
+    match ycoding_moq::dial_websocket(request, ycoding_protocol::limits::SERVER_FRAME_BYTES).await {
+        Ok(carrier) => Ok(carrier),
+        Err(ycoding_moq::Error::Status(status)) => Err(status),
+        Err(error) => panic!("local MoQ dial failed: {error}"),
     }
 }
 
@@ -224,9 +220,9 @@ impl LocalClient {
                     .iter()
                     .any(|decision| matches!(decision, Decision::Send(_)))
             );
-            self.wire.send(Frame::binary(bytes)).await.unwrap();
+            assert!(self.wire.send(bytes));
         }
-        let Frame::Binary(bytes) = self.wire.next().await.unwrap().unwrap() else {
+        let ycoding_moq::Incoming::Frame(bytes) = self.wire.recv().await else {
             panic!("expected a V5 frame")
         };
         let admitted = self.connection.admit_incoming(bytes.len() as u64).unwrap();

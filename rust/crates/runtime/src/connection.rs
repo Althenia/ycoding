@@ -6,7 +6,6 @@ use crate::{
     log,
     server::Shared,
 };
-use axum::extract::ws::{self, WebSocket};
 use prost::{Message, Name};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -20,10 +19,11 @@ use tokio::{
     runtime::Handle,
     sync::{Notify, mpsc, watch},
     task::AbortHandle,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{MissedTickBehavior, interval},
 };
 use ycoding_core::event_feed::Subscriber;
 use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, LosslessString, session};
+use ycoding_moq::{Carrier, Incoming};
 use ycoding_protocol::{
     connection::{Close, Config, Connection, Decision, EventMetadata, ProtocolError},
     decode_strict, limits, v5,
@@ -123,7 +123,7 @@ struct Driver {
 }
 
 pub(crate) async fn run(
-    mut socket: WebSocket,
+    mut carrier: Carrier,
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -149,8 +149,6 @@ pub(crate) async fn run(
     let Ok(connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
         return;
     };
-    let delivery_timeout =
-        Duration::from_millis(shared.environment.services.budgets.delivery_timeout_ms);
     let (completions, mut results) = mpsc::channel(limits::PENDING_REQUESTS as usize * 2);
     let runtime = Handle::current();
     let mut driver = Driver {
@@ -193,13 +191,7 @@ pub(crate) async fn run(
             } else {
                 None
             };
-            if !send(
-                &mut socket,
-                ws::Message::Binary(frame.into()),
-                delivery_timeout,
-            )
-            .await
-            {
+            if !carrier.send(frame) {
                 return;
             }
             if let Some(request) = stopped {
@@ -212,23 +204,15 @@ pub(crate) async fn run(
                 reason = %close.reason(),
                 "closing v5 connection"
             );
-            send(
-                &mut socket,
-                ws::Message::Close(Some(ws::CloseFrame {
-                    code: close.code,
-                    reason: close.reason().as_ref().into(),
-                })),
-                delivery_timeout,
-            )
-            .await;
+            carrier.close(close.code, close.reason().as_ref()).await;
             break;
         }
         tokio::select! {
-            message = socket.recv() => match message {
-                None | Some(Err(_)) | Some(Ok(ws::Message::Close(_))) => break,
-                Some(Ok(ws::Message::Binary(bytes))) => driver.receive(&bytes),
-                Some(Ok(ws::Message::Text(text))) => driver.reject(text.len()),
-                Some(Ok(ws::Message::Ping(_) | ws::Message::Pong(_))) => {}
+            incoming = carrier.recv() => match incoming {
+                Incoming::Frame(bytes) => driver.receive(&bytes),
+                Incoming::Oversized(length) => driver.reject(length),
+                Incoming::Failed => driver.fail(ProtocolError::Malformed),
+                Incoming::Closed { .. } => break,
             },
             Some((request_id, result)) = results.recv() => driver.complete(request_id, result),
             _ = wake.notified() => {}
@@ -236,12 +220,6 @@ pub(crate) async fn run(
             _ = shutdown.changed() => driver.fail_with(Close { code: 1012, category: ProtocolError::Closed }),
         }
     }
-}
-
-async fn send(socket: &mut WebSocket, message: ws::Message, bound: Duration) -> bool {
-    timeout(bound, socket.send(message))
-        .await
-        .is_ok_and(|result| result.is_ok())
 }
 
 impl Driver {
@@ -297,8 +275,8 @@ impl Driver {
         }
     }
 
-    fn reject(&mut self, length: usize) {
-        let Some(token) = self.connection.admit_incoming(length as u64) else {
+    fn reject(&mut self, length: u64) {
+        let Some(token) = self.connection.admit_incoming(length) else {
             return self.refused();
         };
         match self.connection.reject_incoming(&token) {

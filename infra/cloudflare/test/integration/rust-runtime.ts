@@ -117,7 +117,7 @@ export async function readRelayContent(input: {
   id: string
 }) {
   const peer = new TestPeer(
-    `${input.origin.replace("http", "ws")}/ws/v5/client?device=${input.deviceID}`,
+    `${input.origin.replace("http", "ws")}/moq/v5/client?device=${input.deviceID}`,
     { cookie: input.cookie, origin: input.origin },
     PeerRole.REMOTE_CLIENT,
   )

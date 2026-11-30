@@ -6,9 +6,10 @@ import { openNodeSocket, type NodeSocket, type SocketOptions } from "./user-app-
 export function userAppSocket(
   url: string,
   headers: Readonly<Record<string, string>>,
-  open: (url: string, options: SocketOptions) => NodeSocket = openNodeSocket,
+  protocols: readonly string[],
+  open: (url: string, protocols: readonly string[], options: SocketOptions) => NodeSocket = openNodeSocket,
 ) {
-  const raw = open(url, {
+  const raw = open(url, protocols, {
     headers,
     maxPayload: defaultBudgets.serverFrameBytes,
     perMessageDeflate: false,
@@ -43,6 +44,9 @@ export function userAppSocket(
   const socket: Socket = {
     get readyState() {
       return raw.readyState
+    },
+    get protocol() {
+      return raw.protocol
     },
     get binaryType() {
       return raw.binaryType

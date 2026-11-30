@@ -3,13 +3,13 @@ import { ScriptedPeer } from "../../test/fixture/v5-peer.js"
 import { make, resendUnsent } from "./index.js"
 
 test.each([
-  { type: "close", code: 1002, native: true, reason: "Socket closed (code 1002)" },
-  { type: "close", code: 1012, reason: "Socket closed (code 1012)" },
-  { type: "error", code: 1012, reason: "Socket disconnected" },
-  { type: "close", code: 999, reason: "Socket disconnected" },
-  { type: "close", code: 5000, reason: "Socket disconnected" },
-  { type: "close", code: 1012.5, reason: "Socket disconnected" },
-])("$type with code $code reports only safe socket detail", async ({ type, code, native, reason }) => {
+  { moq: 1002, reason: "Socket closed (code 1002)" },
+  { moq: 1012, reason: "Socket closed (code 1012)" },
+  { moq: 4401, reason: "Socket closed (code 4401)" },
+  { moq: 5000, reason: "Socket disconnected" },
+  { socket: "close", reason: "Socket disconnected" },
+  { socket: "error", reason: "Socket disconnected" },
+])("a peer close $moq $socket reports only safe socket detail", async ({ moq, socket, reason }) => {
   const peer = new ScriptedPeer()
   const client = make({ connect: () => peer.socket })
   try {
@@ -22,13 +22,60 @@ test.each([
     const mutation = client.session.rename({ sessionID: "ses_close", title: "Rename" }).catch((error: unknown) => error)
     await mutationArrived
 
-    const detail = { code, reason: "private peer detail" }
-    peer.socket.dispatchEvent(native ? new CloseEvent(type, detail) : Object.assign(new Event(type), detail))
+    if (moq !== undefined) peer.terminate(moq, "private peer detail")
+    else peer.socket.dispatchEvent(Object.assign(new Event(socket), { code: 4401, reason: "private peer detail" }))
 
     const outcomes = await Promise.all([read, mutation])
     expect(outcomes[0]).toMatchObject({ status: "unknown", reason, resendable: true })
     expect(outcomes[1]).toMatchObject({ status: "unknown", reason, resendable: false })
     expect(JSON.stringify(outcomes)).not.toContain("private peer detail")
+  } finally {
+    client.transport.close()
+  }
+})
+
+test("a server that does not select the MoQ subprotocol is refused before any message is sent", async () => {
+  const peer = new ScriptedPeer()
+  peer.socket.protocol = ""
+  const client = make({ connect: () => peer.socket })
+  try {
+    const read = client.health.get().catch((error: unknown) => error)
+    peer.socket.open()
+    expect(await read).toMatchObject({ status: "protocol", reason: "Server did not select the MoQ subprotocol" })
+    expect(client.transport.state).toBe("closed")
+    expect(peer.messages).toEqual([])
+    expect(peer.requests).toEqual([])
+  } finally {
+    client.transport.close()
+  }
+})
+
+test("v5 starts only after the MoQ session is ready and earlier work keeps its order", async () => {
+  const peer = new ScriptedPeer()
+  const held: Uint8Array[] = []
+  const transmit = peer.socket.transmit.bind(peer.socket)
+  peer.socket.transmit = (bytes) => held.push(bytes)
+  const client = make({ connect: () => peer.socket, budgets: { pendingRequests: 3 } })
+  const sessionIDs = ["ses_first", "ses_second", "ses_third"]
+  try {
+    const requests = sessionIDs.map((sessionID) => client.form.list({ sessionID }).catch((error: unknown) => error))
+    peer.socket.open()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(peer.messages.length).toBeGreaterThan(0)
+    expect(held.length).toBeGreaterThan(0)
+    expect(peer.connection.state).toBe("hello")
+    expect(client.transport.state).not.toBe("established")
+
+    peer.onRequest = (request) => peer.reject(request)
+    peer.socket.transmit = transmit
+    held.splice(0).forEach(transmit)
+    await client.transport.ready()
+    expect(await Promise.all(requests)).toEqual(
+      sessionIDs.map(() => expect.objectContaining({ _tag: "InvalidRequestError" })),
+    )
+    expect(peer.requests.map((request) => request.request.scope?.target)).toEqual(
+      sessionIDs.map((value) => ({ case: "form", value })),
+    )
   } finally {
     client.transport.close()
   }
