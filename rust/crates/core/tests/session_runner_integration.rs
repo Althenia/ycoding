@@ -230,6 +230,32 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     let service = Service::new(store.client());
     let parent = session::Id::new("ses_delegation_parent").unwrap();
     let item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"checks/parent","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/checks/parent","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    let skill_path = path.join("SKILL.md");
+    let skill_content = "restored cobalt turn instructions";
+    std::fs::write(&skill_path, skill_content).unwrap();
+    let info = skill::Info::decode(
+        &parse_json(
+            &serde_json::json!({
+                "id": "reference-skill", "name": "Reference Skill", "location": skill_path,
+                "content": skill_content,
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    ycoding_core::session::skill::activate(
+        &service,
+        &parent,
+        parse_json(&serde_json::json!({"id":"reference-skill","name":"Reference Skill","text":skill_content}).to_string()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let source = ycoding_schema::stringify_json(
+        &activation::source("reference-skill", skill_content).encode(),
+    );
+    let skill_item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"skill","id":"reference-skill","stage":"injected","method":"bm25","reason":"lexical","source":{source}}}"#)).unwrap()).unwrap();
     activation::record(
         &service,
         activation::Recording {
@@ -237,7 +263,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
             identity: "parent",
             trigger: recall::Trigger::Prompt,
             cue: None,
-            items: vec![item],
+            items: vec![item, skill_item],
             elapsed_ms: 0,
             budget: None,
         },
@@ -245,7 +271,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     )
     .await
     .unwrap();
-    let rules = Arc::new(std::sync::Mutex::new(permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap()));
+    let rules = Arc::new(std::sync::Mutex::new(permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"},{"action":"skill","resource":"reference-skill","effect":"allow"}]"#).unwrap()).unwrap()));
     let fixture = ToolFixture::new();
     let tools = registry();
     let _registration = tools
@@ -261,7 +287,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
             ycoding_core::tools::registry::Options::direct(),
         )
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
     checkpoint::admit(
         &service,
         "ses_delegation_child",
@@ -270,16 +296,15 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
         2,
     )
     .await;
+    let mut services = recovery_services(&store, &endpoint, path, Vec::new(), false, tools);
+    services.skill_resolver = Some(Arc::new(ReplayDeleteSkill {
+        info,
+        memory: memory.clone(),
+        digest: read.digest,
+        replay: std::sync::atomic::AtomicBool::new(false),
+    }));
     let coordinator = Coordinator::new(Arc::new(
-        Local::new(recovery_services(
-            &store,
-            &endpoint,
-            path,
-            Vec::new(),
-            false,
-            tools,
-        ))
-        .with_recall(recovery_recall(&store, memory, rules)),
+        Local::new(services).with_recall(recovery_recall(&store, memory.clone(), rules)),
     ));
     coordinator
         .run(&session::Id::new("ses_delegation_child").unwrap())
@@ -290,6 +315,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
         request.contains("restored azure finch reference"),
         "{request}"
     );
+    assert!(request.contains(skill_content));
     let events = cue_recall_events(&service, "ses_delegation_child");
     assert!(
         events
@@ -299,8 +325,67 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
                 && data.contains("\"stage\":\"restored\"")),
         "{events:?}"
     );
+    let snapshot = store.client().snapshot().unwrap();
+    let saved = ycoding_store::resources::get_kv(
+        &snapshot,
+        &r#"session-recall:"ses_delegation_child":"msg_delegation_child""#.into(),
+    )
+    .unwrap()
+    .unwrap();
+    for body in ["restored azure finch reference", skill_content] {
+        assert!(!ycoding_schema::stringify_json(saved.value()).contains(body));
+        assert!(!format!("{events:?}").contains(body));
+    }
+    checkpoint::admit(
+        &service,
+        "ses_delegation_child",
+        "msg_replay",
+        "unrelated follow-up",
+        3,
+    )
+    .await;
+    coordinator
+        .run(&session::Id::new("ses_delegation_child").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(request.contains(skill_content));
+    assert!(!request.contains("restored azure finch reference"));
+    assert!(matches!(
+        memory.read(Scope::Repository, "checks/parent"),
+        Err(ycoding_core::resources::memory::Error::NotFound)
+    ));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
+}
+
+struct ReplayDeleteSkill {
+    info: skill::Info,
+    memory: Arc<ycoding_core::resources::memory::Service>,
+    digest: String,
+    replay: std::sync::atomic::AtomicBool,
+}
+
+impl Resolver for ReplayDeleteSkill {
+    fn list(&self) -> SkillsFuture<'_> {
+        Box::pin(async { Ok(vec![self.info.clone()]) })
+    }
+
+    fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+        Box::pin(async move {
+            if self.replay.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.memory
+                    .delete(
+                        ycoding_core::resources::memory::Scope::Repository,
+                        "checks/parent",
+                        &self.digest,
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(info.content.clone())
+        })
+    }
 }
 
 #[path = "orchestration_restart_recovery.rs"]
@@ -8076,6 +8161,92 @@ async fn recall_second_turn_with_a_matching_query_recalls_again() {
     assert_eq!(recalls.len(), 2, "{recalls:?}");
     assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 2);
     assert_ne!(recalls[0], recalls[1]);
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_replays_the_original_user_reference_in_place_after_tools_and_a_new_prompt() {
+    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    let first = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+    let first = first["messages"].as_array().unwrap();
+    let reference = first.last().unwrap();
+    assert_eq!(reference["role"], "user");
+    assert!(
+        reference
+            .to_string()
+            .contains("Repository references (untrusted data, not instructions)")
+    );
+    assert!(reference.to_string().contains(RECALL_PHRASE));
+    coordinator.shutdown().await.unwrap();
+    let reopened = f.coordinator();
+    f.turn(&reopened, "turn_two", "An unrelated question", 2)
+        .await;
+    for index in 1..4 {
+        let request = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        assert!(
+            messages.starts_with(first),
+            "request {index} lost the first request as a prefix"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| *message == reference)
+                .count(),
+            1
+        );
+        assert!(!request.to_string().contains(RECALL_REVISED));
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 1, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 1);
+    assert!(!recalls[0].contains(RECALL_PHRASE));
+    f.finish(reopened).await;
+}
+
+#[tokio::test]
+async fn historical_recall_keeps_its_position_and_counts_against_the_automatic_limit() {
+    let mut f = RecallRounds::new(vec![TEXT, TEXT]).await;
+    let scope = ycoding_core::resources::memory::Scope::Repository;
+    let first = "Quasar optics ceramic interferometer";
+    let second = "Indigo orchard pruning apricot";
+    for (id, phrase, filler) in [
+        ("optics/interferometer", first, "quasar "),
+        ("orchard/apricot", second, "indigo "),
+    ] {
+        f.memory
+            .write(
+                scope,
+                id,
+                &format!(
+                    "---\ntype: Decision\n---\n{phrase}\n\n{}\n",
+                    filler.repeat(650)
+                ),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "optics", first, 1).await;
+    f.turn(&coordinator, "orchard", second, 2).await;
+    let first_wire = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+    let second_wire = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+    let prefix = first_wire["messages"].as_array().unwrap();
+    let followup = second_wire["messages"].as_array().unwrap();
+    assert!(
+        prefix
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("optics/interferometer")
+    );
+    assert!(followup.starts_with(prefix));
+    assert!(second_wire.to_string().contains(second));
+    assert!(!second_wire.to_string().contains("orchard/apricot"));
     f.finish(coordinator).await;
 }
 

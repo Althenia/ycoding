@@ -465,6 +465,7 @@ pub(crate) fn apply_committed(
         .get::<MessageTable>(&key(to.as_lossless()))?
         .filter(|row| &row.session_id == session)
         .ok_or(StoreError::Rejected("Revert boundary message not found"))?;
+    super::recall::replay::remove(tx, session, |sequence| sequence >= boundary.seq)?;
     remove_from::<MessageTable>(tx, "session_message_session_seq_idx", session, boundary.seq)?;
     remove_from::<PendingTable>(
         tx,

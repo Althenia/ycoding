@@ -375,6 +375,11 @@ fn fold_decoded(
             if tx.get::<MessageTable>(&key)?.is_some_and(|row| {
                 row.session_id == event.aggregate_id && row.type_.as_str() == Some("user")
             }) {
+                super::recall::replay::remove_prompt(
+                    tx,
+                    &event.aggregate_id,
+                    input_id.as_lossless(),
+                )?;
                 tx.delete::<MessageTable>(&key)?;
             }
         }
@@ -473,6 +478,7 @@ fn fold_decoded(
             }
             row.time_updated = event.created;
             SessionTable::put(tx, &row)?;
+            super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             tx.delete::<ycoding_store::session::InstructionStateTable>(&key(&event.aggregate_id))?;
         }
         Some("session.revert.committed.1") => super::revert::apply_committed(
@@ -485,6 +491,7 @@ fn fold_decoded(
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
                 .map_err(record_error)?;
+            super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             super::skill::remove_automatic(tx, &id)?;
             super::orchestration::delete_session(tx, &event.aggregate_id)?
         }

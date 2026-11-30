@@ -92,6 +92,8 @@ The runner fences prepared requests with the active context revision. It samples
 
 Hooked provider-visible tools are ordered by name and their JSON schema object keys are canonicalized before request compilation. Their tool digest and emitted schema therefore agree even when hook discovery or schema insertion order differs. Tool-output messages retain their chronological position.
 
+Repository recall materializes unchanged source revisions as untrusted user context at the original point in the input chain, ahead of later assistant output, tool results and prompts. Recall receipts describe selection and do not supply provider input. The runner checks current source and access before replay; a covered prompt's references are omitted after compaction. Direct OpenAI Responses sends full history while it includes a recall block, so a stored response ID cannot carry revoked text into a later request.
+
 Catalog model identity remains part of that sharing namespace and the durable request record. Cache-family capability, minimum-prefix, retention, and adaptive-TTL decisions use the executable provider API model ID, so a catalog alias receives the policy of the model it actually calls.
 
 CodeMode keeps its single provider-visible `execute` definition fixed. Visible built-in, plugin, and MCP tools remain dynamically discoverable at runtime, but a catalog change does not rewrite the `execute` schema or description. Direct definitions advertised by `codemode: false` are part of the provider-visible tool prefix and can change its digest when they change. Stable local identity does not guarantee a provider cache hit.

@@ -1727,22 +1727,26 @@ impl Local {
                 )
                 .await?;
             }
-            let mut entries = services.store.model_history(&session.id)?;
+            let snapshot = services.store.client.snapshot()?;
+            let mut entries = super::model_history::select(&snapshot, &session.id)?;
             entries.extend(assembly.updates);
             entries.sort_by_key(|entry| entry.seq);
+            let after = entries.last().map(|entry| entry.seq);
+            let sequences = entries
+                .iter()
+                .filter_map(|entry| Some((message_id(&entry.message)?, entry.seq)))
+                .collect::<BTreeMap<_, _>>();
             let mut loaded = entries
                 .into_iter()
                 .map(|entry| entry.message)
                 .collect::<Vec<_>>();
-            let snapshot = services.store.client.snapshot()?;
-            let compacted = snapshot
+            let covered = snapshot
                 .get::<ycoding_store::session::ContextStateTable>(&super::key(
                     session.id.as_lossless(),
                 ))?
-                .is_some_and(|state| {
-                    state.status.as_str() == Some("active") && state.covered_through_seq.is_some()
-                });
-            if compacted {
+                .filter(|state| state.status.as_str() == Some("active"))
+                .and_then(|state| state.covered_through_seq);
+            if covered.is_some() {
                 let instruction_keys = assembly
                     .current
                     .iter()
@@ -2006,6 +2010,67 @@ impl Local {
             if promoted == 0 {
                 without_unfinished_assistant_tail(&mut prepared.messages, &loaded);
             }
+            let mut recall_slots = BTreeMap::new();
+            let mut new_recall = None;
+            if local.0.recall.is_some() {
+                let mut slots = Vec::new();
+                let mut offset = 0;
+                let offsets = loaded
+                    .iter()
+                    .zip(&lowered)
+                    .filter_map(|(message, group)| {
+                        offset += group.len();
+                        Some((*sequences.get(&message_id(message)?)?, offset))
+                    })
+                    .collect::<Vec<_>>();
+                for (ordinal, user) in loaded
+                    .iter()
+                    .rev()
+                    .filter_map(|message| match message {
+                        session_message::Info::User(user) => Some(user),
+                        _ => None,
+                    })
+                    .enumerate()
+                {
+                    let latest = ordinal == 0;
+                    let Some(sequence) = sequences.get(user.id.as_lossless()) else {
+                        continue;
+                    };
+                    let slot =
+                        super::recall::replay::Selection::read(&snapshot, &session.id, &user.id)?;
+                    if let Some(selection) = slot {
+                        if covered.is_some_and(|covered| covered >= *sequence) {
+                            continue;
+                        }
+                        if selection.is_empty() {
+                            continue;
+                        }
+                        let index = offsets
+                            [..offsets.partition_point(|(seq, _)| *seq <= selection.after)]
+                            .last()
+                            .map_or(0, |(_, offset)| *offset);
+                        let id: ycoding_schema::LosslessString = format!(
+                            "recall-slot:{}",
+                            ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
+                                &user.id
+                            ))
+                        )
+                        .into();
+                        recall_slots
+                            .insert(id.clone(), (selection, latest.then(|| user.id.clone())));
+                        slots.push((index.min(prepared.messages.len()), id));
+                    } else if latest && user.time.consumed.is_none() {
+                        new_recall = Some(user.id.clone());
+                    }
+                }
+                slots.sort_by_key(|(index, _)| *index);
+                for (index, id) in slots.into_iter().rev() {
+                    let mut marker = llm::Message::user("");
+                    marker.id = Some(id);
+                    marker.volatile = true;
+                    prepared.messages.insert(index, marker);
+                }
+            }
             let text_only = recovery
                 || tool_recovery_attempts > 0
                 || agent
@@ -2086,11 +2151,67 @@ impl Local {
                 .max_tokens
                 .or(prepared.model.defaults.output_limit);
             let context_window = resolved.info.limit.context.get();
-            let (automatic_budget, omitted) = super::recall::fit_skills(
+            let input_limit = context_window - services.compaction.context_safety_margin_tokens;
+            let mut replayed_blocks = BTreeMap::new();
+            if let Some(recall) = &local.0.recall
+                && !recall_slots.is_empty()
+            {
+                let memory_tool = prepared
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name.as_str() == Some("memory"));
+                let delegation = super::recall::Delegation {
+                    store: &services.store,
+                    child: &session,
+                    agent: &agent.id,
+                    resolver: services.skill_resolver.as_deref(),
+                    configuration: services.configuration.as_deref(),
+                    input_limit,
+                    automatic_budget: 0,
+                };
+                let mut restorations = BTreeMap::new();
+                for (index, message) in prepared.messages.iter().enumerate() {
+                    if let Some((selection, latest)) =
+                        message.id.as_ref().and_then(|id| recall_slots.remove(id))
+                    {
+                        restorations.insert(
+                            index,
+                            (
+                                selection.resolve(recall, &delegation, memory_tool).await,
+                                latest,
+                            ),
+                        );
+                    }
+                }
+                for (index, message) in std::mem::take(&mut prepared.messages)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let Some((selection, latest)) = restorations.remove(&index) else {
+                        prepared.messages.push(message);
+                        continue;
+                    };
+                    let restored = selection.restore(recall, &delegation);
+                    if restored.invalidated
+                        && let Some(prompt) = latest
+                    {
+                        new_recall = Some(prompt);
+                        continue;
+                    }
+                    for block in restored.blocks {
+                        replayed_blocks.insert(prepared.messages.len(), block.memories);
+                        prepared.messages.push(block.message);
+                    }
+                }
+            }
+            let (automatic_budget, omitted) = super::recall::fit_automatic(
                 &mut prepared,
                 &automatic_skill_ids,
-                context_window - services.compaction.context_safety_margin_tokens,
+                &mut replayed_blocks,
+                input_limit,
             );
+            let replayed = !replayed_blocks.is_empty();
+            let replayed_memories = replayed_blocks.into_values().flatten().collect::<Vec<_>>();
             if !omitted.is_empty() {
                 let keep = |message: &session_message::Info| !matches!(message, session_message::Info::Skill(item) if omitted.contains(item.id.as_lossless()));
                 let mut entries = loaded.iter();
@@ -2098,21 +2219,20 @@ impl Local {
                     .retain(|_| keep(entries.next().expect("one lowered group per history entry")));
                 loaded.retain(keep);
             }
-            let recalled = match &local.0.recall {
-                Some(recall) => {
+            let mut recall_record = None;
+            let newly_recalled = match (&local.0.recall, new_recall, after) {
+                (Some(recall), Some(user), Some(after)) => {
                     let started = std::time::Instant::now();
                     let mut automatic_remaining = automatic_budget;
-                    let mut delegation_injected = false;
-                    let mut delegated_memories = Vec::new();
-                    if session.parent_id.is_some()
+                    let mut delivered = replayed_memories.clone();
+                    let mut delegated = if session.parent_id.is_some()
                         && !loaded.iter().any(|message| {
                             matches!(
                                 message,
                                 session_message::Info::Assistant(assistant)
                                     if assistant.time.completed.is_some()
                             )
-                        })
-                    {
+                        }) {
                         let delegated = recall
                             .restore_delegation(
                                 &mut prepared,
@@ -2122,91 +2242,104 @@ impl Local {
                                     agent: &agent.id,
                                     resolver: services.skill_resolver.as_deref(),
                                     configuration: services.configuration.as_deref(),
-                                    input_limit: context_window
-                                        - services.compaction.context_safety_margin_tokens,
+                                    input_limit,
                                     automatic_budget: automatic_remaining,
                                 },
                             )
                             .await?;
-                        delegation_injected = delegated.injected;
                         if delegated.injected {
-                            delegated_memories = delegated
-                                .items
-                                .iter()
-                                .filter(|item| {
-                                    item.kind == recall_schema::Kind::Memory
-                                        && item.stage == recall_schema::Stage::Restored
-                                })
-                                .map(|item| {
-                                    (
-                                        item.id.to_utf8().unwrap_or_default(),
-                                        item.source.revision.to_utf8().unwrap_or_default(),
-                                    )
-                                })
-                                .collect::<Vec<_>>();
+                            delivered.extend(
+                                delegated
+                                    .items
+                                    .iter()
+                                    .filter(|item| {
+                                        item.kind == recall_schema::Kind::Memory
+                                            && item.stage == recall_schema::Stage::Restored
+                                    })
+                                    .map(|item| {
+                                        (
+                                            item.id.to_utf8().unwrap_or_default(),
+                                            item.source.revision.to_utf8().unwrap_or_default(),
+                                        )
+                                    }),
+                            );
                         }
-                        if delegation_injected && let Some(message) = prepared.messages.last() {
+                        if delegated.injected
+                            && let Some(message) = prepared.messages.last()
+                        {
                             let used = super::recall::message_tokens(message);
                             automatic_remaining = automatic_remaining.saturating_sub(used);
                         }
-                        if !delegated.items.is_empty() {
-                            super::activation::record(
-                                &services.store,
-                                super::activation::Recording {
-                                    session: &session.id,
-                                    identity: "delegation",
-                                    trigger: recall_schema::Trigger::Delegation,
-                                    cue: None,
-                                    items: delegated.items,
-                                    elapsed_ms: started.elapsed().as_millis() as i64,
-                                    budget: Some(automatic_budget),
-                                },
-                                services.clock.now(),
-                            )
-                            .await?;
-                        }
-                    }
-                    let appended = recall
+                        delegated
+                    } else {
+                        super::recall::Appended::none()
+                    };
+                    let mut appended = recall
                         .append(
                             &session.id,
                             &agent.id,
                             &loaded,
                             &mut prepared,
                             super::recall::Window {
-                                input_limit: context_window
-                                    - services.compaction.context_safety_margin_tokens,
+                                input_limit,
                                 automatic_budget: automatic_remaining,
                             },
-                            &delegated_memories,
+                            &delivered,
                         )
                         .await;
-                    let user = loaded.iter().rev().find_map(|message| match message {
-                        session_message::Info::User(user) => Some(user.id.clone()),
-                        _ => None,
-                    });
-                    if let (Some(user), false) = (user, appended.items.is_empty()) {
-                        super::activation::record(
-                            &services.store,
+                    for item in &mut appended.items {
+                        if item.rejection == Some(recall_schema::Rejection::Duplicate)
+                            && replayed_memories.iter().any(|(id, revision)| {
+                                item.id.as_str() == Some(id.as_str())
+                                    && item.source.revision.as_str() == Some(revision.as_str())
+                            })
+                        {
+                            item.stage = recall_schema::Stage::Restored;
+                            item.rejection = None;
+                        }
+                    }
+                    let now = services.clock.now();
+                    let mut recordings = Vec::new();
+                    for (identity, trigger, items) in [
+                        (
+                            "delegation".to_owned(),
+                            recall_schema::Trigger::Delegation,
+                            std::mem::take(&mut delegated.items),
+                        ),
+                        (
+                            format!("memory:{}", user.as_lossless().as_str().unwrap_or_default()),
+                            recall_schema::Trigger::Prompt,
+                            std::mem::take(&mut appended.items),
+                        ),
+                    ] {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        recordings.push(super::activation::recorded(
                             super::activation::Recording {
                                 session: &session.id,
-                                identity: &format!(
-                                    "memory:{}",
-                                    user.as_lossless().as_str().unwrap_or_default()
-                                ),
-                                trigger: recall_schema::Trigger::Prompt,
+                                identity: &identity,
+                                trigger,
                                 cue: None,
-                                items: appended.items,
+                                items,
                                 elapsed_ms: started.elapsed().as_millis() as i64,
                                 budget: Some(automatic_budget),
                             },
-                            services.clock.now(),
-                        )
-                        .await?;
+                            now,
+                        )?);
                     }
-                    delegation_injected || appended.injected
+                    let recalled = delegated.injected || appended.injected;
+                    let selection = super::recall::replay::Selection::capture(
+                        &session,
+                        after,
+                        &mut [delegated, appended],
+                    );
+                    recall_record = Some((user, selection, recordings, now));
+                    recalled
                 }
-                None => false,
+                _ => false,
             };
+            let recalled = newly_recalled || replayed;
             let input_cap =
                 context_pressure::hard_input_cap_tokens(&context_pressure::Capabilities {
                     context_window_tokens: context_window,
@@ -2293,6 +2426,17 @@ impl Local {
             }
             if overflow == Some(Overflow::Pending) {
                 overflow = Some(Overflow::Used);
+            }
+            if let Some((user, selection, recordings, now)) = recall_record {
+                super::activation::record_recall_selection(
+                    &services.store,
+                    session.id.clone(),
+                    user,
+                    selection,
+                    recordings,
+                    now,
+                )
+                .await?;
             }
             if !skill_traces.is_empty() {
                 let visible: BTreeMap<_, _> = prepared

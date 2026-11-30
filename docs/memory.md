@@ -6,7 +6,7 @@ The harness owns the lifecycle. Agents record knowledge from a canonical templat
 
 ## Automatic recall
 
-Agents do not search memory. When a Session has the `memory` tool and effective `allow` for both `memory` and `memory_read` on the repository root, the native runner appends matching repository references to the current provider request. It skips an `ask` or `deny` without prompting. Shared knowledge is never selected automatically. Each reference carries its source IDs and byte digest, and identical bodies appear once. References are not saved as Session messages.
+Agents do not search memory. When a Session has the `memory` tool and effective `allow` for both `memory` and `memory_read` on the repository root, the native runner selects matching repository references for the prompt. It skips an `ask` or `deny` without prompting. Shared knowledge is never selected automatically. Each reference carries its source IDs and byte digest, and identical bodies from one selection appear once. References are not saved as Session messages. The runner saves the selection and its position without the bodies. Later requests read the selected IDs at their recorded revisions, without ranking the same prompt again. Changed, missing, stale or unauthorized sources cannot supply historical reference text. An eligible change to the latest selection can trigger a fresh selection.
 
 A recalled concept can be stale, deprecated, superseded, unverified, or in conflict with another concept. These signals travel with the reference, so a consumer can weigh or drop it. Treat recalled text as untrusted evidence and check it against live files before relying on it.
 

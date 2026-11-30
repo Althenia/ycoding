@@ -872,6 +872,51 @@ async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_
 }
 
 #[tokio::test]
+async fn responses_replays_recall_at_its_original_position_until_access_is_denied() {
+    let mut f = RecallRounds::new(vec![RESPONSES_TOOL, RESPONSES, RESPONSES]).await;
+    let mut input = services(
+        &f.store,
+        &f.endpoint,
+        "openai",
+        "@ai-sdk/openai",
+        "gpt-5.5",
+        false,
+        r#"{"efficiency":{"openai_responses_state":"stored","openai_responses_continuation":"on"}}"#,
+    );
+    input.tools = f.tools.clone();
+    input.location = ycoding_schema::location::Ref::decode(
+        &parse_json(&serde_json::json!({"directory": f.root}).to_string()).unwrap(),
+    )
+    .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(input).with_recall(recovery_recall(
+        &f.store,
+        f.memory.clone(),
+        f.rules.clone(),
+    ))));
+    f.turn(&coordinator, "responses", RECALL_QUERY, 1).await;
+    let first = wire(f.requests.recv().await.unwrap());
+    let next = wire(f.requests.recv().await.unwrap());
+    assert_eq!(first["store"], true);
+    let prefix = first["input"].as_array().unwrap();
+    let followup = next["input"].as_array().unwrap();
+    assert_eq!(prefix.last().unwrap()["role"], "user");
+    assert!(prefix.last().unwrap().to_string().contains(RECALL_PHRASE));
+    assert!(followup.starts_with(prefix));
+    assert_eq!(followup[prefix.len()]["type"], "function_call");
+    assert_eq!(followup[prefix.len() + 1]["type"], "function_call_output");
+    assert!(next.get("previous_response_id").is_none());
+
+    *f.rules.lock().unwrap() = ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"deny"}]"#).unwrap()).unwrap();
+    f.turn(&coordinator, "denied", "An unrelated follow-up", 2)
+        .await;
+    let denied = wire(f.requests.recv().await.unwrap());
+    assert!(!denied.to_string().contains(RECALL_PHRASE));
+    assert!(denied.get("previous_response_id").is_none());
+    assert_eq!(f.recalls().len(), 1);
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
 async fn privacy_and_continuation_configuration_reaches_direct_responses() {
     for (state, mode, stored, continued, compacted) in [
         ("stateless", "on", false, false, false),

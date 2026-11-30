@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "7ceb875d89cadc8493d00c23be4d91af42ac3f9c3ebeb7608d7c1c69f061e1b2",
+            "c695c26bdd355571a3507b154895d006812d132ff6c987502b96f3a44244551c",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "1388130c73d761642f1a21cd9fe7a0641434442a91c246894e30d313247a21d7",
+            "9112ed8569507c8ba91fc57dd5b692779111393e9c0d3afbd50aebedb1de87b1",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "2213a132d9896383943f86c059723a40a8c7364acc949c0a44136e9944348b90",
+            "3f1f60c3d1b3f5506f9eea36f239e2ae53301ad5c94ef9ba6405e24dc0badabb",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "72ff2ec2bcfee5e89e535100f996da490111f423d655ab895daecf1f1db39ffd",
+            "0e6f88d820447667275443292498321143a7c7d79d4d253962be93c6cef16ba4",
         ),
         (
             "occam",
@@ -89,7 +89,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/occam.md"),
-            "02b05a8d57afbf450abde83ed2f6c6561c30b2cf5c77b6eef7f225d66da17599",
+            "cf2737331e051b5d70f8c0281d144358993b8b445ab959f083cf1f25de668c8b",
         ),
         (
             "omoikane",
@@ -98,7 +98,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/omoikane.md"),
-            "dc636914eccf2594d970b0dc3dcc31dc4d78c595922045c13cc5f6c077df1e90",
+            "ba02a5b721aa6f4396bb6a7e092567069685c8598552daa410294bb47db178fe",
         ),
         (
             "wittgenstein",
@@ -107,7 +107,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/prompts/wittgenstein.md"),
-            "f88cfc89a29d0f1891f3de6fb10443b88773587cf39e8479a60aaff033e3c991",
+            "29331c23eabc5c2d61e01eaa6d3f826c4c996cb2a75edf445d983670260e868d",
         ),
         (
             "zeus",
@@ -116,7 +116,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/zeus.md"),
-            "69ee4ce307eefc8d629b6389ffd9a68d7f7d419f2b88de30fbdd27a5a297b1b4",
+            "8e88a716b25ffc4793708a5d53ef6ea23910b36631ed37461abfb6029d2ff777",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -579,6 +579,42 @@ fn main_session_prompt_preserves_per_category_autonomy_guards() {
         "ancestor Auto never propagates to answers",
     ] {
         assert!(!main.contains(removed), "{removed}");
+    }
+}
+
+#[test]
+fn assembled_agents_use_notifications_and_await_execute_results() {
+    let service = Service::new(
+        agent::builtin::catalog(&roots(), ycoding_schema::session_scope::Scope::Bound).unwrap(),
+    );
+    for id in [
+        "GSD",
+        "architech",
+        "god",
+        "yangi",
+        "occam",
+        "omoikane",
+        "wittgenstein",
+        "zeus",
+    ] {
+        let agent = service.get(&id.into()).unwrap();
+        let system = agent.system.as_ref().unwrap().to_utf8().unwrap();
+        for rule in [
+            "When only a background dependency remains, yield without tool calls and rely on its completion notification.",
+            "Never use `ycoding api session.wait`, sleep, no-op calls, or CLI status loops as a substitute for a completion notification.",
+            "Await search and tool promises before accessing fields or applying array methods; direct return and Promise.all are valid.",
+        ] {
+            assert!(system.contains(rule), "{id}: {rule}");
+        }
+        if agent.mode == "primary".into() {
+            assert!(
+                system.contains(
+                    "When notifications are unavailable, use bounded low-frequency observation"
+                ),
+                "{id}"
+            );
+            assert!(system.contains("Waiting for a useful foreground operation is distinct from polling a background dependency."), "{id}");
+        }
     }
 }
 

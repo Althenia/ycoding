@@ -436,24 +436,49 @@ pub async fn append_once(
     event: NewEvent,
 ) -> Result<bool, Error> {
     let marker = once_key(session, kind, &key);
-    let now = event.created;
+    store
+        .client
+        .submit(move |tx| append_once_in(tx, &marker, event))?
+        .await
+}
+
+fn append_once_in(
+    tx: &mut ycoding_store::Write<'_>,
+    marker: &LosslessString,
+    event: NewEvent,
+) -> Result<bool, Error> {
+    if tx
+        .get::<ycoding_store::resources::KvTable>(&super::key(marker))?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    ycoding_store::resources::set_kv(
+        tx,
+        marker,
+        &ycoding_store::session::Document::new(JsonValue::Bool(true))?,
+        event.created,
+    )?;
+    super::projector::append(tx, &event)?;
+    Ok(true)
+}
+
+pub(super) async fn record_recall_selection(
+    store: &Service,
+    session: session::Id,
+    prompt: session_message::Id,
+    selection: super::recall::replay::Selection,
+    recordings: Vec<(String, NewEvent)>,
+    now: i64,
+) -> Result<(), Error> {
     store
         .client
         .submit(move |tx| {
-            if tx
-                .get::<ycoding_store::resources::KvTable>(&super::key(&marker))?
-                .is_some()
-            {
-                return Ok(false);
+            selection.write(tx, &session, &prompt, now)?;
+            for (key, event) in recordings {
+                append_once_in(tx, &once_key(&session, "recall", &key), event)?;
             }
-            ycoding_store::resources::set_kv(
-                tx,
-                &marker,
-                &ycoding_store::session::Document::new(JsonValue::Bool(true))?,
-                now,
-            )?;
-            super::projector::append(tx, &event)?;
-            Ok(true)
+            Ok(())
         })?
         .await
 }
