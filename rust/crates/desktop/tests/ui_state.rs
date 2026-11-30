@@ -1,3 +1,9 @@
+#[path = "../src/slash.rs"]
+#[allow(dead_code)]
+mod slash;
+#[path = "../src/stash.rs"]
+#[allow(dead_code)]
+mod stash;
 #[path = "../src/ui.rs"]
 #[allow(dead_code)]
 mod ui;
@@ -279,7 +285,12 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_tur
         id: "ses_example".into(),
         title: "Example".into(),
         directory: None,
+        parent_id: None,
+        activity: 0,
+        archived: false,
         pinned: false,
+        ordinary: true,
+        status_known: true,
         running: false,
         waiting: false,
     });
@@ -352,4 +363,405 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_tur
         value: catalog,
     });
     assert!(view::switch_model(&state, 6, "ses_example", choice).is_none());
+}
+
+#[test]
+fn transcript_find_filters_resident_turns_case_insensitively() {
+    let row = |id: &str, text: &str| ui::Message {
+        id: id.into(),
+        text: text.into(),
+        author: "Assistant".into(),
+        from_user: false,
+    };
+    let resident = vec![
+        row("a", "Review Résumé"),
+        row("b", "Next step"),
+        row("c", "RÉSUMÉ complete"),
+    ];
+    let mut filtered = resident.clone();
+    view::filter_transcript(&mut filtered, "  RÉSUMÉ  ");
+    assert_eq!(filtered, [resident[0].clone(), resident[2].clone()]);
+    let mut cleared = resident.clone();
+    view::filter_transcript(&mut cleared, " ");
+    assert_eq!(cleared, resident);
+}
+
+#[test]
+fn new_chat_captures_staged_controls_at_their_directory_and_revision() {
+    let mut editor = DraftEditor::default();
+    editor.edit("First message".into());
+    let choice = ui::ModelChoice {
+        identity: ui::ModelIdentity {
+            id: "code".into(),
+            provider_id: "fixture".into(),
+        },
+        profile: Some("work".into()),
+        variant: Some("high".into()),
+    };
+    editor.model = Some((6, None, choice.clone()));
+    editor.autonomy = Some(ui::Autonomy::Manual);
+    let ids = || DraftIds {
+        session_id: "ses_example".into(),
+        message_id: "msg_example".into(),
+    };
+    assert!(editor.send(&connected(7), ids).is_none());
+    editor.directory = Some("/another".into());
+    assert!(editor.send(&connected(6), ids).is_none());
+    editor.directory = None;
+    let Some(Intent::Send(draft)) = editor.send(&connected(6), ids) else {
+        panic!("expected new chat");
+    };
+    assert_eq!(
+        draft.target,
+        ui::DraftTarget::New {
+            directory: None,
+            model: Some(choice),
+            autonomy: Some(ui::Autonomy::Manual)
+        }
+    );
+}
+
+#[test]
+fn the_connection_banner_offers_retry_and_settings_only_after_a_failure() {
+    let mut connection = ui::Connection::default();
+    assert_eq!(view::connection_banner(&connection, None), None);
+    connection.phase = ConnectionPhase::Reconnecting;
+    assert_eq!(view::connection_banner(&connection, None), None);
+    connection.mode = Some(Mode::Shared);
+    connection.phase = ConnectionPhase::Failed("Connection refused".into());
+    let shared = view::connection_banner(&connection, None).unwrap();
+    assert_eq!(shared.message, "Connection refused");
+    assert_eq!(shared.own_backend, None);
+    assert_eq!(
+        shared
+            .actions
+            .map(|action| (action.label(), action.intent())),
+        [
+            ("Retry", Intent::RetryConnection),
+            ("Open Settings", Intent::Show(ui::Page::Settings)),
+        ]
+    );
+    connection.mode = Some(Mode::Own);
+    connection.phase = ConnectionPhase::Failed(String::new());
+    let own = view::connection_banner(&connection, None).unwrap();
+    assert_eq!(own.message, "The backend could not connect.");
+    assert_eq!(
+        own.own_backend,
+        Some(
+            "The private backend is not running. Start it again to continue; unsent drafts are kept."
+        )
+    );
+    connection.phase = ConnectionPhase::Failed("bad\u{202e}text".into());
+    assert_eq!(
+        view::connection_banner(&connection, Some("ignored"))
+            .unwrap()
+            .message,
+        "badtext"
+    );
+    connection.phase = ConnectionPhase::Idle;
+    let saved =
+        view::connection_banner(&connection, Some("Could not read backend preferences.")).unwrap();
+    assert_eq!(saved.message, "Could not read backend preferences.");
+    assert_eq!(saved.own_backend, None);
+}
+
+fn open_session(revision: u64, id: &str) -> State {
+    let mut state = connected(revision);
+    state.chat.session = Some(ui::SessionRow {
+        id: id.into(),
+        title: "Example".into(),
+        directory: Some("/work".into()),
+        parent_id: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state
+}
+
+#[test]
+fn session_changes_use_bun_confirmations_and_stay_blocked_while_busy_or_uncertain() {
+    use ui::SessionManage;
+    assert_eq!(SessionManage::Archive.prompt(), "archive?");
+    assert_eq!(SessionManage::Unarchive.prompt(), "unarchive?");
+    assert_eq!(
+        SessionManage::Delete.prompt(),
+        "Permanently delete this Session and its descendants?"
+    );
+    for change in [
+        SessionManage::Archive,
+        SessionManage::Unarchive,
+        SessionManage::Delete,
+    ] {
+        assert_eq!(SessionManage::parse(change.name()), Some(change));
+    }
+    assert_eq!(SessionManage::parse("rename"), None);
+    assert_eq!(
+        view::manage_session(&connected(3), SessionManage::Archive),
+        Err(Some("Open a Session to use this command."))
+    );
+    let mut state = open_session(3, "ses_a");
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Delete),
+        Ok(Intent::ManageSession {
+            revision: 3,
+            session_id: "ses_a".into(),
+            change: SessionManage::Delete
+        })
+    );
+    state.session_action.busy = true;
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Delete),
+        Err(None)
+    );
+    state.session_action.busy = false;
+    state.session_action.uncertain = Some("ses_a".into());
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Archive),
+        Err(None)
+    );
+    state.session_action.uncertain = Some("ses_b".into());
+    assert!(view::manage_session(&state, SessionManage::Archive).is_ok());
+    state.connection.phase = ConnectionPhase::Reconnecting;
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Archive),
+        Err(None)
+    );
+}
+
+#[test]
+fn a_composer_session_command_clears_only_after_its_own_completion() {
+    use ui::SessionManage;
+    let mut state = open_session(2, "ses_a");
+    let mut editor = DraftEditor::default();
+    editor.edit("/archive".into());
+    assert_eq!(editor.command(), Some(SessionManage::Archive));
+    editor.edit("/DELETE now".into());
+    assert_eq!(editor.command(), Some(SessionManage::Delete));
+    editor.edit("archive".into());
+    assert_eq!(editor.command(), None);
+    editor.edit("/unarchive".into());
+    state.session_action.started = 4;
+    state.session_action.completed = 4;
+    editor.await_command(&state);
+    editor.sync(&state);
+    assert_eq!(editor.text(), "/unarchive");
+    state.session_action.started = 5;
+    state.session_action.busy = true;
+    editor.sync(&state);
+    assert_eq!(editor.text(), "/unarchive");
+    state.session_action.busy = false;
+    state.session_action.completed = 5;
+    editor.sync(&state);
+    assert_eq!(editor.text(), "");
+    editor.edit("/archive".into());
+    editor.await_command(&state);
+    editor.edit("/archive again".into());
+    state.session_action.started = 6;
+    state.session_action.completed = 6;
+    editor.sync(&state);
+    assert_eq!(editor.text(), "/archive again");
+}
+
+#[test]
+fn composer_session_built_ins_await_their_operations_and_never_send_as_prompts() {
+    use ui::SessionManage;
+    let state = open_session(2, "ses_a");
+    let mut editor = DraftEditor::default();
+    editor.edit("/compact".into());
+    assert_eq!(editor.command(), Some(SessionManage::Compact));
+    editor.edit("/summarize".into());
+    assert_eq!(editor.command(), Some(SessionManage::Compact));
+    editor.edit("/rename  New title ".into());
+    assert_eq!(
+        editor.command(),
+        Some(SessionManage::Rename("New title".into()))
+    );
+    assert_eq!(
+        SessionManage::Rename("New title".into()).prompt(),
+        "Rename this Session to New title?"
+    );
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Compact),
+        Ok(Intent::ManageSession {
+            revision: 2,
+            session_id: "ses_a".into(),
+            change: SessionManage::Compact
+        })
+    );
+    editor.edit("/rename".into());
+    assert_eq!(editor.command(), None);
+    let ids = || DraftIds {
+        session_id: "ses_new".into(),
+        message_id: "msg_new".into(),
+    };
+    for command in slash::BUILT_IN_SLASH_COMMANDS {
+        for name in std::iter::once(command.name).chain(command.aliases.iter().copied()) {
+            for text in [format!("/{name}"), format!("/{name} argument")] {
+                editor.edit(text.clone());
+                assert_eq!(editor.send(&state, ids), None, "{text}");
+                assert_eq!(editor.action(&state), ComposerAction::Send, "{text}");
+            }
+        }
+    }
+    editor.edit("/review this".into());
+    assert!(editor.send(&state, ids).is_some());
+}
+
+#[test]
+fn mention_picks_follow_the_draft_text_into_the_send_intent() {
+    use slash::MentionPick;
+    let state = open_session(2, "ses_a");
+    let file = MentionPick::File {
+        display: "@src/main.rs".into(),
+        uri: "file:///work/src/main.rs".into(),
+    };
+    let agent = MentionPick::Agent {
+        display: "@review".into(),
+        name: "review".into(),
+    };
+    let mut editor = DraftEditor::default();
+    editor.edit("Ask @review about @src/main.rs ".into());
+    editor.pick(agent.clone());
+    editor.pick(file.clone());
+    editor.pick(MentionPick::Agent {
+        display: "@absent".into(),
+        name: "absent".into(),
+    });
+    editor.edit("Ask @revie about @src/main.rs ".into());
+    let ids = || DraftIds {
+        session_id: "ses_a".into(),
+        message_id: "msg_a".into(),
+    };
+    let Some(Intent::Send(draft)) = editor.send(&state, ids) else {
+        panic!("expected send")
+    };
+    assert_eq!(draft.text, "Ask @revie about @src/main.rs ");
+    assert_eq!(draft.picks, [file]);
+    let mut editor = DraftEditor::default();
+    editor.edit("@review".into());
+    editor.pick(agent);
+    editor.clear();
+    editor.edit("@review".into());
+    let Some(Intent::Send(draft)) = editor.send(&state, ids) else {
+        panic!("expected send")
+    };
+    assert!(draft.picks.is_empty());
+}
+
+#[test]
+fn restoring_a_stashed_draft_keeps_its_mention_picks() {
+    use slash::MentionPick;
+    let state = open_session(2, "ses_a");
+    let file = MentionPick::File {
+        display: "@src/main.rs".into(),
+        uri: "file:///work/src/main.rs".into(),
+    };
+    let agent = MentionPick::Agent {
+        display: "@review".into(),
+        name: "review".into(),
+    };
+    let mut editor = DraftEditor::default();
+    editor.edit("Ask @review about @src/main.rs".into());
+    editor.pick(agent.clone());
+    editor.pick(file.clone());
+    let (saved, _) = stash::toggle(&[], editor.text(), editor.picks(), None, "a".into(), 1);
+    let (_, restored) = stash::toggle(
+        &stash::parse(Some(&stash::to_json(&saved))),
+        "",
+        &[],
+        None,
+        "b".into(),
+        2,
+    );
+    let restored = restored.unwrap();
+    editor.edit("Something else @other".into());
+    editor.pick(MentionPick::Agent {
+        display: "@other".into(),
+        name: "other".into(),
+    });
+    editor.restore(restored.text, restored.picks);
+    let ids = || DraftIds {
+        session_id: "ses_a".into(),
+        message_id: "msg_a".into(),
+    };
+    let Some(Intent::Send(draft)) = editor.send(&state, ids) else {
+        panic!("expected send")
+    };
+    assert_eq!(draft.text, "Ask @review about @src/main.rs");
+    assert_eq!(draft.picks, [agent, file]);
+}
+
+#[test]
+fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result() {
+    use slash::{CatalogRead, FileEntry, SuggestionKind, completion_status, composer_trigger};
+    let mut state = open_session(5, "ses_a");
+    let source = ui::ModelSource::Session("ses_a".into());
+    let mut request = view::FileSearchRequest::default();
+    assert_eq!(request.next(&state, &source, "", "src"), None);
+    assert_eq!(
+        request.next(&state, &source, "/work", "src"),
+        Some(Intent::FindFiles {
+            revision: 5,
+            source: source.clone(),
+            query: "src".into()
+        })
+    );
+    assert_eq!(request.next(&state, &source, "/work", "src"), None);
+    assert!(request.next(&state, &source, "/work", "sr").is_some());
+    assert_eq!(request.next(&state, &source, "/work", "a\0b"), None);
+    assert_eq!(request.next(&State::default(), &source, "/work", "x"), None);
+
+    state.composer = Read::Ready(AtRevision {
+        revision: 5,
+        value: slash::project_catalog(Err(()), Err(()), "/work", None).with_agents(
+            Ok(serde_json::json!({"location":{"directory":"/work"},"data":[{"id":"build","name":"build","mode":"all","hidden":false}]})),
+            "/work",
+            None,
+        ),
+    });
+    state.composer_files = Some(ui::FileSearch {
+        revision: 5,
+        source: source.clone(),
+        query: "src".into(),
+        read: Read::Ready(vec![FileEntry {
+            path: "src/lib.rs".into(),
+            directory: false,
+        }]),
+    });
+    let (items, failed) = view::mention_items(&state, &source, "/work", "src");
+    assert!(!failed);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.kind, item.label.as_str()))
+            .collect::<Vec<_>>(),
+        [(SuggestionKind::File, "@src/lib.rs")]
+    );
+    let (stale, _) = view::mention_items(&state, &source, "/work", "bu");
+    assert_eq!(
+        stale
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        ["@build"]
+    );
+    state.composer_files = Some(ui::FileSearch {
+        revision: 5,
+        source: source.clone(),
+        query: "zz".into(),
+        read: Read::Failed("Files could not be read. Plain text still sends.".into()),
+    });
+    let (none, failed) = view::mention_items(&state, &source, "/work", "zz");
+    assert!(none.is_empty() && failed);
+    let trigger = composer_trigger("@zz", 3).unwrap();
+    let catalog = view::visible(&state.composer, Some(5)).unwrap();
+    assert_eq!(
+        completion_status(&trigger, none.len(), CatalogRead::Ready(catalog), failed),
+        Some("No matches")
+    );
 }

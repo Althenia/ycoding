@@ -1,0 +1,1006 @@
+use crate::{
+    chrome::{BAND, ERROR, INFO, LABEL, SUBDUED, SUCCESS, TEXT, WARNING},
+    dialog::style,
+    session::App,
+    terminal::{self, Ink, Line},
+    wire::field,
+};
+use crossterm::style::{Color, ContentStyle};
+use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+const BORDER: Color = rgb(59, 66, 77);
+const PANEL: Color = rgb(29, 33, 40);
+pub(crate) const OVERLAY_ALPHA: u16 = 70;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Section {
+    Session,
+    Context,
+    Todo,
+    Goal,
+    Subagents,
+    Mcp,
+}
+
+pub(crate) struct State {
+    pub expanded: Vec<Section>,
+    pub open: bool,
+    pub hidden: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            expanded: vec![Section::Session, Section::Context, Section::Todo],
+            open: false,
+            hidden: false,
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn toggle_section(&mut self, section: Section) {
+        if let Some(index) = self.expanded.iter().position(|item| *item == section) {
+            self.expanded.remove(index);
+        } else {
+            self.expanded.push(section);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Docked,
+    Overlay,
+}
+
+pub(crate) fn width(total: usize) -> f64 {
+    (32.0 + (total as f64 - 120.0) * 18.0 / 40.0).clamp(32.0, 50.0)
+}
+
+pub(crate) fn visible(app: &App, total: usize) -> bool {
+    if app.id.is_none() || !app.transcript.info.is_object() {
+        return false;
+    }
+    if field(&app.transcript.info, "parentID").is_some() {
+        return false;
+    }
+    app.rail.open || (!app.rail.hidden && total >= 120)
+}
+
+pub(crate) fn placement(app: &App, total: usize) -> Option<Placement> {
+    visible(app, total).then_some(if total >= 120 {
+        Placement::Docked
+    } else {
+        Placement::Overlay
+    })
+}
+
+pub(crate) fn toggle(app: &mut App, total: usize) {
+    let shown = visible(app, total);
+    app.rail.hidden = shown;
+    app.rail.open = !shown;
+    let sidebar = if shown { "hide" } else { "auto" };
+    if app
+        .settings
+        .update(&["session", "sidebar"], sidebar.into())
+        .is_err()
+    {
+        crate::actions::toast(
+            app,
+            crate::actions::Variant::Error,
+            None,
+            "Failed to update CLI config",
+            5000,
+        );
+    }
+}
+
+pub(crate) fn columns(placement: Placement, total: usize) -> usize {
+    match placement {
+        Placement::Docked => total - (total as f64 - width(total) + 0.5).floor() as usize,
+        Placement::Overlay => (width(total) as usize).min(total),
+    }
+}
+
+struct Canvas {
+    cells: Vec<(ContentStyle, String)>,
+}
+
+impl Canvas {
+    fn new(cols: usize) -> Self {
+        let mut cells = vec![(style(TEXT, PANEL, false), " ".to_owned()); cols];
+        if let Some(first) = cells.first_mut() {
+            *first = (style(BORDER, PANEL, false), "│".into());
+        }
+        Self { cells }
+    }
+
+    fn band(cols: usize) -> Self {
+        let mut canvas = Self::new(cols);
+        for cell in canvas.cells.iter_mut().take(cols.saturating_sub(1)).skip(1) {
+            cell.0 = style(TEXT, BAND, false);
+        }
+        canvas
+    }
+
+    fn put(&mut self, mut col: usize, text: &str, fg: Color, bold: bool) {
+        for part in text.graphemes(true) {
+            let cells = part.width();
+            if cells == 0 {
+                continue;
+            }
+            if col + cells > self.cells.len() {
+                break;
+            }
+            let bg = self.cells[col].0.background_color.unwrap_or(PANEL);
+            let cell = style(fg, bg, bold);
+            self.cells[col] = (cell, part.to_owned());
+            for index in 1..cells {
+                self.cells[col + index] = (cell, String::new());
+            }
+            col += cells;
+        }
+    }
+
+    fn line(self) -> Line {
+        let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+        for (cell, text) in self.cells {
+            match spans.last_mut() {
+                Some((last, value)) if *last == cell => value.push_str(&text),
+                _ => spans.push((cell, text)),
+            }
+        }
+        let mut line = Line::new(
+            spans
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<String>(),
+            Ink::Normal,
+        );
+        line.spans = spans;
+        line
+    }
+}
+
+pub(crate) struct Rendered {
+    pub lines: Vec<Line>,
+    pub bands: Vec<(usize, Section)>,
+}
+
+struct Builder {
+    cols: usize,
+    rail: f64,
+    label_pad: usize,
+    rows: Vec<Canvas>,
+    bands: Vec<(usize, Section)>,
+}
+
+impl Builder {
+    fn blank(&mut self) {
+        self.rows.push(Canvas::new(self.cols));
+    }
+
+    fn header(&mut self, section: Section, title: &str, summary: Option<&str>, expanded: bool) {
+        self.banner(section, title, summary, expanded, false);
+    }
+
+    fn banner(
+        &mut self,
+        section: Section,
+        title: &str,
+        summary: Option<&str>,
+        expanded: bool,
+        attention: bool,
+    ) {
+        let color = if attention {
+            WARNING
+        } else if expanded {
+            SUCCESS
+        } else {
+            INFO
+        };
+        let title = truncate_graphemes(title.trim(), 80);
+        let title = if title.is_empty() {
+            "—".to_owned()
+        } else {
+            title
+        };
+        let mut middle = Canvas::band(self.cols);
+        middle.put(3, if expanded { "\u{2212}" } else { "+" }, color, false);
+        middle.put(5 + self.label_pad, &title, color, true);
+        let available = self.rail - 1.0 - 6.0 - self.label_pad as f64 - title.width() as f64 - 3.0;
+        let summary = fit_summary(summary.unwrap_or_default().trim(), available);
+        if !summary.is_empty() {
+            let column = self.cols.saturating_sub(4 + summary.width());
+            middle.put(
+                column,
+                &summary,
+                if attention { WARNING } else { SUBDUED },
+                false,
+            );
+        }
+        let start = self.rows.len();
+        self.rows.push(Canvas::band(self.cols));
+        self.rows.push(middle);
+        self.rows.push(Canvas::band(self.cols));
+        self.bands
+            .extend((start..start + 3).map(|row| (row, section)));
+    }
+
+    fn text(&mut self, text: &str, fg: Color, bold: bool, width: usize) {
+        for line in words(text, width) {
+            let mut canvas = Canvas::new(self.cols);
+            canvas.put(3, &line, fg, bold);
+            self.rows.push(canvas);
+        }
+    }
+
+    fn row(&mut self, label: &str, value: &str, color: Color) {
+        let end = self.cols.saturating_sub(3);
+        self.row_between(label, value, color, 3, end);
+    }
+
+    fn row_between(&mut self, label: &str, value: &str, color: Color, start: usize, end: usize) {
+        let label = truncate_graphemes(label.trim(), 120);
+        let label = if label.is_empty() {
+            "—".to_owned()
+        } else {
+            label
+        };
+        let value = value.trim();
+        let value = if value.is_empty() { "—" } else { value };
+        let (label_width, value_width) = (label.width(), value.width());
+        let span = end.saturating_sub(start);
+        let stacked =
+            value_width > label_width && (label_width + value_width + 1) as f64 > self.rail - 6.0;
+        let mut canvas = Canvas::new(self.cols);
+        if stacked {
+            canvas.put(start, &middle(&label, span), SUBDUED, false);
+            self.rows.push(canvas);
+            for line in words(value, span) {
+                let mut canvas = Canvas::new(self.cols);
+                canvas.put(start, &line, color, false);
+                self.rows.push(canvas);
+            }
+            return;
+        }
+        let room = span.saturating_sub(value_width + 1);
+        canvas.put(start, &middle(&label, room), SUBDUED, false);
+        canvas.put(end.saturating_sub(value_width), value, color, false);
+        self.rows.push(canvas);
+    }
+
+    fn subheading(&mut self, text: &str) {
+        let mut canvas = Canvas::new(self.cols);
+        canvas.put(3, &truncate_graphemes(text, 80), LABEL, false);
+        self.rows.push(canvas);
+    }
+}
+
+pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered {
+    let mut builder = Builder {
+        cols,
+        rail,
+        label_pad: usize::from(rail >= 50.0),
+        rows: Vec::new(),
+        bands: Vec::new(),
+    };
+    let expanded = |section: Section| app.rail.expanded.contains(&section);
+    builder.header(
+        Section::Session,
+        "SESSION",
+        None,
+        expanded(Section::Session),
+    );
+    if expanded(Section::Session) {
+        builder.blank();
+        let title = field(&app.transcript.info, "title").unwrap_or_default();
+        builder.text(title, TEXT, true, cols.saturating_sub(7));
+        builder.blank();
+    }
+    goal(&mut builder, &app.autonomy, expanded(Section::Goal));
+    let reviews = app.decisions.iter().filter(|item| item.is_review()).count();
+    if reviews > 0 {
+        builder.row_between("Review", &format!("{reviews} waiting"), WARNING, 1, cols);
+    }
+    context(&mut builder, app, expanded(Section::Context));
+    todo(&mut builder, &app.todos, expanded(Section::Todo));
+    subagents(&mut builder, app, expanded(Section::Subagents));
+    mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
+    let overflow = builder.rows.len() > rows.saturating_sub(1);
+    let mut canvases = builder
+        .rows
+        .into_iter()
+        .take(rows.saturating_sub(1))
+        .collect::<Vec<_>>();
+    if overflow
+        && let Some(cell) = canvases
+            .first_mut()
+            .and_then(|canvas| canvas.cells.last_mut())
+    {
+        cell.0.foreground_color = Some(BORDER);
+        cell.1 = "▀".into();
+    }
+    let mut lines = canvases.into_iter().map(Canvas::line).collect::<Vec<_>>();
+    while lines.len() < rows {
+        lines.push(Canvas::new(cols).line());
+    }
+    let bands = builder
+        .bands
+        .into_iter()
+        .filter(|(row, _)| *row < rows.saturating_sub(1))
+        .collect();
+    Rendered { lines, bands }
+}
+
+fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
+    let Some(page) = app
+        .composer
+        .page
+        .as_ref()
+        .filter(|page| app.id.as_deref() == Some(page.parent.as_str()))
+    else {
+        return;
+    };
+    let count = |key: &str, test: &dyn Fn(&Value) -> bool| {
+        page.summary[key]
+            .as_u64()
+            .unwrap_or_else(|| page.tasks.iter().filter(|task| test(task)).count() as u64)
+    };
+    let question =
+        |task: &Value| field(&task["question"], "text").is_some_and(|text| !text.trim().is_empty());
+    let total = count("total", &|_| true);
+    if page.tasks.is_empty() && total == 0 {
+        return;
+    }
+    let waiting = count("waiting", &question);
+    let running = count("running", &|task| task["state"] == "running");
+    let mut summary = format!("{running}/{total} running");
+    if waiting > 0 {
+        summary.push_str(&format!(" · {waiting} waiting"));
+    }
+    let attention = waiting > 0;
+    builder.banner(
+        Section::Subagents,
+        "SUBAGENTS",
+        Some(&summary),
+        expanded || attention,
+        attention,
+    );
+    if !(expanded || attention) {
+        return;
+    }
+    builder.blank();
+    let pinned = page
+        .tasks
+        .iter()
+        .filter(|task| task["pinnedAt"].is_number())
+        .collect::<Vec<_>>();
+    if !pinned.is_empty() {
+        builder.row("Pinned", &pinned.len().to_string(), TEXT);
+    }
+    let now = crate::session::epoch_millis();
+    let remaining = page
+        .tasks
+        .iter()
+        .filter(|task| !task["pinnedAt"].is_number());
+    for task in pinned.iter().copied().chain(remaining) {
+        let blocked = question(task);
+        let description = field(task, "description").unwrap_or_default().trim();
+        let label = format!("{} {description}", if blocked { "?" } else { "◦" });
+        let label = if label.trim().is_empty() {
+            field(task, "sessionID")
+                .unwrap_or_default()
+                .chars()
+                .take(8)
+                .collect()
+        } else {
+            truncate_graphemes(label.trim(), 80)
+        };
+        let state = field(task, "state").unwrap_or_default();
+        let value = match field(&task["question"], "text").map(str::trim) {
+            Some(text) if !text.is_empty() => truncate_graphemes(text, 60),
+            _ if state == "supervising" => "supervising".into(),
+            _ if state == "waiting" => "awaiting input".into(),
+            _ => {
+                let created = task["time"]["created"].as_u64().unwrap_or(now);
+                let end = if matches!(
+                    state,
+                    "starting" | "running" | "waiting" | "cancelling" | "supervising"
+                ) {
+                    now
+                } else {
+                    task["time"]["updated"].as_u64().unwrap_or(now)
+                };
+                let elapsed = crate::shell::elapsed(
+                    &serde_json::json!({"time": {"started": created, "completed": end}}),
+                    now,
+                );
+                if elapsed.is_empty() {
+                    "running".into()
+                } else {
+                    truncate_graphemes(&elapsed, 60)
+                }
+            }
+        };
+        builder.row(&label, &value, if blocked { WARNING } else { INFO });
+    }
+    let more = if page.top {
+        (total as usize).saturating_sub(page.tasks.len())
+    } else {
+        0
+    };
+    if more > 0 {
+        builder.row(&format!("+{more} more"), "older", TEXT);
+    }
+    if !page.top {
+        builder.row("newer", "top", TEXT);
+    }
+    builder.blank();
+}
+
+fn goal(builder: &mut Builder, autonomy: &Value, expanded: bool) {
+    let goal = &autonomy["goal"];
+    if field(goal, "status") != Some("active") {
+        return;
+    }
+    builder.header(Section::Goal, "GOAL", Some("active"), expanded);
+    if !expanded {
+        return;
+    }
+    let width = builder.cols.saturating_sub(6);
+    builder.blank();
+    builder.text(field(goal, "text").unwrap_or_default(), TEXT, false, width);
+    builder.blank();
+    builder.row("Status", "active", SUCCESS);
+    if let Some(phase) = field(goal, "phase") {
+        let value = match field(goal, "wait") {
+            Some(wait) => format!("{phase} · {wait}"),
+            None => phase.to_owned(),
+        };
+        let color = match phase {
+            "stalled" => ERROR,
+            "rework" => WARNING,
+            _ => INFO,
+        };
+        builder.row("Phase", &value, color);
+    }
+    let open = goal["reworkOpen"].as_array().map_or(&[][..], Vec::as_slice);
+    if let Some(rework) = goal["rework"].as_f64().filter(|value| *value != 0.0) {
+        let rework = number(rework);
+        if open.is_empty() {
+            builder.row("Rework", &rework, TEXT);
+        } else {
+            builder.row(
+                "Rework",
+                &format!("{rework} · {} open", open.len()),
+                WARNING,
+            );
+        }
+    }
+    for item in open {
+        let line = format!(
+            "↻ {}: {}",
+            field(item, "unit").unwrap_or_default(),
+            field(item, "reason").unwrap_or_default()
+        );
+        builder.text(&line, SUBDUED, false, width);
+    }
+    if let Some(stalls) = goal["stalls"].as_f64().filter(|value| *value != 0.0) {
+        builder.row("Stalled", &format!("{} stopped", number(stalls)), TEXT);
+    }
+    if goal["failure"].is_object() {
+        let failure = &goal["failure"];
+        let count = failure["count"].as_f64().unwrap_or(1.0);
+        let suffix = if count > 1.0 {
+            format!(" ×{}", number(count))
+        } else {
+            String::new()
+        };
+        builder.row(
+            "Failure",
+            &format!(
+                "{} · {}{suffix}",
+                field(failure, "class").unwrap_or_default(),
+                field(failure, "unit").unwrap_or_default()
+            ),
+            ERROR,
+        );
+    }
+    builder.blank();
+}
+
+fn context(builder: &mut Builder, app: &App, expanded: bool) {
+    let diagnostics = app.diagnostics.as_ref().filter(|value| value.is_object());
+    let usage = app
+        .usage
+        .as_ref()
+        .filter(|value| value.is_object())
+        .or_else(|| {
+            diagnostics
+                .map(|value| &value["requests"])
+                .filter(|value| value.is_object())
+        });
+    let hit = diagnostics
+        .filter(|value| value["cache"]["readReported"] == true)
+        .and_then(|value| value["cache"]["hitRatio"].as_f64())
+        .filter(|value| value.is_finite())
+        .map(|value| (value * 100.0).round());
+    let summary = diagnostics.map(|value| {
+        let mut parts = Vec::new();
+        if let Some(percent) = value["context"]["percent"].as_f64() {
+            parts.push(format!("{}%", number(percent)));
+        }
+        if let Some(hit) = hit {
+            parts.push(format!("{}% hit", number(hit)));
+        }
+        parts.join(" · ")
+    });
+    builder.header(Section::Context, "CONTEXT", summary.as_deref(), expanded);
+    if !expanded {
+        return;
+    }
+    let row_width = (builder.rail.floor() as usize).saturating_sub(6);
+    let fit = |text: &str, opposite: usize| {
+        truncate_width(text, row_width.saturating_sub(opposite + 1).max(1))
+    };
+    builder.blank();
+    if let Some(value) = diagnostics {
+        builder.row(
+            "Provider",
+            &fit(
+                field(&value["model"], "providerID").unwrap_or_default(),
+                "Provider".len(),
+            ),
+            TEXT,
+        );
+        builder.row(
+            "Model",
+            &fit(&model_label(&value["model"]), "Model".len()),
+            TEXT,
+        );
+        let context = &value["context"];
+        let text = match (context["total"].as_f64(), context["limit"].as_f64()) {
+            (Some(total), Some(limit)) => format!("{} / {}", grouped(total), grouped(limit)),
+            _ => "unreported".to_owned(),
+        };
+        builder.row("Context", &text, TEXT);
+    }
+    match hit {
+        Some(hit) => builder.row("Cache", &format!("{}%", number(hit)), SUCCESS),
+        None => builder.row("Cache", "unreported", SUBDUED),
+    }
+    if let Some(value) = diagnostics
+        && let Some((label, trend)) =
+            speed(&value["generationSpeed"], &app.transcript.info["model"])
+    {
+        let limit = row_width.saturating_sub("Speed".len() + 1).max(1);
+        let label = truncate_width(&label, limit);
+        let text = match trend {
+            Some(trend) if row_width >= "Speed".len() + 1 + label.width() + 1 + trend.width() => {
+                format!("{label} {trend}")
+            }
+            _ => label,
+        };
+        builder.row("Speed", &text, TEXT);
+    }
+    if usage.is_some() || diagnostics.is_some() || app.transcript.info.is_object() {
+        builder.blank();
+        builder.subheading("SPEND");
+        let models = usage
+            .and_then(|value| value["models"].as_array())
+            .map_or(&[][..], Vec::as_slice);
+        for entry in models {
+            let value = money(entry["cost"].as_f64().unwrap_or(0.0));
+            let label = fit(&spend_label(&entry["model"]), value.width());
+            builder.row(&label, &value, TEXT);
+        }
+        let total = match usage {
+            Some(usage) => usage["cost"].as_f64().unwrap_or(0.0),
+            None => app.transcript.info["cost"].as_f64().unwrap_or(0.0),
+        };
+        builder.row("Total", &money(total), TEXT);
+    }
+    if let Some(value) = diagnostics {
+        let cache = &value["cache"];
+        let read = cache["readReported"] == true;
+        let write = cache["writeReported"] == true;
+        if read || write {
+            builder.blank();
+            builder.subheading("CACHE");
+        }
+        if read {
+            let reads = grouped(value["tokens"]["cacheRead"].as_f64().unwrap_or(0.0));
+            builder.row("Reads", &reads, TEXT);
+        }
+        if write {
+            let writes = grouped(value["tokens"]["cacheWrite"].as_f64().unwrap_or(0.0));
+            builder.row("Writes", &writes, TEXT);
+        }
+    }
+    builder.blank();
+}
+
+fn todo(builder: &mut Builder, todos: &[Value], expanded: bool) {
+    let open = todos
+        .iter()
+        .filter(|item| field(item, "status") != Some("completed"))
+        .count();
+    if open == 0 {
+        return;
+    }
+    let summary = format!("{open}/{} open", todos.len());
+    builder.header(Section::Todo, "TODO LIST", Some(&summary), expanded);
+    if !expanded {
+        return;
+    }
+    builder.blank();
+    for (at, item) in todos.iter().enumerate() {
+        if at > 0 {
+            builder.blank();
+        }
+        let (marker, color) = match field(item, "status") {
+            Some("completed") => ("ok", SUCCESS),
+            Some("in_progress") => ("..", WARNING),
+            Some("cancelled") => ("xx", ERROR),
+            _ => ("--", SUBDUED),
+        };
+        let text = if marker == "ok" { SUBDUED } else { color };
+        let content = field(item, "content").unwrap_or_default();
+        for (index, line) in words(content, builder.cols.saturating_sub(11))
+            .into_iter()
+            .enumerate()
+        {
+            let mut canvas = Canvas::new(builder.cols);
+            if index == 0 {
+                canvas.put(3, marker, color, false);
+            }
+            canvas.put(8, &line, text, false);
+            builder.rows.push(canvas);
+        }
+    }
+    builder.blank();
+}
+
+fn mcp(builder: &mut Builder, servers: &[Value], expanded: bool) {
+    if servers.is_empty() {
+        return;
+    }
+    let count = |status: &str| {
+        servers
+            .iter()
+            .filter(|server| crate::mcp::status(server) == status)
+            .count()
+    };
+    let failed = count("failed");
+    let summary = format!(
+        "{}/{} connected{}",
+        count("connected"),
+        servers.len(),
+        if failed > 0 {
+            format!(" · {failed} failed")
+        } else {
+            String::new()
+        }
+    );
+    builder.header(Section::Mcp, "MCP", Some(&summary), expanded);
+    if !expanded {
+        return;
+    }
+    builder.blank();
+    for server in servers {
+        let (label, color) = crate::mcp::presentation(crate::mcp::status(server));
+        builder.row(crate::mcp::name(server), label, color);
+    }
+    builder.blank();
+}
+
+fn model_label(model: &Value) -> String {
+    let id = field(model, "id").unwrap_or_default();
+    match field(model, "variant") {
+        Some(variant) => format!("{id}#{variant}"),
+        None => id.to_owned(),
+    }
+}
+
+fn spend_label(model: &Value) -> String {
+    match field(model, "providerID") {
+        Some(provider) => format!("{provider}/{}", model_label(model)),
+        None => model_label(model),
+    }
+}
+
+fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {
+    if !history.is_object() {
+        return None;
+    }
+    let live = &history["live"];
+    if live.is_object() {
+        let sample = live["sample"].is_object().then(|| &live["sample"]);
+        let last = live["final"].is_object().then(|| &live["final"]);
+        let label = match field(live, "phase") {
+            Some("reasoning") => sample.map(|value| format!("{} reasoning", rate(value))),
+            Some("streaming") => sample.map(rate),
+            Some("tool") => sample.or(last).map(|value| format!("{} tool", rate(value))),
+            Some("completed") => last.map(rate),
+            Some(phase @ ("failed" | "cancelled")) => last
+                .or(sample)
+                .map(|value| format!("{} · {phase}", rate(value))),
+            _ => None,
+        };
+        if let Some(label) = label {
+            return Some((label, None));
+        }
+    }
+    let latest = &history["latest"];
+    if !latest.is_object() {
+        return None;
+    }
+    if selected.is_object()
+        && (field(&latest["model"], "providerID") != field(selected, "providerID")
+            || field(&latest["model"], "id") != field(selected, "id"))
+    {
+        return None;
+    }
+    let recent = history["recent"].as_array().map_or(&[][..], Vec::as_slice);
+    let trend = (latest["estimated"] != true && recent.len() >= 2).then(|| {
+        trend(
+            &recent
+                .iter()
+                .map(|sample| sample["tokensPerSecond"].as_f64().unwrap_or(0.0))
+                .collect::<Vec<_>>(),
+        )
+    });
+    Some((rate(latest), trend))
+}
+
+fn rate(speed: &Value) -> String {
+    let value = speed["tokensPerSecond"].as_f64().unwrap_or(0.0);
+    let text = if value >= 1.0 {
+        grouped(value.round())
+    } else {
+        precision(value)
+    };
+    let prefix = if speed["estimated"] == true {
+        "≈ "
+    } else {
+        ""
+    };
+    format!("{prefix}{text} tok/s")
+}
+
+fn precision(value: f64) -> String {
+    if value == 0.0 {
+        return "0.0".into();
+    }
+    let decimals = (1 - value.abs().log10().floor() as i32).max(0) as usize;
+    format!("{value:.decimals$}")
+}
+
+fn trend(values: &[f64]) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let peak = values.iter().copied().fold(0.0, f64::max);
+    values
+        .iter()
+        .map(|value| {
+            if peak <= 0.0 {
+                LEVELS[0]
+            } else {
+                LEVELS[((value / peak) * 7.0).floor().clamp(0.0, 7.0) as usize]
+            }
+        })
+        .collect()
+}
+
+fn number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+fn grouped(value: f64) -> String {
+    let negative = value < 0.0;
+    let whole = value.abs().trunc() as u64;
+    let fraction = value.abs().fract();
+    let digits = whole.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    if fraction > 0.0 {
+        let rounded = format!("{:.3}", fraction);
+        let trimmed = rounded.trim_end_matches('0');
+        if trimmed.len() > 2 {
+            text.push_str(&trimmed[1..]);
+        }
+    }
+    if negative { format!("-{text}") } else { text }
+}
+
+pub(crate) fn money(value: f64) -> String {
+    let cents = (value.abs() * 100.0).round() as u64;
+    let sign = if value < 0.0 && cents > 0 { "-" } else { "" };
+    format!(
+        "{sign}${}.{:02}",
+        grouped((cents / 100) as f64),
+        cents % 100
+    )
+}
+
+fn truncate_graphemes(text: &str, limit: usize) -> String {
+    let parts = text.graphemes(true).collect::<Vec<_>>();
+    if parts.len() <= limit {
+        return text.to_owned();
+    }
+    format!("{}…", parts[..limit - 1].concat())
+}
+
+fn middle(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width < 4 {
+        return terminal::trim_cells(text, width);
+    }
+    fn take<'a>(parts: impl Iterator<Item = &'a str>, mut room: usize) -> Vec<&'a str> {
+        parts
+            .take_while(|part| {
+                let fits = part.width() <= room;
+                room = room.saturating_sub(part.width());
+                fits
+            })
+            .collect()
+    }
+    let left = (width - 3) / 2;
+    let head = take(text.graphemes(true), left).concat();
+    let mut tail = take(text.graphemes(true).rev(), width - 3 - left);
+    tail.reverse();
+    format!("{head}...{}", tail.concat())
+}
+
+fn truncate_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    terminal::trim_cells(text, width)
+}
+
+fn fit_summary(value: &str, width: f64) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let parts = value.split(" · ").collect::<Vec<_>>();
+    for count in (1..=parts.len()).rev() {
+        let mut items = parts[..count]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<_>>();
+        if count < parts.len() {
+            items.push(format!("+{}", parts.len() - count));
+        }
+        let summary = items.join(" · ");
+        if summary.width() as f64 <= width {
+            return summary;
+        }
+    }
+    if parts[0].width() as f64 <= width {
+        return parts[0].to_owned();
+    }
+    let omitted = format!("+{}", parts.len());
+    if omitted.width() as f64 <= width {
+        omitted
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        for word in paragraph.split(' ').filter(|word| !word.is_empty()) {
+            if !current.is_empty() && current.width() + 1 + word.width() <= width {
+                current.push(' ');
+                current.push_str(word);
+                continue;
+            }
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            let mut rest = word.to_owned();
+            while rest.width() > width {
+                let mut head = String::new();
+                let mut tail = String::new();
+                for part in rest.graphemes(true) {
+                    if tail.is_empty() && head.width() + part.width() <= width {
+                        head.push_str(part);
+                    } else {
+                        tail.push_str(part);
+                    }
+                }
+                if head.is_empty() {
+                    break;
+                }
+                lines.push(head);
+                rest = tail;
+            }
+            current = rest;
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+pub(crate) fn join(mut left: Line, right: Line) -> Line {
+    let base = if left.spans.is_empty() {
+        let width = terminal::cell_width(&left.text);
+        terminal::cells(&left, width)
+    } else {
+        left.spans.clone()
+    };
+    left.spans = base;
+    left.spans.extend(right.spans);
+    left.text = left.spans.iter().map(|(_, text)| text.as_str()).collect();
+    left
+}
+
+pub(crate) fn cover(base: &Line, width: usize, rail: Line, cols: usize) -> Line {
+    let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+    for (cell, text) in terminal::cells(base, width)
+        .into_iter()
+        .take(width.saturating_sub(cols))
+    {
+        let cell = crate::dialog::dim_by(cell, OVERLAY_ALPHA);
+        match spans.last_mut() {
+            Some((last, value)) if *last == cell => value.push_str(&text),
+            _ => spans.push((cell, text)),
+        }
+    }
+    spans.extend(rail.spans);
+    let mut line = Line::new(
+        spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>(),
+        base.ink,
+    );
+    line.spans = spans;
+    line.hit = base.hit.clone();
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn money_and_grouping_follow_intl_en_us() {
+        assert_eq!(money(0.0), "$0.00");
+        assert_eq!(money(1234.567), "$1,234.57");
+        assert_eq!(grouped(1234567.0), "1,234,567");
+        assert_eq!(precision(0.5), "0.50");
+        assert_eq!(precision(0.0123), "0.012");
+        assert_eq!(trend(&[1.0, 2.0, 4.0]), "▂▄█");
+    }
+
+    #[test]
+    fn summaries_drop_trailing_parts_with_a_count() {
+        assert_eq!(fit_summary("40% · 80% hit", 20.0), "40% · 80% hit");
+        assert_eq!(fit_summary("40% · 80% hit", 9.0), "40% · +1");
+        assert_eq!(fit_summary("40% · 80% hit", 3.0), "40%");
+        assert_eq!(fit_summary("40% · 80% hit", 2.0), "+2");
+    }
+}

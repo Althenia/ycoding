@@ -28,6 +28,10 @@ pub enum WorkspaceError {
         "Project creation was not confirmed. Reuse Master Session {0} through Existing Session."
     )]
     ProjectMaster(String),
+    #[error(
+        "Session created: {0}. Project membership not confirmed. Add the existing Session instead of creating another."
+    )]
+    ProjectMember(String),
 }
 
 pub(crate) const INVALID_DATA: WorkspaceError =
@@ -150,6 +154,16 @@ pub struct Child {
     pub session_id: String,
     pub title: String,
     pub status: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub variant: Option<String>,
+    pub profile: Option<String>,
+    pub created: Option<u64>,
+    pub updated: Option<u64>,
+    pub progress: Option<String>,
+    pub question: Option<String>,
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -224,6 +238,15 @@ pub struct Draft {
     pub message_id: String,
     pub target: DraftTarget,
     pub text: String,
+    pub picks: Vec<crate::slash::MentionPick>,
+}
+
+#[derive(Default)]
+pub struct DraftProgress {
+    owner: Option<(Draft, Option<ModelChoice>, Option<crate::ui::Autonomy>)>,
+    created: bool,
+    model_attempted: bool,
+    autonomy_attempted: bool,
 }
 
 #[derive(Clone)]
@@ -492,7 +515,8 @@ impl Workspace {
         &self,
         input: PageInput,
     ) -> Result<AtRevision<SessionPage>, WorkspaceError> {
-        let query = page_query(&input, 40)?;
+        let mut query = page_query(&input, 40)?;
+        query["background"] = json!("exclude");
         let lease = self.lease(input.cursor.as_ref().map(|(rev, _)| *rev), false)?;
         self.verify_cursor(&lease, &input, false)?;
         let response = self
@@ -506,6 +530,68 @@ impl Workspace {
             .collect();
         self.remember_cursor(&lease, next.as_deref(), false)?;
         Ok(lease.at(SessionPage { items, next }))
+    }
+
+    pub async fn directory_activity(
+        &self,
+        revision: Revision,
+    ) -> (Option<HashSet<String>>, Option<HashSet<String>>) {
+        let Ok(lease) = self.lease(Some(revision), false) else {
+            return (None, None);
+        };
+        let running = async {
+            let result = self
+                .read(
+                    &lease,
+                    "session.outstanding",
+                    machine(),
+                    json!({"query":{}}),
+                )
+                .await
+                .ok()?;
+            array(field(&result, "running").ok()?)
+                .ok()?
+                .iter()
+                .map(|value| {
+                    let id = value.as_str()?;
+                    validate_session(id).ok()?;
+                    Some(id.to_owned())
+                })
+                .collect()
+        };
+        let waiting = async {
+            let result = self
+                .read(&lease, "decision.list", machine(), json!({}))
+                .await
+                .ok()?;
+            let mut roots = HashSet::new();
+            let mut resolved = std::collections::HashMap::new();
+            for item in array(field(&result, "data").ok()?).ok()? {
+                let mut id = text(item, "sessionID").ok()?.to_owned();
+                let mut path = HashSet::new();
+                loop {
+                    validate_session(&id).ok()?;
+                    if let Some(root) = resolved.get(&id) {
+                        id = String::clone(root);
+                        break;
+                    }
+                    if path.len() >= 256 || !path.insert(id.clone()) {
+                        return None;
+                    }
+                    let record = self.session_at(&lease, &id).await.ok()?;
+                    let Some(parent) = record.item.parent_id else {
+                        break;
+                    };
+                    id = parent;
+                }
+                for visited in path {
+                    resolved.insert(visited, id.clone());
+                }
+                roots.insert(id);
+            }
+            Some(roots)
+        };
+        tokio::join!(running, waiting)
     }
 
     fn verify_cursor(
@@ -674,11 +760,39 @@ impl Workspace {
     }
 
     pub async fn send(&self, draft: &Draft) -> Result<AtRevision<String>, WorkspaceError> {
+        self.send_staged(draft, None, None, &mut DraftProgress::default())
+            .await
+    }
+
+    pub async fn send_staged(
+        &self,
+        draft: &Draft,
+        model: Option<&ModelChoice>,
+        autonomy: Option<crate::ui::Autonomy>,
+        progress: &mut DraftProgress,
+    ) -> Result<AtRevision<String>, WorkspaceError> {
         validate_session(&draft.session_id)?;
+        if matches!(draft.target, DraftTarget::Existing) && (model.is_some() || autonomy.is_some())
+        {
+            return Err(WorkspaceError::NotSent(
+                "Staged controls require a new chat.",
+            ));
+        }
         if !client_id(&draft.message_id, "msg_") || draft.text.trim().is_empty() {
             return Err(WorkspaceError::NotSent(
                 "Enter a message with a valid draft ID.",
             ));
+        }
+        let (files, agents) = crate::slash::prompt_mentions(&draft.text, &draft.picks)
+            .map_err(WorkspaceError::NotSent)?;
+        if let Some((original, selected, mode)) = &progress.owner {
+            if original != draft || selected.as_ref() != model || *mode != autonomy {
+                return Err(WorkspaceError::NotSent(
+                    "Retry the original draft and controls.",
+                ));
+            }
+        } else {
+            progress.owner = Some((draft.clone(), model.cloned(), autonomy));
         }
         let lease = self.lease(Some(draft.revision), true)?;
         if let DraftTarget::New { directory } = &draft.target {
@@ -691,10 +805,78 @@ impl Workspace {
                     .await
                     .map_err(not_sent)?;
             }
-            self.create_bound(&lease, &draft.session_id, explicit, None)
-                .await?;
+            if !progress.created {
+                self.create_bound(&lease, &draft.session_id, explicit, None)
+                    .await?;
+                progress.created = true;
+            }
+            if let Some(model) = model {
+                if progress.model_attempted {
+                    let result = self
+                        .read(
+                            &lease,
+                            "session.get",
+                            session_scope(&draft.session_id),
+                            session_params(&draft.session_id),
+                        )
+                        .await?;
+                    let data = field(&result, "data")?;
+                    let current = data.get("model");
+                    if text(data, "id")? != draft.session_id || current != Some(&json!(model)) {
+                        return Err(WorkspaceError::NotConfirmed(
+                            "Open the Session and review its model before sending.",
+                        ));
+                    }
+                } else {
+                    let result = self
+                        .switch_model(draft.revision, &draft.session_id, model.clone())
+                        .await;
+                    progress.model_attempted = !matches!(result, Err(WorkspaceError::NotSent(_)));
+                    result?;
+                }
+            }
+            if let Some(mode) = autonomy {
+                let mode = mode.value();
+                let result = if progress.autonomy_attempted {
+                    self.read(
+                        &lease,
+                        "session.autonomy.get",
+                        session_scope(&draft.session_id),
+                        session_params(&draft.session_id),
+                    )
+                    .await?
+                } else {
+                    let result = self.mutate(&lease,"session.autonomy.set",session_scope(&draft.session_id),json!({"params":{"sessionID":draft.session_id},"payload":{"permissions":mode,"guardrails":mode,"answers":mode}})).await;
+                    progress.autonomy_attempted =
+                        !matches!(result, Err(WorkspaceError::NotSent(_)));
+                    result?
+                };
+                let data = field(&result, "data").map_err(not_confirmed)?;
+                if !["permissions", "guardrails", "answers"]
+                    .iter()
+                    .all(|key| data.get(key).and_then(Value::as_str) == Some(mode))
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "Open the Session and review its autonomy before sending.",
+                    ));
+                }
+            }
         }
-        let result = self.mutate(&lease, "session.prompt", session_scope(&draft.session_id), json!({"params":{"sessionID":draft.session_id},"payload":{"id":draft.message_id,"text":draft.text}})).await?;
+        let mut payload = json!({"id":draft.message_id,"text":draft.text});
+        if !files.is_empty() {
+            payload["files"] = Value::Array(files);
+        }
+        if !agents.is_empty() {
+            payload["agents"] = Value::Array(agents);
+        }
+        let result = self
+            .mutate(
+                &lease,
+                "session.prompt",
+                session_scope(&draft.session_id),
+                json!({"params":{"sessionID":draft.session_id},"payload":payload}),
+            )
+            .await?;
         let data = field(&result, "data").map_err(not_confirmed)?;
         if text(data, "id").ok() != Some(draft.message_id.as_str())
             || text(data, "sessionID").ok() != Some(draft.session_id.as_str())
@@ -887,10 +1069,35 @@ impl Workspace {
                 }
                 let session_id = text(child, "sessionID")?.to_owned();
                 validate_session(&session_id).map_err(|_| INVALID_DATA)?;
+                let word = |value: Option<&Value>, key: &str| {
+                    value
+                        .and_then(|value| value.get(key))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                let model = child.get("model");
+                let time = child.get("time");
                 Ok(Child {
                     session_id,
                     title: text(child, "description")?.into(),
                     status: text(child, "state")?.into(),
+                    agent: word(Some(child), "agent"),
+                    model: word(model, "id"),
+                    provider: word(model, "providerID"),
+                    variant: word(model, "variant"),
+                    profile: word(model, "profile"),
+                    created: time
+                        .and_then(|time| time.get("created"))
+                        .and_then(Value::as_u64),
+                    updated: time
+                        .and_then(|time| time.get("updated"))
+                        .and_then(Value::as_u64),
+                    progress: word(child.get("progress"), "text"),
+                    question: word(child.get("question"), "text"),
+                    background: child
+                        .get("background")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1082,6 +1289,71 @@ impl Workspace {
         )
         .await
         .map(drop)
+    }
+
+    pub async fn composer_catalog(
+        &self,
+        revision: Revision,
+        source: Source,
+    ) -> Result<AtRevision<crate::slash::ComposerCatalog>, WorkspaceError> {
+        let lease = self.lease(Some(revision), false)?;
+        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (scope, query) = location_request(&directory, workspace.as_deref());
+        let (commands, skills, agents) = tokio::join!(
+            self.read(
+                &lease,
+                "command.list",
+                scope.clone(),
+                json!({"query":query.clone()})
+            ),
+            self.read(
+                &lease,
+                "skill.list",
+                scope.clone(),
+                json!({"query":query.clone()})
+            ),
+            self.read(&lease, "agent.list", scope, json!({"query":query}))
+        );
+        if self.revision() != Some(lease.revision) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        Ok(lease.at(crate::slash::project_catalog(
+            commands.map_err(|_| ()),
+            skills.map_err(|_| ()),
+            &directory,
+            workspace.as_deref(),
+        )
+        .with_agents(agents.map_err(|_| ()), &directory, workspace.as_deref())))
+    }
+
+    pub async fn find_files(
+        &self,
+        revision: Revision,
+        source: Source,
+        query: &str,
+    ) -> Result<AtRevision<Vec<crate::slash::FileEntry>>, WorkspaceError> {
+        if let Some(problem) = crate::slash::file_query_problem(query) {
+            return Err(WorkspaceError::Read(problem));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (scope, mut input) = location_request(&directory, workspace.as_deref());
+        let found = if query.is_empty() {
+            self.read(&lease, "fs.list", scope, json!({"query":input}))
+                .await
+        } else {
+            input["query"] = json!(query);
+            input["limit"] = json!(20);
+            self.read(&lease, "fs.find", scope, json!({"query":input}))
+                .await
+        };
+        if self.revision() != Some(lease.revision) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        let entries =
+            crate::slash::file_entries(found.map_err(|_| ()), &directory, workspace.as_deref())
+                .map_err(WorkspaceError::Read)?;
+        Ok(lease.at(entries))
     }
 
     pub(crate) async fn source_at(

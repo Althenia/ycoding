@@ -1,6 +1,6 @@
 # Native terminal client
 
-`ycoding-tui` 0.14.0 runs directly in a Unix terminal. It does not use Bun, Node.js, or an Electron application. Use the `ycoding-runtime` file shipped alongside it for local connections. `ycoding-tui --help` and `ycoding-tui --version` work without a terminal or backend.
+`ycoding-tui` 0.14.1 runs directly in a Unix terminal. It does not use Bun, Node.js, or an Electron application. Use the `ycoding-runtime` file shipped alongside it for local connections. `ycoding-tui --help` and `ycoding-tui --version` work without a terminal or backend.
 
 ```sh
 ycoding-tui ~/work/my-project

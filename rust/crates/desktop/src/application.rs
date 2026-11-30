@@ -142,7 +142,12 @@ struct View {
     refresh: Option<AbortHandle>,
     active_reads: Reads,
     pending_draft: Option<ui::Draft>,
+    draft_progress: workspace::DraftProgress,
     model_request: u64,
+    composer_request: u64,
+    file_request: u64,
+    system_request: u64,
+    managing: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -177,6 +182,7 @@ enum Job {
     },
     Send {
         draft: ui::Draft,
+        progress: workspace::DraftProgress,
         outcome: Result<workspace::AtRevision<String>, WorkspaceError>,
     },
     Models {
@@ -185,6 +191,30 @@ enum Job {
         source: ui::ModelSource,
         outcome: Result<AtRevision<workspace::Models>, WorkspaceError>,
     },
+    Composer {
+        token: u64,
+        revision: u64,
+        outcome: Result<AtRevision<crate::slash::ComposerCatalog>, WorkspaceError>,
+    },
+    Files {
+        token: u64,
+        revision: u64,
+        source: ui::ModelSource,
+        query: String,
+        outcome: Result<AtRevision<Vec<crate::slash::FileEntry>>, WorkspaceError>,
+    },
+    Managed {
+        revision: u64,
+        session_id: String,
+        change: ui::SessionManage,
+        outcome: Result<Option<String>, WorkspaceError>,
+    },
+    Pinned {
+        revision: u64,
+        title: String,
+        pinned: bool,
+        outcome: Result<(), WorkspaceError>,
+    },
     Opened {
         revision: u64,
         outcome: Result<AtRevision<crate::folders::OpenedDirectory>, WorkspaceError>,
@@ -192,6 +222,22 @@ enum Job {
     Switched {
         revision: u64,
         session_id: String,
+        outcome: Result<(), WorkspaceError>,
+    },
+    Sibling {
+        revision: u64,
+        session_id: String,
+        forward: bool,
+        outcome: Result<AtRevision<Vec<String>>, WorkspaceError>,
+    },
+    System {
+        token: u64,
+        revision: u64,
+        managed: bool,
+        outcome: Result<ui::SystemView, WorkspaceError>,
+    },
+    Project {
+        revision: u64,
         outcome: Result<(), WorkspaceError>,
     },
     Connection,
@@ -247,7 +293,9 @@ async fn run(
             preferences
         }
         Err(error) => {
-            update(&snapshot, |state| state.notice = Some(error.to_string()));
+            update(&snapshot, |state| {
+                state.preferences_error = Some(error.to_string())
+            });
             Preferences::default()
         }
     };
@@ -263,11 +311,14 @@ async fn run(
                             Err(error) => { update(&snapshot, |state| state.notice = Some(error.to_string())); continue; }
                         };
                         match Preferences::save(&preferences_path,&native) {
-                            Ok(value) => preferences = value,
+                            Ok(value) => {
+                                preferences = value;
+                                update(&snapshot, |state| state.preferences_error = None);
+                            }
                             Err(error) => {
                                 preferences.mode = Some(native.mode());
                                 if let connection::Selection::Shared(origin) = &native { preferences.shared_endpoint = origin.clone(); }
-                                update(&snapshot, |state| state.notice = Some(error.to_string()));
+                                update(&snapshot, |state| state.preferences_error = Some(error.to_string()));
                             }
                         }
                         update(&snapshot, |state| state.settings = ui_settings(&preferences));
@@ -286,6 +337,7 @@ async fn run(
                         view.cancel_refresh(&mut pending_reads);
                         update(&snapshot, |state| { state.page = page; state.workspace = ui::Read::Unavailable; });
                         pending_reads.page = true;
+                        pending_reads.rail |= page == ui::Page::Sessions;
                     }
                     Intent::FindSessions(search) => {
                         view.cancel_refresh(&mut pending_reads);
@@ -303,17 +355,60 @@ async fn run(
                     }
                     Intent::SelectSession { revision, session_id } => {
                         if workspace.revision() != Some(revision) || workspace::validate_session(&session_id).is_err() { continue; }
-                        view.cancel_refresh(&mut pending_reads);
-                        view.model_request = view.model_request.wrapping_add(1);
-                        view.selected = Some(session_id);
-                        update(&snapshot, |state| { clear_chat(state); state.page = ui::Page::Chat; state.models = ui::Read::Unavailable; });
-                        pending_reads.chat = true;
+                        open_session(&mut view, &snapshot, &mut pending_reads, session_id);
+                    }
+                    Intent::OpenSibling { revision, session_id, parent_id, forward } => {
+                        if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id.as_str()) { continue; }
+                        let parent = parent_id.unwrap_or_else(|| session_id.clone());
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move { Job::Sibling { revision, session_id, forward, outcome: workspace.subagent_ids(&parent).await } });
+                    }
+                    Intent::ReadSystem { revision, source } => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        view.system_request = view.system_request.wrapping_add(1);
+                        let token = view.system_request;
+                        update(&snapshot, |state| state.system = ui::Read::Loading);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace.system_snapshot(native_source(source.clone())).await.map(|result| system_view(source, result.value, None));
+                            Job::System { token, revision, managed: false, outcome }
+                        });
+                    }
+                    Intent::ManageSystem { revision, source, change } => {
+                        if lock(&snapshot).system_busy || workspace.revision() != Some(revision) { continue; }
+                        view.system_request = view.system_request.wrapping_add(1);
+                        let token = view.system_request;
+                        update(&snapshot, |state| state.system_busy = true);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let native = match change {
+                                ui::SystemChange::BrowserStart => SystemChange::BrowserStart,
+                                ui::SystemChange::BrowserForget => SystemChange::BrowserForget,
+                                ui::SystemChange::IsolatedBrowserStart { url } => SystemChange::IsolatedBrowserStart { url },
+                                ui::SystemChange::IsolatedBrowserStop => SystemChange::IsolatedBrowserStop,
+                                ui::SystemChange::RemoteSet(enabled) => SystemChange::RemoteSet(enabled),
+                            };
+                            let outcome = workspace.manage_system(revision, native_source(source.clone()), native).await.map(|result| system_view(source, result.value.snapshot, result.value.pairing));
+                            Job::System { token, revision, managed: true, outcome }
+                        });
+                    }
+                    Intent::ChangeMember { revision, change } => {
+                        if lock(&snapshot).project_busy || workspace.revision() != Some(revision) { continue; }
+                        update(&snapshot, |state| state.project_busy = true);
+                        let workspace = workspace.clone();
+                        let native = match change {
+                            ui::MemberChange::Attach { project, session_id } => ProjectChange::Attach { id: project, session_id },
+                            ui::MemberChange::Detach { project, session_id } => ProjectChange::Detach { id: project, session_id },
+                            ui::MemberChange::New { project, project_revision, directory, title } => ProjectChange::NewMember { id: project, revision: project_revision, directory, title },
+                            ui::MemberChange::Delete { project, project_revision, session_id } => ProjectChange::DeleteMember { id: project, revision: project_revision, session_id },
+                        };
+                        jobs.spawn(async move { Job::Project { revision, outcome: workspace.change_project(revision, native).await.map(drop) } });
                     }
                     Intent::NewChat => {
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         view.selected = None;
-                        update(&snapshot, |state| { clear_chat(state); state.page = ui::Page::Chat; state.models = ui::Read::Unavailable; });
+                        update(&snapshot, |state| { clear_chat(state); clear_session_action(state); state.page = ui::Page::Chat; state.models = ui::Read::Unavailable; });
                         pending_reads.chat = true;
                         pending_reads.directories = true;
                     }
@@ -323,8 +418,14 @@ async fn run(
                         jobs.spawn(async move { Job::Mutation { revision, outcome: workspace.stop_at_revision(revision,&session_id).await } });
                     }
                     Intent::Pin { revision, session_id, pinned } => {
+                        let title = {
+                            let state = lock(&snapshot);
+                            let listed = match &state.sessions { ui::Read::Ready(page) => page.value.items.iter().find(|row| row.id == session_id).map(|row| row.title.clone()), _ => None };
+                            listed.or_else(|| state.chat.session.as_ref().filter(|row| row.id == session_id).map(|row| row.title.clone())).unwrap_or_else(|| session_id.clone())
+                        };
+                        update(&snapshot, |state| state.pin_note = None);
                         let workspace = workspace.clone();
-                        jobs.spawn(async move { Job::Mutation { revision, outcome: workspace.pin(revision,&session_id,pinned).await } });
+                        jobs.spawn(async move { Job::Pinned { revision, title, pinned, outcome: workspace.pin(revision,&session_id,pinned).await } });
                     }
                     Intent::Answer(answer) => {
                         let Some(selected_session_id) = view.selected.clone() else { continue; };
@@ -337,6 +438,56 @@ async fn run(
                         let choice = match action { ui::GuardrailRecovery::Cancel => crate::pending::GuardrailRecovery::Cancel, ui::GuardrailRecovery::Retry => crate::pending::GuardrailRecovery::Retry };
                         jobs.spawn(async move { Job::Mutation { revision, outcome: workspace.recover_guardrail(revision,&owner_session_id,&request_id,choice).await } });
                     }
+                    Intent::ReadComposer { revision,source } => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        view.composer_request = view.composer_request.wrapping_add(1);
+                        let token = view.composer_request;
+                        update(&snapshot, |state| state.composer = ui::Read::Loading);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            Job::Composer { token, revision, outcome: workspace.composer_catalog(revision, native_source(source)).await }
+                        });
+                    }
+                    Intent::FindFiles { revision,source,query } => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        view.file_request = view.file_request.wrapping_add(1);
+                        let token = view.file_request;
+                        update(&snapshot, |state| state.composer_files = Some(ui::FileSearch { revision,source:source.clone(),query:query.clone(),read:ui::Read::Loading }));
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace.find_files(revision, native_source(source.clone()), &query).await;
+                            Job::Files { token, revision, source, query, outcome }
+                        });
+                    }
+                    Intent::ManageSession { revision,session_id,change } => {
+                        let uncertain = lock(&snapshot).session_action.uncertain.as_deref() == Some(session_id.as_str());
+                        if view.managing || uncertain || workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id.as_str()) { continue; }
+                        view.managing = true;
+                        update(&snapshot, |state| {
+                            state.session_action.busy = true;
+                            state.session_action.note = None;
+                            state.session_action.started = state.session_action.started.wrapping_add(1);
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let native = match change.clone() {
+                                ui::SessionManage::Archive => SessionChange::Archive,
+                                ui::SessionManage::Unarchive => SessionChange::Unarchive,
+                                ui::SessionManage::Background => SessionChange::Background,
+                                ui::SessionManage::Delete => SessionChange::Delete,
+                                ui::SessionManage::Compact => SessionChange::Compact,
+                                ui::SessionManage::Fork => SessionChange::Fork(None),
+                                ui::SessionManage::Rename(title) => SessionChange::Rename(title),
+                                ui::SessionManage::Move(directory) => SessionChange::Move(directory),
+                                ui::SessionManage::Daybreak(daybreak) => SessionChange::Daybreak(daybreak.map(|daybreak| match daybreak {
+                                    ui::Daybreak::Blue => Daybreak::Blue,
+                                    ui::Daybreak::Red => Daybreak::Red,
+                                })),
+                            };
+                            let outcome = workspace.manage_session(revision,&session_id,native).await.map(|result| result.value.map(|fork| fork.id));
+                            Job::Managed { revision, session_id, change, outcome }
+                        });
+                    }
                     Intent::ReadModels { revision,source } => {
                         if workspace.revision() != Some(revision) { continue; }
                         view.model_request = view.model_request.wrapping_add(1);
@@ -344,7 +495,7 @@ async fn run(
                     }
                     Intent::SwitchModel { revision,session_id,choice } => {
                         let workspace = workspace.clone();
-                        let choice = workspace::ModelChoice { identity:workspace::ModelIdentity { id:choice.identity.id,provider_id:choice.identity.provider_id }, variant:choice.variant, profile:choice.profile };
+                        let choice = native_model(choice);
                         jobs.spawn(async move {
                             let outcome = workspace.switch_model(revision,&session_id,choice).await;
                             Job::Switched { revision,session_id,outcome }
@@ -376,15 +527,16 @@ async fn run(
                             set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed("Not sent: the original Session or connection changed.".into()));
                             continue;
                         }
+                        let mut progress = std::mem::take(&mut view.draft_progress);
                         set_send(&snapshot,&draft,ui::SendOutcome::Pending);
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
-                            let target = match &draft.target {
-                                ui::DraftTarget::New { directory } => DraftTarget::New { directory: directory.clone() },
-                                ui::DraftTarget::Existing => DraftTarget::Existing,
+                            let (target, model, autonomy) = match &draft.target {
+                                ui::DraftTarget::New { directory, model, autonomy } => (DraftTarget::New {directory: directory.clone()}, model.clone().map(native_model), *autonomy),
+                                ui::DraftTarget::Existing => (DraftTarget::Existing,None,None),
                             };
-                            let outcome = workspace.send(&Draft { revision:draft.revision, session_id:draft.ids.session_id.clone(), message_id:draft.ids.message_id.clone(), target, text:draft.text.clone() }).await;
-                            Job::Send { draft, outcome }
+                            let outcome = workspace.send_staged(&Draft { revision:draft.revision, session_id:draft.ids.session_id.clone(), message_id:draft.ids.message_id.clone(), target, text:draft.text.clone(), picks:draft.picks.clone() },model.as_ref(),autonomy,&mut progress).await;
+                            Job::Send { draft, progress, outcome }
                         });
                     }
                 }
@@ -438,11 +590,76 @@ async fn run(
                             start_models(&mut jobs,&workspace,&snapshot,view.model_request,revision,ui::ModelSource::Session(session_id));
                         }
                     }
+                    Some(Ok(Job::Sibling { revision,session_id,forward,outcome })) => {
+                        if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id.as_str()) { continue; }
+                        match outcome.map(|ids| crate::commands::sibling(&ids.value, &session_id, forward).map(str::to_owned)) {
+                            Ok(Some(target)) => open_session(&mut view, &snapshot, &mut pending_reads, target),
+                            Ok(None) => update(&snapshot, |state| state.notice = Some(crate::commands::NO_SIBLINGS.into())),
+                            Err(error) => update(&snapshot, |state| state.notice = Some(error.to_string())),
+                        }
+                    }
+                    Some(Ok(Job::System { token,revision,managed,outcome })) => {
+                        let current = token == view.system_request && workspace.revision() == Some(revision);
+                        update(&snapshot, |state| {
+                            if managed { state.system_busy = false; }
+                            if !current { return; }
+                            match outcome {
+                                Ok(value) => state.system = ui::Read::Ready(ui::AtRevision { revision, value }),
+                                Err(error) if managed => state.notice = Some(error.to_string()),
+                                Err(error) => state.system = ui::Read::Failed(error.to_string()),
+                            }
+                        });
+                    }
+                    Some(Ok(Job::Project { revision,outcome })) => {
+                        update(&snapshot, |state| {
+                            state.project_busy = false;
+                            if let Err(error) = &outcome { state.notice = Some(error.to_string()); }
+                        });
+                        if workspace.revision() == Some(revision) { pending_reads.union(Reads { rail:true,page:true,..Reads::default() }); }
+                    }
+                    Some(Ok(Job::Composer { token,revision,outcome })) if token == view.composer_request && workspace.revision() == Some(revision) => {
+                        update(&snapshot, |state| state.composer = to_read(outcome,|catalog| catalog));
+                    }
+                    Some(Ok(Job::Files { token,revision,source,query,outcome })) if token == view.file_request && workspace.revision() == Some(revision) => {
+                        let read = match outcome { Ok(found) => ui::Read::Ready(found.value), Err(error) => ui::Read::Failed(error.to_string()) };
+                        update(&snapshot, |state| state.composer_files = Some(ui::FileSearch { revision,source,query,read }));
+                    }
+                    Some(Ok(Job::Managed { revision,session_id,change,outcome })) => {
+                        view.managing = false;
+                        let owner = view.selected.as_deref() == Some(session_id.as_str());
+                        let confirmed = outcome.is_ok() && owner && workspace.revision() == Some(revision);
+                        let fork = outcome.as_ref().ok().cloned().flatten().filter(|_| confirmed);
+                        update(&snapshot, |state| {
+                            state.session_action.busy = false;
+                            if confirmed {
+                                state.session_action.completed = state.session_action.started;
+                                if change == ui::SessionManage::Compact { state.notice = Some(COMPACTION_REQUESTED.into()); }
+                            } else if owner {
+                                state.session_action.uncertain = Some(session_id.clone());
+                                state.session_action.note = Some(outcome.err().map_or_else(|| SESSION_ACTION_UNCONFIRMED.to_owned(), |error| error.to_string()));
+                            }
+                        });
+                        if confirmed && change == ui::SessionManage::Delete {
+                            view.cancel_refresh(&mut pending_reads);
+                            view.selected = None;
+                            update(&snapshot, |state| { clear_chat(state); clear_session_action(state); state.page = ui::Page::Sessions; state.workspace = ui::Read::Unavailable; });
+                            pending_reads.page = true;
+                        }
+                        if let Some(fork) = fork { open_session(&mut view, &snapshot, &mut pending_reads, fork); }
+                        if workspace.revision() == Some(revision) { pending_reads.union(Reads { rail:true,chat:true,..Reads::default() }); }
+                    }
+                    Some(Ok(Job::Pinned { revision,title,pinned,outcome })) => {
+                        if workspace.revision() == Some(revision) {
+                            let note = crate::view::pin_outcome(&title, pinned, outcome.map_err(|error| error.to_string()));
+                            update(&snapshot, |state| state.pin_note = Some(note));
+                            pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
+                        }
+                    }
                     Some(Ok(Job::Mutation { revision,outcome })) => {
                         if let Err(error) = outcome { update(&snapshot, |state| state.notice = Some(error.to_string())); }
                         if workspace.revision() == Some(revision) { pending_reads.union(Reads { rail:true,chat:true,..Reads::default() }); }
                     }
-                    Some(Ok(Job::Send { draft,outcome })) if view.pending_draft.as_ref() == Some(&draft) => {
+                    Some(Ok(Job::Send { draft,progress,outcome })) if view.pending_draft.as_ref() == Some(&draft) => {
                         match outcome {
                             Ok(admission) if workspace.revision() == Some(admission.revision) => {
                                 set_send(&snapshot,&draft,ui::SendOutcome::Confirmed);
@@ -451,6 +668,7 @@ async fn run(
                                 pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
                             }
                             result => {
+                                view.draft_progress = progress;
                                 let error = result.err().unwrap_or(WorkspaceError::NotConfirmed(workspace::CHANGED));
                                 set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed(error.to_string()));
                             }
@@ -516,6 +734,39 @@ async fn begin_connection(jobs: &mut JoinSet<Job>, (selection, lifecycle): Nativ
     }
 }
 
+fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, session_id: String) {
+    view.cancel_refresh(pending);
+    view.model_request = view.model_request.wrapping_add(1);
+    view.selected = Some(session_id);
+    update(snapshot, |state| {
+        clear_chat(state);
+        clear_session_action(state);
+        state.page = ui::Page::Chat;
+        state.models = ui::Read::Unavailable;
+    });
+    pending.chat = true;
+}
+
+fn system_view(
+    source: ui::ModelSource,
+    snapshot: SystemSnapshot,
+    pairing: Option<BrowserPairing>,
+) -> ui::SystemView {
+    ui::SystemView {
+        source,
+        sections: snapshot
+            .sections
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), display(value)))
+            .collect(),
+        notices: snapshot.notices.into_iter().map(str::to_owned).collect(),
+        pairing: pairing.map(|pairing| ui::Pairing {
+            secret: pairing.secret,
+            expires_at: pairing.expires_at,
+        }),
+    }
+}
+
 fn set_send(snapshot: &Snapshot, draft: &ui::Draft, outcome: ui::SendOutcome) {
     update(snapshot, |state| {
         state.send = Some(ui::SendResult {
@@ -552,6 +803,17 @@ fn start_models(
     });
 }
 
+fn native_model(choice: ui::ModelChoice) -> workspace::ModelChoice {
+    workspace::ModelChoice {
+        identity: workspace::ModelIdentity {
+            id: choice.identity.id,
+            provider_id: choice.identity.provider_id,
+        },
+        variant: choice.variant,
+        profile: choice.profile,
+    }
+}
+
 fn ui_models(source: ui::ModelSource, models: workspace::Models) -> ui::ModelCatalog {
     let identity = |model: workspace::ModelIdentity| ui::ModelIdentity {
         id: model.id,
@@ -580,6 +842,22 @@ fn ui_models(source: ui::ModelSource, models: workspace::Models) -> ui::ModelCat
                     .collect(),
             })
             .collect(),
+    }
+}
+
+const SESSION_ACTION_UNCONFIRMED: &str =
+    "The Session action was not confirmed. Reopen the Session before retrying.";
+const COMPACTION_REQUESTED: &str = "Compaction requested.";
+
+fn clear_session_action(state: &mut ui::State) {
+    state.session_action.uncertain = None;
+    state.session_action.note = None;
+}
+
+fn native_source(source: ui::ModelSource) -> Source {
+    match source {
+        ui::ModelSource::Session(id) => Source::Session(id),
+        ui::ModelSource::Directory(directory) => Source::Directory(directory),
     }
 }
 
@@ -648,7 +926,11 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.chat = ui::Chat::default();
         state.workspace = ui::Read::Unavailable;
         state.models = ui::Read::Unavailable;
+        state.composer = ui::Read::Unavailable;
+        state.composer_files = None;
+        state.pin_note = None;
         state.opened_directory = None;
+        clear_session_action(state);
     });
 }
 
@@ -730,12 +1012,13 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
         if !append {
             update(&snapshot, |state| state.sessions = ui::Read::Loading);
         }
-        let sessions = workspace
-            .sessions(PageInput {
+        let (sessions, (running, waiting)) = tokio::join!(
+            workspace.sessions(PageInput {
                 search: request.search.clone(),
                 cursor: request.cursor.clone(),
-            })
-            .await;
+            }),
+            workspace.directory_activity(request.revision)
+        );
         publish(&workspace, &snapshot, request.revision, |state| {
             state.sessions = to_read(sessions, |page| {
                 let mut items = previous;
@@ -746,6 +1029,11 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
                     } else {
                         items.push(session_row(item));
                     }
+                }
+                for row in &mut items {
+                    row.running = running.as_ref().is_some_and(|ids| ids.contains(&row.id));
+                    row.waiting = waiting.as_ref().is_some_and(|ids| ids.contains(&row.id));
+                    row.status_known = running.is_some() && waiting.is_some();
                 }
                 ui::SessionPage {
                     items,
@@ -828,15 +1116,47 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
         });
     };
     let page = async {
-        if !request.reads.page || matches!(request.page, ui::Page::Chat | ui::Page::Settings) {
+        if !request.reads.page
+            || matches!(
+                request.page,
+                ui::Page::Chat | ui::Page::Sessions | ui::Page::Settings
+            )
+        {
             return;
         }
         update(&snapshot, |state| state.workspace = ui::Read::Loading);
         let result = workspace_rows(&workspace, request.page, request.selected.as_deref()).await;
         publish(&workspace, &snapshot, request.revision, |state| {
-            if state.page == request.page {
-                state.workspace = to_read(result, |rows| rows);
+            if state.page != request.page {
+                return;
             }
+            match &result {
+                Ok(read) => {
+                    let at = |value| {
+                        ui::Read::Ready(ui::AtRevision {
+                            revision: read.revision,
+                            value,
+                        })
+                    };
+                    if let Some(team) = &read.value.team {
+                        state.team = at(team.clone());
+                    }
+                    if let Some(groups) = &read.value.projects {
+                        state.projects = ui::Read::Ready(ui::AtRevision {
+                            revision: read.revision,
+                            value: groups.clone(),
+                        });
+                    }
+                }
+                Err(error) if request.page == ui::Page::Team => {
+                    state.team = ui::Read::Failed(error.to_string())
+                }
+                Err(error) if request.page == ui::Page::Projects => {
+                    state.projects = ui::Read::Failed(error.to_string())
+                }
+                Err(_) => {}
+            }
+            state.workspace = to_read(result, |read| read.rows);
         });
     };
     tokio::join!(rail, chat, directories, page);
@@ -871,10 +1191,26 @@ fn to_read<T, U>(
 }
 
 fn session_row(item: SessionItem) -> ui::SessionRow {
+    let synthetic = item
+        .id
+        .strip_prefix("ses_compaction_")
+        .is_some_and(|suffix| {
+            suffix.len() == 24
+                && suffix
+                    .bytes()
+                    .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+        });
     ui::SessionRow {
+        ordinary: item.parent_id.is_none()
+            && item.agent.as_deref() != Some("compaction")
+            && !synthetic,
+        status_known: false,
+        activity: item.active.unwrap_or(item.updated) as u64,
+        archived: item.archived.is_some(),
         id: item.id,
         title: item.title,
         directory: (!item.directory.is_empty()).then_some(item.directory),
+        parent_id: item.parent_id,
         pinned: item.pinned.is_some(),
         running: false,
         waiting: false,
@@ -889,14 +1225,27 @@ fn row(title: String, details: Value, session_id: Option<String>) -> ui::Display
     }
 }
 
+#[derive(Clone)]
+struct PageRead {
+    rows: Vec<ui::DisplayRow>,
+    team: Option<ui::Team>,
+    projects: Option<Vec<ui::ProjectGroup>>,
+}
+
 async fn workspace_rows(
     workspace: &Workspace,
     page: ui::Page,
     selected: Option<&str>,
-) -> Result<workspace::AtRevision<Vec<ui::DisplayRow>>, WorkspaceError> {
+) -> Result<workspace::AtRevision<PageRead>, WorkspaceError> {
     match page {
         ui::Page::Projects => {
             let result = workspace.projects(PageInput::default()).await?;
+            let projects = result
+                .value
+                .groups
+                .iter()
+                .filter_map(crate::members::parse_group)
+                .collect();
             let mut rows = vec![row(
                 "Project coordination".into(),
                 result.value.settings,
@@ -912,7 +1261,11 @@ async fn workspace_rows(
             rows.extend(result.value.repositories.into_iter().map(|entry| row(entry.name.unwrap_or_else(|| entry.directory.clone()),json!({"directory":entry.directory,"available":entry.available,"sessions":entry.sessions}),None)));
             Ok(workspace::AtRevision {
                 revision: result.revision,
-                value: rows,
+                value: PageRead {
+                    rows,
+                    team: None,
+                    projects: Some(projects),
+                },
             })
         }
         ui::Page::Team => {
@@ -920,31 +1273,95 @@ async fn workspace_rows(
                 "Select a Session to see its direct subagents and shells.",
             ))?;
             let result = workspace.activity(id).await?;
-            let activity = result.value.data;
+            let team = ui_team(result.value);
             let mut rows = vec![row(
                 "Activity".into(),
-                json!({"total":activity.total,"active":activity.active_total,"unattributedShells":activity.unattributed_shell_count,"moreChildren":activity.subagent_next.is_some()}),
+                json!({"total":team.total,"active":team.active,"unattributedShells":team.unattributed_shells,"moreChildren":team.more}),
                 None,
             )];
-            rows.extend(activity.children.into_iter().map(|child| {
+            rows.extend(team.children.iter().map(|child| {
                 row(
-                    child.title,
-                    json!({"status":child.status}),
-                    Some(child.session_id),
+                    child.title.clone(),
+                    json!({"status":child.status,"agent":child.agent,"model":crate::team::model(child),"effort":crate::team::effort(child),"progress":child.progress}),
+                    Some(child.session_id.clone()),
                 )
             }));
-            rows.extend(activity.shells.into_iter().map(|shell| {
+            rows.extend(team.shells.iter().map(|shell| {
                 row(
-                    shell.id,
+                    shell.id.clone(),
                     json!({"status":shell.status,"directory":shell.directory,"pid":shell.pid}),
-                    Some(shell.owner_session_id),
+                    Some(shell.owner_session_id.clone()),
                 )
             }));
             Ok(workspace::AtRevision {
                 revision: result.revision,
-                value: rows,
+                value: PageRead {
+                    rows,
+                    team: Some(team),
+                    projects: None,
+                },
             })
         }
+        _ => plain_rows(workspace, page, selected)
+            .await
+            .map(|result| workspace::AtRevision {
+                revision: result.revision,
+                value: PageRead {
+                    rows: result.value,
+                    team: None,
+                    projects: None,
+                },
+            }),
+    }
+}
+
+fn ui_team(activity: workspace::SessionData<workspace::Activity>) -> ui::Team {
+    let data = activity.data;
+    ui::Team {
+        session_id: activity.session_id,
+        total: data.total,
+        active: data.active_total,
+        more: data.subagent_next.is_some(),
+        unattributed_shells: data.unattributed_shell_count,
+        children: data
+            .children
+            .into_iter()
+            .map(|child| ui::TeamChild {
+                session_id: child.session_id,
+                title: child.title,
+                status: child.status,
+                agent: child.agent,
+                model: child.model,
+                provider: child.provider,
+                variant: child.variant,
+                profile: child.profile,
+                created: child.created,
+                updated: child.updated,
+                progress: child.progress,
+                question: child.question,
+                background: child.background,
+            })
+            .collect(),
+        shells: data
+            .shells
+            .into_iter()
+            .map(|shell| ui::TeamShell {
+                id: shell.id,
+                owner_session_id: shell.owner_session_id,
+                status: shell.status,
+                directory: shell.directory,
+                pid: shell.pid,
+            })
+            .collect(),
+    }
+}
+
+async fn plain_rows(
+    workspace: &Workspace,
+    page: ui::Page,
+    selected: Option<&str>,
+) -> Result<workspace::AtRevision<Vec<ui::DisplayRow>>, WorkspaceError> {
+    match page {
         ui::Page::Usage => {
             let result = workspace.usage().await?;
             let mut rows = vec![
@@ -996,6 +1413,7 @@ pub enum SessionChange {
     Move(String),
     Daybreak(Option<Daybreak>),
     Background,
+    Compact,
     CancelSubagent(String),
     KillShell(String),
     ResolveSkillConflict { winner: String, loser: String },
@@ -1029,6 +1447,25 @@ pub enum ProjectChange {
     },
     Delete {
         id: String,
+    },
+    Attach {
+        id: String,
+        session_id: String,
+    },
+    Detach {
+        id: String,
+        session_id: String,
+    },
+    NewMember {
+        id: String,
+        revision: u64,
+        directory: String,
+        title: Option<String>,
+    },
+    DeleteMember {
+        id: String,
+        revision: u64,
+        session_id: String,
     },
 }
 
@@ -1239,6 +1676,26 @@ impl Workspace {
                 json!({"params":params,"payload":{"daybreak": daybreak.map(|daybreak| match daybreak { Daybreak::Blue => "daybreak_blue", Daybreak::Red => "daybreak_red" })}}),
             ),
             SessionChange::Background => ("session.background", session_params(id)),
+            SessionChange::Compact => {
+                let compaction = new_id("cmp_")?;
+                let result = self
+                    .mutate(
+                        &lease,
+                        "session.compact",
+                        session_scope(id),
+                        json!({"params":params,"payload":{"id":compaction}}),
+                    )
+                    .await?;
+                let data = field(&result, "data").map_err(not_confirmed)?;
+                if text(data, "id").ok() != Some(compaction.as_str())
+                    || text(data, "sessionID").ok() != Some(id)
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "The backend reported a different compaction. Check the Session before retrying.",
+                    ));
+                }
+                return Ok(lease.at(None));
+            }
             SessionChange::CancelSubagent(child) => {
                 validate_session(&child)?;
                 (
@@ -1329,7 +1786,7 @@ impl Workspace {
                 directory_on_disk(&directory).map_err(|_| {
                     WorkspaceError::NotSent("Choose an existing absolute directory.")
                 })?;
-                let master = new_session_id()?;
+                let master = new_id("ses_")?;
                 validate_members(&master, &members)?;
                 register(self, &lease, &directory).await?;
                 self.create_bound(&lease, &master, Some(&directory), Some(title))
@@ -1428,8 +1885,173 @@ impl Workspace {
                 )
                 .await?;
             }
+            ProjectChange::Attach { id, session_id } => {
+                validate_session(&session_id)?;
+                let result = self
+                    .mutate(
+                        &lease,
+                        "coordination.attach",
+                        machine(),
+                        json!({"params":{"groupID":id},"payload":{"sessionID":session_id}}),
+                    )
+                    .await?;
+                let data = field(&result, "data").map_err(not_confirmed)?;
+                if text(data, "groupID").ok() != Some(id.as_str())
+                    || text(data, "sessionID").ok() != Some(session_id.as_str())
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "Member attachment was not confirmed. Refresh Projects before retrying.",
+                    ));
+                }
+            }
+            ProjectChange::Detach { id, session_id } => {
+                validate_session(&session_id)?;
+                let result = self
+                    .mutate(
+                        &lease,
+                        "coordination.detach",
+                        machine(),
+                        json!({"params":{"groupID":id,"sessionID":session_id}}),
+                    )
+                    .await?;
+                let data = field(&result, "data").map_err(not_confirmed)?;
+                if text(data, "sessionID").ok() != Some(session_id.as_str())
+                    || data.get("removed") != Some(&json!(true))
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "Member removal was not confirmed. Refresh Projects before retrying.",
+                    ));
+                }
+            }
+            ProjectChange::NewMember {
+                id,
+                revision,
+                directory,
+                title,
+            } => {
+                self.project_members(&lease, &id, revision).await?;
+                let title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty());
+                directory_on_disk(&directory).map_err(|_| {
+                    WorkspaceError::NotSent("Choose an existing absolute directory.")
+                })?;
+                let session = new_id("ses_")?;
+                register(self, &lease, &directory).await?;
+                self.create_bound(&lease, &session, Some(&directory), title)
+                    .await?;
+                let attached = self
+                    .mutate(
+                        &lease,
+                        "coordination.attach",
+                        machine(),
+                        json!({"params":{"groupID":id},"payload":{"sessionID":session}}),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|result| {
+                        let data = result.get("data")?;
+                        (data.get("groupID")?.as_str()? == id
+                            && data.get("sessionID")?.as_str()? == session)
+                            .then_some(())
+                    });
+                if attached.is_none() {
+                    return Err(WorkspaceError::ProjectMember(session));
+                }
+            }
+            ProjectChange::DeleteMember {
+                id,
+                revision,
+                session_id,
+            } => {
+                validate_session(&session_id)?;
+                let members = self.project_members(&lease, &id, revision).await?;
+                if !members.contains(&session_id) {
+                    return Err(WorkspaceError::NotSent(
+                        "Only a member Session can be deleted from its Project.",
+                    ));
+                }
+                self.mutate(
+                    &lease,
+                    "session.remove",
+                    session_scope(&session_id),
+                    session_params(&session_id),
+                )
+                .await?;
+            }
         }
         self.projects_at(&lease,json!({"limit":50})).await.map_err(|_| WorkspaceError::Read("The Project change was confirmed, but the Projects view could not be refreshed."))
+    }
+
+    async fn project_members(
+        &self,
+        lease: &workspace::Lease,
+        id: &str,
+        revision: u64,
+    ) -> Result<Vec<String>, WorkspaceError> {
+        let result = self
+            .read(
+                lease,
+                "coordination.get",
+                machine(),
+                json!({"params":{"groupID":id}}),
+            )
+            .await
+            .map_err(not_sent)?;
+        let current = field(&result, "data").map_err(not_sent)?;
+        if text(current, "id").map_err(not_sent)? != id
+            || current.get("revision").and_then(Value::as_u64) != Some(revision)
+        {
+            return Err(WorkspaceError::NotSent(
+                "The project changed. Refresh projects before retrying.",
+            ));
+        }
+        array(field(current, "members").map_err(not_sent)?)
+            .map_err(not_sent)?
+            .iter()
+            .map(|member| text(member, "sessionID").map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(not_sent)
+    }
+
+    pub async fn subagent_ids(
+        &self,
+        parent: &str,
+    ) -> Result<AtRevision<Vec<String>>, WorkspaceError> {
+        validate_session(parent)?;
+        let lease = self.lease(None, false)?;
+        let mut ids = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..=50 {
+            let mut query = json!({"limit":10});
+            if let Some(cursor) = &cursor {
+                query["cursor"] = json!(cursor);
+            }
+            let response = self
+                .read(
+                    &lease,
+                    "session.subagent.list",
+                    session_scope(parent),
+                    json!({"params":{"parentID":parent},"query":query}),
+                )
+                .await?;
+            let page = field(&response, "data")?;
+            for child in array(field(page, "data")?)? {
+                let id = text(child, "sessionID")?;
+                validate_session(id).map_err(|_| INVALID_DATA)?;
+                ids.push(id.to_owned());
+            }
+            cursor = page
+                .get("cursor")
+                .and_then(|cursor| cursor.get("next"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(lease.at(ids));
+            }
+        }
+        Err(WorkspaceError::Read(crate::commands::SIBLINGS_INCOMPLETE))
     }
 
     pub async fn integrations(
@@ -1977,17 +2599,17 @@ fn nonempty(input: &str) -> Result<&str, WorkspaceError> {
     }
 }
 
-fn new_session_id() -> Result<String, WorkspaceError> {
+fn new_id(prefix: &str) -> Result<String, WorkspaceError> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 16];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| WorkspaceError::NotSent("Could not create a Session ID."))?;
+        .map_err(|_| WorkspaceError::NotSent("Could not create an identifier."))?;
     bytes[6] = bytes[6] & 15 | 64;
     bytes[8] = bytes[8] & 63 | 128;
     let id = format!("{:032x}", u128::from_be_bytes(bytes));
     Ok(format!(
-        "ses_{}-{}-{}-{}-{}",
+        "{prefix}{}-{}-{}-{}-{}",
         &id[..8],
         &id[8..12],
         &id[12..16],

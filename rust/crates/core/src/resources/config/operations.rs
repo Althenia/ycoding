@@ -1,4 +1,4 @@
-use super::{Configuration, jsonc};
+use super::Configuration;
 use std::{
     collections::BTreeMap,
     fs,
@@ -229,7 +229,7 @@ impl Configuration {
     ) -> Result<Target, WriteError> {
         input.validate()?;
         self.write(scope, false, |text| {
-            let current = jsonc::parse(text.trim_start_matches('\u{feff}'))
+            let current = ycoding_jsonc::parse(text.trim_start_matches('\u{feff}'))
                 .map_err(|_| WriteError::InvalidConfig)?;
             let providers = record(&current, "providers")?;
             let existing = record(
@@ -364,7 +364,7 @@ impl Configuration {
             changes
                 .into_iter()
                 .try_fold(text.to_owned(), |text, (path, value)| {
-                    jsonc::modify(&text, &path, &value).map_err(|_| WriteError::InvalidConfig)
+                    ycoding_jsonc::modify(&text, &path, &value).map_err(|_| WriteError::InvalidConfig)
                 })
         })
     }
@@ -396,7 +396,7 @@ impl Configuration {
             _ => (),
         }
         self.write(scope, true, |text| {
-            jsonc::modify(
+            ycoding_jsonc::modify(
                 text,
                 &["mcp".into(), "servers".into(), scalar.clone()],
                 &input.encode(),

@@ -68,3 +68,24 @@ env -i HOME="$task/home" TMPDIR="$task/r" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
 The harness checks that it cannot replace, modify or alias the reviewed runtime, execute a neighboring binary, read host files, or connect outside its issued loopback endpoints. Never grant execution to a cache directory. Stop and report any sandbox `EPERM` outside the expected refusal probes. Do not widen the boundary or retry outside it.
 
 Opt-in isolated packaged GUI test mode activates only when `YCODING_DESKTOP_ISOLATED_TEST=1` or `--isolated-test` is supplied alongside a non-release `isolated-*` `YCODING_CHANNEL`, synthetic `YCODING_DESKTOP_ISOLATED_ROOT` outside the real user home and `~/Library`, synthetic `YCODING_DESKTOP_PREFERENCES` with an explicit loopback `shared` or confined `own` selection, confined `TMPDIR`/`YCODING_TEST_HOME`/`XDG_*`/`YCODING_DB` paths inside that root, and `YCODING_DISABLE_{MODELS_FETCH,AUTOUPDATE,PROJECT_CONFIG}=1`. Before `BrowserWindow` instantiation, the entry guards `BrowserView.prototype.init` to force `partition: "ephemeral"` (`WKWebsiteDataStore.nonPersistentDataStore()`) on the first and every created view, verifies the window view before loading `views://mainview/index.html`, disables host updates/notifications/dialogs/external links, and fails closed if any isolation prerequisite or view check fails.
+
+## Local Rust clients on Apple Silicon
+
+From the repository root, use an arm64 Rust 1.98.1 toolchain, Xcode command-line tools, CMake, Perl, Bun 1.4.4, and protoc 36.2. Provision the locked Cargo dependencies and the native ONNX Runtime build dependency before disconnecting. The first locked runtime build can download the platform-specific ONNX static library. These commands stage both Rust clients and a private runtime in a fresh directory.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.98.1
+export PROTOC="$(command -v protoc)"
+test "$("$PROTOC" --version)" = "libprotoc 36.2"
+local_clients="$(mktemp -d)/clients"
+sh packages/desktop/script/build-local-native.sh "$local_clients"
+local_state="$(mktemp -d)"
+export XDG_DATA_HOME="$local_state/data" XDG_CONFIG_HOME="$local_state/config"
+export XDG_STATE_HOME="$local_state/state" XDG_CACHE_HOME="$local_state/cache"
+export YCODING_DISABLE_MODELS_FETCH=1 YCODING_DISABLE_PROJECT_CONFIG=1
+"$local_clients/ycoding-tui" --standalone "$PWD"
+```
+
+Exit the TUI, then run `"$local_clients/YCoding Desktop Local.app/Contents/MacOS/ycoding-desktop"` in the same shell to preserve the isolated runtime environment. The local AppKit build defaults to **Own backend** on first launch and stores its preferences separately. Settings displays `Own backend · <version> · PID <pid>` after the private connection is ready. On a later launch select **Own backend** in Settings if the saved choice is Shared. The TUI and Desktop each own a separate private backend. Opening the command palette in the TUI or inspecting Desktop Settings needs no provider request.
+
+The debug-only Desktop bundle uses a local identifier and an ad-hoc seal. Its launcher embeds the SHA-256 of the staged runtime and checks the bundle seal, file inventory, and version before starting the backend. Release builds use the pinned YCoding signing certificate.

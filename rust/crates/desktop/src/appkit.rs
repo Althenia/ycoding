@@ -1,4 +1,10 @@
 use crate::{
+    commands, keyboard, management, palette,
+    preferences::{self, Layout},
+    presentation::{self, PresentationChange},
+    settings,
+    shortcuts::{self, ShortcutEditor},
+    slash, stash,
     ui::{
         self, Allow, AnswerValue, Application, Choice, Decision, FieldKind, FormField, Intent,
         Mode, Page, Read, RequestKind, ReviewDecision, ReviewKind, State,
@@ -10,6 +16,7 @@ use std::{
     collections::HashMap,
     ffi::{CStr, c_char, c_void},
     mem::transmute,
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::Arc,
 };
@@ -33,6 +40,17 @@ struct Point {
 struct Size {
     width: f64,
     height: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Range {
+    location: usize,
+    length: usize,
+}
+#[repr(C)]
+struct Super {
+    receiver: Id,
+    class: Id,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -73,6 +91,7 @@ unsafe extern "C" {
         encoding: *const c_char,
     ) -> Bool;
     fn objc_msgSend();
+    fn objc_msgSendSuper();
     #[cfg(target_arch = "x86_64")]
     fn objc_msgSend_stret();
 }
@@ -362,11 +381,31 @@ enum Action {
     Form(RequestKey, bool),
     Questions(RequestKey, bool),
     Subagent(RequestKey),
+    SessionFilter,
+    RailFilter,
+    TogglePinMode,
+    OverviewPin(u64, String, bool),
+    FindTranscript,
+    ClearFind,
+    CloseFind,
     FindModel,
     PickModel(Vec<ui::ModelIdentity>),
     PickProfile(Vec<String>),
     PickVariant(Vec<String>),
     SwitchModel(u64, String, ui::ModelChoice),
+    StageModel(u64, ui::ModelSource, ui::ModelChoice),
+    DefaultModel,
+    StageAutonomy,
+    PaletteChoose(usize),
+    Suggest(usize),
+    ToggleRail,
+    ResizeRail,
+    ShortcutCommand,
+    ChooseShortcut(&'static str),
+    RecordShortcut,
+    UnbindShortcut,
+    DefaultShortcut,
+    ResetShortcuts,
 }
 
 struct Flow {
@@ -541,6 +580,7 @@ impl FieldControl {
 enum Panel {
     Text(String),
     Transcript(u64, Vec<ui::Message>),
+    Sessions(u64, ui::SessionPage, usize, bool),
     Rows {
         revision: u64,
         rows: Vec<ui::DisplayRow>,
@@ -552,6 +592,7 @@ enum Panel {
     },
     Request(RequestKey, ui::PendingRequest),
     Models(u64, ui::ModelCatalog, ModelEditor),
+    Shortcuts(&'static str, keyboard::Overrides, Option<String>, bool),
 }
 
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -566,6 +607,8 @@ type Rail = (
     Option<u64>,
     Read<ui::AtRevision<ui::SessionPage>>,
     Option<String>,
+    view::RailFilter,
+    Option<ui::Note>,
 );
 
 struct Native {
@@ -589,6 +632,15 @@ struct Native {
     refresh: Id,
     pin: Id,
     pane_picker: Id,
+    find: Id,
+    find_count: Id,
+    clear_find: Id,
+    close_find: Id,
+    find_open: bool,
+    prior_find: Option<String>,
+    session_filter: usize,
+    rail_filter: view::RailFilter,
+    pin_mode: bool,
     mode: Id,
     endpoint: Id,
     settings_hint: Id,
@@ -599,6 +651,7 @@ struct Native {
     compose: Id,
     directory: Id,
     choose_folder: Id,
+    autonomy: Id,
     directory_paths: Vec<String>,
     unavailable_directory: bool,
     requested_models: Option<(u64, ui::ModelSource)>,
@@ -621,6 +674,29 @@ struct Native {
     announced: String,
     prior_revision: Option<u64>,
     prior_page: Option<Page>,
+    command_palette: palette::PaletteState,
+    palette_panel: Id,
+    palette_query: Id,
+    palette_list: Flow,
+    palette_hint: Id,
+    palette_opener: Id,
+    shortcuts: ShortcutEditor,
+    presentation: presentation::Presentation,
+    system_tab: Option<management::Tab>,
+    file_search: view::FileSearchRequest,
+    completion: slash::Completion,
+    suggestions: Flow,
+    suggestion_status: Id,
+    composer_caret: usize,
+    requested_composer: Option<(u64, ui::ModelSource)>,
+    layout: Layout,
+    layout_path: PathBuf,
+    rail_toggle: Id,
+    rail_resize: Id,
+    banner_plane: Id,
+    banner_text: Id,
+    banner_retry: Id,
+    banner_settings: Id,
 }
 
 impl Native {
@@ -630,6 +706,7 @@ impl Native {
         window: Id,
         handler: Id,
         box_class: Id,
+        layout_path: PathBuf,
     ) -> Self {
         let root = view(box_class);
         msg!(window, c"setContentView:", root => Id);
@@ -660,6 +737,11 @@ impl Native {
             "Chat view",
             &["Transcript", "Requests", "Files", "Models"],
         );
+        let find = input(root, "Find in transcript…", "Find in transcript");
+        msg!(find, c"setDelegate:", handler => Id);
+        let find_count = label(root, "", false, false);
+        let clear_find = button(root, handler, "Clear");
+        let close_find = button(root, handler, "Close find");
         let panel = Flow::new(root, box_class, "Workspace contents");
         let mode = popup(
             root,
@@ -691,15 +773,19 @@ impl Native {
         msg!(composer, c"setFont:", font(13.0) => Id);
         msg!(composer, c"setDelegate:", handler => Id);
         msg!(composer, c"setTextContainerInset:", Size { width: 8.0, height: 12.0 } => Size);
-        msg!(composer, c"setHorizontallyResizable:", (true as Bool) => Bool);
+        msg!(composer, c"setHorizontallyResizable:", (false as Bool) => Bool);
+        msg!(composer, c"setVerticallyResizable:", (true as Bool) => Bool);
         let container = msg!(composer, c"textContainer"; Id);
-        msg!(container, c"setWidthTracksTextView:", (false as Bool) => Bool);
-        msg!(container, c"setContainerSize:", Size { width: 1e7, height: 1e7 } => Size);
+        msg!(container, c"setContainerSize:", Size { width: 0.0, height: 1e7 } => Size);
+        msg!(container, c"setWidthTracksTextView:", (true as Bool) => Bool);
         name(
             composer,
             "Message draft. Enter sends. Shift-Enter inserts a line break.",
         );
         msg!(composer_scroll, c"setBorderType:", 1usize => usize);
+        msg!(composer_scroll, c"setHasVerticalScroller:", (true as Bool) => Bool);
+        msg!(composer_scroll, c"setAutohidesScrollers:", (true as Bool) => Bool);
+        msg!(composer, c"setAutoresizingMask:", 2usize => usize);
         msg!(composer_scroll, c"setDocumentView:", composer => Id);
         add(root, composer_scroll);
         let directory = popup(
@@ -709,11 +795,55 @@ impl Native {
             &["Server default workspace"],
         );
         let choose_folder = button(root, handler, "Choose folder…");
+        let autonomy = popup(
+            root,
+            handler,
+            "New chat autonomy",
+            &["Autonomous · Server default", "Always Ask", "Auto", "YOLO"],
+        );
         let compose = button(root, handler, "Send");
+        let (layout, layout_notice) = match Layout::load(&layout_path) {
+            Ok(layout) => (layout, None),
+            Err(error) => (Layout::default(), Some(error.to_string())),
+        };
+        let rail_toggle = button(root, handler, "");
+        let symbol = msg!(class(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", ns("sidebar.left") => Id, ns("Session list") => Id; Id);
+        if symbol.is_null() {
+            self::title(rail_toggle, "Sessions");
+        } else {
+            msg!(rail_toggle, c"setImage:", symbol => Id);
+        }
+        let rail_resize = msg!(class(c"NSSlider"), c"sliderWithValue:minValue:maxValue:target:action:", f64::from(layout.width(1440.0)) => f64, f64::from(preferences::LIST_MIN_WIDTH) => f64, f64::from(preferences::LIST_MAX_WIDTH) => f64, handler => Id, sel(c"performAction:") => Sel; Id);
+        msg!(rail_resize, c"setNumberOfTickMarks:", 17isize => isize);
+        msg!(rail_resize, c"setAllowsTickMarkValuesOnly:", (true as Bool) => Bool);
+        name(rail_resize, "Resize Session list");
+        add(root, rail_resize);
+        let banner_plane = backdrop(root);
+        let banner_text = label(root, "", true, false);
+        let banner_retry = button(root, handler, "Retry");
+        let banner_settings = button(root, handler, "Open Settings");
+        let suggestions = Flow::new(root, box_class, "Suggestions");
+        let suggestion_status = label(root, "", false, false);
+        let palette_panel = backdrop(root);
+        let palette_query = input(
+            root,
+            "Search commands and Sessions",
+            "Search commands and Sessions",
+        );
+        msg!(palette_query, c"setDelegate:", handler => Id);
+        let palette_list = Flow::new(root, box_class, "Commands and Sessions");
+        let palette_hint = label(
+            root,
+            "Searches the most recent Sessions only; use the rail search for older ones. Arrow keys move, Enter selects, Escape closes.",
+            true,
+            false,
+        );
 
         actions.extend([
             (new_chat, Action::Dispatch(Intent::NewChat)),
             (search, Action::Search),
+            (clear_find, Action::ClearFind),
+            (close_find, Action::CloseFind),
             (refresh, Action::Dispatch(Intent::Refresh)),
             (pane_picker, Action::Pane),
             (mode, Action::Mode),
@@ -722,7 +852,15 @@ impl Native {
             (disconnect, Action::Dispatch(Intent::Disconnect)),
             (compose, Action::Compose),
             (directory, Action::Directory),
+            (autonomy, Action::StageAutonomy),
             (choose_folder, Action::ChooseFolder),
+            (rail_toggle, Action::ToggleRail),
+            (rail_resize, Action::ResizeRail),
+            (banner_retry, Action::Dispatch(Intent::RetryConnection)),
+            (
+                banner_settings,
+                Action::Dispatch(Intent::Show(Page::Settings)),
+            ),
         ]);
 
         Self {
@@ -746,6 +884,15 @@ impl Native {
             refresh,
             pin,
             pane_picker,
+            find,
+            find_count,
+            clear_find,
+            close_find,
+            find_open: false,
+            prior_find: None,
+            session_filter: 0,
+            rail_filter: view::RailFilter::All,
+            pin_mode: false,
             mode,
             endpoint,
             settings_hint,
@@ -756,6 +903,7 @@ impl Native {
             compose,
             directory,
             choose_folder,
+            autonomy,
             directory_paths: Vec::new(),
             unavailable_directory: false,
             actions,
@@ -770,7 +918,7 @@ impl Native {
             sent_requests: Vec::new(),
             form: Vec::new(),
             transcript_rows: Vec::new(),
-            local_notice: None,
+            local_notice: layout_notice,
             prior_rail: None,
             prior_panel: None,
             prior_size: None,
@@ -778,6 +926,29 @@ impl Native {
             announced: String::new(),
             prior_revision: None,
             prior_page: None,
+            command_palette: palette::PaletteState::default(),
+            palette_panel,
+            palette_query,
+            palette_list,
+            palette_hint,
+            palette_opener: NIL,
+            shortcuts: ShortcutEditor::load(layout_path.with_file_name("settings.json")),
+            presentation: settings::load_presentation(&layout_path.with_file_name("settings.json")),
+            system_tab: None,
+            file_search: view::FileSearchRequest::default(),
+            completion: slash::Completion::default(),
+            suggestions,
+            suggestion_status,
+            composer_caret: 0,
+            requested_composer: None,
+            layout,
+            layout_path,
+            rail_toggle,
+            rail_resize,
+            banner_plane,
+            banner_text,
+            banner_retry,
+            banner_settings,
         }
     }
 
@@ -802,7 +973,10 @@ impl Native {
             self.sent_requests.clear();
             self.selected_request = None;
             self.prior_revision = revision;
+            self.draft.model = None;
+            self.draft.autonomy = None;
             self.requested_models = None;
+            self.requested_composer = None;
             self.model_editor = ModelEditor::default();
             self.opening_session = None;
         }
@@ -877,27 +1051,7 @@ impl Native {
                 return;
             }
             Action::Dispatch(intent) => {
-                if matches!(intent, Intent::SelectSession { .. } | Intent::NewChat) {
-                    self.pane = Pane::Transcript;
-                    self.selected_request = None;
-                }
-                if matches!(intent, Intent::Refresh)
-                    && matches!(self.state.chat.requests, Read::Ready(_))
-                {
-                    self.sent_requests.clear();
-                    self.prior_panel = None;
-                }
-                let opening = match &intent {
-                    Intent::SelectSession {
-                        revision,
-                        session_id,
-                    } => Some((*revision, session_id.clone())),
-                    _ => None,
-                };
-                let new_chat = intent == Intent::NewChat;
-                if self.write_intent(intent) && (opening.is_some() || new_chat) {
-                    self.opening_session = opening;
-                }
+                self.dispatch(intent);
                 if object == self.refresh && self.pane == Pane::Models {
                     self.request_models(true);
                 }
@@ -943,15 +1097,100 @@ impl Native {
             }
             Action::Search => {
                 if revision.is_some() {
-                    let search = field_value(self.search);
-                    let search = search.trim();
-                    if search.len() <= 256 {
-                        self.write_intent(Intent::FindSessions(search.to_owned()));
-                    } else {
-                        self.local_notice =
-                            Some("Session search is limited to 256 UTF-8 bytes.".into());
+                    match view::search_term(&field_value(self.search)) {
+                        Ok(search) => {
+                            self.write_intent(Intent::FindSessions(search));
+                        }
+                        Err(error) => self.local_notice = Some(error.into()),
                     }
                 }
+            }
+            Action::SessionFilter => self.session_filter = choice_index(object).unwrap_or(0).min(3),
+            Action::RailFilter => {
+                self.rail_filter = view::RailFilter::ALL[choice_index(object).unwrap_or(0).min(3)]
+            }
+            Action::TogglePinMode => self.pin_mode = !self.pin_mode,
+            Action::OverviewPin(revision, session_id, pinned) => {
+                if view::visible(&self.state.sessions, self.state.connection.revision())
+                    .is_some_and(|page| {
+                        self.state.connection.revision() == Some(revision)
+                            && page
+                                .items
+                                .iter()
+                                .any(|row| row.id == session_id && row.pinned != pinned)
+                    })
+                {
+                    self.write_intent(Intent::Pin {
+                        revision,
+                        session_id,
+                        pinned,
+                    });
+                }
+            }
+            Action::FindTranscript => {
+                self.open_find();
+                return;
+            }
+            Action::PaletteChoose(index) => {
+                self.command_palette.active = index;
+                self.choose_palette();
+                return;
+            }
+            Action::Suggest(index) => {
+                self.completion.active = index;
+                self.accept_suggestion();
+                return;
+            }
+            Action::ToggleRail => self.toggle_rail(),
+            Action::ShortcutCommand => {
+                if let Some((id, _)) = choice_index(object)
+                    .and_then(|index| ShortcutEditor::options().get(index).cloned())
+                {
+                    self.shortcuts.select(id);
+                }
+            }
+            Action::ChooseShortcut(id) => {
+                self.shortcuts.select(id);
+            }
+            Action::RecordShortcut => {
+                if self.shortcuts.recording() {
+                    self.shortcuts.stop_recording();
+                } else {
+                    self.shortcuts.start_recording();
+                }
+            }
+            Action::UnbindShortcut => {
+                self.shortcuts.unbind();
+                self.shortcut_notice();
+            }
+            Action::DefaultShortcut => {
+                self.shortcuts.use_default();
+                self.shortcut_notice();
+            }
+            Action::ResetShortcuts => {
+                self.shortcuts.reset_all();
+                self.shortcut_notice();
+            }
+            Action::ResizeRail => {
+                let width =
+                    preferences::clamp_list_width(msg!(self.rail_resize, c"doubleValue"; f64));
+                self.layout.list_width = Some(width);
+                if let Err(error) = Layout::save_width(&self.layout_path, width) {
+                    self.local_notice = Some(error.to_string());
+                }
+                self.prior_rail = None;
+            }
+            Action::ClearFind | Action::CloseFind => {
+                set_value(self.find, "");
+                self.find_open = object != self.close_find;
+                self.render();
+                let focus = if self.find_open {
+                    self.find
+                } else {
+                    self.pane_picker
+                };
+                msg!(self.window, c"makeFirstResponder:", focus => Id; Bool);
+                return;
             }
             Action::Pane => {
                 self.pane = match choice_index(self.pane_picker) {
@@ -1074,6 +1313,34 @@ impl Native {
                     .and_then(|i| options.get(i))
                     .cloned();
             }
+            Action::StageAutonomy if !self.draft.locked() => {
+                self.draft.autonomy = match choice_index(self.autonomy) {
+                    Some(1) => Some(ui::Autonomy::Manual),
+                    Some(2) => Some(ui::Autonomy::Auto),
+                    Some(3) => Some(ui::Autonomy::Yolo),
+                    _ => None,
+                };
+            }
+            Action::StageAutonomy => {}
+            Action::StageModel(revision, source, choice) => {
+                if !self.draft.locked()
+                    && self.state.connection.revision() == Some(revision)
+                    && self.state.chat.session.is_none()
+                    && source == self.model_source()
+                    && view::visible(&self.state.models, Some(revision)).is_some_and(|catalog| {
+                        catalog.source == source && view::listed_choice(catalog, &choice)
+                    })
+                {
+                    self.draft.model = Some((revision, self.draft.directory.clone(), choice));
+                    self.prior_panel = None;
+                }
+            }
+            Action::DefaultModel => {
+                if !self.draft.locked() {
+                    self.draft.model = None;
+                    self.prior_panel = None;
+                }
+            }
             Action::SwitchModel(revision, session_id, choice) => {
                 if let Some(intent) = view::switch_model(&self.state, revision, &session_id, choice)
                 {
@@ -1093,6 +1360,620 @@ impl Native {
             .unwrap_or(Action::Directory)
         {
             msg!(self.window, c"makeFirstResponder:", self.pane_picker => Id; Bool);
+        }
+    }
+
+    fn dispatch(&mut self, intent: Intent) {
+        if !matches!(
+            intent,
+            Intent::ReadSystem { .. } | Intent::ManageSystem { .. }
+        ) {
+            self.system_tab = None;
+        }
+        if matches!(intent, Intent::SelectSession { .. } | Intent::NewChat) {
+            self.pane = Pane::Transcript;
+            self.selected_request = None;
+        }
+        if matches!(intent, Intent::Refresh) && matches!(self.state.chat.requests, Read::Ready(_)) {
+            self.sent_requests.clear();
+            self.prior_panel = None;
+        }
+        let opening = match &intent {
+            Intent::SelectSession {
+                revision,
+                session_id,
+            } => Some((*revision, session_id.clone())),
+            _ => None,
+        };
+        let new_chat = intent == Intent::NewChat;
+        if self.write_intent(intent) && (opening.is_some() || new_chat) {
+            self.opening_session = opening;
+        }
+    }
+
+    fn open_find(&mut self) {
+        if self.state.page == Page::Chat && self.state.chat.session.is_some() {
+            self.pane = Pane::Transcript;
+            self.find_open = true;
+            self.render();
+            msg!(self.window, c"makeFirstResponder:", self.find => Id; Bool);
+        }
+    }
+
+    fn toggle_rail(&mut self) {
+        let collapsed = !self.layout.list_collapsed;
+        self.layout.list_collapsed = collapsed;
+        if let Err(error) = Layout::save_collapsed(&self.layout_path, collapsed) {
+            self.local_notice = Some(error.to_string());
+        }
+        self.prior_rail = None;
+    }
+
+    fn change_presentation(&mut self, change: PresentationChange) {
+        let (next, notice) = settings::save_presentation(
+            &self.layout_path.with_file_name("settings.json"),
+            self.presentation,
+            change,
+        );
+        self.presentation = next;
+        if let Some(notice) = notice {
+            self.local_notice = Some(notice.into());
+        }
+        self.apply_theme();
+    }
+
+    fn apply_theme(&self) {
+        let appearance = if self.presentation.theme == "system" {
+            NIL
+        } else {
+            let name = match presentation::resolve_theme(self.presentation.theme, false).0 {
+                presentation::Appearance::Light => unsafe { NSAppearanceNameAqua },
+                presentation::Appearance::Dark => unsafe { NSAppearanceNameDarkAqua },
+            };
+            msg!(class(c"NSAppearance"), c"appearanceNamed:", name => Id; Id)
+        };
+        msg!(self.window, c"setAppearance:", appearance => Id);
+    }
+
+    fn stash(&mut self) {
+        let file = self.layout_path.with_file_name("settings.json");
+        self.draft
+            .edit(rust_string(msg!(self.composer, c"string"; Id)));
+        if self.draft.locked() {
+            return;
+        }
+        let directory = self
+            .state
+            .chat
+            .session
+            .as_ref()
+            .and_then(|session| session.directory.clone());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let entries = settings::load_stashes(&file);
+        let (next, restored) = stash::toggle(
+            &entries,
+            self.draft.text(),
+            self.draft.picks(),
+            directory,
+            uuid("stash_"),
+            now,
+        );
+        if next == entries {
+            self.local_notice = Some(stash::EMPTY.into());
+            return;
+        }
+        if settings::save_stashes(&file, &next).is_err() {
+            self.local_notice = Some(
+                if restored.is_some() {
+                    stash::NOT_RESTORED
+                } else {
+                    stash::NOT_SAVED
+                }
+                .into(),
+            );
+            return;
+        }
+        match restored {
+            Some(entry) => self.draft.restore(entry.text, entry.picks),
+            None => self.draft.clear(),
+        }
+        msg!(self.composer, c"setString:", ns(self.draft.text()) => Id);
+    }
+
+    fn open_system(&mut self, tab: management::Tab) {
+        let Some(revision) = self.state.connection.revision() else {
+            self.local_notice = Some("Connect to a backend first.".into());
+            return;
+        };
+        let source = match &self.state.chat.session {
+            Some(session) => ui::ModelSource::Session(session.id.clone()),
+            None => ui::ModelSource::Directory(None),
+        };
+        self.system_tab = Some(tab);
+        self.write_intent(Intent::ReadSystem { revision, source });
+    }
+
+    fn apply_effect(&mut self, effect: palette::Effect) {
+        match effect {
+            palette::Effect::Intent(intent) => self.dispatch(*intent),
+            palette::Effect::Palette => self.toggle_palette(),
+            palette::Effect::Find(query) => {
+                if !query.is_empty() {
+                    set_value(self.find, &query);
+                }
+                self.open_find();
+            }
+            palette::Effect::ToggleThinking => {
+                self.change_presentation(PresentationChange::Thinking(!self.presentation.thinking))
+            }
+            palette::Effect::ToggleAnimations => self.change_presentation(
+                PresentationChange::Animations(!self.presentation.animations),
+            ),
+            palette::Effect::Theme(theme) => {
+                self.change_presentation(PresentationChange::Theme(theme))
+            }
+            palette::Effect::Appearance => self.dispatch(Intent::Show(Page::Settings)),
+            palette::Effect::Note(text) => self.local_notice = Some(text),
+            palette::Effect::Panel(tab) => self.open_system(tab),
+            palette::Effect::Processes => self.dispatch(Intent::Show(Page::Team)),
+            palette::Effect::Stash => self.stash(),
+            palette::Effect::SessionTool(_) => {
+                self.local_notice =
+                    Some("This tool is not available in the native Desktop window.".into())
+            }
+            palette::Effect::Models => {
+                if self.state.page == Page::Chat {
+                    self.pane = Pane::Models;
+                }
+            }
+            palette::Effect::ToggleRail => self.toggle_rail(),
+            palette::Effect::ManageSession(change) => {
+                self.manage_session(change);
+            }
+            palette::Effect::Quit => msg!(self.app, c"stop:", NIL => Id),
+        }
+    }
+
+    fn manage_session(&mut self, change: ui::SessionManage) -> bool {
+        self.refresh_snapshot();
+        let intent = match view::manage_session(&self.state, change.clone()) {
+            Ok(intent) => intent,
+            Err(notice) => {
+                if let Some(notice) = notice {
+                    self.local_notice = Some(notice.into());
+                }
+                return false;
+            }
+        };
+        let alert = msg!(class(c"NSAlert"), c"new"; Id);
+        msg!(alert, c"setMessageText:", ns("Confirm") => Id);
+        msg!(alert, c"setInformativeText:", ns(&change.prompt()) => Id);
+        msg!(alert, c"addButtonWithTitle:", ns("Cancel") => Id; Id);
+        msg!(alert, c"addButtonWithTitle:", ns("Confirm") => Id; Id);
+        let accepted = msg!(alert, c"runModal"; isize) == 1001;
+        msg!(alert, c"release");
+        self.refresh_snapshot();
+        accepted
+            && view::manage_session(&self.state, change).as_ref() == Ok(&intent)
+            && self.write_intent(intent)
+    }
+
+    fn shortcut_notice(&mut self) {
+        if let Some(notice) = self.shortcuts.notice() {
+            self.local_notice = Some(notice.into());
+        }
+    }
+
+    fn shortcut(&mut self, event: Id) -> bool {
+        if msg!(event, c"type"; usize) != 10 {
+            return false;
+        }
+        let characters = rust_string(msg!(event, c"charactersIgnoringModifiers"; Id));
+        let flags = msg!(event, c"modifierFlags"; usize);
+        let repeat = msg!(event, c"isARepeat"; Bool) != (false as Bool);
+        let responder = msg!(self.window, c"firstResponder"; Id);
+        let editable = !responder.is_null()
+            && msg!(responder, c"isKindOfClass:", class(c"NSText") => Id; Bool) != (false as Bool);
+        let composing = editable && msg!(responder, c"hasMarkedText"; Bool) != (false as Bool);
+        let modal = !msg!(self.app, c"modalWindow"; Id).is_null()
+            || !msg!(self.window, c"attachedSheet"; Id).is_null();
+        let input = keyboard::event_input(&characters, flags, repeat, composing);
+        let focus = keyboard::Focus {
+            editable,
+            modal,
+            palette: self.command_palette.is_open(),
+        };
+        if self.shortcuts.recording() && self.state.page == Page::Settings {
+            let handled = self.shortcuts.capture(&input, true);
+            self.shortcut_notice();
+            self.render();
+            return handled;
+        }
+        let state = self.state.clone();
+        let scope = commands::Scope::of(&state);
+        let Some(effect) = keyboard::desktop_shortcut(&input, focus, self.shortcuts.overrides())
+            .and_then(|action| palette::shortcut_effect(action, &scope))
+        else {
+            return false;
+        };
+        self.refresh_snapshot();
+        self.apply_effect(effect);
+        self.render();
+        true
+    }
+
+    fn palette_owner(&self) -> Option<palette::Owner> {
+        (self.state.page == Page::Chat).then(|| palette::Owner {
+            session_id: self
+                .state
+                .chat
+                .session
+                .as_ref()
+                .filter(|_| self.state.connection.revision().is_some())
+                .map(|row| row.id.clone()),
+            ..palette::Owner::default()
+        })
+    }
+
+    fn palette_actions(&self) -> Vec<palette::Action> {
+        let owner = self.palette_owner();
+        let revision = self.state.connection.revision();
+        let rows = view::visible(&self.state.sessions, revision)
+            .map(|page| page.items.as_slice())
+            .unwrap_or_default();
+        let new_shortcut = keyboard::bindings(self.shortcuts.overrides())
+            .iter()
+            .filter(|entry| entry.action == "new")
+            .map(|entry| keyboard::shortcut_label(&entry.binding, true))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let context = palette::Context {
+            page: self.state.page,
+            selected_session: self
+                .state
+                .chat
+                .session
+                .as_ref()
+                .filter(|_| revision.is_some())
+                .map(|row| row.id.as_str()),
+            sessions: rows,
+            owner: owner.as_ref(),
+            theme: self.presentation.theme,
+            animations: self.presentation.animations,
+            rail_collapsed: self.layout.list_collapsed,
+            new_shortcut: (!new_shortcut.is_empty()).then_some(new_shortcut),
+        };
+        palette::native_actions(
+            palette::actions(&context),
+            &commands::Scope::of(&self.state),
+        )
+    }
+
+    fn palette_count(&self) -> usize {
+        let list = self.palette_actions();
+        palette::sections(&list, &self.command_palette.query)
+            .iter()
+            .map(|(_, items)| items.len())
+            .sum()
+    }
+
+    fn toggle_palette(&mut self) {
+        if self.command_palette.is_open() {
+            self.command_palette.close();
+            self.restore_palette_focus();
+            return;
+        }
+        let mut opener = msg!(self.window, c"firstResponder"; Id);
+        if !opener.is_null()
+            && msg!(opener, c"isKindOfClass:", class(c"NSText") => Id; Bool) != (false as Bool)
+            && msg!(opener, c"isFieldEditor"; Bool) != (false as Bool)
+        {
+            opener = msg!(opener, c"delegate"; Id);
+        }
+        self.palette_opener = opener;
+        self.command_palette.open();
+        set_value(self.palette_query, "");
+        self.render();
+        msg!(self.window, c"makeFirstResponder:", self.palette_query => Id; Bool);
+    }
+
+    fn restore_palette_focus(&mut self) {
+        self.render();
+        let opener = std::mem::replace(&mut self.palette_opener, NIL);
+        if !opener.is_null() {
+            msg!(self.window, c"makeFirstResponder:", opener => Id; Bool);
+        }
+    }
+
+    fn choose_palette(&mut self) {
+        self.refresh_snapshot();
+        let list = self.palette_actions();
+        let flat: Vec<&palette::Action> = palette::sections(&list, &self.command_palette.query)
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .collect();
+        let owner = self.palette_owner().and_then(|owner| owner.session_id);
+        let Some(run) = self.command_palette.choose(&flat, owner.as_deref()) else {
+            self.render();
+            return;
+        };
+        self.restore_palette_focus();
+        let state = self.state.clone();
+        if let Some(effect) = palette::effect(&run, &commands::Scope::of(&state)) {
+            self.apply_effect(effect);
+        }
+        self.render();
+    }
+
+    fn palette_key(&mut self, key: &str) {
+        if key == "Enter" {
+            self.choose_palette();
+            return;
+        }
+        let count = self.palette_count();
+        self.command_palette.key(key, count);
+        if self.command_palette.is_open() {
+            self.render();
+        } else {
+            self.restore_palette_focus();
+        }
+    }
+
+    fn draw_palette(&mut self, focus: u32) {
+        self.palette_list.replace(&mut self.actions);
+        let list = self.palette_actions();
+        let sections = palette::sections(&list, &self.command_palette.query);
+        let count: usize = sections.iter().map(|(_, items)| items.len()).sum();
+        if self.command_palette.active >= count {
+            self.command_palette.active = 0;
+        }
+        if count == 0 {
+            self.palette_list
+                .text("No matching commands or Sessions.", false);
+        }
+        let mut index = 0;
+        for (group, items) in &sections {
+            self.palette_list.text(group.label(), true);
+            for action in items {
+                let label = view::safe_text(&action.label);
+                let control = button(self.palette_list.document, self.handler, &label);
+                let mut accessible = label;
+                for extra in [&action.detail, &action.shortcut].into_iter().flatten() {
+                    accessible.push_str(", ");
+                    accessible.push_str(&view::safe_text(extra));
+                }
+                if index == self.command_palette.active {
+                    msg!(control, c"setBezelColor:", color(focus) => Id);
+                    accessible.push_str(", selected");
+                }
+                name(control, &accessible);
+                self.palette_list.control(control, 28.0);
+                self.palette_list
+                    .action(control, Action::PaletteChoose(index), &mut self.actions);
+                if let Some(detail) = &action.detail {
+                    self.palette_list.text(&view::safe_text(detail), false);
+                }
+                index += 1;
+            }
+        }
+    }
+
+    fn completion_items(&self) -> (Option<slash::Trigger>, Vec<slash::Suggestion>) {
+        if self.state.page != Page::Chat || self.draft.locked() {
+            return (None, Vec::new());
+        }
+        let text = self.draft.text();
+        let Some(trigger) =
+            slash::composer_trigger(text, slash::byte_offset(text, self.composer_caret))
+        else {
+            return (None, Vec::new());
+        };
+        if trigger.kind == slash::TriggerKind::Mention {
+            let (items, _) = view::mention_items(
+                &self.state,
+                &self.model_source(),
+                &self.mention_directory(),
+                &trigger.query,
+            );
+            return (Some(trigger), items);
+        }
+        let catalog = view::visible(&self.state.composer, self.state.connection.revision());
+        let items = slash::composer_suggestions(
+            &trigger,
+            catalog.map_or(&[][..], |catalog| &catalog.commands),
+            catalog.map_or(&[][..], |catalog| &catalog.skills),
+        );
+        (Some(trigger), items)
+    }
+
+    fn mention_directory(&self) -> String {
+        self.state
+            .chat
+            .session
+            .as_ref()
+            .map_or_else(
+                || self.draft.directory.clone(),
+                |session| session.directory.clone(),
+            )
+            .unwrap_or_default()
+    }
+
+    fn request_composer(&mut self) {
+        let Some(revision) = self.state.connection.revision() else {
+            return;
+        };
+        let source = self.model_source();
+        if self
+            .requested_composer
+            .as_ref()
+            .is_some_and(|(prior, previous)| *prior == revision && *previous == source)
+        {
+            return;
+        }
+        if self.write_intent(Intent::ReadComposer {
+            revision,
+            source: source.clone(),
+        }) {
+            self.requested_composer = Some((revision, source));
+        }
+    }
+
+    fn sync_caret(&mut self) {
+        let range = msg!(self.composer, c"selectedRange"; Range);
+        self.composer_caret = range.location;
+    }
+
+    fn accept_suggestion(&mut self) {
+        let (trigger, items) = self.completion_items();
+        let (Some(trigger), Some(item)) = (trigger, items.get(self.completion.active)) else {
+            return;
+        };
+        let text = self.draft.text().to_owned();
+        let caret = slash::byte_offset(&text, self.composer_caret);
+        let (next, at) = slash::insert_completion(&text, trigger.start, caret, &item.insert);
+        if !item.keep_open {
+            self.completion.chosen(Some(&trigger));
+        }
+        self.draft.edit(next.clone());
+        if let Some(pick) = &item.pick {
+            self.draft.pick(pick.clone());
+        }
+        msg!(self.composer, c"setString:", ns(&next) => Id);
+        self.composer_caret = slash::utf16_offset(&next, at);
+        msg!(self.composer, c"setSelectedRange:", Range { location: self.composer_caret, length: 0 } => Range);
+        self.render();
+        msg!(self.window, c"makeFirstResponder:", self.composer => Id; Bool);
+    }
+
+    fn completion_key(&mut self, key: &str) -> bool {
+        let (trigger, items) = self.completion_items();
+        match self
+            .completion
+            .key(key, trigger.as_ref(), items.len(), false)
+        {
+            slash::Keyed::Pass => false,
+            slash::Keyed::Handled => {
+                self.render();
+                true
+            }
+            slash::Keyed::Choose(index) => {
+                self.completion.active = index;
+                self.accept_suggestion();
+                true
+            }
+        }
+    }
+
+    fn layout_overlays(&mut self, size: Size, track: f64, track_width: f64, colors: &Palette) {
+        let width = size.width.max(1000.0);
+        let height = size.height.max(600.0);
+        let (trigger, items) = self.completion_items();
+        self.completion.update(trigger.as_ref());
+        let open = self.completion.is_open(trigger.as_ref());
+        if open {
+            self.request_composer();
+        }
+        let mention = trigger
+            .as_ref()
+            .filter(|trigger| trigger.kind == slash::TriggerKind::Mention);
+        let mut files_failed = false;
+        if let Some(trigger) = mention.filter(|_| open) {
+            let source = self.model_source();
+            let directory = self.mention_directory();
+            if let Some(intent) =
+                self.file_search
+                    .next(&self.state, &source, &directory, &trigger.query)
+            {
+                self.write_intent(intent);
+            }
+            files_failed = view::mention_items(&self.state, &source, &directory, &trigger.query).1;
+        }
+        let catalog = match &self.state.composer {
+            Read::Failed(_) => slash::CatalogRead::Failed,
+            read => view::visible(read, self.state.connection.revision())
+                .map_or(slash::CatalogRead::Loading, slash::CatalogRead::Ready),
+        };
+        let status = trigger.as_ref().filter(|_| open).and_then(|trigger| {
+            slash::completion_status(trigger, items.len(), catalog, files_failed)
+        });
+        hide(self.suggestions.scroll, !open || items.is_empty());
+        hide(self.suggestion_status, status.is_none());
+        set_value(self.suggestion_status, status.unwrap_or_default());
+        ink(self.suggestion_status, colors.ink);
+        set_frame(
+            self.suggestion_status,
+            rect(track, height - 120.0, track_width.min(480.0), 22.0),
+        );
+        if open && !items.is_empty() {
+            let position = self.suggestions.position();
+            self.suggestions.replace(&mut self.actions);
+            for (index, item) in items.iter().enumerate() {
+                let label = view::safe_text(&item.label);
+                let control = button(self.suggestions.document, self.handler, &label);
+                let mut accessible = label;
+                if let Some(description) = &item.description {
+                    accessible.push_str(", ");
+                    accessible.push_str(&view::safe_text(description));
+                }
+                if index == self.completion.active {
+                    msg!(control, c"setBezelColor:", color(colors.focus) => Id);
+                    accessible.push_str(", selected");
+                }
+                name(control, &accessible);
+                self.suggestions.control(control, 26.0);
+                self.suggestions
+                    .action(control, Action::Suggest(index), &mut self.actions);
+            }
+            let list_height = (items.len() as f64 * 34.0 + 12.0).min(216.0);
+            self.suggestions.layout(
+                rect(
+                    track,
+                    height - 98.0 - list_height,
+                    track_width.min(480.0),
+                    list_height,
+                ),
+                colors.ink,
+                Some(position),
+            );
+        }
+        let palette_open = self.command_palette.is_open();
+        for item in [
+            self.palette_panel,
+            self.palette_query,
+            self.palette_list.scroll,
+            self.palette_hint,
+        ] {
+            hide(item, !palette_open);
+        }
+        if palette_open {
+            let panel_width = 560.0f64.min(width - 80.0);
+            let x = (width - panel_width) / 2.0;
+            let panel_height = (height - 144.0).min(460.0);
+            set_frame(self.palette_panel, rect(x, 72.0, panel_width, panel_height));
+            fill(self.palette_panel, colors.chrome);
+            set_frame(
+                self.palette_query,
+                rect(x + 12.0, 84.0, panel_width - 24.0, 30.0),
+            );
+            set_frame(
+                self.palette_hint,
+                rect(
+                    x + 12.0,
+                    72.0 + panel_height - 44.0,
+                    panel_width - 24.0,
+                    36.0,
+                ),
+            );
+            ink(self.palette_hint, colors.ink);
+            let position = self.palette_list.position();
+            self.draw_palette(colors.focus);
+            self.palette_list.layout(
+                rect(x, 122.0, panel_width, panel_height - 172.0),
+                colors.ink,
+                Some(position),
+            );
         }
     }
 
@@ -1183,6 +2064,51 @@ impl Native {
         }
         self.draft
             .edit(rust_string(msg!(self.composer, c"string"; Id)));
+        if !self.draft.locked()
+            && let Some(change) = self.draft.command()
+        {
+            if self.manage_session(change) {
+                self.draft.await_command(&self.state);
+            }
+            return;
+        }
+        if let Some(effect) =
+            commands::composer(self.draft.text(), self.draft.locked(), &self.state)
+        {
+            if !matches!(&effect, palette::Effect::Note(_)) {
+                self.draft.clear();
+                msg!(self.composer, c"setString:", ns(self.draft.text()) => Id);
+            }
+            self.apply_effect(effect);
+            self.render();
+            return;
+        }
+        if self.state.chat.session.is_none()
+            && !self.draft.locked()
+            && let Some(mode) = self.draft.autonomy
+        {
+            let revision = self.state.connection.revision();
+            let alert = msg!(class(c"NSAlert"), c"new"; Id);
+            msg!(alert, c"setMessageText:", ns(&format!("Set permissions, guardrails and answers to {} before sending?",mode.label())) => Id);
+            let accept = if mode == ui::Autonomy::Yolo {
+                msg!(alert, c"setInformativeText:", ns("YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?") => Id);
+                "Accept risk & enable YOLO"
+            } else {
+                "Confirm"
+            };
+            msg!(alert, c"addButtonWithTitle:", ns("Cancel") => Id; Id);
+            msg!(alert, c"addButtonWithTitle:", ns(accept) => Id; Id);
+            let accepted = msg!(alert,c"runModal";isize) == 1001;
+            msg!(alert, c"release");
+            self.refresh_snapshot();
+            if !accepted
+                || revision.is_none()
+                || self.state.connection.revision() != revision
+                || self.state.chat.session.is_some()
+            {
+                return;
+            }
+        }
         if let Some(intent) = self.draft.send(&self.state, || ui::DraftIds {
             session_id: uuid("ses_"),
             message_id: uuid("msg_"),
@@ -1224,8 +2150,49 @@ impl Native {
                 },
                 None => Panel::Text(view::unavailable(read, noun)),
             };
+        if let Some(tab) = self.system_tab {
+            return match view::visible(&state.system, revision) {
+                Some(system) => {
+                    let session = state.chat.session.as_ref().map(|row| row.id.as_str());
+                    let body = management::body(system, tab, session, state.system_busy);
+                    let mut rows: Vec<ui::DisplayRow> = body
+                        .notices
+                        .into_iter()
+                        .chain(body.note.map(str::to_owned))
+                        .map(|text| ui::DisplayRow {
+                            title: tab.label().into(),
+                            details: ui::DisplayValue::Text(text),
+                            session_id: None,
+                        })
+                        .collect();
+                    rows.extend(body.rows);
+                    Panel::Rows {
+                        revision: revision.unwrap_or_default(),
+                        rows,
+                        empty: management::READING,
+                    }
+                }
+                None => Panel::Text(view::unavailable(&state.system, management::TITLE)),
+            };
+        }
+        if state.page == Page::Sessions {
+            return match view::visible(&state.sessions, revision) {
+                Some(page) => Panel::Sessions(
+                    revision.unwrap_or_default(),
+                    page.clone(),
+                    self.session_filter,
+                    self.pin_mode,
+                ),
+                None => Panel::Text(view::unavailable(&state.sessions, "Sessions")),
+            };
+        }
         if state.page == Page::Settings {
-            return Panel::Text(String::new());
+            return Panel::Shortcuts(
+                self.shortcuts.action(),
+                self.shortcuts.overrides().clone(),
+                self.shortcuts.error().map(str::to_owned),
+                self.shortcuts.recording(),
+            );
         }
         if state.page != Page::Chat {
             return rows(
@@ -1302,52 +2269,95 @@ impl Native {
 
     fn draw_rail(&mut self) {
         let revision = self.state.connection.revision();
-        let Some(results) = view::visible(&self.state.sessions, revision) else {
-            self.rail
-                .text(&view::unavailable(&self.state.sessions, "Sessions"), false);
-            return;
+        let results = match view::rail_status(&self.state.sessions, revision) {
+            Ok(results) => results,
+            Err(status) => {
+                self.rail.text(status, false);
+                return;
+            }
         };
-        if results.items.is_empty() {
-            self.rail.text("No Sessions found.", false);
+        let searched = !field_value(self.search).trim().is_empty();
+        let rail = view::rail(&results.items, searched, self.rail_filter);
+        let filters = view::filter_buttons(&rail, self.rail_filter);
+        let picker = popup(
+            self.rail.document,
+            self.handler,
+            "Filter Sessions by status",
+            &filters
+                .iter()
+                .map(|filter| filter.label.as_str())
+                .collect::<Vec<_>>(),
+        );
+        select(
+            picker,
+            filters
+                .iter()
+                .position(|filter| filter.pressed)
+                .unwrap_or_default(),
+        );
+        self.rail.control(picker, 28.0);
+        self.rail
+            .action(picker, Action::RailFilter, &mut self.actions);
+        if let Some(empty) = rail.empty {
+            self.rail.text(empty, false);
         }
         let revision = revision.unwrap_or_default();
-        for row in &results.items {
-            let selected = self
-                .state
-                .chat
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == row.id);
-            let label = view::safe_text(&row.title);
-            let control = button(self.rail.document, self.handler, &label);
-            let mut description = label;
-            for (enabled, status) in [
-                (selected, "selected"),
-                (row.waiting, "waiting for an answer"),
-                (row.running, "running"),
-                (row.pinned, "pinned"),
-            ] {
-                if enabled {
-                    description.push_str(", ");
-                    description.push_str(status);
+        for section in &rail.sections {
+            self.rail.text(section.key.label(), true);
+            for entry in &section.entries {
+                let row = entry.row;
+                let selected = self
+                    .state
+                    .chat
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == row.id);
+                let control = button(
+                    self.rail.document,
+                    self.handler,
+                    &view::safe_text(&row.title),
+                );
+                let mut description = view::safe_text(&entry.label);
+                for (enabled, status) in [(selected, "selected"), (row.pinned, "pinned")] {
+                    if enabled {
+                        description.push_str(", ");
+                        description.push_str(status);
+                    }
                 }
-            }
-            name(control, &description);
-            self.rail.control(control, 28.0);
-            self.rail.action(
-                control,
-                Action::Dispatch(Intent::SelectSession {
-                    revision,
-                    session_id: row.id.clone(),
-                }),
-                &mut self.actions,
-            );
-            if let Some(directory) = &row.directory {
-                self.rail.text(&view::safe_text(directory), false);
+                name(control, &description);
+                self.rail.control(control, 28.0);
+                self.rail.action(
+                    control,
+                    Action::Dispatch(Intent::SelectSession {
+                        revision,
+                        session_id: row.id.clone(),
+                    }),
+                    &mut self.actions,
+                );
+                self.rail.text(&view::safe_text(&entry.place), false);
+                let pin = button(
+                    self.rail.document,
+                    self.handler,
+                    if row.pinned { "Unpin" } else { "Pin" },
+                );
+                name(pin, &view::safe_text(&view::pin_label(row)));
+                self.rail.control(pin, 24.0);
+                self.rail.action(
+                    pin,
+                    Action::OverviewPin(revision, row.id.clone(), !row.pinned),
+                    &mut self.actions,
+                );
             }
         }
-        if let Some(cursor) = &results.next {
-            let control = button(self.rail.document, self.handler, "More Sessions");
+        if let Some(archived) = &rail.archived {
+            self.rail.text(archived, false);
+        }
+        if let (Some(cursor), Some((loaded, more))) = (
+            &results.next,
+            view::rail_footer(rail.counts[0].1, results.next.is_some(), false),
+        ) {
+            self.rail.text(&loaded, false);
+            let control = button(self.rail.document, self.handler, more);
             self.rail.control(control, 32.0);
             self.rail.action(
                 control,
@@ -1358,6 +2368,9 @@ impl Native {
                 &mut self.actions,
             );
         }
+        if let Some(note) = &self.state.pin_note {
+            self.rail.text(&note.text, false);
+        }
     }
 
     fn panel_button(&mut self, title: &str, action: Action) -> Id {
@@ -1367,14 +2380,196 @@ impl Native {
         control
     }
 
+    fn draw_shortcuts(&mut self) {
+        self.panel.text("Keyboard shortcuts", true);
+        let options = ShortcutEditor::options();
+        let labels: Vec<&str> = options.iter().map(|(_, label)| label.as_str()).collect();
+        let picker = popup(self.panel.document, self.handler, "Command", &labels);
+        if let Some(index) = options
+            .iter()
+            .position(|(id, _)| *id == self.shortcuts.action())
+        {
+            select(picker, index);
+        }
+        self.panel.control(picker, 32.0);
+        self.panel
+            .action(picker, Action::ShortcutCommand, &mut self.actions);
+        let current = self.shortcuts.current(true);
+        self.panel.text(
+            &format!(
+                "Shortcut: {}",
+                if current.is_empty() {
+                    shortcuts::PLACEHOLDER
+                } else {
+                    current.as_str()
+                }
+            ),
+            false,
+        );
+        let record = if self.shortcuts.recording() {
+            "Stop recording"
+        } else {
+            "Record shortcut"
+        };
+        for (label, action, enabled) in [
+            (record, Action::RecordShortcut, true),
+            (
+                "Unbind",
+                Action::UnbindShortcut,
+                self.shortcuts.can_unbind(),
+            ),
+            (
+                "Use default",
+                Action::DefaultShortcut,
+                self.shortcuts.can_use_default(),
+            ),
+            (
+                "Reset all shortcuts",
+                Action::ResetShortcuts,
+                self.shortcuts.can_reset_all(),
+            ),
+        ] {
+            let control = self.panel_button(label, action);
+            enable(control, enabled);
+        }
+        self.panel.text(&ShortcutEditor::hint(true), false);
+        if let Some(error) = self.shortcuts.error().map(str::to_owned) {
+            self.panel.text(&error, false);
+        }
+        self.panel.text("Assigned shortcuts", true);
+        for row in self.shortcuts.rows(true) {
+            let chords = if row.chords.is_empty() {
+                "Unassigned".to_owned()
+            } else {
+                row.chords.join(", ")
+            };
+            let control = self.panel_button(
+                &format!("{} · {chords}", row.label),
+                Action::ChooseShortcut(row.id),
+            );
+            if row.selected {
+                msg!(control, c"setAccessibilityValue:", ns("Selected") => Id);
+            }
+        }
+    }
+
     fn draw_panel(&mut self, panel: &Panel) {
         match panel {
             Panel::Text(text) => self.panel.text(text, false),
+            Panel::Shortcuts(..) => self.draw_shortcuts(),
             Panel::Transcript(_, messages) => {
+                let mut filtered;
+                let messages = if let Some(query) = &self.prior_find {
+                    filtered = messages.clone();
+                    view::filter_transcript(&mut filtered, query);
+                    set_value(
+                        self.find_count,
+                        &format!("{} matching turns", filtered.len()),
+                    );
+                    &filtered
+                } else {
+                    messages
+                };
                 if messages.is_empty() {
-                    self.panel.text("No messages in this Session.", false);
+                    self.panel.text(
+                        if self.find_open {
+                            "No matching turns."
+                        } else {
+                            "No messages in this Session."
+                        },
+                        false,
+                    );
                 }
                 self.draw_messages(messages);
+            }
+            Panel::Sessions(revision, page, filter, pin_mode) => {
+                let items: Vec<_> = page.items.iter().filter(|row| row.ordinary).collect();
+                let labels = ["All", "Waiting", "Running", "Unknown"];
+                let options = labels.map(|label| {
+                    let count = items
+                        .iter()
+                        .filter(|row| label == "All" || view::session_status(row) == label)
+                        .count();
+                    format!("{label} ({count})")
+                });
+                let picker = popup(
+                    self.panel.document,
+                    self.handler,
+                    "Session status",
+                    &options.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                select(picker, *filter);
+                self.panel.control(picker, 32.0);
+                self.panel
+                    .action(picker, Action::SessionFilter, &mut self.actions);
+                self.panel.text(
+                    &format!(
+                        "{} loaded · {} pinned",
+                        items.len(),
+                        items.iter().filter(|row| row.pinned).count()
+                    ),
+                    false,
+                );
+                self.panel_button(
+                    if *pin_mode {
+                        "Done pinning"
+                    } else {
+                        "Manage pins"
+                    },
+                    Action::TogglePinMode,
+                );
+                self.panel_button("New chat", Action::Dispatch(Intent::NewChat));
+                self.panel_button(
+                    "Open Workspaces",
+                    Action::Dispatch(Intent::Show(Page::Workspaces)),
+                );
+                let visible: Vec<_> = items
+                    .into_iter()
+                    .filter(|row| *filter == 0 || view::session_status(row) == labels[*filter])
+                    .collect();
+                if visible.is_empty() {
+                    self.panel.text("No Sessions found.", false);
+                }
+                for row in visible {
+                    let title = view::safe_text(&row.title);
+                    let action = if *pin_mode {
+                        Action::OverviewPin(*revision, row.id.clone(), !row.pinned)
+                    } else {
+                        Action::Dispatch(Intent::SelectSession {
+                            revision: *revision,
+                            session_id: row.id.clone(),
+                        })
+                    };
+                    let control = self.panel_button(&title, action);
+                    if *pin_mode {
+                        name(
+                            control,
+                            &format!("{} {title}", if row.pinned { "Unpin" } else { "Pin" }),
+                        );
+                    }
+                    let location = row
+                        .directory
+                        .as_deref()
+                        .map(view::safe_text)
+                        .unwrap_or_default();
+                    self.panel.text(
+                        &format!(
+                            "{}{} · {location}",
+                            view::session_status(row),
+                            if row.pinned { " · Pinned" } else { "" }
+                        ),
+                        false,
+                    );
+                }
+                if let Some(cursor) = &page.next {
+                    self.panel_button(
+                        "Load more Sessions",
+                        Action::Dispatch(Intent::MoreSessions {
+                            revision: *revision,
+                            cursor: cursor.clone(),
+                        }),
+                    );
+                }
             }
             Panel::Rows {
                 revision,
@@ -1447,6 +2642,33 @@ impl Native {
         if let Some(default) = &catalog.default {
             self.panel
                 .text(&format!("Backend default: {}", identity(default)), false);
+        }
+        if matches!(catalog.source, ui::ModelSource::Directory(_))
+            && let Some((_, _, choice)) = &self.draft.model
+        {
+            self.panel.text(
+                &format!(
+                    "New chat model: {}{}{}",
+                    identity(&choice.identity),
+                    choice
+                        .profile
+                        .as_deref()
+                        .map_or(String::new(), |value| format!(
+                            " · {}",
+                            view::safe_text(value)
+                        )),
+                    choice
+                        .variant
+                        .as_deref()
+                        .map_or(String::new(), |value| format!(
+                            " · {}",
+                            view::safe_text(value)
+                        ))
+                ),
+                false,
+            );
+            let reset = self.panel_button("Use server default", Action::DefaultModel);
+            enable(reset, !self.draft.locked());
         }
         let search = input(
             self.panel.document,
@@ -1549,22 +2771,23 @@ impl Native {
                 &mut self.actions,
             );
         }
+        let choice = ui::ModelChoice {
+            identity: item.identity.clone(),
+            profile: editor.profile.clone(),
+            variant: editor.variant.clone(),
+        };
         let ui::ModelSource::Session(session) = &catalog.source else {
-            self.panel.text(
-                "New chats use the backend default model. Open a Session to switch it.",
-                false,
+            let button = self.panel_button(
+                "Use for new chat",
+                Action::StageModel(revision, catalog.source.clone(), choice),
             );
+            enable(button, !self.draft.locked() && variants.is_some());
             return;
         };
         if catalog.running {
             self.panel
                 .text("Stop the chat before switching models.", false);
         }
-        let choice = ui::ModelChoice {
-            identity: item.identity.clone(),
-            profile: editor.profile.clone(),
-            variant: editor.variant.clone(),
-        };
         let enabled = view::switch_model(&self.state, revision, session, choice.clone()).is_some();
         let apply = self.panel_button(
             "Switch model",
@@ -1903,9 +3126,30 @@ impl Native {
     fn render(&mut self) {
         self.sync_settings();
         self.sync_directory();
+        if self
+            .draft
+            .model
+            .as_ref()
+            .is_some_and(|(_, source, _)| *source != self.draft.directory)
+        {
+            self.draft.model = None;
+            self.prior_panel = None;
+        }
         self.request_models(false);
         let state = &self.state;
         let page = state.page;
+        if self.find_open
+            && (page != Page::Chat
+                || self.pane != Pane::Transcript
+                || state.chat.session.is_none()
+                || self.opening_session.is_some()
+                || self.prior_panel.as_ref().is_some_and(|(_, _, id, _)| {
+                    id.as_ref() != state.chat.session.as_ref().map(|row| &row.id)
+                }))
+        {
+            self.find_open = false;
+            set_value(self.find, "");
+        }
         let settings = page == Page::Settings;
         let chat = page == Page::Chat;
         let shared = self.settings.mode == Mode::Shared;
@@ -1914,6 +3158,8 @@ impl Native {
         let phase = &state.connection.phase;
         let connected = revision.is_some();
         let status = view::connection_status(&state.connection);
+        let banner = view::connection_banner(&state.connection, state.preferences_error.as_deref());
+        let top = if banner.is_some() { 64.0 } else { 0.0 };
         let error = matches!(phase, ui::ConnectionPhase::Failed(_));
         let pending = matches!(
             phase,
@@ -1926,27 +3172,109 @@ impl Native {
             .as_deref()
             .or(self.draft.notice(state))
             .map(str::to_owned)
+            .or_else(|| state.session_action.note.as_deref().map(view::safe_text))
             .or_else(|| state.notice.as_deref().map(view::safe_text))
             .unwrap_or_default();
         let reference = session.map(|session| session.id.clone());
         let marked = self.prior_page != Some(page);
-        let rail = (revision, state.sessions.clone(), reference.clone());
+        let rail = (
+            revision,
+            state.sessions.clone(),
+            reference.clone(),
+            self.rail_filter,
+            state.pin_note.clone(),
+        );
         let panel = self.panel();
+        let find_query = self.find_open.then(|| field_value(self.find));
+        let find_changed = self.prior_find != find_query;
+        self.prior_find = find_query;
+        if !matches!(panel, Panel::Transcript(..)) {
+            set_value(self.find_count, "");
+        }
         let panel_stamp = (page, self.pane, reference.clone(), panel);
         let palette = Palette::current(self.root);
         let size = geometry(self.root, c"bounds").size;
         let width = size.width.max(1000.0);
         let height = size.height.max(600.0);
-        let rail_width = if width <= 1180.0 { 256.0 } else { 280.0 };
+        let collapsed = self.layout.list_collapsed;
+        let rail_width = if collapsed {
+            0.0
+        } else {
+            f64::from(self.layout.width(width))
+        };
         let left = 80.0 + rail_width;
-        let track_width = (width - left - 48.0).min(1024.0);
-        let track = left + ((width - left) - track_width) / 2.0;
-        let rail_rect = rect(80.0, 90.0, rail_width, height - 90.0);
+        let content = left + 40.0;
+        let track_width = (width - content - 48.0).min(1024.0);
+        let track = content + ((width - content) - track_width) / 2.0;
+        let rail_rect = rect(80.0, 90.0, rail_width, height - 130.0);
+        for item in [
+            self.rail.scroll,
+            self.search,
+            self.new_chat,
+            self.rail_resize,
+        ] {
+            hide(item, collapsed);
+        }
+        msg!(self.rail_resize, c"setDoubleValue:", rail_width => f64);
+        set_frame(
+            self.rail_resize,
+            rect(92.0, height - 34.0, (rail_width - 24.0).max(1.0), 24.0),
+        );
+        set_frame(self.rail_toggle, rect(left + 4.0, 4.0, 32.0, 32.0));
+        name(self.rail_toggle, view::rail_toggle_label(collapsed));
+        msg!(self.rail_toggle, c"setAccessibilityExpanded:", (!collapsed as Bool) => Bool);
+        for item in [
+            self.banner_plane,
+            self.banner_text,
+            self.banner_retry,
+            self.banner_settings,
+        ] {
+            hide(item, banner.is_none());
+        }
+        if let Some(banner) = &banner {
+            let mut message = banner.message.clone();
+            if let Some(own) = banner.own_backend {
+                message.push(' ');
+                message.push_str(own);
+            }
+            set_value(self.banner_text, &message);
+            set_frame(self.banner_plane, rect(track, 80.0, track_width, 56.0));
+            set_frame(
+                self.banner_text,
+                rect(track + 12.0, 84.0, track_width - 270.0, 48.0),
+            );
+            set_frame(
+                self.banner_retry,
+                rect(track + track_width - 246.0, 92.0, 96.0, 32.0),
+            );
+            set_frame(
+                self.banner_settings,
+                rect(track + track_width - 142.0, 92.0, 130.0, 32.0),
+            );
+        }
+        let find_height = if self.find_open { 40.0 } else { 0.0 };
+        for item in [self.find, self.find_count, self.clear_find, self.close_find] {
+            hide(item, !self.find_open);
+        }
+        if self.find_open {
+            let right = track + track_width;
+            set_frame(
+                self.find,
+                rect(track, 80.0 + top, track_width - 300.0, 30.0),
+            );
+            set_frame(
+                self.find_count,
+                rect(right - 294.0, 84.0 + top, 128.0, 22.0),
+            );
+            set_frame(self.clear_find, rect(right - 160.0, 80.0 + top, 62.0, 30.0));
+            set_frame(self.close_find, rect(right - 92.0, 80.0 + top, 92.0, 30.0));
+        }
+        let panel_top = if settings { 176.0 } else { find_height };
         let panel_rect = rect(
             track,
-            80.0,
+            80.0 + top + panel_top,
             track_width,
-            height - if chat { 207.0 } else { 96.0 },
+            height - top - panel_top - if chat { 207.0 } else { 96.0 },
         );
 
         let responder = msg!(self.window, c"firstResponder"; Id);
@@ -2063,7 +3391,6 @@ impl Native {
         );
         hide(self.pin, !chat || session.is_none());
         hide(self.refresh, settings);
-        hide(self.panel.scroll, settings);
         let heading = if chat {
             session.map_or_else(|| "New chat".into(), |row| view::safe_text(&row.title))
         } else {
@@ -2076,6 +3403,8 @@ impl Native {
         ink(self.status, if error { palette.error } else { palette.ink });
         ink(self.notice, palette.ink);
         ink(self.settings_hint, palette.ink);
+        ink(self.banner_text, palette.error);
+        fill(self.banner_plane, palette.chrome);
         fill(self.main_plane, palette.canvas);
         fill(self.rail_plane, palette.chrome);
         fill(self.nav_marker, palette.focus);
@@ -2126,14 +3455,14 @@ impl Native {
                 22.0,
             ),
         );
-        set_frame(self.mode, rect(track, 86.0, 234.0, 32.0));
+        set_frame(self.mode, rect(track, 86.0 + top, 234.0, 32.0));
         set_frame(
             self.endpoint,
-            rect(track, 128.0, track_width.min(540.0), 32.0),
+            rect(track, 128.0 + top, track_width.min(540.0), 32.0),
         );
         set_frame(
             self.settings_hint,
-            rect(track, 165.0, track_width.min(540.0), 40.0),
+            rect(track, 165.0 + top, track_width.min(540.0), 40.0),
         );
         set_value(
             self.settings_hint,
@@ -2145,13 +3474,13 @@ impl Native {
         );
         set_frame(
             self.connect,
-            rect(track, if shared { 211.0 } else { 166.0 }, 160.0, 32.0),
+            rect(track, top + if shared { 211.0 } else { 166.0 }, 160.0, 32.0),
         );
         set_frame(
             self.disconnect,
             rect(
                 track + 170.0,
-                if shared { 211.0 } else { 166.0 },
+                top + if shared { 211.0 } else { 166.0 },
                 122.0,
                 32.0,
             ),
@@ -2161,9 +3490,31 @@ impl Native {
             rect(track, height - 94.0, track_width, 44.0),
         );
         if self.prior_size != Some(size) {
-            set_frame(self.composer, rect(0.0, 0.0, track_width - 2.0, 44.0));
+            let clip = msg!(self.composer_scroll, c"contentView"; Id);
+            let size = geometry(clip, c"bounds").size;
+            msg!(self.composer, c"setMinSize:", Size {width: 0.0, height: size.height} => Size);
+            set_frame(self.composer, rect(0.0, 0.0, size.width, size.height));
+            msg!(self.composer, c"sizeToFit");
         }
-        let placement_width = (track_width - 260.0).min(342.0);
+        hide(
+            self.autonomy,
+            !chat || session.is_some() || self.opening_session.is_some(),
+        );
+        enable(self.autonomy, connected && !self.draft.locked());
+        select(
+            self.autonomy,
+            match self.draft.autonomy {
+                None => 0,
+                Some(ui::Autonomy::Manual) => 1,
+                Some(ui::Autonomy::Auto) => 2,
+                Some(ui::Autonomy::Yolo) => 3,
+            },
+        );
+        let placement_width = (track_width - 438.0).min(342.0);
+        set_frame(
+            self.autonomy,
+            rect(track + placement_width + 136.0, height - 43.0, 176.0, 32.0),
+        );
         set_frame(
             self.directory,
             rect(track, height - 43.0, placement_width, 32.0),
@@ -2186,7 +3537,7 @@ impl Native {
         self.prior_size = Some(size);
         self.prior_colors = Some((palette.ink, palette.canvas));
         let rail_changed = self.prior_rail.as_ref() != Some(&rail);
-        let panel_changed = self.prior_panel.as_ref() != Some(&panel_stamp);
+        let panel_changed = find_changed || self.prior_panel.as_ref() != Some(&panel_stamp);
         if rail_changed || resized {
             let position = self.rail.position();
             if rail_changed {
@@ -2197,7 +3548,7 @@ impl Native {
             self.prior_rail = Some(rail);
         }
         let mut focus = None;
-        if panel_changed || resized {
+        if panel_changed || resized || self.panel.frame != panel_rect {
             let same_pane = self.prior_panel.as_ref().is_some_and(
                 |(prior_page, prior_pane, prior_session, _)| {
                     (*prior_page, *prior_pane, prior_session) == (page, self.pane, &reference)
@@ -2214,7 +3565,9 @@ impl Native {
                 same_pane.then(|| self.panel.position())
             };
             if panel_changed {
-                let extend_transcript = same_pane
+                let extend_transcript = !self.find_open
+                    && !find_changed
+                    && same_pane
                     && self.prior_panel.as_ref().is_some_and(|(_, _, _, old)| {
                         match (old, &panel_stamp.3) {
                             (Panel::Transcript(old_rev, old), Panel::Transcript(new_rev, new)) => {
@@ -2276,6 +3629,7 @@ impl Native {
                 msg!(self.window, c"makeFirstResponder:", focus => Id; Bool);
             }
         }
+        self.layout_overlays(size, track, track_width, &palette);
         let announcement = if notice.is_empty() { status } else { notice };
         if self.announced != announcement {
             announce(self.app, &announcement, error);
@@ -2342,6 +3696,14 @@ extern "C" fn text_changed(_: Id, _: Sel, notification: Id) {
         let sender = msg!(notification, c"object"; Id);
         if sender == native.composer {
             native.draft.edit(rust_string(msg!(sender, c"string"; Id)));
+            native.sync_caret();
+        } else if sender == native.palette_query {
+            native.command_palette.set_query(field_value(sender));
+            native.render();
+            return;
+        } else if sender == native.find {
+            native.render();
+            return;
         } else if sender == native.endpoint {
             native.settings.endpoint = field_value(sender);
             native.settings.changed = true;
@@ -2353,6 +3715,41 @@ extern "C" fn text_changed(_: Id, _: Sel, notification: Id) {
     });
 }
 
+fn command_key(command: Sel) -> Option<&'static str> {
+    [
+        (c"moveUp:", "ArrowUp"),
+        (c"moveDown:", "ArrowDown"),
+        (c"insertNewline:", "Enter"),
+        (c"insertTab:", "Tab"),
+        (c"cancelOperation:", "Escape"),
+        (c"moveToBeginningOfDocument:", "Home"),
+        (c"moveToEndOfDocument:", "End"),
+    ]
+    .into_iter()
+    .find(|(selector, _)| sel(selector) == command)
+    .map(|(_, key)| key)
+}
+
+extern "C" fn field_command(_: Id, _: Sel, control: Id, editor: Id, command: Sel) -> Bool {
+    with_native(false, |native| {
+        if control == native.palette_query
+            && msg!(editor, c"hasMarkedText"; Bool) == (false as Bool)
+            && let Some(key) = command_key(command)
+        {
+            native.palette_key(key);
+            return true;
+        }
+        if control != native.find
+            || command != sel(c"cancelOperation:")
+            || msg!(editor, c"hasMarkedText"; Bool) != (false as Bool)
+        {
+            return false;
+        }
+        native.activate(native.close_find);
+        true
+    }) as Bool
+}
+
 extern "C" fn command(_: Id, _: Sel, editor: Id, command: Sel) -> Bool {
     with_native(false, |native| {
         if editor != native.composer {
@@ -2360,6 +3757,12 @@ extern "C" fn command(_: Id, _: Sel, editor: Id, command: Sel) -> Bool {
         }
         if msg!(editor, c"hasMarkedText"; Bool) != (false as Bool) {
             return false;
+        }
+        native.sync_caret();
+        if let Some(key) = command_key(command)
+            && native.completion_key(key)
+        {
+            return true;
         }
         if command == sel(c"insertTab:") || command == sel(c"insertBacktab:") {
             if command == sel(c"insertTab:") {
@@ -2384,6 +3787,32 @@ extern "C" fn command(_: Id, _: Sel, editor: Id, command: Sel) -> Bool {
         native.render();
         true
     }) as Bool
+}
+
+extern "C" fn selection_changed(_: Id, _: Sel, notification: Id) {
+    with_native((), |native| {
+        if msg!(notification, c"object"; Id) != native.composer {
+            return;
+        }
+        let caret = native.composer_caret;
+        native.sync_caret();
+        if caret != native.composer_caret {
+            native.render();
+        }
+    });
+}
+
+extern "C" fn key_equivalent(this: Id, _: Sel, event: Id) -> Bool {
+    if with_native(false, |native| native.shortcut(event)) {
+        return true as Bool;
+    }
+    let parent = Super {
+        receiver: this,
+        class: class(c"NSWindow"),
+    };
+    let forward: unsafe extern "C" fn(*const Super, Sel, Id) -> Bool =
+        unsafe { transmute(objc_msgSendSuper as *const ()) };
+    unsafe { forward(&parent, sel(c"performKeyEquivalent:"), event) }
 }
 
 extern "C" fn closing(_: Id, _: Sel, _: Id) {
@@ -2412,7 +3841,7 @@ fn subclass(parent: &CStr, title: &CStr, methods: &[(&CStr, *const (), &CStr)]) 
     Some(result)
 }
 
-fn menu(app: Id) {
+fn menu(app: Id, handler: Id) -> [(Id, Action); 3] {
     fn entry(menu: Id, title: &str, action: Sel, key: &str) -> Id {
         let item = msg!(class(c"NSMenuItem"), c"alloc"; Id);
         let item = msg!(item, c"initWithTitle:action:keyEquivalent:", ns(title) => Id, action => Sel, ns(key) => Id; Id);
@@ -2427,26 +3856,78 @@ fn menu(app: Id) {
         msg!(menu, c"autorelease"; Id)
     }
     let main = msg!(class(c"NSMenu"), c"new"; Id);
-    let application = submenu(main, "YCoding");
-    entry(application, "Quit YCoding", sel(c"terminate:"), "q");
+    fn divider(menu: Id) {
+        let item = msg!(class(c"NSMenuItem"), c"separatorItem"; Id);
+        msg!(menu, c"addItem:", item => Id);
+    }
+    let application = submenu(main, "YCoding Desktop");
+    entry(
+        application,
+        "About YCoding Desktop",
+        sel(c"orderFrontStandardAboutPanel:"),
+        "",
+    );
+    divider(application);
+    let settings = entry(application, "Settings…", sel(c"performAction:"), ",");
+    msg!(settings, c"setTarget:", handler => Id);
+    divider(application);
+    entry(application, "Hide YCoding Desktop", sel(c"hide:"), "h");
+    let hide_others = entry(
+        application,
+        "Hide Others",
+        sel(c"hideOtherApplications:"),
+        "h",
+    );
+    const COMMAND: usize = 1 << 20;
+    const OPTION: usize = 1 << 19;
+    const CONTROL: usize = 1 << 18;
+    const SHIFT: usize = 1 << 17;
+    msg!(hide_others, c"setKeyEquivalentModifierMask:", (COMMAND | OPTION) => usize);
+    entry(application, "Show All", sel(c"unhideAllApplications:"), "");
+    divider(application);
+    entry(application, "Quit YCoding Desktop", sel(c"terminate:"), "q");
+    let file = submenu(main, "File");
+    let new_chat = entry(file, "New Chat", sel(c"performAction:"), "n");
+    msg!(new_chat, c"setTarget:", handler => Id);
+    divider(file);
+    entry(file, "Close", sel(c"performClose:"), "w");
     let edit = submenu(main, "Edit");
+    entry(edit, "Undo", sel(c"undo:"), "z");
+    let redo = entry(edit, "Redo", sel(c"redo:"), "z");
+    msg!(redo, c"setKeyEquivalentModifierMask:", (COMMAND | SHIFT) => usize);
+    divider(edit);
     for (title, action, key) in [
-        ("Undo", c"undo:", "z"),
         ("Cut", c"cut:", "x"),
         ("Copy", c"copy:", "c"),
         ("Paste", c"paste:", "v"),
+        ("Paste and Match Style", c"pasteAsPlainText:", ""),
+        ("Delete", c"delete:", ""),
         ("Select All", c"selectAll:", "a"),
     ] {
         entry(edit, title, sel(action), key);
     }
+    divider(edit);
+    let find = entry(edit, "Find in Conversation…", sel(c"performAction:"), "f");
+    msg!(find, c"setTarget:", handler => Id);
+    let view = submenu(main, "View");
+    let fullscreen = entry(view, "Toggle Full Screen", sel(c"toggleFullScreen:"), "f");
+    msg!(fullscreen, c"setKeyEquivalentModifierMask:", (COMMAND | CONTROL) => usize);
     let window = submenu(main, "Window");
     entry(window, "Minimize", sel(c"performMiniaturize:"), "m");
+    entry(window, "Zoom", sel(c"performZoom:"), "");
+    divider(window);
+    entry(window, "Bring All to Front", sel(c"arrangeInFront:"), "");
     msg!(app, c"setWindowsMenu:", window => Id);
     msg!(app, c"setMainMenu:", main => Id);
     msg!(main, c"release");
+    [
+        (find, Action::FindTranscript),
+        (settings, Action::Dispatch(Intent::Show(Page::Settings))),
+        (new_chat, Action::Dispatch(Intent::NewChat)),
+    ]
 }
 
-pub fn run(application: Box<dyn Application>) -> Result<(), &'static str> {
+pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<(), &'static str> {
     if unsafe { pthread_main_np() } != 1 {
         return Err("Desktop must start on the main thread.");
     }
@@ -2457,15 +3938,21 @@ pub fn run(application: Box<dyn Application>) -> Result<(), &'static str> {
         return Err("AppKit could not initialize Desktop.");
     }
     #[cfg(target_arch = "aarch64")]
-    let (yes, delegated) = (c"B@:", c"B@:@:");
+    let (yes, delegated, keyed) = (c"B@:", c"B@:@:", c"B@:@");
     #[cfg(target_arch = "x86_64")]
-    let (yes, delegated) = (c"c@:", c"c@:@:");
+    let (yes, delegated, keyed) = (c"c@:", c"c@:@:", c"c@:@");
     let box_class = subclass(
         c"NSView",
         c"YCodingDesktopContent",
         &[(c"isFlipped", flipped as *const (), yes)],
     )
     .ok_or("AppKit could not initialize Desktop views.")?;
+    let window_class = subclass(
+        c"NSWindow",
+        c"YCodingDesktopWindow",
+        &[(c"performKeyEquivalent:", key_equivalent as *const (), keyed)],
+    )
+    .ok_or("AppKit could not initialize the Desktop window.")?;
     let responder = subclass(
         c"NSObject",
         c"YCodingDesktopResponder",
@@ -2475,9 +3962,23 @@ pub fn run(application: Box<dyn Application>) -> Result<(), &'static str> {
             (c"textDidChange:", text_changed as *const (), c"v@:@"),
             (c"controlTextDidChange:", text_changed as *const (), c"v@:@"),
             (
+                c"textViewDidChangeSelection:",
+                selection_changed as *const (),
+                c"v@:@",
+            ),
+            (
                 c"textView:doCommandBySelector:",
                 command as *const (),
                 delegated,
+            ),
+            (
+                c"control:textView:doCommandBySelector:",
+                field_command as *const (),
+                if cfg!(target_arch = "aarch64") {
+                    c"B@:@@:"
+                } else {
+                    c"c@:@@:"
+                },
             ),
             (c"windowWillClose:", closing as *const (), c"v@:@"),
             (
@@ -2490,8 +3991,7 @@ pub fn run(application: Box<dyn Application>) -> Result<(), &'static str> {
     .ok_or("AppKit could not initialize Desktop actions.")?;
     let handler = msg!(responder, c"new"; Id);
     msg!(app, c"setDelegate:", handler => Id);
-    menu(app);
-    let window = msg!(class(c"NSWindow"), c"alloc"; Id);
+    let window = msg!(window_class, c"alloc"; Id);
     let window = msg!(window, c"initWithContentRect:styleMask:backing:defer:", rect(0.0, 0.0, 1360.0, 860.0) => Rect, 15usize => usize, 2usize => usize, false as Bool => Bool; Id);
     if window.is_null() {
         msg!(app, c"setDelegate:", NIL => Id);
@@ -2502,9 +4002,18 @@ pub fn run(application: Box<dyn Application>) -> Result<(), &'static str> {
     msg!(window, c"setContentMinSize:", Size { width: 1000.0, height: 600.0 } => Size);
     msg!(window, c"setTitle:", ns("YCoding Desktop") => Id);
     msg!(window, c"setDelegate:", handler => Id);
-    let native = RefCell::new(Native::new(application, app, window, handler, box_class));
+    let native = RefCell::new(Native::new(
+        application,
+        app,
+        window,
+        handler,
+        box_class,
+        layout_path,
+    ));
+    native.borrow_mut().actions.extend(menu(app, handler));
     ACTIVE.with(|slot| slot.set(&native));
     with_native((), |native| {
+        native.apply_theme();
         native.refresh_snapshot();
         native.render();
     });

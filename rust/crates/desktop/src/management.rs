@@ -1,0 +1,340 @@
+use crate::ui::{DisplayRow, DisplayValue, SystemChange, SystemView};
+
+pub const TITLE: &str = "System and Session tools";
+pub const PLUGINS_NOTE: &str = "Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.";
+pub const DOTS_NOTE: &str =
+    "Dots access and computer attachment are separate from the remote Session relay.";
+pub const NO_PAIRING: &str = "No pairing secret has been issued in this dialog.";
+pub const READING: &str = "Reading status…";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tab {
+    Status,
+    AgentsSkills,
+    Browser,
+    RemotePairing,
+    Plugins,
+    Dots,
+}
+
+impl Tab {
+    pub const ALL: [Self; 6] = [
+        Self::Status,
+        Self::AgentsSkills,
+        Self::Browser,
+        Self::RemotePairing,
+        Self::Plugins,
+        Self::Dots,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Status => "Status & Debug",
+            Self::AgentsSkills => "Agents & Skills",
+            Self::Browser => "Browser",
+            Self::RemotePairing => "Remote & Pairing",
+            Self::Plugins => "Plugins",
+            Self::Dots => "Dots",
+        }
+    }
+
+    pub fn for_command(name: &str) -> Option<Self> {
+        Some(match name {
+            "status" | "debug" => Self::Status,
+            "agents" | "skills" => Self::AgentsSkills,
+            "browser" => Self::Browser,
+            "remote" | "pair" => Self::RemotePairing,
+            "plugins" => Self::Plugins,
+            "dots" => Self::Dots,
+            _ => return None,
+        })
+    }
+
+    pub fn key(self, key: &str) -> Option<Self> {
+        let index = Self::ALL.iter().position(|tab| *tab == self)?;
+        let count = Self::ALL.len();
+        let next = match key {
+            "ArrowRight" => (index + 1) % count,
+            "ArrowLeft" => (index + count - 1) % count,
+            "Home" => 0,
+            "End" => count - 1,
+            _ => return None,
+        };
+        Some(Self::ALL[next])
+    }
+
+    fn sections(self) -> &'static [&'static str] {
+        match self {
+            Self::Status => &["Connection", "Server URLs"],
+            Self::AgentsSkills => &["Skills", "Session skills"],
+            Self::Browser => &[
+                "Paired browser",
+                "Paired browser tabs",
+                "Isolated browser",
+                "Isolated browser tabs",
+            ],
+            Self::RemotePairing => &["Remote"],
+            Self::Plugins => &["Plugins"],
+            Self::Dots => &["Dots"],
+        }
+    }
+
+    fn owns(self, section: &str) -> bool {
+        let owner = Self::ALL
+            .into_iter()
+            .find(|tab| tab.sections().contains(&section))
+            .unwrap_or(Self::Status);
+        owner == self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    pub label: String,
+    pub change: SystemChange,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Body {
+    pub notices: Vec<String>,
+    pub rows: Vec<DisplayRow>,
+    pub note: Option<&'static str>,
+    pub controls: Vec<Control>,
+}
+
+pub fn body(view: &SystemView, tab: Tab, session: Option<&str>, busy: bool) -> Body {
+    let notices = view
+        .notices
+        .iter()
+        .filter(|name| tab.owns(name))
+        .map(|name| format!("{name} could not be read. Refresh to retry."))
+        .collect();
+    let mut rows: Vec<DisplayRow> = tab
+        .sections()
+        .iter()
+        .filter_map(|name| {
+            view.sections.get(*name).map(|value| DisplayRow {
+                title: (*name).into(),
+                details: value.clone(),
+                session_id: None,
+            })
+        })
+        .collect();
+    if tab == Tab::Status {
+        rows.push(DisplayRow {
+            title: "Session".into(),
+            details: DisplayValue::Text(session.unwrap_or("No Session").into()),
+            session_id: session.map(str::to_owned),
+        });
+    }
+    if tab == Tab::RemotePairing {
+        rows.push(DisplayRow {
+            title: "Pairing".into(),
+            details: view.pairing.as_ref().map_or_else(
+                || DisplayValue::Text(NO_PAIRING.into()),
+                |pairing| {
+                    DisplayValue::Text(format!(
+                        "Pairing secret issued · expires {}",
+                        pairing.expires_at
+                    ))
+                },
+            ),
+            session_id: None,
+        });
+    }
+    let note = match tab {
+        Tab::Plugins => Some(PLUGINS_NOTE),
+        Tab::Dots => Some(DOTS_NOTE),
+        _ => None,
+    };
+    Body {
+        notices,
+        rows,
+        note,
+        controls: controls(view, tab, session.is_some() && !busy, busy),
+    }
+}
+
+fn controls(view: &SystemView, tab: Tab, session: bool, busy: bool) -> Vec<Control> {
+    let control = |label: &str, change: SystemChange, enabled: bool| Control {
+        label: label.into(),
+        change,
+        enabled,
+    };
+    match tab {
+        Tab::Browser => vec![
+            control("Start pairing", SystemChange::BrowserStart, session),
+            control("Forget browser", SystemChange::BrowserForget, session),
+            control(
+                "Start isolated browser",
+                SystemChange::IsolatedBrowserStart {
+                    url: "https://example.com".into(),
+                },
+                session,
+            ),
+            control(
+                "Stop isolated browser",
+                SystemChange::IsolatedBrowserStop,
+                session,
+            ),
+        ],
+        Tab::RemotePairing => {
+            let read = !busy && !view.sections.is_empty();
+            vec![
+                control("Pair browser", SystemChange::BrowserStart, session),
+                control("Enable remote access", SystemChange::RemoteSet(true), read),
+                control(
+                    "Disable remote access",
+                    SystemChange::RemoteSet(false),
+                    read,
+                ),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn prompt(change: &SystemChange) -> String {
+    match change {
+        SystemChange::RemoteSet(true) => {
+            "Enable remote access to every Session on this backend?".into()
+        }
+        SystemChange::RemoteSet(false) => "Disable remote access?".into(),
+        SystemChange::BrowserStart => "browser-start?".into(),
+        SystemChange::BrowserForget => "browser-forget?".into(),
+        SystemChange::IsolatedBrowserStart { .. } => "isolated-browser-start?".into(),
+        SystemChange::IsolatedBrowserStop => "isolated-browser-stop?".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{ModelSource, Pairing};
+    use std::collections::BTreeMap;
+
+    fn view() -> SystemView {
+        let mut sections = BTreeMap::new();
+        sections.insert("Connection".into(), DisplayValue::Text("ready".into()));
+        sections.insert(
+            "Remote".into(),
+            DisplayValue::Fields(BTreeMap::from([(
+                "state".into(),
+                DisplayValue::Text("disabled".into()),
+            )])),
+        );
+        sections.insert("Plugins".into(), DisplayValue::List(Vec::new()));
+        SystemView {
+            source: ModelSource::Directory(None),
+            sections,
+            notices: vec!["Skills".into(), "Dots".into(), "Server URLs".into()],
+            pairing: None,
+        }
+    }
+
+    #[test]
+    fn commands_open_their_tab_and_keys_wrap() {
+        assert_eq!(Tab::for_command("debug"), Some(Tab::Status));
+        assert_eq!(Tab::for_command("skills"), Some(Tab::AgentsSkills));
+        assert_eq!(Tab::for_command("pair"), Some(Tab::RemotePairing));
+        assert_eq!(Tab::for_command("plugins"), Some(Tab::Plugins));
+        assert_eq!(Tab::for_command("browser"), Some(Tab::Browser));
+        assert_eq!(Tab::for_command("mcp"), None);
+        assert_eq!(Tab::Status.key("ArrowLeft"), Some(Tab::Dots));
+        assert_eq!(Tab::Dots.key("ArrowRight"), Some(Tab::Status));
+        assert_eq!(Tab::Browser.key("Home"), Some(Tab::Status));
+        assert_eq!(Tab::Browser.key("End"), Some(Tab::Dots));
+        assert_eq!(Tab::Browser.key("Enter"), None);
+        assert_eq!(
+            Tab::ALL.map(Tab::label),
+            [
+                "Status & Debug",
+                "Agents & Skills",
+                "Browser",
+                "Remote & Pairing",
+                "Plugins",
+                "Dots"
+            ]
+        );
+    }
+
+    #[test]
+    fn notices_and_sections_stay_on_their_tab() {
+        let view = view();
+        let status = body(&view, Tab::Status, None, false);
+        assert_eq!(
+            status.notices,
+            vec!["Server URLs could not be read. Refresh to retry."]
+        );
+        assert_eq!(
+            status
+                .rows
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Connection", "Session"]
+        );
+        assert_eq!(
+            status.rows[1].details,
+            DisplayValue::Text("No Session".into())
+        );
+        let plugins = body(&view, Tab::Plugins, None, false);
+        assert_eq!(plugins.note, Some(PLUGINS_NOTE));
+        assert!(plugins.notices.is_empty());
+        let dots = body(&view, Tab::Dots, None, false);
+        assert_eq!(
+            dots.notices,
+            vec!["Dots could not be read. Refresh to retry."]
+        );
+        assert_eq!(
+            body(&view, Tab::AgentsSkills, None, false).notices,
+            vec!["Skills could not be read. Refresh to retry."]
+        );
+    }
+
+    #[test]
+    fn browser_controls_need_a_session_and_remote_toggles_its_state() {
+        let mut view = view();
+        let browser = body(&view, Tab::Browser, None, false);
+        assert!(browser.controls.iter().all(|control| !control.enabled));
+        let browser = body(&view, Tab::Browser, Some("ses_a"), false);
+        assert!(browser.controls.iter().all(|control| control.enabled));
+        let remote = body(&view, Tab::RemotePairing, None, false);
+        assert_eq!(
+            remote
+                .controls
+                .iter()
+                .map(|control| (control.label.as_str(), control.enabled))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Pair browser", false),
+                ("Enable remote access", true),
+                ("Disable remote access", true)
+            ]
+        );
+        assert_eq!(remote.controls[1].change, SystemChange::RemoteSet(true));
+        assert_eq!(
+            remote.rows.last().unwrap().details,
+            DisplayValue::Text(NO_PAIRING.into())
+        );
+        assert_eq!(
+            prompt(&remote.controls[1].change),
+            "Enable remote access to every Session on this backend?"
+        );
+        assert_eq!(
+            prompt(&SystemChange::RemoteSet(false)),
+            "Disable remote access?"
+        );
+        view.pairing = Some(Pairing {
+            secret: "secret".into(),
+            expires_at: 9,
+        });
+        let remote = body(&view, Tab::RemotePairing, Some("ses_a"), true);
+        assert!(remote.controls.iter().all(|control| !control.enabled));
+        assert_eq!(
+            remote.rows.last().unwrap().details,
+            DisplayValue::Text("Pairing secret issued · expires 9".into())
+        );
+    }
+}

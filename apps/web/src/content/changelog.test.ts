@@ -7,8 +7,22 @@ const byVersion = (version: string) => RELEASES.find((item) => item.version === 
 const after = (version: string) => RELEASES[RELEASES.findIndex((item) => item.version === version) + 1]
 
 describe("release entries", () => {
-  test("lists the retained-client v0.14.0 first and matches its release notes", async () => {
+  test("lists v0.14.1 first and matches its release notes", async () => {
     const entry = RELEASES[0]
+    expect(entry).toMatchObject({ version: "0.14.1", date: "2026-11-30", title: "Native client parity and MoQ connections", tags: ["Added", "Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.14.1.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.14.1\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(changes).toHaveLength(12)
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.14.1")?.version).toBe("0.14.0")
+  })
+
+  test("retains the retained-client v0.14.0 and matches its release notes", async () => {
+    const entry = byVersion("0.14.0")
     expect(entry?.version).toBe("0.14.0")
     const notes = await Bun.file(new URL("../../../../docs/releases/v0.14.0.md", import.meta.url)).text()
     const changes = notes.split(/^## /m).flatMap((section) => {
@@ -2002,7 +2016,8 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 72)).toEqual([
+    expect(versions.slice(0, 73)).toEqual([
+      "0.14.1",
       "0.14.0",
       "0.13.8",
       "0.13.7",

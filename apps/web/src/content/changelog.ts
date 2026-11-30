@@ -22,6 +22,26 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.14.1",
+    date: "2026-11-30",
+    title: "Native client parity and MoQ connections",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "The native TUI adds the slash command catalog and command palette of the Bun TUI, including service, history, composition, navigation, stash, find, skills and display commands, along with the subagent picker, session switcher, Projects and Workspaces, provider Usage, the `/diff` viewer and the pairing QR code." },
+      { tag: "Added", text: "The native TUI renders transcript tool rows, edits, file changes and reasoning, and highlights fenced code blocks and `/diff` patch lines for TypeScript, JavaScript, Markdown, Rust, Python, Bash and JSON. Other languages appear as plain text." },
+      { tag: "Added", text: "The native TUI shows the MCP servers dialog and the rail's todo, subagents and MCP sections. `/connect` and the MCP dialog sign in to providers and to MCP servers that need authorization by showing the authorization URL; the TUI does not open the browser by itself." },
+      { tag: "Added", text: "The native TUI reads `cli.json` display settings and `keybinds` overrides and saves its toggles in place, keeping the file's comments. It decodes kitty and xterm modified keys, so `ctrl`, `shift`, `alt` and `super` bindings match when the terminal reports them. It renders dark mode only and lists only the built-in themes." },
+      { tag: "Added", text: "Desktop adds a keyboard shortcuts editor, Session archive, unarchive and delete, @-mentions in the composer, theme and display settings, Team inside a Session, Project member management, the System and Session tools panels and its slash command catalog. Shortcut and display changes are saved in `settings.json` in place, keeping its comments." },
+      { tag: "Changed", text: "The TUI and Desktop connect to the local runtime over MoQ draft-16 on WebTransport. The runtime generates a new self-signed certificate at each start without writing it to disk, and clients accept only a certificate whose digest the authenticated health check reports." },
+      { tag: "Changed", text: "Bun and TypeScript clients, Web and the runtime's Remote connector carry their connections over MoQ draft-16 on a QMux WebSocket. The relay accepts current connections only over MoQ, so update each machine you use with Remote to v0.14.1." },
+      { tag: "Changed", text: "In Web, clicking the approval chip or the companion approval pill sets Permissions, Guardrails and Answers together to the next mode in the order Always Ask, Auto, YOLO. Mixed and Unknown step to Always Ask, and entering YOLO still requires accepting the risk first. Per-category modes and saved defaults are set in the TUI or Desktop." },
+      { tag: "Changed", text: "Built-in agents do not run live verification unless the task explicitly authorizes it. They check a change with deterministic offline checks instead of a production or deployed system, the installed service, an external service, a real account or real data, and report live behavior as not verified." },
+      { tag: "Changed", text: "Built-in agents use completion notifications instead of starting a separate wait command, and await asynchronous tool results before inspecting them." },
+      { tag: "Fixed", text: "Recalled references keep their place in later model requests while their sources, access and input budget still permit replay. Tool results no longer move unchanged references to the end of the conversation." },
+      { tag: "Fixed", text: "Deleting a Session on a large store no longer fails with \"Session store unavailable\". Deletion reads only that Session's rows and leaves every other Session's data in place." },
+    ],
+  },
+  {
     version: "0.14.0",
     date: "2026-11-30",
     title: "Verified Remote attachments and session recovery",

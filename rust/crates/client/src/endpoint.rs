@@ -18,8 +18,8 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Endpoint {
-    origin: Url,
-    password: Option<String>,
+    pub(super) origin: Url,
+    pub(super) password: Option<String>,
     managed: Option<(PathBuf, Registration)>,
     private: Option<(u32, String)>,
 }

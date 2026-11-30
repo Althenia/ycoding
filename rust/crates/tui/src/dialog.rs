@@ -1,0 +1,717 @@
+use crate::terminal::{self, Editor, Frame, Key, Line};
+use crossterm::style::{Attribute, Color, ContentStyle};
+
+pub(crate) const PANEL_WIDTH: usize = 98;
+pub(crate) const INSET_RIGHT: usize = 3;
+const BACKDROP_ALPHA: u16 = 150;
+
+pub(crate) const TEXT: Color = rgb(242, 244, 247);
+pub(crate) const SUBDUED: Color = rgb(152, 162, 179);
+pub(crate) const INFO: Color = rgb(121, 184, 255);
+pub(crate) const PANEL: Color = rgb(29, 33, 40);
+pub(crate) const FOCUSED: Color = rgb(121, 184, 255);
+pub(crate) const FOCUSED_TEXT: Color = rgb(15, 17, 21);
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+pub(crate) fn style(fg: Color, bg: Color, bold: bool) -> ContentStyle {
+    let mut style = ContentStyle {
+        foreground_color: Some(fg),
+        background_color: Some(bg),
+        ..ContentStyle::default()
+    };
+    if bold {
+        style.attributes.set(Attribute::Bold);
+    }
+    style
+}
+
+pub(crate) struct SelectOption {
+    pub title: String,
+    pub description: Option<String>,
+    pub category: String,
+    pub keywords: String,
+    pub footer: String,
+    pub status: bool,
+    pub current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    Palette,
+    Dialog,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Select {
+    pub filter: Editor,
+    pub selected: usize,
+    pub offset: usize,
+}
+
+pub(crate) enum Outcome {
+    None,
+    Close,
+    Submit(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Pad,
+    Blank,
+    Heading(usize),
+    Option(usize),
+}
+
+pub(crate) struct View {
+    pub order: Vec<usize>,
+    pub categories: Vec<String>,
+    groups: Vec<(usize, usize, usize)>,
+}
+
+impl View {
+    pub fn new(options: &[SelectOption], filter: &str, promoted: &[usize]) -> Self {
+        let filtered: Vec<(usize, String)> = if filter.is_empty() {
+            let mut list = promoted
+                .iter()
+                .map(|&index| (index, "Suggested".to_owned()))
+                .collect::<Vec<_>>();
+            list.extend(
+                (0..options.len())
+                    .filter(|index| !promoted.contains(index))
+                    .map(|index| (index, options[index].category.clone())),
+            );
+            list
+        } else {
+            let keys = options
+                .iter()
+                .map(|option| {
+                    vec![
+                        option.title.as_str(),
+                        option.category.as_str(),
+                        option.keywords.as_str(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            crate::fuzzy::go(&filter.to_lowercase(), &keys, &[2.0, 1.0, 1.0])
+                .into_iter()
+                .map(|index| (index, options[index].category.clone()))
+                .collect()
+        };
+        let mut categories = Vec::<String>::new();
+        let mut members = Vec::<Vec<usize>>::new();
+        for (index, category) in filtered {
+            match categories.iter().position(|item| *item == category) {
+                Some(at) => members[at].push(index),
+                None => {
+                    categories.push(category);
+                    members.push(vec![index]);
+                }
+            }
+        }
+        let mut order = Vec::new();
+        let mut groups = Vec::new();
+        for (group, items) in members.into_iter().enumerate() {
+            let start = order.len();
+            order.extend(items);
+            groups.push((group, start, order.len()));
+        }
+        Self {
+            order,
+            categories,
+            groups,
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if self
+            .groups
+            .first()
+            .is_some_and(|(group, ..)| !self.categories[*group].is_empty())
+        {
+            rows.push(Row::Pad);
+        }
+        for (at, &(group, start, end)) in self.groups.iter().enumerate() {
+            if !self.categories[group].is_empty() {
+                if at > 0 {
+                    rows.push(Row::Blank);
+                }
+                rows.push(Row::Heading(group));
+                rows.push(Row::Blank);
+            }
+            rows.extend((start..end).map(Row::Option));
+        }
+        rows
+    }
+}
+
+impl Select {
+    pub fn key(&mut self, key: Key, view: &View, viewport: usize) -> Outcome {
+        let count = view.order.len();
+        let delta = match key {
+            Key::Escape => return Outcome::Close,
+            Key::Enter => {
+                return view
+                    .order
+                    .get(self.selected)
+                    .map_or(Outcome::None, |&index| Outcome::Submit(index));
+            }
+            Key::Up | Key::Ctrl('p') => Some(-1),
+            Key::Down | Key::Ctrl('n') => Some(1),
+            Key::PageUp => Some(-10),
+            Key::PageDown => Some(10),
+            Key::Home => {
+                self.move_to(0, view, viewport, false);
+                None
+            }
+            Key::End => {
+                self.move_to(count.saturating_sub(1), view, viewport, false);
+                None
+            }
+            key => {
+                let before = self.filter.text.clone();
+                self.filter.edit(key);
+                if self.filter.text != before {
+                    self.selected = 0;
+                    self.offset = 0;
+                }
+                None
+            }
+        };
+        if let Some(delta) = delta
+            && count > 0
+        {
+            let next = self.selected as isize + delta;
+            let next = if next < 0 {
+                count - 1
+            } else if next as usize >= count {
+                0
+            } else {
+                next as usize
+            };
+            self.move_to(next, view, viewport, true);
+        }
+        Outcome::None
+    }
+
+    pub fn move_to(&mut self, index: usize, view: &View, viewport: usize, center: bool) {
+        self.selected = index;
+        let rows = view.rows();
+        let Some(row) = rows.iter().position(|row| *row == Row::Option(index)) else {
+            return;
+        };
+        let max = rows.len().saturating_sub(viewport);
+        let offset = if center {
+            row.saturating_sub(viewport / 2)
+        } else if row >= self.offset + viewport {
+            row + 1 - viewport
+        } else if row < self.offset {
+            if index == 0 { 0 } else { row }
+        } else {
+            self.offset
+        };
+        self.offset = offset.min(max);
+    }
+
+    pub fn hit(&self, view: &View, panel_row: usize, viewport: usize) -> Option<usize> {
+        let row = panel_row.checked_sub(LIST_TOP)?;
+        if row >= viewport {
+            return None;
+        }
+        match view.rows().get(self.offset + row)? {
+            Row::Option(at) => Some(*at),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) const LIST_TOP: usize = 7;
+
+pub(crate) struct Panel {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub lines: Vec<Line>,
+    pub cursor: Option<(usize, usize)>,
+}
+
+pub(crate) fn palette_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
+    let (width, height) = size;
+    if width < 100 {
+        return (0, 0, width, height);
+    }
+    let panel_height = height.min(34);
+    (
+        (width - PANEL_WIDTH).div_ceil(2),
+        (height - panel_height).div_ceil(2),
+        PANEL_WIDTH,
+        panel_height,
+    )
+}
+
+pub(crate) fn palette_viewport(height: usize) -> usize {
+    26.min(height.saturating_sub(8))
+}
+
+pub(crate) fn dialog_viewport(size: (usize, usize), view: &View) -> usize {
+    let height = size.1;
+    let rows = view.rows().len();
+    let budget = (height / 2).saturating_sub(6);
+    let tallest = if view.categories.iter().any(|category| !category.is_empty()) {
+        4
+    } else {
+        1
+    };
+    rows.min(budget.max(tallest.min(height.saturating_sub(14))))
+        .max(1)
+}
+
+pub(crate) fn dialog_geometry(
+    size: (usize, usize),
+    viewport: usize,
+) -> (usize, usize, usize, usize) {
+    let (x, _, width, _) = palette_geometry(size);
+    let y = (size.1 as f64 / 4.0).round() as usize;
+    (
+        x,
+        y,
+        width,
+        (LIST_TOP + viewport + 1).min(size.1.saturating_sub(y)),
+    )
+}
+
+pub(crate) fn viewport(layout: Layout, size: (usize, usize), view: &View) -> usize {
+    match layout {
+        Layout::Palette => palette_viewport(size.1),
+        Layout::Dialog => dialog_viewport(size, view),
+    }
+}
+
+pub(crate) fn geometry(
+    layout: Layout,
+    size: (usize, usize),
+    view: &View,
+) -> (usize, usize, usize, usize) {
+    match layout {
+        Layout::Palette => palette_geometry(size),
+        Layout::Dialog => dialog_geometry(size, dialog_viewport(size, view)),
+    }
+}
+
+pub(crate) fn select_panel(
+    title: &str,
+    select: &Select,
+    options: &[SelectOption],
+    view: &View,
+    size: (usize, usize),
+    layout: Layout,
+) -> Panel {
+    let (x, y, width, height) = geometry(layout, size, view);
+    let viewport = viewport(layout, size, view);
+    let blank = || row(width, Vec::new());
+    let mut lines = vec![blank(), blank()];
+    let content = width.saturating_sub(1);
+    let mut header = vec![(3, title.to_owned(), style(TEXT, PANEL, true))];
+    header.push((
+        content.saturating_sub(INSET_RIGHT + 3),
+        "esc".into(),
+        style(SUBDUED, PANEL, false),
+    ));
+    lines.push(row(width, header));
+    lines.push(blank());
+    lines.push(blank());
+    let cursor = if select.filter.text.is_empty() {
+        lines.push(row(
+            width,
+            vec![
+                (6, "S".into(), style(FOCUSED_TEXT, FOCUSED, false)),
+                (7, "earch".into(), style(SUBDUED, PANEL, false)),
+            ],
+        ));
+        None
+    } else {
+        let text = terminal::safe(&select.filter.text);
+        let room = width.saturating_sub(9);
+        let shown = terminal::trim_cells(&text, room);
+        lines.push(row(width, vec![(6, shown, style(TEXT, PANEL, false))]));
+        Some((
+            x + 6 + select.filter.cursor_cells().min(room),
+            y + lines.len() - 1,
+        ))
+    };
+    lines.push(blank());
+    if view.order.is_empty() {
+        let message = if select.filter.text.is_empty() {
+            "No items available"
+        } else {
+            "No results found"
+        };
+        lines.push(row(
+            width,
+            vec![(6, message.into(), style(SUBDUED, PANEL, false))],
+        ));
+    } else {
+        let rows = view.rows();
+        for at in select.offset..select.offset + viewport {
+            lines.push(match rows.get(at) {
+                Some(Row::Heading(group)) => row(
+                    width,
+                    vec![(3, view.categories[*group].clone(), style(INFO, PANEL, true))],
+                ),
+                Some(Row::Option(index)) => {
+                    let option = &options[view.order[*index]];
+                    option_row(width, content, option, *index == select.selected)
+                }
+                _ => blank(),
+            });
+        }
+    }
+    while lines.len() < height {
+        lines.push(blank());
+    }
+    lines.truncate(height);
+    Panel {
+        x,
+        y,
+        width,
+        lines,
+        cursor,
+    }
+}
+
+fn option_row(width: usize, content: usize, option: &SelectOption, active: bool) -> Line {
+    let bg = if active { FOCUSED } else { PANEL };
+    let (title_fg, detail_fg) = if active {
+        (FOCUSED_TEXT, FOCUSED_TEXT)
+    } else {
+        (TEXT, SUBDUED)
+    };
+    let title_fg = if option.current && !active {
+        INFO
+    } else {
+        title_fg
+    };
+    let title = truncate(&option.title, 61);
+    let footer_width = terminal::cell_width(&option.footer);
+    let right = content.saturating_sub(INSET_RIGHT);
+    let footer_at = right.saturating_sub(footer_width);
+    let mut cells = vec![(6, title.clone(), style(title_fg, bg, active))];
+    if option.current {
+        cells.insert(0, (3, "●".into(), style(title_fg, bg, false)));
+    }
+    if let Some(description) = &option.description {
+        let start = 6 + terminal::cell_width(&title);
+        let room = footer_at.saturating_sub(start);
+        let text = clip(&format!(" {description}"), room);
+        cells.push((start, text, style(detail_fg, bg, active)));
+    }
+    if !option.footer.is_empty() {
+        let fg = if option.status { SUBDUED } else { detail_fg };
+        cells.push((footer_at, option.footer.clone(), style(fg, bg, false)));
+    }
+    let mut line = row(width, cells);
+    if active {
+        for (span, _) in &mut line.spans {
+            span.background_color = Some(FOCUSED);
+        }
+    }
+    line
+}
+
+pub(crate) fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut kept = text
+        .chars()
+        .take(limit.saturating_sub(1))
+        .collect::<String>();
+    kept.push('…');
+    kept
+}
+
+fn clip(text: &str, room: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut used = 0;
+    let mut kept = String::new();
+    for part in text.graphemes(true) {
+        let cells = terminal::cell_width(part);
+        if used + cells > room {
+            break;
+        }
+        used += cells;
+        kept.push_str(part);
+    }
+    kept
+}
+
+pub(crate) fn row(width: usize, cells: Vec<(usize, String, ContentStyle)>) -> Line {
+    let fill = style(TEXT, PANEL, false);
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (column, text, style) in cells {
+        if column >= width {
+            break;
+        }
+        if column > at {
+            spans.push((fill, " ".repeat(column - at)));
+            at = column;
+        }
+        let text = clip(&text, width - at);
+        at += terminal::cell_width(&text);
+        spans.push((style, text));
+    }
+    if at < width {
+        spans.push((fill, " ".repeat(width - at)));
+    }
+    let mut line = Line::new(
+        spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>(),
+        terminal::Ink::Composer,
+    );
+    line.spans = spans;
+    line
+}
+
+const CHROME_CONNECTION: [&str; 4] = [
+    "In chrome://extensions, turn on Developer mode and use Load unpacked to select ycoding-chrome-extension beside ycoding. Reload the extension after an update if it still shows the old popup.",
+    "Open the YCoding Interaction popup and choose Connect. When your Mac asks about this Chrome profile, check that it shows the same match code as the popup, then choose Allow. If YCoding listens on another local address, set it under Advanced first.",
+    "Chrome reconnects on its own after that. Use Forget this profile under Advanced in the popup to disconnect it.",
+    "Connecting needs the signed macOS package with YCoding listening on 127.0.0.1. Session control and site access require separate approval.",
+];
+
+pub(crate) fn chrome_panel(scroll: usize, size: (usize, usize)) -> Panel {
+    let (x, _, width, _) = palette_geometry(size);
+    let body = chrome_body(width);
+    let viewport = chrome_viewport(size, body.len());
+    let blank = || row(width, Vec::new());
+    let mut lines = vec![
+        blank(),
+        row(
+            width,
+            vec![
+                (3, "Chrome connection".into(), style(TEXT, PANEL, true)),
+                (
+                    width.saturating_sub(1 + INSET_RIGHT + 3),
+                    "esc".into(),
+                    style(SUBDUED, PANEL, false),
+                ),
+            ],
+        ),
+    ];
+    lines.extend(
+        body.into_iter()
+            .skip(scroll)
+            .take(viewport)
+            .map(|text| row(width, vec![(4, text, style(TEXT, PANEL, false))])),
+    );
+    lines.push(row(
+        width,
+        vec![(
+            4,
+            "Page Up/Page Down scroll · Escape close".into(),
+            style(SUBDUED, PANEL, false),
+        )],
+    ));
+    lines.push(blank());
+    Panel {
+        x,
+        y: (size.1 as f64 / 4.0).round() as usize,
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+pub(crate) fn chrome_scroll(scroll: usize, down: bool, size: (usize, usize)) -> usize {
+    let rows = chrome_body(palette_geometry(size).2).len();
+    let viewport = chrome_viewport(size, rows);
+    if down {
+        return (scroll + viewport).min(rows.saturating_sub(viewport));
+    }
+    scroll.saturating_sub(viewport)
+}
+
+fn chrome_body(width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for (at, paragraph) in CHROME_CONNECTION.iter().enumerate() {
+        if at > 0 {
+            lines.push(String::new());
+        }
+        lines.extend(crate::projects::wrap(paragraph, width.saturating_sub(8)));
+    }
+    lines.push(String::new());
+    lines
+}
+
+fn chrome_viewport(size: (usize, usize), rows: usize) -> usize {
+    rows.min((size.1 - size.1 / 4).saturating_sub(5).max(3))
+}
+
+pub(crate) fn overlay(frame: &mut Frame, panel: Panel) {
+    let width = frame.width;
+    for (index, line) in frame.lines.iter_mut().enumerate() {
+        let mut cells = terminal::cells(line, width)
+            .into_iter()
+            .map(|(style, text)| (dim(style), text))
+            .collect::<Vec<_>>();
+        if let Some(panel_line) = index
+            .checked_sub(panel.y)
+            .and_then(|at| panel.lines.get(at))
+        {
+            let over = terminal::cells(panel_line, panel.width);
+            for (offset, cell) in over.into_iter().enumerate() {
+                if let Some(slot) = cells.get_mut(panel.x + offset) {
+                    *slot = cell;
+                }
+            }
+        }
+        let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+        for (style, text) in cells {
+            match spans.last_mut() {
+                Some((last, value)) if *last == style => value.push_str(&text),
+                _ => spans.push((style, text)),
+            }
+        }
+        line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+        line.spans = spans;
+        line.hit = None;
+    }
+    frame.cursor = panel
+        .cursor
+        .map(|(column, row)| (column as u16, row as u16));
+}
+
+fn dim(style: ContentStyle) -> ContentStyle {
+    dim_by(style, BACKDROP_ALPHA)
+}
+
+pub(crate) fn dim_by(mut style: ContentStyle, alpha: u16) -> ContentStyle {
+    let scale = |color: Option<Color>| match color {
+        Some(Color::Rgb { r, g, b }) => {
+            let f = |v: u8| ((u16::from(v) * (255 - alpha) + 127) / 255) as u8;
+            Some(Color::Rgb {
+                r: f(r),
+                g: f(g),
+                b: f(b),
+            })
+        }
+        other => other,
+    };
+    style.foreground_color = scale(style.foreground_color);
+    style.background_color = scale(style.background_color);
+    style
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::{Frame, Ink};
+    use crate::testing::{encode, fixture};
+
+    fn catalog(source: &str, width: usize) -> (Vec<SelectOption>, Vec<usize>) {
+        let options = source
+            .lines()
+            .map(|line| {
+                let fields = line.split('\t').collect::<Vec<_>>();
+                let title = if fields[1] == "Hide sidebar" && width < 120 {
+                    "Show sidebar"
+                } else {
+                    fields[1]
+                };
+                SelectOption {
+                    category: fields[0].into(),
+                    status: matches!(
+                        fields[1],
+                        "Hide sidebar" | "Keep machine awake" | "Remote connection"
+                    ),
+                    title: title.into(),
+                    description: (!fields[2].is_empty()).then(|| fields[2].into()),
+                    footer: fields[3].into(),
+                    keywords: fields[4].into(),
+                    current: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        let promoted = ["Switch session", "Switch model", "Open settings"]
+            .iter()
+            .filter_map(|title| options.iter().position(|option| option.title == *title))
+            .collect();
+        (options, promoted)
+    }
+
+    fn render(source: &str, size: (usize, usize), keys: &[Key]) -> String {
+        let (options, promoted) = catalog(source, size.0);
+        let mut select = Select::default();
+        for key in keys {
+            let view = View::new(&options, &select.filter.text, &promoted);
+            select.key(key.clone(), &view, palette_viewport(size.1));
+        }
+        let view = View::new(&options, &select.filter.text, &promoted);
+        let mut frame = Frame {
+            width: size.0,
+            lines: (0..size.1).map(|_| Line::new("", Ink::Normal)).collect(),
+            cursor: None,
+        };
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        overlay(&mut frame, panel);
+        encode(&frame, palette_geometry(size))
+    }
+
+    fn typed(text: &str) -> Vec<Key> {
+        text.chars().map(Key::Char).collect()
+    }
+
+    #[test]
+    fn palette_cells_match_the_bun_oracle() {
+        let down = |n: usize| vec![Key::Down; n];
+        let home = fixture("palette-catalog-home.tsv");
+        let session = fixture("palette-catalog-session.tsv");
+        type Case<'a> = (&'a str, &'a str, (usize, usize), Vec<Key>);
+        let cases: Vec<Case> = vec![
+            ("home-189x69", &home, (189, 69), vec![]),
+            ("home-110x50", &home, (110, 50), vec![]),
+            ("home-80x24", &home, (80, 24), vec![]),
+            ("session-189x69", &session, (189, 69), vec![]),
+            ("session-110x50", &session, (110, 50), vec![]),
+            ("session-80x24", &session, (80, 24), vec![]),
+            ("session-down1-189x69", &session, (189, 69), down(1)),
+            ("session-down5-189x69", &session, (189, 69), down(5)),
+            ("session-down12-189x69", &session, (189, 69), down(12)),
+            ("session-down13-189x69", &session, (189, 69), down(13)),
+            ("session-down14-189x69", &session, (189, 69), down(14)),
+            ("session-down20-189x69", &session, (189, 69), down(20)),
+            ("session-down50-189x69", &session, (189, 69), down(50)),
+            ("session-down-1-189x69", &session, (189, 69), vec![Key::Up]),
+            ("session-down30-80x24", &session, (80, 24), down(30)),
+            ("filter-mod-189x69", &session, (189, 69), typed("mod")),
+            ("filter-none-110x50", &session, (110, 50), typed("zzqx")),
+            ("filter-slash-189x69", &session, (189, 69), typed("/new")),
+            ("filter-space-189x69", &session, (189, 69), typed("sw se")),
+        ];
+        let mut failures = Vec::new();
+        for (name, source, size, keys) in cases {
+            let expected = fixture(&format!("palette-{name}.panel"));
+            let actual = render(source, size, &keys);
+            if actual != expected {
+                let line = expected
+                    .lines()
+                    .zip(actual.lines())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                failures.push(format!(
+                    "{name}: first difference at fixture line {}\n expected {}\n   actual {}",
+                    line + 1,
+                    expected.lines().nth(line).unwrap_or(""),
+                    actual.lines().nth(line).unwrap_or("")
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}

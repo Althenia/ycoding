@@ -22,6 +22,9 @@ pub(crate) struct Transcript {
     pub checkpoint: bool,
     pub running: bool,
     pub anchor: Option<Anchor>,
+    pub clock: Option<u64>,
+    pub zone: Option<i64>,
+    pub still: bool,
     epoch: String,
     through: Option<u64>,
     older: BTreeSet<String>,
@@ -166,6 +169,27 @@ impl Transcript {
         if self.checkpoint {
             self.before = None;
         }
+        let compaction = |message: &Value, current: bool| {
+            message["type"] == "compaction" && message["jobID"].is_string() == current
+        };
+        if let Some(index) = self.messages.iter().rposition(|message| {
+            compaction(message, true)
+                && (message["status"] != "failed"
+                    || matches!(field(message, "code"), Some("cancelled" | "superseded")))
+        }) && self.messages[index]["status"] == "completed"
+        {
+            let settled = self.messages.remove(index);
+            self.messages.insert(0, settled);
+        }
+        let (running, rest) = self.messages.drain(..).partition::<Vec<_>, _>(|message| {
+            compaction(message, false) && message["status"] == "running"
+        });
+        self.messages = rest;
+        self.messages.extend(running);
+    }
+
+    pub fn loaded_older(&self) -> bool {
+        !self.older.is_empty()
     }
 
     pub fn find(&self, id: &str) -> Option<&Value> {

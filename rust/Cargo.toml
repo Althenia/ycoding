@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/schema",
+  "crates/jsonc",
   "crates/protocol",
   "crates/store",
   "crates/ai",
@@ -68,6 +69,7 @@ jpeg-decoder = { version = "=0.3.2", default-features = false, features = ["plat
 oxc_span = { version = "0.153", default-features = false }
 prost = { version = "0.14", default-features = false, features = ["derive", "no-recursion-limit"] }
 prost-build = { version = "0.14", default-features = false }
+qrcodegen = { version = "=1.8.0", default-features = false }
 redb = { version = "4.3", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"] }
 rmcp = { version = "=3.5.1", default-features = false, features = ["client", "auth", "elicitation", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
@@ -77,6 +79,14 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1.53", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tree-sitter = { version = "=0.25.10", default-features = false, features = ["std"] }
+tree-sitter-bash = { version = "=0.25.0", default-features = false }
+tree-sitter-javascript = { version = "=0.25.0", default-features = false }
+tree-sitter-json = { version = "=0.24.8", default-features = false }
+tree-sitter-md = { version = "=0.5.1", default-features = false }
+tree-sitter-python = { version = "=0.23.6", default-features = false }
+tree-sitter-rust = { version = "=0.24.0", default-features = false }
+tree-sitter-typescript = { version = "=0.23.2", default-features = false }
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 url = { version = "2.5", default-features = false, features = ["std"] }

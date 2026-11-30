@@ -1,0 +1,828 @@
+use crate::{
+    actions::{Form, Prompt, Variant, failure, toast},
+    chrome::{DESTRUCTIVE_TEXT, ERROR, WARNING},
+    dialog::{
+        self, FOCUSED, FOCUSED_TEXT, Layout, PANEL, Panel, SUBDUED, Select, SelectOption, TEXT,
+        View, style,
+    },
+    session::{App, Modal},
+    terminal::{self, Editor, Key, Line},
+    wire::{self, field},
+};
+use crossterm::style::{Attribute, Color, ContentStyle};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, time::Duration};
+use tokio::time::timeout;
+use ycoding_client::{Client, Location, Scope};
+
+const TITLE: &str = "Switch session";
+const SLOT: Color = Color::Rgb {
+    r: 103,
+    g: 215,
+    b: 164,
+};
+const PLAIN: Color = Color::Rgb {
+    r: 255,
+    g: 255,
+    b: 255,
+};
+const HINTS: [(&str, &str); 4] = [
+    ("ctrl+a", "archive/unarchive"),
+    ("ctrl+f", "pin/unpin"),
+    ("ctrl+d", "delete"),
+    ("ctrl+r", "rename"),
+];
+
+#[derive(Default)]
+pub(crate) struct State {
+    placed: bool,
+    deleting: Option<String>,
+    archiving: Option<(String, String, bool)>,
+    renaming: Option<String>,
+    search: Option<(String, Result<Vec<Value>, String>)>,
+    pinned: Vec<Value>,
+    roots: Vec<Value>,
+    waiting: BTreeSet<String>,
+    running: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Op {
+    Archive(String),
+    Unarchive(String),
+    Pin(String),
+    Unpin(String),
+    Delete(String),
+    Rename(String, String),
+    Search(String),
+    Activity,
+}
+
+pub(crate) enum Outcome {
+    Changed(Op, Result<(), String>),
+    Searched(String, Result<Vec<Value>, String>),
+    Activity(Activity),
+}
+
+#[derive(Default)]
+pub(crate) struct Activity {
+    pub pinned: Option<Vec<Value>>,
+    pub roots: Vec<Value>,
+    pub waiting: Option<BTreeSet<String>>,
+    pub running: Option<BTreeSet<String>>,
+}
+
+pub(crate) enum Next {
+    None,
+    Submit(usize),
+    Op(Op),
+}
+
+pub(crate) fn open(app: &mut App) {
+    app.modal = Modal::Sessions(Select::default());
+    app.switcher = State::default();
+    focus(app);
+}
+
+pub(crate) fn reload(app: &mut App, items: Vec<Value>) {
+    let kept = selected(app);
+    app.list = items;
+    if let Some(id) = kept {
+        place(app, |option| option == id.as_str());
+        return;
+    }
+    focus(app);
+}
+
+fn focus(app: &mut App) {
+    if app.switcher.placed || app.list.is_empty() {
+        return;
+    }
+    app.switcher.placed = true;
+    let current = app.id.clone();
+    place(app, |id| Some(id) == current.as_deref());
+}
+
+fn place(app: &mut App, wanted: impl Fn(&str) -> bool) {
+    let Modal::Sessions(select) = &app.modal else {
+        return;
+    };
+    let at = sessions(app, &select.filter.text)
+        .iter()
+        .position(|(session, _)| field(session, "id").is_some_and(&wanted))
+        .unwrap_or_default();
+    if let Modal::Sessions(select) = &mut app.modal {
+        select.selected = at;
+        select.offset = 0;
+    }
+}
+
+fn selected(app: &App) -> Option<String> {
+    let Modal::Sessions(select) = &app.modal else {
+        return None;
+    };
+    if !app.switcher.placed {
+        return None;
+    }
+    chosen(app, &select.filter.text, select.selected)
+}
+
+pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
+    sessions(app, filter)
+        .into_iter()
+        .map(|(session, category)| {
+            let updated = relative(session["time"]["updated"].as_u64().unwrap_or(now), now);
+            let id = field(session, "id");
+            let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
+            SelectOption {
+                title: if deleting {
+                    "Press ctrl+d again to confirm".into()
+                } else {
+                    title(session).to_owned()
+                },
+                description: Some(if session["time"]["archived"].is_number() {
+                    format!("Archived · {updated}")
+                } else {
+                    updated
+                }),
+                category: category.into(),
+                keywords: String::new(),
+                footer: field(&session["location"], "directory")
+                    .filter(|directory| *directory != app.location.directory)
+                    .map(|directory| {
+                        let name = std::path::Path::new(directory)
+                            .file_name()
+                            .map_or_else(|| directory.into(), |name| name.to_string_lossy());
+                        dialog::truncate(&name, 20)
+                    })
+                    .unwrap_or_default(),
+                status: false,
+                current: id == app.id.as_deref(),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn chosen(app: &App, filter: &str, index: usize) -> Option<String> {
+    sessions(app, filter)
+        .get(index)
+        .and_then(|(session, _)| field(session, "id"))
+        .map(str::to_owned)
+}
+
+fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'static str)> {
+    let query = filter.trim().to_lowercase();
+    let matches = |session: &Value| title(session).to_lowercase().contains(&query);
+    let searched = app
+        .switcher
+        .search
+        .as_ref()
+        .filter(|(text, _)| !filter.is_empty() && text == filter)
+        .and_then(|(_, result)| result.as_ref().ok());
+    let mut known = Vec::<&Value>::new();
+    for session in app
+        .list
+        .iter()
+        .chain(searched.into_iter().flatten())
+        .chain(&app.switcher.pinned)
+        .chain(&app.switcher.roots)
+    {
+        if field(session, "id").is_some()
+            && session["parentID"].is_null()
+            && session["origin"] != "dots-executor"
+            && !known.iter().any(|item| item["id"] == session["id"])
+        {
+            known.push(session);
+        }
+    }
+    let mut pinned = known
+        .iter()
+        .copied()
+        .filter(|session| session["time"]["pinned"].is_number())
+        .collect::<Vec<_>>();
+    pinned.sort_by(|a, b| {
+        let at = |session: &Value| session["time"]["pinned"].as_f64().unwrap_or_default();
+        at(a)
+            .total_cmp(&at(b))
+            .then_with(|| field(a, "id").cmp(&field(b, "id")))
+    });
+    let mut active = known
+        .iter()
+        .copied()
+        .filter(|session| !session["time"]["pinned"].is_number())
+        .collect::<Vec<_>>();
+    active.sort_by_key(|session| std::cmp::Reverse(session["time"]["updated"].as_u64()));
+    let waiting = active
+        .iter()
+        .copied()
+        .filter(|session| waiting(app, session))
+        .collect::<Vec<_>>();
+    let running = active
+        .iter()
+        .copied()
+        .filter(|session| running(app, session))
+        .collect::<Vec<_>>();
+    let recent = searched.map_or_else(
+        || app.list.iter().filter(|session| matches(session)).collect(),
+        |found| found.iter().collect::<Vec<_>>(),
+    );
+    let mut shown = BTreeSet::new();
+    [
+        (pinned, "Pinned", true),
+        (waiting, "Waiting for action", true),
+        (running, "Running", true),
+        (recent, "Recent", false),
+    ]
+    .into_iter()
+    .flat_map(|(list, category, filtered)| {
+        list.into_iter()
+            .filter(move |session| !filtered || matches(session))
+            .map(move |session| (session, category))
+    })
+    .filter(|(session, _)| {
+        field(session, "id").is_some_and(|id| shown.insert(id.to_owned()))
+            && session["parentID"].is_null()
+            && session["origin"] != "dots-executor"
+    })
+    .collect()
+}
+
+fn waiting(app: &App, session: &Value) -> bool {
+    session["time"]["archived"].is_null()
+        && field(session, "id").is_some_and(|id| app.switcher.waiting.contains(id))
+}
+
+fn running(app: &App, session: &Value) -> bool {
+    session["time"]["archived"].is_null()
+        && field(session, "id").is_some_and(|id| app.switcher.running.contains(id))
+}
+
+pub(crate) fn view(options: &[SelectOption]) -> View {
+    View::new(options, "", &[])
+}
+
+pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    if app.switcher.archiving.is_some() {
+        return confirm(app, key);
+    }
+    let Modal::Sessions(select) = &app.modal else {
+        return Next::None;
+    };
+    let filter = select.filter.text.clone();
+    let target = sessions(app, &filter)
+        .get(select.selected)
+        .map(|(session, _)| (*session).clone());
+    let deleting = app.switcher.deleting.take();
+    let id = target
+        .as_ref()
+        .and_then(|session| field(session, "id"))
+        .map(str::to_owned);
+    match (key, target, id) {
+        (Key::Ctrl('d'), Some(_), Some(id)) => {
+            app.switcher.deleting = Some(id.clone());
+            if deleting.as_ref() == Some(&id) {
+                return Next::Op(Op::Delete(id));
+            }
+            Next::None
+        }
+        (Key::Ctrl('a'), Some(session), Some(id)) => {
+            if session["time"]["archived"].is_number() {
+                return Next::Op(Op::Unarchive(id));
+            }
+            app.switcher.archiving = Some((id, title(&session).to_owned(), true));
+            Next::None
+        }
+        (Key::Ctrl('f'), Some(session), Some(id)) => {
+            Next::Op(if session["time"]["pinned"].is_number() {
+                Op::Unpin(id)
+            } else {
+                Op::Pin(id)
+            })
+        }
+        (Key::Ctrl('r'), Some(session), Some(id)) => {
+            let mut input = Editor::default();
+            input.insert(title(&session));
+            app.modal = Modal::None;
+            app.actions.prompt = Some(Prompt {
+                form: Form::Rename,
+                input,
+            });
+            app.switcher.renaming = Some(id);
+            Next::None
+        }
+        (Key::Ctrl('a' | 'd' | 'f' | 'r'), ..) => Next::None,
+        (key, ..) => {
+            let options = options(app, &filter, crate::session::epoch_millis());
+            let view = view(&options);
+            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            let Modal::Sessions(select) = &mut app.modal else {
+                return Next::None;
+            };
+            match select.key(key, &view, viewport) {
+                dialog::Outcome::Close => {
+                    app.modal = Modal::None;
+                    Next::None
+                }
+                dialog::Outcome::Submit(index) => Next::Submit(index),
+                dialog::Outcome::None if select.filter.text != filter => {
+                    if select.filter.text.is_empty() {
+                        return Next::None;
+                    }
+                    Next::Op(Op::Search(select.filter.text.clone()))
+                }
+                dialog::Outcome::None => Next::None,
+            }
+        }
+    }
+}
+
+fn confirm(app: &mut App, key: Key) -> Next {
+    let Some((id, _, archive)) = app.switcher.archiving.as_mut() else {
+        return Next::None;
+    };
+    match key {
+        Key::Left => *archive = false,
+        Key::Right => *archive = true,
+        Key::Escape => app.switcher.archiving = None,
+        Key::Enter => {
+            let op = archive.then(|| Op::Archive(id.clone()));
+            app.switcher.archiving = None;
+            return op.map_or(Next::None, Next::Op);
+        }
+        _ => {}
+    }
+    Next::None
+}
+
+pub(crate) fn click(
+    app: &mut App,
+    size: (usize, usize),
+    (row, col): (usize, usize),
+) -> Option<Key> {
+    if let Some((_, title, archive)) = &app.switcher.archiving {
+        let panel = archive_panel(title, *archive, size);
+        if !(panel.x..panel.x + panel.width).contains(&col) {
+            return None;
+        }
+        let choice = row
+            .checked_sub(panel.y + panel.lines.len() - 2)
+            .filter(|at| *at < 2)?;
+        if let Some((_, _, archive)) = app.switcher.archiving.as_mut() {
+            *archive = choice == 1;
+        }
+        return Some(Key::Enter);
+    }
+    let Modal::Sessions(select) = &app.modal else {
+        return None;
+    };
+    let index = hit(app, select, size, (row, col))?;
+    if let Modal::Sessions(select) = &mut app.modal {
+        select.selected = index;
+    }
+    Some(Key::Enter)
+}
+
+pub(crate) fn follow(app: &App) -> Vec<Op> {
+    let mut ops = vec![Op::Activity];
+    if let Modal::Sessions(select) = &app.modal
+        && !select.filter.text.is_empty()
+    {
+        ops.push(Op::Search(select.filter.text.clone()));
+    }
+    ops
+}
+
+pub(crate) fn renamed(app: &mut App, next: &crate::actions::Next) -> Option<Op> {
+    if app.actions.prompt.is_none() {
+        app.switcher.renaming = None;
+        return None;
+    }
+    let crate::actions::Next::Act(crate::actions::Op::Rename(title)) = next else {
+        return None;
+    };
+    let id = app.switcher.renaming.clone()?;
+    Some(Op::Rename(id, title.clone()))
+}
+
+pub(crate) async fn perform(client: &Client, location: &Location, op: Op) -> Outcome {
+    let change = |operation: &'static str, id: &str, payload: Option<Value>| {
+        let mut request = json!({"params":{"sessionID":id}});
+        if let Some(payload) = payload {
+            request["payload"] = payload;
+        }
+        let call = client.call(operation, Scope::Session(id.into()), wire::encode(request));
+        async move {
+            timeout(Duration::from_secs(10), call)
+                .await
+                .map_err(|_| format!("{operation} may not have completed"))?
+                .map(drop)
+                .map_err(failure)
+        }
+    };
+    let result = match &op {
+        Op::Archive(id) => change("session.archive", id, None).await,
+        Op::Unarchive(id) => change("session.unarchive", id, None).await,
+        Op::Pin(id) => change("session.pin", id, None).await,
+        Op::Unpin(id) => change("session.unpin", id, None).await,
+        Op::Delete(id) => change("session.remove", id, None).await,
+        Op::Rename(id, title) => change("session.rename", id, Some(json!({"title":title}))).await,
+        Op::Search(query) => {
+            let found = crate::session::sessions(client, location, Some(query)).await;
+            return Outcome::Searched(query.clone(), found.map_err(|error| error.to_string()));
+        }
+        Op::Activity => return Outcome::Activity(activity(client).await),
+    };
+    Outcome::Changed(op, result)
+}
+
+async fn activity(client: &Client) -> Activity {
+    let (pinned, decisions, outstanding) = tokio::join!(
+        wire::read(
+            client,
+            "session.list",
+            Scope::Machine,
+            json!({"query":{"parentID":null,"background":"exclude","order":"pinned","limit":50}}),
+        ),
+        wire::read(client, "decision.list", Scope::Machine, json!({})),
+        wire::read(
+            client,
+            "session.outstanding",
+            Scope::Machine,
+            json!({"query":{}})
+        ),
+    );
+    let ids = |value: &Value, key: &str| {
+        value[key].as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+    };
+    let decided = decisions.ok().and_then(|value| {
+        value["data"].as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|item| field(item, "sessionID").map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+    });
+    let outstanding = outstanding.ok();
+    let queued = outstanding.as_ref().and_then(|value| ids(value, "waiting"));
+    let busy = outstanding.as_ref().and_then(|value| ids(value, "running"));
+    let mut roots = Vec::<Value>::new();
+    let mut resolve = async |list: Option<Vec<String>>| {
+        let list = list?;
+        let mut found = BTreeSet::new();
+        for id in list {
+            if let Some(root) = root(client, &id, &roots).await {
+                if let Some(at) = field(&root, "id") {
+                    found.insert(at.to_owned());
+                }
+                if !roots.iter().any(|item| item["id"] == root["id"]) {
+                    roots.push(root);
+                }
+            }
+        }
+        Some(found)
+    };
+    let waiting = match (decided, queued) {
+        (None, None) => None,
+        (decided, queued) => {
+            resolve(Some(decided.into_iter().chain(queued).flatten().collect())).await
+        }
+    };
+    let running = resolve(busy).await;
+    Activity {
+        pinned: pinned
+            .ok()
+            .and_then(|mut value| value["data"]["data"].as_array_mut().map(std::mem::take)),
+        roots,
+        waiting,
+        running,
+    }
+}
+
+async fn root(client: &Client, id: &str, known: &[Value]) -> Option<Value> {
+    let mut current = id.to_owned();
+    for _ in 0..16 {
+        if let Some(session) = known
+            .iter()
+            .find(|item| field(item, "id") == Some(current.as_str()))
+        {
+            return Some(session.clone());
+        }
+        let info = wire::read(
+            client,
+            "session.get",
+            Scope::Session(current.clone()),
+            json!({"params":{"sessionID":current}}),
+        )
+        .await
+        .ok()?["data"]
+            .take();
+        if info["origin"] == "dots-executor" {
+            return None;
+        }
+        let Some(parent) = field(&info, "parentID").map(str::to_owned) else {
+            return Some(info);
+        };
+        current = parent;
+    }
+    None
+}
+
+pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Searched(query, result) => {
+            app.switcher.search = Some((query, result));
+            false
+        }
+        Outcome::Activity(activity) => {
+            if let Some(pinned) = activity.pinned {
+                app.switcher.pinned = pinned;
+            }
+            app.switcher.roots = activity.roots;
+            if let Some(waiting) = activity.waiting {
+                app.switcher.waiting = waiting;
+            }
+            if let Some(running) = activity.running {
+                app.switcher.running = running;
+            }
+            false
+        }
+        Outcome::Changed(Op::Rename(id, _), Ok(())) => {
+            if app.switcher.renaming.as_ref() == Some(&id) {
+                app.switcher.renaming = None;
+                app.actions.prompt = None;
+            }
+            true
+        }
+        Outcome::Changed(op, Ok(())) => {
+            if matches!(&op, Op::Delete(id) if app.switcher.deleting.as_ref() == Some(id)) {
+                app.switcher.deleting = None;
+            }
+            true
+        }
+        Outcome::Changed(op, Err(error)) => {
+            let action = match op {
+                Op::Archive(_) => "archive session",
+                Op::Unarchive(_) => "unarchive session",
+                Op::Pin(_) | Op::Unpin(_) => "update pin",
+                Op::Delete(_) => {
+                    app.switcher.deleting = None;
+                    "delete session"
+                }
+                Op::Rename(..) => "rename session",
+                Op::Search(_) | Op::Activity => return false,
+            };
+            toast(
+                app,
+                Variant::Error,
+                None,
+                format!("Failed to {action}: {error}"),
+                5000,
+            );
+            true
+        }
+    }
+}
+
+pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
+    if let Some((_, title, archive)) = &app.switcher.archiving {
+        return archive_panel(title, *archive, size);
+    }
+    let now = crate::session::epoch_millis();
+    let options = options(app, &select.filter.text, now);
+    let view = view(&options);
+    let mut panel = dialog::select_panel(TITLE, select, &options, &view, size, Layout::Dialog);
+    let room = size.1.saturating_sub(panel.y);
+    let width = panel.width;
+    let blank = || dialog::row(width, Vec::new());
+    if options.is_empty() {
+        let (message, ink) = empty(app, &select.filter.text);
+        panel.lines.truncate(dialog::LIST_TOP);
+        panel.lines.extend([
+            blank(),
+            dialog::row(width, vec![(4, message.into(), style(ink, PANEL, false))]),
+            blank(),
+        ]);
+    } else {
+        decorate(app, select, &options, &view, &mut panel, size);
+    }
+    panel
+        .lines
+        .extend([hints(width, !options.is_empty()), blank(), blank()]);
+    panel.lines.truncate(room);
+    panel
+}
+
+fn empty(app: &App, filter: &str) -> (&'static str, Color) {
+    if filter.is_empty() {
+        return ("No sessions available", SUBDUED);
+    }
+    match &app.switcher.search {
+        Some((query, Err(_))) if query == filter => (
+            "Could not search sessions. Change the search to try again.",
+            ERROR,
+        ),
+        Some((query, Ok(_))) if query == filter => ("No sessions found", SUBDUED),
+        _ => ("Searching sessions…", SUBDUED),
+    }
+}
+
+fn hints(width: usize, enabled: bool) -> Line {
+    let key = if enabled { TEXT } else { SUBDUED };
+    let mut cells = vec![(6, "⌃f pin".to_owned(), style(PLAIN, PANEL, false))];
+    let mut at = 14;
+    for (label, title) in HINTS {
+        cells.push((at, label.into(), style(key, PANEL, false)));
+        at += label.len() + 1;
+        cells.push((at, title.into(), style(SUBDUED, PANEL, false)));
+        at += title.len() + 2;
+    }
+    dialog::row(width, cells)
+}
+
+fn decorate(
+    app: &App,
+    select: &Select,
+    options: &[SelectOption],
+    view: &View,
+    panel: &mut Panel,
+    size: (usize, usize),
+) {
+    let sessions = sessions(app, &select.filter.text);
+    let slots = crate::navigate::slots(
+        &sessions
+            .iter()
+            .filter(|(_, category)| *category == "Pinned")
+            .map(|(session, _)| (*session).clone())
+            .collect::<Vec<_>>(),
+    );
+    let mut rows = vec![None];
+    for (at, category) in view.categories.iter().enumerate() {
+        rows.extend(if at == 0 {
+            [None; 2].as_slice()
+        } else {
+            [None; 3].as_slice()
+        });
+        rows.extend(
+            view.order
+                .iter()
+                .copied()
+                .filter(|index| options[*index].category == *category)
+                .map(Some),
+        );
+    }
+    let viewport = dialog::viewport(Layout::Dialog, size, view);
+    for line in 0..viewport {
+        let Some(Some(index)) = rows.get(select.offset + line).copied() else {
+            continue;
+        };
+        let Some(target) = panel.lines.get_mut(dialog::LIST_TOP + line) else {
+            continue;
+        };
+        let Some((session, _)) = sessions.get(index) else {
+            continue;
+        };
+        let active = index == select.selected;
+        let id = field(session, "id").unwrap_or_default();
+        let width = panel.width;
+        if app.switcher.deleting.as_deref() == Some(id) {
+            paint(target, width, |_, cell| {
+                cell.0.background_color = Some(ERROR);
+                if cell.1.trim().is_empty() {
+                    return;
+                }
+                cell.0.foreground_color = Some(DESTRUCTIVE_TEXT);
+                cell.0.attributes.set(Attribute::Bold);
+            });
+            continue;
+        }
+        let gutter = if waiting(app, session) {
+            Some(("?", if active { FOCUSED_TEXT } else { WARNING }))
+        } else if running(app, session) {
+            Some(("⠋", SUBDUED))
+        } else {
+            slots
+                .iter()
+                .position(|slot| slot == id)
+                .map(|slot| (["1", "2", "3", "4", "5", "6", "7", "8", "9"][slot], SLOT))
+        };
+        let Some((glyph, ink)) = gutter else {
+            continue;
+        };
+        paint(target, width, |column, cell| {
+            if column != 3 {
+                return;
+            }
+            cell.1 = glyph.into();
+            cell.0.foreground_color = Some(ink);
+            cell.0.attributes = ContentStyle::default().attributes;
+        });
+    }
+}
+
+fn paint(line: &mut Line, width: usize, mut edit: impl FnMut(usize, &mut (ContentStyle, String))) {
+    let mut cells = terminal::cells(line, width);
+    for (column, cell) in cells.iter_mut().enumerate() {
+        edit(column, cell);
+    }
+    let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+    for (style, text) in cells {
+        match spans.last_mut() {
+            Some((last, value)) if *last == style => value.push_str(&text),
+            _ => spans.push((style, text)),
+        }
+    }
+    line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+    line.spans = spans;
+}
+
+fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
+    let (x, _, width, _) = dialog::palette_geometry(size);
+    let y = (size.1 as f64 / 4.0).round() as usize;
+    let blank = || dialog::row(width, Vec::new());
+    let mut lines = vec![
+        blank(),
+        blank(),
+        dialog::row(
+            width,
+            vec![(3, "Archive session".into(), style(TEXT, PANEL, false))],
+        ),
+        blank(),
+        blank(),
+        blank(),
+    ];
+    let message = format!(
+        "Archive “{title}”? This is reversible: you can unarchive the session later. Archiving does not automatically delete its history."
+    );
+    lines.extend(
+        crate::projects::wrap(&message, width.saturating_sub(7))
+            .into_iter()
+            .map(|line| dialog::row(width, vec![(3, line, style(SUBDUED, PANEL, false))])),
+    );
+    lines.extend([blank(), blank()]);
+    for (label, focused) in [("Cancel", !archive), ("Archive", archive)] {
+        let (fg, bg) = if focused {
+            (FOCUSED_TEXT, FOCUSED)
+        } else {
+            (SUBDUED, PANEL)
+        };
+        let mut line = dialog::row(width, vec![(6, label.into(), style(fg, bg, false))]);
+        if focused {
+            for (span, _) in &mut line.spans {
+                span.background_color = Some(FOCUSED);
+            }
+        }
+        lines.push(line);
+    }
+    lines.truncate(size.1.saturating_sub(y));
+    Panel {
+        x,
+        y,
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+pub(crate) fn hit(
+    app: &App,
+    select: &Select,
+    size: (usize, usize),
+    (row, col): (usize, usize),
+) -> Option<usize> {
+    let options = options(app, &select.filter.text, crate::session::epoch_millis());
+    let view = view(&options);
+    let (x, y, width, _) = dialog::geometry(Layout::Dialog, size, &view);
+    if !(x..x + width).contains(&col) || row < y {
+        return None;
+    }
+    select.hit(
+        &view,
+        row - y,
+        dialog::viewport(Layout::Dialog, size, &view),
+    )
+}
+
+fn title(session: &Value) -> &str {
+    field(session, "title").unwrap_or("Untitled Session")
+}
+
+fn relative(updated: u64, now: u64) -> String {
+    let minutes = now.saturating_sub(updated) / 60_000;
+    if minutes < 60 {
+        return format!("{minutes} min ago");
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours} hr ago");
+    }
+    match hours / 24 {
+        1 => "yesterday".into(),
+        days => format!("{days} days ago"),
+    }
+}

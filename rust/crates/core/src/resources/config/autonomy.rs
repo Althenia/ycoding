@@ -1,4 +1,4 @@
-use super::{Configuration, Entry, Error, Scope, WriteError, jsonc, load_file};
+use super::{Configuration, Entry, Error, Scope, WriteError, load_file};
 use crate::session::autonomy::{Defaults, DefaultsChange, Refusal};
 use std::cell::Cell;
 use ycoding_schema::JsonValue;
@@ -45,7 +45,7 @@ impl Configuration {
     ) -> Result<Result<Defaults, Refusal>, WriteError> {
         let refusal = Cell::new(None);
         let written = self.write(Scope::Global, false, |text| {
-            let current = jsonc::parse(text.trim_start_matches('\u{feff}'))
+            let current = ycoding_jsonc::parse(text.trim_start_matches('\u{feff}'))
                 .map_err(|_| WriteError::InvalidConfig)?;
             if !matches!(current, JsonValue::Object(_)) {
                 return Err(WriteError::InvalidConfig);
@@ -57,7 +57,7 @@ impl Configuration {
                     return Err(WriteError::InvalidConfig);
                 }
             };
-            jsonc::modify(
+            ycoding_jsonc::modify(
                 text,
                 &["autonomy".into(), "defaults".into()],
                 &next.encode(),

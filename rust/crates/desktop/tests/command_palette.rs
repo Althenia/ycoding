@@ -1,0 +1,641 @@
+#[path = "../src/commands.rs"]
+#[allow(dead_code)]
+mod commands;
+#[path = "../src/keyboard.rs"]
+#[allow(dead_code)]
+mod keyboard;
+#[path = "../src/management.rs"]
+#[allow(dead_code)]
+mod management;
+#[path = "../src/palette.rs"]
+#[allow(dead_code)]
+mod palette;
+#[path = "../src/presentation.rs"]
+#[allow(dead_code)]
+mod presentation;
+#[path = "../src/slash.rs"]
+#[allow(dead_code)]
+mod slash;
+#[path = "../src/ui.rs"]
+#[allow(dead_code)]
+mod ui;
+#[path = "../src/view.rs"]
+#[allow(dead_code)]
+mod view;
+
+use palette::{
+    Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,
+    sections,
+};
+use slash::{CatalogCommand, CatalogSkill, SuggestionKind, composer_suggestions, composer_trigger};
+use ui::{Page, SessionRow};
+
+fn row(id: &str, title: &str) -> SessionRow {
+    SessionRow {
+        id: id.into(),
+        title: title.into(),
+        directory: Some(format!("/work/{id}")),
+        parent_id: None,
+        activity: 1,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    }
+}
+
+fn context<'a>(rows: &'a [SessionRow], owner: Option<&'a Owner>) -> Context<'a> {
+    Context {
+        page: Page::Chat,
+        selected_session: owner.and_then(|owner| owner.session_id.as_deref()),
+        sessions: rows,
+        owner,
+        theme: "system",
+        animations: true,
+        rail_collapsed: false,
+        new_shortcut: Some("⌘+N".into()),
+    }
+}
+
+fn ids(list: &[palette::Action]) -> Vec<String> {
+    list.iter().map(|action| action.id.clone()).collect()
+}
+
+fn session_owner(id: &str) -> Owner {
+    Owner {
+        session_id: Some(id.into()),
+        can_send_to_parent: false,
+        interactions: Vec::new(),
+    }
+}
+
+#[test]
+fn without_an_owner_the_palette_hides_session_and_composer_commands() {
+    let rows = [row("ses_a", "Alpha")];
+    let list = actions(&context(&rows, None));
+    let ids = ids(&list);
+    assert_eq!(ids[0], "new-chat");
+    assert_eq!(list[0].shortcut.as_deref(), Some("⌘+N"));
+    assert_eq!(ids[1], "refresh");
+    assert_eq!(
+        &ids[2..8],
+        [
+            "go-projects",
+            "go-sessions",
+            "go-workspaces",
+            "go-usage",
+            "go-settings",
+            "open-ses_a"
+        ]
+    );
+    for hidden in [
+        "command-new",
+        "command-compact",
+        "command-rename",
+        "command-find",
+        "command-auto",
+        "command-models",
+        "command-editor",
+        "command-stash",
+        "command-btw-send",
+        "session-archive",
+        "theme-system",
+    ] {
+        assert!(!ids.iter().any(|id| id == hidden), "{hidden}");
+    }
+    for shown in [
+        "command-docs",
+        "command-connect",
+        "command-help",
+        "command-settings",
+        "theme-dark",
+        "branch-diff",
+        "toggle-animations",
+        "toggle-rail",
+        "machine-backend",
+        "check-for-updates",
+    ] {
+        assert!(ids.iter().any(|id| id == shown), "{shown}");
+    }
+    assert_eq!(ids.last().map(String::as_str), Some("check-for-updates"));
+    let open = list
+        .iter()
+        .find(|action| action.id == "open-ses_a")
+        .unwrap();
+    assert_eq!(open.label, "Open Alpha");
+    assert_eq!(open.detail.as_deref(), Some("ses_a"));
+    assert_eq!(open.keywords, "ses_a Recent /work/ses_a");
+    assert_eq!(open.run, Run::OpenSession("ses_a".into()));
+    let help = list
+        .iter()
+        .find(|action| action.id == "command-help")
+        .unwrap();
+    assert_eq!(help.group, Group::System);
+    assert_eq!(help.label, "Show commands and shortcuts");
+    assert_eq!(help.detail.as_deref(), Some("/help"));
+    assert_eq!(help.keywords, "help shortcuts keys keybinds");
+    assert_eq!(
+        help.run,
+        Run::Command {
+            name: "help",
+            session: None
+        }
+    );
+}
+
+#[test]
+fn a_session_owner_adds_session_commands_archive_actions_and_interactions() {
+    let mut owner = session_owner("ses_a");
+    owner.interactions = interaction_actions(Interaction::Stopped, true, false);
+    let list = actions(&context(&[], Some(&owner)));
+    let shown_ids = ids(&list);
+    for shown in [
+        "command-compact",
+        "command-rename",
+        "command-auto",
+        "command-models",
+        "command-stash",
+        "session-archive",
+        "session-unarchive",
+        "session-delete",
+        "interaction-chrome",
+        "interaction-macos",
+    ] {
+        assert!(shown_ids.iter().any(|id| id == shown), "{shown}");
+    }
+    assert!(!shown_ids.iter().any(|id| id == "command-btw-send"));
+    assert!(!shown_ids.iter().any(|id| id == "go-sessions"));
+    let themes = list
+        .iter()
+        .find(|action| action.id == "command-themes")
+        .unwrap();
+    assert_eq!(
+        themes.run,
+        Run::Command {
+            name: "theme",
+            session: Some("ses_a".into())
+        }
+    );
+    let groups: Vec<_> = [
+        "models",
+        "diff",
+        "connect",
+        "keep-awake",
+        "auto",
+        "compact",
+        "docs",
+    ]
+    .iter()
+    .map(|name| {
+        list.iter()
+            .find(|action| action.id == format!("command-{name}"))
+            .unwrap()
+            .group
+    })
+    .collect();
+    assert_eq!(
+        groups,
+        [
+            Group::ModelAgent,
+            Group::WorkspaceGit,
+            Group::ProvidersMcp,
+            Group::Settings,
+            Group::Session,
+            Group::Session,
+            Group::System
+        ]
+    );
+    let connect = list
+        .iter()
+        .find(|action| action.id == "command-connect")
+        .unwrap();
+    assert_eq!(connect.label, "Connect providers");
+    let diff = list
+        .iter()
+        .find(|action| action.id == "command-diff")
+        .unwrap();
+    assert_eq!(diff.label, "Git working-tree diff");
+    let archive = list
+        .iter()
+        .find(|action| action.id == "session-archive")
+        .unwrap();
+    assert_eq!(archive.label, "Archive Session");
+    assert_eq!(
+        archive.run,
+        Run::SessionChange {
+            kind: "archive",
+            session: "ses_a".into()
+        }
+    );
+    let btw = Owner {
+        can_send_to_parent: true,
+        ..session_owner("ses_b")
+    };
+    assert!(
+        actions(&context(&[], Some(&btw)))
+            .iter()
+            .any(|action| action.id == "command-btw-send")
+    );
+    let new_chat = Owner {
+        session_id: None,
+        can_send_to_parent: false,
+        interactions: Vec::new(),
+    };
+    let draft = ids(&actions(&context(&[], Some(&new_chat))));
+    assert!(draft.iter().any(|id| id == "command-models"));
+    assert!(!draft.iter().any(|id| id == "command-compact"));
+    assert!(!draft.iter().any(|id| id == "session-archive"));
+}
+
+#[test]
+fn interaction_actions_follow_the_interaction_state() {
+    let ids = |list: Vec<palette::Action>| -> Vec<String> {
+        list.into_iter().map(|action| action.id).collect()
+    };
+    assert_eq!(
+        ids(interaction_actions(Interaction::Error, true, false)),
+        ["interaction-refresh"]
+    );
+    assert_eq!(
+        ids(interaction_actions(Interaction::Unavailable, true, false)),
+        ["interaction-chrome", "interaction-macos"]
+    );
+    assert!(interaction_actions(Interaction::Unavailable, false, false).is_empty());
+    assert!(interaction_actions(Interaction::Stopped, true, true).is_empty());
+    assert!(interaction_actions(Interaction::Active, true, false).is_empty());
+    let chrome = interaction_actions(Interaction::Stopped, true, false);
+    assert_eq!(chrome[0].label, "Request Chrome control");
+    assert_eq!(chrome[1].label, "Request macOS control");
+    assert_eq!(chrome[0].group, Group::Session);
+}
+
+#[test]
+fn customize_rows_reflect_the_current_window_state() {
+    let mut window = context(&[], None);
+    window.theme = "dark";
+    window.animations = false;
+    window.rail_collapsed = true;
+    let list = actions(&window);
+    let find = |id: &str| list.iter().find(|action| action.id == id).unwrap();
+    assert!(!list.iter().any(|action| action.id == "theme-dark"));
+    assert_eq!(find("theme-system").label, "Theme: System");
+    assert_eq!(find("theme-onedark-pro").label, "Theme: One Dark Pro");
+    assert_eq!(find("toggle-animations").label, "Animations: Turn on");
+    assert_eq!(
+        find("toggle-rail").detail.as_deref(),
+        Some("Expand the rail")
+    );
+    assert!(!list.iter().any(|action| action.id == "toggle-companion"));
+    window.page = Page::Settings;
+    assert!(
+        !actions(&window)
+            .iter()
+            .any(|action| action.id == "go-settings")
+    );
+}
+
+#[test]
+fn search_ranks_prefix_then_word_then_substring_then_keywords() {
+    let list = actions(&context(&[row("ses_a", "Alpha")], None));
+    let usage = list.iter().find(|action| action.id == "go-usage").unwrap();
+    assert_eq!(rank(usage, ""), Some(0));
+    assert_eq!(rank(usage, "go"), Some(0));
+    assert_eq!(rank(usage, "usage"), Some(1));
+    assert_eq!(rank(usage, "sag"), Some(2));
+    assert_eq!(rank(usage, "quotas"), Some(3));
+    assert_eq!(rank(usage, "zzz"), None);
+    let grouped = sections(&list, "");
+    let labels: Vec<_> = grouped.iter().map(|(group, _)| group.label()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Session",
+            "Model & Agent",
+            "Workspace & Git",
+            "Providers & MCP",
+            "Navigation",
+            "Customize",
+            "Settings",
+            "System"
+        ]
+    );
+    let found = sections(&list, "  THEME: ONE ");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0.label(), "Results");
+    assert_eq!(
+        found[0]
+            .1
+            .iter()
+            .map(|action| action.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "theme-onedark-light",
+            "theme-onedark-dark",
+            "theme-onedark-pro"
+        ]
+    );
+    let ranked = sections(&list, "alpha");
+    assert_eq!(ranked[0].1[0].id, "open-ses_a");
+    assert!(sections(&list, "no such command").is_empty());
+}
+
+#[test]
+fn keyboard_navigation_wraps_and_one_activation_runs_once() {
+    let owner = session_owner("ses_a");
+    let list = actions(&context(&[], Some(&owner)));
+    let flat: Vec<_> = sections(&list, "")
+        .into_iter()
+        .flat_map(|(_, items)| items)
+        .collect();
+    let mut state = PaletteState::default();
+    assert!(state.choose(&flat, Some("ses_a")).is_none());
+    state.open();
+    assert!(state.is_open());
+    state.key("ArrowUp", flat.len());
+    assert_eq!(state.active, flat.len() - 1);
+    state.key("ArrowDown", flat.len());
+    assert_eq!(state.active, 0);
+    state.key("End", flat.len());
+    assert_eq!(state.active, flat.len() - 1);
+    state.key("Home", flat.len());
+    state.key("ArrowDown", flat.len());
+    assert_eq!(state.active, 1);
+    state.set_query("comp".into());
+    assert_eq!(state.active, 0);
+    state.set_query(String::new());
+    let first = flat[0].run.clone();
+    assert_eq!(state.choose(&flat, Some("ses_a")), Some(first));
+    assert!(!state.is_open());
+    assert_eq!(state.choose(&flat, Some("ses_a")), None);
+    state.open();
+    assert_eq!(state.query, "");
+    state.key("Escape", flat.len());
+    assert!(!state.is_open());
+}
+
+#[test]
+fn a_stale_session_action_is_refused_after_the_owner_changes() {
+    let owner = session_owner("ses_a");
+    let list = actions(&context(&[], Some(&owner)));
+    let compact: Vec<_> = list
+        .iter()
+        .filter(|action| action.id == "command-compact" || action.id == "session-delete")
+        .collect();
+    let mut state = PaletteState::default();
+    state.open();
+    assert_eq!(state.choose(&compact, Some("ses_b")), None);
+    assert!(state.is_open());
+    assert_eq!(state.choose(&compact, None), None);
+    assert_eq!(
+        state.choose(&compact, Some("ses_a")),
+        Some(Run::Command {
+            name: "compact",
+            session: Some("ses_a".into())
+        })
+    );
+    let global: Vec<_> = list
+        .iter()
+        .filter(|action| action.id == "refresh")
+        .collect();
+    state.open();
+    assert_eq!(state.choose(&global, Some("ses_b")), Some(Run::Refresh));
+}
+
+#[test]
+fn composer_suggestions_merge_commands_and_skills_without_duplicates() {
+    let backend = [
+        CatalogCommand {
+            name: "review".into(),
+            description: Some("Review changes".into()),
+        },
+        CatalogCommand {
+            name: "compact".into(),
+            description: Some("Backend compact".into()),
+        },
+    ];
+    let skills = [
+        CatalogSkill {
+            id: "garm".into(),
+            name: "Garm".into(),
+            description: Some("Guard".into()),
+        },
+        CatalogSkill {
+            id: "lint".into(),
+            name: "lint".into(),
+            description: Some("Lint the code".into()),
+        },
+    ];
+    let trigger = composer_trigger("/comp", 5).unwrap();
+    let found = composer_suggestions(&trigger, &backend, &skills);
+    assert_eq!(
+        found
+            .iter()
+            .map(|item| (item.kind, item.label.as_str(), item.insert.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (SuggestionKind::Local, "/compact", "/compact "),
+            (SuggestionKind::Local, "/summarize", "/summarize "),
+            (SuggestionKind::Local, "/keep-awake", "/keep-awake "),
+        ]
+    );
+    let review = composer_suggestions(&composer_trigger("/rev", 4).unwrap(), &backend, &skills);
+    assert_eq!(
+        review
+            .iter()
+            .map(|item| (item.kind, item.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (SuggestionKind::Local, "/btw-send"),
+            (SuggestionKind::Local, "/previous-child"),
+            (SuggestionKind::Backend, "/review"),
+        ]
+    );
+    assert_eq!(review[2].description.as_deref(), Some("Review changes"));
+    let every = composer_suggestions(&composer_trigger("/", 1).unwrap(), &backend, &skills);
+    assert_eq!(every.len(), 12);
+    assert_eq!(every[0].label, "/new");
+    assert_eq!(every[1].label, "/clear");
+    let summary = composer_suggestions(&composer_trigger("/summ", 5).unwrap(), &backend, &skills);
+    assert_eq!(summary[0].label, "/summarize");
+    let by_description =
+        composer_suggestions(&composer_trigger("/guard", 6).unwrap(), &backend, &skills);
+    assert!(by_description.is_empty());
+    let skill = composer_suggestions(&composer_trigger("$gar", 4).unwrap(), &backend, &skills);
+    assert_eq!(skill.len(), 1);
+    assert_eq!(skill[0].kind, SuggestionKind::Skill);
+    assert_eq!(skill[0].label, "$Garm");
+    assert_eq!(skill[0].insert, "$Garm ");
+    let lint = composer_suggestions(&composer_trigger("$code", 5).unwrap(), &backend, &skills);
+    assert_eq!(lint[0].label, "$lint");
+}
+
+#[test]
+fn native_effects_cover_navigation_find_models_rail_and_quit() {
+    use palette::{Effect, SessionTool, native_actions, shortcut_effect};
+    use ui::Intent;
+    let rows = [row("ses_a", "Alpha")];
+    let owner = session_owner("ses_a");
+    let scope = commands::Scope {
+        revision: Some(4),
+        session: Some(&rows[0]),
+    };
+    let list = native_actions(actions(&context(&rows, Some(&owner))), &scope);
+    let ids: Vec<_> = list.iter().map(|action| action.id.as_str()).collect();
+    for id in [
+        "new-chat",
+        "refresh",
+        "go-projects",
+        "open-ses_a",
+        "theme-dark",
+        "command-exit",
+        "command-models",
+        "command-archive",
+        "command-background",
+        "command-parent",
+        "command-next-child",
+        "command-previous-child",
+        "command-sidebar",
+        "command-compact",
+        "command-fork",
+        "command-find",
+        "command-terminals",
+        "command-session-actions",
+        "command-processes",
+        "command-plugins",
+        "command-remote",
+        "command-browser",
+        "command-stash",
+        "command-themes",
+        "command-share",
+        "command-toggle-thinking",
+        "session-delete",
+        "toggle-animations",
+        "toggle-rail",
+        "machine-backend",
+    ] {
+        assert!(ids.contains(&id), "{id}");
+    }
+    for id in [
+        "command-companion",
+        "toggle-companion",
+        "command-rename",
+        "command-cd",
+        "command-daybreak",
+        "command-help",
+        "command-mcp",
+        "branch-diff",
+        "check-for-updates",
+    ] {
+        assert!(!ids.contains(&id), "{id}");
+    }
+    let effect = |id: &str| {
+        let action = list.iter().find(|action| action.id == id).unwrap();
+        palette::effect(&action.run, &scope)
+    };
+    assert_eq!(
+        effect("new-chat"),
+        Some(Effect::Intent(Box::new(Intent::NewChat)))
+    );
+    assert_eq!(
+        effect("open-ses_a"),
+        Some(Effect::Intent(Box::new(Intent::SelectSession {
+            revision: 4,
+            session_id: "ses_a".into()
+        })))
+    );
+    assert_eq!(effect("theme-dark"), Some(Effect::Theme("dark")));
+    assert_eq!(effect("command-exit"), Some(Effect::Quit));
+    assert_eq!(effect("command-models"), Some(Effect::Models));
+    assert_eq!(effect("command-sidebar"), Some(Effect::ToggleRail));
+    assert_eq!(
+        effect("command-compact"),
+        Some(Effect::ManageSession(ui::SessionManage::Compact))
+    );
+    assert_eq!(
+        effect("command-fork"),
+        Some(Effect::ManageSession(ui::SessionManage::Fork))
+    );
+    assert_eq!(effect("command-find"), Some(Effect::Find(String::new())));
+    assert_eq!(effect("command-themes"), Some(Effect::Appearance));
+    assert_eq!(effect("command-stash"), Some(Effect::Stash));
+    assert_eq!(
+        effect("command-plugins"),
+        Some(Effect::Panel(management::Tab::Plugins))
+    );
+    assert_eq!(
+        effect("command-terminals"),
+        Some(Effect::SessionTool(SessionTool::Terminals))
+    );
+    assert_eq!(
+        effect("command-parent"),
+        Some(Effect::Note("This Session has no parent.".into()))
+    );
+    assert_eq!(
+        effect("command-background"),
+        Some(Effect::Note("This Session is not running.".into()))
+    );
+    assert_eq!(effect("toggle-animations"), Some(Effect::ToggleAnimations));
+    for (id, change) in [
+        ("command-archive", ui::SessionManage::Archive),
+        ("session-archive", ui::SessionManage::Archive),
+        ("command-unarchive", ui::SessionManage::Unarchive),
+        ("session-unarchive", ui::SessionManage::Unarchive),
+        ("command-delete", ui::SessionManage::Delete),
+        ("session-delete", ui::SessionManage::Delete),
+    ] {
+        assert_eq!(
+            effect(id),
+            Some(Effect::ManageSession(change.clone())),
+            "{id}"
+        );
+        assert_eq!(
+            shortcut_effect(change.name(), &scope),
+            Some(Effect::ManageSession(change))
+        );
+    }
+    assert_eq!(
+        effect("machine-backend"),
+        Some(Effect::Intent(Box::new(Intent::Show(Page::Settings))))
+    );
+    let offline = commands::Scope::default();
+    assert_eq!(
+        palette::effect(&Run::OpenSession("ses_a".into()), &offline),
+        None
+    );
+    assert_eq!(shortcut_effect("palette", &offline), Some(Effect::Palette));
+    assert_eq!(
+        shortcut_effect("new", &offline),
+        Some(Effect::Intent(Box::new(Intent::NewChat)))
+    );
+    assert_eq!(
+        shortcut_effect("settings", &offline),
+        Some(Effect::Intent(Box::new(Intent::Show(Page::Settings))))
+    );
+    assert_eq!(
+        shortcut_effect("find", &offline),
+        Some(Effect::Note("Open a Session to use this command.".into()))
+    );
+    assert_eq!(
+        shortcut_effect("find", &scope),
+        Some(Effect::Find(String::new()))
+    );
+    assert_eq!(
+        shortcut_effect("sidebar", &offline),
+        Some(Effect::ToggleRail)
+    );
+    assert_eq!(shortcut_effect("companion", &offline), None);
+    assert_eq!(
+        shortcut_effect("next-child", &scope),
+        Some(Effect::Intent(Box::new(Intent::OpenSibling {
+            revision: 4,
+            session_id: "ses_a".into(),
+            parent_id: None,
+            forward: true
+        })))
+    );
+    for unsupported in ["variants", "help"] {
+        assert_eq!(shortcut_effect(unsupported, &scope), None, "{unsupported}");
+    }
+}

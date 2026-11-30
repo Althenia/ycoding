@@ -26,6 +26,7 @@ async fn native_client_connects_over_webtransport_with_pinned_certificate_and_se
             .await
             .unwrap();
         assert_eq!(client.source_epoch(), "source-epoch-test");
+        assert_eq!(client.password(), Some("secret"));
         let request = || from_json(parse_json("{}").unwrap());
         for batch in 0..CALLS / 10 {
             let calls = (0..10).map(|_| client.call("health.get", Scope::Machine, request()));
