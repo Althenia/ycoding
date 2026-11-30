@@ -136,6 +136,21 @@ const EXCLUDED: &[&str] = &[
     "usage.dashboard",
     "autonomyDefaults.get",
     "autonomyDefaults.set",
+    // Incoming Relay MCP has no active ingress, so these later browser relay
+    // operations receive no tool binding.
+    "coordination.attach",
+    "coordination.board",
+    "coordination.detach",
+    "mcp.app.view",
+    "session.deleteMessage",
+    "session.guardrail.request.cancel",
+    "session.guardrail.request.retry",
+    "session.interaction.preview",
+    "session.interaction.resume",
+    "session.interaction.status",
+    "session.interaction.stop",
+    "session.pending.remove",
+    "session.pending.steer",
 ];
 
 fn peer() -> Peer {
@@ -299,14 +314,14 @@ fn bound_operations_and_exclusions_partition_the_relay_allowlist() {
     assert!(bound.is_disjoint(&excluded));
     assert_eq!(bound.len(), 68);
     let partition = bound.union(&excluded).copied().collect::<BTreeSet<_>>();
-    assert_eq!(relay.len(), 90);
+    assert_eq!(relay.len(), 105);
     assert_eq!(partition, relay);
     let remote = OPERATION_IDS_BY_ROLE
         .iter()
         .find(|(role, _)| *role == v5::PeerRole::RemoteClient as i32)
         .unwrap()
         .1;
-    assert_eq!(remote.len(), 94);
+    assert_eq!(remote.len(), 109);
     for (name, id) in [
         ("remote.mcp.get", 3054),
         ("remote.mcp.set", 3055),

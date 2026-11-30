@@ -183,7 +183,9 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     ));
     harness.phase("subscribed");
     assert_eq!(control.status().state, State::On);
-    assert_eq!(feed.subscribers(), 3);
+    // The connection holds quota pacing, notification and coordination
+    // invalidation subscribers; the shared event observer is the fourth.
+    assert_eq!(feed.subscribers(), 4);
     for index in 0..3 {
         emit(&feed, "ses_real_connector", index);
     }
@@ -202,11 +204,11 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     );
     harness.send("{}");
     harness.phase("released-one");
-    assert_eq!(feed.subscribers(), 3);
+    assert_eq!(feed.subscribers(), 4);
     emit(&feed, "ses_real_connector", 3);
     harness.send("{}");
     harness.phase("released-all");
-    assert_eq!(feed.subscribers(), 2);
+    assert_eq!(feed.subscribers(), 3);
     harness.send("{}");
     harness.phase("notifications-ready");
     let root = session::Id::new("ses_real_connector").unwrap();
