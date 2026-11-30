@@ -182,7 +182,7 @@ The native runtime owns the outbound remote connector and its device credentials
 
 Every v5 connection travels over MoQ draft-16, as specified by the [MoQ transport contract](../specs/moq-transport.md). Each side publishes one track in namespace `ycoding/v5` and carries one complete v5 Frame per object; the v5 `Connection` state machine keeps ownership of flow control, settlement and close semantics.
 
-- `rust/crates/moq` owns the native carrier: WebTransport over QUIC for the runtime's local listener and `ycoding-client`, and QMux over WebSocket for the runtime's `/moq/v5/local` upgrade and the outbound connector. It depends on Protocol only for frame limits and carries no operation semantics.
+- `rust/crates/moq` owns the native carrier: WebTransport over QUIC for the runtime's local listener and `ycoding-client`, and QMux over WebSocket for the runtime's `/moq/v5/local` upgrade and the outbound connector. It does not depend on Protocol: callers pass the directional frame cap, and it carries no operation semantics.
 - `packages/protocol` owns the sans-IO TypeScript carrier (`@ycoding-ai/protocol/v5/moq`) with serializable state. The Bun client, the browser Remote transport and the relay Worker use it over QMux WebSocket.
 - The TUI and Desktop reach the runtime through `ycoding-client` over WebTransport, pinning the certificate digests from authenticated health. Bun clients use QMux WebSocket because Bun has no QUIC client. The relay Worker uses QMux WebSocket on both legs because Workers cannot terminate QUIC.
 
