@@ -1221,7 +1221,7 @@ async fn external(
     address: std::net::SocketAddr,
     path: String,
     headers: &[(&str, String)],
-) -> (Result<Socket, u16>, JoinHandle<()>) {
+) -> (Result<RawSocket, u16>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -1234,16 +1234,15 @@ async fn external(
                 break;
             }
         }
-        let header = String::from_utf8(header).unwrap().replacen(
-            "GET /ws/v5/local ",
-            &format!("GET {path} "),
-            1,
-        );
+        let header =
+            String::from_utf8(header)
+                .unwrap()
+                .replacen("GET / ", &format!("GET {path} "), 1);
         let mut output = TcpStream::connect(address).await.unwrap();
         output.write_all(header.as_bytes()).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut input, &mut output).await;
     });
-    (Socket::connect(proxy, headers).await, task)
+    (RawSocket::connect(proxy, headers).await, task)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

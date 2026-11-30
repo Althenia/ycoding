@@ -7,6 +7,7 @@ members = [
   "crates/core",
   "crates/runtime",
   "crates/client",
+  "crates/moq",
   "crates/tui",
   "crates/desktop",
 ]
@@ -44,6 +45,12 @@ libc = { version = "=0.2.190", default-features = false }
 windows-sys = { version = "0.61", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+bytes = { version = "1.12", default-features = false, features = ["std"] }
+qmux = { version = "=0.5.4", default-features = false, features = ["ws"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
+time = { version = "0.3.47", default-features = false, features = ["std"] }
+web-transport-moq = { version = "=1.3.5", default-features = false, features = ["aws-lc-rs"] }
+web-transport-trait = "=0.4.0"
 cc = { version = "=1.7.0", default-features = false }
 duckdb = { version = "1.10506", default-features = false, features = ["bundled"] }
 libduckdb-sys = { version = "=1.10506.0", default-features = false, features = ["bundled"] }

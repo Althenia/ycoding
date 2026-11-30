@@ -335,8 +335,8 @@ fn connect_error(error: SharedError) -> ClientError {
             "health client"
             | "health request"
             | "health response"
-            | "WebSocket handshake timeout"
-            | "WebSocket handshake"
+            | "MoQ handshake timeout"
+            | "MoQ handshake"
             | "no Tokio runtime"
             | "could not start the protocol owner",
         ) => ClientError::Unavailable,

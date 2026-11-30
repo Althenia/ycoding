@@ -1,0 +1,25 @@
+[package]
+name = "ycoding-moq"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+qmux.workspace = true
+rcgen.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+web-transport-moq.workspace = true
+web-transport-trait.workspace = true
+
+[dev-dependencies]
+prost.workspace = true
+ycoding-protocol = { path = "../protocol" }

@@ -2,12 +2,10 @@ use crate::{
     Domain, Error, Events, Scope,
     wire::{self, Request, StreamPlan},
 };
-use futures_util::{Sink, SinkExt, StreamExt, future::poll_fn};
 use prost::Message as _;
 use std::{
     collections::{BTreeSet, HashMap},
     future::pending,
-    pin::Pin,
     rc::Rc,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -16,24 +14,15 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout},
 };
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message,
-        protocol::{CloseFrame, frame::coding::CloseCode},
-    },
-};
+use ycoding_moq::{Carrier, Incoming};
 use ycoding_protocol::{
     OPERATIONS,
     connection::{Budgets, Close, Config, Connection, Decision, Direction, Outcome, ProtocolError},
     decode_strict, domain_json, limits, v5,
 };
-
-const DELIVERY_TIMEOUT: Duration = Duration::from_millis(limits::DELIVERY_TIMEOUT_MS);
 
 #[derive(Clone)]
 pub(crate) struct Owner {
@@ -189,13 +178,7 @@ struct Driver {
     close: Option<Close>,
 }
 
-pub(crate) async fn open<S>(
-    socket: WebSocketStream<S>,
-    source_epoch: Arc<str>,
-) -> Result<Owner, Error>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
+pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Owner, Error> {
     let (ready, established) = oneshot::channel();
     let (commands, receive) = mpsc::channel(limits::PENDING_REQUESTS as usize);
     let wake = Arc::new(Notify::new());
@@ -212,7 +195,7 @@ where
     std::thread::Builder::new()
         .name("ycoding-v5-client".into())
         .spawn(move || {
-            runtime.block_on(run(socket, source_epoch, receive, wake, ready, &stop));
+            runtime.block_on(run(carrier, source_epoch, receive, wake, ready, &stop));
             let _ = retire.send_replace(true);
         })
         .map_err(|_| Error::Transport("could not start the protocol owner"))?;
@@ -222,8 +205,8 @@ where
     Ok(owner)
 }
 
-async fn run<S: AsyncRead + AsyncWrite + Unpin>(
-    mut socket: WebSocketStream<S>,
+async fn run(
+    mut carrier: Carrier,
     source_epoch: Arc<str>,
     mut commands: mpsc::Receiver<Command>,
     wake: Arc<Notify>,
@@ -270,27 +253,24 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     let result = tokio::select! {
         biased;
         _ = stop.wait() => Ok(()),
-        result = driver.drive(&mut socket, &mut commands, &wake, stop) => result,
+        result = driver.drive(&mut carrier, &mut commands, &wake, stop) => result,
     };
     commands.close();
     let close = driver.finish(result.err());
     if let Some(close) = close {
-        let message = Message::Close(Some(CloseFrame {
-            code: CloseCode::from(close.code),
-            reason: close.reason().as_ref().into(),
-        }));
+        let reason = close.reason();
         tokio::select! {
             biased;
             _ = stop.wait() => {},
-            _ = timeout(Duration::from_secs(1), socket.send(message)) => {},
+            _ = timeout(Duration::from_secs(1), carrier.close(close.code, reason.as_ref())) => {},
         }
     }
 }
 
 impl Driver {
-    async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
+    async fn drive(
         &mut self,
-        socket: &mut WebSocketStream<S>,
+        carrier: &mut Carrier,
         commands: &mut mpsc::Receiver<Command>,
         wake: &Notify,
         stop: &Stop,
@@ -298,7 +278,7 @@ impl Driver {
         self.connection.start(0).map_err(Error::Protocol)?;
         loop {
             self.cancel_abandoned()?;
-            self.flush(socket, stop).await?;
+            self.flush(carrier, stop)?;
             if *stop.lock() {
                 return Ok(());
             }
@@ -323,12 +303,14 @@ impl Driver {
                     Some(command) => self.admit(command),
                     None => return Ok(()),
                 },
-                message = socket.next() => match message {
-                    Some(Ok(Message::Binary(bytes))) => self.receive(&bytes)?,
-                    Some(Ok(Message::Ping(_))) => self.flush_socket(socket).await?,
-                    Some(Ok(Message::Pong(_))) => {},
-                    Some(Ok(Message::Text(_) | Message::Frame(_))) => return Err(Error::Protocol(ProtocolError::Malformed)),
-                    _ => return Err(Error::Transport("WebSocket receive")),
+                incoming = carrier.recv() => match incoming {
+                    Incoming::Frame(bytes) => self.receive(&bytes)?,
+                    Incoming::Oversized(length) => {
+                        let _ = self.connection.admit_incoming(length);
+                        return Err(Error::Protocol(ProtocolError::Limit));
+                    }
+                    Incoming::Failed => return Err(Error::Protocol(ProtocolError::Malformed)),
+                    Incoming::Closed { .. } => return Err(Error::Transport("MoQ session closed")),
                 },
                 _ = wake.notified() => {},
                 _ = async {
@@ -447,11 +429,7 @@ impl Driver {
         Ok(())
     }
 
-    async fn flush<S: AsyncRead + AsyncWrite + Unpin>(
-        &mut self,
-        socket: &mut WebSocketStream<S>,
-        stop: &Stop,
-    ) -> Result<(), Error> {
+    fn flush(&mut self, carrier: &Carrier, stop: &Stop) -> Result<(), Error> {
         loop {
             let now = self.now();
             let prepared = self.connection.prepare_handoff(now);
@@ -460,13 +438,6 @@ impl Driver {
             let Some(prepared) = prepared else {
                 return Ok(());
             };
-            timeout(
-                DELIVERY_TIMEOUT,
-                poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)),
-            )
-            .await
-            .map_err(|_| Error::Transport("WebSocket send timed out"))?
-            .map_err(|_| Error::Transport("WebSocket send"))?;
             if let Some(v5::frame::Body::Request(request)) = &prepared.frame().body
                 && self
                     .pending
@@ -481,47 +452,29 @@ impl Driver {
             }
             let bytes = prepared.frame().encode_to_vec();
             let now = self.now();
-            let sent = {
-                let stopped = stop.lock();
-                if *stopped {
-                    return Ok(());
-                }
-                let decisions = self
-                    .connection
-                    .handoff(prepared, bytes.len() as u64, now)
-                    .map_err(Error::Protocol)?;
-                let mut sent = false;
-                for decision in decisions {
-                    if let Decision::Send(frame) = decision {
-                        if let Some(v5::frame::Body::Request(request)) = &frame.body
-                            && let Some(work) = self.pending.get(&request.request_id)
-                        {
-                            work.sent.store(true, Ordering::Release);
-                        }
-                        Pin::new(&mut *socket)
-                            .start_send(Message::Binary(bytes.into()))
-                            .map_err(|_| Error::Transport("WebSocket send"))?;
-                        sent = true;
-                        break;
+            let stopped = stop.lock();
+            if *stopped {
+                return Ok(());
+            }
+            let decisions = self
+                .connection
+                .handoff(prepared, bytes.len() as u64, now)
+                .map_err(Error::Protocol)?;
+            for decision in decisions {
+                if let Decision::Send(frame) = decision {
+                    if let Some(v5::frame::Body::Request(request)) = &frame.body
+                        && let Some(work) = self.pending.get(&request.request_id)
+                    {
+                        work.sent.store(true, Ordering::Release);
                     }
-                    self.apply(vec![decision], 0)?;
+                    if !carrier.send(bytes) {
+                        return Err(Error::Transport("MoQ send"));
+                    }
+                    break;
                 }
-                sent
-            };
-            if sent {
-                self.flush_socket(socket).await?;
+                self.apply(vec![decision], 0)?;
             }
         }
-    }
-
-    async fn flush_socket<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
-        socket: &mut WebSocketStream<S>,
-    ) -> Result<(), Error> {
-        timeout(DELIVERY_TIMEOUT, socket.flush())
-            .await
-            .map_err(|_| Error::Transport("WebSocket send timed out"))?
-            .map_err(|_| Error::Transport("WebSocket send"))
     }
 
     fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -810,7 +763,7 @@ impl Driver {
         let _ = self.apply(decisions, 0);
         if let Some(ready) = self.ready.take() {
             let _ = ready.send(Err(
-                error.unwrap_or(Error::Transport("WebSocket closed before Ready"))
+                error.unwrap_or(Error::Transport("MoQ session closed before Ready"))
             ));
         }
         for (_, work) in self.pending.drain() {

@@ -31,6 +31,7 @@ import {
   clearField,
 } from "../../../../packages/protocol/src/v5"
 import type { Frame } from "../../../../packages/protocol/src/v5"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../../packages/protocol/src/v5/moq"
 import { TestPeer } from "../../../../packages/remote/test/peer"
 import {
   deviceSignaturePayload,
@@ -232,7 +233,7 @@ async function relayBoundaryMatrix() {
     frame: decodeStrict(FrameSchema, Buffer.from(row[4]!, "hex")),
   }))
   for (const role of [PeerRole.REMOTE_CLIENT, PeerRole.AGENT] as const) {
-    const url = `${origin.replace("http", "ws")}/ws/v5/${role === PeerRole.AGENT ? "agent" : `client?device=${device.deviceID}`}`
+    const url = `${origin.replace("http", "ws")}/moq/v5/${role === PeerRole.AGENT ? "agent" : `client?device=${device.deviceID}`}`
     const headers: Record<string, string> =
       role === PeerRole.AGENT
         ? { authorization: `Bearer ${credential.accessToken}` }
@@ -303,7 +304,7 @@ async function relayBoundaryMatrix() {
           const invalid = create(FrameSchema, fixture.frame)
           if (epoch === undefined) clearField(invalid, FrameSchema.field.connectionEpoch)
           if (epoch !== undefined) invalid.connectionEpoch = epoch
-          peer.socket.send(toBinary(FrameSchema, invalid))
+          peer.transmit(peer.carrier!.send(toBinary(FrameSchema, invalid)))
           const closed = await peer.closed
           expect(closed.code === 1002, `${role} ${fixture.name} ${epoch}: ${JSON.stringify(closed)}`)
           expect(
@@ -327,7 +328,7 @@ async function relayBoundaryMatrix() {
       await peer.ready
       const size = (role === PeerRole.AGENT ? WireLimit.SERVER_FRAME_BYTES : WireLimit.CLIENT_FRAME_BYTES) + 1
       expect(size < RelayLimits.nativeReceiveBytes, "Application-overlimit case must remain below native receipt cap")
-      peer.socket.send(new Uint8Array(size))
+      peer.transmit(peer.carrier!.send(new Uint8Array(size)))
       const closed = await peer.closed
       expect(
         closed.code === 1002 && closed.reason === "LIMIT",
@@ -340,20 +341,27 @@ async function relayBoundaryMatrix() {
     } finally {
       peer.stop()
     }
-    for (const phase of ["hello", "confirmation", "text", "concatenated"]) {
-      const socket = new NativeSocket(url, { headers })
+    for (const phase of ["hello", "confirmation", "concatenated"]) {
+      const socket = new NativeSocket(url, { headers, protocols: [MOQ_SUBPROTOCOL] })
+      const carrier = MoqCarrier.create({
+        side: "initiator",
+        maxIncomingFrameBytes: role === PeerRole.AGENT ? WireLimit.CLIENT_FRAME_BYTES : WireLimit.SERVER_FRAME_BYTES,
+      })
       const deadline = setTimeout(() => socket.close(1000, "fixture-deadline"), 10_000)
       const received: Frame[] = []
+      let moqClose: { code?: number } | undefined
+      let started = false
       socket.binaryType = "arraybuffer"
-      socket.addEventListener("message", (event) =>
-        received.push(decodeStrict(FrameSchema, new Uint8Array(event.data as ArrayBuffer))),
-      )
-      socket.addEventListener("open", () => {
+      const transmit = (messages: readonly Uint8Array[]) => messages.forEach((message) => socket.send(message))
+      socket.addEventListener("open", () => transmit(carrier.start()))
+      socket.addEventListener("message", (event) => {
+        const result = carrier.receive(new Uint8Array(event.data as ArrayBuffer))
+        transmit(result.send)
+        if (result.close) moqClose = result.close
+        for (const bytes of result.frames) received.push(decodeStrict(FrameSchema, bytes))
+        if (!result.ready || started) return
+        started = true
         if (phase === "hello") return
-        if (phase === "text") {
-          socket.send('{"operation":"session.list"}')
-          return
-        }
         const hello = fixtures.find((entry) => entry.name === "hello")!.frame
         expect(hello.body.case === "hello", "Missing independent Hello")
         const bytes = toBinary(FrameSchema, { ...hello, body: { case: "hello", value: { ...hello.body.value, role } } })
@@ -361,13 +369,14 @@ async function relayBoundaryMatrix() {
           phase === "concatenated"
             ? toBinary(FrameSchema, fixtures.find((entry) => entry.name === "ping")!.frame)
             : new Uint8Array()
-        socket.send(new Uint8Array([...bytes, ...ping]))
+        transmit(carrier.send(new Uint8Array([...bytes, ...ping])))
       })
       try {
         const closed = await new Promise<CloseEvent>((resolve) =>
           socket.addEventListener("close", resolve, { once: true }),
         )
-        expect(closed.code === 1008, `${role} ${phase} deadline: ${closed.code} ${closed.reason}`)
+        const code = moqClose?.code ?? closed.code
+        expect(code === 1008, `${role} ${phase} deadline: ${code} ${closed.reason}`)
         expect(
           received.filter((frame) => frame.body.case === "ready").length === (phase === "confirmation" ? 1 : 0),
           `${role} unexpected handshake delivery in ${phase}`,
@@ -382,8 +391,8 @@ async function relayBoundaryMatrix() {
       }
     }
   }
-  const agentURL = `${origin.replace("http", "ws")}/ws/v5/agent`
-  const clientURL = `${origin.replace("http", "ws")}/ws/v5/client?device=${device.deviceID}`
+  const agentURL = `${origin.replace("http", "ws")}/moq/v5/agent`
+  const clientURL = `${origin.replace("http", "ws")}/moq/v5/client?device=${device.deviceID}`
   const agentHeaders = { authorization: `Bearer ${credential.accessToken}` }
   const clientHeaders = { cookie: `yc_session=${cookie}`, origin }
   const predecessor = new TestPeer(agentURL, agentHeaders, PeerRole.AGENT)
@@ -556,7 +565,7 @@ try {
   for (let index = 0; index < 2; index++)
     peers.push(
       new TestPeer(
-        `${origin.replace("http", "ws")}/ws/v5/client?device=${owner.deviceID}`,
+        `${origin.replace("http", "ws")}/moq/v5/client?device=${owner.deviceID}`,
         { cookie: `yc_session=${cookie}`, origin },
         PeerRole.REMOTE_CLIENT,
       ),

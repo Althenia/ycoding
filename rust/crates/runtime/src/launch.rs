@@ -568,7 +568,7 @@ fn production_environment(
         .collect()
 }
 
-pub fn health_json(identity: &Identity) -> String {
+pub fn health_json(identity: &Identity, moq_port: u16, certificates: &[String]) -> String {
     let mut object = JsonObject::new();
     object.insert(LosslessString::from("healthy"), JsonValue::Bool(true));
     object.insert(
@@ -583,6 +583,21 @@ pub fn health_json(identity: &Identity) -> String {
         LosslessString::from("sourceEpoch"),
         JsonValue::String(LosslessString::from(identity.source_epoch.as_str())),
     );
+    let mut moq = JsonObject::new();
+    moq.insert(
+        LosslessString::from("port"),
+        JsonValue::Number(f64::from(moq_port)),
+    );
+    moq.insert(
+        LosslessString::from("certificateSha256"),
+        JsonValue::Array(
+            certificates
+                .iter()
+                .map(|digest| JsonValue::String(LosslessString::from(digest.as_str())))
+                .collect(),
+        ),
+    );
+    object.insert(LosslessString::from("moq"), JsonValue::Object(moq));
     stringify_json(&JsonValue::Object(object))
 }
 

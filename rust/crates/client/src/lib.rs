@@ -97,24 +97,21 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(endpoint: Endpoint) -> Result<Self, Error> {
-        let (health, socket) = endpoint.open().await?;
+        let (health, carrier) = endpoint.open().await?;
         let client =
-            Self::from_socket(socket, health.source_epoch, health.version, health.pid).await?;
+            Self::from_carrier(carrier, health.source_epoch, health.version, health.pid).await?;
         endpoint.verify_registration().await?;
         Ok(client)
     }
 
-    async fn from_socket<S>(
-        socket: tokio_tungstenite::WebSocketStream<S>,
+    async fn from_carrier(
+        carrier: ycoding_moq::Carrier,
         source_epoch: String,
         version: String,
         pid: u32,
-    ) -> Result<Self, Error>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
-    {
+    ) -> Result<Self, Error> {
         let source_epoch = Arc::<str>::from(source_epoch);
-        let owner = driver::open(socket, source_epoch.clone()).await?;
+        let owner = driver::open(carrier, source_epoch.clone()).await?;
         Ok(Self {
             owner,
             source_epoch,

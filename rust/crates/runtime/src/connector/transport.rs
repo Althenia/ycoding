@@ -1,7 +1,6 @@
 use super::{ConnectionFailure, Control, Credentials, Error, Intent, Peer, State, quota};
 use crate::{Bulk, Dispatcher, Environment, Settled, ids};
 use axum::http::header::AUTHORIZATION;
-use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -16,11 +15,9 @@ use tokio::{
     sync::{Mutex, Notify, Semaphore, mpsc, watch},
     task::JoinHandle,
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{self, client::IntoClientRequest, protocol::WebSocketConfig},
-};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use ycoding_core::event_feed::{Payload, Scope, Subscriber};
+use ycoding_moq::Incoming;
 use ycoding_protocol::{
     CONTRACT_DIGEST,
     connection::{Config, Connection, Decision, ProtocolError},
@@ -437,20 +434,16 @@ async fn connect(
         .map_err(|_| Error::Unauthorized)?;
     axum::http::HeaderValue::set_sensitive(&mut authorization, true);
     request.headers_mut().insert(AUTHORIZATION, authorization);
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(limits::CLIENT_FRAME_BYTES as usize))
-        .max_frame_size(Some(limits::CLIENT_FRAME_BYTES as usize));
     let upgrade = tokio::time::timeout(
         Duration::from_secs(10),
-        connect_async_with_config(request, Some(config), false),
+        ycoding_moq::dial_websocket(request, limits::CLIENT_FRAME_BYTES),
     )
     .await
     .map_err(|_| Error::from(ConnectionFailure::UpgradeTimedOut))
     .inspect_err(|error| startup_failure(*error, StartupStage::Socket))?;
-    let (mut socket, _) = upgrade
+    let mut carrier = upgrade
         .map_err(|error| match error {
-            tungstenite::Error::Http(response) => {
-                let status = response.status().as_u16();
+            ycoding_moq::Error::Status(status) => {
                 tracing::debug!(status, "remote relay declined websocket upgrade");
                 match status {
                     401 => Error::Unauthorized,
@@ -458,8 +451,13 @@ async fn connect(
                     status => ConnectionFailure::UpgradeRefused(status).into(),
                 }
             }
-            tungstenite::Error::Tls(_) => ConnectionFailure::Tls.into(),
-            _ => ConnectionFailure::Open.into(),
+            ycoding_moq::Error::Tls => ConnectionFailure::Tls.into(),
+            ycoding_moq::Error::Timeout => ConnectionFailure::UpgradeTimedOut.into(),
+            ycoding_moq::Error::Closed(code) => closed(code, false),
+            ycoding_moq::Error::Subprotocol | ycoding_moq::Error::Protocol => Error::Incompatible,
+            ycoding_moq::Error::Io(_) | ycoding_moq::Error::Transport(_) => {
+                ConnectionFailure::Open.into()
+            }
         })
         .inspect_err(|error| startup_failure(*error, StartupStage::Socket))?;
     if !control.current(intent.generation) {
@@ -615,13 +613,6 @@ async fn connect(
                 _ => None,
             };
             let length = bytes.len() as u64;
-            tokio::time::timeout(
-                Duration::from_millis(environment.services.budgets.delivery_timeout_ms),
-                std::future::poll_fn(|context| socket.poll_ready_unpin(context)),
-            )
-            .await
-            .map_err(|_| ConnectionFailure::Write)?
-            .map_err(|_| ConnectionFailure::Write)?;
             if !control.current(intent.generation) {
                 return Err(Error::Transport);
             }
@@ -636,19 +627,12 @@ async fn connect(
                 tracing::debug!(category = ?close.category, code = close.code, length, "remote connection closed at handoff");
                 return Err(driver.protocol_close(close.category));
             }
-            socket
-                .start_send_unpin(tungstenite::Message::Binary(bytes.into()))
-                .map_err(|_| ConnectionFailure::Write)?;
+            if !carrier.send(bytes) {
+                return Err(ConnectionFailure::Write.into());
+            }
             if let Some(id) = association {
                 driver.settle_subscription(&id)?;
             }
-            tokio::time::timeout(
-                Duration::from_millis(environment.services.budgets.delivery_timeout_ms),
-                socket.flush(),
-            )
-            .await
-            .map_err(|_| ConnectionFailure::Write)?
-            .map_err(|_| ConnectionFailure::Write)?;
             next_send = Instant::now() + Duration::from_millis(25);
             sent = true;
         }
@@ -704,37 +688,25 @@ async fn connect(
                     driver.complete(settled)?;
                 }
             },
-            incoming = socket.next() => {
+            incoming = carrier.recv() => {
                 let bytes = match incoming {
-                    Some(Ok(tungstenite::Message::Binary(bytes))) => bytes,
-                    Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_))) => continue,
-                    Some(Ok(tungstenite::Message::Close(close))) => {
-                        let code = close.map(|frame| u16::from(frame.code));
-                        tracing::debug!(?code, established = driver.established, "remote websocket closed by peer");
-                        return Err(match code {
-                            Some(4401) if driver.established => ConnectionFailure::CredentialRenewal.into(),
-                            Some(4401) => Error::Unauthorized,
-                            Some(4403) => Error::Forbidden,
-                            Some(4409) => Error::Conflict,
-                            code => ConnectionFailure::Closed { code, established: driver.established }.into(),
-                        });
-                    }
-                    Some(Ok(tungstenite::Message::Text(_))) => return Err(Error::Incompatible),
-                    Some(Err(tungstenite::Error::Capacity(error))) => {
-                        tracing::debug!(?error, "remote websocket capacity failed");
-                        return Err(Error::Incompatible);
-                    },
-                    Some(Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake))) | None => {
+                    Incoming::Frame(bytes) => bytes,
+                    Incoming::Closed { code: None, .. } => {
+                        tracing::debug!(established = driver.established, "remote session ended without a close code");
                         return Err(ConnectionFailure::EndedWithoutClose { established: driver.established }.into());
                     }
-                    Some(Err(tungstenite::Error::Io(error))) => {
-                        return Err(ConnectionFailure::Read(error.kind()).into());
+                    Incoming::Closed { code, .. } => {
+                        tracing::debug!(?code, established = driver.established, "remote session closed by peer");
+                        return Err(closed(code, driver.established));
                     }
-                    Some(Err(tungstenite::Error::Protocol(_))) => {
-                        tracing::debug!("remote websocket protocol failed");
+                    Incoming::Oversized(length) => {
+                        tracing::debug!(length, "remote frame exceeds the frame cap");
                         return Err(Error::Incompatible);
-                    },
-                    _ => return Err(Error::Transport),
+                    }
+                    Incoming::Failed => {
+                        tracing::debug!("remote MoQ carrier failed");
+                        return Err(Error::Incompatible);
+                    }
                 };
                 let token = driver.machine.admit_incoming(bytes.len() as u64).ok_or_else(|| {
                     tracing::debug!("remote frame admission failed");
@@ -817,7 +789,7 @@ async fn connect(
                         Decision::Closed(close) => {
                             let reason = close.reason();
                             tracing::debug!(category = ?close.category, code = close.code, %reason, "remote connection closed while receiving");
-                            let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(Some(tungstenite::protocol::CloseFrame { code: close.code.into(), reason: reason.as_ref().into() }))).await;
+                            carrier.close(close.code, reason.as_ref()).await;
                             return Err(driver.protocol_close(close.category));
                         },
                         Decision::Send(_) => {},
@@ -829,6 +801,16 @@ async fn connect(
                 }
             }
         }
+    }
+}
+
+fn closed(code: Option<u16>, established: bool) -> Error {
+    match code {
+        Some(4401) if established => ConnectionFailure::CredentialRenewal.into(),
+        Some(4401) => Error::Unauthorized,
+        Some(4403) => Error::Forbidden,
+        Some(4409) => Error::Conflict,
+        code => ConnectionFailure::Closed { code, established }.into(),
     }
 }
 

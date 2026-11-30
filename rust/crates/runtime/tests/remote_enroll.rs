@@ -247,7 +247,7 @@ async fn local_enrollment_persists_and_remote_get_reports_the_redacted_device() 
     let enrolled = Credentials::enrolled(control.device()).await.unwrap();
     assert_eq!(
         enrolled.url(),
-        format!("ws://{}/ws/v5/agent", origin.trim_start_matches("http://"))
+        format!("ws://{}/moq/v5/agent", origin.trim_start_matches("http://"))
     );
 
     let identity = std::fs::read_to_string(state.join("remote-device.json")).unwrap();

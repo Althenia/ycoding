@@ -1,4 +1,5 @@
 use crate::Error;
+use reqwest::{StatusCode, header::AUTHORIZATION};
 use serde::Deserialize;
 use std::{
     fs::File,
@@ -7,16 +8,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{
-        self,
-        client::IntoClientRequest,
-        http::{StatusCode, header::AUTHORIZATION},
-        protocol::WebSocketConfig,
-    },
-};
 use url::{Host, Url};
+use ycoding_moq::{Carrier, LOCAL_PATH, dial_webtransport};
 use ycoding_protocol::limits;
 use ycoding_schema::source_epoch::SourceEpoch;
 
@@ -47,6 +40,14 @@ pub(crate) struct Health {
     pub(crate) version: String,
     pub(crate) pid: u32,
     pub(crate) source_epoch: String,
+    moq: Moq,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Moq {
+    port: u16,
+    certificate_sha256: Vec<String>,
 }
 
 impl Endpoint {
@@ -147,15 +148,7 @@ impl Endpoint {
         Ok(())
     }
 
-    pub(crate) async fn open(
-        &self,
-    ) -> Result<
-        (
-            Health,
-            WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
-        ),
-        Error,
-    > {
+    pub(crate) async fn open(&self) -> Result<(Health, Carrier), Error> {
         self.verify_registration().await?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -164,7 +157,11 @@ impl Endpoint {
             .timeout(DIAL_TIMEOUT)
             .build()
             .map_err(|_| Error::Transport("health client"))?;
-        let (request, socket_request) = self.requests(&client)?;
+        let request = self.health_request(&client)?;
+        let token = request
+            .headers()
+            .get(AUTHORIZATION)
+            .map(|value| value.as_bytes().to_vec());
         let mut response = client
             .execute(request)
             .await
@@ -184,57 +181,41 @@ impl Endpoint {
         let health = self.health(&body)?;
         self.verify_registration().await?;
 
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(limits::SERVER_FRAME_BYTES as usize))
-            .max_frame_size(Some(limits::SERVER_FRAME_BYTES as usize));
-        let (socket, _) = tokio::time::timeout(
+        let carrier = tokio::time::timeout(
             DIAL_TIMEOUT,
-            connect_async_with_config(socket_request, Some(config), true),
+            dial_webtransport(
+                self.carrier_url(health.moq.port)?,
+                pins(&health.moq.certificate_sha256)?,
+                token.as_deref(),
+                limits::SERVER_FRAME_BYTES,
+            ),
         )
         .await
-        .map_err(|_| Error::Transport("WebSocket handshake timeout"))?
+        .map_err(|_| Error::Transport("MoQ handshake timeout"))?
         .map_err(|error| match error {
-            tungstenite::Error::Http(response) => {
-                check_status(response.status(), StatusCode::SWITCHING_PROTOCOLS)
-                    .err()
-                    .unwrap_or(Error::Transport("WebSocket handshake"))
-            }
-            _ => Error::Transport("WebSocket handshake"),
+            ycoding_moq::Error::Closed(Some(4401 | 4403)) => Error::Authentication,
+            _ => Error::Transport("MoQ handshake"),
         })?;
-        Ok((health, socket))
+        Ok((health, carrier))
     }
 
-    fn requests(
-        &self,
-        client: &reqwest::Client,
-    ) -> Result<(reqwest::Request, tungstenite::handshake::client::Request), Error> {
+    fn health_request(&self, client: &reqwest::Client) -> Result<reqwest::Request, Error> {
         let mut health_url = self.origin.clone();
         health_url.set_path("/api/health");
-        let mut socket_url = self.origin.clone();
-        let scheme = if self.origin.scheme() == "http" {
-            "ws"
-        } else {
-            "wss"
-        };
-        socket_url
-            .set_scheme(scheme)
-            .map_err(|()| Error::InvalidEndpoint)?;
-        socket_url.set_path("/ws/v5/local");
         let mut request = client.get(health_url);
         if let Some(password) = &self.password {
             request = request.basic_auth("ycoding", Some(password.as_str()));
         }
-        let request = request.build().map_err(|_| Error::InvalidEndpoint)?;
-        let mut socket_request = socket_url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| Error::InvalidEndpoint)?;
-        if let Some(auth) = request.headers().get(AUTHORIZATION) {
-            socket_request
-                .headers_mut()
-                .insert(AUTHORIZATION, auth.clone());
-        }
-        Ok((request, socket_request))
+        request.build().map_err(|_| Error::InvalidEndpoint)
+    }
+
+    fn carrier_url(&self, port: u16) -> Result<Url, Error> {
+        let mut url = self.origin.clone();
+        url.set_scheme("https")
+            .and_then(|()| url.set_port(Some(port)))
+            .map_err(|()| Error::InvalidEndpoint)?;
+        url.set_path(LOCAL_PATH);
+        Ok(url)
     }
 
     fn health(&self, body: &[u8]) -> Result<Health, Error> {
@@ -243,9 +224,11 @@ impl Endpoint {
             || health.version.is_empty()
             || health.pid == 0
             || SourceEpoch::new(health.source_epoch.as_str()).is_err()
+            || health.moq.port == 0
         {
             return Err(Error::InvalidHealth);
         }
+        pins(&health.moq.certificate_sha256)?;
         if self.managed.as_ref().is_some_and(|(_, registered)| {
             registered.id != health.source_epoch
                 || registered.pid != health.pid
@@ -280,6 +263,32 @@ fn read_registration(path: &Path) -> Result<Registration, Error> {
     serde_json::from_slice(&contents).map_err(|_| Error::InvalidRegistration)
 }
 
+fn pins(digests: &[String]) -> Result<Vec<[u8; 32]>, Error> {
+    if digests.is_empty() {
+        return Err(Error::InvalidHealth);
+    }
+    digests
+        .iter()
+        .map(|digest| {
+            let digest = digest.as_bytes();
+            if digest.len() != 64
+                || !digest
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+            {
+                return Err(Error::InvalidHealth);
+            }
+            Ok(std::array::from_fn(|index| {
+                let nibble = |byte: u8| match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    _ => byte - b'a' + 10,
+                };
+                nibble(digest[index * 2]) << 4 | nibble(digest[index * 2 + 1])
+            }))
+        })
+        .collect()
+}
+
 fn check_status(status: StatusCode, expected: StatusCode) -> Result<(), Error> {
     match status {
         _ if status == expected => Ok(()),
@@ -291,37 +300,39 @@ fn check_status(status: StatusCode, expected: StatusCode) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Endpoint, Error, Registration, StatusCode, check_status};
+    use super::{AUTHORIZATION, Endpoint, Error, Registration, StatusCode, check_status};
     use std::path::Path;
-    use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+
+    const MOQ: &str = r#""moq":{"port":4433,"certificateSha256":["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]}"#;
+
+    fn body(fields: &str) -> Vec<u8> {
+        format!("{{{fields},{MOQ}}}").into_bytes()
+    }
 
     #[test]
     fn endpoint_auth_stays_on_the_selected_origin() {
         let endpoint =
             Endpoint::explicit("https://example.test:8443", Some("fixture".into())).unwrap();
-        let (health, socket) = endpoint.requests(&reqwest::Client::new()).unwrap();
+        let health = endpoint.health_request(&reqwest::Client::new()).unwrap();
         assert_eq!(health.method(), reqwest::Method::GET);
         assert_eq!(
             health.url().as_str(),
             "https://example.test:8443/api/health"
         );
-        assert_eq!(socket.uri(), "wss://example.test:8443/ws/v5/local");
         assert_eq!(
             health.headers()[AUTHORIZATION],
             "Basic eWNvZGluZzpmaXh0dXJl"
         );
         assert_eq!(
-            socket.headers()[AUTHORIZATION],
-            health.headers()[AUTHORIZATION]
+            endpoint.carrier_url(4433).unwrap().as_str(),
+            "https://example.test:4433/moq/v5/local"
         );
-        assert!(socket.headers()[AUTHORIZATION].is_sensitive());
 
-        let (health, socket) = Endpoint::explicit("http://127.0.0.1:8080", None)
+        let health = Endpoint::explicit("http://127.0.0.1:8080", None)
             .unwrap()
-            .requests(&reqwest::Client::new())
+            .health_request(&reqwest::Client::new())
             .unwrap();
         assert!(!health.headers().contains_key(AUTHORIZATION));
-        assert!(!socket.headers().contains_key(AUTHORIZATION));
         assert!(matches!(
             check_status(StatusCode::TEMPORARY_REDIRECT, StatusCode::OK),
             Err(Error::Redirect)
@@ -346,6 +357,31 @@ mod tests {
     }
 
     #[test]
+    fn health_requires_a_well_formed_moq_endpoint() {
+        let endpoint = Endpoint::explicit("http://127.0.0.1:5151", None).unwrap();
+        let identity = r#""healthy":true,"version":"test-v5","pid":42,"sourceEpoch":"source-a""#;
+        assert_eq!(endpoint.health(&body(identity)).unwrap().moq.port, 4433);
+        for moq in [
+            "",
+            r#","moq":null"#,
+            r#","moq":{"port":4433}"#,
+            r#","moq":{"port":0,"certificateSha256":["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]}"#,
+            r#","moq":{"port":4433,"certificateSha256":[]}"#,
+            r#","moq":{"port":4433,"certificateSha256":["00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff"]}"#,
+            r#","moq":{"port":4433,"certificateSha256":["0011"]}"#,
+            r#","moq":{"port":70000,"certificateSha256":["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]}"#,
+        ] {
+            assert!(
+                matches!(
+                    endpoint.health(format!("{{{identity}{moq}}}").as_bytes()),
+                    Err(Error::InvalidHealth)
+                ),
+                "{moq}"
+            );
+        }
+    }
+
+    #[test]
     fn managed_health_fences_registration_identity() {
         let registration = Registration {
             id: "source-a".into(),
@@ -358,27 +394,27 @@ mod tests {
         let endpoint = Endpoint::from_registration(path, registration.clone(), "test-v5").unwrap();
         assert_eq!(
             endpoint
-                .health(
-                    br#"{"healthy":true,"version":"test-v5","pid":42,"sourceEpoch":"source-a"}"#
-                )
+                .health(&body(
+                    r#""healthy":true,"version":"test-v5","pid":42,"sourceEpoch":"source-a""#
+                ))
                 .unwrap()
                 .source_epoch,
             "source-a"
         );
-        for body in [
-            &br#"{"healthy":true,"version":"test-v5","pid":43,"sourceEpoch":"source-a"}"#[..],
-            &br#"{"healthy":true,"version":"test-v5","pid":42,"sourceEpoch":"source-b"}"#[..],
-            &br#"{"healthy":true,"version":"other-v5","pid":42,"sourceEpoch":"source-a"}"#[..],
+        for fields in [
+            r#""healthy":true,"version":"test-v5","pid":43,"sourceEpoch":"source-a""#,
+            r#""healthy":true,"version":"test-v5","pid":42,"sourceEpoch":"source-b""#,
+            r#""healthy":true,"version":"other-v5","pid":42,"sourceEpoch":"source-a""#,
         ] {
             assert!(matches!(
-                endpoint.health(body),
+                endpoint.health(&body(fields)),
                 Err(Error::IdentityMismatch)
             ));
         }
         assert!(matches!(
-            endpoint.health(
-                br#"{"healthy":false,"version":"test-v5","pid":42,"sourceEpoch":"source-a"}"#
-            ),
+            endpoint.health(&body(
+                r#""healthy":false,"version":"test-v5","pid":42,"sourceEpoch":"source-a""#
+            )),
             Err(Error::InvalidHealth)
         ));
         assert!(matches!(
@@ -386,16 +422,16 @@ mod tests {
             Err(Error::IdentityMismatch)
         ));
         let client = reqwest::Client::new();
-        for (raw, health_url, ws_url) in [
+        for (raw, health_url, carrier_url) in [
             (
                 "http://0.0.0.0:5151",
                 "http://127.0.0.1:5151/api/health",
-                "ws://127.0.0.1:5151/ws/v5/local",
+                "https://127.0.0.1:4433/moq/v5/local",
             ),
             (
                 "http://[::]:5151",
                 "http://[::1]:5151/api/health",
-                "ws://[::1]:5151/ws/v5/local",
+                "https://[::1]:4433/moq/v5/local",
             ),
         ] {
             let managed = Endpoint::from_registration(
@@ -407,9 +443,9 @@ mod tests {
                 "test-v5",
             )
             .unwrap();
-            let (health, ws) = managed.requests(&client).unwrap();
+            let health = managed.health_request(&client).unwrap();
             assert_eq!(health.url().as_str(), health_url);
-            assert_eq!(ws.uri(), ws_url);
+            assert_eq!(managed.carrier_url(4433).unwrap().as_str(), carrier_url);
             assert_eq!(managed.managed.as_ref().unwrap().1.url, raw);
             assert!(matches!(
                 Endpoint::private(raw, "fixture".into(), 42, "test-v5"),
