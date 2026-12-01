@@ -23,6 +23,12 @@ pub enum DiffView {
     Unified,
 }
 
+impl DiffView {
+    pub fn uses_split(self, patch_width: f32) -> bool {
+        self == Self::Split || self == Self::Auto && patch_width >= 768.
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiffPreferences {
     pub view: DiffView,

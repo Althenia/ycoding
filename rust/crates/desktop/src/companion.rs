@@ -2,6 +2,8 @@ use crate::presentation::{COMPANION_DOCK_MIN_WIDTH, Presentation, PresentationCh
 use crate::ui::{Page, Read, State};
 use crate::workspace::{Activity, FileChange};
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod patch;
 mod reads;
 pub(crate) use reads::{Output, context_report, read, step_cache};
 

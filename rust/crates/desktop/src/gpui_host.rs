@@ -2954,9 +2954,17 @@ impl Desktop {
             && self.system.is_none();
         let content = if show_companion {
             let full = self.companion_full_changes();
+            let rail_width = if self.layout.list_collapsed {
+                0.
+            } else {
+                f32::from(width)
+            };
+            let available = f32::from(window.viewport_size().width)
+                - gpui_view::ACTIVITY_RAIL_WIDTH
+                - rail_width;
             companion::layout(
                 content,
-                self.companion_panel(palette),
+                self.companion_panel(palette, available),
                 self.companion.docked,
                 full,
             )

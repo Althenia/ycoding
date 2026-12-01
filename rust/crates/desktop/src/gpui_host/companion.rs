@@ -1,8 +1,17 @@
 use super::*;
+use crate::companion::patch::{self, Cell, Kind, Row};
 use crate::{
     companion::{Companion, ContextLevel, Owner, Query, Request, Section, Snapshot, Tab},
     ui::DisplayValue,
 };
+
+#[derive(Clone, Copy)]
+struct PatchDisplay {
+    view: presentation::DiffView,
+    wrap: bool,
+    available: f32,
+    palette: presentation::ShellPalette,
+}
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -433,6 +442,7 @@ impl Desktop {
     pub(super) fn companion_panel(
         &self,
         palette: presentation::ShellPalette,
+        available: f32,
     ) -> gpui::Stateful<Div> {
         let tab = self.visible_companion_tab();
         let data = self.companion_data();
@@ -446,7 +456,7 @@ impl Desktop {
         } else {
             match tab {
                 Tab::Activity | Tab::Running => self.companion_activity(data, tab),
-                Tab::Changes => self.companion_changes(data),
+                Tab::Changes => self.companion_changes(data, palette, available),
                 Tab::Context => self.companion_context(data, palette),
             }
         };
@@ -759,22 +769,33 @@ impl Desktop {
         body
     }
 
-    fn companion_changes(&self, data: Option<&Snapshot>) -> Div {
+    fn companion_changes(
+        &self,
+        data: Option<&Snapshot>,
+        palette: presentation::ShellPalette,
+        available: f32,
+    ) -> Div {
         let mut body = column().gap_2().child(title("Captured changes"))
             .child(self.companion_button("full-companion-changes",if self.companion_full_changes() { "Compact changes view" } else { "Open full changes page" },None,Action::FullChanges))
             .child(self.companion_button("refresh-companion-changes","Refresh changes",None,Action::Refresh))
             .child("Captured changes belong to this Session. Turn filters cover loaded captured inputs.");
         let full = self.companion_full_changes();
         let prefs = self.appearance.diff;
-        if full {
-            let sender = self.sender.clone();
-            body = body.child(changes_display_controls(
-                prefs,
-                Rc::new(move |change| {
-                    let _ = sender.send(super::Action::Presentation(change));
-                }),
-            ));
-        }
+        let display = PatchDisplay {
+            view: prefs.view,
+            wrap: prefs.wrap,
+            // Companion content has two 12-point insets and a 1-point leading border.
+            available: (if full { available } else { available.min(320.) }) - 25.,
+            palette,
+        };
+        let sender = self.sender.clone();
+        body = body.child(changes_display_controls(
+            prefs,
+            full,
+            Rc::new(move |change| {
+                let _ = sender.send(super::Action::Presentation(change));
+            }),
+        ));
         let mut turn = None;
         match data.map(|data| &data.changes) {
             Some(Read::Ready(changes)) => {
@@ -871,14 +892,20 @@ impl Desktop {
                     } else {
                         self.companion.path.as_deref()
                     };
-                    body = self.change_row(body, file, &file.path, selected, !full);
+                    body = self.change_row(
+                        body,
+                        file,
+                        &file.path,
+                        selected,
+                        (!full).then_some(display),
+                    );
                 }
             }
             if full {
                 for file in patches {
                     body = body
                         .child(title(&view::safe_text(&file.path)))
-                        .child(captured_patch(&file.path, &file.patch, prefs.wrap));
+                        .child(display_patch(&file.path, &file.patch, display));
                 }
             }
         }
@@ -896,7 +923,7 @@ impl Desktop {
             if let Some(path) = node.path.as_deref()
                 && let Some(file) = files.get(path)
             {
-                rows = self.change_row(rows, file, &node.name, selected, false);
+                rows = self.change_row(rows, file, &node.name, selected, None);
             }
             if !node.children.is_empty() {
                 if node.path.is_none() {
@@ -914,7 +941,7 @@ impl Desktop {
         file: &crate::workspace::FileChange,
         label: &str,
         selected: Option<&str>,
-        compact: bool,
+        compact: Option<PatchDisplay>,
     ) -> Div {
         let path = &file.path;
         let selected = selected == Some(path.as_str());
@@ -929,7 +956,7 @@ impl Desktop {
                 format!("companion-file-{path}"),
                 label,
                 Some(selected),
-                Action::File((!selected || !compact).then(|| path.clone())),
+                Action::File((!selected || compact.is_none()).then(|| path.clone())),
             )
             .aria_label(format!(
                 "{} · +{} −{}",
@@ -938,8 +965,8 @@ impl Desktop {
                 file.deletions
             )),
         )
-        .when(compact && selected, |body| {
-            body.child(captured_patch(path, &file.patch, true))
+        .when_some(compact.filter(|_| selected), |body, display| {
+            body.child(display_patch(path, &file.patch, display))
         })
     }
 
@@ -1471,6 +1498,7 @@ fn surface(
 
 fn changes_display_controls(
     prefs: presentation::DiffPreferences,
+    full: bool,
     submit: Rc<dyn Fn(PresentationChange)>,
 ) -> impl IntoElement {
     let mut controls = div()
@@ -1508,7 +1536,10 @@ fn changes_display_controls(
                 ..prefs
             },
         ),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| full)
+    {
         let submit = submit.clone();
         controls = controls.child(gpui_view::action_button(
             id.into(),
@@ -1518,7 +1549,176 @@ fn changes_display_controls(
             Rc::new(move || submit(PresentationChange::Diff(next))),
         ));
     }
-    controls
+    let mut view_mode = div()
+        .id("captured-diff-view")
+        .role(Role::RadioGroup)
+        .aria_label("Diff view")
+        .flex()
+        .flex_wrap()
+        .gap_1();
+    use presentation::DiffView::{Auto, Split, Unified};
+    for (id, label, view) in [
+        ("captured-diff-auto", "Automatic", Auto),
+        ("captured-diff-split", "Split", Split),
+        ("captured-diff-unified", "Unified", Unified),
+    ] {
+        let submit = submit.clone();
+        view_mode = view_mode.child(
+            gpui_view::action_button(
+                id.into(),
+                label.into(),
+                label.into(),
+                Some(prefs.view == view),
+                Rc::new(move || {
+                    submit(PresentationChange::Diff(presentation::DiffPreferences {
+                        view,
+                        ..prefs
+                    }))
+                }),
+            )
+            .role(Role::RadioButton),
+        );
+    }
+    controls.child(view_mode)
+}
+
+fn display_patch(path: &str, input: &str, display: PatchDisplay) -> gpui::Stateful<Div> {
+    let Some(patch) = patch::parse(input) else {
+        let fallback = if input.is_empty() {
+            "No text patch is available for this file."
+        } else {
+            input
+        };
+        return captured_patch(path, fallback, display.wrap);
+    };
+    let split = display.view.uses_split(display.available);
+    let label = if split { "Split diff" } else { "Unified diff" };
+    let rows = if split { patch.split } else { patch.unified };
+    let mut body = column()
+        .gap_0()
+        .font_family("JetBrains Mono")
+        .text_size(px(12.))
+        .scene_probe(if split {
+            "captured-split"
+        } else {
+            "captured-unified"
+        });
+    let heading = if split {
+        div()
+            .flex()
+            .w_full()
+            .child(
+                diff_half()
+                    .debug_selector(|| "captured-diff-original".into())
+                    .child("Original"),
+            )
+            .child(
+                diff_half()
+                    .debug_selector(|| "captured-diff-modified".into())
+                    .child("Modified"),
+            )
+    } else {
+        div()
+            .flex()
+            .w_full()
+            .child(diff_number("Before".into()))
+            .child(diff_number("After".into()))
+            .child("Code")
+    };
+    body = body.child(
+        heading
+            .border_b_1()
+            .border_color(rgb(display.palette.divider)),
+    );
+    if !display.wrap {
+        let longest = input
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or_default();
+        let width = longest as f32 * 12. + 112.;
+        body =
+            body.whitespace_nowrap()
+                .flex_none()
+                .min_w(px(if split { width * 2. } else { width }));
+    }
+    for row in rows {
+        body = body.child(match row {
+            Row::Hunk(text) => div()
+                .text_color(rgb(display.palette.secondary_ink))
+                .child(view::safe_text(text)),
+            Row::Line { old, new } if split => div()
+                .flex()
+                .w_full()
+                .child(diff_half().child(diff_cell(old, display.palette)))
+                .child(diff_half().child(diff_cell(new, display.palette))),
+            Row::Line { old, new } => {
+                let cell = old.or(new).expect("parsed patch line has a side");
+                let prefix = match cell.kind {
+                    Kind::Context => ' ',
+                    Kind::Added => '+',
+                    Kind::Removed => '−',
+                };
+                div()
+                    .flex()
+                    .w_full()
+                    .child(diff_line_number(old))
+                    .child(diff_line_number(new))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_color(rgb(diff_color(cell.kind, display.palette)))
+                            .child(format!("{prefix}{}", view::safe_text(cell.text))),
+                    )
+            }
+        });
+    }
+    div()
+        .id(format!("captured-patch-{path}"))
+        .role(Role::Region)
+        .aria_label(format!("{label} · {}", view::safe_text(path)))
+        .min_w_0()
+        .w_full()
+        .when(!display.wrap, |region| region.flex().overflow_x_scroll())
+        .child(body)
+}
+
+fn diff_half() -> Div {
+    div().flex().flex_1().min_w_0().px_1()
+}
+
+fn diff_number(text: String) -> Div {
+    div().w(px(56.)).flex_none().px_1().child(text)
+}
+
+fn diff_line_number(cell: Option<Cell<'_>>) -> Div {
+    diff_number(
+        cell.map(|value| value.number.to_string())
+            .unwrap_or_default(),
+    )
+}
+
+fn diff_cell(cell: Option<Cell<'_>>, palette: presentation::ShellPalette) -> Div {
+    let mut body = div().flex().w_full().min_w_0();
+    if let Some(cell) = cell {
+        body = body.child(diff_line_number(Some(cell))).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(rgb(diff_color(cell.kind, palette)))
+                .child(view::safe_text(cell.text)),
+        );
+    }
+    body
+}
+
+fn diff_color(kind: Kind, palette: presentation::ShellPalette) -> u32 {
+    match kind {
+        Kind::Context => palette.ink,
+        Kind::Added => palette.green_graphic,
+        Kind::Removed => palette.coral_graphic,
+    }
 }
 
 fn captured_patch(path: &str, patch: &str, wrap: bool) -> gpui::Stateful<Div> {
@@ -1591,6 +1791,7 @@ mod tests {
                 let changes = self.changes.clone();
                 changes_display_controls(
                     self.prefs,
+                    true,
                     Rc::new(move |change| changes.borrow_mut().push(change)),
                 )
             }
@@ -1613,6 +1814,8 @@ mod tests {
         cx.simulate_click(tree.center(), Default::default());
         let single = cx.debug_bounds("captured-diff-single").unwrap();
         cx.simulate_click(single.center(), Default::default());
+        let unified = cx.debug_bounds("captured-diff-unified").unwrap();
+        cx.simulate_click(unified.center(), Default::default());
         assert_eq!(
             &*changes.borrow(),
             &[
@@ -1628,8 +1831,44 @@ mod tests {
                     single: true,
                     ..prefs
                 }),
+                PresentationChange::Diff(presentation::DiffPreferences {
+                    view: presentation::DiffView::Unified,
+                    ..prefs
+                }),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn automatic_captured_patch_reflows_to_split_columns_at_the_reference_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Diff;
+
+        impl Render for Diff {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                display_patch(
+                    "a.ts",
+                    "@@ -1 +1 @@\n-before\n+after\n",
+                    PatchDisplay {
+                        view: presentation::DiffView::Auto,
+                        wrap: true,
+                        available: f32::from(window.viewport_size().width),
+                        palette: presentation::shell_palette("dark", true),
+                    },
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Diff);
+        cx.simulate_resize(size(px(767.), px(360.)));
+        assert!(cx.debug_bounds("captured-diff-original").is_none());
+        cx.simulate_resize(size(px(768.), px(360.)));
+        let old = cx.debug_bounds("captured-diff-original").unwrap();
+        let new = cx.debug_bounds("captured-diff-modified").unwrap();
+        assert_eq!(old.top(), new.top());
+        assert!(old.right() <= new.left());
+        assert_eq!(old.size.width, new.size.width);
     }
 
     #[gpui::test]
