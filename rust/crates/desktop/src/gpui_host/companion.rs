@@ -957,7 +957,7 @@ fn surface(
         .debug_selector(|| "companion-close".into())
         .flex()
         .flex_none()
-        .size(size(px(32.), px(32.)))
+        .size(px(32.))
         .items_center()
         .justify_center()
         .p_0()
