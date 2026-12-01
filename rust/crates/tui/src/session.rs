@@ -720,6 +720,11 @@ enum Action {
     Suspend,
 }
 
+fn selection_copy_key(key: &Key, macos: bool) -> bool {
+    matches!(key, Key::Ctrl('c'))
+        || matches!(key, Key::Chord(name, mods) if name == "c" && (mods.ctrl || (macos && (mods.command || mods.alt))))
+}
+
 impl App {
     pub(crate) fn backend_epoch(&self) -> &str {
         &self.epoch
@@ -973,8 +978,11 @@ impl App {
     }
 
     fn clipboard_binding(&self, commands: &[&str]) -> bool {
-        commands.contains(&"input_paste")
-            && matches!(self.modal, Modal::None)
+        commands.contains(&"input_paste") && self.draft_focused()
+    }
+
+    fn draft_focused(&self) -> bool {
+        matches!(self.modal, Modal::None)
             && self.recall_focus.is_none()
             && !crate::find::engaged(self)
             && !crate::composer::worker(self)
@@ -2065,9 +2073,7 @@ impl App {
                 }
             }
             ref copy
-                if (matches!(copy, Key::Ctrl('c'))
-                    || cfg!(target_os = "macos")
-                        && matches!(copy, Key::Chord(name, mods) if name == "c" && mods.command))
+                if selection_copy_key(copy, cfg!(target_os = "macos"))
                     && self
                         .text_selection
                         .as_ref()
@@ -2379,6 +2385,13 @@ impl App {
             }
             key => key,
         };
+        if selection_copy_key(&key, cfg!(target_os = "macos"))
+            && self.draft_focused()
+            && let Some(text) = self.draft.take_selected_text()
+            && !text.is_empty()
+        {
+            return Action::Copy(text);
+        }
         if matches!(self.modal, Modal::None)
             && !crate::composer::worker(self)
             && !self.draft.text().is_empty()
@@ -4589,6 +4602,7 @@ async fn while_waiting<F: Future>(
                 for key in event.keys {
                     match app.edit(key,dimensions) {
                         Action::Quit=>return Ok(None),
+                        Action::Copy(text)=>copy_selection(terminal,app,&text),
                         Action::Clipboard=>{
                             app.clipboard_pending=false;
                             app.clipboard_notice=None;
@@ -4599,6 +4613,23 @@ async fn while_waiting<F: Future>(
                 present(terminal,app,dimensions)?;
             }
         }
+    }
+}
+
+fn copy_selection(terminal: &mut Terminal, app: &mut App, text: &str) {
+    match terminal.copy(text) {
+        Ok(()) => {
+            if let Modal::Mcp(state) = &mut app.modal {
+                state.copied = true;
+            }
+        }
+        Err(error) => crate::actions::toast(
+            app,
+            crate::actions::Variant::Error,
+            None,
+            error.to_string(),
+            5000,
+        ),
     }
 }
 
@@ -6117,10 +6148,7 @@ async fn connected(
                             let result=terminal.copy(&clip.text);
                             crate::history::copied(app,&clip,result);
                         }
-                        Action::Copy(text)=>match terminal.copy(&text) {
-                            Ok(())=>if let Modal::Mcp(state)=&mut app.modal {state.copied=true;},
-                            Err(error)=>crate::actions::toast(app,crate::actions::Variant::Error,None,error.to_string(),5000),
-                        },
+                        Action::Copy(text)=>copy_selection(terminal,app,&text),
                         Action::Clipboard=>{
                             let serial=app.clipboard_serial;let epoch=app.epoch.clone();let id=app.id.clone();
                             jobs.spawn(async move {
@@ -6740,6 +6768,62 @@ mod tests {
         let screen = emulator.screen().contents();
         assert_eq!(screen.matches("Review [Image 1]").count(), 1);
         assert!(!screen.contains("clipboard.png"));
+    }
+
+    #[test]
+    fn keyboard_copy_clears_highlight_before_the_draft_clear_binding() {
+        let size = (100, 30);
+        let mut app = image_app("");
+        app.draft.clear();
+        app.draft.insert("abc雪");
+        for key in crate::terminal::decode_input(b"\x1b[H\x1b[C\x1b[1;2C") {
+            app.edit(key, size);
+        }
+        assert!(matches!(
+            app.edit(Key::Ctrl('c'), size),
+            Action::Copy(text) if text == "bc"
+        ));
+        assert_eq!(app.draft.text(), "abc雪");
+        assert_eq!(app.draft.selected_columns(0, 94, 5), None);
+
+        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::None));
+        assert!(app.draft.text().is_empty());
+        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+    }
+
+    #[test]
+    fn keyboard_copy_expands_compact_paste_and_keeps_image_staged() {
+        let size = (100, 30);
+        let mut app = image_app("Review ");
+        app.draft.paste("one\ntwo\nthree".into(), true);
+        let select_all = || crate::terminal::decode_input(b"\x1b[97;9u").pop().unwrap();
+
+        app.edit(select_all(), size);
+        app.edit(Key::Ctrl('p'), size);
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert!(!matches!(app.edit(Key::Ctrl('c'), size), Action::Copy(_)));
+        app.edit(Key::Escape, size);
+
+        app.edit(select_all(), size);
+        let before = app.draft.text();
+        assert_eq!(before, "Review [Image 1] one\ntwo\nthree");
+        assert!(matches!(
+            app.edit(Key::Ctrl('c'), size),
+            Action::Copy(text) if text == before
+        ));
+        assert_eq!(app.draft.text(), before);
+        assert_eq!(app.draft.attachments()[0].bytes, IMAGE);
+    }
+
+    #[test]
+    fn selection_copy_key_recognizes_macos_super_and_meta_reports() {
+        for report in [b"\x1b[99;9u".as_slice(), b"\x1bc"] {
+            let key = crate::terminal::decode_input(report).pop().unwrap();
+            assert!(selection_copy_key(&key, true));
+            assert!(!selection_copy_key(&key, false));
+        }
+        assert!(selection_copy_key(&Key::Ctrl('c'), true));
+        assert!(selection_copy_key(&Key::Ctrl('c'), false));
     }
 
     #[test]
@@ -9930,8 +10014,13 @@ mod tests {
             assert!(!matches!(app.edit(key, (100, 30)), Action::Copy(_)));
         }
         assert!(view::frame(&app, (100, 30)).lines[row].spans.iter().any(|(style, _)| style.background_color == Some(crossterm::style::Color::DarkGrey)));
+        app.draft.insert("draft selection");
+        app.draft.select_all();
         assert!(
             matches!(app.edit(Key::Ctrl('c'), (100, 30)), Action::Copy(text) if text == "clipboard target")
+        );
+        assert!(
+            matches!(app.edit(Key::Ctrl('c'), (100, 30)), Action::Copy(text) if text == "draft selection")
         );
     }
 

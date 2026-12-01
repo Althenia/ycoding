@@ -217,6 +217,15 @@ impl Editor {
         (anchor != cursor && start < end).then_some(start..end)
     }
 
+    pub fn take_selected_text(&mut self) -> Option<String> {
+        let range = self.selected_range();
+        self.clear_selection();
+        let range = range?;
+        let start = self.token_offset(range.start);
+        let end = self.token_offset(range.end);
+        self.text().get(start..end).map(str::to_owned)
+    }
+
     fn collapse_selection(&mut self, right: bool) -> bool {
         let range = self.selected_range();
         self.clear_selection();
