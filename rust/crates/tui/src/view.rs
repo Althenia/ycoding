@@ -2185,7 +2185,7 @@ pub(crate) fn session_frame(
         for (index, rail_line) in rail.lines.into_iter().enumerate() {
             let line = &mut lines[header_rows + index];
             *line = match placement {
-                crate::rail::Placement::Docked => crate::rail::join(line.clone(), rail_line),
+                crate::rail::Placement::Docked => crate::rail::join(line.clone(), rail_line, main),
                 crate::rail::Placement::Overlay => {
                     crate::rail::cover(line, width, rail_line, rail_cols)
                 }
@@ -2456,7 +2456,10 @@ mod tests {
     #[test]
     fn docked_rail_keeps_its_columns_on_short_transcript_and_capture_warning_rows() {
         let mut app = App::new(
-            ycoding_client::Location { directory: "/synthetic".into(), workspace_id: None },
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
             crate::launch::Selection::Exact("ses_test".into()),
         );
         let size = (192, 34);
@@ -2465,26 +2468,68 @@ mod tests {
         app.system_light = false;
         app.transcript.info = json!({"id":"ses_test","title":"Parser migration"});
         app.transcript.before = Some("older".into());
-        app.transcript.messages = vec![json!({"id":"msg_current","type":"user","text":"Check the parser","time":{"created":1}})];
+        app.transcript.messages = vec![
+            json!({"id":"msg_current","type":"user","text":"Check the parser","time":{"created":1}}),
+        ];
         app.recall.event(&json!({"id":"evt_recall","type":"session.recall.recorded","created":2,"data":{"key":"parser","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected"}],"elapsedMs":2,"injectedTokens":9}}));
-        app.todos = (0..10).map(|i| json!({"content":format!("Review sample path {i}"),"status":"pending"})).collect();
-        let right = crate::rail::render(&app, cols, crate::rail::width(size.0), size.1 - HEADER_ROWS - FOOTER_ROWS);
+        app.todos = (0..10)
+            .map(|i| json!({"content":format!("Review sample path {i}"),"status":"pending"}))
+            .collect();
+        let right = crate::rail::render(
+            &app,
+            cols,
+            crate::rail::width(size.0),
+            size.1 - HEADER_ROWS - FOOTER_ROWS,
+        );
         let verify = |frame: Frame| {
             for (offset, expected) in right.lines.iter().enumerate() {
                 let line = &frame.lines[HEADER_ROWS + offset];
                 let cells = terminal::cells(line, size.0);
-                assert_eq!(cells[main].1, "│", "separator on row {}", HEADER_ROWS + offset);
-                assert_eq!(&cells[main..], terminal::cells(expected, cols), "right pane on row {}", HEADER_ROWS + offset);
+                assert_eq!(
+                    cells[main].1,
+                    "│",
+                    "separator on row {}",
+                    HEADER_ROWS + offset
+                );
+                assert_eq!(
+                    &cells[main..],
+                    terminal::cells(expected, cols),
+                    "right pane on row {}",
+                    HEADER_ROWS + offset
+                );
             }
         };
         let ready = frame(&app, size);
-        assert!(ready.lines.iter().any(|line| line.text.contains("Load older history")));
-        assert!(ready.lines.iter().any(|line| line.text.contains("Recalled 1 memory: guide")));
-        assert!(ready.lines.iter().any(|line| line.text.contains("TODO LIST")));
+        assert!(
+            ready
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Load older history"))
+        );
+        assert!(
+            ready
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 memory: guide"))
+        );
+        assert!(
+            ready
+                .lines
+                .iter()
+                .any(|line| line.text.contains("TODO LIST"))
+        );
         verify(ready);
-        app.changes_status = format!("Captured changes unavailable · {}", "接続に失敗しました ".repeat(30));
+        app.changes_status = format!(
+            "Captured changes unavailable · {}",
+            "接続に失敗しました ".repeat(30)
+        );
         let failed = frame(&app, size);
-        assert!(failed.lines.iter().any(|line| line.hit == Some(Hit::RetryChanges) && line.text.contains("Retry")));
+        assert!(
+            failed
+                .lines
+                .iter()
+                .any(|line| line.hit == Some(Hit::RetryChanges) && line.text.contains("Retry"))
+        );
         verify(failed);
         app.changes_status = "Loading captured changes".into();
         verify(frame(&app, size));
@@ -2495,7 +2540,10 @@ mod tests {
         let size = (192, 34);
         for (id, agent) in [("ses_child", "build"), ("ses_btw", "btw")] {
             let mut app = App::new(
-                ycoding_client::Location { directory: "/synthetic".into(), workspace_id: None },
+                ycoding_client::Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
                 crate::launch::Selection::Exact(id.into()),
             );
             app.rail.open = true;
@@ -2504,11 +2552,24 @@ mod tests {
                 json!({"id":"msg_user","type":"user","text":"Check parser behavior"}),
                 json!({"id":"msg_reply","type":"assistant","content":[{"type":"text","text":"The child session keeps its own transcript."}]}),
             ];
-            assert_eq!(chat_geometry(&app,size).0,size.0-6);
-            let frame = frame(&app,size);
-            assert!(frame.lines.iter().any(|line|line.text.contains("Check parser behavior")));
-            assert!(frame.lines.iter().any(|line|line.text.contains("The child session keeps its own transcript.")));
-            assert!(frame.lines.iter().all(|line|!line.text.contains("TODO LIST")));
+            assert_eq!(chat_geometry(&app, size).0, size.0 - 6);
+            let frame = frame(&app, size);
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("Check parser behavior"))
+            );
+            assert!(frame.lines.iter().any(|line| {
+                line.text
+                    .contains("The child session keeps its own transcript.")
+            }));
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .all(|line| !line.text.contains("TODO LIST"))
+            );
         }
     }
 

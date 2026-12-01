@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "e18a8ea25dc3c9212df77d13a8d7e2222b49d8b4a21afcc635a9db6f60ec3a06",
+            "e52734e5c3b27f30c2976af8812d3aef67efb8003f483d33d7fe2543ddd3aed7",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "dc06c3082c9451298d61b6c8b5f19e03ea96cb69cefec14c8c1e267c45b85e8c",
+            "826aae8e35aa39a027b7daa1ee1bbfb7c38c745cec7e7e2ba8aacc63722f3878",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "361a43ded8dca726a2c79c201fdc8d3b2d87b6581681fdaef0916adeb6791648",
+            "4361690deea6c1e4a8e5da45fc76b51665ada2b988b0b4c4dc4d0552ca926342",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "b004adfc805f8c5a3eb77f5ef969208ba676976ec02e17425702d79d3d232b41",
+            "a5467c541a4c352c60cb454e8c67d9ef50419390a48ae758aba3aa3f632565ef",
         ),
         (
             "occam",
@@ -843,7 +843,7 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             .unwrap_or_else(|| panic!("expected {id} with a system prompt"));
         for clause in [
             "use bounded low-frequency observation needed to supervise active work and detect stalls early",
-            "Handle every instruction at once. When several arrive together, or a new one arrives while work is running, read them as a set: fragments that continue one thought form one instruction, and each separate outcome is its own. Start every independent one in the same turn alongside the running work; none waits behind another or behind running work, and none is dropped. Account for each one in the reply.",
+            "Handle every instruction at once. When several arrive together, or a new one arrives while work is running, read them as a set: fragments that continue one thought form one instruction, and each separate outcome is its own. Keep examples of one defect in one assignment. Derive its scope from the product inventory before dividing independent fixes; for UI parity, include affected screens and shared components not pictured. Reuse the running YCoding backend across worktrees. If that backend is unreachable and a new runtime is ruled out, report the connection blocker instead of starting another. Start every independent one in the same turn alongside the running work; none waits behind another or behind running work, and none is dropped. Account for each one in the reply.",
             "Read each request for the goal behind it, never as a literal list: what it names are examples of that goal, not its limit, and the requested scope is the scope of that goal. Bring expert knowledge of the domain and imagination to it: work out what a complete result needs, including the entities, workflows, variants and failure cases the request left unnamed, confirm that against the source of truth, such as the product, contract, data or code that defines the goal, then cover it and report the scope you covered. State what done means across that whole scope, measure progress against it and never against the slice you worked on, and keep working until the measure shows the goal is met. A correction means the goal was misread: re-derive the whole scope from it instead of patching the one item named.",
         ] {
             assert_eq!(system.matches(clause).count(), 1, "{id}: {clause}");

@@ -157,14 +157,14 @@ pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crossterm::style::Content
             .collect()
     };
     let mut result = Vec::with_capacity(width);
-    for (style, text) in spans {
+    'spans: for (style, text) in spans {
         for part in safe(&text).graphemes(true) {
             let cells = part.width();
             if cells == 0 {
                 continue;
             }
             if result.len() + cells > width {
-                break;
+                break 'spans;
             }
             result.push((style, part.to_owned()));
             for _ in 1..cells {
@@ -1727,7 +1727,10 @@ mod tests {
     #[test]
     fn fragmented_mouse_reports_use_release_and_one_based_coordinates() {
         let mut decoder = Decoder::default();
-        assert!(decoder.feed(b"\x1b[<0;12;4M\x1b[<0;12", false).is_empty());
+        assert_eq!(
+            decoder.feed(b"\x1b[<0;12;4M\x1b[<0;12", false),
+            [Key::MouseDown { col: 11, row: 3 }]
+        );
         assert_eq!(
             decoder.feed(b";4m\x1b[<64;4;8M", false),
             [

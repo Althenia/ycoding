@@ -959,14 +959,8 @@ pub(crate) fn words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-pub(crate) fn join(mut left: Line, right: Line) -> Line {
-    let base = if left.spans.is_empty() {
-        let width = terminal::cell_width(&left.text);
-        terminal::cells(&left, width)
-    } else {
-        left.spans.clone()
-    };
-    left.spans = base;
+pub(crate) fn join(mut left: Line, right: Line, main: usize) -> Line {
+    left.spans = terminal::cells(&left, main);
     left.spans.extend(right.spans);
     left.text = left.spans.iter().map(|(_, text)| text.as_str()).collect();
     left
@@ -974,10 +968,7 @@ pub(crate) fn join(mut left: Line, right: Line) -> Line {
 
 pub(crate) fn cover(base: &Line, width: usize, rail: Line, cols: usize) -> Line {
     let mut spans: Vec<(ContentStyle, String)> = Vec::new();
-    for (cell, text) in terminal::cells(base, width)
-        .into_iter()
-        .take(width.saturating_sub(cols))
-    {
+    for (cell, text) in terminal::cells(base, width.saturating_sub(cols)) {
         let cell = crate::dialog::dim_by(cell, OVERLAY_ALPHA);
         match spans.last_mut() {
             Some((last, value)) if *last == cell => value.push_str(&text),
@@ -1006,7 +997,7 @@ mod tests {
         let left = Line::new("hi", Ink::Normal).action(crate::terminal::Hit::RetryChanges);
         let mut sidebar = Canvas::new(4);
         sidebar.put(1, "abc", TEXT, false);
-        let joined = join(left, sidebar.line());
+        let joined = join(left, sidebar.line(), 6);
         let cells = terminal::cells(&joined, 10);
         assert_eq!(cells[0].1, "h");
         assert_eq!(cells[5].1, " ");
@@ -1014,6 +1005,30 @@ mod tests {
         assert_eq!(cells[7].1, "a");
         assert_eq!(cells[5].0.background_color, cells[0].0.background_color);
         assert_eq!(joined.hit, Some(crate::terminal::Hit::RetryChanges));
+        let left = Line::new("abc世界", Ink::Normal);
+        let mut sidebar = Canvas::new(4);
+        sidebar.put(1, "abc", TEXT, false);
+        let joined = join(left, sidebar.line(), 6);
+        let cells = terminal::cells(&joined, 10);
+        assert_eq!(cells[3].1, "世");
+        assert_eq!(cells[4].1, "");
+        assert_eq!(cells[5].1, " ");
+        assert_eq!(cells[6].1, "│");
+    }
+
+    #[test]
+    fn overlay_cover_does_not_split_wide_text() {
+        let mut left = Line::new("abcde界z", Ink::Normal);
+        left.spans = vec![
+            (ContentStyle::default(), "abcde界".into()),
+            (ContentStyle::default(), "z".into()),
+        ];
+        let mut sidebar = Canvas::new(4);
+        sidebar.put(1, "abc", TEXT, false);
+        let joined = cover(&left, 10, sidebar.line(), 4);
+        let cells = terminal::cells(&joined, 10);
+        assert_eq!(cells[5].1, " ");
+        assert_eq!(cells[6].1, "│");
     }
 
     #[test]

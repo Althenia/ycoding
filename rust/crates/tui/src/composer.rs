@@ -200,6 +200,9 @@ pub(crate) fn prompt_moves(draft: &mut Editor, key: &Key) -> bool {
 }
 
 pub(crate) fn leader(app: &mut App, key: &Key) -> Option<Next> {
+    if *key == Key::Up && side_chat(app) {
+        return field(&app.transcript.info, "parentID").map(|id| Next::Switch(id.to_owned()));
+    }
     let tab = visible(app)?;
     match key {
         Key::Down => Some(close(app)),
@@ -274,7 +277,13 @@ fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
         .as_ref()
         .filter(|page| page.parent == parent);
     let next = match key {
-        Key::Char('r') if app.composer.error.as_ref().is_some_and(|(owner, _)| owner == &parent) => {
+        Key::Char('r')
+            if app
+                .composer
+                .error
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == &parent) =>
+        {
             app.composer.error = None;
             app.composer.dirty = true;
             Next::None
@@ -421,6 +430,7 @@ pub(crate) fn invalidate(app: &mut App) {
     state.generation += 1;
     state.loading = false;
     state.dirty = true;
+    state.error = None;
     if state.side.loading {
         state.side.parent = None;
         state.side.loading = false;
@@ -436,7 +446,10 @@ pub(crate) fn due(app: &mut App) -> Option<Op> {
     let state = &mut app.composer;
     let stale = state.page.as_ref().is_none_or(|page| page.parent != parent);
     let showing = state.tab == Some(Tab::Subagents);
-    let failed = state.error.as_ref().is_some_and(|(owner, _)| owner == &parent);
+    let failed = state
+        .error
+        .as_ref()
+        .is_some_and(|(owner, _)| owner == &parent);
     if !state.loading && !failed && (state.dirty || (showing && stale)) {
         state.loading = true;
         state.dirty = false;
@@ -470,8 +483,14 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 return;
             }
             let (mut page, cache) = match result {
-                Ok(value) => { app.composer.error = None; value }
-                Err(error) => { app.composer.error = Some((parent, error)); return; }
+                Ok(value) => {
+                    app.composer.error = None;
+                    value
+                }
+                Err(error) => {
+                    app.composer.error = Some((parent, error));
+                    return;
+                }
             };
             let tasks = page["data"]
                 .as_array_mut()
@@ -1004,8 +1023,21 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
     let index = selected_index(app, &entries);
     let mut rows = Vec::new();
     let mut focus = 0;
-    if let Some((_, error)) = app.composer.error.as_ref().filter(|(owner, _)| Some(owner) == parent.as_ref()) {
-        rows.push(vec![text(format!("Unable to load subagents: {} · r Retry", terminal::safe(error)), ERROR)]);
+    if let Some((_, error)) = app
+        .composer
+        .error
+        .as_ref()
+        .filter(|(owner, _)| Some(owner) == parent.as_ref())
+    {
+        rows.push(vec![text(
+            format!(
+                "r Retry · Unable to load subagents: {}",
+                terminal::safe(error)
+            ),
+            ERROR,
+        )]);
+    } else if app.composer.loading && page.is_none() {
+        rows.push(vec![text("Loading subagents…", SUBDUED)]);
     } else if entries.is_empty() {
         rows.push(vec![text(
             if older || newer {
@@ -1428,15 +1460,65 @@ mod tests {
 
     #[test]
     fn failed_subagent_list_is_visible_and_retryable() {
-        let mut app=app();
-        app.composer.tab=Some(Tab::Subagents);
-        let Some(Op::Tasks {parent,top,generation,..})=due(&mut app) else {panic!("expected task read")};
-        apply(&mut app,Outcome::Tasks(parent,top,generation,Err("offline".into())));
-        let rendered=text(&app,SIZE).join("\n");
-        assert!(rendered.contains("offline"),"{rendered}");
-        assert!(rendered.contains("Retry"),"{rendered}");
-        assert!(matches!(key(&mut app,&Key::Char('r')),Some(Next::None)));
-        assert!(matches!(due(&mut app),Some(Op::Tasks { .. })));
+        let mut app = app();
+        app.composer.tab = Some(Tab::Subagents);
+        let Some(Op::Tasks {
+            parent,
+            top,
+            generation,
+            ..
+        }) = due(&mut app)
+        else {
+            panic!("expected task read")
+        };
+        assert!(text(&app, SIZE).join("\n").contains("Loading subagents"));
+        apply(
+            &mut app,
+            Outcome::Tasks(parent, top, generation, Err("offline".into())),
+        );
+        let rendered = text(&app, SIZE).join("\n");
+        assert!(rendered.contains("offline"), "{rendered}");
+        assert!(rendered.contains("Retry"), "{rendered}");
+        assert_eq!(due(&mut app), None);
+        assert!(matches!(key(&mut app, &Key::Char('r')), Some(Next::None)));
+        let Some(Op::Tasks {
+            parent,
+            top,
+            generation,
+            ..
+        }) = due(&mut app)
+        else {
+            panic!("expected retry")
+        };
+        apply(
+            &mut app,
+            Outcome::Tasks(
+                parent,
+                top,
+                generation,
+                Ok((
+                    json!({"data":[task("ses_child","waiting",1)],"summary":{},"cursor":{}}),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
+        let rendered = text(&app, SIZE).join("\n");
+        assert!(rendered.contains("Task ses_child"));
+        assert!(!rendered.contains("offline"));
+    }
+
+    #[test]
+    fn side_chat_requests_parent_navigation_with_a_draft() {
+        let mut app = app();
+        app.transcript.info =
+            json!({"id":"ses_btw","parentID":"ses_parent","agent":"btw","title":"Side chat"});
+        app.draft.insert("side chat draft");
+        assert_eq!(app.react(Key::Ctrl('x'), SIZE), Some(Next::None));
+        assert_eq!(
+            app.react(Key::Up, SIZE),
+            Some(Next::Switch("ses_parent".into()))
+        );
+        assert_eq!(app.draft.text, "side chat draft");
     }
 
     fn app() -> App {
