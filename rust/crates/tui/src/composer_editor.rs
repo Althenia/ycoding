@@ -25,6 +25,10 @@ impl Editor {
         self.buffer.cursor()
     }
 
+    pub fn move_to_start(&mut self) {
+        self.buffer.place(0);
+    }
+
     pub fn replace(&mut self, text: &str) {
         self.clear();
         self.insert(text);

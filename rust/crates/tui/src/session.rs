@@ -40,6 +40,7 @@ pub(crate) struct App {
     editor_loading: bool,
     editor_connected: bool,
     pub draft: Editor,
+    prompt_history: Option<String>,
     pub text_selection: Option<crate::text_selection::Selection>,
     pub system_light: bool,
     pub modal: Modal,
@@ -942,6 +943,7 @@ impl App {
             && self.draft.references() == submission.prompt.editor.references()
         {
             self.draft.clear();
+            self.prompt_history = None;
         }
         if submission.prompt.stage_files {
             submission.state = SendState::Uploading;
@@ -1115,6 +1117,7 @@ impl App {
             editor_loading: false,
             editor_connected: false,
             draft: Editor::default(),
+            prompt_history: None,
             text_selection: None,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
@@ -1512,6 +1515,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.prompt_history = None;
         self.rail_swarm = None;
         self.inline_projects = None;
         self.autonomy = Value::Null;
@@ -2013,7 +2017,7 @@ impl App {
             if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
                 return action;
             }
-            if self.edit_prompt_word(&commands) {
+            if self.edit_prompt_history(&commands) || self.edit_prompt_word(&commands) {
                 return Action::None;
             }
             if matches!(self.modal, Modal::None)
@@ -2058,6 +2062,9 @@ impl App {
         let commands = self.keymap.commands(false, &key);
         if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
             return action;
+        }
+        if self.edit_prompt_history(&commands) {
+            return Action::None;
         }
         if matches!(self.modal, Modal::None)
             && key != Key::Enter
@@ -2903,6 +2910,73 @@ impl App {
                 Action::Output
             }
         }
+    }
+
+    fn edit_prompt_history(&mut self, commands: &[&str]) -> bool {
+        if !matches!(self.modal, Modal::None)
+            || self.slash.is_some()
+            || self.recall_focus.is_some()
+            || crate::composer::visible(self).is_some()
+            || crate::composer::worker(self)
+            || self.clipboard_pending
+        {
+            return false;
+        }
+        let direction = if commands.contains(&"history_previous") {
+            Key::Up
+        } else if commands.contains(&"history_next") {
+            Key::Down
+        } else {
+            return false;
+        };
+        if crate::composer::prompt_moves(&mut self.draft, &direction) {
+            return true;
+        }
+        let text = self.draft.text();
+        let entries: Vec<_> = self
+            .transcript
+            .messages
+            .iter()
+            .rev()
+            .filter_map(|message| {
+                let id = wire::field(message, "id")?;
+                let text = wire::field(message, "text")?;
+                (message["type"] == "user"
+                    && message["time"]["consumed"].is_number()
+                    && !message["files"]
+                        .as_array()
+                        .is_some_and(|files| !files.is_empty())
+                    && !text.trim().is_empty()
+                    && text.len() <= 65_536)
+                    .then_some((id, text))
+            })
+            .take(50)
+            .collect();
+        let current = self
+            .prompt_history
+            .as_deref()
+            .and_then(|id| entries.iter().position(|(entry_id, _)| *entry_id == id));
+        if !text.is_empty() && current.is_none_or(|index| entries[index].1 != text) {
+            return false;
+        }
+        if matches!(direction, Key::Down) && current == Some(0) {
+            self.prompt_history = None;
+            self.draft.clear();
+            return true;
+        }
+        let index = match direction {
+            Key::Up => Some(current.map_or(0, |index| index + 1)),
+            _ => current.and_then(|index| index.checked_sub(1)),
+        };
+        let Some((id, text)) = index.and_then(|index| entries.get(index)) else {
+            return false;
+        };
+        self.prompt_history = Some((*id).to_owned());
+        self.draft.replace(text);
+        if matches!(direction, Key::Up) {
+            self.draft.move_to_start();
+        }
+        true
     }
 
     fn edit_prompt_word(&mut self, commands: &[&str]) -> bool {
@@ -7444,6 +7518,70 @@ mod tests {
     }
 
     #[test]
+    fn prompt_history_recalls_loaded_text_without_replacing_an_unsent_draft() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_history".into()),
+        );
+        app.transcript.messages = vec![
+            json!({"id":"msg_older","type":"user","text":"older","time":{"consumed":1}}),
+            json!({"id":"msg_latest","type":"user","text":"latest","time":{"consumed":2}}),
+            json!({"id":"msg_image","type":"user","text":"See [Image 1]","files":[{"mime":"image/png"}],"time":{"consumed":3}}),
+            json!({"id":"msg_internal","type":"synthetic","text":"internal","time":{"consumed":4}}),
+            json!({"id":"msg_pending","type":"user","text":"not yet consumed","time":{"created":5}}),
+        ];
+        let size = (80, 24);
+        app.edit(Key::Up, size);
+        assert_eq!(app.draft.text(), "latest");
+        assert_eq!(app.draft.cursor(), 0);
+        app.edit(Key::Up, size);
+        assert_eq!(app.draft.text(), "older");
+        app.edit(Key::Down, size);
+        assert_eq!(app.draft.cursor(), "older".len());
+        app.edit(Key::Down, size);
+        assert_eq!(app.draft.text(), "latest");
+        app.edit(Key::Down, size);
+        assert!(app.draft.text().is_empty());
+
+        app.draft.insert("unsent");
+        app.draft.attach(vec![crate::clipboard::File {
+            name: "sample.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        let draft = app.draft.text();
+        let files = app.draft.attachments();
+        app.edit(Key::Up, size);
+        app.edit(Key::Up, size);
+        assert_eq!(app.draft.text(), draft);
+        assert_eq!(app.draft.attachments(), files);
+        app.draft.clear();
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "history_previous": "ctrl+y",
+            "history_next": "<leader>j",
+        }})));
+        app.edit(Key::Up, size);
+        assert!(app.draft.text().is_empty());
+        app.edit(Key::Ctrl('y'), size);
+        assert_eq!(app.draft.text(), "latest");
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('j'), size);
+        assert_eq!(app.draft.cursor(), "latest".len());
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('j'), size);
+        assert!(app.draft.text().is_empty());
+
+        app.edit(Key::Ctrl('p'), size);
+        app.edit(Key::Ctrl('y'), size);
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
     fn composer_word_bindings_use_decoded_keys_and_allow_remapping() {
         let mut app = App::new(
             Location {
@@ -8709,6 +8847,7 @@ mod tests {
         );
         app.keymap = crate::keymap::Keymap::new(&json!({
             "input_move_up": "alt+u",
+            "history_previous": "none",
             "input_backspace": "alt+b",
             "input_delete": "alt+d",
             "dialog.autonomous.mode_next": "n",

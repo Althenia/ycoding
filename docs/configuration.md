@@ -1993,6 +1993,8 @@ The command autocomplete popup accepts `prompt.autocomplete.prev`, `prompt.autoc
 
 The native main composer accepts `input_word_forward`, `input_word_backward`, and `input_delete_word_forward`. Word movement recognizes punctuation, Unicode spaces, and transitions between ASCII and CJK words. Movement and deletion treat each image, compact-paste, and editor-reference marker as one unit.
 
+The native composer uses `history_previous` (Up) and `history_next` (Down). At the beginning or end of the draft, these keys recall up to 50 loaded, consumed text-only prompts in the current Session. Recall leaves unsent text and attachments in place. It uses the loaded transcript and does not create a separate persistent prompt-history file.
+
 Native palette commands also honor `docs_open`, `diff_open`, `editor_open`, `theme_list`, `status_view`, `debug_view`, `session_export`, `session_copy`, `session_move`, `session_timeline`, `provider_connect`, `variant_list`, `display_thinking`, and `prompt_skills`. Session-only commands remain unavailable from Home.
 
 The Ratatui Session picker accepts single-stroke overrides for `session_archive`, `session_delete`, `session_pin_toggle`, and `session_rename`. Its archive prompt and second-press delete guard still apply. The diff viewer accepts single-stroke overrides for `diff_close`, `diff_toggle`, `diff_expand`, `diff_expand_all`, `diff_collapse`, `diff_switch_focus`, `diff_next_hunk`, `diff_previous_hunk`, `diff_next_file`, `diff_previous_file`, `diff_toggle_file_tree`, `diff_single_patch`, `diff_switch_source`, and `diff_toggle_view`. Shift+Tab remains a reverse focus alias. The source chooser keeps its own keys.

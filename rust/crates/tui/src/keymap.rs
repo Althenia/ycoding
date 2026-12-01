@@ -33,6 +33,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("input_word_forward", "alt+f,alt+right,ctrl+right"),
     ("input_word_backward", "alt+b,alt+left,ctrl+left"),
     ("input_delete_word_forward", "alt+d,alt+delete,ctrl+delete"),
+    ("history_previous", "up"),
+    ("history_next", "down"),
     ("input_move_up", "up"),
     ("input_move_down", "down"),
     ("input_backspace", "backspace,shift+backspace"),
@@ -697,6 +699,7 @@ mod tests {
             [
                 "session_child_first",
                 "prompt.autocomplete.next",
+                "history_next",
                 "input_move_down",
                 "dialog.select.next"
             ]
