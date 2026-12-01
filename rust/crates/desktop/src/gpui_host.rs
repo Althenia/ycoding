@@ -509,7 +509,7 @@ impl Desktop {
             layout_path,
             appearance,
             appearance_dialog: None,
-            settings_appearance_focus: cx.focus_handle(),
+            settings_appearance_focus: cx.focus_handle().tab_stop(true),
             companion,
             attention_output: AttentionOutput::new(attention),
             attention: Default::default(),

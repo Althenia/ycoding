@@ -1207,7 +1207,7 @@ impl Desktop {
     ) {
         let dialog = AppearanceDialog {
             opener,
-            themes: std::array::from_fn(|_| cx.focus_handle()),
+            themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
         };
         let selected = palette::THEMES
             .iter()
@@ -1425,7 +1425,7 @@ mod appearance_tests {
         let (sender, mut actions) = mpsc::unbounded_channel();
         let (_, cx) = cx.add_window_view(move |_, cx| Appearance {
             sender,
-            focus: std::array::from_fn(|_| cx.focus_handle()),
+            focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
         });
         cx.simulate_resize(gpui::size(px(420.), px(600.)));
         let system = cx.debug_bounds("color-scheme-system").unwrap();
@@ -1471,7 +1471,7 @@ mod appearance_tests {
         let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
             dialog: AppearanceDialog {
                 opener: None,
-                themes: std::array::from_fn(|_| cx.focus_handle()),
+                themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             },
             appearance: presentation::Presentation {
                 theme: "light",
