@@ -2727,6 +2727,7 @@ impl Desktop {
                         workspace_width,
                         composer,
                         Some(open_request),
+                        palette,
                     )
                 }
             }

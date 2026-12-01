@@ -8,7 +8,7 @@ use gpui::{
 use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
     ui::{Intent, Read, State},
-    usage::{ActivityDay, Control, FILTER_LABELS, QuotaWindow, View},
+    usage::{ActivityDay, Control, FILTER_LABELS, QuotaSeverity, QuotaWindow, View},
     view::safe_text,
 };
 
@@ -38,11 +38,12 @@ fn button(
 pub(super) struct Page {
     pub(super) state: State,
     pub(super) submit: Rc<dyn Fn(Intent)>,
+    pub(super) palette: crate::presentation::ShellPalette,
 }
 
 impl RenderOnce for Page {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        render(&self.state, self.submit, window, cx)
+        render(&self.state, self.submit, self.palette, window, cx)
     }
 }
 
@@ -161,6 +162,11 @@ fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPale
                     .child(safe_text(&window.label))
                     .when_some(window.saturation(), |row, label| row.child(label))
                     .when_some(window.percent, |row, percent| {
+                        let fill = match QuotaSeverity::for_percent(percent) {
+                            QuotaSeverity::Normal => colors.green_graphic,
+                            QuotaSeverity::Warning => colors.amber_graphic,
+                            QuotaSeverity::Danger => colors.coral_graphic,
+                        };
                         row.child(
                             div()
                                 .debug_selector(|| format!("usage-quota-track-{index}"))
@@ -174,7 +180,7 @@ fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPale
                                         .debug_selector(|| format!("usage-quota-fill-{index}"))
                                         .h_full()
                                         .w(gpui::relative(percent as f32 / 100.))
-                                        .bg(rgb(colors.focus)),
+                                        .bg(rgb(fill)),
                                 ),
                         )
                     })
@@ -189,6 +195,7 @@ fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPale
 fn render(
     state: &State,
     submit: Rc<dyn Fn(Intent)>,
+    colors: crate::presentation::ShellPalette,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -416,11 +423,6 @@ fn render(
                 ));
             }
         }
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
-        let colors = crate::presentation::shell_palette("system", dark);
         body = body.children(report.rows.iter().enumerate().map(|(index, row)| {
             let heading = if let Some(target) = &row.incident {
                 let selected = query

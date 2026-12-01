@@ -31,6 +31,7 @@ impl Render for Workspace {
                 window.viewport_size().width,
                 master_draft,
                 None,
+                ycoding_desktop::presentation::shell_palette("light", false),
             ))
     }
 }

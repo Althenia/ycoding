@@ -303,11 +303,13 @@ pub fn workspace_rows(
     width: gpui::Pixels,
     composer: Option<AnyElement>,
     open_request: Option<Rc<dyn Fn(RequestKey)>>,
+    palette: crate::presentation::ShellPalette,
 ) -> AnyElement {
     if state.page == ui::Page::Usage {
         return usage_page::Page {
             state: state.clone(),
             submit,
+            palette,
         }
         .into_any_element();
     }

@@ -224,6 +224,9 @@ pub struct ShellPalette {
     pub current: u32,
     pub current_ink: u32,
     pub focus: u32,
+    pub green_graphic: u32,
+    pub amber_graphic: u32,
+    pub coral_graphic: u32,
 }
 
 include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));
@@ -422,6 +425,9 @@ mod tests {
                 ("green-tonal", palette.current),
                 ("green-ink", palette.current_ink),
                 ("focus", palette.focus),
+                ("green-graphic", palette.green_graphic),
+                ("amber-graphic", palette.amber_graphic),
+                ("coral-graphic", palette.coral_graphic),
             ] {
                 let expected = format!("{indentation}{role}: \"#{value:06x}\"");
                 assert!(

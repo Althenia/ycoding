@@ -29,6 +29,7 @@ impl Render for Usage {
                 window.viewport_size().width,
                 None,
                 None,
+                ycoding_desktop::presentation::shell_palette("light", false),
             ))
     }
 }

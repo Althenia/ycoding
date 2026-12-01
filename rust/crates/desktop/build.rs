@@ -50,6 +50,9 @@ fn main() {
             ("current", "green-tonal"),
             ("current_ink", "green-ink"),
             ("focus", "focus"),
+            ("green_graphic", "green-graphic"),
+            ("amber_graphic", "amber-graphic"),
+            ("coral_graphic", "coral-graphic"),
         ] {
             let prefix = format!("{indentation}{role}: \"#");
             let hex = colors

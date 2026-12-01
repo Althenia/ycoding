@@ -237,15 +237,31 @@ pub struct QuotaWindow {
     pub percent: Option<f64>,
 }
 
+pub(crate) enum QuotaSeverity {
+    Normal,
+    Warning,
+    Danger,
+}
+
+impl QuotaSeverity {
+    pub(crate) fn for_percent(percent: f64) -> Self {
+        if percent >= 85. {
+            Self::Danger
+        } else if percent >= 60. {
+            Self::Warning
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 impl QuotaWindow {
     pub fn saturation(&self) -> Option<String> {
         let percent = self.percent?;
-        let severity = if percent >= 85. {
-            " · Danger"
-        } else if percent >= 60. {
-            " · Warning"
-        } else {
-            ""
+        let severity = match QuotaSeverity::for_percent(percent) {
+            QuotaSeverity::Normal => "",
+            QuotaSeverity::Warning => " · Warning",
+            QuotaSeverity::Danger => " · Danger",
         };
         Some(format!("{percent}% used{severity}"))
     }
