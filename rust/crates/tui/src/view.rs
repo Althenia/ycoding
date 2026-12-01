@@ -1406,7 +1406,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 &app.providers,
             )
             .into_iter()
-            .map(|(label, _)| label)
+            .map(|choice| choice.title)
             .collect::<Vec<_>>();
             let title = match stage {
                 crate::model::Stage::List => "Select model",

@@ -2148,19 +2148,33 @@ impl App {
                             .commands(false, &key)
                             .contains(&"model_favorite_toggle") =>
                     {
-                        if let Some((_, Pick::Model(model))) = choices.into_iter().nth(*selected) {
-                            crate::cycle::toggle_favorite(self, &model);
+                        if let Some(choice) = choices.get(*selected) {
+                            match &choice.pick {
+                                Pick::Model(model) => crate::cycle::toggle_favorite(self, model, None),
+                                Pick::Profile(model, profile) => {
+                                    crate::cycle::toggle_favorite(self, model, profile.as_deref());
+                                }
+                                Pick::Selection(_) => {}
+                            }
                         }
                         return Action::None;
                     }
-                    Key::Up => *selected = selected.saturating_sub(1),
-                    Key::Down => {
+                    Key::Up | Key::Ctrl('p') => *selected = selected.saturating_sub(1),
+                    Key::Down | Key::Ctrl('n') => {
                         *selected = selected
                             .saturating_add(1)
                             .min(choices.len().saturating_sub(1))
                     }
+                    Key::PageUp => *selected = selected.saturating_sub(10),
+                    Key::PageDown => {
+                        *selected = selected
+                            .saturating_add(10)
+                            .min(choices.len().saturating_sub(1));
+                    }
                     Key::Enter if self.busy.is_none() => {
-                        if let Some((_, choice)) = choices.into_iter().nth(*selected) {
+                        if let Some(choice) =
+                            choices.into_iter().nth(*selected).map(|choice| choice.pick)
+                        {
                             let selection = match choice {
                                 Pick::Model(m)
                                     if m["profiles"].as_array().is_some_and(|p| !p.is_empty()) =>

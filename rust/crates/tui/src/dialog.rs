@@ -61,6 +61,7 @@ pub(crate) enum Outcome {
 enum Row {
     Pad,
     Blank,
+    Section,
     Heading(usize),
     Option(usize),
 }
@@ -69,6 +70,7 @@ pub(crate) struct View {
     pub order: Vec<usize>,
     pub categories: Vec<String>,
     groups: Vec<(usize, usize, usize)>,
+    section: Option<(usize, String)>,
 }
 
 impl View {
@@ -122,6 +124,13 @@ impl View {
             order,
             categories,
             groups,
+            section: None,
+        }
+    }
+
+    pub fn section_before(&mut self, option: usize, title: &str) {
+        if let Some(index) = self.order.iter().position(|&index| index == option) {
+            self.section = Some((index, title.to_owned()));
         }
     }
 
@@ -138,6 +147,13 @@ impl View {
             if !self.categories[group].is_empty() {
                 if at > 0 {
                     rows.push(Row::Blank);
+                }
+                if self
+                    .section
+                    .as_ref()
+                    .is_some_and(|(index, _)| *index == start)
+                {
+                    rows.push(Row::Section);
                 }
                 rows.push(Row::Heading(group));
                 rows.push(Row::Blank);
@@ -357,6 +373,13 @@ pub(crate) fn select_panel(
         let rows = view.rows();
         for at in select.offset..select.offset + viewport {
             lines.push(match rows.get(at) {
+                Some(Row::Section) => row(
+                    width,
+                    view.section
+                        .iter()
+                        .map(|(_, title)| (3, title.clone(), style(INFO, PANEL, true)))
+                        .collect(),
+                ),
                 Some(Row::Heading(group)) => row(
                     width,
                     vec![(3, view.categories[*group].clone(), style(INFO, PANEL, true))],
