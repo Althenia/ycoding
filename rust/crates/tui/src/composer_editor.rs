@@ -11,10 +11,14 @@ pub(crate) struct Editor {
     pub pasted: bool,
 }
 
-pub(crate) enum WordAction {
+#[derive(Clone, Copy)]
+pub(crate) enum DraftEdit {
     Forward,
     Backward,
     DeleteForward,
+    BufferStart,
+    BufferEnd,
+    DeleteLine,
 }
 
 impl Editor {
@@ -246,18 +250,41 @@ impl Editor {
         *self = Self::default();
     }
 
-    pub fn edit_word(&mut self, action: WordAction) {
+    pub fn edit_bound(&mut self, action: DraftEdit) {
         let text = self.buffer.visible();
+        match action {
+            DraftEdit::BufferStart => self.buffer.place(0),
+            DraftEdit::BufferEnd => self.buffer.place(text.len()),
+            DraftEdit::DeleteLine => {
+                let at = self.buffer.visible_cursor();
+                let start = text[..at].rfind('\n').map_or(0, |at| at + 1);
+                let (start, end) = match text[at..].find('\n') {
+                    Some(next) => (start, at + next + 1),
+                    None => (start.saturating_sub(1), text.len()),
+                };
+                if start < end {
+                    self.buffer.replace(start, end, "");
+                }
+            }
+            DraftEdit::Forward | DraftEdit::Backward | DraftEdit::DeleteForward => {
+                self.edit_word(&text, action);
+            }
+        }
+        if matches!(action, DraftEdit::DeleteLine | DraftEdit::DeleteForward)
+            && self.buffer.visible().is_empty()
+        {
+            self.pasted = false;
+        }
+    }
+
+    fn edit_word(&mut self, text: &str, action: DraftEdit) {
         let cursor = self.buffer.visible_cursor();
         let target =
             self.buffer
-                .word_boundary(&text, cursor, !matches!(action, WordAction::Backward));
-        if matches!(action, WordAction::DeleteForward) {
+                .word_boundary(text, cursor, !matches!(action, DraftEdit::Backward));
+        if matches!(action, DraftEdit::DeleteForward) {
             if target > cursor {
                 self.buffer.replace(cursor, target, "");
-                if self.buffer.visible().is_empty() {
-                    self.pasted = false;
-                }
             }
         } else {
             self.buffer.place(target);
@@ -390,6 +417,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bound_line_deletion_keeps_complete_graphemes_and_attachment_ranges() {
+        let mut editor = Editor::default();
+        editor.insert("e\u{301} 雪\n");
+        editor.attach(vec![clipboard::File {
+            name: "staged.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        editor.insert("\n👩‍💻");
+        editor.edit_bound(DraftEdit::BufferEnd);
+        editor.edit_bound(DraftEdit::DeleteLine);
+        assert_eq!(editor.text(), "e\u{301} 雪\n[Image 1] ");
+        assert_eq!(editor.cursor(), editor.text().len());
+        assert_eq!(editor.attachment_mentions()[0]["text"], "[Image 1]");
+
+        editor.edit_bound(DraftEdit::BufferStart);
+        editor.edit_bound(DraftEdit::DeleteLine);
+        assert_eq!(editor.text(), "[Image 1] ");
+        assert_eq!(editor.cursor(), 0);
+        assert_eq!(editor.attachment_mentions()[0]["start"], 0);
+        editor.edit_bound(DraftEdit::DeleteLine);
+        assert_eq!(editor.text(), "");
+        assert!(editor.attachments().is_empty());
+        assert!(!editor.pasted);
+    }
+
+    #[test]
     fn word_boundaries_match_bun_delimiters_scripts_and_newline_steps() {
         let mut editor = Editor::default();
         editor.insert("abc---中文X\néclair café");
@@ -402,7 +456,7 @@ mod tests {
             "abc---中文X\néclair ",
             "abc---中文X\néclair café",
         ] {
-            editor.edit_word(WordAction::Forward);
+            editor.edit_bound(DraftEdit::Forward);
             assert_eq!(editor.cursor(), prefix.len());
         }
         for prefix in [
@@ -411,7 +465,7 @@ mod tests {
             "abc---中文",
             "abc---",
         ] {
-            editor.edit_word(WordAction::Backward);
+            editor.edit_bound(DraftEdit::Backward);
             assert_eq!(editor.cursor(), prefix.len());
         }
     }
@@ -423,14 +477,14 @@ mod tests {
         editor.paste("a\nb\nc".into(), true);
         editor.insert(" next");
         editor.buffer.place(0);
-        editor.edit_word(WordAction::DeleteForward);
+        editor.edit_bound(DraftEdit::DeleteForward);
         assert_eq!(editor.cursor(), 0);
         assert_eq!(editor.text(), "a\nb\nc next");
-        editor.edit_word(WordAction::Forward);
+        editor.edit_bound(DraftEdit::Forward);
         assert_eq!(editor.cursor(), "a\nb\nc".len());
-        editor.edit_word(WordAction::Backward);
+        editor.edit_bound(DraftEdit::Backward);
         assert_eq!(editor.cursor(), 0);
-        editor.edit_word(WordAction::DeleteForward);
+        editor.edit_bound(DraftEdit::DeleteForward);
         assert_eq!(editor.text(), " next");
     }
 

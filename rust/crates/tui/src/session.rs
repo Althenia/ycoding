@@ -2066,7 +2066,7 @@ impl App {
             if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
                 return action;
             }
-            if self.edit_prompt_history(&commands) || self.edit_prompt_word(&commands) {
+            if self.edit_prompt_history(&commands) || self.edit_prompt_binding(&commands) {
                 return Action::None;
             }
             if matches!(self.modal, Modal::None)
@@ -2174,7 +2174,7 @@ impl App {
                 }
             }
         }
-        if self.edit_prompt_word(&commands) {
+        if self.edit_prompt_binding(&commands) {
             return Action::None;
         }
         if matches!(self.modal, Modal::None)
@@ -2798,6 +2798,8 @@ impl App {
                         | Key::Right
                         | Key::Up
                         | Key::Down
+                        | Key::Home
+                        | Key::End
                         | Key::Backspace
                         | Key::Delete
                         | Key::Ctrl('a' | 'b' | 'd' | 'e' | 'f' | 'k' | 'u' | 'w')
@@ -3046,22 +3048,29 @@ impl App {
         true
     }
 
-    fn edit_prompt_word(&mut self, commands: &[&str]) -> bool {
-        use crate::composer_editor::WordAction;
+    fn edit_prompt_binding(&mut self, commands: &[&str]) -> bool {
+        use crate::composer_editor::DraftEdit;
         if !matches!(self.modal, Modal::None) || crate::composer::worker(self) {
             return false;
         }
         let action = if commands.contains(&"input_word_forward") {
-            WordAction::Forward
+            DraftEdit::Forward
         } else if commands.contains(&"input_word_backward") {
-            WordAction::Backward
+            DraftEdit::Backward
         } else if commands.contains(&"input_delete_word_forward") {
-            WordAction::DeleteForward
+            DraftEdit::DeleteForward
+        } else if commands.contains(&"input_delete_line") && !self.draft.text().is_empty() {
+            DraftEdit::DeleteLine
+        } else if commands.contains(&"input_buffer_home") && !self.draft.text().is_empty() {
+            DraftEdit::BufferStart
+        } else if commands.contains(&"input_buffer_end") && !self.draft.text().is_empty() {
+            DraftEdit::BufferEnd
         } else {
             return false;
         };
-        let before = matches!(action, WordAction::DeleteForward).then(|| self.draft.text());
-        self.draft.edit_word(action);
+        let before = matches!(action, DraftEdit::DeleteForward | DraftEdit::DeleteLine)
+            .then(|| self.draft.text());
+        self.draft.edit_bound(action);
         if let Some(before) = before {
             self.sync_slash(before != self.draft.text());
         }
@@ -7661,6 +7670,48 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn composer_buffer_bindings_preserve_other_key_owners_and_allow_remapping() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        app.draft.insert("one\n雪\nthree");
+        app.edit(Key::Home, size);
+        assert_eq!(app.draft.cursor(), 0);
+        app.edit(Key::End, size);
+        assert_eq!(app.draft.cursor(), "one\n雪\nthree".len());
+        for key in crate::terminal::decode_input(b"\x1b[100;6u") {
+            app.edit(key, size);
+        }
+        assert_eq!(app.draft.text(), "one\n雪");
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_buffer_home": "ctrl+g",
+            "input_buffer_end": "<leader>j",
+            "input_delete_line": "ctrl+y",
+        }})));
+        app.edit(Key::Home, size);
+        assert_eq!(app.draft.cursor(), "one\n雪".len());
+        app.edit(Key::Ctrl('g'), size);
+        assert_eq!(app.draft.cursor(), 0);
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('j'), size);
+        assert_eq!(app.draft.cursor(), "one\n雪".len());
+
+        app.edit(Key::Ctrl('p'), size);
+        app.edit(Key::Ctrl('y'), size);
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert_eq!(app.draft.text(), "one\n雪");
+        app.edit(Key::Escape, size);
+        app.edit(Key::Ctrl('y'), size);
+        assert_eq!(app.draft.text(), "one");
     }
 
     #[test]

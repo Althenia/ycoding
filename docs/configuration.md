@@ -1991,7 +1991,7 @@ The native TUI also accepts single-stroke overrides for `input_move_up`, `input_
 
 The command autocomplete popup accepts `prompt.autocomplete.prev`, `prompt.autocomplete.next`, `prompt.autocomplete.hide`, `prompt.autocomplete.select`, and `prompt.autocomplete.complete`. The main composer submits with `input_submit` (Return) or `prompt_submit` (unbound by default). An open autocomplete popup handles selection and completion before the composer can submit. These controls accept a single stroke or a leader-prefixed stroke.
 
-The native main composer accepts `input_word_forward`, `input_word_backward`, and `input_delete_word_forward`. Word movement recognizes punctuation, Unicode spaces, and transitions between ASCII and CJK words. Movement and deletion treat each image, compact-paste, and editor-reference marker as one unit.
+The native main composer accepts `input_word_forward`, `input_word_backward`, and `input_delete_word_forward`. Word movement recognizes punctuation, Unicode spaces, and transitions between ASCII and CJK words. Movement and deletion treat each image, compact-paste, and editor-reference marker as one unit. In a nonempty draft, `input_buffer_home` and `input_buffer_end` move to the beginning or end of the whole draft, and `input_delete_line` removes the current logical line and its separator. Home and End can still navigate the transcript from an empty draft.
 
 The native composer uses `history_previous` (Up) and `history_next` (Down). At the beginning or end of the draft, these keys recall up to 50 loaded, consumed text-only prompts in the current Session. Recall leaves unsent text and attachments in place. It uses the loaded transcript and does not create a separate persistent prompt-history file.
 
