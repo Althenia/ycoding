@@ -1293,7 +1293,9 @@ impl Desktop {
             } else {
                 29.
             }))
-            .child(self.inputs[id].view())
+            .when(self.appearance_dialog.is_none(), |field| {
+                field.child(self.inputs[id].view())
+            })
             .into_any_element()
     }
 
@@ -2704,17 +2706,6 @@ impl Desktop {
             divider: edge,
             ..
         } = palette;
-        if let Some(dialog) = &self.appearance_dialog {
-            // AppKit inputs are separate native views. The modal owns the rendered surface.
-            return panels::appearance_panel(
-                dialog,
-                self.appearance,
-                palette,
-                self.presentation_notice,
-                self.sender.clone(),
-            )
-            .into_any_element();
-        }
         if self.tools.is_some() {
             return div()
                 .size_full()
@@ -2997,6 +2988,7 @@ impl Desktop {
         };
         div()
             .size_full()
+            .relative()
             .bg(rgb(background))
             .text_color(rgb(foreground))
             .when(self.rail_drag.is_some(), |root| {
@@ -3037,6 +3029,15 @@ impl Desktop {
                 content,
                 palette,
             ))
+            .when_some(self.appearance_dialog.as_ref(), |root, dialog| {
+                root.child(div().absolute().inset_0().child(panels::appearance_panel(
+                    dialog,
+                    self.appearance,
+                    palette,
+                    self.presentation_notice,
+                    self.sender.clone(),
+                )))
+            })
             .into_any_element()
     }
 
@@ -3305,7 +3306,15 @@ impl Desktop {
             }
             composer = composer.child(menu);
         }
-        composer = composer.child(composer_frame(self.composer.view(), palette.divider));
+        let input = if self.appearance_dialog.is_some() {
+            div()
+                .truncate()
+                .child(view::safe_text(self.draft.text()))
+                .into_any_element()
+        } else {
+            self.composer.view().into_any_element()
+        };
+        composer = composer.child(composer_frame(input, palette.divider));
         let directory_invalid = self.draft.directory.as_ref().is_some_and(|path| {
             state.chat.session.is_none()
                 && !view::visible(&state.chat.directories, revision)

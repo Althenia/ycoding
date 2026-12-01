@@ -19,6 +19,10 @@ fn main() {
     ];
     let mut output = String::new();
     use std::fmt::Write as _;
+    let default_colors = front_matter
+        .split_once("colors:\n")
+        .expect("default dark colors")
+        .1;
     for (name, heading) in themes {
         let (colors, indentation) = if let Some(heading) = heading {
             let section = format!("\n  {heading}:\n    colors:\n");
@@ -30,19 +34,14 @@ fn main() {
                 "      ",
             )
         } else {
-            (
-                front_matter
-                    .split_once("colors:\n")
-                    .expect("default dark colors")
-                    .1,
-                "  ",
-            )
+            (default_colors, "  ")
         };
         writeln!(output, "const {name}: ShellPalette = ShellPalette {{").unwrap();
         for (field, role) in [
             ("chrome", "plane-chrome"),
             ("canvas", "plane-canvas"),
             ("raised", "plane-raised"),
+            ("terminal", "terminal-bg"),
             ("ink", "ink"),
             ("divider", "line-divider"),
             ("field_edge", "line-field"),
@@ -64,6 +63,18 @@ fn main() {
                 .lines()
                 .take_while(|line| line.starts_with(indentation))
                 .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('"'))
+                .or_else(|| {
+                    if role == "terminal-bg" {
+                        default_colors
+                            .lines()
+                            .take_while(|line| line.starts_with("  "))
+                            .find_map(|line| {
+                                line.strip_prefix("  terminal-bg: \"#")?.strip_suffix('"')
+                            })
+                    } else {
+                        None
+                    }
+                })
                 .filter(|value| {
                     value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })

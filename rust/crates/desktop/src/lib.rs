@@ -27,6 +27,8 @@ pub mod palette;
 pub mod pending;
 pub mod preferences;
 pub mod presentation;
+#[cfg(any(target_os = "macos", test))]
+mod reasoning_markdown;
 pub mod resources;
 #[cfg(test)]
 mod session_rail_tests;

@@ -1395,17 +1395,28 @@ fn session_display_choices(
 pub(super) struct AppearanceDialog {
     opener: Option<FocusHandle>,
     themes: [FocusHandle; palette::THEMES.len()],
+    close: FocusHandle,
+    motion: FocusHandle,
+    animate_open: bool,
 }
 
 impl AppearanceDialog {
-    fn open(opener: Option<FocusHandle>, theme: &str, window: &mut Window, cx: &mut App) -> Self {
+    fn open(
+        opener: Option<FocusHandle>,
+        appearance: presentation::Presentation,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         let dialog = Self {
             opener,
             themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            close: cx.focus_handle().tab_stop(true),
+            motion: cx.focus_handle().tab_stop(true),
+            animate_open: appearance.animations && !cx.reduce_motion(),
         };
         let selected = palette::THEMES
             .iter()
-            .position(|(id, _, _)| *id == theme)
+            .position(|(id, _, _)| *id == appearance.theme)
             .unwrap_or(0);
         window.focus(&dialog.themes[selected], cx);
         dialog
@@ -1423,12 +1434,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.appearance_dialog = Some(AppearanceDialog::open(
-            opener,
-            self.appearance.theme,
-            window,
-            cx,
-        ));
+        self.appearance_dialog = Some(AppearanceDialog::open(opener, self.appearance, window, cx));
     }
 
     pub(super) fn close_appearance(&mut self, window: &mut Window, cx: &mut App) {
@@ -1445,7 +1451,14 @@ pub(super) fn appearance_panel(
     notice: Option<&str>,
     sender: mpsc::UnboundedSender<Action>,
 ) -> Div {
+    use gpui::AnimationExt as _;
     let keyboard = sender.clone();
+    let backdrop = sender.clone();
+    let focus_order: Vec<_> = std::iter::once(&dialog.close)
+        .chain(&dialog.themes)
+        .chain(std::iter::once(&dialog.motion))
+        .cloned()
+        .collect();
     let selected = gpui_view::action_button(
         "appearance-animations".into(),
         if appearance.animations {
@@ -1465,7 +1478,8 @@ pub(super) fn appearance_panel(
             }
         }),
     )
-    .debug_selector(|| "appearance-animations".into());
+    .debug_selector(|| "appearance-animations".into())
+    .track_focus(&dialog.motion);
     let close = gpui_view::action_button(
         "appearance-close".into(),
         "Close".into(),
@@ -1478,73 +1492,104 @@ pub(super) fn appearance_panel(
             }
         }),
     )
-    .debug_selector(|| "appearance-close".into());
+    .debug_selector(|| "appearance-close".into())
+    .track_focus(&dialog.close);
+    let modal = column()
+        .id("appearance-dialog")
+        .relative()
+        .occlude()
+        .debug_selector(|| "appearance-dialog".into())
+        .role(Role::Dialog)
+        .aria_label("Appearance")
+        .w(px(560.))
+        .max_w_full()
+        .max_h_full()
+        .min_h_0()
+        .p_3()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(colors.subtle))
+        .bg(rgb(colors.raised))
+        .on_key_down(move |event, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            if modifiers.alt || modifiers.control || modifiers.platform {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" if !modifiers.shift => {
+                    let _ = keyboard.send(Action::CloseAppearance);
+                }
+                "tab" => {
+                    let current = focus_order
+                        .iter()
+                        .position(|focus| focus.is_focused(window));
+                    let next = match (current, modifiers.shift) {
+                        (Some(index), true) => (index + focus_order.len() - 1) % focus_order.len(),
+                        (Some(index), false) => (index + 1) % focus_order.len(),
+                        (None, true) => focus_order.len() - 1,
+                        (None, false) => 0,
+                    };
+                    window.focus(&focus_order[next], cx);
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .justify_between()
+                .items_center()
+                .child(title("Appearance"))
+                .child(close),
+        )
+        .child(scroll_panel(
+            "appearance-themes",
+            color_scheme_choices(appearance.theme, sender, &dialog.themes),
+        ))
+        .when_some(notice, |dialog, notice| {
+            dialog.child(
+                div()
+                    .id("appearance-notice")
+                    .role(Role::Alert)
+                    .child(view::safe_text(notice)),
+            )
+        })
+        .child(div().flex_none().child(selected));
+    let modal = if dialog.animate_open && appearance.animations {
+        modal
+            .with_animation(
+                "appearance-enter",
+                gpui::Animation::new(Duration::from_millis(220))
+                    .with_easing(gpui::ease_out_quint()),
+                |modal, progress| modal.top(px(8. * (1. - progress))),
+            )
+            .into_any_element()
+    } else {
+        modal.into_any_element()
+    };
     div()
+        .relative()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
-        .p_4()
-        .bg(rgb(colors.canvas))
+        .p_6()
         .text_color(rgb(colors.ink))
         .child(
-            column()
-                .id("appearance-dialog")
-                .debug_selector(|| "appearance-dialog".into())
-                .role(Role::Dialog)
-                .aria_label("Appearance")
-                .w(px(560.))
-                .max_w_full()
-                .max_h_full()
-                .min_h_0()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(colors.subtle))
-                .bg(rgb(colors.chrome))
-                .on_key_down(move |event, window, cx| {
-                    let modifiers = event.keystroke.modifiers;
-                    if modifiers.alt || modifiers.control || modifiers.platform {
-                        return;
-                    }
-                    match event.keystroke.key.as_str() {
-                        "escape" if !modifiers.shift => {
-                            let _ = keyboard.send(Action::CloseAppearance);
-                        }
-                        "tab" => {
-                            if modifiers.shift {
-                                window.focus_prev(cx);
-                            } else {
-                                window.focus_next(cx);
-                            }
-                        }
-                        _ => return,
-                    }
-                    cx.stop_propagation();
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .child(title("Appearance"))
-                        .child(close),
-                )
-                .child(scroll_panel(
-                    "appearance-themes",
-                    color_scheme_choices(appearance.theme, sender, &dialog.themes),
-                ))
-                .when_some(notice, |dialog, notice| {
-                    dialog.child(
-                        div()
-                            .id("appearance-notice")
-                            .role(Role::Alert)
-                            .child(view::safe_text(notice)),
-                    )
-                })
-                .child(div().flex_none().child(selected)),
+            div()
+                .id("appearance-backdrop")
+                .debug_selector(|| "appearance-backdrop".into())
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::rgba((colors.terminal << 8) | 140))
+                .on_click(move |_, _, _| {
+                    let _ = backdrop.send(Action::CloseAppearance);
+                }),
         )
+        .child(modal)
 }
 
 fn color_scheme_choices(
@@ -1914,7 +1959,10 @@ mod appearance_tests {
             fixture.update(cx, |fixture, cx| {
                 fixture.dialog = Some(AppearanceDialog::open(
                     Some(fixture.opener.clone()),
-                    "system",
+                    presentation::Presentation {
+                        animations: false,
+                        ..Default::default()
+                    },
                     window,
                     cx,
                 ));
@@ -1964,6 +2012,9 @@ mod appearance_tests {
             dialog: AppearanceDialog {
                 opener: None,
                 themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+                close: cx.focus_handle().tab_stop(true),
+                motion: cx.focus_handle().tab_stop(true),
+                animate_open: false,
             },
             appearance: presentation::Presentation {
                 theme: "light",
@@ -1998,6 +2049,10 @@ mod appearance_tests {
         ));
         let close = cx.debug_bounds("appearance-close").unwrap();
         cx.simulate_click(close.center(), Default::default());
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        let backdrop = cx.debug_bounds("appearance-backdrop").unwrap();
+        assert_eq!(backdrop.size, gpui::size(px(1000.), px(600.)));
+        cx.simulate_click(gpui::point(px(12.), px(12.)), Default::default());
         assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
         assert!(sent.try_recv().is_err());
     }

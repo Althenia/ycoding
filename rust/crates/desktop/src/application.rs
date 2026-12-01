@@ -5587,10 +5587,14 @@ mod workspace_page_tests {
         ))
         .unwrap();
         let literal = fixture["prompt"].as_str().unwrap();
+        let unknown_command = fixture["unknownCommand"].as_str().unwrap();
+        let backend_command = fixture["backendCommand"].as_str().unwrap();
         for (unknown, prompt) in [
             (false, "First prompt"),
             (true, "First prompt"),
             (false, literal),
+            (false, unknown_command),
+            (false, backend_command),
         ] {
             let owner = crate::editor_context::Owner {
                 revision: 2,
@@ -5620,13 +5624,13 @@ mod workspace_page_tests {
             shown.editor = report.key(&shown);
             let admission = report.capture(&shown).unwrap();
             if prompt == literal {
-                for key in ["knownCommand", "backendCommand"] {
-                    shown.text = fixture[key].as_str().unwrap().into();
-                    assert!(report.key(&shown).is_none());
-                }
+                shown.text = fixture["knownCommand"].as_str().unwrap().into();
+                assert!(report.key(&shown).is_none());
             }
             let editor_id = admission.id.clone();
             let prompt_text = prompt.to_owned();
+            let backend = prompt == backend_command;
+            let candidate = crate::slash::command_candidate(prompt);
             let client = workspace_support::Script::new(move |request| {
                 let editor_id = editor_id.clone();
                 let prompt_text = prompt_text.clone();
@@ -5639,7 +5643,24 @@ mod workspace_page_tests {
                             "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
                             "time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}})
                         }
+                        "command.list" | "skill.list" | "agent.list" => {
+                            let rows = if name == "command.list" {
+                                json!([{"name":"review","template":"Review changes"}])
+                            } else {
+                                json!([])
+                            };
+                            json!({"data":rows,"location":{"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}}})
+                        }
+                        "session.command" => {
+                            assert!(backend);
+                            assert_eq!(
+                                get(get(&input, "payload"), "command"),
+                                &workspace_support::json_domain(json!("review"))
+                            );
+                            return Err(crate::client::ClientError::Unavailable);
+                        }
                         "session.synthetic" => {
+                            assert!(!backend, "commands must never send the IDE selection");
                             let payload = get(&input, "payload");
                             assert_eq!(
                                 get(payload, "resume"),
@@ -5684,7 +5705,7 @@ mod workspace_page_tests {
             let result = workspace
                 .send_staged(&draft, None, None, &mut progress)
                 .await;
-            assert_eq!(result.is_ok(), !unknown);
+            assert_eq!(result.is_ok(), !unknown && !backend);
             if unknown {
                 assert!(
                     workspace
@@ -5698,14 +5719,19 @@ mod workspace_page_tests {
                 .iter()
                 .map(|request| operation(request).diagnostic_name.as_str())
                 .collect::<Vec<_>>();
-            assert_eq!(
-                names,
-                if unknown {
-                    vec!["session.get", "session.synthetic"]
-                } else {
-                    vec!["session.get", "session.synthetic", "session.prompt"]
+            let mut expected = vec![];
+            if candidate {
+                expected.extend(["session.get", "command.list", "skill.list", "agent.list"]);
+            }
+            if backend {
+                expected.push("session.command");
+            } else {
+                expected.extend(["session.get", "session.synthetic"]);
+                if !unknown {
+                    expected.push("session.prompt");
                 }
-            );
+            }
+            assert_eq!(names, expected);
         }
     }
 

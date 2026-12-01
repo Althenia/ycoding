@@ -263,6 +263,7 @@ pub struct DraftProgress {
     revert_committed: bool,
     image_uploads: Vec<(std::time::Instant, Value)>,
     image_admitted: Option<Value>,
+    slash_action: Option<crate::slash::SlashAction>,
 }
 
 #[derive(Debug, Default)]
@@ -1272,7 +1273,7 @@ impl Workspace {
                 }
             }
         }
-        let command = if crate::slash::command_candidate(&draft.text) {
+        if progress.slash_action.is_none() && crate::slash::command_candidate(&draft.text) {
             let catalog = self
                 .composer_catalog(draft.revision, Source::Session(draft.session_id.clone()))
                 .await?;
@@ -1287,22 +1288,17 @@ impl Workspace {
                 .iter()
                 .map(|entry| entry.name.as_str())
                 .collect();
-            match crate::slash::composer_slash(&draft.text, &names) {
-                crate::slash::SlashAction::Backend { name, args } => Some((name, args)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let (operation, mut payload) = match command {
-            Some((name, args)) => {
+            progress.slash_action = Some(crate::slash::composer_slash(&draft.text, &names));
+        }
+        let (operation, mut payload) = match &progress.slash_action {
+            Some(crate::slash::SlashAction::Backend { name, args }) => {
                 let mut payload = json!({"id":draft.message_id,"command":name});
                 if !args.is_empty() {
                     payload["arguments"] = json!(args);
                 }
                 ("session.command", payload)
             }
-            None => (
+            _ => (
                 "session.prompt",
                 json!({"id":draft.message_id,"text":draft.text}),
             ),
@@ -1382,7 +1378,9 @@ impl Workspace {
                 progress.revert_committed = true;
             }
         }
-        if let Some(editor) = &mut progress.editor {
+        if operation == "session.prompt"
+            && let Some(editor) = &mut progress.editor
+        {
             if !editor.confirmed {
                 if editor.attempted {
                     return Err(WorkspaceError::NotConfirmed(

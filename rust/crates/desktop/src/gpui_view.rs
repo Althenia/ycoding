@@ -799,6 +799,7 @@ fn transcript_rows(
                         id: format!("transcript-{}-{}-{index}", messages.revision, message.id)
                             .into(),
                         text: text.into(),
+                        markdown: Vec::new(),
                     });
                 }
                 TranscriptBlock::Reasoning {
@@ -819,6 +820,7 @@ fn transcript_rows(
                             |seconds| format!("{label} · {seconds}s"),
                         ),
                         evidence: vec![text],
+                        reasoning: true,
                         initially_open: presentation.thinking,
                     });
                 }
@@ -831,6 +833,7 @@ fn transcript_rows(
                         id: format!("tools-{}-{}-{index}", messages.revision, message.id).into(),
                         summary,
                         evidence,
+                        reasoning: false,
                         initially_open: false,
                     });
                 }
@@ -909,6 +912,7 @@ struct TranscriptDisclosure {
     id: SharedString,
     summary: String,
     evidence: Vec<String>,
+    reasoning: bool,
     initially_open: bool,
 }
 
@@ -943,7 +947,14 @@ impl RenderOnce for TranscriptDisclosure {
                     .px_2()
                     .py_1()
                     .focus_visible(|style| style.underline())
-                    .child(format!("{} {}", if open { "▾" } else { "▸" }, self.summary))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(self.reasoning, |row| row.child(reasoning_icon()))
+                            .child(format!("{} {}", if open { "▾" } else { "▸" }, self.summary)),
+                    )
                     .on_key_down(move |event, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                             keyboard.update(cx, |open, cx| {
@@ -970,9 +981,16 @@ impl RenderOnce for TranscriptDisclosure {
                     .gap_2()
                     .px_2()
                     .children(self.evidence.into_iter().enumerate().map(|(index, text)| {
-                        TranscriptText {
-                            id: format!("{}-evidence-{index}", self.id).into(),
-                            text: text.into(),
+                        let id = format!("{}-evidence-{index}", self.id);
+                        if self.reasoning {
+                            reasoning_evidence(&id, &text).into_any_element()
+                        } else {
+                            TranscriptText {
+                                id: id.into(),
+                                text: text.into(),
+                                markdown: Vec::new(),
+                            }
+                            .into_any_element()
                         }
                     })),
             );
@@ -981,10 +999,105 @@ impl RenderOnce for TranscriptDisclosure {
     }
 }
 
+fn reasoning_icon() -> impl IntoElement {
+    gpui::canvas(
+        |bounds, _, _| bounds.origin,
+        |_, origin, window, _| {
+            let color = window.text_style().color;
+            for (x, y, radius, neck) in [(10.5, 9.75, 6., 1.8), (17., 17.75, 2.5, 0.8)] {
+                let point =
+                    |x, y| gpui::point(origin.x + px(x * 2. / 3.), origin.y + px(y * 2. / 3.));
+                let mut path = gpui::PathBuilder::stroke(px(1.6 * 2. / 3.));
+                path.move_to(point(x, y - radius));
+                for (a, b) in [
+                    (x + neck, y - neck),
+                    (x + radius, y),
+                    (x + neck, y + neck),
+                    (x, y + radius),
+                    (x - neck, y + neck),
+                    (x - radius, y),
+                    (x - neck, y - neck),
+                ] {
+                    path.line_to(point(a, b));
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size(px(16.))
+    .flex_none()
+}
+
+fn reasoning_evidence(id: &str, source: &str) -> Div {
+    use crate::reasoning_markdown::Block;
+
+    let mut body = div().flex().flex_col().min_w_0().gap_2();
+    for (index, block) in crate::reasoning_markdown::parse(source)
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("{id}-{index}");
+        body = body.child(match block {
+            Block::Text { text, spans } => TranscriptText {
+                id: id.into(),
+                text: text.into(),
+                markdown: spans,
+            }
+            .into_any_element(),
+            Block::Code { language, text } => {
+                let copy: SharedString = text.into();
+                let clipboard = copy.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().flex().items_center().gap_2().child(language).child(
+                        action_button_with_context(
+                            format!("{id}-copy"),
+                            "Copy code",
+                            "Copy code".into(),
+                            None,
+                            Rc::new(move |cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    clipboard.to_string(),
+                                ));
+                            }),
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .id(format!("{id}-code"))
+                            .flex()
+                            .overflow_x_scroll()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .font_family("JetBrains Mono")
+                                    .child(TranscriptText {
+                                        id: id.into(),
+                                        text: copy,
+                                        markdown: Vec::new(),
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        });
+    }
+    body
+}
+
 #[derive(IntoElement)]
 struct TranscriptText {
     id: SharedString,
     text: SharedString,
+    markdown: Vec<(Range<usize>, crate::reasoning_markdown::Style)>,
 }
 
 struct TextSelection {
@@ -1022,7 +1135,52 @@ impl RenderOnce for TranscriptText {
                 ..Default::default()
             },
         ));
-        let text = StyledText::new(self.text.clone()).with_highlights(selected);
+        let text = if self.markdown.is_empty() {
+            StyledText::new(self.text.clone()).with_highlights(selected)
+        } else {
+            let mut highlights = Vec::new();
+            for (span, style) in &self.markdown {
+                let base = HighlightStyle {
+                    font_weight: style.strong.then_some(gpui::FontWeight::SEMIBOLD),
+                    font_style: style.italic.then_some(gpui::FontStyle::Italic),
+                    strikethrough: style.struck.then_some(gpui::StrikethroughStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                if let Some((selection, color)) = &selected {
+                    let start = selection.start.clamp(span.start, span.end);
+                    let end = selection.end.clamp(span.start, span.end);
+                    if span.start < start {
+                        highlights.push((span.start..start, base));
+                    }
+                    if start < end {
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                color: color.color,
+                                background_color: color.background_color,
+                                ..base
+                            },
+                        ));
+                    }
+                    if end < span.end {
+                        highlights.push((end..span.end, base));
+                    }
+                } else {
+                    highlights.push((span.clone(), base));
+                }
+            }
+            let mono = self
+                .markdown
+                .iter()
+                .filter(|(_, style)| style.monospace)
+                .map(|(range, _)| (range.clone(), SharedString::from("JetBrains Mono")));
+            StyledText::new(self.text.clone())
+                .with_highlights(highlights)
+                .with_font_family_overrides(mono)
+        };
         let layout = text.layout().clone();
         div()
             .debug_selector(|| self.id.to_string())
@@ -1108,10 +1266,15 @@ mod conversation_layout_tests {
         struct Fixture;
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                    "../tests/fixtures/reasoning-markdown-journey.json"
+                ))
+                .unwrap();
                 TranscriptDisclosure {
                     id: "reasoning-fixture".into(),
                     summary: "Thinking".into(),
-                    evidence: vec!["Synthetic thought".into()],
+                    evidence: vec![fixture["source"].as_str().unwrap().into()],
+                    reasoning: true,
                     initially_open: false,
                 }
             }
@@ -1123,6 +1286,10 @@ mod conversation_layout_tests {
         cx.update(|window, cx| window.focus_next(cx));
         cx.simulate_keystrokes("enter");
         assert!(cx.debug_bounds("reasoning-fixture-evidence").is_some());
+        assert!(
+            cx.debug_bounds("reasoning-fixture-evidence-0-4-copy")
+                .is_some()
+        );
         cx.simulate_click(summary.center(), Default::default());
         assert!(cx.debug_bounds("reasoning-fixture-evidence").is_none());
     }

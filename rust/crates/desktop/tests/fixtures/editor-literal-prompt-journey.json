@@ -1,5 +1,6 @@
 {
   "prompt": "/synthetic/src/a.rs has the selected declaration. Explain it.",
+  "unknownCommand": "/unregistered explain this selection",
   "knownCommand": "/rename New title",
   "backendCommand": "/review details",
   "backendCommands": ["review"]

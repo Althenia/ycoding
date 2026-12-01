@@ -223,6 +223,7 @@ pub struct ShellPalette {
     pub chrome: u32,
     pub canvas: u32,
     pub raised: u32,
+    pub terminal: u32,
     pub ink: u32,
     pub divider: u32,
     pub field_edge: u32,

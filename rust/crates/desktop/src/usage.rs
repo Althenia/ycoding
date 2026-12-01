@@ -476,6 +476,7 @@ pub struct Report {
     pub incident_details: Vec<Row>,
     pub guidance_clear: Option<GuidanceClear>,
     pub accounting: Option<Row>,
+    pub recorded_consumption: Option<Row>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1499,7 +1500,8 @@ fn recorded_rate_row(rate: &Value) -> Option<Row> {
     let provider = text(rate, "providerID")?;
     let profile = text(rate, "profile").unwrap_or("provider default");
     let model = text(rate, "modelID").map_or_else(String::new, |model| format!(" · {model}"));
-    let tokens = rate["tokensPerMinute"].as_f64()?;
+    let exact_tokens = rate["tokensPerMinute"].as_f64()?;
+    let tokens = exact_tokens;
     let tokens = if tokens > 0. && tokens < 0.1 {
         "<0.1".into()
     } else {
@@ -1524,10 +1526,45 @@ fn recorded_rate_row(rate: &Value) -> Option<Row> {
         };
         lines.push(format!("{value}{partial}"));
     }
-    Some(row(
-        format!("Recorded usage · {provider} · {profile}{model}"),
-        lines,
-    ))
+    let mut result = row(format!("{provider} · {profile}{model}"), lines);
+    let exact_profile = text(rate, "profile").map_or_else(
+        || "provider default at request time".into(),
+        |profile| format!("profile {profile}"),
+    );
+    let mut detail = vec![format!("{provider} · {exact_profile}{model}")];
+    let mut consumption = vec![format!("Recorded consumption {exact_tokens} tokens/min")];
+    consumption.extend(record(
+        rate,
+        &[("tokensPerMinute5", "5m"), ("tokensPerMinute60", "60m")],
+    ));
+    detail.push(consumption.join(" · "));
+    let mut cost = Vec::new();
+    if let Some(value) = rate["estimatedUSDPerHour"].as_f64() {
+        cost.push(format!("Estimated cost ${value}/hour"));
+    }
+    let coverage = &rate["coverage"];
+    if let (Some(priced), Some(unpriced)) = (
+        coverage["pricedRequests"].as_u64(),
+        coverage["unpricedRequests"].as_u64(),
+    ) {
+        cost.push(format!("{priced} priced / {unpriced} unpriced"));
+    }
+    if !cost.is_empty() {
+        detail.push(cost.join(" · "));
+    }
+    if let (Some(from), Some(to)) = (rate["observedFrom"].as_u64(), rate["observedTo"].as_u64()) {
+        detail.push(format!(
+            "Observed {} – {}",
+            utc_iso_timestamp(from),
+            utc_iso_timestamp(to)
+        ));
+    }
+    detail.push("Local recorded consumption · not provider quota".into());
+    result.detail = Some(RowDetail {
+        key: json!([provider, text(rate, "profile"), text(rate, "modelID")]).to_string(),
+        lines: detail,
+    });
+    Some(result)
 }
 
 fn quota_window(window: &Value, now: u64) -> Option<QuotaWindow> {
@@ -2009,9 +2046,29 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 });
                 report.rows.push(provider_row);
             }
-            report
-                .rows
-                .extend(entries(&forecast["localRates"]).filter_map(recorded_rate_row));
+            let local = forecast["localRates"].as_array();
+            let rates: Vec<_> = local
+                .into_iter()
+                .flatten()
+                .filter_map(recorded_rate_row)
+                .collect();
+            let scope = match text(forecast, "localScope") {
+                Some("backend") => " · Backend",
+                Some("location") => " · Location",
+                _ => "",
+            };
+            let availability = if local.is_none() {
+                Some("Recorded consumption unavailable".into())
+            } else if rates.is_empty() {
+                Some("No recorded consumption".into())
+            } else {
+                None
+            };
+            report.recorded_consumption = Some(row(
+                format!("Recorded consumption{scope}"),
+                availability.into_iter().collect(),
+            ));
+            report.rows.extend(rates);
             report.status = match text(quota, "status") {
                 Some("preparing") => {
                     report.preparing = true;
@@ -2239,13 +2296,7 @@ mod tests {
             .take(local_rates.len())
             .zip(entries(&fixture["rates"]))
         {
-            assert_eq!(
-                row.label,
-                format!(
-                    "Recorded usage · {}",
-                    expected["identity"].as_str().unwrap()
-                )
-            );
+            assert_eq!(row.label, expected["identity"].as_str().unwrap());
             assert_eq!(row.lines[0], expected["tokens"].as_str().unwrap());
             let suffix = if expected["partial"] == true {
                 " · partial"
@@ -2255,6 +2306,15 @@ mod tests {
             assert_eq!(
                 row.lines[1],
                 format!("{}{suffix}", expected["cost"].as_str().unwrap())
+            );
+            let detail = row.detail.as_ref().unwrap();
+            let expected: Vec<_> = entries(&expected["details"])
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(&detail.lines[..expected.len()], expected);
+            assert_eq!(
+                detail.lines.last().unwrap(),
+                "Local recorded consumption · not provider quota"
             );
         }
         let windows = &report.rows[0].quota.as_ref().unwrap().windows;
@@ -2266,6 +2326,36 @@ mod tests {
             );
         }
         assert_eq!(report.rows.len(), 1 + local_rates.len());
+    }
+
+    #[test]
+    fn usage_recorded_consumption_preserves_absent_empty_and_scoped_data() {
+        let query = Query {
+            view: View::Usage,
+            ..Default::default()
+        };
+        for (forecast, label, message) in [
+            (
+                json!({"localScope":"backend"}),
+                "Recorded consumption · Backend",
+                "Recorded consumption unavailable",
+            ),
+            (
+                json!({"localScope":"location","localRates":[]}),
+                "Recorded consumption · Location",
+                "No recorded consumption",
+            ),
+        ] {
+            let report = present(
+                &query,
+                &json!({"status":"ready","quota":{"status":"ready","forecast":forecast}}),
+                0,
+            );
+            let section = report.recorded_consumption.unwrap();
+            assert_eq!(section.label, label);
+            assert_eq!(section.lines, [message]);
+            assert!(report.rows.is_empty());
+        }
     }
 
     #[test]

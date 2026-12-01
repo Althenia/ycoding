@@ -423,7 +423,9 @@ impl Desktop {
         div()
             .h(px(29.))
             .w_full()
-            .child(field.view())
+            .when(self.appearance_dialog.is_none(), |input| {
+                input.child(field.view())
+            })
             .into_any_element()
     }
 

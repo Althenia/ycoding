@@ -139,7 +139,7 @@ impl Report {
             && !self.excluded()
             && !self.sent()
             && self.owner.owns(draft)
-            && !crate::slash::command_candidate(&draft.text))
+            && crate::slash::desktop_slash_command(&draft.text, &[]).is_none())
         .then_some(Key {
             generation: self.generation,
             sequence: self.sequence,

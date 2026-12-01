@@ -571,12 +571,21 @@ fn render(
         )
         .read(cx)
         .clone();
-    let row_offsets = usize::from(report.is_some_and(|report| report.status.is_some()))
-        + usize::from(shown_detail.is_some());
+    let row_offsets = report.map_or(0, |report| {
+        usize::from(report.status.is_some())
+            + usize::from(report.recorded_consumption.is_some())
+            + usize::from(report.rows.iter().any(|row| row.quota.is_some()))
+    }) + usize::from(shown_detail.is_some());
     let row_focus = Rc::new(
         report
             .into_iter()
-            .flat_map(|report| report.rows.iter().enumerate())
+            .flat_map(|report| {
+                report
+                    .rows
+                    .iter()
+                    .filter(|row| row.quota.is_none())
+                    .enumerate()
+            })
             .filter_map(|(index, row)| {
                 let key = &row.detail.as_ref()?.key;
                 let focus = window
@@ -870,6 +879,28 @@ fn render(
         }
         if let Some(cards) = quota_cards(&report.rows, width, colors) {
             body = body.child(cards);
+        }
+        if let Some(section) = &report.recorded_consumption {
+            body = body.child(
+                div()
+                    .id("usage-recorded-consumption")
+                    .role(Role::Group)
+                    .aria_label(safe_text(&section.label))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(safe_text(&section.label)),
+                    )
+                    .children(
+                        section
+                            .lines
+                            .iter()
+                            .map(|line| div().child(safe_text(line))),
+                    ),
+            );
         }
         body = body.children(
             report

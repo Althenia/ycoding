@@ -1,5 +1,8 @@
 //! Read-only discovery of published native Desktop releases.
 
+#[cfg(all(test, unix))]
+mod transaction;
+
 use serde::Deserialize;
 use std::{cmp::Ordering, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
