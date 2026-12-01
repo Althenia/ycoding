@@ -24,7 +24,7 @@ export type PublishInput = {
 }
 
 type RemoteAsset = { id: number; name: string; state: string; size: number; digest: string | null }
-type RemoteRelease = { id: number; tag: string | undefined; name: string | null; body: string | null; draft: boolean; prerelease: boolean; immutable: boolean }
+type RemoteRelease = { id: number; tag: string; name: string | null; body: string | null; draft: boolean; prerelease: boolean; immutable: boolean }
 type Rename = { id: number; from: string; to: string }
 type LocalAsset = { name: string; content: Uint8Array; sha256: string; size: number }
 type OriginalAsset = RemoteAsset & { sha256: string }
@@ -69,9 +69,8 @@ export async function publish(input: PublishInput) {
       return { name: path.basename(file), content, sha256: sha256(content), size: content.byteLength }
     }),
   )
-  const release = await github.release()
+  const release = await github.findRelease()
   const latest = await github.latest()
-  if (!latest.tag) throw new Error("GitHub Latest response is missing its release tag")
   const expectedLatest = makeLatest(input.tag, latest.tag) ? release.id : latest.id
   const prerelease = input.tag.split("+", 1)[0]!.includes("-")
   manifest.release = {
@@ -288,8 +287,8 @@ async function metadata(github: ReturnType<typeof client>, releaseID: number, ti
   await github
     .edit(releaseID, { name: title, body: notes, draft: false, prerelease, make_latest: String(alreadyLatest && !prerelease) })
     .catch(async (error: unknown) => {
-      const current = await github.release()
-      if (current.name === title && current.body === notes && !current.draft && current.prerelease === prerelease) return
+      const current = await github.release(releaseID)
+      if (current.id === releaseID && current.name === title && current.body === notes && !current.draft && current.prerelease === prerelease) return
       throw error
     })
 }
@@ -298,7 +297,7 @@ async function verify(
   github: ReturnType<typeof client>, releaseID: number, title: string, notes: string,
   before: ReadonlyArray<OriginalAsset>, manifest: Manifest, prerelease: boolean,
 ) {
-  const release = await github.release()
+  const release = await github.release(releaseID)
   if (release.id !== releaseID || release.tag !== manifest.tag || release.name !== title || release.body !== notes || release.draft || release.prerelease !== prerelease)
     throw new Error("Release metadata does not match the published title and notes")
   const assets = await github.assets(releaseID)
@@ -322,7 +321,7 @@ async function restore(
 ) {
   for (const rename of manifest.renames.toReversed())
     await github.rename({ id: rename.id, from: rename.to, to: rename.from })
-  const current = await github.release()
+  const current = await github.release(release.id)
   if (
     current.name !== release.name ||
     current.body !== release.body ||
@@ -342,7 +341,7 @@ async function restore(
   const assets = await github.assets(release.id)
   await verifyOriginals(github, assets, before, (asset) => asset.name)
   if (assets.length !== before.length) throw new Error("Release has unexpected assets after restoration")
-  const after = await github.release()
+  const after = await github.release(release.id)
   if (after.id !== release.id || after.tag !== release.tag || after.name !== release.name || after.body !== release.body || after.draft !== release.draft || after.prerelease !== release.prerelease ||
     latest !== undefined && (await github.latest()).id !== latest) throw new Error("Release metadata was not restored")
 }
@@ -372,7 +371,23 @@ function client(input: PublishInput) {
     return readAsset(await response.json())
   }
   return {
-    release: async () => readRelease(await read(api(`/releases/tags/${encodeURIComponent(input.tag)}`))),
+    findRelease: async () => {
+      const matches: RemoteRelease[] = []
+      for (let page = 1; ; page++) {
+        const batch = await read(api(`/releases?per_page=100&page=${page}`))
+        if (!Array.isArray(batch)) throw new Error("Release list is not an array")
+        for (const value of batch) {
+          if (typeof value !== "object" || value === null || !("id" in value) || typeof value.id !== "number" || !Number.isSafeInteger(value.id) ||
+            value.id <= 0 || !("tag_name" in value) || typeof value.tag_name !== "string" || !value.tag_name)
+            throw new Error("GitHub returned a release list record without a valid id and tag")
+          if (value.tag_name === input.tag) matches.push(readRelease(value))
+        }
+        if (batch.length < 100) break
+      }
+      if (matches.length !== 1) throw new Error(`Expected one release for ${input.tag}, found ${matches.length}`)
+      return matches[0]!
+    },
+    release: async (id: number) => readRelease(await read(api(`/releases/${id}`))),
     latest: () => read(api("/releases/latest")).then(readRelease),
     assets: async (releaseID: number) => {
       const pages: RemoteAsset[] = []
@@ -445,15 +460,21 @@ function readAsset(value: unknown): RemoteAsset {
 }
 
 function readRelease(value: unknown): RemoteRelease {
-  if (typeof value !== "object" || value === null || !("id" in value) || typeof value.id !== "number")
-    throw new Error("GitHub returned a release without an id")
+  if (typeof value !== "object" || value === null || !("id" in value) || typeof value.id !== "number" || !Number.isSafeInteger(value.id) || value.id <= 0 ||
+    !("tag_name" in value) || typeof value.tag_name !== "string" || !value.tag_name ||
+    !("name" in value) || !(value.name === null || typeof value.name === "string") ||
+    !("body" in value) || !(value.body === null || typeof value.body === "string") ||
+    !("draft" in value) || typeof value.draft !== "boolean" ||
+    !("prerelease" in value) || typeof value.prerelease !== "boolean" ||
+    ("immutable" in value && typeof value.immutable !== "boolean"))
+    throw new Error("GitHub returned invalid release metadata")
   return {
     id: value.id,
-    tag: "tag_name" in value && typeof value.tag_name === "string" ? value.tag_name : undefined,
-    name: "name" in value && typeof value.name === "string" ? value.name : null,
-    body: "body" in value && typeof value.body === "string" ? value.body : null,
-    draft: "draft" in value && value.draft === true,
-    prerelease: "prerelease" in value && value.prerelease === true,
+    tag: value.tag_name,
+    name: value.name,
+    body: value.body,
+    draft: value.draft,
+    prerelease: value.prerelease,
     immutable: "immutable" in value && value.immutable === true,
   }
 }

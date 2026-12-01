@@ -33,6 +33,8 @@ function github(
     readonly latestTag?: string
     readonly latest?: () => number
     readonly tag?: string
+    readonly draft?: boolean
+    readonly list?: (release: ReturnType<typeof releaseRecord>) => unknown
   } = { assets: [] },
 ) {
   let nextID = 1000
@@ -42,7 +44,7 @@ function github(
     tag_name: options.tag ?? tag,
     name: "YCoding 0.11.0",
     body: "old notes",
-    draft: false,
+    draft: options.draft ?? false,
     prerelease: false,
   }
   const assets = new Map<number, Asset>(
@@ -80,7 +82,12 @@ function github(
       calls.push(call)
       const fault = options.fault?.(call)
       if (fault === "reject") return new Response("injected failure", { status: 500 })
-      if (request.method === "GET" && route === `/releases/tags/${release.tag_name}`) return Response.json(releaseView())
+      if (request.method === "GET" && route === `/releases/tags/${release.tag_name}` && !release.draft) return Response.json(releaseView())
+      if (request.method === "GET" && route === "/releases") {
+        const records = options.list ? options.list(releaseRecord(release)) : [releaseView()]
+        return Response.json(Array.isArray(records) ? records.slice((Number(url.searchParams.get("page") ?? 1) - 1) * 100, Number(url.searchParams.get("page") ?? 1) * 100) : records)
+      }
+      if (request.method === "GET" && route === `/releases/${releaseID}`) return Response.json(releaseView())
       if (request.method === "GET" && route === "/releases/latest") {
         const id = options.latest?.() ?? latest
         return Response.json({ ...releaseView(), id, tag_name: id === otherID ? options.latestTag ?? "v0.12.2" : release.tag_name })
@@ -153,6 +160,10 @@ function github(
     latest: async () => (await fetch(`${base}/repos/${repository}/releases/latest`)).json(),
     base,
   }
+}
+
+function releaseRecord(release: { id: number; tag_name: string; name: string; body: string; draft: boolean; prerelease: boolean }) {
+  return { ...release }
 }
 
 const original = [
@@ -476,6 +487,47 @@ function snapshot(server: ReturnType<typeof github>) {
 
 const oldRust = fullRelease("published", "0.13.0")
 const appleSilicon = fullRelease("candidate", "0.13.0", true)
+
+test("draft lookup publishes a complete Apple Silicon release and preserves existing assets", async () => {
+  const existing = fullRelease("existing", "0.14.0", true)
+  const successor = fullRelease("new", "0.14.0", true)
+  const server = github({ tag: "v0.14.0", draft: true, assets: existing, latestTag: "v0.13.1" })
+  const before = snapshot(server)
+  expect((await run(server, successor)).result.status).toBe("published")
+  expect(snapshot(server).slice(0, before.length)).toEqual(before.map((asset) => ({ ...asset, name: `prior-77-1-${asset.name}` })))
+  expect(await server.latest()).toMatchObject({ id: releaseID })
+  expect(server.calls.some((call) => call.path.startsWith("/releases/tags/"))).toBe(false)
+})
+
+test("draft lookup scans later pages and reconciles a lost metadata response without replay", async () => {
+  const server = github({ tag: "v0.14.0", draft: true, assets: [], latestTag: "v0.13.1",
+    list: (release) => [...Array.from({ length: 100 }, (_, i) => ({ ...release, id: i + 100, tag_name: `v1.0.${i}` })), release],
+    fault: (call) => call.method === "PATCH" && call.path === `/releases/${releaseID}` && call.name ? "applied-reject" : undefined,
+  })
+  expect((await run(server, fullRelease("new", "0.14.0", true))).result.status).toBe("published")
+  expect(server.mutations().filter((call) => call.path === `/releases/${releaseID}` && call.name)).toHaveLength(1)
+  expect(server.calls.filter((call) => call.method === "GET" && call.path === "/releases")).toHaveLength(2)
+})
+
+test.each(["missing", "duplicate", "invalid", "invalid metadata", "failed"])("draft lookup rejects %s release lists before mutation", async (kind) => {
+  const server = github({ tag: "v0.14.0", draft: true, assets: [], latestTag: "v0.13.1",
+    list: (release) => kind === "missing" ? [] : kind === "duplicate" ? [release, { ...release, id: 99 }] : kind === "invalid" ? [{ id: 1 }] : kind === "invalid metadata" ? [{ ...release, draft: null }] : [release],
+    fault: (call) => kind === "failed" && call.method === "GET" && call.path === "/releases" ? "reject" : undefined,
+  })
+  const error = await run(server, []).then(() => undefined, (error: unknown) => error)
+  expect(error).toBeInstanceOf(Error)
+  expect(server.calls.some((call) => call.path === "/releases")).toBe(true)
+  expect(server.mutations()).toEqual([])
+})
+
+test("draft lookup restores draft metadata and assets after verification fails", async () => {
+  const server = github({ tag: "v0.14.0", draft: true, assets: original, latestTag: "v0.13.1", latest: () => otherID })
+  const before = snapshot(server)
+  const releaseBefore = { ...server.release }
+  expect((await run(server)).result.status).toBe("restored")
+  expect(server.release).toEqual(releaseBefore)
+  expect(snapshot(server)).toEqual(before)
+})
 
 test("tag publication archives all nine older Rust assets and does not move Latest backward", async () => {
   const server = github({ tag: "v0.13.0", assets: oldRust, latestTag: "v0.13.4" })
