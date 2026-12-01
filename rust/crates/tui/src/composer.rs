@@ -315,6 +315,18 @@ pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
     ))
 }
 
+pub(crate) fn worker_speed(app: &App) -> Option<String> {
+    if !worker(app) {
+        return None;
+    }
+    let diagnostics = app.diagnostics.as_ref()?;
+    crate::rail::speed(
+        &diagnostics["generationSpeed"],
+        &app.transcript.info["model"],
+    )
+    .map(|(label, _)| label)
+}
+
 pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
     if !worker(app) || worker_question(app).is_some() {
         return Vec::new();
@@ -334,6 +346,9 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
                 .map(|value| format!(" · {value}%"))
                 .unwrap_or_default();
             values.push(("Context", format!("{total} / {limit}{percent}")));
+        }
+        if let Some(speed) = worker_speed(app) {
+            values.push(("Speed", speed));
         }
         if let Some(hit) = diagnostics["cache"]["hitRatio"]
             .as_f64()
@@ -366,7 +381,11 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
             .collect::<String>();
         let data = chunk
             .iter()
-            .map(|(_, value)| format!("{value:<col_width$}"))
+            .map(|(_, value)| {
+                let value = terminal::trim_cells(value, col_width);
+                let padding = col_width.saturating_sub(terminal::cell_width(&value));
+                format!("{value}{}", " ".repeat(padding))
+            })
             .collect::<String>();
         rows.push(Line::new(labels, terminal::Ink::Subdued));
         rows.push(Line::new(data, terminal::Ink::Normal));
@@ -1870,6 +1889,47 @@ mod tests {
                 if parent == "ses_parent" && current == "ses_palette_keyboard"
         ));
         assert_eq!(app.draft.text(), "parent draft");
+    }
+
+    #[test]
+    fn child_economics_uses_its_own_live_or_settled_speed_and_fits_narrow_width() {
+        let mut app = app();
+        let model = json!({"providerID":"openai","id":"child-model","profile":"work"});
+        app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25,"model":model});
+        app.diagnostics = Some(json!({"generationSpeed":{
+            "latest":{"model":model,"tokensPerSecond":100,"estimated":true},
+            "live":{"phase":"streaming","sample":{"tokensPerSecond":42,"estimated":true}}
+        }}));
+        assert_eq!(worker_speed(&app).as_deref(), Some("≈ 42 tok/s"));
+        for width in [32, 48, 80, 189] {
+            let lines = economics(&app, width);
+            assert!(lines.iter().any(|line| line.text.contains("Speed")));
+            assert!(lines.iter().any(|line| line.text.contains("≈ 42 tok/s")));
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| terminal::cell_width(&line.text) <= width)
+            );
+        }
+        let copies = |width| {
+            view::frame(&app, (width, 45))
+                .lines
+                .iter()
+                .filter(|line| line.text.contains("≈ 42 tok/s"))
+                .count()
+        };
+        assert_eq!(copies(80), 1);
+        assert_eq!(copies(200), 2);
+        let diagnostics = app.diagnostics.as_mut().unwrap();
+        diagnostics["generationSpeed"]["live"] = json!({"phase":"streaming"});
+        assert_eq!(worker_speed(&app).as_deref(), Some("≈ 100 tok/s"));
+        app.transcript.info["model"]["id"] = json!("other");
+        assert!(worker_speed(&app).is_none());
+        assert!(
+            economics(&app, 48)
+                .iter()
+                .all(|line| !line.text.contains("Speed"))
+        );
     }
 
     #[test]

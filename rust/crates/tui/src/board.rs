@@ -282,33 +282,7 @@ pub(crate) fn apply_event<'a>(
         return None;
     }
     let kind = event["type"].as_str().unwrap_or("");
-    let mut inserted = None;
-    if kind == "coordination.subagent.request.blocked"
-        && let (Some(event_id), Some(agent), Some(reason), Some(nodes)) = (
-            event["id"].as_str(),
-            event["data"]["agent"].as_str(),
-            event["data"]["reason"].as_str(),
-            board["nodes"].as_array_mut(),
-        )
-        && !nodes.iter().any(|node| node["sessionID"] == event_id)
-    {
-        let index = nodes
-            .iter()
-            .position(|node| node["sessionID"] == id)
-            .map_or(nodes.len(), |index| {
-                let siblings = nodes[index + 1..]
-                    .iter()
-                    .take_while(|node| node["state"] == "blocked" && node["parentSessionID"] == id)
-                    .count();
-                index + 1 + siblings
-            });
-        let detail = event["data"]["message"].as_str().map_or_else(
-            || reason.to_owned(),
-            |message| format!("{reason} · {message}"),
-        );
-        nodes.insert(index,json!({"sessionID":event_id,"parentSessionID":id,"title":agent,"role":"subagent","state":"blocked","detail":detail}));
-        inserted = Some(index);
-    }
+    let inserted = BlockedNotice::parse(event).and_then(|notice| notice.insert(board));
     let state = match kind {
         "session.execution.started" => Some("running"),
         "session.execution.succeeded" | "session.execution.interrupted" => Some("idle"),
@@ -371,6 +345,109 @@ pub(crate) async fn read_snapshot(client: &Client, group: &str) -> Result<Value,
     .await
     .map(|value| value["data"].clone())
     .map_err(|error| error.to_string())
+}
+
+#[derive(Clone)]
+struct BlockedNotice {
+    id: String,
+    parent: String,
+    agent: String,
+    detail: String,
+}
+
+impl BlockedNotice {
+    fn parse(event: &Value) -> Option<Self> {
+        if event["type"] != "coordination.subagent.request.blocked" {
+            return None;
+        }
+        let bounded =
+            |text: &str, limit| terminal::safe(text).chars().take(limit).collect::<String>();
+        let data = &event["data"];
+        let reason = bounded(field(data, "reason")?, 96);
+        let detail = field(data, "message").map_or_else(
+            || reason.clone(),
+            |message| format!("{reason} · {}", bounded(message, 1024)),
+        );
+        Some(Self {
+            id: field(event, "id")
+                .filter(|id| !id.is_empty() && id.len() <= 256)?
+                .into(),
+            parent: field(data, "sessionID")
+                .filter(|id| !id.is_empty() && id.len() <= 256)?
+                .into(),
+            agent: bounded(field(data, "agent")?, 120),
+            detail,
+        })
+    }
+
+    fn insert(&self, board: &mut Value) -> Option<usize> {
+        let nodes = board["nodes"].as_array_mut()?;
+        if nodes.iter().any(|node| node["sessionID"] == self.id) {
+            return None;
+        }
+        let parent = nodes
+            .iter()
+            .position(|node| node["sessionID"] == self.parent && node["state"] != "blocked")?;
+        let siblings = nodes[parent + 1..]
+            .iter()
+            .take_while(|node| node["state"] == "blocked" && node["parentSessionID"] == self.parent)
+            .count();
+        let index = parent + 1 + siblings;
+        nodes.insert(
+            index,
+            json!({
+                "sessionID":self.id,"parentSessionID":self.parent,
+                "title":self.agent,"role":"subagent","state":"blocked","detail":self.detail
+            }),
+        );
+        Some(index)
+    }
+}
+
+const RETAINED_BLOCKERS: usize = 200;
+
+#[derive(Default)]
+pub(crate) struct BlockedHistory {
+    epoch: String,
+    notices: std::collections::VecDeque<BlockedNotice>,
+}
+
+impl BlockedHistory {
+    pub(crate) fn connect(&mut self, epoch: &str) {
+        if self.epoch != epoch {
+            self.epoch = epoch.into();
+            self.notices.clear();
+        }
+    }
+
+    pub(crate) fn remember(&mut self, event: &Value) -> bool {
+        let Some(notice) = BlockedNotice::parse(event) else {
+            return false;
+        };
+        if self.epoch.is_empty()
+            || field(event, "sourceEpoch").is_some_and(|epoch| epoch != self.epoch)
+            || field(&event["durable"], "aggregateID") != Some(notice.parent.as_str())
+            || !event["durable"]["seq"].is_u64()
+        {
+            return false;
+        }
+        if !self.notices.iter().any(|stored| stored.id == notice.id) {
+            if self.notices.len() >= RETAINED_BLOCKERS {
+                self.notices.pop_front();
+            }
+            self.notices.push_back(notice);
+        }
+        true
+    }
+
+    pub(crate) fn restore(&self, swarm: &mut RailSwarm) {
+        if let Some(nodes) = swarm.data["nodes"].as_array_mut() {
+            nodes.retain(|node| node["state"] != "blocked");
+        }
+        for notice in &self.notices {
+            notice.insert(&mut swarm.data);
+        }
+    }
 }
 
 pub(crate) struct RailSwarm {
@@ -599,6 +676,56 @@ pub(crate) async fn load(client: &Client, session: &str) -> Result<(Value, Subsc
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn swarm_retains_only_verified_same_epoch_blockers_across_routes_and_reconnect() {
+        let mut history = BlockedHistory::default();
+        history.connect("epoch-a");
+        let event = |id: &str, parent: &str, epoch: &str| {
+            json!({
+                "id":id, "type":"coordination.subagent.request.blocked", "sourceEpoch":epoch,
+                "durable":{"aggregateID":parent,"seq":1,"version":1},
+                "data":{"sessionID":parent,"agent":"worker","reason":"limit","message":"No capacity"}
+            })
+        };
+        assert!(history.remember(&event("event-home", "ses_master", "epoch-a")));
+        assert!(history.remember(&event("event-home", "ses_master", "epoch-a")));
+        assert!(history.remember(&event("event-other", "ses_elsewhere", "epoch-a")));
+        assert!(!history.remember(&event("event-stale", "ses_master", "epoch-old")));
+        let mut foreign = event("event-foreign", "ses_master", "epoch-a");
+        foreign["durable"]["aggregateID"] = json!("ses_other");
+        assert!(!history.remember(&foreign));
+        let project = json!({"groupID":"project-a", "nodes":[
+            {"sessionID":"ses_master","role":"master","state":"idle"},
+            {"sessionID":"ses_member","role":"member","state":"idle","parentSessionID":"ses_master"}
+        ]});
+        let ids = |history: &BlockedHistory, owner: &str| {
+            let mut swarm = RailSwarm::new("project-a".into(), "ses_master".into(), owner.into());
+            swarm.dirty = false;
+            swarm.settle(Ok(project.clone()));
+            history.restore(&mut swarm);
+            rail_rows(&swarm.data)
+                .into_iter()
+                .map(|row| row.id.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&history, "ses_master"),
+            ["ses_master", "ses_member", "event-home"]
+        );
+        assert_eq!(
+            ids(&history, "ses_member"),
+            ["ses_master", "ses_member", "event-home"]
+        );
+        assert!(ids(&history, "ses_elsewhere").is_empty());
+        history.connect("epoch-a");
+        assert_eq!(
+            ids(&history, "ses_master"),
+            ["ses_master", "ses_member", "event-home"]
+        );
+        history.connect("epoch-b");
+        assert_eq!(ids(&history, "ses_master"), ["ses_master", "ses_member"]);
+    }
 
     #[test]
     fn swarm_rail_snapshot_checks_scope_and_rehydrates_ordered_blockers() {

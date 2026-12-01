@@ -63,6 +63,7 @@ pub(crate) struct App {
     pub todos: Vec<Value>,
     pub rail: crate::rail::State,
     pub(crate) rail_swarm: Option<crate::board::RailSwarm>,
+    rail_blockers: crate::board::BlockedHistory,
     pub slash: Option<usize>,
     pub diagnostics: Option<Value>,
     pub usage: Option<Value>,
@@ -516,7 +517,12 @@ enum Reply {
     Service(crate::services::Response),
     History(crate::history::Done),
     Todos(String, io::Result<Value>),
-    WorkspaceWrite(crate::workspaces::Write, String, String, Result<(), String>),
+    WorkspaceWrite(
+        crate::workspaces::Write,
+        String,
+        String,
+        Result<(), crate::workspaces::WriteError>,
+    ),
     Navigate(crate::navigate::Outcome),
     System(crate::system::Outcome),
     Skills(crate::skills::Outcome),
@@ -1123,6 +1129,7 @@ impl App {
             todos: Vec::new(),
             rail: crate::rail::State::default(),
             rail_swarm: None,
+            rail_blockers: crate::board::BlockedHistory::default(),
             slash: None,
             diagnostics: None,
             usage: None,
@@ -1990,13 +1997,13 @@ impl App {
             && !crate::composer::worker(self)
             && !self.draft.text().is_empty()
         {
-            if key == Key::Up && commands.contains(&"session_parent") {
-                crate::composer::prompt_moves(&mut self.draft, &key);
-                return Action::None;
-            }
             let input = [
                 ("input_move_left", Key::Left),
                 ("input_move_right", Key::Right),
+                ("input_move_up", Key::Up),
+                ("input_move_down", Key::Down),
+                ("input_backspace", Key::Backspace),
+                ("input_delete", Key::Delete),
                 ("input_line_home", Key::Ctrl('a')),
                 ("input_line_end", Key::Ctrl('e')),
                 ("input_delete_to_line_start", Key::Ctrl('u')),
@@ -2006,8 +2013,24 @@ impl App {
             .into_iter()
             .find_map(|(name, key)| commands.contains(&name).then_some(key));
             if let Some(input) = input {
-                self.draft.edit(input);
-                return Action::None;
+                if matches!(input, Key::Up | Key::Down) {
+                    if crate::composer::prompt_moves(&mut self.draft, &input)
+                        || !commands.contains(&"session_child_first")
+                    {
+                        return Action::None;
+                    }
+                } else {
+                    let changes_text = matches!(
+                        input,
+                        Key::Backspace | Key::Delete | Key::Ctrl('u' | 'k' | 'w')
+                    );
+                    let before = changes_text.then(|| self.draft.text());
+                    self.draft.edit(input);
+                    if let Some(before) = before {
+                        self.sync_slash(before != self.draft.text());
+                    }
+                    return Action::None;
+                }
             }
         }
         if matches!(self.modal, Modal::None)
@@ -2122,25 +2145,34 @@ impl App {
                     Key::Escape => self.modal = Modal::None,
                     Key::Up => *row = row.saturating_sub(1),
                     Key::Down => *row = row.saturating_add(1).min(2),
-                    Key::Char('1' | '2' | '3') => {
-                        let mode = match key {
-                            Key::Char('1') => "manual",
-                            Key::Char('2') => "yolo",
-                            _ => "auto",
-                        };
+                    _ if let Some(mode) = [
+                        ("dialog.autonomous.all_manual", "manual"),
+                        ("dialog.autonomous.all_yolo", "yolo"),
+                        ("dialog.autonomous.all_auto", "auto"),
+                    ]
+                    .into_iter()
+                    .find_map(|(command, mode)| commands.contains(&command).then_some(mode)) =>
+                    {
                         return self.change_approval(
                             json!({"permissions":mode,"guardrails":mode,"answers":mode}),
                             Some(index),
                             false,
                         );
                     }
-                    Key::Left | Key::Right => {
+                    _ if commands.contains(&"dialog.autonomous.mode_previous")
+                        || commands.contains(&"dialog.autonomous.mode_next") =>
+                    {
                         let modes = ["manual", "yolo", "auto"];
                         if let Some(at) = modes
                             .iter()
                             .position(|mode| self.approval()[category] == *mode)
                         {
-                            let mode = modes[(at + if key == Key::Left { 2 } else { 1 }) % 3];
+                            let step = if commands.contains(&"dialog.autonomous.mode_previous") {
+                                2
+                            } else {
+                                1
+                            };
+                            let mode = modes[(at + step) % 3];
                             return self.change_approval(
                                 json!({(category):mode}),
                                 Some(index),
@@ -2358,10 +2390,15 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::ShellOutput { back, text, .. } => {
+            Modal::ShellOutput {
+                back, text, shell, ..
+            } => {
                 let rows = dimensions.1.saturating_sub(7).max(1);
                 match key {
-                    Key::Escape => {
+                    _ if commands.contains(&"shell_output_kill") && shell.status() == "running" => {
+                        return Action::VerifyKill;
+                    }
+                    _ if commands.contains(&"shell_output_back") => {
                         self.modal = Modal::None;
                         self.shell_serial += 1;
                     }
@@ -2646,7 +2683,13 @@ impl App {
                 }
                 if matches!(
                     key,
-                    Key::Left | Key::Right | Key::Ctrl('a' | 'b' | 'e' | 'f' | 'k' | 'u' | 'w')
+                    Key::Left
+                        | Key::Right
+                        | Key::Up
+                        | Key::Down
+                        | Key::Backspace
+                        | Key::Delete
+                        | Key::Ctrl('a' | 'b' | 'd' | 'e' | 'f' | 'k' | 'u' | 'w')
                 ) {
                     return Action::None;
                 }
@@ -2665,7 +2708,6 @@ impl App {
                     {
                         return self.read_clipboard();
                     }
-                    Key::Ctrl('d') => self.draft.edit(Key::Delete),
                     key => self.draft.edit(key),
                 }
                 self.sync_slash(before != self.draft.text());
@@ -3203,6 +3245,9 @@ impl App {
             workspaces::Outcome::Load(load) => Action::Workspaces(load),
             workspaces::Outcome::DeleteCopy(project, directory) => {
                 Action::WorkspaceWrite(workspaces::Write::DeleteCopy, project, directory)
+            }
+            workspaces::Outcome::ForceDeleteCopy(project, directory) => {
+                Action::WorkspaceWrite(workspaces::Write::ForceDeleteCopy, project, directory)
             }
             workspaces::Outcome::Forget(project, directory) => {
                 Action::WorkspaceWrite(workspaces::Write::Forget, project, directory)
@@ -4244,6 +4289,7 @@ async fn connected(
         }
     }
     app.attention.reconnect();
+    app.rail_blockers.connect(&app.epoch);
     app.rail_swarm = None;
     let mut swarm_read = 0u64;
     let mut attention_settings = app.settings.attention().clone();
@@ -4603,7 +4649,11 @@ async fn connected(
                 let event=match event {Ok(Some(value))=>wire::decode(value),_=>return Ok(Flow::Lost)};
                 let Ok(event)=event else {return Ok(Flow::Lost);};
                 if wire::field(&event,"sourceEpoch").is_some_and(|source|source!=app.epoch) {return Ok(Flow::Lost);}
-                if let Some(swarm) = &mut app.rail_swarm {
+                if wire::field(&event, "type") == Some("coordination.subagent.request.blocked") {
+                    if app.rail_blockers.remember(&event) && let Some(swarm) = &mut app.rail_swarm {
+                        app.rail_blockers.restore(swarm);
+                    }
+                } else if let Some(swarm) = &mut app.rail_swarm {
                     swarm.event(&event);
                 }
                 if matches!(wire::field(&event,"type"),Some("vcs.branch.updated" | "agent.updated" | "command.updated" | "skill.updated")) {
@@ -4747,6 +4797,7 @@ async fn connected(
                             && swarm.read==Some(read) && swarm.group==group && swarm.master==master && swarm.owner==owner
                         {
                             swarm.settle(result);
+                            app.rail_blockers.restore(swarm);
                         }
                     }
                     Reply::AttentionProjects(result)=>{
@@ -8405,6 +8456,84 @@ mod tests {
         );
         receipt.state = SendState::Uncertain;
         assert!(receipt.wake("ses_a", "epoch_a").is_none());
+    }
+
+    #[test]
+    fn scoped_bindings_edit_the_prompt_and_keep_yolo_confirmation() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({
+            "input_move_up": "alt+u",
+            "input_backspace": "alt+b",
+            "input_delete": "alt+d",
+            "dialog.autonomous.mode_next": "n",
+            "dialog.autonomous.all_auto": "a",
+        }));
+        let size = (80, 24);
+        app.draft.insert("one\ntwo");
+        app.edit(Key::Up, size);
+        assert_eq!(app.draft.cursor(), 7);
+        app.edit(crate::terminal::decode_input(b"\x1bu").pop().unwrap(), size);
+        assert_eq!(app.draft.cursor(), 3);
+        app.edit(Key::Backspace, size);
+        assert_eq!(app.draft.text(), "one\ntwo");
+        app.edit(crate::terminal::decode_input(b"\x1bb").pop().unwrap(), size);
+        app.edit(crate::terminal::decode_input(b"\x1bd").pop().unwrap(), size);
+        assert_eq!(app.draft.text(), "ontwo");
+
+        app.open_approval();
+        app.edit(Key::Right, size);
+        assert!(matches!(app.modal, Modal::Approval(0)));
+        app.edit(Key::Char('n'), size);
+        assert!(matches!(app.modal, Modal::ConfirmYolo(..)));
+        app.edit(Key::Escape, size);
+        app.edit(Key::Char('a'), size);
+        assert_eq!(
+            app.home_autonomy,
+            json!({"permissions":"auto","guardrails":"auto","answers":"auto"})
+        );
+    }
+
+    #[test]
+    fn shell_output_bindings_scope_kill_and_preserve_the_verify_gate() {
+        let location = Location {
+            directory: "/repo".into(),
+            workspace_id: None,
+        };
+        let mut app = App::new(location.clone(), Selection::Exact("ses_shell".into()));
+        let size = (80, 24);
+        app.modal = Modal::ShellOutput {
+            shell: shell::Shell {
+                id: "pty_test".into(),
+                owner: "ses_shell".into(),
+                label: "Main chat".into(),
+                location,
+                info: json!({"status":"running"}),
+            },
+            text: String::new(),
+            ansi: shell::EscapeState::default(),
+            cursor: 0,
+            back: 0,
+        };
+        assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::VerifyKill));
+
+        app.keymap = crate::keymap::Keymap::new(&json!({
+            "shell_output_back": "b",
+            "shell_output_kill": "x",
+        }));
+        assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::None));
+        app.edit(Key::Escape, size);
+        assert!(matches!(app.modal, Modal::ShellOutput { .. }));
+        assert!(matches!(app.edit(Key::Char('x'), size), Action::VerifyKill));
+        let serial = app.shell_serial;
+        app.edit(Key::Char('b'), size);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.shell_serial, serial + 1);
     }
 
     #[test]

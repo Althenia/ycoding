@@ -23,6 +23,18 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("project_members", "<leader>p"),
     ("app_exit", "ctrl+c,ctrl+d,<leader>q"),
     ("input_clear", "ctrl+c"),
+    ("input_move_up", "up"),
+    ("input_move_down", "down"),
+    ("input_backspace", "backspace,shift+backspace"),
+    ("input_delete", "ctrl+d,delete,shift+delete"),
+    ("dialog.mcp.toggle", "space"),
+    ("dialog.autonomous.mode_previous", "left"),
+    ("dialog.autonomous.mode_next", "right"),
+    ("dialog.autonomous.all_manual", "1"),
+    ("dialog.autonomous.all_yolo", "2"),
+    ("dialog.autonomous.all_auto", "3"),
+    ("shell_output_back", "escape"),
+    ("shell_output_kill", "ctrl+d"),
     ("input_move_left", "left,ctrl+b"),
     ("input_move_right", "right,ctrl+f"),
     ("input_line_home", "ctrl+a"),
@@ -664,7 +676,11 @@ mod tests {
         assert_eq!(keys.commands(true, &Key::Down), ["session_child_first"]);
         assert_eq!(
             keys.commands(false, &Key::Down),
-            ["session_child_first", "dialog.select.next"]
+            [
+                "session_child_first",
+                "input_move_down",
+                "dialog.select.next"
+            ]
         );
         assert_eq!(keys.commands(false, &Key::Char('q')), ["diff_close"]);
         assert_eq!(keys.display("session_child_first"), "↓, ⌃x ↓");
@@ -763,6 +779,7 @@ mod tests {
             [
                 "session_list",
                 "session_interrupt",
+                "shell_output_back",
                 "workspaces.back",
                 "diff_close"
             ]

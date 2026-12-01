@@ -123,7 +123,9 @@ pub(crate) fn key(
         .get(state.select.selected)
         .map(|&index| servers[index]);
     match key {
-        Key::Char(' ') => return toggle(state, focused),
+        _ if keymap.commands(false, &key).contains(&"dialog.mcp.toggle") => {
+            return toggle(state, focused);
+        }
         Key::Enter => {
             let Some(server) = focused else {
                 return Next::None;
@@ -523,6 +525,24 @@ mod tests {
             failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn toggle_uses_the_configured_stroke_in_the_server_list() {
+        let size = (110, 50);
+        let mut state = Dialog::default();
+        let keymap = crate::keymap::Keymap::new(&json!({"dialog.mcp.toggle":"t"}));
+        let list = servers();
+        assert!(matches!(
+            key(&list, &mut state, Key::Char(' '), &keymap, size),
+            Next::None
+        ));
+        // A printable unused binding still belongs to the dialog filter.
+        state = Dialog::default();
+        assert!(matches!(
+            key(&list, &mut state, Key::Char('t'), &keymap, size),
+            Next::Toggle(server, "mcp.disconnect") if server == "browser"
+        ));
     }
 
     #[test]

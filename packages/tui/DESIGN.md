@@ -264,7 +264,9 @@ Use the prompt's existing placeholder area and `text.subdued` ink for a complete
 
 The default "ycoding" dark theme (users can switch among ~30 built-in themes, including `one-dark`, `one-dark-pro`, and `high-contrast`, so designs must rely on roles, not exact hues):
 
-On the Subagents rail, clicking a displayed task opens its Session. Clicking older or newer pages the same parent's resident tasks without opening the composer or changing its draft. A reported Project Swarm adds its depth-first roster with role and state labels, warning ink for waiting, failed and blocked rows, and bounded blocker details. A blocked request cannot open a Session. The existing rail scroll viewport bounds the roster.
+When workspace removal reports a dirty working copy, show its directory, the reported file status and change counts, and a separate confirmation that opens with Cancel selected. A cancel, unavailable target, or unrelated removal error never authorizes a forced deletion.
+
+On the Subagents rail, clicking a displayed task opens its Session. Clicking older or newer pages the same parent's resident tasks without opening the composer or changing its draft. A reported Project Swarm adds its depth-first roster with role and state labels, warning ink for waiting, failed and blocked rows, and bounded blocker details. A blocked request cannot open a Session. The native rail keeps up to 200 observed blocker notices during the current backend epoch. It shows a retained notice after a Session change or same-epoch reconnect only when the fresh Project Board still includes its recorded parent. The existing rail scroll viewport bounds the roster.
 
 The Select theme dialog opens with the saved theme visible in the existing keyboard selection band. Moving the selection previews that theme. Escape restores the saved theme.
 

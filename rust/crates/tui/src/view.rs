@@ -2325,7 +2325,11 @@ pub(crate) fn session_frame(
         ));
         lines.push(chrome::empty(main));
     }
-    let back = btw_back_label(app, width);
+    let back = btw_back_label(app, width).or_else(|| {
+        (width >= 200)
+            .then(|| crate::composer::worker_speed(app))
+            .flatten()
+    });
     let back_width = back
         .as_ref()
         .map_or(0, |label| terminal::cell_width(label) + 2);

@@ -817,7 +817,7 @@ fn spend_label(model: &Value) -> String {
     }
 }
 
-fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {
+pub(crate) fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {
     if !history.is_object() {
         return None;
     }
