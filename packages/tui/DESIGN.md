@@ -234,7 +234,7 @@ Native permission, review and form prompts and deferred review items MUST show e
 
 ### Operational deferral state (T28)
 
-Show one approval chip beside shell metadata in the centered footer. Use the effective values to show Always Ask, Auto, YOLO, Mixed, or Unknown. Use a warning treatment for Mixed when any category is YOLO. Keep category values, disabled guardrails, and inheritance details in the Autonomous dialog. Keep the separate deferral marker; use `defer off` or `defer unknown` at full width and `d`, `d*`, or `d?` when space is tight. Retain GOAL and Review in the rail.
+Show one approval chip beside shell metadata in the centered footer. Use the effective values to show Always Ask, Auto, YOLO, Mixed, or Unknown. Use a warning treatment for Mixed when any category is YOLO. Keep category values, disabled guardrails, and inheritance details in the Autonomous dialog. Label saved defaults separately from the effective Session mode and show the effective save and reset shortcuts. Saving a YOLO default requires a dedicated confirmation that names the effect on new Sessions. Keep the separate deferral marker; use `defer off` or `defer unknown` at full width and `d`, `d*`, or `d?` when space is tight. Retain GOAL and Review in the rail.
 
 The GOAL rail section adds goal accounting rows only when reported, after Status: `Phase` (`waiting · <kind>` in info ink, `rework` in warning ink, `stalled` in error ink), `Rework <count>` with `· <n> open` in warning ink while units are open, one subdued `↻ <unit>: <reason>` line per open unit, `Stalled <n> stopped` in default ink, and `Failure <class> · <unit>` with `×<count>` above one in error ink. It never shows the no-progress count. Enforce with `test/session-rail-section.test.tsx`.
 

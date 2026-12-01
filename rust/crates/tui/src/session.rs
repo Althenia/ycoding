@@ -23,6 +23,7 @@ use ycoding_client::{Client, Error, Location, Scope, Subscription};
 
 const RECONNECT: Duration = Duration::from_secs(1);
 const EVENT_LIMIT: usize = 1024;
+const APPROVAL_CATEGORIES: [&str; 3] = ["permissions", "guardrails", "answers"];
 const YOLO_RISK: &str = "Each YOLO category disables its blockers. With all categories in YOLO, all blockers are disabled: hard, catastrophic and destructive guardrails, permission blocks, and all questions, including free-text and open questions. Progression is aggressive. You accept full responsibility for its actions.";
 
 type AttentionInitial = tokio::sync::watch::Receiver<Option<Result<Value, String>>>;
@@ -52,6 +53,8 @@ pub(crate) struct App {
     pub list: Vec<Value>,
     pub autonomy: Value,
     pub home_autonomy: Value,
+    pub autonomy_defaults: Value,
+    autonomy_defaults_revision: u64,
     setup_autonomy: BTreeMap<String, Value>,
     pub models: Vec<Value>,
     pub providers: Vec<Value>,
@@ -137,6 +140,7 @@ pub(crate) enum Modal {
     Mcp(crate::mcp::Dialog),
     Approval(usize),
     ConfirmYolo(Value, Option<usize>, crate::confirm::Confirm),
+    ConfirmDefaultYolo(usize, crate::confirm::Confirm),
     Models {
         selected: usize,
         filter: Editor,
@@ -190,6 +194,7 @@ enum Identity {
     Model(String, String),
     Agent(String, String),
     Autonomy(String, String),
+    AutonomyDefault(&'static str, &'static str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -480,6 +485,7 @@ enum Reply {
     List(io::Result<Vec<Value>>),
     Changes(io::Result<Vec<Value>>),
     Autonomy(io::Result<Value>),
+    AutonomyDefaults(u64, io::Result<Value>),
     Models(io::Result<Vec<Value>>),
     Terminals(io::Result<Vec<Value>>),
     Shells(u64, io::Result<Vec<shell::Shell>>),
@@ -1129,6 +1135,8 @@ impl App {
             list: Vec::new(),
             autonomy: Value::Null,
             home_autonomy: json!({"permissions":"manual","guardrails":"manual","answers":"manual"}),
+            autonomy_defaults: Value::Null,
+            autonomy_defaults_revision: 0,
             setup_autonomy: BTreeMap::new(),
             models: Vec::new(),
             providers: Vec::new(),
@@ -1254,13 +1262,52 @@ impl App {
         Action::None
     }
 
+    fn change_approval_default(&mut self, row: usize, reset: bool, confirmed: bool) -> Action {
+        if !self.can_write() {
+            self.status("Waiting for fresh state; default retained", false);
+            return Action::None;
+        }
+        let category = APPROVAL_CATEGORIES[row];
+        let mode = match (reset, confirmed, self.approval()[category].as_str()) {
+            (true, false, _) | (false, false, Some("manual")) => "manual",
+            (false, false, Some("auto")) => "auto",
+            (false, true, Some("yolo")) => "yolo",
+            (false, false, Some("yolo")) => {
+                let confirm = crate::confirm::Confirm::new(
+                    "Save YOLO default",
+                    "Accept risk & save YOLO default",
+                    format!("New root Sessions will start with {category} in YOLO. {YOLO_RISK}"),
+                );
+                self.modal = Modal::ConfirmDefaultYolo(
+                    row,
+                    crate::confirm::Confirm {
+                        preserve: true,
+                        ..confirm
+                    },
+                );
+                return Action::None;
+            }
+            _ => return Action::None,
+        };
+        let mut payload = json!({(category): mode});
+        if mode == "yolo" {
+            payload["acceptYolo"] = json!(true);
+        }
+        self.autonomy_defaults_revision = self.autonomy_defaults_revision.wrapping_add(1);
+        Action::Control(
+            Identity::AutonomyDefault(category, mode),
+            Call {
+                operation: "autonomyDefaults.set",
+                scope: Scope::Machine,
+                request: json!({"payload": payload}),
+            },
+            "Autonomy default",
+        )
+    }
+
     fn open_approval(&mut self) -> Action {
         self.modal = Modal::Approval(0);
-        if self.id.is_some() {
-            Action::Autonomy
-        } else {
-            Action::None
-        }
+        Action::Autonomy
     }
 
     fn open_models(&mut self) -> Action {
@@ -1545,6 +1592,8 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.autonomy_defaults = Value::Null;
+        self.autonomy_defaults_revision = self.autonomy_defaults_revision.wrapping_add(1);
         self.online = false;
         self.fresh = false;
         self.receipt_refreshed = false;
@@ -2233,9 +2282,21 @@ impl App {
                 }
                 return Action::None;
             }
+            Modal::ConfirmDefaultYolo(row, confirm) => {
+                let Some(accepted) = confirm.key(&key) else {
+                    return Action::None;
+                };
+                let row = *row;
+                self.modal = Modal::Approval(row);
+                return if accepted {
+                    self.change_approval_default(row, false, true)
+                } else {
+                    Action::None
+                };
+            }
             Modal::Approval(row) => {
                 let index = *row;
-                let category = ["permissions", "guardrails", "answers"][index];
+                let category = APPROVAL_CATEGORIES[index];
                 match key {
                     Key::Escape => self.modal = Modal::None,
                     Key::Up => *row = row.saturating_sub(1),
@@ -2274,6 +2335,12 @@ impl App {
                                 false,
                             );
                         }
+                    }
+                    _ if commands.contains(&"dialog.autonomous.default_save") => {
+                        return self.change_approval_default(index, false, false);
+                    }
+                    _ if commands.contains(&"dialog.autonomous.default_reset") => {
+                        return self.change_approval_default(index, true, false);
                     }
                     Key::Ctrl('r') => return Action::Autonomy,
                     _ => {}
@@ -5146,6 +5213,11 @@ async fn connected(
                     Reply::Autonomy(result)=>{
                         match result {Ok(value)=>app.autonomy=value,Err(error)=>app.status(error.to_string(),true)}
                     }
+                    Reply::AutonomyDefaults(revision,result)=>{
+                        if revision==app.autonomy_defaults_revision {
+                            match result {Ok(value)=>app.autonomy_defaults=value,Err(error)=>app.status(error.to_string(),true)}
+                        }
+                    }
                     Reply::Models(result)=>if matches!(app.modal,Modal::Models{..}) {
                         match result {Ok(items)=>app.models=items,Err(error)=>app.status(error.to_string(),true)}
                     },
@@ -5322,6 +5394,10 @@ async fn connected(
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
                                 if matches!(&identity,Identity::Autonomy(..)) {app.autonomy=result["data"].clone();}
+                                if matches!(&identity,Identity::AutonomyDefault(..)) {
+                                    app.autonomy_defaults_revision=app.autonomy_defaults_revision.wrapping_add(1);
+                                    app.autonomy_defaults=result["data"].clone();
+                                }
                                 if matches!(identity,Identity::Decision(_)) {app.modal=Modal::Decisions(0);app.decision_draft=None;}
                                 if let Identity::Model(session,model)=&identity {settled_model(app,session,model);}
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
@@ -5388,9 +5464,15 @@ async fn connected(
                             let client=client.clone(); let location=app.location.clone();
                             jobs.spawn(async move {Reply::Integrations(wire::read(&client,"integration.list",Scope::Location(location),json!({"query":{}})).await)});
                         }
-                        Action::Autonomy=>if let Some(owner)=app.id.clone() {
-                            let client=client.clone();
-                            jobs.spawn(async move {Reply::Autonomy(wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
+                        Action::Autonomy=>{
+                            if matches!(app.modal,Modal::Approval(_)) {
+                                let client=client.clone();let revision=app.autonomy_defaults_revision;
+                                jobs.spawn(async move {Reply::AutonomyDefaults(revision,wire::read(&client,"autonomyDefaults.get",Scope::Machine,json!({})).await.map(|mut result|result["data"].take()))});
+                            }
+                            if let Some(owner)=app.id.clone() {
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::Autonomy(wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
+                            }
                         },
                         Action::Models=>{
                             let client=client.clone();let place=app.location.clone();
@@ -8913,6 +8995,64 @@ mod tests {
         app.edit(Key::Char('b'), size);
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.shell_serial, serial + 1);
+    }
+
+    #[test]
+    fn approval_default_writes_are_machine_scoped_and_yolo_needs_fresh_confirmation() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_defaults".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.autonomy = json!({"permissions":"yolo","guardrails":"auto","answers":"manual"});
+        app.autonomy_defaults =
+            json!({"permissions":"manual","guardrails":"manual","answers":"auto"});
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "dialog.autonomous.default_save": "a",
+            "dialog.autonomous.default_reset": "d",
+        }})));
+        let size = (110, 40);
+        assert!(matches!(app.open_approval(), Action::Autonomy));
+        assert!(matches!(app.edit(Key::Char('s'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('a'), size), Action::None));
+        assert!(matches!(app.modal, Modal::ConfirmDefaultYolo(0, _)));
+        let frame = crate::view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Save YOLO default"))
+        );
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.modal, Modal::Approval(0)));
+
+        let assert_call = |action, payload| {
+            let Action::Control(Identity::AutonomyDefault(..), call, _) = action else {
+                panic!("expected a defaults write");
+            };
+            assert_eq!(call.operation, "autonomyDefaults.set");
+            assert!(matches!(call.scope, Scope::Machine));
+            assert_eq!(call.request, json!({"payload": payload}));
+        };
+        app.edit(Key::Char('a'), size);
+        app.edit(Key::Down, size);
+        assert_call(
+            app.edit(Key::Enter, size),
+            json!({"permissions":"yolo","acceptYolo":true}),
+        );
+        assert!(matches!(app.modal, Modal::Approval(0)));
+        app.edit(Key::Down, size);
+        assert_call(app.edit(Key::Char('a'), size), json!({"guardrails":"auto"}));
+        assert_call(
+            app.edit(Key::Char('d'), size),
+            json!({"guardrails":"manual"}),
+        );
+        assert_eq!(app.autonomy["guardrails"], "auto");
+        assert_eq!(app.autonomy_defaults["guardrails"], "manual");
     }
 
     #[test]

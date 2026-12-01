@@ -45,6 +45,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("dialog.autonomous.all_manual", "1"),
     ("dialog.autonomous.all_yolo", "2"),
     ("dialog.autonomous.all_auto", "3"),
+    ("dialog.autonomous.default_save", "s"),
+    ("dialog.autonomous.default_reset", "r"),
     ("shell_output_back", "escape"),
     ("shell_output_kill", "ctrl+d"),
     ("input_move_left", "left,ctrl+b"),

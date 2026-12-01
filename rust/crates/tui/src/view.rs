@@ -941,6 +941,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::Chrome(_)
             | Modal::Sessions(_)
             | Modal::ConfirmYolo(..)
+            | Modal::ConfirmDefaultYolo(..)
     );
     let mut frame = frame_for(app, if palette { &Modal::None } else { &app.modal }, size);
     crate::history::overlay(app, &mut frame, size);
@@ -977,7 +978,9 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         Modal::Sessions(select) => {
             crate::dialog::overlay(&mut frame, crate::switcher::panel(app, select, size))
         }
-        Modal::ConfirmYolo(_, _, confirm) => confirm.overlay(&mut frame, size),
+        Modal::ConfirmYolo(_, _, confirm) | Modal::ConfirmDefaultYolo(_, confirm) => {
+            confirm.overlay(&mut frame, size)
+        }
         _ => {}
     }
     if crate::system::mode(app) == "light" {
@@ -1393,7 +1396,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 let mode = field(&state["effective"], cat)
                     .or_else(|| field(state, cat))
                     .unwrap_or("unknown");
-                format!("{cat}   {mode}")
+                let default = field(&app.autonomy_defaults, cat).unwrap_or("unknown");
+                format!("{cat}   {mode}  ·  Default: {default}")
             });
             picker(
                 &mut lines,
@@ -1552,7 +1556,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Board(_)
         | Modal::Workspaces(_)
         | Modal::Sessions(_)
-        | Modal::ConfirmYolo(..) => {}
+        | Modal::ConfirmYolo(..)
+        | Modal::ConfirmDefaultYolo(..) => {}
         Modal::Decisions(selected) => {
             let rows = app
                 .decisions
@@ -1744,6 +1749,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     }
     if height >= 3 {
         lines.resize_with(height - 1, || Line::new("", Ink::Normal));
+        let approval_hint;
         let footer = match modal {
             Modal::None if width < 60 => {
                 if app.fresh {
@@ -1759,7 +1765,23 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     "Draft retained · Ctrl+R refresh · Ctrl+C quit"
                 }
             }
-            Modal::Approval(_) => "↑↓ select · ←→ cycle · 1 all Manual · 2 all YOLO · 3 all Auto",
+            Modal::Approval(_) => {
+                let save = app.keymap.display("dialog.autonomous.default_save");
+                let reset = app.keymap.display("dialog.autonomous.default_reset");
+                let save = if save.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {save} save default")
+                };
+                let reset = if reset.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {reset} reset default")
+                };
+                approval_hint =
+                    format!("↑↓ select · ←→ cycle{save}{reset} · 1 Manual · 2 YOLO · 3 Auto");
+                &approval_hint
+            }
             Modal::Models { .. } => "Type to filter · ↑↓ select · Enter choose · Esc close",
             Modal::Terminals(_) => "↑↓ select · Enter inspect · r refresh · Esc back",
             Modal::Attachments(_) => "↑↓ select · Enter export · Esc back",
@@ -1780,7 +1802,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Workspaces(_)
             | Modal::Usage(_)
             | Modal::Sessions(_)
-            | Modal::ConfirmYolo(..) => "",
+            | Modal::ConfirmYolo(..)
+            | Modal::ConfirmDefaultYolo(..) => "",
             Modal::Decisions(_) => "↑↓ select · Enter inspect · Ctrl+R refresh · Esc close",
             Modal::Decision => "Tab action · Ctrl+G confirm · PgUp/PgDn details · Esc back",
             Modal::Pending(_) => "↑↓ select · s steer · d withdraw · Esc close",
