@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod component;
 pub mod engine;
 pub mod event;
@@ -5,6 +6,8 @@ pub mod evidence;
 pub mod experience;
 pub mod memory;
 pub mod probe;
+#[cfg(target_os = "linux")]
+pub mod resources;
 pub mod rules;
 pub mod service;
 pub mod settings;

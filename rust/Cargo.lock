@@ -11501,6 +11501,7 @@ dependencies = [
  "rmcp",
  "rustls",
  "security-framework-sys",
+ "serde",
  "serde_json",
  "signature",
  "tantivy",

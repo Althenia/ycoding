@@ -178,7 +178,7 @@ impl Service {
         }
         messages.push(llm::Message::user(prompt));
         let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
-        let system = system(
+        let system = system_with_paths(
             agent,
             &self.models.models.catalog(),
             &resolved.selection,
@@ -188,7 +188,11 @@ impl Service {
                 .all()
                 .map_err(|error| Error::Model(error.to_string()))?,
             preview.initial,
-        );
+            self.instruction_context
+                .as_ref()
+                .and_then(|context| context.system_prompt_paths.as_ref()),
+        )
+        .map_err(|error| Error::Model(error.to_string()))?;
         let request = helper::request(&session, &resolved, &permissions, system, messages);
         let mut context = Context::new(
             id.as_lossless().as_str().unwrap_or_default(),
@@ -223,8 +227,21 @@ impl Service {
         ))
     }
 }
-fn default_system() -> LosslessString {
-    include_str!("system_prompt/base.txt").into()
+pub(crate) const SYSTEM_PROMPT_SEEDS: &[(&str, &str)] = &[
+    ("base.txt", include_str!("system_prompt/base.txt")),
+    ("codex.txt", include_str!("system_prompt/codex.txt")),
+    ("gpt.txt", include_str!("system_prompt/gpt.txt")),
+    ("gemini.txt", include_str!("system_prompt/gemini.txt")),
+    ("anthropic.txt", include_str!("system_prompt/anthropic.txt")),
+    ("kimi.txt", include_str!("system_prompt/kimi.txt")),
+    ("trinity.txt", include_str!("system_prompt/trinity.txt")),
+    ("meta.txt", include_str!("system_prompt/meta.txt")),
+];
+
+#[derive(Clone)]
+pub struct SystemPromptPaths {
+    pub configuration: std::path::PathBuf,
+    pub repository: Option<std::path::PathBuf>,
 }
 
 pub fn system(
@@ -234,18 +251,44 @@ pub fn system(
     saved: &[credential::Info],
     initial: LosslessString,
 ) -> Vec<llm::TextPart> {
-    let base = agent
-        .system
-        .clone()
-        .filter(|system| !system.is_empty())
-        .unwrap_or_else(|| {
-            family_prompt(catalog, selection, saved).map_or_else(default_system, Into::into)
-        });
-    [base, initial]
+    system_with_paths(agent, catalog, selection, saved, initial, None)
+        .expect("embedded system prompts are available")
+}
+
+pub fn system_with_paths(
+    agent: &ycoding_schema::agent::Info,
+    catalog: &Catalog,
+    selection: &ycoding_schema::model::Ref,
+    saved: &[credential::Info],
+    initial: LosslessString,
+    paths: Option<&SystemPromptPaths>,
+) -> Result<Vec<llm::TextPart>, crate::resources::discovery::Error> {
+    let base = match agent.system.as_ref().filter(|system| !system.is_empty()) {
+        Some(system) => system.clone(),
+        None => {
+            let name = family_prompt(catalog, selection, saved).unwrap_or("base.txt");
+            if let Some(paths) = paths {
+                crate::resources::agent::prompts::load(
+                    &paths.configuration,
+                    paths.repository.as_deref(),
+                    name,
+                )?
+                .into()
+            } else {
+                SYSTEM_PROMPT_SEEDS
+                    .iter()
+                    .find(|(file, _)| *file == name)
+                    .expect("registered system prompt")
+                    .1
+                    .into()
+            }
+        }
+    };
+    Ok([base, initial]
         .into_iter()
         .filter(|part| !part.is_empty())
         .map(Into::into)
-        .collect()
+        .collect())
 }
 
 fn family_prompt(
@@ -273,36 +316,31 @@ fn family_prompt(
             "ycoding.system-prompt.openai",
             (key.contains("gpt") || key.contains("o1") || key.contains("o3")).then_some(
                 if key.contains("gpt") && key.contains("codex") {
-                    include_str!("system_prompt/codex.txt")
+                    "codex.txt"
                 } else {
-                    include_str!("system_prompt/gpt.txt")
+                    "gpt.txt"
                 },
             ),
         ),
         (
             "ycoding.system-prompt.google",
-            key.contains("gemini-")
-                .then_some(include_str!("system_prompt/gemini.txt")),
+            key.contains("gemini-").then_some("gemini.txt"),
         ),
         (
             "ycoding.system-prompt.anthropic",
-            key.contains("claude")
-                .then_some(include_str!("system_prompt/anthropic.txt")),
+            key.contains("claude").then_some("anthropic.txt"),
         ),
         (
             "ycoding.system-prompt.kimi",
-            key.contains("kimi")
-                .then_some(include_str!("system_prompt/kimi.txt")),
+            key.contains("kimi").then_some("kimi.txt"),
         ),
         (
             "ycoding.system-prompt.arcee",
-            key.contains("trinity")
-                .then_some(include_str!("system_prompt/trinity.txt")),
+            key.contains("trinity").then_some("trinity.txt"),
         ),
         (
             "ycoding.system-prompt.meta",
-            key.contains("muse-spark")
-                .then_some(include_str!("system_prompt/meta.txt")),
+            key.contains("muse-spark").then_some("meta.txt"),
         ),
     ]
     .into_iter()

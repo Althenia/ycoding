@@ -43,6 +43,21 @@ The `Ceiling` describes what a session may change; no edit can exceed it.
 - Guardrail items can be added. They can never be replaced or removed.
 - Removing an item that does not exist is invalid.
 
+### Operator approval records
+
+The native preparation path reads `$XDG_STATE_HOME/ycoding/harness/approvals.json`, using the normal YCoding state root when XDG state is unset. A missing file gives no grants. On Unix, the file and its `harness` parent must belong to the effective operator and permit writes by the owner only. The reader rejects a symlink at either entry, malformed records and files larger than 256 KiB. Invalid records stop harness preparation.
+
+The JSON object requires exactly `schemaVersion` (integer `1`), `resources` (array) and `plugins` (array). Supply empty arrays when no records exist. Every digest is a lowercase, 64-character SHA-256 hex string.
+
+| Record | Required fields |
+| --- | --- |
+| Resource | `repositoryId` (`repo_` plus a digest), `scope` (`user` or `repository`), `path` (relative resource path), `beforeSha256`, `afterSha256` |
+| Plugin | `identity` (identifier), `apiVersion` (positive integer), `binarySha256`, `capabilities` (distinct identifiers) |
+
+Resource records bind a repository, scope, relative path and the exact before and after bytes. Recognized record paths are `AGENTS.md`, Markdown files under `prompts/`, `agents/`, `skills/`, and `commands/`, and text files under `prompts/`. The parser rejects traversal and protected policy and approval paths. Plugin records bind an exact binary and capability set. An approval record supplies no confinement. The ordinary process-extension launcher refuses Rust source files. Confined Rust plugin activation is pending.
+
+The Linux core has a canonical-resource transaction primitive. It takes a shared operator lease, opens the selected config directory using directory descriptors and requires an exact, current resource approval. Repository scope is limited to the repo config catalog's prompts, agents and skills. It exchanges the approved bytes with the original file and retains the displaced bytes for rollback until settlement. If the owner changes the target before rollback, it preserves the owner edit and retains the displaced file for recovery. Harness adoption still publishes session guidance revisions. Wiring the file transaction to native adoption and durable lineage is pending.
+
 ## Experiences
 
 After the task settles, the reflection loop records scoped lessons from the execution and composition. Later tasks can recall those lessons and revisit their applicability to the new baseline. See [Harness², §§2.2–2.3](https://arxiv.org/html/2610.14224v1#S2.SS2).
@@ -122,7 +137,7 @@ Prompt source precedence selects the contents before assembly. The extension hos
 | Collection and position | Source | Cache stability |
 | --- | --- | --- |
 | `tools` array | Available tool definitions, canonicalized and sorted by tool name after request transforms | Stable while the tool set, schemas and options stay the same |
-| System text, first | Selected agent prompt, or the eligible model-family prompt when the agent has no system text | Stable across ordinary continuations with the same agent and route |
+| System text, first | Selected agent prompt, or the eligible model-family prompt when the agent has no system text | Stable while the resolved prompt bytes, agent and route stay the same |
 | System text, next | Initial built-in instructions, global and applicable project `AGENTS.md`, memory guidance, references, sorted skill summaries, then applicable MCP and Project guidance | The Session pins initial instruction values for the current epoch. Changes append chronology instead of replacing the initial snapshot |
 | System text, after request transforms | Enabled harness version guidance and evidence-backed experience excerpts | Pinned for the prepared run. A later run can change it |
 | History in Session order | User and assistant messages, tool calls and results, durable instruction updates and activated skill bodies | Prior items can be reused as the tail grows. Compaction and other context changes can start a new prefix |

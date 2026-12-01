@@ -540,6 +540,7 @@ async fn reference_catalog_reaches_the_actual_first_request() {
         .unwrap(),
     );
     let context = ycoding_core::session::instruction_assembly::Context {
+        system_prompt_paths: None,
         configuration: input.configuration.clone().unwrap(),
         registry: input.tools.clone(),
         skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
@@ -673,6 +674,7 @@ async fn reference_add_change_remove_and_unchanged_generation_reach_requests_and
             )
             .unwrap();
         let context = ycoding_core::session::instruction_assembly::Context {
+            system_prompt_paths: None,
             configuration: input.configuration.clone().unwrap(),
             registry: input.tools.clone(),
             skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
@@ -846,6 +848,7 @@ async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_
             .unwrap(),
         );
         let context = ycoding_core::session::instruction_assembly::Context {
+            system_prompt_paths: None,
             configuration: input.configuration.clone().unwrap(), registry: input.tools.clone(),
             skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(&std::env::temp_dir()))), mcp: Arc::downgrade(&mcp), coordination: ycoding_core::coordination::Service::new(store.client(), input.events.clone()),
             references: ycoding_core::resources::domain_state::DomainState::new(reference::Service::from_infos(vec![ycoding_schema::reference::Info::decode(&parse_json(&format!(r#"{{"name":"secret-reference","path":"/secret","hidden":{},{}"source":{{"type":"local","path":"/secret"}}}}"#, case == "hidden", if case == "undescribed" { "" } else { "\"description\":\"secret-description\"," })).unwrap()).unwrap()])),

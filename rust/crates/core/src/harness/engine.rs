@@ -31,6 +31,7 @@ pub struct Engine {
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     compositions: Mutex<HashMap<session::Id, Composition>>,
     verify_composition: bool,
+    operator_state: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -93,11 +94,17 @@ impl Engine {
             clock,
             compositions: Mutex::new(HashMap::new()),
             verify_composition: false,
+            operator_state: None,
         }
     }
 
     pub fn with_composition_verification(mut self) -> Self {
         self.verify_composition = true;
+        self
+    }
+
+    pub fn with_operator_approvals(mut self, state: std::path::PathBuf) -> Self {
+        self.operator_state = Some(state);
         self
     }
 
@@ -136,6 +143,9 @@ impl Engine {
         let head = self.parts.versions.current().await?;
         if self.settings.mode == Mode::Disabled {
             return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", head, &[]));
+        }
+        if let Some(state) = &self.operator_state {
+            super::approvals::Approvals::read(state)?;
         }
         // Carry forward additive safety guidance without inheriting prior task edits.
         let mut origin = rules::genesis();

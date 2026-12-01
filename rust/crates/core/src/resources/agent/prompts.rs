@@ -1,7 +1,7 @@
 use crate::resources::discovery::{self, Error};
 use std::{io, path::Path};
 
-pub(super) fn load(
+pub(crate) fn load(
     configuration: &Path,
     repository: Option<&Path>,
     name: &str,

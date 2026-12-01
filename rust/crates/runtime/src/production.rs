@@ -2189,6 +2189,10 @@ impl Factory {
                 .transpose()
                 .map_err(|_| unavailable("Session tool registration"))?;
             let instruction_context = ycoding_core::session::instruction_assembly::Context {
+                system_prompt_paths: Some(ycoding_core::session::generate::SystemPromptPaths {
+                    configuration: roots.config.clone(),
+                    repository: prepared.repository_resources.clone(),
+                }),
                 configuration: prepared.disk.clone(),
                 registry: registry.clone(),
                 skills: skills.clone(),
@@ -2309,7 +2313,7 @@ impl Factory {
                             self.globals.clock.clone(),
                         )),
                     },
-                ).with_composition_verification();
+                ).with_composition_verification().with_operator_approvals(roots.state.clone());
                 runner.install_harness(
                     ycoding_core::session::runner::harness_hooks::Hooks {
                         controller: Arc::new(engine),

@@ -278,6 +278,13 @@ impl Configuration {
         {
             return Err(Error::InvalidConfiguration);
         }
+        if self
+            .executable
+            .extension()
+            .is_some_and(|extension| extension == "rs")
+        {
+            return Err(Error::Permission);
+        }
         if self.executable.extension().is_some_and(|extension| {
             ["js", "ts", "mjs", "cjs"]
                 .iter()

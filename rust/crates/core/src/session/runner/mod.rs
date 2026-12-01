@@ -1992,13 +1992,28 @@ impl Local {
                 .into_iter()
                 .filter(|(name, _)| matches!(name.as_str(), "x-ycoding-session" | "x-session-id")),
             );
-            prepared.system = super::generate::system(
+            let standalone_paths = local.0.standalone.as_ref().and_then(|_| {
+                services.configuration.as_ref().map(|configuration| {
+                    super::generate::SystemPromptPaths {
+                        configuration: configuration.roots().config.clone(),
+                        repository: None,
+                    }
+                })
+            });
+            prepared.system = super::generate::system_with_paths(
                 agent,
                 &services.models.catalog(),
                 &selection,
                 &saved,
                 assembly.initial,
-            );
+                local
+                    .0
+                    .instructions
+                    .as_ref()
+                    .and_then(|context| context.system_prompt_paths.as_ref())
+                    .or(standalone_paths.as_ref()),
+            )
+            .map_err(|failure| error("prompt.unavailable", &failure.to_string()))?;
             let metadata_key = prepared
                 .model
                 .route

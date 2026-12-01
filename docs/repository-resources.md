@@ -260,6 +260,8 @@ The native built-in agent catalog reads recognized prompt files from `<global co
 
 The instruction resolver reads the global `AGENTS.md` directly from the global config root. Built-in prompt fragments and ordinary instructions are available with adaptation off.
 
+Fresh config roots also seed the base and model-family system prompts as `prompts/*.txt`. An explicit agent system prompt takes precedence. When the native runner selects a family prompt or `base.txt`, it reads that filename from the active prompt roots and reports the expected config path if the file is missing. The initial `AGENTS.md` snapshot follows the selected system prompt, and instruction edits are observed by the existing chronological update path.
+
 `guardrails/*.md` files are declarative native policy. Frontmatter supplies `id`, `enabled`, `decision`, `actions`, `resources`, `reason` and optional `priority`. The body is explanatory. The native evaluator applies the same rules with adaptation on or off. Generated harness guardrail guidance does not edit or authorize these policy files.
 
 ## Skills

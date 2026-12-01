@@ -130,7 +130,10 @@ impl Roots {
         let directory = self.config.join("prompts");
         self.check(&directory)?;
         fs::create_dir_all(&directory).map_err(|cause| io_error(&directory, cause))?;
-        for (name, content) in crate::resources::agent::prompts::SEEDS {
+        for (name, content) in crate::resources::agent::prompts::SEEDS
+            .iter()
+            .chain(crate::session::generate::SYSTEM_PROMPT_SEEDS)
+        {
             seed(&directory.join(name), content.as_bytes())?;
         }
         Ok(())
