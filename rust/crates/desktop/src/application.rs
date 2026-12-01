@@ -5240,7 +5240,80 @@ mod workspace_page_tests {
         assert_eq!(updated.telemetry, ui::Read::Ready(Some(true)));
         assert_eq!(updated.samples, ui::Read::Ready(Vec::new()));
         assert_eq!(updated.saved_permissions, ui::Read::Ready(Vec::new()));
-        assert_eq!(client.calls().len(), 10);
+        assert_eq!(client.calls().len(), 11);
+    }
+
+    #[tokio::test]
+    async fn workspace_saved_permission_removal_requires_exact_placement_and_fresh_project_membership()
+     {
+        use workspace_support::{json_domain, operation, request_data, success};
+        for (workspace_id, project_id, rule_id, removes) in [
+            ("work_selected", "prj_selected", "per_selected", true),
+            ("work_other", "prj_selected", "per_selected", false),
+            ("work_selected", "prj_other", "per_selected", false),
+            ("work_selected", "prj_selected", "per_other", false),
+        ] {
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    let name = operation(&request).diagnostic_name.as_str();
+                    let (input, output) = match name {
+                        "session.get" => (
+                            json!({"params":{"sessionID":"ses_selected"}}),
+                            json!({"id":"ses_selected","projectID":"prj_selected","scope":"bound","cost":0,
+                                "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                "time":{"created":1,"updated":1},"title":"Selected",
+                                "location":{"directory":"/synthetic","workspaceID":"work_selected"}}),
+                        ),
+                        "location.get" => (
+                            json!({"query":{"location":{"directory":"/synthetic","workspace":"work_selected"}}}),
+                            json!({"directory":"/synthetic","workspaceID":workspace_id,
+                                "project":{"id":"prj_selected","directory":"/synthetic"}}),
+                        ),
+                        "permission.saved.list" => (
+                            json!({"query":{"projectID":"prj_selected"}}),
+                            json!([{"id":rule_id,"projectID":project_id,"action":"edit","resource":"src/**"}]),
+                        ),
+                        "permission.saved.remove" => {
+                            assert!(
+                                removes,
+                                "attempted to remove a rule outside its listed scope"
+                            );
+                            (json!({"params":{"id":"per_selected"}}), json!({}))
+                        }
+                        _ => panic!("unexpected saved permissions operation {name}"),
+                    };
+                    if name != "session.get" {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/synthetic"))
+                        );
+                    }
+                    assert_eq!(request_data(&request), json_domain(input), "{name}");
+                    Ok(success(request, json!({"data":output})))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(2, client.clone()).unwrap();
+            let result = crate::settings::apply_backend_change(
+                &workspace,
+                2,
+                &ui::ModelSource::Session("ses_selected".into()),
+                ui::BackendSettingsChange::RemovePermission("per_selected".into()),
+            )
+            .await;
+            assert_eq!(result.is_ok(), removes, "{result:?}");
+            let calls = client.calls();
+            assert_eq!(
+                calls.len(),
+                if removes {
+                    4
+                } else if workspace_id != "work_selected" {
+                    2
+                } else {
+                    3
+                }
+            );
+        }
     }
 
     #[test]

@@ -407,8 +407,8 @@ use crate::{
         Read, SavedPermission,
     },
     workspace::{
-        INVALID_DATA, Lease, Source, Workspace, WorkspaceError, array, field, location_scope,
-        machine, not_confirmed, text,
+        INVALID_DATA, Lease, Source, Workspace, WorkspaceError, array, field, location_request,
+        machine, not_confirmed, not_sent, optional_text, text,
     },
 };
 use serde_json::{Value, json};
@@ -487,18 +487,55 @@ fn local_source(source: &ModelSource) -> Source {
     }
 }
 
-async fn saved_directory(
+async fn read_saved_permissions(
     workspace: &Workspace,
     lease: &Lease,
     source: &ModelSource,
-) -> Result<String, WorkspaceError> {
-    let (directory, id) = workspace.source_at(lease, &local_source(source)).await?;
-    if id.is_some() {
-        return Err(WorkspaceError::Read(
-            "Saved permissions require a directory without a workspace selector.",
-        ));
+) -> Result<(ycoding_protocol::v5::scope::Target, Vec<SavedPermission>), WorkspaceError> {
+    let (directory, placement) = workspace.source_at(lease, &local_source(source)).await?;
+    let (scope, location) = location_request(&directory, placement.as_deref());
+    let mut project = None;
+    if let Some(placement) = placement {
+        let response = workspace
+            .read(
+                lease,
+                "location.get",
+                scope.clone(),
+                json!({"query":location}),
+            )
+            .await?;
+        let info = field(&response, "data")?;
+        if text(info, "directory")? != directory
+            || optional_text(info, "workspaceID")?.as_deref() != Some(placement.as_str())
+        {
+            return Err(INVALID_DATA);
+        }
+        let id = text(field(info, "project")?, "id")?;
+        if id.is_empty() {
+            return Err(INVALID_DATA);
+        }
+        project = Some(id.to_owned());
     }
-    Ok(directory)
+    let query = project
+        .as_ref()
+        .map_or_else(|| json!({}), |id| json!({"projectID":id}));
+    let response = workspace
+        .read(
+            lease,
+            "permission.saved.list",
+            scope.clone(),
+            json!({"query":query}),
+        )
+        .await?;
+    let rows = field(&response, "data")?;
+    if let Some(project) = &project {
+        for row in array(rows)? {
+            if text(row, "projectID")? != project {
+                return Err(INVALID_DATA);
+            }
+        }
+    }
+    Ok((scope, saved(rows)?))
 }
 
 fn read<T>(result: Result<T, WorkspaceError>) -> Read<T> {
@@ -515,16 +552,9 @@ pub(crate) async fn backend(
 ) -> Result<AtRevision<BackendSettings>, WorkspaceError> {
     let lease = workspace.lease(Some(revision), false)?;
     let permissions = async {
-        let directory = saved_directory(workspace, &lease, &source).await?;
-        let response = workspace
-            .read(
-                &lease,
-                "permission.saved.list",
-                location_scope(&directory),
-                json!({"query":{}}),
-            )
-            .await?;
-        saved(field(&response, "data")?)
+        read_saved_permissions(workspace, &lease, &source)
+            .await
+            .map(|(_, rules)| rules)
     };
     let (keep_awake, telemetry, saved_permissions) = tokio::join!(
         workspace.read(&lease, "keepAwake.get", machine(), json!({})),
@@ -619,12 +649,21 @@ pub(crate) async fn apply_backend_change(
             }
         }
         BackendSettingsChange::RemovePermission(id) => {
-            let directory = saved_directory(workspace, &lease, source).await?;
+            // The operation deletes a globally unique rule ID by design. Fence it
+            // against the freshly resolved Location's project before sending.
+            let (scope, rules) = read_saved_permissions(workspace, &lease, source)
+                .await
+                .map_err(not_sent)?;
+            if !rules.iter().any(|rule| rule.id == id) {
+                return Err(WorkspaceError::NotSent(
+                    "The saved permission is no longer listed for this Location.",
+                ));
+            }
             workspace
                 .mutate(
                     &lease,
                     "permission.saved.remove",
-                    location_scope(&directory),
+                    scope,
                     json!({"params":{"id":id}}),
                 )
                 .await?;
