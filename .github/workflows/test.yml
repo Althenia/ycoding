@@ -527,6 +527,10 @@ jobs:
           done
           exit "$outcome"
 
+      - name: Summarize synthetic AppKit geometry
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && (steps.desktop-visual.outcome != 'skipped' || steps.desktop-companion-capture.outcome != 'skipped') }}
+        run: python3 script/appkit-scene-summary.py "$RUNNER_TEMP/gpui-scenes" "$GITHUB_STEP_SUMMARY"
+
       - name: Upload synthetic Desktop scene captures
         if: ${{ !cancelled() && inputs.desktop_visual_capture && (steps.desktop-visual.outcome != 'skipped' || steps.desktop-companion-capture.outcome != 'skipped') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
