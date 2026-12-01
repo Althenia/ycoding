@@ -95,6 +95,11 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("dialog.select.home", "home"),
     ("dialog.select.end", "end"),
     ("dialog.select.submit", "return"),
+    ("workspaces.back", "escape"),
+    ("workspaces.open", "return"),
+    ("workspaces.delete", "ctrl+d"),
+    ("workspaces.forget", "ctrl+x"),
+    ("workspaces.refresh", "ctrl+r"),
 ];
 
 const COMMANDS: &[(&str, Command)] = &[
@@ -193,6 +198,15 @@ pub(crate) enum SelectAction {
     Submit,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WorkspaceAction {
+    Back,
+    Open,
+    Delete,
+    Forget,
+    Refresh,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Keymap {
     leader: Option<Stroke>,
@@ -254,6 +268,19 @@ impl Keymap {
                 "dialog.select.home" => SelectAction::Home,
                 "dialog.select.end" => SelectAction::End,
                 "dialog.select.submit" => SelectAction::Submit,
+                _ => return None,
+            })
+        })
+    }
+
+    pub(crate) fn workspace(&self, leader: bool, key: &Key) -> Option<WorkspaceAction> {
+        self.commands(leader, key).into_iter().find_map(|name| {
+            Some(match name {
+                "workspaces.back" => WorkspaceAction::Back,
+                "workspaces.open" => WorkspaceAction::Open,
+                "workspaces.delete" => WorkspaceAction::Delete,
+                "workspaces.forget" => WorkspaceAction::Forget,
+                "workspaces.refresh" => WorkspaceAction::Refresh,
                 _ => return None,
             })
         })
@@ -648,7 +675,7 @@ mod tests {
         assert_eq!(keys.commands(true, &Key::Char('N')), ["session_new"]);
         assert_eq!(
             keys.commands(false, &Key::Escape),
-            ["session_list", "session_interrupt"]
+            ["session_list", "session_interrupt", "workspaces.back"]
         );
         assert!(keys.commands(false, &Key::Tab).is_empty());
         assert!(keys.commands(false, &Key::Ctrl('t')).is_empty());

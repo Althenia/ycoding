@@ -1868,11 +1868,22 @@ impl App {
         {
             self.leader = None;
         }
+        if self.leader.is_none()
+            && matches!(self.modal, Modal::Workspaces(_))
+            && let Some(action) = self.keymap.workspace(false, &key)
+        {
+            return self.workspace_key(&key, Some(action), dimensions.0);
+        }
         if self.keymap.leader(&key) {
             self.leader = Some(Instant::now());
             return Action::None;
         }
         if self.leader.take().is_some() {
+            if matches!(self.modal, Modal::Workspaces(_))
+                && let Some(action) = self.keymap.workspace(true, &key)
+            {
+                return self.workspace_key(&key, Some(action), dimensions.0);
+            }
             let commands = self.keymap.commands(true, &key);
             if matches!(self.modal, Modal::None)
                 && commands.contains(&crate::composer::ANSWER)
@@ -3130,7 +3141,7 @@ impl App {
     }
 
     fn route(&mut self, key: &Key, width: usize) -> Option<Action> {
-        use crate::{projects, workspaces};
+        use crate::projects;
         Some(match &mut self.modal {
             Modal::Board(board) => {
                 if *key == Key::Escape {
@@ -3168,27 +3179,42 @@ impl App {
                     Action::None
                 }
             },
-            Modal::Workspaces(state) => match state.key(key, width, &self.location.directory) {
-                workspaces::Outcome::None => Action::None,
-                workspaces::Outcome::Back => {
-                    self.modal = Modal::None;
-                    Action::None
-                }
-                workspaces::Outcome::Open(directory) => Action::Home(directory),
-                workspaces::Outcome::Unavailable(directory) => {
-                    workspaces::unavailable(self, &directory);
-                    Action::None
-                }
-                workspaces::Outcome::Load(load) => Action::Workspaces(load),
-                workspaces::Outcome::DeleteCopy(project, directory) => {
-                    Action::WorkspaceWrite(workspaces::Write::DeleteCopy, project, directory)
-                }
-                workspaces::Outcome::Forget(project, directory) => {
-                    Action::WorkspaceWrite(workspaces::Write::Forget, project, directory)
-                }
-            },
+            Modal::Workspaces(_) => {
+                return Some(self.workspace_key(key, None, width));
+            }
             _ => return None,
         })
+    }
+
+    fn workspace_key(
+        &mut self,
+        key: &Key,
+        action: Option<crate::keymap::WorkspaceAction>,
+        width: usize,
+    ) -> Action {
+        use crate::workspaces;
+        let Modal::Workspaces(state) = &mut self.modal else {
+            return Action::None;
+        };
+        match state.bound_key(key, action, width, &self.location.directory) {
+            workspaces::Outcome::None => Action::None,
+            workspaces::Outcome::Back => {
+                self.modal = Modal::None;
+                Action::None
+            }
+            workspaces::Outcome::Open(directory) => Action::Home(directory),
+            workspaces::Outcome::Unavailable(directory) => {
+                workspaces::unavailable(self, &directory);
+                Action::None
+            }
+            workspaces::Outcome::Load(load) => Action::Workspaces(load),
+            workspaces::Outcome::DeleteCopy(project, directory) => {
+                Action::WorkspaceWrite(workspaces::Write::DeleteCopy, project, directory)
+            }
+            workspaces::Outcome::Forget(project, directory) => {
+                Action::WorkspaceWrite(workspaces::Write::Forget, project, directory)
+            }
+        }
     }
 
     fn open_pending(&mut self) {
@@ -9107,6 +9133,88 @@ mod tests {
         assert!(rail(&app).is_some_and(|line| line.ends_with("1/4 running")));
         sync(&mut app);
         read(&mut app);
+    }
+
+    #[test]
+    fn workspaces_route_honors_scoped_bindings_and_keeps_write_confirmation() {
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        let size = (110, 50);
+        let entries = || {
+            vec![
+                crate::workspaces::Entry::parse(&json!({
+                    "projectID":"proj","projectWorktree":"/srv/app","directory":"/srv/copy",
+                    "strategy":"git_worktree","sessions":0,"timeActive":0,"available":true
+                }))
+                .unwrap(),
+            ]
+        };
+        let settle = |app: &mut App, action| {
+            let Action::Workspaces(crate::workspaces::Load {
+                page: Some(page), ..
+            }) = action
+            else {
+                panic!("expected workspace load");
+            };
+            let Modal::Workspaces(state) = &mut app.modal else {
+                panic!("expected workspace route");
+            };
+            state.apply_page(page.generation, false, Ok((entries(), None)), false);
+        };
+        app.draft.insert("/workspaces");
+        let load = app.edit(Key::Enter, size);
+        settle(&mut app, load);
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        assert!(app.leader.is_none());
+        assert!(matches!(&app.modal, Modal::Workspaces(state) if state.forgetting.is_some()));
+        app.edit(Key::Escape, size);
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "keybinds": {
+                "workspaces.back": "ctrl+b",
+                "workspaces.open": "ctrl+g",
+                "workspaces.delete": "ctrl+w",
+                "workspaces.forget": "<leader>f",
+                "workspaces.refresh": "ctrl+e"
+            }
+        })));
+        let frame = view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("ctrl+g open"))
+        );
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.edit(Key::Ctrl('r'), size), Action::None));
+        let load = app.edit(Key::Ctrl('e'), size);
+        settle(&mut app, load);
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::Home(dir) if dir == "/srv/copy"));
+        assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::None));
+        assert!(matches!(app.edit(Key::Ctrl('w'), size), Action::None));
+        assert!(matches!(
+            app.edit(Key::Ctrl('w'), size),
+            Action::WorkspaceWrite(crate::workspaces::Write::DeleteCopy, project, dir)
+                if project == "proj" && dir == "/srv/copy"
+        ));
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('f'), size);
+        assert!(matches!(&app.modal, Modal::Workspaces(state) if state.forgetting.is_some()));
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
+        assert!(matches!(
+            app.edit(Key::Enter, size),
+            Action::WorkspaceWrite(crate::workspaces::Write::Forget, project, dir)
+                if project == "proj" && dir == "/srv/copy"
+        ));
+        app.edit(Key::Ctrl('b'), size);
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]

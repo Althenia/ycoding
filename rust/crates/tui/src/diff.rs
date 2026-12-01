@@ -6,6 +6,7 @@ use crate::{
 use crossterm::style::{Attribute, Color, ContentStyle};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 const SOURCES: [(&str, &str, &str); 2] = [
     ("working", "Working tree", "Show current git changes"),
@@ -58,6 +59,7 @@ pub(crate) struct Diff {
     tree_focused: bool,
     tree_index: usize,
     tree_offset: usize,
+    collapsed: BTreeSet<usize>,
     source_choice: Option<usize>,
     single: bool,
     single_file: Option<usize>,
@@ -82,6 +84,7 @@ impl Diff {
             tree_focused: false,
             tree_index: 0,
             tree_offset: 0,
+            collapsed: BTreeSet::new(),
             source_choice: None,
             single: false,
             single_file: None,
@@ -94,6 +97,7 @@ impl Diff {
         self.single_file = None;
         self.tree_index = 0;
         self.tree_offset = 0;
+        self.collapsed.clear();
         self.tree_focused = false;
         let files = result.ok().and_then(|value| {
             value["data"]
@@ -147,7 +151,7 @@ impl Diff {
     }
 
     fn tree_visible(&self, width: usize) -> bool {
-        self.tree_visible && self.files().len() > 1 && width >= TREE + 20
+        self.tree_visible && !self.files().is_empty() && width >= TREE + 20
     }
 
     fn select_tree(&mut self, index: usize, length: usize, page: usize) {
@@ -257,25 +261,32 @@ impl Diff {
             return self.source_key(key, size, selected);
         }
         let rows = self.rows(size.0);
+        let visible = self.visual_rows(&rows, size.0);
         let page = size.1.saturating_sub(6).max(1);
-        let max = rows.len().saturating_sub(page);
+        let max = visible.len().saturating_sub(page);
         let tree_page = size.1.saturating_sub(5).max(1);
-        let tree = self.tree_visible(size.0).then(|| flatten(self.files()));
+        let tree = self
+            .tree_visible(size.0)
+            .then(|| visible_tree(self.files(), &self.collapsed));
         let focused = self.tree_focused && tree.is_some();
-        let current_file = rows.iter().take(self.scroll + 1).rev().find_map(|row| {
-            if let Row::Header(index) = row {
-                Some(*index)
-            } else {
-                None
-            }
-        });
+        let current_file = visible
+            .iter()
+            .take(self.scroll + 1)
+            .rev()
+            .find_map(|(at, _)| {
+                if let Row::Header(index) = &rows[*at] {
+                    Some(*index)
+                } else {
+                    None
+                }
+            });
         if let Some(tree) = &tree {
             if matches!(key, Key::Tab | Key::BackTab) {
                 self.tree_focused = !focused;
                 if self.tree_focused
                     && let Some(at) = tree
                         .iter()
-                        .position(|(_, _, file)| file.is_some() && *file == current_file)
+                        .position(|(_, _, file, _)| file.is_some() && *file == current_file)
                 {
                     self.select_tree(at, tree.len(), tree_page);
                 }
@@ -292,21 +303,65 @@ impl Diff {
                 self.tree_focused = true;
                 self.select_tree(at, tree.len(), tree_page);
             }
-            if clicked.is_some() || focused && matches!(key, Key::Enter) {
-                if let Some((_, _, Some(file))) = tree.get(self.tree_index) {
+            if clicked.is_some() || focused && matches!(key, Key::Enter | Key::Char(' ')) {
+                if let Some((_, _, Some(file), _)) = tree.get(self.tree_index) {
                     if self.single {
                         self.single_file = Some(*file);
                         self.scroll = 0;
-                    } else if let Some(at) = rows
-                        .iter()
-                        .position(|row| matches!(row, Row::Header(index) if index == file))
-                    {
+                    } else if let Some(at) = visible.iter().position(
+                        |(index, _)| matches!(&rows[*index], Row::Header(item) if item == file),
+                    ) {
                         self.scroll = at.min(max);
                     }
+                } else if let Some((_, _, None, id)) = tree.get(self.tree_index) {
+                    if !self.collapsed.remove(id) {
+                        self.collapsed.insert(*id);
+                    }
+                    self.scroll = self.scroll.min(
+                        self.visual_rows(&self.rows(size.0), size.0)
+                            .len()
+                            .saturating_sub(page),
+                    );
                 }
                 return Outcome::None;
             }
             if focused {
+                if matches!(key, Key::Left | Key::Right | Key::Char('E')) {
+                    if let Some((depth, _, file, id)) = tree.get(self.tree_index) {
+                        match key {
+                            Key::Left if file.is_none() && !self.collapsed.contains(id) => {
+                                self.collapsed.insert(*id);
+                                self.scroll = self.scroll.min(
+                                    self.visual_rows(&self.rows(size.0), size.0)
+                                        .len()
+                                        .saturating_sub(page),
+                                );
+                            }
+                            Key::Left => {
+                                if let Some(parent) = tree[..self.tree_index]
+                                    .iter()
+                                    .rposition(|(parent_depth, ..)| parent_depth < depth)
+                                {
+                                    self.select_tree(parent, tree.len(), tree_page);
+                                }
+                            }
+                            Key::Right if file.is_none() && !self.collapsed.remove(id) => {
+                                self.select_tree(self.tree_index + 1, tree.len(), tree_page);
+                            }
+                            Key::Char('E') => {
+                                self.collapsed.clear();
+                                let expanded = visible_tree(self.files(), &self.collapsed);
+                                if let Some(at) =
+                                    expanded.iter().position(|(_, _, _, node)| node == id)
+                                {
+                                    self.select_tree(at, expanded.len(), tree_page);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Outcome::None;
+                }
                 let selection = match key {
                     Key::Up | Key::Char('k') => Some(self.tree_index.saturating_sub(1)),
                     Key::Down | Key::Char('j') => Some(self.tree_index + 1),
@@ -336,10 +391,12 @@ impl Diff {
                     self.single_file = current_file;
                     self.scroll = 0;
                 } else {
-                    self.scroll = self.rows(size.0).iter()
-                        .position(|row| matches!(row, Row::Header(index) if Some(*index) == self.single_file))
+                    let rows = self.rows(size.0);
+                    let visible = self.visual_rows(&rows, size.0);
+                    self.scroll = visible.iter()
+                        .position(|(at, _)| matches!(&rows[*at], Row::Header(index) if Some(*index) == self.single_file))
                         .unwrap_or(0)
-                        .min(self.rows(size.0).len().saturating_sub(page));
+                        .min(visible.len().saturating_sub(page));
                 }
                 return Outcome::Preference("single", self.single.into());
             }
@@ -350,9 +407,9 @@ impl Diff {
                 return Outcome::Preference("view", if split { "split" } else { "unified" }.into());
             }
             Key::Char(direction @ ('n' | 'p')) if self.single => {
-                let order = flatten(self.files())
+                let order = visible_tree(self.files(), &self.collapsed)
                     .into_iter()
-                    .filter_map(|(_, _, file)| file)
+                    .filter_map(|(_, _, file, _)| file)
                     .collect::<Vec<_>>();
                 let at = order
                     .iter()
@@ -381,13 +438,12 @@ impl Diff {
             Key::Home => self.scroll = 0,
             Key::End => self.scroll = max,
             Key::Char(symbol @ ('n' | 'p' | ']' | '[')) => {
-                let marks = self
-                    .rows(size.0)
+                let marks = visible
                     .iter()
                     .enumerate()
-                    .filter(|(_, row)| match symbol {
-                        'n' | 'p' => matches!(row, Row::Header(_)),
-                        _ => matches!(row, Row::Header(_) | Row::Hunk),
+                    .filter(|(_, (at, _))| match symbol {
+                        'n' | 'p' => matches!(&rows[*at], Row::Header(_)),
+                        _ => matches!(&rows[*at], Row::Header(_) | Row::Hunk),
                     })
                     .map(|(at, _)| at)
                     .collect::<Vec<_>>();
@@ -404,7 +460,7 @@ impl Diff {
                 let current = if focused {
                     tree.as_ref()
                         .and_then(|tree| tree.get(self.tree_index))
-                        .and_then(|(_, _, file)| *file)
+                        .and_then(|(_, _, file, _)| *file)
                 } else {
                     current_file
                 };
@@ -477,13 +533,16 @@ impl Diff {
         let mut rows = Vec::new();
         let split = self.split(width);
         let files = self.files();
-        let mut order = flatten(files)
+        let mut order = visible_tree(files, &self.collapsed)
             .into_iter()
-            .filter_map(|(_, _, file)| file)
+            .filter_map(|(_, _, file, _)| file)
             .collect::<Vec<_>>();
         if self.single {
-            let selected = self.single_file.or_else(|| order.first().copied());
-            order.retain(|index| Some(*index) == selected);
+            order = self
+                .single_file
+                .or_else(|| order.first().copied())
+                .into_iter()
+                .collect();
         }
         for (position, index) in order.into_iter().enumerate() {
             let file = &files[index];
@@ -552,6 +611,33 @@ impl Diff {
         rows
     }
 
+    fn visual_rows(&self, rows: &[Row], width: usize) -> Vec<(usize, usize)> {
+        let start = if self.tree_visible(width) {
+            TREE + 1
+        } else {
+            0
+        };
+        let room = width - start;
+        let half = room / 2;
+        let lines = |(number, _, text): &DiffLine, columns| {
+            wrap_count(text, patch_text_width(*number, columns))
+        };
+        rows.iter()
+            .enumerate()
+            .flat_map(|(at, row)| {
+                let count = match row {
+                    Row::Line(number, _, text) => wrap_count(text, patch_text_width(*number, room)),
+                    Row::Split(old, new) => old
+                        .as_ref()
+                        .map_or(1, |line| lines(line, half))
+                        .max(new.as_ref().map_or(1, |line| lines(line, room - half - 1))),
+                    _ => 1,
+                };
+                (0..count).map(move |part| (at, part))
+            })
+            .collect()
+    }
+
     pub(crate) fn render(&self, (width, height): (usize, usize), theme: &str) -> Frame {
         let tree = self.tree_visible(width);
         let mut lines = Vec::new();
@@ -617,11 +703,17 @@ impl Diff {
             Load::Ready(files) => {
                 let left = if tree { TREE + 1 } else { 0 };
                 let tree_rows = if tree {
-                    tree_rows(files, &self.reviewed)
+                    tree_rows(files, &self.reviewed, &self.collapsed)
                 } else {
                     Vec::new()
                 };
                 let rows = self.rows(width);
+                let visible = self.visual_rows(&rows, width);
+                let start = self.scroll.min(
+                    visible
+                        .len()
+                        .saturating_sub(height.saturating_sub(6).max(1)),
+                );
                 let painted = self.highlight(files, &rows, theme, false);
                 let painted_right = if self.split(width) {
                     self.highlight(files, &rows, theme, true)
@@ -649,8 +741,10 @@ impl Diff {
                             ));
                         }
                     }
-                    let item = rows.get(self.scroll + at);
-                    let runs = painted.get(self.scroll + at).and_then(Option::as_deref);
+                    let place = visible.get(start + at);
+                    let item = place.map(|(index, _)| &rows[*index]);
+                    let continuation = place.map_or(0, |(_, part)| *part);
+                    let runs = place.and_then(|(index, _)| painted[*index].as_deref());
                     let joint = if matches!(item, Some(Row::Rule)) {
                         "├"
                     } else {
@@ -690,24 +784,38 @@ impl Diff {
                             style(SUBDUED, BACKGROUND, false),
                         )),
                         Some(Row::Line(number, sign, text)) => {
-                            patch_line(&mut cells, left, width, (*number, *sign, text), runs);
+                            patch_line(
+                                &mut cells,
+                                left,
+                                width,
+                                (*number, *sign, text),
+                                runs,
+                                continuation,
+                            );
                         }
                         Some(Row::Split(old, new)) => {
                             let center = left + room / 2;
                             if let Some((number, sign, text)) = old {
-                                patch_line(&mut cells, left, center, (*number, *sign, text), runs);
+                                patch_line(
+                                    &mut cells,
+                                    left,
+                                    center,
+                                    (*number, *sign, text),
+                                    runs,
+                                    continuation,
+                                );
                             }
                             cells.push((center, "│".into(), style(BORDER, BACKGROUND, false)));
                             if let Some((number, sign, text)) = new {
-                                let runs = painted_right
-                                    .get(self.scroll + at)
-                                    .and_then(Option::as_deref);
+                                let runs =
+                                    place.and_then(|(index, _)| painted_right[*index].as_deref());
                                 patch_line(
                                     &mut cells,
                                     center + 1,
                                     width,
                                     (*number, *sign, text),
                                     runs,
+                                    continuation,
                                 );
                             }
                         }
@@ -801,45 +909,109 @@ fn flush_split(rows: &mut Vec<Row>, previous: &mut Vec<DiffLine>, next: &mut Vec
     rows.extend((0..count).map(|_| Row::Split(previous.next(), next.next())));
 }
 
+fn patch_text_width(number: u64, width: usize) -> usize {
+    width.saturating_sub(number.to_string().len() + 4)
+}
+
+fn wrap_count(text: &str, width: usize) -> usize {
+    let text = terminal::safe(&text.replace('\t', "    "));
+    let mut rows = 1;
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let cells = terminal::cell_width(grapheme);
+        if cells > width {
+            continue;
+        }
+        if used + cells > width {
+            rows += 1;
+            used = 0;
+        }
+        used += cells;
+    }
+    rows
+}
+
+fn wrap_runs<'a, T: Copy + PartialEq>(
+    runs: impl IntoIterator<Item = (&'a str, T)>,
+    width: usize,
+) -> Vec<Vec<(String, T)>> {
+    let mut rows = vec![Vec::<(String, T)>::new()];
+    let mut used = 0;
+    for (text, style) in runs {
+        let text = terminal::safe(&text.replace('\t', "    "));
+        for grapheme in text.graphemes(true) {
+            let cells = terminal::cell_width(grapheme);
+            if cells > width {
+                continue;
+            }
+            if used + cells > width {
+                rows.push(Vec::new());
+                used = 0;
+            }
+            let row = rows.last_mut().expect("initial wrapped row");
+            if let Some((existing, _)) = row.last_mut().filter(|(_, previous)| *previous == style) {
+                existing.push_str(grapheme);
+            } else {
+                row.push((grapheme.to_owned(), style));
+            }
+            used += cells;
+        }
+    }
+    rows
+}
+
 fn patch_line(
     cells: &mut Vec<(usize, String, ContentStyle)>,
     left: usize,
     right: usize,
     (number, sign, text): (u64, char, &str),
     runs: Option<&[Run]>,
+    continuation: usize,
 ) {
     let (gutter, fill, mark) = match sign {
         '+' => (ADDED_GUTTER, ADDED_ROW, ADDED_SIGN),
         '-' => (REMOVED_GUTTER, REMOVED_ROW, REMOVED_SIGN),
         _ => (BACKGROUND, BACKGROUND, NUMBER),
     };
-    cells.push((left, format!(" {number} "), style(NUMBER, gutter, false)));
+    let room = patch_text_width(number, right - left);
+    let wrapped = if let Some(runs) = runs {
+        wrap_runs(
+            runs.iter().map(|(text, ink)| {
+                let mut cell =
+                    crate::theme::semantic_style(style(ink.fg, ink.bg.unwrap_or(fill), ink.bold));
+                if ink.italic {
+                    cell.attributes.set(Attribute::Italic);
+                }
+                if ink.underline {
+                    cell.attributes.set(Attribute::Underlined);
+                }
+                (text.as_str(), cell)
+            }),
+            room,
+        )
+    } else {
+        wrap_runs([(text, style(TEXT, fill, false))], room)
+    };
+    let Some(line) = wrapped.into_iter().nth(continuation) else {
+        return;
+    };
     let at = left + 2 + number.to_string().len();
-    cells.push((at, sign.to_string(), style(mark, gutter, false)));
-    cells.push((at + 1, " ".into(), style(TEXT, gutter, false)));
-
+    if continuation == 0 {
+        cells.push((left, format!(" {number} "), style(NUMBER, gutter, false)));
+        cells.push((at, sign.to_string(), style(mark, gutter, false)));
+        cells.push((at + 1, " ".into(), style(TEXT, gutter, false)));
+    } else {
+        cells.push((
+            left,
+            " ".repeat(at + 2 - left),
+            style(NUMBER, gutter, false),
+        ));
+    }
     let mut column = at + 2;
-    let mut append = |text: &str, style| {
-        let text = terminal::safe(&text.replace('\t', "    "));
-        let text = terminal::trim_cells(&text, right.saturating_sub(column));
+    for (text, style) in line {
         let size = terminal::cell_width(&text);
         cells.push((column, text, style));
         column += size;
-    };
-    if let Some(runs) = runs {
-        for (text, ink) in runs {
-            let mut cell =
-                crate::theme::semantic_style(style(ink.fg, ink.bg.unwrap_or(fill), ink.bold));
-            if ink.italic {
-                cell.attributes.set(Attribute::Italic);
-            }
-            if ink.underline {
-                cell.attributes.set(Attribute::Underlined);
-            }
-            append(text, cell);
-        }
-    } else {
-        append(text, style(TEXT, fill, false));
     }
     cells.push((
         column,
@@ -868,7 +1040,9 @@ struct Node {
     children: Vec<usize>,
 }
 
-fn flatten(files: &[File]) -> Vec<(usize, String, Option<usize>)> {
+type TreeRow = (usize, String, Option<usize>, usize);
+
+fn flatten(files: &[File]) -> Vec<TreeRow> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut roots = Vec::new();
     let mut directories: Vec<(String, usize)> = Vec::new();
@@ -926,7 +1100,7 @@ fn flatten(files: &[File]) -> Vec<(usize, String, Option<usize>)> {
     while let Some((id, depth)) = stack.pop() {
         let node = &nodes[id];
         if node.file.is_some() {
-            flat.push((depth, node.name.clone(), node.file));
+            flat.push((depth, node.name.clone(), node.file, id));
             continue;
         }
         let mut names = vec![node.name.clone()];
@@ -937,7 +1111,7 @@ fn flatten(files: &[File]) -> Vec<(usize, String, Option<usize>)> {
             names.push(nodes[child].name.clone());
             last = child;
         }
-        flat.push((depth, names.join("/"), None));
+        flat.push((depth, names.join("/"), None, id));
         stack.extend(
             nodes[last]
                 .children
@@ -949,8 +1123,26 @@ fn flatten(files: &[File]) -> Vec<(usize, String, Option<usize>)> {
     flat
 }
 
-fn tree_rows(files: &[File], reviewed: &BTreeSet<String>) -> Vec<(Cells, String)> {
-    let flat = flatten(files);
+fn visible_tree(files: &[File], collapsed: &BTreeSet<usize>) -> Vec<TreeRow> {
+    let mut hidden_depth = None;
+    flatten(files)
+        .into_iter()
+        .filter(|(depth, _, _, id)| {
+            if hidden_depth.is_some_and(|parent| *depth > parent) {
+                return false;
+            }
+            hidden_depth = collapsed.contains(id).then_some(*depth);
+            true
+        })
+        .collect()
+}
+
+fn tree_rows(
+    files: &[File],
+    reviewed: &BTreeSet<String>,
+    collapsed: &BTreeSet<usize>,
+) -> Vec<(Cells, String)> {
+    let flat = visible_tree(files, collapsed);
     let later = |index: usize, depth: usize| {
         flat[index + 1..]
             .iter()
@@ -959,7 +1151,7 @@ fn tree_rows(files: &[File], reviewed: &BTreeSet<String>) -> Vec<(Cells, String)
     };
     flat.iter()
         .enumerate()
-        .map(|(index, (depth, name, file))| {
+        .map(|(index, (depth, name, file, id))| {
             let directory = file.is_none();
             let indentation = (0..*depth)
                 .map(|level| {
@@ -979,7 +1171,13 @@ fn tree_rows(files: &[File], reviewed: &BTreeSet<String>) -> Vec<(Cells, String)
             } else {
                 "└─ "
             };
-            let marker = if directory { "▾ " } else { "" };
+            let marker = if !directory {
+                ""
+            } else if collapsed.contains(id) {
+                "▸ "
+            } else {
+                "▾ "
+            };
             let prefix = format!("{indentation}{branch}{marker}");
             let at = prefix.chars().count();
             let file = file.map(|index| &files[index]);
@@ -1201,6 +1399,61 @@ mod tests {
         assert!(!diff.tree_visible(size.0));
         diff.key(&Key::Char('b'), size);
         assert!(diff.tree_visible(size.0));
+    }
+
+    #[test]
+    fn diff_tree_collapses_nested_folders_and_keeps_the_selection() {
+        let mut diff = Diff::new();
+        let size = (110, 24);
+        diff.loaded(Ok(json!({"data": [
+            {"file": "src/nested/a.ts", "patch": "", "additions": 0, "deletions": 0, "status": "modified"},
+            {"file": "src/nested/b.ts", "patch": "", "additions": 0, "deletions": 0, "status": "modified"},
+            {"file": "src/root.ts", "patch": "", "additions": 0, "deletions": 0, "status": "modified"},
+        ]})));
+        let has = |diff: &Diff, label: &str| {
+            text(&diff.render(size, DEFAULT))
+                .iter()
+                .any(|line| line.contains(label))
+        };
+        diff.key(&Key::Click { row: 3, col: 4 }, size);
+        assert!(has(&diff, "▸ nested"));
+        assert!(!has(&diff, "a.ts"));
+        assert!(has(&diff, "src/root.ts"));
+
+        diff.key(&Key::Right, size);
+        assert!(has(&diff, "src/nested/a.ts"));
+        diff.key(&Key::Right, size);
+        assert_eq!(diff.tree_index, 2);
+        diff.key(&Key::Left, size);
+        assert_eq!(diff.tree_index, 1);
+        diff.key(&Key::Char(' '), size);
+        assert!(!has(&diff, "a.ts"));
+        diff.key(&Key::Char('E'), size);
+        assert!(has(&diff, "src/nested/a.ts"));
+        assert_eq!(diff.tree_index, 1);
+    }
+
+    #[test]
+    fn diff_wraps_graphemes_and_scrolls_through_continuations() {
+        let mut diff = Diff::configured(false, false, Some(false));
+        let size = (26, 9);
+        let long = format!("{} {}", "界".repeat(14), "tail after wide text");
+        diff.loaded(Ok(json!({"data": [
+            {"file": "a.txt", "patch": format!("@@ -1,1 +1,2 @@\n-old\n+{long}\n+last\n"), "additions": 2, "deletions": 1, "status": "modified"},
+        ]})));
+        let initial = text(&diff.render(size, DEFAULT));
+        assert!(initial[5].contains("1 +"));
+        diff.key(&Key::PageDown, size);
+        let page = text(&diff.render(size, DEFAULT));
+        let continued = page[3..5].iter().map(|row| row.trim()).collect::<String>();
+        assert!(continued.contains("tail after wide text"));
+        assert!(!continued.contains("1 +"));
+        diff.key(&Key::End, size);
+        assert!(
+            text(&diff.render(size, DEFAULT))
+                .iter()
+                .any(|row| row.contains("2 + last"))
+        );
     }
 
     #[test]

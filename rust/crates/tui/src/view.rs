@@ -1030,7 +1030,13 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         }
         Modal::Workspaces(state) => {
             let home = std::env::var("HOME").ok();
-            return state.render(size, now, &app.location.directory, home.as_deref());
+            return state.render_with_keys(
+                size,
+                now,
+                &app.location.directory,
+                home.as_deref(),
+                &app.keymap,
+            );
         }
         _ => {}
     }

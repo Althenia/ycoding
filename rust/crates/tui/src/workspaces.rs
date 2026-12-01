@@ -1,3 +1,4 @@
+use crate::keymap::{Keymap, WorkspaceAction};
 use crate::{
     projects::{
         BACKGROUND, BORDER, Canvas, ERROR, FOCUSED, FOCUSED_TEXT, INFO, PLAIN, QUIET, SPINNER,
@@ -11,9 +12,6 @@ use std::collections::BTreeSet;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use ycoding_client::{Client, Scope};
-
-const HINT: &str =
-    "↑↓ select · enter open · ctrl+d delete copy · ctrl+x forget · ctrl+r refresh · esc back";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
@@ -300,7 +298,18 @@ impl Workspaces {
         self.recent = None;
     }
 
+    #[cfg(test)]
     pub fn key(&mut self, key: &Key, width: usize, current: &str) -> Outcome {
+        self.bound_key(key, Keymap::default().workspace(false, key), width, current)
+    }
+
+    pub fn bound_key(
+        &mut self,
+        key: &Key,
+        action: Option<WorkspaceAction>,
+        width: usize,
+        current: &str,
+    ) -> Outcome {
         let details = width >= 120;
         if let Some((project, directory)) = self.forgetting.clone() {
             match key {
@@ -324,8 +333,8 @@ impl Workspaces {
                     entry.strategy.is_some(),
                 )
             });
-        match key {
-            Key::Ctrl('d') => {
+        match action {
+            Some(WorkspaceAction::Delete) => {
                 let Some((project, directory, true)) = selected else {
                     return Outcome::None;
                 };
@@ -337,34 +346,37 @@ impl Workspaces {
                 self.armed = None;
                 Outcome::DeleteCopy(key.0, key.1)
             }
-            Key::Ctrl('x') => {
+            Some(WorkspaceAction::Forget) => {
                 if let Some((project, directory, _)) = selected {
                     self.forgetting = Some((project, directory));
                 }
                 Outcome::None
             }
-            Key::Escape => Outcome::Back,
-            Key::Enter => match self.entries.get(self.selected) {
+            Some(WorkspaceAction::Back) => Outcome::Back,
+            Some(WorkspaceAction::Open) => match self.entries.get(self.selected) {
                 Some(entry) if entry.available => Outcome::Open(entry.directory.clone()),
                 Some(entry) => Outcome::Unavailable(entry.directory.clone()),
                 None => Outcome::None,
             },
-            Key::Up => Outcome::Load(self.select(-1, details)),
-            Key::Down => Outcome::Load(self.select(1, details)),
-            Key::Ctrl('r') => Outcome::Load(self.reload()),
-            Key::Char(ch) if !ch.is_control() => {
-                self.search.push(*ch);
-                Outcome::Load(self.reload())
-            }
-            Key::Paste(text) => {
-                self.search.push_str(&text.replace(['\n', '\r'], " "));
-                Outcome::Load(self.reload())
-            }
-            Key::Backspace if self.search.pop().is_some() => Outcome::Load(self.reload()),
-            _ => Outcome::None,
+            Some(WorkspaceAction::Refresh) => Outcome::Load(self.reload()),
+            None => match key {
+                Key::Up => Outcome::Load(self.select(-1, details)),
+                Key::Down => Outcome::Load(self.select(1, details)),
+                Key::Char(ch) if !ch.is_control() => {
+                    self.search.push(*ch);
+                    Outcome::Load(self.reload())
+                }
+                Key::Paste(text) => {
+                    self.search.push_str(&text.replace(['\n', '\r'], " "));
+                    Outcome::Load(self.reload())
+                }
+                Key::Backspace if self.search.pop().is_some() => Outcome::Load(self.reload()),
+                _ => Outcome::None,
+            },
         }
     }
 
+    #[cfg(test)]
     pub fn render(
         &self,
         size: (usize, usize),
@@ -372,11 +384,38 @@ impl Workspaces {
         current: &str,
         home: Option<&str>,
     ) -> Frame {
+        self.render_with_keys(size, now, current, home, &Keymap::default())
+    }
+
+    pub fn render_with_keys(
+        &self,
+        size: (usize, usize),
+        now: u64,
+        current: &str,
+        home: Option<&str>,
+        keymap: &Keymap,
+    ) -> Frame {
         let (width, height) = size;
         let mut canvas = Canvas::new(size);
         if width < 8 || height < 5 {
             return canvas.frame(None);
         }
+        let key = |action| {
+            keymap
+                .display(action)
+                .replace('⌃', "ctrl+")
+                .replace("escape", "esc")
+        };
+        let back = key("workspaces.back");
+        let open = key("workspaces.open");
+        let delete = key("workspaces.delete");
+        let forget = key("workspaces.forget");
+        let refresh = key("workspaces.refresh");
+        let retry = if refresh.is_empty() {
+            String::new()
+        } else {
+            format!("Press {refresh} to retry")
+        };
         let tick = (now / 80) as usize;
         let right = width - 3;
         let mut at = canvas.text(3, 0, right, "Workspaces", TEXT, true);
@@ -389,7 +428,14 @@ impl Workspaces {
             at = canvas.text(at, 0, right, " · ", QUIET, false);
             canvas.text(at, 0, right, SPINNER[tick % SPINNER.len()], QUIET, false);
         }
-        canvas.text(right - 3, 0, right, "esc", QUIET, false);
+        canvas.text(
+            right.saturating_sub(back.width()),
+            0,
+            right,
+            &back,
+            QUIET,
+            false,
+        );
         let caret = if self.search.is_empty() {
             canvas.text(3, 1, right, "Search workspaces", QUIET, false);
             3
@@ -434,12 +480,7 @@ impl Workspaces {
                     3,
                     &[("Could not load workspaces", ERROR, false)],
                 );
-                line(
-                    &mut canvas,
-                    &mut row,
-                    3,
-                    &[("Press ctrl+r to retry", QUIET, false)],
-                );
+                line(&mut canvas, &mut row, 3, &[(&retry, QUIET, false)]);
             } else if self.entries.is_empty() {
                 line(
                     &mut canvas,
@@ -497,7 +538,7 @@ impl Workspaces {
                     let meta = format!("{} sess {}", entry.sessions, relative(entry.active, now));
                     let path = row_width.saturating_sub(meta.len() + 30).max(4);
                     let label = if destructive {
-                        format!("Press ctrl+d again to delete copy {directory}")
+                        format!("Press {delete} again to delete copy {directory}")
                     } else {
                         format!(
                             "{glyph} {:<8} {:<path$} {meta}",
@@ -526,12 +567,7 @@ impl Workspaces {
                         3,
                         &[("Could not load more workspaces", ERROR, false)],
                     );
-                    line(
-                        &mut canvas,
-                        &mut row,
-                        3,
-                        &[("Press ctrl+r to retry", QUIET, false)],
-                    );
+                    line(&mut canvas, &mut row, 3, &[(&retry, QUIET, false)]);
                 }
             }
         }
@@ -543,7 +579,19 @@ impl Workspaces {
             self.details(&mut canvas, row_width, width, bottom, now, home);
         }
         let available = width - 6;
-        let hint = wrap(HINT, available);
+        let hint = [
+            (&open, "open"),
+            (&delete, "delete copy"),
+            (&forget, "forget"),
+            (&refresh, "refresh"),
+            (&back, "back"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| !key.is_empty())
+        .fold("↑↓ select".to_owned(), |hint, (key, action)| {
+            format!("{hint} · {key} {action}")
+        });
+        let hint = wrap(&hint, available);
         let first = hint.first().cloned().unwrap_or_default();
         let widest = hint
             .iter()
