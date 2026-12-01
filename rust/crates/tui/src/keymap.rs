@@ -368,6 +368,12 @@ impl Keymap {
             .collect()
     }
 
+    pub(crate) fn child_answer_uses_leader(&self) -> bool {
+        ["input_submit", "prompt_submit", "input_newline"]
+            .into_iter()
+            .any(|name| self.sequences(name).iter().any(|sequence| sequence.leader))
+    }
+
     pub(crate) fn prediction_hint(&self, hide_right: bool) -> String {
         let hidden = pressed(&Key::Right)
             .filter(|_| hide_right)

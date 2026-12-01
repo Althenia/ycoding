@@ -836,6 +836,7 @@ impl App {
         let question = self.answer_question()?;
         let closes = self.child_answer_owner.is_some() && *key == Key::Escape;
         if closes {
+            self.leader = None;
             self.clear_child_answer();
             return Some(Action::None);
         }
@@ -849,22 +850,50 @@ impl App {
             };
             return Some(Action::None);
         }
-        if !matches!(
-            key,
-            Key::Enter
-                | Key::Char(_)
-                | Key::Paste(_)
-                | Key::Backspace
-                | Key::Delete
-                | Key::Newline
-                | Key::Left
-                | Key::Right
-                | Key::Home
-                | Key::End
-                | Key::Up
-                | Key::Down
-                | Key::Ctrl('a' | 'b' | 'e' | 'f' | 'k' | 'u' | 'w')
-        ) {
+        if self
+            .leader
+            .is_some_and(|when| when.elapsed() > self.settings.leader_timeout())
+        {
+            self.leader = None;
+        }
+        let uses_leader = self.keymap.child_answer_uses_leader();
+        if uses_leader && self.keymap.leader(key) {
+            self.leader = Some(Instant::now());
+            return Some(Action::None);
+        }
+        let leader = uses_leader && self.leader.is_some();
+        let commands = self.keymap.commands(leader, key);
+        let newline = commands.contains(&"input_newline");
+        let submit =
+            !newline && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit"));
+        if leader && !(newline || submit) && !self.inline_child_answer() {
+            return None;
+        }
+        if leader {
+            self.leader = None;
+            if !(newline || submit) {
+                return Some(Action::None);
+            }
+        }
+        if !newline
+            && !submit
+            && !matches!(
+                key,
+                Key::Enter
+                    | Key::Char(_)
+                    | Key::Paste(_)
+                    | Key::Backspace
+                    | Key::Delete
+                    | Key::Newline
+                    | Key::Left
+                    | Key::Right
+                    | Key::Home
+                    | Key::End
+                    | Key::Up
+                    | Key::Down
+                    | Key::Ctrl('a' | 'b' | 'e' | 'f' | 'k' | 'u' | 'w')
+            )
+        {
             return (self.inline_child_answer() && !matches!(key, Key::Click { .. }))
                 .then_some(Action::None);
         }
@@ -874,9 +903,16 @@ impl App {
         if self.child_answer_owner.is_none() {
             self.activate_child_answer(question);
         }
-        if *key != Key::Enter {
+        if !submit {
+            let edit = if newline {
+                Key::Newline
+            } else if matches!(key, Key::Enter | Key::Newline) {
+                return Some(Action::None);
+            } else {
+                key.clone()
+            };
             let before = self.child_answer.text();
-            self.child_answer.edit(key.clone());
+            self.child_answer.edit(edit);
             if self.child_answer.text() != before {
                 self.child_answer_revision += 1;
             }
@@ -1987,8 +2023,7 @@ impl App {
                 || crate::history::engaged(self)
                 || crate::navigate::engaged(self)
                 || crate::skills::engaged(self)
-                || (crate::find::engaged(self) && self.slash.is_none())
-                || self.answer_question().is_some())
+                || (crate::find::engaged(self) && self.slash.is_none()))
         {
             key.semantic_newline()
         } else {
@@ -7470,15 +7505,58 @@ mod tests {
         ));
         assert!(app.inline_child_answer());
         app.edit(Key::Paste("/goal literal answer".into()), size);
+        app.edit(Key::Ctrl('j'), size);
+        app.edit(Key::Char('a'), size);
         let Action::Control(_, call, _) = app.edit(Key::Enter, (80, 24)) else {
             panic!("expected exact child answer");
         };
         assert_eq!(call.operation, "session.subagent.answer");
-        assert_eq!(call.request["payload"]["text"], "/goal literal answer");
+        assert_eq!(call.request["payload"]["text"], "/goal literal answer\na");
         assert_eq!(call.request["params"]["questionID"], target.question);
         assert!(matches!(app.edit(Key::Escape, (80, 24)), Action::None));
         assert_eq!(app.draft.text(), "keep my draft");
         assert!(!app.inline_child_answer());
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_submit": "ctrl+o",
+            "prompt_submit": "<leader>s",
+            "input_newline": "ctrl+g,<leader>j"
+        }})));
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: answer_row,
+                    col: 4
+                },
+                size
+            ),
+            Action::None
+        ));
+        assert!(app.inline_child_answer());
+        app.edit(Key::Paste("first".into()), size);
+        app.modal = Modal::Decisions(0);
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
+        assert_eq!(app.child_answer.text(), "first");
+        app.modal = Modal::None;
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.edit(Key::Ctrl('j'), size), Action::None));
+        assert_eq!(app.child_answer.text(), "first");
+        for key in [
+            Key::Ctrl('g'),
+            Key::Char('b'),
+            Key::Ctrl('x'),
+            Key::Char('j'),
+            Key::Char('c'),
+        ] {
+            assert!(matches!(app.edit(key, size), Action::None));
+        }
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        let Action::Control(_, call, _) = app.edit(Key::Char('s'), size) else {
+            panic!("expected configured leader submit for the subagent answer");
+        };
+        assert_eq!(call.operation, "session.subagent.answer");
+        assert_eq!(call.request["params"]["questionID"], target.question);
+        assert_eq!(call.request["payload"]["text"], "first\nb\nc");
+        assert_eq!(app.draft.text(), "keep my draft");
     }
 
     #[test]
