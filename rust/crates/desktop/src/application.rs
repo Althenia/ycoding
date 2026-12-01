@@ -621,30 +621,17 @@ async fn run(
                         match &control {
                             Control::AskClear(target) | Control::ConfirmClear(target) => {
                                 let Some(revision) = workspace.revision() else { continue; };
-                                let mut admitted = false;
+                                let mut admitted = None;
                                 update(&snapshot, |state| {
-                                    let current = state.page == ui::Page::Usage
-                                        && state.usage_query.view == crate::usage::View::Incidents
-                                        && !state.usage_clear_pending
-                                        && matches!(&state.usage, ui::Read::Ready(report)
-                                            if report.revision == revision && report.value.guidance_clear.as_ref() == Some(target));
-                                    if current {
-                                        if matches!(control, Control::AskClear(_)) {
-                                            state.usage_clear_confirm = Some(target.clone());
-                                        } else if state.usage_clear_confirm.as_ref() == Some(target) {
-                                            state.usage_clear_confirm = None;
-                                            state.usage_clear_pending = true;
-                                            state.usage_error = None;
-                                            admitted = true;
-                                        }
-                                    }
+                                    admitted = usage_clear_admission(
+                                        state, revision, target, matches!(control, Control::ConfirmClear(_)),
+                                    );
                                 });
-                                if admitted {
+                                if let Some(clear) = admitted {
                                     let work = workspace.clone();
-                                    let target = target.clone();
                                     let session = view.selected.clone();
                                     jobs.spawn(async move {
-                                        Job::UsageClear(revision, crate::usage::clear_guidance(&work, revision, session.as_deref(), &target).await)
+                                        Job::UsageClear(revision, crate::usage::clear_guidance(&work, revision, session.as_deref(), &clear).await)
                                     });
                                 }
                                 continue;
@@ -2618,6 +2605,39 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
     refresh_with_usage(workspace, snapshot, request, false, None).await;
 }
 
+fn usage_clear_admission(
+    state: &mut ui::State,
+    revision: u64,
+    target: &crate::usage::IncidentTarget,
+    confirm: bool,
+) -> Option<crate::usage::GuidanceClear> {
+    if state.page != ui::Page::Usage
+        || state.usage_query.view != crate::usage::View::Incidents
+        || state.usage_clear_pending
+    {
+        return None;
+    }
+    let ui::Read::Ready(report) = &state.usage else {
+        return None;
+    };
+    let clear = report
+        .value
+        .guidance_clear
+        .as_ref()
+        .filter(|clear| report.revision == revision && &clear.target == target)?;
+    if !confirm {
+        state.usage_clear_confirm = Some(clear.clone());
+        return None;
+    }
+    let confirmation = state.usage_clear_confirm.take();
+    if confirmation.as_ref() != Some(clear) {
+        return None;
+    }
+    state.usage_clear_pending = true;
+    state.usage_error = None;
+    confirmation
+}
+
 async fn refresh_with_usage(
     workspace: Workspace,
     snapshot: Snapshot,
@@ -2932,6 +2952,8 @@ async fn refresh_with_usage(
                             {
                                 prior.value.status =
                                     Some("Refresh failed · showing stale data".into());
+                                prior.value.guidance_clear = None;
+                                state.usage_clear_confirm = None;
                             }
                             _ => {
                                 state.usage = match result {
@@ -5498,6 +5520,176 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
+    async fn incident_usage_report_to_contextual_guidance_clear_and_reread() {
+        use crate::usage::{Control, IncidentDetail, View as UsageView};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use workspace_support::{json_domain, operation, success};
+
+        let cleared = Arc::new(AtomicBool::new(false));
+        let observed = cleared.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let observed = observed.clone();
+            Box::pin(async move {
+                let descriptor = operation(&request);
+                let name = descriptor.diagnostic_name.as_str();
+                let matches_payload = |expected| {
+                    let expected = ycoding_protocol::domain_json::encode(
+                        &descriptor.request_type,
+                        &json_domain(expected),
+                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                    )
+                    .unwrap();
+                    request.payload == expected
+                };
+                let guidance = json!({"query":{
+                    "provider":"openai","model":"gpt-5.6",
+                    "location":{"directory":"/synthetic","workspace":"ws_original"}
+                }});
+                let result = match name {
+                    "incident.report" => {
+                        assert!(matches_payload(json!({"query":{
+                            "group":"model","from":86_400_125,"offset":0,"limit":50
+                        }})));
+                        json!({"data":{"rows":[],"groups":0}})
+                    }
+                    "incident.recent" => {
+                        assert!(matches_payload(json!({"query":{
+                            "provider":"openai","model":"gpt-5.6","agent":"build","limit":50
+                        }})));
+                        json!({"data":{"items":[]}})
+                    }
+                    "session.get" => {
+                        let alternate =
+                            matches_payload(json!({"params":{"sessionID":"ses_alternate"}}));
+                        let (id, workspace) = if alternate {
+                            ("ses_alternate", "ws_alternate")
+                        } else {
+                            ("ses_fixture", "ws_original")
+                        };
+                        assert!(matches_payload(json!({"params":{"sessionID":id}})));
+                        json!({"data":{"id":id,"projectID":"prj_example","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":1},"title":"Test",
+                            "location":{"directory":"/synthetic","workspaceID":workspace}}})
+                    }
+                    "incident.guidance.get" => {
+                        assert!(matches_payload(guidance));
+                        if observed.load(Ordering::SeqCst) {
+                            json!({"data":{"enabled":true,"clearedAt":86_400_200}})
+                        } else {
+                            json!({"data":{"enabled":true,"text":"Use the reported context limit"}})
+                        }
+                    }
+                    "incident.guidance.clear" => {
+                        assert!(matches_payload(guidance));
+                        assert!(!observed.swap(true, Ordering::SeqCst));
+                        json!({"data":{"enabled":true,"clearedAt":86_400_200}})
+                    }
+                    _ => panic!("unexpected operation {name}"),
+                };
+                Ok(success(request, result))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+        );
+        let refresh = || {
+            refresh_with_usage(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        page: true,
+                        ..Reads::default()
+                    },
+                    selected: Some("ses_fixture".into()),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Usage,
+                },
+                false,
+                None,
+            )
+        };
+        update(&snapshot, |state| {
+            state.page = ui::Page::Usage;
+            state
+                .usage_query
+                .change(Control::Select(UsageView::Incidents), None)
+                .unwrap();
+            state
+                .usage_query
+                .change(
+                    Control::ReadIncidentReport("1970-01-02T00:00:00.125Z".into(), "".into()),
+                    None,
+                )
+                .unwrap();
+        });
+        refresh().await;
+        assert!(matches!(&lock(&snapshot).usage, ui::Read::Ready(report)
+            if report.value.status.as_deref() == Some("No incidents reported for this range.")
+            && report.value.guidance_clear.is_none()));
+
+        let fields = || ["openai".into(), "gpt-5.6".into(), "build".into()];
+        update(&snapshot, |state| {
+            state
+                .usage_query
+                .change(
+                    Control::ReadIncidentDetail(IncidentDetail::Recent, fields()),
+                    None,
+                )
+                .unwrap();
+        });
+        refresh().await;
+        assert!(matches!(&lock(&snapshot).usage, ui::Read::Ready(report)
+            if report.value.incident_details[1].lines == ["No recent incidents."]
+            && report.value.guidance_clear.is_none()));
+
+        update(&snapshot, |state| {
+            state
+                .usage_query
+                .change(
+                    Control::ReadIncidentDetail(IncidentDetail::Guidance, fields()),
+                    None,
+                )
+                .unwrap();
+        });
+        refresh().await;
+        let target = IncidentDetail::Guidance.target(&fields()).unwrap();
+        let clear = {
+            let mut snapshot = lock(&snapshot);
+            let state = Arc::make_mut(&mut snapshot);
+            assert!(usage_clear_admission(state, 2, &target, true).is_none());
+            assert!(usage_clear_admission(state, 2, &target, false).is_none());
+            assert!(usage_clear_admission(state, 1, &target, true).is_none());
+            usage_clear_admission(state, 2, &target, true).expect("matching guidance confirmation")
+        };
+        assert!(
+            crate::usage::clear_guidance(&workspace, 2, Some("ses_alternate"), &clear)
+                .await
+                .is_err()
+        );
+        assert!(!cleared.load(Ordering::SeqCst));
+        crate::usage::clear_guidance(&workspace, 2, Some("ses_fixture"), &clear)
+            .await
+            .unwrap();
+        assert!(cleared.load(Ordering::SeqCst));
+        refresh().await;
+        assert!(matches!(&lock(&snapshot).usage, ui::Read::Ready(report)
+            if report.value.guidance_clear.is_none()
+            && report.value.incident_details[1].lines.starts_with(&["No guidance for this model".into()])));
+    }
+
+    #[tokio::test]
     async fn companion_reads_captured_turns_only_for_the_selected_session_and_connection() {
         use crate::client::ClientError;
         use workspace_support::{operation, request_data, success};
@@ -5828,6 +6020,62 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
+    async fn plugins_refresh_projects_the_reported_location_inventory() {
+        use crate::management::{PluginInventory, Tab};
+        use workspace_support::{json_domain, operation, request_data, success};
+        let source = ui::ModelSource::Directory(Some("/synthetic/current".into()));
+        let (scope, query) = location_request("/synthetic/current", None);
+        let stage = std::sync::atomic::AtomicUsize::new(0);
+        let client = workspace_support::Script::new(move |request| {
+            let scope = scope.clone();
+            let query = query.clone();
+            if operation(&request).diagnostic_name != "plugin.list" {
+                return Box::pin(async { Err(crate::client::ClientError::Unavailable) });
+            }
+            let stage = stage.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move {
+                assert_eq!(request.scope.target, Some(scope));
+                assert_eq!(request_data(&request), json_domain(json!({"query":query})));
+                let (directory, items) = match stage {
+                    0 => (
+                        "/synthetic/current",
+                        json!([{"id":"synthetic-z"},{"id":"synthetic-a"}]),
+                    ),
+                    1 => ("/synthetic/current", json!([])),
+                    2 => ("/synthetic/stale", json!([{"id":"foreign"}])),
+                    _ => return Err(crate::client::ClientError::Unavailable),
+                };
+                Ok(success(
+                    request,
+                    json!({"location":{"directory":directory,
+                    "project":{"id":"proj_test","directory":directory}}, "data":items}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        for expected in [
+            PluginInventory::Loaded(vec!["synthetic-z", "synthetic-a"]),
+            PluginInventory::Empty,
+            PluginInventory::Failed,
+            PluginInventory::Failed,
+        ] {
+            let Intent::ReadSystem { revision, source } =
+                Tab::Plugins.read_intent(1, source.clone())
+            else {
+                panic!("Plugins refresh must be read-only")
+            };
+            let status = workspace
+                .system_snapshot(native_source(source.clone()))
+                .await
+                .unwrap();
+            assert_eq!(status.revision, revision);
+            let view = system_view(source, status.value, None);
+            assert_eq!(PluginInventory::from_view(Some(&view)), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn dots_attachment_is_reported_separately_without_target_identifiers() {
         use crate::management::{DOTS_COMPUTER_ATTACHMENT, Tab, body};
         for response in [
@@ -5967,8 +6215,16 @@ mod workspace_page_tests {
             let operation = if detach { "dots.detach" } else { "dots.attach" };
             let expected_target = receipt.target.as_ref().map(|target| target.0.clone());
             let settled = std::sync::atomic::AtomicBool::new(false);
+            let initial = std::sync::atomic::AtomicBool::new(true);
             let client = workspace_support::Script::new(move |request| {
-                let mut fresh = fresh.clone();
+                let mut fresh = if workspace_support::operation(&request).diagnostic_name
+                    == "dots.get"
+                    && initial.swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    shown.clone()
+                } else {
+                    fresh.clone()
+                };
                 if settled.load(std::sync::atomic::Ordering::Relaxed) {
                     fresh["computer"]["state"] = json!(reply);
                 }
@@ -6015,14 +6271,38 @@ mod workspace_page_tests {
             });
             let workspace = Workspace::default();
             workspace.connect(1, client.clone()).unwrap();
-            assert!(!format!("{receipt:?}").contains("dot_synthetic"));
+            let inventory = workspace
+                .system_snapshot(Source::Directory(None))
+                .await
+                .unwrap();
+            let view = system_view(ui::ModelSource::Directory(None), inventory.value, None);
+            let control = crate::management::body(&view, crate::management::Tab::Dots, None, false)
+                .controls
+                .into_iter()
+                .find(|control| matches!(&control.change,
+                    ui::SystemChange::DotsComputer { replace_others, .. } if *replace_others == replace))
+                .expect("reported attachment action");
+            assert!(control.enabled);
+            assert!(crate::management::dots_computer_allows(
+                &view,
+                &control.change
+            ));
+            let ui::SystemChange::DotsComputer {
+                receipt: shown,
+                replace_others,
+            } = control.change
+            else {
+                unreachable!()
+            };
+            assert_eq!(shown, receipt);
+            assert!(!format!("{shown:?}").contains("dot_synthetic"));
             let result = workspace
                 .manage_system(
                     1,
                     Source::Directory(None),
                     SystemChange::DotsComputer {
-                        receipt,
-                        replace_others: replace,
+                        receipt: shown,
+                        replace_others,
                     },
                 )
                 .await;
@@ -6039,17 +6319,17 @@ mod workspace_page_tests {
                 .collect::<Vec<_>>();
             match expected {
                 Some(true) => {
-                    assert_eq!(operations, ["dots.get", operation, "dots.get"]);
+                    assert_eq!(operations, ["dots.get", "dots.get", operation, "dots.get"]);
                     let status = result.unwrap().value.snapshot.dots_attachment.unwrap();
                     assert_ne!(status.attached, detach);
                 }
                 Some(false) => {
                     assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));
-                    assert_eq!(operations, ["dots.get", operation]);
+                    assert_eq!(operations, ["dots.get", "dots.get", operation]);
                 }
                 None => {
                     assert!(matches!(result, Err(WorkspaceError::NotSent(_))));
-                    assert_eq!(operations, ["dots.get"]);
+                    assert_eq!(operations, ["dots.get", "dots.get"]);
                 }
             }
         }

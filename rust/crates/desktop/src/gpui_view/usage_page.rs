@@ -686,19 +686,21 @@ fn render(
                     .role(Role::Status)
                     .child("Clearing guidance…"),
             );
-        } else if let Some(target) = &report.guidance_clear {
+        } else if let Some(clear) = &report.guidance_clear {
+            let target = &clear.target;
             let typed = (query.incident_detail == Some(IncidentDetail::Guidance))
                 .then_some(incident_fields.as_ref())
                 .flatten();
-            if state.usage_clear_confirm.as_ref() == Some(target) {
+            if state.usage_clear_confirm.as_ref() == Some(clear) {
                 body = body
                     .child(
                         div()
                             .id("usage-clear-confirmation")
                             .role(Role::Alert)
                             .child(format!(
-                                "Clear model guidance for {}?",
-                                safe_text(&target.label())
+                                "Clear model guidance for {} at {}?",
+                                safe_text(&target.label()),
+                                safe_text(&clear.location_label()),
                             )),
                     )
                     .child(

@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ui::AtRevision,
-    workspace::{
-        Lease, Source, Workspace, WorkspaceError, field, location_request, location_scope, machine,
-    },
+    workspace::{Lease, Source, Workspace, WorkspaceError, field, location_request, machine},
 };
 
 const DAY: u64 = 86_400_000;
@@ -383,6 +381,23 @@ pub struct IncidentTarget {
     pub agent: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuidanceClear {
+    pub target: IncidentTarget,
+    directory: String,
+    workspace: Option<String>,
+}
+
+impl GuidanceClear {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn location_label(&self) -> String {
+        self.workspace.as_ref().map_or_else(
+            || self.directory.clone(),
+            |workspace| format!("{} · workspace {workspace}", self.directory),
+        )
+    }
+}
+
 impl IncidentTarget {
     pub fn label(&self) -> String {
         let base = format!("{}/{}", self.provider, self.model);
@@ -400,7 +415,7 @@ pub struct Report {
     pub preparing: bool,
     pub activity: Vec<ActivityDay>,
     pub incident_details: Vec<Row>,
-    pub guidance_clear: Option<IncidentTarget>,
+    pub guidance_clear: Option<GuidanceClear>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -660,8 +675,8 @@ pub(crate) async fn read(
     if query.view == View::Incidents
         && let (Some(detail), Some(target)) = (query.incident_detail, &query.incident)
     {
-        let (detail, can_clear) = match detail {
-            IncidentDetail::Recent => (incident_recent(workspace, &lease, target).await, false),
+        let (detail, guidance_clear) = match detail {
+            IncidentDetail::Recent => (incident_recent(workspace, &lease, target).await, None),
             IncidentDetail::Guidance => {
                 incident_guidance(workspace, &lease, selected, target).await
             }
@@ -670,7 +685,7 @@ pub(crate) async fn read(
             revision,
             value: Report {
                 incident_details: vec![row(target.label(), Vec::new()), detail],
-                guidance_clear: can_clear.then(|| target.clone()),
+                guidance_clear,
                 ..Report::default()
             },
         });
@@ -729,11 +744,11 @@ pub(crate) async fn read(
             })
             .or_else(|| report.rows.first().and_then(|row| row.incident.as_ref()));
         if let Some(target) = target {
-            let (recent, (guidance, can_clear)) = tokio::join!(
+            let (recent, (guidance, guidance_clear)) = tokio::join!(
                 incident_recent(workspace, &lease, target),
                 incident_guidance(workspace, &lease, selected, target),
             );
-            report.guidance_clear = can_clear.then(|| target.clone());
+            report.guidance_clear = guidance_clear;
             report.incident_details = vec![row(target.label(), Vec::new()), guidance, recent];
         }
     }
@@ -782,7 +797,7 @@ async fn incident_guidance(
     lease: &Lease,
     selected: Option<&str>,
     target: &IncidentTarget,
-) -> (Row, bool) {
+) -> (Row, Option<GuidanceClear>) {
     let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
     let Ok((directory, workspace_id)) = workspace.source_at(lease, &source).await else {
         return (
@@ -790,7 +805,7 @@ async fn incident_guidance(
                 "Guidance",
                 vec!["Model guidance requires an active Location.".into()],
             ),
-            false,
+            None,
         );
     };
     let (scope, location) = location_request(&directory, workspace_id.as_deref());
@@ -805,7 +820,7 @@ async fn incident_guidance(
                 "Guidance",
                 vec!["Guidance could not be loaded. Refresh to retry.".into()],
             ),
-            false,
+            None,
         );
     };
     let guidance = &result["data"];
@@ -815,7 +830,7 @@ async fn incident_guidance(
                 "Guidance",
                 vec!["Guidance could not be loaded. Refresh to retry.".into()],
             ),
-            false,
+            None,
         );
     };
     let value = text(guidance, "text");
@@ -826,37 +841,39 @@ async fn incident_guidance(
     if let Some(at) = guidance["clearedAt"].as_u64() {
         lines.push(format!("Cleared {}", utc_timestamp(at)));
     }
-    if workspace_id.is_some() && value.is_some() {
-        lines.push("Clearing guidance for this workspace is unavailable.".into());
-    }
-    (
-        row("Guidance", lines),
-        value.is_some() && workspace_id.is_none(),
-    )
+    let clear = value.map(|_| GuidanceClear {
+        target: target.clone(),
+        directory,
+        workspace: workspace_id,
+    });
+    (row("Guidance", lines), clear)
 }
 
 pub(crate) async fn clear_guidance(
     workspace: &Workspace,
     revision: u64,
     selected: Option<&str>,
-    target: &IncidentTarget,
+    clear: &GuidanceClear,
 ) -> Result<(), WorkspaceError> {
     let lease = workspace.lease(Some(revision), true)?;
     let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
     let (directory, workspace_id) = workspace.source_at(&lease, &source).await?;
-    if workspace_id.is_some() {
+    if directory != clear.directory || workspace_id != clear.workspace {
         return Err(WorkspaceError::NotSent(
-            "Model guidance needs an unambiguous Location.",
+            "The incident guidance Location changed. Read guidance again before clearing.",
         ));
     }
-    workspace
-        .mutate(
-            &lease,
-            "incident.guidance.clear",
-            location_scope(&directory),
-            json!({"query":{"provider":target.provider,"model":target.model}}),
-        )
+    let (scope, location) = location_request(&directory, workspace_id.as_deref());
+    let mut input = incident_detail_query(&clear.target, IncidentDetail::Guidance);
+    input["query"]["location"] = location["location"].clone();
+    let result = workspace
+        .mutate(&lease, "incident.guidance.clear", scope, input)
         .await?;
+    if result["data"]["clearedAt"].as_u64().is_none() {
+        return Err(WorkspaceError::NotConfirmed(
+            "Incident guidance clear was not confirmed.",
+        ));
+    }
     Ok(())
 }
 

@@ -99,7 +99,7 @@ pub struct State {
     pub workspace: Read<AtRevision<Vec<DisplayRow>>>,
     pub usage_query: crate::usage::Query,
     pub usage_error: Option<String>,
-    pub usage_clear_confirm: Option<crate::usage::IncidentTarget>,
+    pub usage_clear_confirm: Option<crate::usage::GuidanceClear>,
     pub usage_clear_pending: bool,
     pub usage: Read<AtRevision<crate::usage::Report>>,
     pub models: Read<AtRevision<ModelCatalog>>,
