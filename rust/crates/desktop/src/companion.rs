@@ -13,6 +13,11 @@ pub struct Owner {
 }
 
 impl Owner {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn can_retry_context_report(&self, state: &State) -> bool {
+        Self::current(state).as_ref() == Some(self) && matches!(state.chat.context, Read::Failed(_))
+    }
+
     pub(crate) fn current(state: &State) -> Option<Self> {
         if state.page != Page::Chat {
             return None;
@@ -242,6 +247,63 @@ pub(crate) fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn context_report_retry_requires_the_failed_current_session() {
+        use crate::ui;
+
+        let mut state = State {
+            page: Page::Chat,
+            connection: ui::Connection {
+                generation: 4,
+                phase: ui::ConnectionPhase::Ready {
+                    revision: 7,
+                    version: "test".into(),
+                    pid: 1,
+                },
+                ..Default::default()
+            },
+            chat: ui::Chat {
+                session: Some(ui::SessionRow {
+                    id: "session".into(),
+                    title: "Session".into(),
+                    directory: None,
+                    parent_id: None,
+                    activity: 0,
+                    archived: false,
+                    pinned: false,
+                    ordinary: true,
+                    status_known: true,
+                    running: false,
+                    waiting: false,
+                }),
+                context: Read::Failed("Context could not be read".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let owner = Owner::current(&state).expect("connected Session");
+        assert!(owner.can_retry_context_report(&state));
+        let previous = Owner {
+            session: "previous".into(),
+            ..owner.clone()
+        };
+        assert!(!previous.can_retry_context_report(&state));
+        state.connection.generation += 1;
+        assert!(!owner.can_retry_context_report(&state));
+        let owner = Owner::current(&state).expect("reconnected Session");
+        for report in [
+            Read::Loading,
+            Read::Ready(ui::AtRevision {
+                revision: owner.revision,
+                value: None,
+            }),
+            Read::Unavailable,
+        ] {
+            state.chat.context = report;
+            assert!(!owner.can_retry_context_report(&state));
+        }
+    }
 
     #[test]
     fn toggles_persist_the_launch_choice_and_the_ring_targets_context() {

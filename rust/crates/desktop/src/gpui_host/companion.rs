@@ -12,6 +12,7 @@ pub(super) enum Action {
     Show(Tab),
     Tab(Tab),
     Refresh,
+    RetryContextReport(Owner),
     Read(Query),
     Shell(Option<String>),
     File(Option<String>),
@@ -239,6 +240,17 @@ impl Desktop {
             Action::Refresh => {
                 self.read_companion_tab(true);
                 if self.companion.owner.is_some() {
+                    self.dispatch(Intent::Refresh);
+                }
+                None
+            }
+            Action::RetryContextReport(owner) => {
+                if was_open
+                    && previous == Tab::Context
+                    && self.opening_session.is_none()
+                    && self.companion.owner.as_ref() == Some(&owner)
+                    && owner.can_retry_context_report(&self.state)
+                {
                     self.dispatch(Intent::Refresh);
                 }
                 None
@@ -854,7 +866,7 @@ impl Desktop {
                 "refresh-context",
                 "Refresh insights",
                 None,
-                Action::Refresh,
+                Action::Read(Query::Context),
             ));
         body = match &self.state.chat.context {
             Read::Ready(report) if Some(report.revision) == self.state.connection.revision() => {
@@ -892,7 +904,21 @@ impl Desktop {
                     None => body.child("No response has reported context usage."),
                 }
             }
-            Read::Failed(error) => body.child(status(error, true)),
+            Read::Failed(error) => {
+                let mut failure = body.child(status(error, true));
+                if let Some(owner) = &self.companion.owner
+                    && self.opening_session.is_none()
+                    && owner.can_retry_context_report(&self.state)
+                {
+                    failure = failure.child(self.companion_button(
+                        "retry-context-report",
+                        "Refresh context",
+                        None,
+                        Action::RetryContextReport(owner.clone()),
+                    ));
+                }
+                failure
+            }
             _ => body.child(status("Reading context usage…", false)),
         };
         match data.map(|data| &data.context) {
