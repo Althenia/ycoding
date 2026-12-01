@@ -19,12 +19,22 @@ const EVIDENCE_SCHEME: &str = "harness://evidence/";
 
 pub struct MemoryExperiences {
     service: Arc<memory::Service>,
+    previous_service: Option<Arc<memory::Service>>,
     scope: Scope,
 }
 
 impl MemoryExperiences {
     pub fn new(service: Arc<memory::Service>, scope: Scope) -> Self {
-        Self { service, scope }
+        Self {
+            service,
+            previous_service: None,
+            scope,
+        }
+    }
+
+    pub fn with_previous_service(mut self, service: Arc<memory::Service>) -> Self {
+        self.previous_service = Some(service);
+        self
     }
 
     async fn store(&self, experience: Experience) -> Result<(), Error> {
@@ -47,7 +57,12 @@ impl MemoryExperiences {
             })
     }
 
-    fn find(&self, task: &Task, limit: usize) -> Result<Vec<Experience>, Error> {
+    fn find(
+        &self,
+        service: &memory::Service,
+        task: &Task,
+        limit: usize,
+    ) -> Result<Vec<Experience>, Error> {
         let query = task
             .text
             .trim()
@@ -57,7 +72,7 @@ impl MemoryExperiences {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let found = match self.service.search(
+        let found = match service.search(
             self.scope,
             Search {
                 query: &query,
@@ -77,7 +92,7 @@ impl MemoryExperiences {
             let Some(id) = hit.summary.id.strip_prefix(PREFIX) else {
                 continue;
             };
-            let Ok(read) = self.service.read(self.scope, &hit.summary.id) else {
+            let Ok(read) = service.read(self.scope, &hit.summary.id) else {
                 continue;
             };
             if let Some(experience) = from_memory(id, &read.content)
@@ -97,7 +112,23 @@ impl Experiences for MemoryExperiences {
 
     fn recall(&self, task: &Task, limit: usize) -> Pending<'_, Vec<Experience>> {
         let task = task.clone();
-        Box::pin(async move { self.find(&task, limit) })
+        Box::pin(async move {
+            let limit = limit.min(50);
+            let mut current = self.find(&self.service, &task, limit)?;
+            if current.len() < limit
+                && let Some(previous) = &self.previous_service
+            {
+                for entry in self.find(previous, &task, limit).unwrap_or_default() {
+                    if !current.iter().any(|existing| existing.id == entry.id) {
+                        current.push(entry);
+                        if current.len() == limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(current)
+        })
     }
 }
 

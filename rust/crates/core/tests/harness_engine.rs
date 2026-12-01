@@ -1225,6 +1225,30 @@ fn memory() -> Memory {
 }
 
 #[tokio::test]
+async fn experiences_write_to_the_current_store_and_recall_previous_evidence() {
+    let current = memory();
+    let previous = memory();
+    let old = MemoryExperiences::new(previous.service.clone(), Scope::Repository);
+    let notes = MemoryExperiences::new(current.service.clone(), Scope::Repository)
+        .with_previous_service(previous.service.clone());
+    let entry = lesson();
+    old.record(entry.clone()).await.unwrap();
+    let asking = Task {
+        text: "linker fails with undefined symbols".into(),
+        ..task()
+    };
+    assert_eq!(notes.recall(&asking, 5).await.unwrap(), [entry.clone()]);
+
+    let updated = Experience {
+        lesson: "Check the linker order before retrying.".into(),
+        ..entry.clone()
+    };
+    notes.record(updated.clone()).await.unwrap();
+    assert_eq!(notes.recall(&asking, 5).await.unwrap(), [updated]);
+    assert_eq!(old.recall(&asking, 5).await.unwrap(), [entry]);
+}
+
+#[tokio::test]
 async fn experiences_round_trip_through_the_okf_memory_store() {
     let memory = memory();
     let notes = MemoryExperiences::new(memory.service.clone(), Scope::Repository);

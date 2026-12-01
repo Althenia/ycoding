@@ -1549,31 +1549,30 @@ impl Factory {
         let semantic = ycoding_core::resources::recall::semantic::Semantic::new(
             ycoding_core::resources::recall::semantic::Config::new(roots.data.join("models"), None),
         );
-        let memory = Arc::new(
-            memory::Service::new(memory::Options {
-                directory: directory.clone(),
-                home: roots.home.clone(),
-                data: roots.data.clone(),
-                repository: repository
-                    .as_ref()
-                    .map(|repository| {
-                        Ok(memory::Repository {
-                            directory: repository.worktree.clone(),
-                            common_directory: repository.common_directory.clone(),
-                            worktrees: ycoding_core::platform::worktree::list(
-                                &self.git, repository,
-                            )
+        let memory_options = memory::Options {
+            directory: directory.clone(),
+            home: roots.home.clone(),
+            data: roots.data.clone(),
+            repository: repository
+                .as_ref()
+                .map(|repository| {
+                    Ok(memory::Repository {
+                        directory: repository.worktree.clone(),
+                        common_directory: repository.common_directory.clone(),
+                        worktrees: ycoding_core::platform::worktree::list(&self.git, repository)
                             .map_err(|_| unavailable("repository worktrees"))?
                             .into_iter()
                             .map(|worktree| worktree.directory)
                             .collect(),
-                        })
                     })
-                    .transpose()?,
-                limits: memory::Limits::from_configuration(&prepared.disk),
-            })
-            .map_err(|_| unavailable("workspace memory"))?
-            .with_semantic(semantic.clone()),
+                })
+                .transpose()?,
+            limits: memory::Limits::from_configuration(&prepared.disk),
+        };
+        let memory = Arc::new(
+            memory::Service::new(memory_options.clone())
+                .map_err(|_| unavailable("workspace memory"))?
+                .with_semantic(semantic.clone()),
         );
         let mcp_owner = match previous {
             Some(previous) => previous.mcp_owner.clone(),
@@ -2251,6 +2250,21 @@ impl Factory {
                     feed: self.events.clone(),
                     location: reference.clone(),
                 };
+                let experience_path = roots.state.join("harness/experience");
+                let experience_limits = memory::Limits {
+                    path: Some(experience_path
+                        .to_str()
+                        .ok_or_else(|| unavailable("harness experience path"))?
+                        .to_owned()),
+                    ..memory_options.limits.clone()
+                };
+                let experience_memory = Arc::new(
+                    memory::Service::new(memory::Options {
+                        limits: experience_limits,
+                        ..memory_options
+                    })
+                    .map_err(|_| unavailable("harness experience store"))?,
+                );
                 let engine = Arc::new(ycoding_core::harness::Engine::new(
                     harness.settings,
                     ycoding_core::harness::Parts {
@@ -2262,10 +2276,13 @@ impl Factory {
                             self.globals.clock.clone(),
                         )),
                         versions: Arc::new(versions),
-                        experiences: Arc::new(ycoding_core::harness::MemoryExperiences::new(
-                            memory.clone(),
-                            ycoding_core::resources::memory::Scope::Repository,
-                        )),
+                        experiences: Arc::new(
+                            ycoding_core::harness::MemoryExperiences::new(
+                                experience_memory,
+                                memory::Scope::Repository,
+                            )
+                            .with_previous_service(memory.clone()),
+                        ),
                         events: Arc::new(ycoding_core::session::harness_events::Emitter::spawn(
                             store,
                             self.globals.clock.clone(),
