@@ -39,11 +39,19 @@ pub(super) struct Page {
     pub(super) state: State,
     pub(super) submit: Rc<dyn Fn(Intent)>,
     pub(super) palette: crate::presentation::ShellPalette,
+    pub(super) width: gpui::Pixels,
 }
 
 impl RenderOnce for Page {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        render(&self.state, self.submit, self.palette, window, cx)
+        render(
+            &self.state,
+            self.submit,
+            self.palette,
+            self.width,
+            window,
+            cx,
+        )
     }
 }
 
@@ -192,10 +200,97 @@ fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPale
     body
 }
 
+fn quota_cards(
+    rows: &[crate::usage::Row],
+    width: gpui::Pixels,
+    colors: crate::presentation::ShellPalette,
+) -> Option<Div> {
+    let cards: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.quota.as_ref().map(|quota| (row, quota)))
+        .collect();
+    if cards.is_empty() {
+        return None;
+    }
+    let columns =
+        (((f32::from(width) + 12.) / (384. + 12.)).floor() as usize).clamp(1, cards.len());
+    let grid = div()
+        .grid()
+        .grid_cols(columns as u16)
+        .gap(px(12.))
+        .children(cards.into_iter().enumerate().map(|(index, (row, quota))| {
+            let account = quota.account.as_deref();
+            let accessible_label = account.map_or_else(
+                || safe_text(&row.label),
+                |account| format!("{} · {}", safe_text(&row.label), safe_text(account)),
+            );
+            div()
+                .id(format!("usage-quota-card-{index}"))
+                .debug_selector(|| format!("usage-quota-card-{index}"))
+                .role(Role::Group)
+                .aria_label(accessible_label)
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .border_1()
+                .border_color(rgb(colors.subtle))
+                .rounded_md()
+                .bg(rgb(colors.raised))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(safe_text(&row.label)),
+                )
+                .when_some(account, |card, account| {
+                    card.child(
+                        div()
+                            .text_color(rgb(colors.secondary_ink))
+                            .child(safe_text(account)),
+                    )
+                })
+                .when_some(quota.status.as_deref(), |card, status| {
+                    let graphic = match status {
+                        "available" => Some(colors.green_graphic),
+                        "stale" => Some(colors.amber_graphic),
+                        "unauthorized" | "error" => Some(colors.coral_graphic),
+                        _ => None,
+                    };
+                    card.child(
+                        div()
+                            .role(Role::Status)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when_some(graphic, |label, graphic| {
+                                label.child(div().size(px(6.)).rounded_full().bg(rgb(graphic)))
+                            })
+                            .child(format!("Status · {}", safe_text(status))),
+                    )
+                })
+                .when(!quota.windows.is_empty(), |card| {
+                    card.child(quota_windows(&quota.windows, colors))
+                })
+                .when(!row.lines.is_empty(), |card| {
+                    card.child(safe_text(&row.lines.join(" · ")))
+                })
+        }));
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child("Provider quota windows")
+            .child(grid),
+    )
+}
+
 fn render(
     state: &State,
     submit: Rc<dyn Fn(Intent)>,
     colors: crate::presentation::ShellPalette,
+    width: gpui::Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -342,6 +437,13 @@ fn render(
         .overflow_y_scroll()
         .gap_2();
     if let Some(report) = report {
+        if matches!(query.view, View::Prompts | View::Tasks) {
+            body = body.child(
+                div()
+                    .text_color(rgb(colors.secondary_ink))
+                    .child("Based on retained request records."),
+            );
+        }
         if !report.activity.is_empty() {
             body = body.child(activity_grid(&report.activity, window));
         }
@@ -423,47 +525,49 @@ fn render(
                 ));
             }
         }
-        body = body.children(report.rows.iter().enumerate().map(|(index, row)| {
-            let heading = if let Some(target) = &row.incident {
-                let selected = query
-                    .incident
-                    .as_ref()
-                    .map_or(index == 0, |selected| selected == target);
-                button(
-                    &format!("incident-{index}"),
-                    &safe_text(&row.label),
-                    Some(selected),
-                    Control::SelectIncident(target.clone()),
-                    &submit,
-                )
-                .into_any_element()
-            } else {
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(safe_text(&row.label))
-                    .into_any_element()
-            };
-            div()
-                .id(format!("usage-row-{index}"))
-                .role(Role::Group)
-                .aria_label(safe_text(&row.label))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .py_1()
-                .child(heading)
-                .when(!row.lines.is_empty(), |element| {
-                    element.child(safe_text(&row.lines.join(" · ")))
-                })
-                .when(!row.quota_windows.is_empty(), |element| {
-                    element
-                        .p_2()
-                        .border_1()
-                        .border_color(rgb(colors.subtle))
-                        .rounded_sm()
-                        .child(quota_windows(&row.quota_windows, colors))
-                })
-        }));
+        if let Some(cards) = quota_cards(&report.rows, width, colors) {
+            body = body.child(cards);
+        }
+        body = body.children(
+            report
+                .rows
+                .iter()
+                .filter(|row| row.quota.is_none())
+                .enumerate()
+                .map(|(index, row)| {
+                    let heading = if let Some(target) = &row.incident {
+                        let selected = query
+                            .incident
+                            .as_ref()
+                            .map_or(index == 0, |selected| selected == target);
+                        button(
+                            &format!("incident-{index}"),
+                            &safe_text(&row.label),
+                            Some(selected),
+                            Control::SelectIncident(target.clone()),
+                            &submit,
+                        )
+                        .into_any_element()
+                    } else {
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(safe_text(&row.label))
+                            .into_any_element()
+                    };
+                    div()
+                        .id(format!("usage-row-{index}"))
+                        .role(Role::Group)
+                        .aria_label(safe_text(&row.label))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_1()
+                        .child(heading)
+                        .when(!row.lines.is_empty(), |element| {
+                            element.child(safe_text(&row.lines.join(" · ")))
+                        })
+                }),
+        );
     } else {
         let label = match &state.usage {
             Read::Loading => "Loading usage…".into(),
@@ -500,6 +604,53 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn quota_cards_stack_on_narrow_tracks_and_share_columns_on_wide_tracks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Cards;
+        impl Render for Cards {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let width = window.viewport_size().width;
+                let rows = ["First", "Second"].map(|provider| crate::usage::Row {
+                    label: provider.into(),
+                    lines: vec![],
+                    incident: None,
+                    quota: Some(crate::usage::QuotaProvider {
+                        account: Some("Team".into()),
+                        status: Some("available".into()),
+                        windows: vec![],
+                    }),
+                });
+                div().w(width).child(
+                    quota_cards(
+                        &rows,
+                        width,
+                        crate::presentation::shell_palette("light", false),
+                    )
+                    .unwrap(),
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Cards);
+        cx.simulate_resize(gpui::size(px(600.), px(600.)));
+        let first = cx.debug_bounds("usage-quota-card-0").unwrap();
+        let second = cx.debug_bounds("usage-quota-card-1").unwrap();
+        assert_eq!(first.left(), second.left());
+        assert!(second.top() >= first.bottom());
+
+        cx.simulate_resize(gpui::size(px(900.), px(600.)));
+        let first = cx.debug_bounds("usage-quota-card-0").unwrap();
+        let second = cx.debug_bounds("usage-quota-card-1").unwrap();
+        assert_eq!(first.top(), second.top());
+        assert_eq!(first.size.width, second.size.width);
+        assert!(second.left() >= first.right());
+    }
 
     #[gpui::test]
     fn quota_track_uses_reported_fraction_and_omits_unreported_fill(cx: &mut gpui::TestAppContext) {

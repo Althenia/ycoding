@@ -7,6 +7,7 @@ pub mod client;
 pub mod commands;
 pub mod companion;
 pub mod connection;
+pub mod editor_context;
 pub mod folders;
 #[cfg(target_os = "macos")]
 pub mod gpui_host;

@@ -125,6 +125,7 @@ pub struct State {
     pub attachment: Option<AttachmentExport>,
     pub session_tool: Option<crate::session_tools::Progress>,
     pub inspector: Option<(u64, crate::inspector::Content)>,
+    pub editor_context: Option<crate::editor_context::Report>,
     pub interaction: Option<crate::interaction::View>,
     pub companion: Option<crate::companion::Snapshot>,
     pub attention_events: Vec<serde_json::Value>,
@@ -963,6 +964,7 @@ pub struct Draft {
     pub picks: Vec<crate::slash::MentionPick>,
     pub images: std::sync::Arc<[DraftImage]>,
     pub restored: Option<std::sync::Arc<crate::session_tools::UndoDraft>>,
+    pub editor: Option<crate::editor_context::Key>,
     pub revert: Option<String>,
 }
 
@@ -983,6 +985,8 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    WatchEditor(Option<crate::editor_context::Owner>),
+    ToggleEditor(crate::editor_context::Owner),
     ReadCompanion(crate::companion::Request),
     CloseCompanion(crate::companion::Owner),
     Interaction(crate::interaction::Owner, crate::interaction::Command),

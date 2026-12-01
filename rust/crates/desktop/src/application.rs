@@ -176,6 +176,8 @@ struct View {
     managing: bool,
     session_tool: Option<ActiveTool>,
     inspector: Option<ActiveInspector>,
+    editor_watch: Option<AbortHandle>,
+    editor_generation: u64,
     interaction: Option<interaction::Flow>,
     interaction_sequence: u64,
     companion_reads: [Option<(u64, AbortHandle)>; 5],
@@ -353,6 +355,7 @@ enum Job {
         revision: u64,
         outcome: Result<(), WorkspaceError>,
     },
+    EditorWatch,
     Connection,
 }
 
@@ -466,6 +469,47 @@ async fn run(
                             && active.commands.try_send((epoch, command)).is_err()
                         {
                             update(&snapshot, |state| state.notice = Some("Terminal input was not accepted. Check the inspector before typing again.".into()));
+                        }
+                    }
+                    Intent::WatchEditor(owner) => {
+                        let owner = owner.filter(|owner| owner.matches(&lock(&snapshot))
+                            && workspace.revision() == Some(owner.revision));
+                        if lock(&snapshot).editor_context.as_ref().map(|report| &report.owner) == owner.as_ref() { continue; }
+                        if let Some(previous) = view.editor_watch.take() { previous.abort(); }
+                        view.editor_generation = view.editor_generation.wrapping_add(1);
+                        let generation = view.editor_generation;
+                        update(&snapshot, |state| state.editor_context = owner.clone().map(|owner| crate::editor_context::Report::new(owner, generation)));
+                        if let Some(owner) = owner {
+                            let state = snapshot.clone();
+                            let backend = workspace.clone();
+                            let job = jobs.spawn(async move {
+                                let publish_selection = |content| {
+                                    if let crate::inspector::Content::Editor { status, selection } = content {
+                                        publish(&backend, &state, owner.revision, |state| {
+                                            if owner.matches(state)
+                                                && let Some(report) = &mut state.editor_context
+                                                && report.generation == generation
+                                            {
+                                                report.update(status, selection);
+                                            }
+                                        });
+                                    }
+                                };
+                                if crate::inspector::editor(&owner.directory, &publish_selection).await.is_err() {
+                                    publish_selection(crate::inspector::Content::Editor { status: "IDE context could not be read. The draft remains available.", selection: None });
+                                }
+                                Job::EditorWatch
+                            });
+                            view.editor_watch = Some(job);
+                        }
+                    }
+                    Intent::ToggleEditor(owner) => {
+                        if view.pending_draft.is_none() {
+                            update(&snapshot, |state| {
+                                if owner.matches(state) && let Some(report) = &mut state.editor_context
+                                    && report.owner == owner
+                                { report.toggle(); }
+                            });
                         }
                     }
                     Intent::SessionTool(request) => {
@@ -1075,15 +1119,21 @@ async fn run(
                         });
                     }
                     Intent::Send(draft) => {
+                        let first = view.pending_draft.is_none();
                         let allowed = if let Some(held) = &view.pending_draft {
                             let settled = matches!(&lock(&snapshot).send, Some(result) if result.attempt == held.attempt && matches!(result.outcome,ui::SendOutcome::Unconfirmed(_)));
-                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text && draft.picks == held.picks && draft.images == held.images && draft.revert == held.revert && draft.restored == held.restored
+                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text && draft.picks == held.picks && draft.images == held.images && draft.revert == held.revert && draft.restored == held.restored && draft.editor == held.editor
                         } else { draft.attempt == 1 };
                         let correct_target = match &draft.target {
                             ui::DraftTarget::Existing => view.selected.as_deref() == Some(draft.ids.session_id.as_str()),
                             ui::DraftTarget::New { .. } => view.selected.is_none(),
                         };
                         if !allowed { continue; }
+                        if first {
+                            let state = lock(&snapshot);
+                            view.draft_progress.editor = state.editor_context.as_ref().filter(|report| report.owner.matches(&state))
+                                .and_then(|report| report.capture(&draft));
+                        }
                         if view.session_tool.as_ref().is_some_and(|tool| tool.request.action.durable()) {
                             view.pending_draft = Some(draft.clone());
                             set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed("Not sent: a Session action is still settling.".into()));
@@ -1095,6 +1145,10 @@ async fn run(
                             continue;
                         }
                         let mut progress = Box::new(std::mem::take(&mut view.draft_progress));
+                        if draft.editor.is_some() && progress.editor.is_none() {
+                            set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed("Not sent: the displayed IDE selection changed. Clear the retained attempt and review the selection before sending.".into()));
+                            continue;
+                        }
                         progress.desktop = Some(workspace::DesktopDraft { revert: draft.revert.clone(), restored: draft.restored.clone(), images: draft.images.clone() });
                         set_send(&snapshot,&draft,ui::SendOutcome::Pending);
                         let workspace = workspace.clone();
@@ -1113,6 +1167,8 @@ async fn run(
                 let Some(notice) = notice else { break; };
                 match notice {
                     Notice::State(state) => {
+                        if let Some(job) = view.editor_watch.take() { job.abort(); }
+                        update(&snapshot, |state| state.editor_context = None);
                         if let Some(active) = view.inspector.take() { active.request.cancel.cancel(); }
                         if let Some(tool) = view.session_tool.take() {
                             tool.job.abort();
@@ -1447,6 +1503,11 @@ async fn run(
                         }
                     }
                     Some(Ok(Job::Send { draft,progress,outcome })) if view.pending_draft.as_ref() == Some(&draft) => {
+                        if let Some(editor) = &progress.editor {
+                            update(&snapshot, |state| {
+                                if let Some(report) = &mut state.editor_context { report.confirm(editor); }
+                            });
+                        }
                         match outcome {
                             Ok(admission) if workspace.revision() == Some(admission.revision) => {
                                 set_send(&snapshot,&draft,ui::SendOutcome::Confirmed);
@@ -1476,6 +1537,16 @@ async fn run(
         {
             active.request.cancel.cancel();
             update(&snapshot, |state| state.inspector = None);
+        }
+        if lock(&snapshot)
+            .editor_context
+            .as_ref()
+            .is_some_and(|report| workspace.revision() != Some(report.owner.revision))
+        {
+            if let Some(job) = view.editor_watch.take() {
+                job.abort();
+            }
+            update(&snapshot, |state| state.editor_context = None);
         }
         sync_interaction(&workspace, &snapshot, &mut view, &mut jobs);
         let lost_companion = {
@@ -5107,6 +5178,117 @@ mod workspace_page_tests {
                 workspace_support::json_domain(json!({"payload":{"enabled":false}}))
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn editor_context_admission_precedes_send_and_does_not_retry_an_unknown_write() {
+        use workspace_support::{get, operation, request_data, success};
+        const SESSION: &str = "ses_fixture";
+        const MESSAGE: &str = "msg_11111111-1111-4111-8111-111111111111";
+        for unknown in [false, true] {
+            let owner = crate::editor_context::Owner {
+                revision: 2,
+                session: Some(SESSION.into()),
+                directory: "/synthetic".into(),
+                workspace: None,
+            };
+            let mut report = crate::editor_context::Report::new(owner, 1);
+            report.update("IDE connected", Some(json!({"filePath":"/synthetic/a.rs","ranges":[
+                {"text":"sample text","selection":{"start":{"line":1,"character":1},"end":{"line":1,"character":5}}}
+            ]})));
+            let mut shown = ui::Draft {
+                revision: 2,
+                attempt: 1,
+                ids: ui::DraftIds {
+                    session_id: SESSION.into(),
+                    message_id: MESSAGE.into(),
+                },
+                target: ui::DraftTarget::Existing,
+                text: "First prompt".into(),
+                picks: Vec::new(),
+                images: Default::default(),
+                restored: None,
+                revert: None,
+                editor: None,
+            };
+            shown.editor = report.key(&shown);
+            let admission = report.capture(&shown).unwrap();
+            let editor_id = admission.id.clone();
+            let client = workspace_support::Script::new(move |request| {
+                let editor_id = editor_id.clone();
+                Box::pin(async move {
+                    let name = operation(&request).diagnostic_name.as_str();
+                    let input = request_data(&request);
+                    let output = match name {
+                        "session.get" => {
+                            json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}})
+                        }
+                        "session.synthetic" => {
+                            let payload = get(&input, "payload");
+                            assert_eq!(
+                                get(payload, "resume"),
+                                &workspace_support::json_domain(json!(false))
+                            );
+                            assert_eq!(
+                                get(payload, "id"),
+                                &workspace_support::json_domain(json!(editor_id))
+                            );
+                            if unknown {
+                                return Err(crate::client::ClientError::Unavailable);
+                            }
+                            json!({"data":{"id":editor_id,"sessionID":SESSION,"admittedSeq":1,"timeCreated":1,
+                                "type":"synthetic","delivery":"steer","data":{"text":"sample text"}}})
+                        }
+                        "session.prompt" => {
+                            assert!(!unknown, "draft was sent before editor admission");
+                            json!({"data":{"id":MESSAGE,"sessionID":SESSION,"admittedSeq":2,"timeCreated":1,
+                                "type":"user","delivery":"steer","data":{"text":"First prompt"}}})
+                        }
+                        _ => panic!("unexpected operation {name}"),
+                    };
+                    Ok(success(request, output))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(2, client.clone()).unwrap();
+            let draft = Draft {
+                revision: 2,
+                session_id: SESSION.into(),
+                message_id: MESSAGE.into(),
+                target: DraftTarget::Existing,
+                text: "First prompt".into(),
+                picks: Vec::new(),
+            };
+            let mut progress = workspace::DraftProgress::default();
+            progress.editor = Some(admission);
+            let result = workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await;
+            assert_eq!(result.is_ok(), !unknown);
+            if unknown {
+                assert!(
+                    workspace
+                        .send_staged(&draft, None, None, &mut progress)
+                        .await
+                        .is_err()
+                );
+            }
+            let calls = client.calls();
+            let names = calls
+                .iter()
+                .map(|request| operation(request).diagnostic_name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                if unknown {
+                    vec!["session.get", "session.synthetic"]
+                } else {
+                    vec!["session.get", "session.synthetic", "session.prompt"]
+                }
+            );
+        }
     }
 
     #[tokio::test]

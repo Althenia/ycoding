@@ -1,13 +1,17 @@
 use super::*;
 use crate::{
     gpui_input::SecureInput,
-    management::{property, rows, service_allows, text},
+    management::{
+        CUSTOM_PROVIDER_LABEL, property, provider_matches, provider_registry, rows, service_allows,
+        text,
+    },
     ui::{AttemptAction, CredentialAction, DisplayValue, McpAction, McpSetup, ServiceChange},
 };
 
 #[derive(Clone)]
 pub(super) enum Form {
     Provider(String),
+    CustomProviders,
     SelectInput(String, String),
     ConnectKey(String),
     Authorize {
@@ -30,6 +34,7 @@ pub(super) enum Form {
 #[derive(Default)]
 pub(super) struct Editor {
     provider: Option<String>,
+    custom_providers: bool,
     choices: std::collections::BTreeMap<String, String>,
     secure: Option<(String, SecureInput)>,
     remote_mcp: bool,
@@ -104,7 +109,19 @@ impl Desktop {
                 });
                 self.services.choices.clear();
                 self.services.secure = None;
+                self.services.custom_providers =
+                    !matches!(id.as_str(), "openai" | "anthropic" | "openrouter");
                 self.services.provider = Some(id);
+                return;
+            }
+            Form::CustomProviders => {
+                self.inputs.retain(|key, _| {
+                    !key.starts_with("service-") || key == "service-provider-search"
+                });
+                self.services.choices.clear();
+                self.services.secure = None;
+                self.services.provider = None;
+                self.services.custom_providers = true;
                 return;
             }
             Form::SelectInput(key, value) => {
@@ -163,6 +180,7 @@ impl Desktop {
                 };
                 let key = field.take();
                 if key.trim().is_empty() {
+                    field.focus(window, cx);
                     self.notice = Some("Enter an API key.".into());
                     return;
                 }
@@ -236,11 +254,13 @@ impl Desktop {
                 ServiceChange::Credential { id, action, label }
             }
             Form::WellKnown => {
-                let Some(url) = optional(self.field_text("service-well-known")) else {
-                    self.notice = Some("Enter the HTTPS integration URL.".into());
+                let url = self.field_text("service-well-known");
+                let Ok(url) = crate::folders::https_url(url.trim()) else {
+                    self.focus_field("service-well-known", window, cx);
+                    self.notice = Some("Use an HTTPS integration URL without credentials.".into());
                     return;
                 };
-                ServiceChange::WellKnown(url)
+                ServiceChange::WellKnown(url.to_string())
             }
             Form::Mcp(name, action) => ServiceChange::Mcp { name, action },
             Form::AddMcp => {
@@ -321,14 +341,22 @@ impl Desktop {
             ServiceChange::Mcp { .. } => "Change the selected MCP server connection?",
             ServiceChange::McpAdd { .. } => "Add this MCP server configuration?",
         };
+        let retained_focus = match &change {
+            ServiceChange::Key { .. } => Some("service-profile"),
+            ServiceChange::WellKnown(_) => Some("service-well-known"),
+            _ => None,
+        };
         self.prompt(
             "Confirm service action",
             message,
             &["Cancel", "Confirm"],
             window,
             cx,
-            move |root, _, _| {
+            move |root, window, cx| {
                 if root.service_change_current(revision, &source, &change) {
+                    if let Some(field) = retained_focus {
+                        root.focus_field(field, window, cx);
+                    }
                     root.write(Intent::ChangeService {
                         revision,
                         source,
@@ -401,12 +429,34 @@ impl Desktop {
 
     pub(super) fn provider_forms(
         &mut self,
-        system: &ui::SystemView,
+        system: Option<&ui::SystemView>,
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
-        let mut panel = column().gap_2();
         let enabled = !self.state.system_busy && !self.state.service_review_required;
+        let search = column()
+            .flex_1()
+            .child(title("Search providers"))
+            .child(self.field(
+                "service-provider-search",
+                "Search providers",
+                "",
+                None,
+                window,
+                cx,
+            ));
+        let header = div().flex().items_end().gap_3().child(search).child(
+            self.button(
+                "refresh-providers",
+                "Refresh providers",
+                None,
+                Action::System(management::Tab::Providers),
+            )
+            .flex_none(),
+        );
+        let result = column().child(header);
+        let Some(system) = system else { return result };
+        let mut panel = column().min_w_0();
         if let Some(attempt) = self.state.service_attempt.clone() {
             let active = active_authorization(&attempt);
             panel = panel.child(title("Provider authorization"));
@@ -449,74 +499,87 @@ impl Desktop {
                 ));
             }
             if !active {
-                return panel.child(self.service_button(
+                return result.child(panel.child(self.service_button(
                     "auth-dismiss",
                     "Dismiss authorization",
                     Form::DismissAuthorization(attempt.id),
                     enabled,
-                ));
+                )));
             }
-            return panel
-                .child(self.service_button(
-                    "auth-refresh",
-                    "Refresh authorization",
-                    Form::Attempt(attempt.id.clone(), AttemptAction::Refresh),
-                    enabled,
-                ))
-                .child(self.service_button(
-                    "auth-cancel",
-                    "Cancel authorization",
-                    Form::Attempt(attempt.id, AttemptAction::Cancel),
-                    enabled,
-                ));
+            return result.child(
+                panel
+                    .child(self.service_button(
+                        "auth-refresh",
+                        "Refresh authorization",
+                        Form::Attempt(attempt.id.clone(), AttemptAction::Refresh),
+                        enabled,
+                    ))
+                    .child(self.service_button(
+                        "auth-cancel",
+                        "Cancel authorization",
+                        Form::Attempt(attempt.id, AttemptAction::Cancel),
+                        enabled,
+                    )),
+            );
         }
 
-        panel = panel.child(title("Search providers")).child(self.field(
-            "service-provider-search",
-            "Search providers",
-            "",
-            None,
-            window,
-            cx,
-        ));
-        let query = self
-            .field_text("service-provider-search")
-            .trim()
-            .to_lowercase();
-        let providers = rows(system.sections.get("Providers"))
+        let query = self.field_text("service-provider-search").to_lowercase();
+        let (built_in, custom) = provider_registry(system);
+        let matches_custom_label =
+            provider_matches(CUSTOM_PROVIDER_LABEL, "custom-openai-endpoint", &query);
+        let show_custom = matches_custom_label
+            || custom
+                .iter()
+                .any(|row| provider_matches(row.name, row.id, &query));
+        let mut registry = column()
+            .w(gpui::relative(0.33))
+            .flex_none()
+            .pr_3()
+            .scene_probe("provider-registry");
+        let mut matched = false;
+        for row in built_in
             .iter()
-            .filter(|row| {
-                ["name", "id"].iter().any(|key| {
-                    text(row, key).is_some_and(|value| value.to_lowercase().contains(&query))
-                })
-            })
-            .collect::<Vec<_>>();
-        let selected = providers.iter().copied().find(|row| {
-            self.services
-                .provider
-                .as_deref()
-                .is_some_and(|id| text(row, "id") == Some(id))
-        });
-        let has_matches = !providers.is_empty();
+            .filter(|row| provider_matches(row.name, row.id, &query))
+        {
+            matched = true;
+            registry = registry.child(self.provider_row(row));
+        }
+        if show_custom {
+            registry = registry.child(
+                self.button(
+                    "custom-provider",
+                    CUSTOM_PROVIDER_LABEL,
+                    Some(self.services.custom_providers),
+                    Action::ServiceForm(Form::CustomProviders),
+                )
+                .w_full(),
+            );
+        } else if !matched {
+            registry = registry.child("No providers match this search.");
+        }
+
+        let selected = built_in
+            .iter()
+            .chain(&custom)
+            .find(|row| self.services.provider.as_deref() == Some(row.id));
         if selected.is_none() {
             self.services.secure = None;
         }
-        for row in providers {
-            let Some(id) = text(row, "id") else {
-                continue;
-            };
-            panel = panel.child(self.button(
-                format!("provider-{id}"),
-                view::safe_text(text(row, "name").unwrap_or(id)),
-                Some(selected.is_some_and(|row| text(row, "id") == Some(id))),
-                Action::ServiceForm(Form::Provider(id.into())),
-            ));
+        if self.services.custom_providers {
+            panel = panel.child(title(CUSTOM_PROVIDER_LABEL))
+                .child("Add an endpoint with the terminal’s /connect command or in YCoding configuration on the backend machine. Refresh providers to manage its profiles here.");
+            for row in custom
+                .iter()
+                .filter(|row| matches_custom_label || provider_matches(row.name, row.id, &query))
+            {
+                panel = panel.child(self.provider_row(row));
+            }
         }
-        if let Some(row) = selected
-            && let Some(id) = text(row, "id")
-        {
+        if let Some(entry) = selected {
+            let id = entry.id;
+            let row = entry.value;
             panel = panel
-                .child(title(&view::safe_text(text(row, "name").unwrap_or(id))))
+                .child(title(&view::safe_text(entry.name)))
                 .child("New profile label (optional)")
                 .child(self.field("service-profile", "New profile label", "", None, window, cx));
             for (index, method) in rows(property(row, "methods")).iter().enumerate() {
@@ -658,31 +721,64 @@ impl Desktop {
                     }
                 }
             }
-        } else {
-            panel = panel.child(if has_matches {
-                "Choose a provider to view connection methods."
-            } else if query.is_empty() {
-                "No providers reported."
-            } else {
-                "No providers match."
-            });
+        } else if !self.services.custom_providers {
+            panel = panel.child("Choose a provider to view connection methods.");
         }
-        panel
-            .child(title("Add published integration"))
-            .child(self.field(
-                "service-well-known",
-                "HTTPS integration URL",
-                "",
-                None,
-                window,
-                cx,
-            ))
-            .child(self.service_button(
-                "integration-add",
-                "Add integration",
-                Form::WellKnown,
-                enabled,
-            ))
+        if self.services.custom_providers {
+            panel = panel.child(
+                column()
+                    .gap_2()
+                    .p_3()
+                    .child(title("Add published integration"))
+                    .child(self.field(
+                        "service-well-known",
+                        "HTTPS integration URL",
+                        "",
+                        Some(Action::ServiceForm(Form::WellKnown)),
+                        window,
+                        cx,
+                    ))
+                    .child(self.service_button(
+                        "integration-add",
+                        "Add integration",
+                        Form::WellKnown,
+                        enabled,
+                    )),
+            );
+        }
+        result.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .min_w_0()
+                .scene_probe("provider-discovery")
+                .child(registry)
+                .child(panel.flex_1().scene_probe("provider-detail")),
+        )
+    }
+
+    fn provider_row(&self, row: &management::ProviderEntry<'_>) -> gpui::Stateful<Div> {
+        let body = column()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(view::safe_text(row.name)),
+            )
+            .child(div().text_size(px(12.)).child(view::safe_text(row.id)));
+        let sender = self.sender.clone();
+        let id = row.id.to_owned();
+        gpui_view::action_button_with_body(
+            format!("provider-{id}"),
+            body,
+            view::safe_text(&format!("{} {id}", row.name)),
+            Some(self.services.provider.as_deref() == Some(row.id)),
+            Rc::new(move || {
+                let _ = sender.send(Action::ServiceForm(Form::Provider(id.clone())));
+            }),
+        )
+        .w_full()
+        .min_w_0()
     }
 
     pub(super) fn mcp_forms(

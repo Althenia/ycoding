@@ -42,6 +42,7 @@ fn main() {
         for (field, role) in [
             ("chrome", "plane-chrome"),
             ("canvas", "plane-canvas"),
+            ("raised", "plane-raised"),
             ("ink", "ink"),
             ("divider", "line-divider"),
             ("subtle", "line-subtle"),

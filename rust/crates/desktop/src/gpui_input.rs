@@ -569,6 +569,10 @@ impl SecureInput {
         }
     }
 
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&gpui::Focusable::focus_handle(&self.native, cx), cx);
+    }
+
     pub(crate) fn take(&self) -> String {
         let current: *mut AnyObject = unsafe { msg_send![&*self.field, currentEditor] };
         let value: *mut AnyObject = unsafe {

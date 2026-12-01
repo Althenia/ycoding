@@ -91,40 +91,10 @@ impl Desktop {
                 Some(self.appearance.animations),
                 Action::Presentation(PresentationChange::Animations(!self.appearance.animations)),
             ))
-            .child(title("Session display"))
-            .child(self.button(
-                "thinking",
-                "Show reasoning",
-                Some(self.appearance.thinking),
-                Action::Presentation(PresentationChange::Thinking(!self.appearance.thinking)),
+            .child(session_display_choices(
+                self.appearance,
+                self.sender.clone(),
             ));
-        use crate::presentation::{CompanionLaunch, Grouping};
-        for (grouping, label) in [
-            (Grouping::Auto, "Group consecutive tool calls"),
-            (Grouping::Separate, "Show each tool call separately"),
-        ] {
-            panel = panel.child(self.button(
-                label,
-                label,
-                Some(self.appearance.grouping == grouping),
-                Action::Presentation(PresentationChange::Grouping(grouping)),
-            ));
-        }
-        panel = panel.child(title("Session companion at launch"));
-        for (choice, label) in [
-            (
-                CompanionLaunch::Auto,
-                "Open when the window is wide enough to dock",
-            ),
-            (CompanionLaunch::Hide, "Closed"),
-        ] {
-            panel = panel.child(self.button(
-                label,
-                label,
-                Some(self.appearance.companion == choice),
-                Action::Presentation(PresentationChange::CompanionLaunch(choice)),
-            ));
-        }
         panel = panel.child(title("Attention"));
         if let Some(notice) = self.attention_output.authorization.notice() {
             panel = panel.child(notice);
@@ -979,15 +949,26 @@ impl Desktop {
         cx: &mut App,
     ) -> Div {
         let state = self.state.clone();
-        let mut panel = column().child(title(management::TITLE)).child(
-            self.button(
-                "close-system",
-                "Close system tools",
-                None,
-                Action::CloseSystem,
-            )
-            .track_focus(&self.system_close_focus),
-        );
+        let providers = tab == management::Tab::Providers;
+        let heading = if providers {
+            "Connect providers"
+        } else {
+            management::TITLE
+        };
+        let mut panel = column()
+            .when(providers, |panel| {
+                panel.w_full().max_w(px(880.)).mx_auto().p_3()
+            })
+            .child(title(heading))
+            .child(
+                self.button(
+                    "close-system",
+                    "Close system tools",
+                    None,
+                    Action::CloseSystem,
+                )
+                .track_focus(&self.system_close_focus),
+            );
         let tabs = div()
             .flex()
             .flex_wrap()
@@ -1000,12 +981,14 @@ impl Desktop {
                     Action::System(item),
                 )
             }));
-        panel = panel.child(tabs).child(self.button(
-            "refresh-system",
-            "Refresh status",
-            None,
-            Action::System(tab),
-        ));
+        panel = panel.child(tabs).when(!providers, |panel| {
+            panel.child(self.button(
+                "refresh-system",
+                "Refresh status",
+                None,
+                Action::System(tab),
+            ))
+        });
         if tab.service().is_some() && state.chat.session.is_none() {
             panel = panel.child(self.button(
                 "service-folder",
@@ -1019,7 +1002,10 @@ impl Desktop {
                 .filter(|system| system.source == self.system_source())
                 .map(|system| (revision, system))
         }) else {
-            return panel.child(view::unavailable(&state.system, management::TITLE));
+            if providers {
+                panel = panel.child(self.provider_forms(None, window, cx));
+            }
+            return panel.child(view::unavailable(&state.system, heading));
         };
         let body = management::body_with_remote(
             system,
@@ -1059,7 +1045,9 @@ impl Desktop {
                 );
             }
             panel = match tab {
-                management::Tab::Providers => panel.child(self.provider_forms(system, window, cx)),
+                management::Tab::Providers => {
+                    panel.child(self.provider_forms(Some(system), window, cx))
+                }
                 management::Tab::Mcp => panel.child(self.mcp_forms(system, window, cx)),
                 _ => panel,
             };
@@ -1193,9 +1181,109 @@ impl Desktop {
     }
 }
 
+fn session_display_choices(
+    appearance: presentation::Presentation,
+    sender: mpsc::UnboundedSender<Action>,
+) -> Div {
+    use presentation::{CompanionLaunch, Grouping};
+    let mut panel = column().child(title("Session display"));
+    for (name, options) in [
+        (
+            "Reasoning",
+            [
+                (
+                    "reasoning-expanded",
+                    "Expanded",
+                    PresentationChange::Thinking(true),
+                ),
+                (
+                    "reasoning-collapsed",
+                    "Collapsed",
+                    PresentationChange::Thinking(false),
+                ),
+            ],
+        ),
+        (
+            "Tool calls",
+            [
+                (
+                    "tool-calls-grouped",
+                    "Group consecutive calls",
+                    PresentationChange::Grouping(Grouping::Auto),
+                ),
+                (
+                    "tool-calls-separate",
+                    "Show each call separately",
+                    PresentationChange::Grouping(Grouping::Separate),
+                ),
+            ],
+        ),
+        (
+            "Session companion at launch",
+            [
+                (
+                    "companion-launch-docked",
+                    "Open when the window is wide enough to dock it",
+                    PresentationChange::CompanionLaunch(CompanionLaunch::Auto),
+                ),
+                (
+                    "companion-launch-closed",
+                    "Closed",
+                    PresentationChange::CompanionLaunch(CompanionLaunch::Hide),
+                ),
+            ],
+        ),
+    ] {
+        let mut choices = div()
+            .id(name)
+            .role(Role::RadioGroup)
+            .aria_label(name)
+            .flex()
+            .flex_wrap()
+            .gap_1();
+        for (id, label, change) in options {
+            let sender = sender.clone();
+            choices = choices.child(
+                gpui_view::action_button(
+                    id.into(),
+                    label.into(),
+                    label.into(),
+                    Some(change.apply(appearance) == appearance),
+                    Rc::new(move || {
+                        let _ = sender.send(Action::Presentation(change));
+                    }),
+                )
+                .role(Role::RadioButton)
+                .max_w_full(),
+            );
+        }
+        panel = panel.child(title(name)).child(choices);
+    }
+    panel
+}
+
 pub(super) struct AppearanceDialog {
     opener: Option<FocusHandle>,
     themes: [FocusHandle; palette::THEMES.len()],
+}
+
+impl AppearanceDialog {
+    fn open(opener: Option<FocusHandle>, theme: &str, window: &mut Window, cx: &mut App) -> Self {
+        let dialog = Self {
+            opener,
+            themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+        };
+        let selected = palette::THEMES
+            .iter()
+            .position(|(id, _, _)| *id == theme)
+            .unwrap_or(0);
+        window.focus(&dialog.themes[selected], cx);
+        dialog
+    }
+
+    fn restore_focus(self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+        window.focus(self.opener.as_ref().unwrap_or(fallback), cx);
+    }
 }
 
 impl Desktop {
@@ -1205,22 +1293,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let dialog = AppearanceDialog {
+        self.appearance_dialog = Some(AppearanceDialog::open(
             opener,
-            themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-        };
-        let selected = palette::THEMES
-            .iter()
-            .position(|(id, _, _)| *id == self.appearance.theme)
-            .unwrap_or(0);
-        window.focus(&dialog.themes[selected], cx);
-        self.appearance_dialog = Some(dialog);
+            self.appearance.theme,
+            window,
+            cx,
+        ));
     }
 
     pub(super) fn close_appearance(&mut self, window: &mut Window, cx: &mut App) {
         if let Some(dialog) = self.appearance_dialog.take() {
-            let focus = dialog.opener.unwrap_or_else(|| self.focus.clone());
-            window.focus(&focus, cx);
+            dialog.restore_focus(&self.focus, window, cx);
         }
     }
 }
@@ -1290,12 +1373,16 @@ pub(super) fn appearance_panel(
                 .border_color(rgb(colors.subtle))
                 .bg(rgb(colors.chrome))
                 .on_key_down(move |event, window, cx| {
+                    let modifiers = event.keystroke.modifiers;
+                    if modifiers.alt || modifiers.control || modifiers.platform {
+                        return;
+                    }
                     match event.keystroke.key.as_str() {
-                        "escape" => {
+                        "escape" if !modifiers.shift => {
                             let _ = keyboard.send(Action::CloseAppearance);
                         }
                         "tab" => {
-                            if event.keystroke.modifiers.shift {
+                            if modifiers.shift {
                                 window.focus_prev(cx);
                             } else {
                                 window.focus_next(cx);
@@ -1408,6 +1495,49 @@ mod appearance_tests {
     use super::*;
 
     #[gpui::test]
+    fn session_display_choices_emit_explicit_keyboard_and_pointer_values(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture(mpsc::UnboundedSender<Action>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                session_display_choices(presentation::Presentation::default(), self.0.clone())
+            }
+        }
+
+        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Thinking(true)))
+        ));
+
+        for (id, expected) in [
+            (
+                "tool-calls-separate",
+                PresentationChange::Grouping(presentation::Grouping::Separate),
+            ),
+            (
+                "companion-launch-docked",
+                PresentationChange::CompanionLaunch(presentation::CompanionLaunch::Auto),
+            ),
+            (
+                "companion-launch-closed",
+                PresentationChange::CompanionLaunch(presentation::CompanionLaunch::Hide),
+            ),
+        ] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(bounds.center(), Default::default());
+            let Ok(Action::Presentation(change)) = actions.try_recv() else {
+                panic!("choice did not emit a display change: {id}");
+            };
+            assert_eq!(change, expected);
+        }
+    }
+
+    #[gpui::test]
     fn settings_color_scheme_choices_activate_from_keyboard_and_pointer(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1445,6 +1575,82 @@ mod appearance_tests {
             Ok(Action::Presentation(PresentationChange::Theme("light")))
         ));
         assert!(actions.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn appearance_escape_returns_focus_to_the_remounted_opener(cx: &mut gpui::TestAppContext) {
+        struct Fixture {
+            opener: FocusHandle,
+            fallback: FocusHandle,
+            dialog: Option<AppearanceDialog>,
+            actions: mpsc::UnboundedSender<Action>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if let Some(dialog) = &self.dialog {
+                    appearance_panel(
+                        dialog,
+                        presentation::Presentation::default(),
+                        presentation::shell_palette("system", false),
+                        None,
+                        self.actions.clone(),
+                    )
+                    .into_any_element()
+                } else {
+                    let actions = self.actions.clone();
+                    gpui_view::action_button(
+                        "appearance-focus-opener".into(),
+                        "Open Appearance".into(),
+                        "Open Appearance".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = actions.send(Action::OpenAppearance);
+                        }),
+                    )
+                    .track_focus(&self.opener)
+                    .into_any_element()
+                }
+            }
+        }
+
+        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
+            opener: cx.focus_handle().tab_stop(true),
+            fallback: cx.focus_handle(),
+            dialog: None,
+            actions,
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(sent.try_recv(), Ok(Action::OpenAppearance)));
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture.dialog = Some(AppearanceDialog::open(
+                    Some(fixture.opener.clone()),
+                    "system",
+                    window,
+                    cx,
+                ));
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("alt-escape ctrl-escape shift-escape cmd-escape");
+        assert!(sent.try_recv().is_err());
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture
+                    .dialog
+                    .take()
+                    .unwrap()
+                    .restore_focus(&fixture.fallback, window, cx);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(sent.try_recv(), Ok(Action::OpenAppearance)));
     }
 
     #[gpui::test]

@@ -310,6 +310,7 @@ pub fn workspace_rows(
             state: state.clone(),
             submit,
             palette,
+            width,
         }
         .into_any_element();
     }

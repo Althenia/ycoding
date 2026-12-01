@@ -151,7 +151,7 @@ async fn edit_draft(directory: &str, text: &str) -> Result<Option<String>, Strin
 }
 
 #[cfg(unix)]
-async fn editor(directory: &str, publish: &impl Fn(Content)) -> io::Result<()> {
+pub(crate) async fn editor(directory: &str, publish: &impl Fn(Content)) -> io::Result<()> {
     use ycoding_client::{editor::zed_selection, editor_socket};
     let (_folder, locations) = tokio::sync::watch::channel(directory.to_owned());
     let (events, mut received) = mpsc::channel(8);
@@ -172,6 +172,7 @@ async fn editor(directory: &str, publish: &impl Fn(Content)) -> io::Result<()> {
             _ = &mut connection => return Ok(()),
             event = received.recv() => {
                 let Some(event) = event else { return Ok(()); };
+                if event["directory"].as_str() != Some(directory) { continue; }
                 match event["method"].as_str() {
                     Some("editor.connected") => {
                         fallback = false;
@@ -201,15 +202,23 @@ async fn editor(directory: &str, publish: &impl Fn(Content)) -> io::Result<()> {
             }
             next = async { zed.as_mut().expect("Zed read is active").await }, if zed.is_some() => {
                 zed = None;
-                if let Ok(Ok(next)) = next { selection = next; }
-                status = if selection.is_some() { "Zed selection" } else { "No IDE selection is reported." };
+                match next {
+                    Ok(Ok(next)) => {
+                        selection = next;
+                        status = if selection.is_some() { "Zed selection" } else { "No IDE selection is reported." };
+                    }
+                    _ => {
+                        selection = None;
+                        status = "IDE context could not be read. The draft remains available.";
+                    }
+                }
             }
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn editor(_: &str, _: &impl Fn(Content)) -> io::Result<()> {
+pub(crate) async fn editor(_: &str, _: &impl Fn(Content)) -> io::Result<()> {
     Err(io::Error::other(
         "IDE selection is unavailable on this platform",
     ))

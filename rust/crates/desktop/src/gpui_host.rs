@@ -119,6 +119,7 @@ enum Action {
     ChooseFolder,
     Directory(Option<String>),
     Autonomy(Option<ui::Autonomy>),
+    ToggleEditor(crate::editor_context::Owner),
     Compose,
     Input(InputEvent),
     Traverse(bool),
@@ -206,6 +207,7 @@ struct Desktop {
     completion: slash::Completion,
     files: view::FileSearchRequest,
     requested_composer: Option<(u64, ui::ModelSource)>,
+    requested_editor: Option<crate::editor_context::Owner>,
     requested_models: Option<(u64, ui::ModelSource)>,
     opening_session: Option<(u64, String)>,
     chosen_folder: Option<(u64, String)>,
@@ -246,6 +248,7 @@ struct Desktop {
     layout_path: PathBuf,
     appearance: presentation::Presentation,
     appearance_dialog: Option<panels::AppearanceDialog>,
+    presentation_notice: Option<&'static str>,
     settings_appearance_focus: FocusHandle,
     companion: companion::Panel,
     attention: attention::Attention,
@@ -440,7 +443,7 @@ impl Desktop {
                 Err(error) => (preferences::Attention::default(), Some(error.to_owned())),
             };
         let settings_path = layout_path.with_file_name("settings.json");
-        let appearance = settings::load_presentation(&settings_path);
+        let (appearance, presentation_notice) = settings::load_presentation(&settings_path);
         let companion = companion::Panel::new(&appearance, window, cx);
         let drafts = DraftSlots {
             owner: state.chat.selected_session.clone(),
@@ -469,6 +472,7 @@ impl Desktop {
             completion: Default::default(),
             files: Default::default(),
             requested_composer: None,
+            requested_editor: None,
             requested_models: None,
             opening_session: None,
             chosen_folder: None,
@@ -509,6 +513,7 @@ impl Desktop {
             layout_path,
             appearance,
             appearance_dialog: None,
+            presentation_notice,
             settings_appearance_focus: cx.focus_handle().tab_stop(true),
             companion,
             attention_output: AttentionOutput::new(attention),
@@ -923,6 +928,11 @@ impl Desktop {
         {
             endpoint.set_text(&self.connection.endpoint);
         }
+        let editor =
+            crate::editor_context::Owner::current(&self.state, self.draft.directory.as_deref());
+        if editor != self.requested_editor && self.write(Intent::WatchEditor(editor.clone())) {
+            self.requested_editor = editor;
+        }
         if composer_on_page(&self.state)
             && let Some(revision) = self.state.connection.revision()
         {
@@ -999,6 +1009,7 @@ impl Desktop {
     fn notice(&self) -> Option<&str> {
         self.notice
             .as_deref()
+            .or(self.presentation_notice)
             .or(self.attention_output.notice.as_deref())
             .or(self.draft.notice(&self.state))
             .or(self.state.session_action.note.as_deref())
@@ -1270,6 +1281,7 @@ impl Desktop {
                 "find" => ("Find in conversation", String::new(), None),
                 "palette" => ("Search commands", String::new(), None),
                 "model-search" => ("Search models", String::new(), None),
+                "service-provider-search" => ("Search providers", String::new(), None),
                 _ => return,
             };
             self.field(id, label, &initial, enter, window, cx);
@@ -1401,6 +1413,14 @@ impl Desktop {
                 self.draft.directory = directory;
                 self.pane = Pane::Transcript;
                 window.focus(&self.composer.focus_handle(cx), cx);
+            }
+            Action::ToggleEditor(owner) => {
+                if !self.draft.locked()
+                    && !self.composer.is_composing()
+                    && self.write(Intent::ToggleEditor(owner))
+                {
+                    window.focus(&self.composer.focus_handle(cx), cx);
+                }
             }
             Action::Autonomy(mode) if !self.draft.locked() && self.state.chat.session.is_none() => {
                 self.draft.autonomy = mode
@@ -1623,7 +1643,7 @@ impl Desktop {
                     change,
                 );
                 self.appearance = next;
-                self.notice = notice.map(str::to_owned);
+                self.presentation_notice = notice;
                 self.apply_theme(cx);
             }
             Action::Attention(settings) => {
@@ -1693,6 +1713,7 @@ impl Desktop {
             Action::ServiceForm(form) => self.handle_service_form(form, window, cx),
             Action::System(tab) => {
                 let opening = self.system.is_none();
+                let switching = self.system != Some(tab);
                 if opening {
                     self.system_opener = match (self.state.page, tab) {
                         (Page::Settings, management::Tab::Providers) => {
@@ -1705,7 +1726,9 @@ impl Desktop {
                     };
                 }
                 self.open_system(tab);
-                if opening && self.system.is_some() {
+                if switching && self.system == Some(management::Tab::Providers) {
+                    self.focus_field("service-provider-search", window, cx);
+                } else if opening && self.system.is_some() {
                     window.focus(&self.system_close_focus, cx);
                 }
             }
@@ -2234,6 +2257,9 @@ impl Desktop {
             ),
             palette::Effect::Appearance => self.open_appearance(window.focused(cx), window, cx),
             palette::Effect::Note(text) => self.notice = Some(text),
+            palette::Effect::Panel(management::Tab::Providers) => {
+                self.handle(Action::System(management::Tab::Providers), window, cx);
+            }
             palette::Effect::Panel(tab) => self.open_system(tab),
             palette::Effect::Processes => self.dispatch(Intent::Show(Page::Team)),
             palette::Effect::Stash => self.stash(window, cx),
@@ -2552,7 +2578,7 @@ impl Desktop {
                 dialog,
                 self.appearance,
                 palette,
-                self.notice(),
+                self.presentation_notice,
                 self.sender.clone(),
             )
             .into_any_element();
@@ -3059,6 +3085,43 @@ impl Desktop {
                 ));
             }
             composer = composer.child(options);
+        }
+        if let Some(report) = &state.editor_context
+            && crate::editor_context::Owner::current(state, self.draft.directory.as_deref())
+                .as_ref()
+                == Some(&report.owner)
+        {
+            if let Some(path) = report.file() {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let disposition = if report.excluded() {
+                    "excluded"
+                } else if report.sent() {
+                    "sent"
+                } else {
+                    "included"
+                };
+                let mut chip = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(format!("IDE · {} · {disposition}", view::safe_text(name)));
+                if !self.draft.locked() && !self.composer.is_composing() {
+                    chip = chip.child(self.button(
+                        "composer-editor-context",
+                        if report.excluded() {
+                            "Include IDE selection"
+                        } else {
+                            "Exclude IDE selection"
+                        },
+                        None,
+                        Action::ToggleEditor(report.owner.clone()),
+                    ));
+                }
+                composer = composer.child(chip);
+            }
+            if report.status == "IDE context could not be read. The draft remains available." {
+                composer = composer.child(report.status);
+            }
         }
         let (trigger, suggestions) = self.completion_items();
         if self.completion.is_open(trigger.as_ref()) && !self.composer.is_composing() {

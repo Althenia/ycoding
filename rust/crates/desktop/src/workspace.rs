@@ -257,6 +257,7 @@ pub struct DraftProgress {
     model_attempted: bool,
     autonomy_attempted: bool,
     pub(crate) desktop: Option<DesktopDraft>,
+    pub(crate) editor: Option<crate::editor_context::Admission>,
     revert_attempted: bool,
     revert_committed: bool,
     image_uploads: Vec<(std::time::Instant, Value)>,
@@ -1370,6 +1371,49 @@ impl Workspace {
                 progress.revert_attempted = !matches!(outcome, Err(WorkspaceError::NotSent(_)));
                 outcome?;
                 progress.revert_committed = true;
+            }
+        }
+        if let Some(editor) = &mut progress.editor {
+            if !editor.confirmed {
+                if editor.attempted {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "IDE context was not confirmed. Review the Session before resending this draft.",
+                    ));
+                }
+                if editor.owner.revision != lease.revision
+                    || editor
+                        .owner
+                        .session
+                        .as_ref()
+                        .is_some_and(|id| id != &draft.session_id)
+                {
+                    return Err(WorkspaceError::NotSent(
+                        "The IDE context belongs to another Session.",
+                    ));
+                }
+                let record = self
+                    .session_at(&lease, &draft.session_id)
+                    .await
+                    .map_err(not_sent)?;
+                if record.standalone
+                    || record.item.directory != editor.owner.directory
+                    || record.workspace_id != editor.owner.workspace
+                {
+                    return Err(WorkspaceError::NotSent(
+                        "The Session moved before IDE context was sent.",
+                    ));
+                }
+                let response = self.mutate(&lease, "session.synthetic", session_scope(&draft.session_id),
+                    json!({"params":{"sessionID":draft.session_id},"payload":{"id":editor.id,"text":editor.text,"resume":false}})).await;
+                editor.attempted = !matches!(response, Err(WorkspaceError::NotSent(_)));
+                let response = response?;
+                crate::session_tools::admission(
+                    &response,
+                    &draft.session_id,
+                    &editor.id,
+                    "synthetic",
+                )?;
+                editor.confirmed = true;
             }
         }
         let result = self

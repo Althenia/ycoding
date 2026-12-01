@@ -226,7 +226,14 @@ pub struct Row {
     pub label: String,
     pub lines: Vec<String>,
     pub incident: Option<IncidentTarget>,
-    pub quota_windows: Vec<QuotaWindow>,
+    pub quota: Option<QuotaProvider>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaProvider {
+    pub account: Option<String>,
+    pub status: Option<String>,
+    pub windows: Vec<QuotaWindow>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -725,7 +732,7 @@ fn row(label: impl Into<String>, lines: Vec<String>) -> Row {
         label: label.into(),
         lines,
         incident: None,
-        quota_windows: Vec::new(),
+        quota: None,
     }
 }
 
@@ -886,6 +893,18 @@ fn metrics(value: &Value) -> Vec<String> {
     lines
 }
 
+fn accounting_metrics(value: &Value) -> Vec<String> {
+    let mut lines = metrics(value);
+    if value["cost"].is_number() {
+        match text(value, "costProvenance") {
+            Some("current_catalog") => lines.push("Current-catalog estimate".into()),
+            Some("recorded") => lines.push("Recorded cost".into()),
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn quota_window(window: &Value) -> Option<QuotaWindow> {
     let label = text(window, "label")?.into();
     let group = text(window, "group").map(str::to_owned);
@@ -930,6 +949,66 @@ fn quota_window(window: &Value) -> Option<QuotaWindow> {
     })
 }
 
+fn quota_windows(windows: &Value) -> Vec<QuotaWindow> {
+    let mut rows: Vec<_> = entries(windows)
+        .filter_map(|raw| quota_window(raw).map(|window| (raw, window)))
+        .collect();
+    let mut groups =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for (_, window) in &rows {
+        groups
+            .entry(window.label.clone())
+            .or_default()
+            .insert(window.group.clone().unwrap_or_default());
+    }
+    for (_, window) in &mut rows {
+        if groups
+            .get(&window.label)
+            .is_some_and(|groups| groups.len() > 1)
+            && let Some(group) = &window.group
+        {
+            window.label = format!("{group} · {}", window.label);
+        }
+    }
+
+    let mut counts = std::collections::BTreeMap::new();
+    for (_, window) in &rows {
+        *counts.entry(window.label.clone()).or_insert(0) += 1;
+    }
+    for (raw, window) in &mut rows {
+        if counts.get(&window.label).copied().unwrap_or(0) > 1
+            && let Some(id) = text(raw, "id")
+        {
+            let original = text(raw, "label").unwrap_or_default().to_lowercase();
+            let readable_id = id.replace(['_', '-'], " ");
+            let extra = readable_id
+                .split_whitespace()
+                .filter(|token| !original.contains(&token.to_lowercase()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !extra.is_empty() {
+                window.label = format!("{} · {extra}", window.label);
+            }
+        }
+    }
+
+    counts.clear();
+    for (_, window) in &rows {
+        *counts.entry(window.label.clone()).or_insert(0) += 1;
+    }
+    let mut ordinals = std::collections::BTreeMap::new();
+    rows.into_iter()
+        .map(|(_, mut window)| {
+            if counts.get(&window.label).copied().unwrap_or(0) > 1 {
+                let ordinal = ordinals.entry(window.label.clone()).or_insert(0);
+                *ordinal += 1;
+                window.label = format!("{} #{ordinal}", window.label);
+            }
+            window
+        })
+        .collect()
+}
+
 fn quota_snapshots(quota: &Value) -> Vec<&Value> {
     let mut retained = std::collections::BTreeMap::new();
     for snapshot in entries(&quota["providers"]).filter(|snapshot| {
@@ -941,7 +1020,11 @@ fn quota_snapshots(quota: &Value) -> Vec<&Value> {
         let Some(provider) = text(snapshot, "providerID") else {
             continue;
         };
-        let identity = (provider, text(snapshot, "profile"));
+        let identity = (
+            provider,
+            text(snapshot, "profile"),
+            text(snapshot, "source"),
+        );
         let prior: &mut &Value = retained.entry(identity).or_insert(snapshot);
         if snapshot["updatedAt"].as_u64() >= prior["updatedAt"].as_u64() {
             *prior = snapshot;
@@ -954,9 +1037,79 @@ fn quota_snapshots(quota: &Value) -> Vec<&Value> {
             text(snapshot, "label").unwrap_or_default().to_lowercase(),
             text(snapshot, "providerID").unwrap_or_default(),
             text(snapshot, "profile").unwrap_or_default(),
+            text(snapshot, "source").unwrap_or_default(),
         )
     });
     snapshots
+}
+
+fn quota_account_labels(snapshots: &[&Value]) -> Vec<(String, Option<String>)> {
+    let mut labels: Vec<(String, Option<String>)> = snapshots
+        .iter()
+        .map(|snapshot| {
+            let label = text(snapshot, "label")
+                .or_else(|| text(snapshot, "providerID"))
+                .unwrap_or_default();
+            if let Some(profile) = text(snapshot, "profile") {
+                (label.into(), Some(profile.into()))
+            } else if let Some((provider, plan)) = label.split_once(" · ") {
+                (provider.into(), Some(plan.into()))
+            } else {
+                (label.into(), None)
+            }
+        })
+        .collect();
+
+    for key in ["source", "providerID"] {
+        let mut counts = std::collections::BTreeMap::new();
+        for label in &labels {
+            *counts.entry(label.clone()).or_insert(0) += 1;
+        }
+        for (snapshot, label) in snapshots.iter().zip(&mut labels) {
+            if counts.get(label).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+            let Some(value) = text(snapshot, key) else {
+                continue;
+            };
+            let extra = match (key, value) {
+                ("source", "provider_api") => "Provider API".into(),
+                ("source", "provider_internal_api") => "Account API".into(),
+                ("source", "response_headers") => "Response headers".into(),
+                ("source", "response_stream") => "Response stream".into(),
+                ("source", "local_client_rpc") => "Local client".into(),
+                ("source", "local_session") => "Local session".into(),
+                ("source", value) => value.replace(['_', '-'], " "),
+                (_, value) if value == label.0 => continue,
+                (_, value) => value.into(),
+            };
+            label.1 = Some(join_account(label.1.as_deref(), &extra));
+        }
+    }
+
+    let mut counts = std::collections::BTreeMap::new();
+    for label in &labels {
+        *counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    let mut ordinals = std::collections::BTreeMap::new();
+    for label in &mut labels {
+        if counts.get(label).copied().unwrap_or(0) > 1 {
+            let ordinal = ordinals.entry(label.clone()).or_insert(0);
+            *ordinal += 1;
+            label.1 = Some(join_account(
+                label.1.as_deref(),
+                &format!("Account {ordinal}"),
+            ));
+        }
+    }
+    labels
+}
+
+fn join_account(account: Option<&str>, extra: &str) -> String {
+    match account {
+        Some(account) => format!("{account} · {extra}"),
+        None => extra.into(),
+    }
 }
 
 fn speed_trend(history: &Value) -> Option<String> {
@@ -1095,27 +1248,26 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
         }
         View::Usage => {
             let quota = &value["quota"];
-            for provider in quota_snapshots(quota) {
-                let Some(label) = text(provider, "label").or_else(|| text(provider, "providerID"))
-                else {
-                    continue;
-                };
+            let snapshots = quota_snapshots(quota);
+            let has_provider_quotas = !snapshots.is_empty();
+            let labels = quota_account_labels(&snapshots);
+            for (provider, (label, account)) in snapshots.into_iter().zip(labels) {
                 let mut provider_row = row(
                     label,
                     record(
                         provider,
                         &[
-                            ("profile", "Profile"),
-                            ("status", "Status"),
                             ("source", "Source"),
                             ("stability", "Stability"),
                             ("message", "Status detail"),
                         ],
                     ),
                 );
-                provider_row.quota_windows = entries(&provider["windows"])
-                    .filter_map(quota_window)
-                    .collect();
+                provider_row.quota = Some(QuotaProvider {
+                    account,
+                    status: text(provider, "status").map(str::to_owned),
+                    windows: quota_windows(&provider["windows"]),
+                });
                 report.rows.push(provider_row);
             }
             let forecast = &quota["forecast"];
@@ -1164,8 +1316,8 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                     report.preparing = true;
                     Some("Provider quotas are preparing…".into())
                 }
-                Some("ready") if !report.rows.is_empty() => None,
-                Some("ready") => Some("No provider usage reported.".into()),
+                Some("ready") if has_provider_quotas => None,
+                Some("ready") => Some("No provider quotas reported.".into()),
                 _ => Some("Provider quotas could not be loaded. Refresh to retry.".into()),
             };
         }
@@ -1215,27 +1367,43 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 if entries(&breakdown["rows"]).next().is_none() {
                     report.status = Some("No usage recorded in this range.".into());
                 }
-                let inclusive = if query.group_key() == Some("task") {
+                let group = query.group_key();
+                let request_accounting = matches!(group, Some("prompt" | "task"));
+                let inclusive = if group == Some("task") {
                     " (inclusive)"
                 } else {
                     ""
                 };
+                let report_metrics = if request_accounting {
+                    accounting_metrics
+                } else {
+                    metrics
+                };
                 report.rows.push(row(
                     format!("Total{inclusive}"),
-                    metrics(&breakdown["total"]),
+                    report_metrics(&breakdown["total"]),
                 ));
                 report
                     .rows
                     .extend(entries(&breakdown["rows"]).filter_map(|entry| {
                         let name = identity(&entry["model"])
                             .or_else(|| text(entry, "label").map(str::to_owned))?;
-                        let mut lines = metrics(entry);
+                        let mut lines = report_metrics(entry);
+                        let dimensions = &entry["dimensions"];
+                        if request_accounting && text(dimensions, "group") == group {
+                            match text(dimensions, "attribution") {
+                                Some("complete") => lines.push("Complete attribution".into()),
+                                Some("partial") => lines.push("Partial attribution".into()),
+                                Some("unattributed") => lines.push("Unattributed usage".into()),
+                                _ => {}
+                            }
+                        }
                         for (key, label) in [
                             ("main", "Main"),
                             ("children", "Children"),
                             ("helpers", "Helpers"),
                         ] {
-                            let contribution = metrics(&entry[key]);
+                            let contribution = report_metrics(&entry[key]);
                             if !contribution.is_empty() {
                                 lines.push(format!(
                                     "{label}{} · {}",
@@ -1262,6 +1430,167 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_accounting_keeps_reported_attribution_and_cost_source() {
+        for (view, group, other) in [
+            (View::Prompts, "prompt", "task"),
+            (View::Tasks, "task", "prompt"),
+        ] {
+            let query = Query {
+                view,
+                ..Query::default()
+            };
+            let report = present(
+                &query,
+                &serde_json::json!({
+                    "status":"ready",
+                    "breakdown": {
+                        "total":{"cost":0.03,"costProvenance":"current_catalog"},
+                        "rows":[
+                            {"label":"Complete","dimensions":{"group":group,"attribution":"complete"},"cost":0.01,"costProvenance":"recorded"},
+                            {"label":"Partial","dimensions":{"group":group,"attribution":"partial"},"cost":0.02,"costProvenance":"current_catalog","costCoverage":{"unpricedRequests":1}},
+                            {"label":"Unattributed","dimensions":{"group":group,"attribution":"unattributed"}},
+                            {"label":"Wrong group","dimensions":{"group":other,"attribution":"complete"}},
+                            {"label":"Unknown","costProvenance":"recorded"}
+                        ]
+                    }
+                }),
+                0,
+            );
+            let mut rows = report.rows.iter();
+            let mut expect = |needle: &str| {
+                assert!(rows.next().unwrap().lines.iter().any(|line| line == needle))
+            };
+            expect("Current-catalog estimate");
+            expect("Complete attribution");
+            expect("Partial attribution");
+            expect("Unattributed usage");
+            assert!(rows.next().unwrap().lines.is_empty());
+            assert!(rows.next().unwrap().lines.is_empty());
+            assert!(
+                report.rows[1]
+                    .lines
+                    .iter()
+                    .any(|line| line == "Recorded cost")
+            );
+            assert!(
+                report.rows[2]
+                    .lines
+                    .iter()
+                    .any(|line| line == "Cost $0.0200 partial")
+            );
+            assert_eq!(
+                report.rows[0].label,
+                if view == View::Tasks {
+                    "Total (inclusive)"
+                } else {
+                    "Total"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn usage_quota_windows_disambiguate_by_group_id_and_position() {
+        let windows = quota_windows(&serde_json::json!([
+            {"label":"5h","group":"Chat","id":"window-5h"},
+            {"label":"5h","group":"Tools","id":"window-5h"},
+            {"label":"Week","id":"limit-week-fast"},
+            {"label":"Week","id":"limit-week-slow"},
+            {"label":"Month","id":"month"},
+            {"label":"Month","id":"month"}
+        ]));
+        assert_eq!(
+            windows
+                .iter()
+                .map(|window| window.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Chat · 5h",
+                "Tools · 5h",
+                "Week · limit fast",
+                "Week · limit slow",
+                "Month #1",
+                "Month #2"
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_quota_accounts_disambiguate_and_forecasts_do_not_hide_empty_status() {
+        let request = Query {
+            view: View::Usage,
+            ..Query::default()
+        };
+        let providers = serde_json::json!([
+            {"providerID":"alpha","label":"OpenAI","profile":"Team","status":"available","source":"provider_api"},
+            {"providerID":"beta","label":"OpenAI","profile":"Team","status":"stale","source":"provider_api"},
+            {"providerID":"alpha","label":"OpenAI","profile":"Team","status":"unauthorized","source":"response_headers"},
+            {"providerID":"delta","label":"Unique · Pro","status":"error"}
+        ]);
+        let report = present(
+            &request,
+            &serde_json::json!({"status": "ready", "quota": {"status":"ready", "providers":providers}}),
+            0,
+        );
+        let accounts: Vec<_> = report
+            .rows
+            .iter()
+            .map(|row| {
+                let quota = row.quota.as_ref().expect("provider card");
+                (
+                    row.label.as_str(),
+                    quota.account.as_deref(),
+                    quota.status.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            accounts,
+            [
+                (
+                    "OpenAI",
+                    Some("Team · Provider API · alpha"),
+                    Some("available")
+                ),
+                (
+                    "OpenAI",
+                    Some("Team · Response headers"),
+                    Some("unauthorized")
+                ),
+                ("OpenAI", Some("Team · Provider API · beta"), Some("stale")),
+                ("Unique", Some("Pro"), Some("error")),
+            ]
+        );
+        assert!(report.status.is_none());
+
+        for (status, expected) in [
+            ("ready", "No provider quotas reported."),
+            ("preparing", "Provider quotas are preparing…"),
+            (
+                "error",
+                "Provider quotas could not be loaded. Refresh to retry.",
+            ),
+        ] {
+            let report = present(
+                &request,
+                &serde_json::json!({
+                    "status": "ready",
+                    "quota": {
+                        "status": status,
+                        "providers": [],
+                        "forecast": {"localRates":[{"providerID":"alpha","modelID":"m","tokensPerMinute":80}]}
+                    }
+                }),
+                0,
+            );
+            assert_eq!(report.status.as_deref(), Some(expected));
+            assert_eq!(report.preparing, status == "preparing");
+            assert_eq!(report.rows.len(), 1);
+            assert!(report.rows[0].quota.is_none());
+        }
+    }
 
     #[test]
     fn usage_keeps_provider_windows_and_bun_saturation_thresholds() {
@@ -1296,8 +1625,10 @@ mod tests {
         );
         let provider = &report.rows[0];
         assert_eq!(provider.label, "Synthetic provider");
-        assert!(provider.lines.iter().any(|line| line == "Profile primary"));
-        let windows = &provider.quota_windows;
+        let quota = provider.quota.as_ref().unwrap();
+        assert_eq!(quota.account.as_deref(), Some("primary"));
+        assert_eq!(quota.status.as_deref(), Some("ready"));
+        let windows = &quota.windows;
         assert_eq!(windows[0].group.as_deref(), Some("Chat"));
         assert_eq!(windows[1].group.as_deref(), Some("Chat"));
         assert_eq!(

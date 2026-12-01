@@ -375,7 +375,7 @@ impl DraftEditor {
                     .as_ref()
                     .filter(|(owner, _)| owner == &ids.session_id)
                     .map(|(_, draft)| draft.clone());
-                Draft {
+                let mut draft = Draft {
                     revision,
                     attempt: 1,
                     ids,
@@ -385,7 +385,14 @@ impl DraftEditor {
                     images: self.images.clone().into(),
                     restored,
                     revert,
-                }
+                    editor: None,
+                };
+                draft.editor = state
+                    .editor_context
+                    .as_ref()
+                    .filter(|report| report.owner.matches(state))
+                    .and_then(|report| report.key(&draft));
+                draft
             }
             _ => return None,
         };

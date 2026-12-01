@@ -216,6 +216,7 @@ pub fn resolve_theme(id: &str, system_dark: bool) -> (Appearance, Option<&'stati
 pub struct ShellPalette {
     pub chrome: u32,
     pub canvas: u32,
+    pub raised: u32,
     pub ink: u32,
     pub divider: u32,
     pub subtle: u32,
@@ -417,6 +418,7 @@ mod tests {
             for (role, value) in [
                 ("plane-chrome", palette.chrome),
                 ("plane-canvas", palette.canvas),
+                ("plane-raised", palette.raised),
                 ("ink", palette.ink),
                 ("line-divider", palette.divider),
                 ("line-subtle", palette.subtle),

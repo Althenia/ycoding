@@ -730,7 +730,7 @@ fn check_cancel(cancellation: &Cancellation) -> Result<(), WorkspaceError> {
     }
 }
 
-fn admission<'a>(
+pub(crate) fn admission<'a>(
     result: &'a Value,
     owner: &str,
     id: &str,

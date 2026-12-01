@@ -5,26 +5,50 @@ use crate::presentation::{Presentation, PresentationChange};
 
 const UNSAVED: &str = "Shortcuts apply to this window but could not be saved.";
 
-fn stored(file: &Path, key: &str) -> Option<String> {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| ycoding_jsonc::parse(text.trim_start_matches('\u{feff}')).ok())
-        .and_then(|value| match value {
-            ycoding_schema::JsonValue::Object(object) => object.get(&key.into()).cloned(),
-            _ => None,
-        })
-        .map(|value| ycoding_schema::stringify_json(&value))
+fn stored(file: &Path, key: &str) -> Result<Option<String>, ()> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    match ycoding_jsonc::parse(text.trim_start_matches('\u{feff}')).map_err(|_| ())? {
+        ycoding_schema::JsonValue::Object(object) => {
+            Ok(object.get(&key.into()).map(ycoding_schema::stringify_json))
+        }
+        _ => Err(()),
+    }
 }
 
 pub fn load_shortcuts(file: &Path) -> Overrides {
-    keyboard::parse_overrides(stored(file, "keybindings").as_deref())
+    keyboard::parse_overrides(stored(file, "keybindings").ok().flatten().as_deref())
 }
 
-pub fn load_presentation(file: &Path) -> Presentation {
-    let value = stored(file, "presentation")
-        .filter(|raw| raw.len() <= 4096)
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-    Presentation::parse(value.as_ref())
+pub fn load_presentation(file: &Path) -> (Presentation, Option<&'static str>) {
+    let value = stored(file, "presentation").and_then(|value| {
+        value
+            .map(|raw| {
+                if raw.len() > 4096 {
+                    return Err(());
+                }
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .map_err(|_| ())
+                    .and_then(|value| {
+                        if value.is_object() {
+                            Ok(value)
+                        } else {
+                            Err(())
+                        }
+                    })
+            })
+            .transpose()
+    });
+    match value {
+        Ok(value) => (Presentation::parse(value.as_ref()), None),
+        Err(()) => (
+            Presentation::default(),
+            Some("The saved display preferences could not be read."),
+        ),
+    }
 }
 
 pub fn save_presentation(
@@ -41,6 +65,8 @@ pub fn save_presentation(
 
 pub fn load_stashes(file: &Path) -> Vec<crate::stash::Stash> {
     let value = stored(file, "stashes")
+        .ok()
+        .flatten()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
     crate::stash::parse(value.as_ref())
 }
@@ -202,10 +228,10 @@ mod tests {
             Some("{\n  // Desktop settings\n  \"keybindings\": {},\n}\n"),
         );
         let file = fixture.file();
-        assert_eq!(load_presentation(&file), Presentation::default());
+        assert_eq!(load_presentation(&file), (Presentation::default(), None));
         let (next, notice) = save_presentation(
             &file,
-            load_presentation(&file),
+            load_presentation(&file).0,
             PresentationChange::Theme("onedark-pro"),
         );
         assert_eq!(notice, None);
@@ -214,19 +240,117 @@ mod tests {
             next,
             PresentationChange::Grouping(Grouping::Separate),
         );
+        let (next, notice) = save_presentation(&file, next, PresentationChange::Animations(false));
+        assert_eq!(notice, None);
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.starts_with("{\n  // Desktop settings\n  \"keybindings\": {},"));
         assert!(text.contains("\"presentation\""));
-        assert_eq!(load_presentation(&file), next);
+        assert_eq!(load_presentation(&file), (next, None));
+        assert!(!next.animations);
         assert_eq!(next.theme, "onedark-pro");
         assert_eq!(next.grouping, Grouping::Separate);
+    }
+
+    #[test]
+    fn saved_session_display_controls_feed_projection_and_companion_launch() {
+        use crate::{
+            presentation::CompanionLaunch,
+            ui::{Message, MessagePart},
+            view::{TranscriptBlock, transcript_blocks},
+        };
+
+        let fixture = Fixture::new("session-display", None);
+        let file = fixture.file();
+        let message = Message {
+            id: "msg_synthetic".into(),
+            created: 1,
+            streaming: false,
+            author: "Build".into(),
+            text: String::new(),
+            from_user: false,
+            parts: vec![
+                MessagePart::Reasoning("Synthetic thought".into()),
+                MessagePart::Tool {
+                    id: "call_first".into(),
+                    name: "first".into(),
+                    status: "completed".into(),
+                    input: "{}".into(),
+                    content: vec![],
+                },
+                MessagePart::Tool {
+                    id: "call_second".into(),
+                    name: "second".into(),
+                    status: "completed".into(),
+                    input: "{}".into(),
+                    content: vec![],
+                },
+            ],
+        };
+        let (mut state, notice) = load_presentation(&file);
+        assert!(notice.is_none());
+        assert!(!state.thinking);
+        assert!(matches!(
+            &transcript_blocks(&message, state)[..],
+            [
+                TranscriptBlock::Reasoning { .. },
+                TranscriptBlock::Tools { .. }
+            ]
+        ));
+
+        for choice in [
+            PresentationChange::Thinking(true),
+            PresentationChange::Grouping(Grouping::Separate),
+            PresentationChange::CompanionLaunch(CompanionLaunch::Hide),
+        ] {
+            let (next, notice) = save_presentation(&file, state, choice);
+            assert!(notice.is_none());
+            state = next;
+        }
+
+        let (loaded, notice) = load_presentation(&file);
+        assert!(notice.is_none());
+        assert_eq!(loaded, state);
+        assert!(loaded.thinking);
+        assert!(!loaded.startup_companion_open(1440.));
+        assert!(matches!(
+            &transcript_blocks(&message, loaded)[..],
+            [
+                TranscriptBlock::Reasoning { text, .. },
+                TranscriptBlock::Tools { .. },
+                TranscriptBlock::Tools { .. },
+            ] if text == "Synthetic thought"
+        ));
+        let (opened, notice) =
+            save_presentation(&file, loaded, PresentationChange::Companion(true));
+        assert!(notice.is_none());
+        assert_eq!(load_presentation(&file), (opened, None));
+        assert!(opened.startup_companion_open(1181.));
+        assert!(!opened.startup_companion_open(1180.));
+        let (closed, notice) =
+            save_presentation(&file, opened, PresentationChange::Companion(false));
+        assert!(notice.is_none());
+        assert_eq!(load_presentation(&file), (closed, None));
+        assert_eq!(closed, loaded);
+
+        fs::write(&file, "{ broken").unwrap();
+        let (window_state, notice) =
+            save_presentation(&file, closed, PresentationChange::Thinking(false));
+        assert!(!window_state.thinking);
+        assert_eq!(notice, Some(PresentationChange::Thinking(false).unsaved()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ broken");
     }
 
     #[test]
     fn unreadable_presentation_defaults_and_a_failed_save_still_applies() {
         let fixture = Fixture::new("presentation-broken", Some("{ broken"));
         let file = fixture.file();
-        assert_eq!(load_presentation(&file), Presentation::default());
+        assert_eq!(
+            load_presentation(&file),
+            (
+                Presentation::default(),
+                Some("The saved display preferences could not be read.")
+            )
+        );
         let (next, notice) = save_presentation(
             &file,
             Presentation::default(),
@@ -243,7 +367,8 @@ mod tests {
             "{\"presentation\": {\"theme\": \"dark\", \"thinking\": \"show\"}}",
         )
         .unwrap();
-        let loaded = load_presentation(&file);
+        let (loaded, notice) = load_presentation(&file);
+        assert_eq!(notice, None);
         assert_eq!(loaded.theme, "dark");
         assert!(loaded.thinking);
     }
@@ -269,7 +394,7 @@ mod tests {
         );
         super::save_stashes(&file, &entries).unwrap();
         assert_eq!(super::load_stashes(&file), entries);
-        assert_eq!(load_presentation(&file).theme, "dark");
+        assert_eq!(load_presentation(&file).0.theme, "dark");
         assert!(fs::read_to_string(&file).unwrap().contains("// mine"));
         fs::write(&file, "{ broken").unwrap();
         assert!(super::save_stashes(&file, &entries).is_err());

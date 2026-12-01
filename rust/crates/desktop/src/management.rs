@@ -368,6 +368,59 @@ pub fn text<'a>(value: &'a DisplayValue, key: &str) -> Option<&'a str> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const CUSTOM_PROVIDER_LABEL: &str = "Custom OpenAI-compatible Endpoint";
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct ProviderEntry<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub value: &'a DisplayValue,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn provider_registry(
+    view: &SystemView,
+) -> (Vec<ProviderEntry<'_>>, Vec<ProviderEntry<'_>>) {
+    let built_ins = [
+        ("openai", "OpenAI"),
+        ("anthropic", "Claude"),
+        ("openrouter", "OpenRouter"),
+    ];
+    let offered = rows(view.sections.get("Providers"));
+    let built_in = built_ins
+        .iter()
+        .filter_map(|&(id, name)| {
+            let value = offered.iter().find(|entry| text(entry, "id") == Some(id))?;
+            Some(ProviderEntry { id, name, value })
+        })
+        .collect();
+    let custom = offered
+        .iter()
+        .filter_map(|value| {
+            let id = text(value, "id")?;
+            if ycoding_schema::provider::is_retired(id)
+                || built_ins.iter().any(|&(known, _)| known == id)
+            {
+                return None;
+            }
+            Some(ProviderEntry {
+                id,
+                name: text(value, "name").unwrap_or(id),
+                value,
+            })
+        })
+        .collect();
+    (built_in, custom)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn provider_matches(name: &str, id: &str, lowercase_query: &str) -> bool {
+    format!("{name} {id}")
+        .to_lowercase()
+        .contains(lowercase_query)
+}
+
 pub fn service_allows(
     view: &SystemView,
     attempt: Option<&ServiceAttempt>,
@@ -494,6 +547,68 @@ mod tests {
             notices: vec!["Skills".into(), "Dots".into(), "Server URLs".into()],
             pairing: None,
         }
+    }
+
+    #[test]
+    fn provider_registry_uses_bun_discovery_order_and_search_identity() {
+        let provider = |id: &str, name: &str| {
+            DisplayValue::Fields(BTreeMap::from([
+                ("id".into(), DisplayValue::Text(id.into())),
+                ("name".into(), DisplayValue::Text(name.into())),
+            ]))
+        };
+        let mut view = view();
+        view.sections.insert(
+            "Providers".into(),
+            DisplayValue::List(vec![
+                provider("openrouter", "Remote OpenRouter"),
+                provider("custom-east", "East"),
+                provider("anthropic", "Anthropic"),
+                provider("muse", "Retired"),
+                provider("openai", "Remote OpenAI"),
+                provider("custom-west", "West"),
+            ]),
+        );
+        let (built_in, custom) = provider_registry(&view);
+        assert_eq!(
+            built_in
+                .iter()
+                .map(|row| (row.id, row.name))
+                .collect::<Vec<_>>(),
+            [
+                ("openai", "OpenAI"),
+                ("anthropic", "Claude"),
+                ("openrouter", "OpenRouter")
+            ],
+        );
+        assert_eq!(
+            custom
+                .iter()
+                .map(|row| (row.id, row.name))
+                .collect::<Vec<_>>(),
+            [("custom-east", "East"), ("custom-west", "West")],
+        );
+        assert_eq!(text(built_in[1].value, "name"), Some("Anthropic"));
+        assert!(provider_matches(
+            built_in[1].name,
+            built_in[1].id,
+            "claude anthropic"
+        ));
+        assert!(provider_matches(
+            custom[1].name,
+            custom[1].id,
+            "custom-west"
+        ));
+        assert!(provider_matches(
+            CUSTOM_PROVIDER_LABEL,
+            "custom-openai-endpoint",
+            "compatible"
+        ));
+        assert!(!provider_matches(
+            custom[1].name,
+            custom[1].id,
+            "custom east"
+        ));
     }
 
     #[test]
