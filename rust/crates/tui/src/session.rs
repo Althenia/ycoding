@@ -1729,6 +1729,21 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        let key = if key.is_newline_stroke()
+            && (!matches!(self.modal, Modal::None)
+                || self.recall_focus.is_some()
+                || crate::actions::engaged(self)
+                || crate::drafting::engaged(self)
+                || crate::history::engaged(self)
+                || crate::navigate::engaged(self)
+                || crate::skills::engaged(self)
+                || (crate::find::engaged(self) && self.slash.is_none())
+                || self.answer_question().is_some())
+        {
+            key.semantic_newline()
+        } else {
+            key
+        };
         if matches!(self.modal, Modal::None) && self.recall_focus.is_some() {
             if matches!(key, Key::Enter | Key::Char(' ')) {
                 let hit = self.recall_focus.clone().unwrap();
@@ -3159,6 +3174,12 @@ impl App {
         use crate::composer_editor::DraftEdit;
         if !matches!(self.modal, Modal::None) || crate::composer::worker(self) {
             return false;
+        }
+        if commands.contains(&"input_newline") {
+            let before = self.draft.text();
+            self.draft.edit(Key::Newline);
+            self.sync_slash(before != self.draft.text());
+            return true;
         }
         let visual_end = commands.contains(&"input_visual_line_end");
         if visual_end || commands.contains(&"input_visual_line_home") {
@@ -7867,6 +7888,41 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn composer_newline_bindings_preserve_terminal_strokes_and_modal_scope() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        let press = |app: &mut App, bytes: &[u8]| {
+            for key in crate::terminal::decode_input(bytes) {
+                app.edit(key, size);
+            }
+        };
+        app.draft.insert("a");
+        for bytes in [&b"\x1b[13;2u"[..], b"\x1b[13;5u", b"\x1b\r", b"\n"] {
+            press(&mut app, bytes);
+        }
+        assert_eq!(app.draft.text(), "a\n\n\n\n");
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_newline": "shift+return,<leader>j",
+        }})));
+        press(&mut app, b"\x1b[13;5u\x1b\r\n");
+        assert_eq!(app.draft.text(), "a\n\n\n\n");
+        press(&mut app, b"\x1b[27;2;13~");
+        press(&mut app, b"\x18j");
+        assert_eq!(app.draft.text(), "a\n\n\n\n\n\n");
+
+        press(&mut app, b"\x10");
+        press(&mut app, b"\x1b[13;2u\x18j");
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert_eq!(app.draft.text(), "a\n\n\n\n\n\n");
     }
 
     #[test]

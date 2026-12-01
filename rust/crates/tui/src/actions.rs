@@ -455,7 +455,11 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     };
     match key {
         Key::Escape => app.actions.prompt = None,
-        Key::Enter => {
+        key if match prompt.form {
+            Form::Rename => key == Key::Enter,
+            Form::Goal => app.keymap.dialog_prompt_submit(&key),
+        } =>
+        {
             let value = prompt.input.text().trim().to_owned();
             if value.is_empty() {
                 return Next::None;
@@ -465,7 +469,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 Form::Goal => Op::Goal(value),
             });
         }
-        Key::Newline | Key::Tab | Key::Wheel { .. } | Key::Click { .. } => {}
+        Key::Enter | Key::Newline | Key::Tab | Key::Wheel { .. } | Key::Click { .. } => {}
         key => prompt.input.edit(key),
     }
     Next::None
@@ -678,7 +682,7 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
     current
 }
 
-fn prompt_panel(prompt: &Prompt, (width, height): (usize, usize)) -> Panel {
+fn prompt_panel(prompt: &Prompt, submit: String, (width, height): (usize, usize)) -> Panel {
     let (x, panel) = if width < 100 {
         (0, width)
     } else {
@@ -734,10 +738,19 @@ fn prompt_panel(prompt: &Prompt, (width, height): (usize, usize)) -> Panel {
         blank(),
         dialog::row(
             panel,
-            vec![
-                (6, "Enter".into(), style(TEXT, PANEL, false)),
-                (11, prompt.form.hint().into(), style(SUBDUED, PANEL, false)),
-            ],
+            if submit.is_empty() {
+                Vec::new()
+            } else {
+                let hint_at = 6 + terminal::cell_width(&submit);
+                vec![
+                    (6, submit, style(TEXT, PANEL, false)),
+                    (
+                        hint_at,
+                        prompt.form.hint().into(),
+                        style(SUBDUED, PANEL, false),
+                    ),
+                ]
+            },
         ),
         blank(),
     ];
@@ -831,7 +844,11 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
         paste(frame, x, TOAST_TOP, toast_rows(toast, width));
     }
     if let Some(prompt) = &app.actions.prompt {
-        dialog::overlay(frame, prompt_panel(prompt, size));
+        let submit = match prompt.form {
+            Form::Rename => "Enter".into(),
+            Form::Goal => app.keymap.dialog_prompt_hint(),
+        };
+        dialog::overlay(frame, prompt_panel(prompt, submit, size));
     }
     if let Some(picker) = &app.actions.fork {
         dialog::overlay(
@@ -914,6 +931,41 @@ mod tests {
             app.press(Key::Char(ch), size);
         }
         app.press(Key::Enter, size)
+    }
+
+    #[test]
+    fn goal_dialog_uses_the_configured_prompt_submit_without_remapping_rename() {
+        let size = (80, 24);
+        let mut app = self::app(manual(false));
+        open(&mut app, Form::Goal, "Keep this goal");
+        assert!(
+            matches!(key(&mut app, Key::Enter, size), Next::Act(Op::Goal(value)) if value == "Keep this goal")
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit": "f8"}));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("f8 confirm"))
+        );
+        let submit = Key::Function(8, false);
+        assert!(
+            matches!(key(&mut app, submit.clone(), size), Next::Act(Op::Goal(value)) if value == "Keep this goal")
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit":"none"}));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(
+            !view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Enter confirm"))
+        );
+        open(&mut app, Form::Rename, "New title");
+        assert!(matches!(key(&mut app, submit, size), Next::None));
+        assert!(
+            matches!(key(&mut app, Key::Enter, size), Next::Act(Op::Rename(value)) if value == "New title")
+        );
     }
 
     #[test]

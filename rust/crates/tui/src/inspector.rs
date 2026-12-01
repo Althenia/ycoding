@@ -89,6 +89,7 @@ impl Attachment<'_> {
 }
 
 fn input(key: Key, screen: &vt100::Screen) -> Option<Vec<u8>> {
+    let key = key.semantic_newline();
     let (normal, application) = match key {
         Key::Up => ("A", "A"),
         Key::Down => ("B", "B"),

@@ -5,6 +5,8 @@ use crate::{
 };
 use serde_json::{Map, Value};
 
+pub(crate) const DIALOG_PROMPT_SUBMIT: &str = "dialog.prompt.submit";
+
 const DEFAULTS: &[(&str, &str)] = &[
     ("command_list", "ctrl+p"),
     ("help_show", "<leader>?"),
@@ -32,6 +34,10 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("prompt.autocomplete.complete", "tab"),
     ("prompt_submit", "none"),
     ("input_submit", "return"),
+    (
+        "input_newline",
+        "shift+return,ctrl+return,alt+return,ctrl+j",
+    ),
     ("input_visual_line_home", "alt+a"),
     ("input_visual_line_end", "alt+e"),
     ("input_buffer_home", "home"),
@@ -128,6 +134,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("dialog.select.home", "home"),
     ("dialog.select.end", "end"),
     ("dialog.select.submit", "return"),
+    (DIALOG_PROMPT_SUBMIT, "return"),
     ("workspaces.back", "escape"),
     ("workspaces.open", "return"),
     ("workspaces.delete", "ctrl+d"),
@@ -338,6 +345,21 @@ impl Keymap {
             .filter(|(_, sequences)| sequences.contains(&sequence))
             .map(|(name, _)| *name)
             .collect()
+    }
+
+    pub(crate) fn dialog_prompt_submit(&self, key: &Key) -> bool {
+        self.commands(false, key).contains(&DIALOG_PROMPT_SUBMIT)
+    }
+
+    pub(crate) fn dialog_prompt_hint(&self) -> String {
+        let hidden = self
+            .sequences(DIALOG_PROMPT_SUBMIT)
+            .iter()
+            .filter(|sequence| sequence.leader)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.shown(DIALOG_PROMPT_SUBMIT, &hidden)
+            .replace("enter", "Enter")
     }
 
     pub(crate) fn select(&self, key: &Key) -> Option<SelectAction> {

@@ -485,7 +485,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             }
             match key {
                 Key::Escape => app.drafting.dialog = None,
-                Key::Enter => {
+                key if app.keymap.dialog_prompt_submit(&key) => {
                     let value = input.text().clone();
                     if value.trim().is_empty() {
                         actions::toast(app, Variant::Error, None, "Export text is required", 5000);
@@ -521,7 +521,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         text,
                     });
                 }
-                Key::Newline | Key::Tab => {}
+                Key::Enter | Key::Newline | Key::Tab => {}
                 key => input.edit(key),
             }
             Next::None
@@ -1423,7 +1423,14 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             input,
             busy,
             ..
-        } => export_panel(parent_title, source_title, input, *busy, size),
+        } => export_panel(
+            parent_title,
+            source_title,
+            input,
+            *busy,
+            app.keymap.dialog_prompt_hint(),
+            size,
+        ),
         Dialog::Move {
             select,
             current,
@@ -1606,6 +1613,7 @@ fn export_panel(
     source: &str,
     input: &Editor,
     busy: bool,
+    submit: String,
     size: (usize, usize),
 ) -> Panel {
     let (x, y, width) = origin(size);
@@ -1663,12 +1671,15 @@ fn export_panel(
                 style(SUBDUED, PANEL, false),
             )],
         )
+    } else if submit.is_empty() {
+        blank()
     } else {
+        let hint_at = 6 + terminal::cell_width(&submit);
         dialog::row(
             width,
             vec![
-                (6, "Enter".into(), style(TEXT, PANEL, false)),
-                (11, " confirm".into(), style(SUBDUED, PANEL, false)),
+                (6, submit, style(TEXT, PANEL, false)),
+                (hint_at, " confirm".into(), style(SUBDUED, PANEL, false)),
             ],
         )
     });
@@ -2339,6 +2350,34 @@ mod tests {
             failures.extend(check_area("btw-send", &app, size, Some(area)));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn export_dialog_uses_configured_prompt_submit_and_blocks_it_while_busy() {
+        let mut app = btw_app();
+        typed(&mut app, "/btw-send ship it", SIZE);
+        enter(&mut app, SIZE);
+        apply(
+            &mut app,
+            Outcome::Parent(
+                "Side question".into(),
+                "ship it".into(),
+                Ok(json!({"id":"ses_parent_main","title":"Main work"})),
+            ),
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit":"f8"}));
+        assert_eq!(enter(&mut app, SIZE), None);
+        assert!(
+            crate::view::frame(&app, SIZE)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("f8 confirm"))
+        );
+        let submit = Key::Function(8, false);
+        assert!(
+            matches!(app.drafting_key(submit.clone(), SIZE), Some(Op::Export { text, .. }) if text == "ship it")
+        );
+        assert_eq!(app.drafting_key(submit, SIZE), None);
     }
 
     #[test]
