@@ -331,7 +331,17 @@ fn activity_grid(days: &[ActivityDay], window: &Window) -> impl IntoElement {
         .child("Less to more · shade represents tokens per UTC day")
 }
 
-fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPalette) -> Div {
+fn quota_windows(
+    provider: &str,
+    account: Option<&str>,
+    windows: &[QuotaWindow],
+    colors: crate::presentation::ShellPalette,
+) -> Div {
+    let provider = safe_text(provider);
+    let identity = account.map_or_else(
+        || provider.clone(),
+        |account| format!("{provider} ({})", safe_text(account)),
+    );
     let mut body = div().flex().flex_col().gap_2();
     for (index, window) in windows.iter().enumerate() {
         let group = window
@@ -359,6 +369,12 @@ fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPale
                         row.child(
                             div()
                                 .debug_selector(|| format!("usage-quota-track-{index}"))
+                                .id(format!("usage-quota-track-{index}"))
+                                .role(Role::ProgressIndicator)
+                                .aria_label(format!("{identity} {} used", safe_text(&window.label)))
+                                .aria_min_numeric_value(0.)
+                                .aria_max_numeric_value(100.)
+                                .aria_numeric_value(percent)
                                 .w_full()
                                 .h(px(6.))
                                 .rounded_sm()
@@ -371,6 +387,17 @@ fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPale
                                         .w(gpui::relative(percent as f32 / 100.))
                                         .bg(rgb(fill)),
                                 ),
+                        )
+                    })
+                    .when(window.percent.is_none(), |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| format!("usage-quota-empty-track-{index}"))
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgb(colors.subtle))
+                                .opacity(0.5),
                         )
                     })
                     .when(!window.details.is_empty(), |row| {
@@ -452,7 +479,7 @@ fn quota_cards(
                     )
                 })
                 .when(!quota.windows.is_empty(), |card| {
-                    card.child(quota_windows(&quota.windows, colors))
+                    card.child(quota_windows(&row.label, account, &quota.windows, colors))
                 })
                 .when(!row.lines.is_empty(), |card| {
                     card.child(safe_text(&row.lines.join(" · ")))
@@ -913,6 +940,8 @@ mod tests {
                     },
                 ];
                 div().w(px(200.)).child(quota_windows(
+                    "Provider",
+                    Some("Team"),
                     &windows,
                     crate::presentation::shell_palette("light", false),
                 ))
@@ -923,6 +952,8 @@ mod tests {
         let fill = cx.debug_bounds("usage-quota-fill-0").unwrap();
         assert_eq!(track.size.width, px(200.));
         assert!((f32::from(fill.size.width) - 120.).abs() < 1.);
+        let empty = cx.debug_bounds("usage-quota-empty-track-1").unwrap();
+        assert_eq!(empty.size, track.size);
         assert!(cx.debug_bounds("usage-quota-fill-1").is_none());
     }
 }
