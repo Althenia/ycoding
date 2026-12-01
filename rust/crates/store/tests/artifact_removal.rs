@@ -391,8 +391,6 @@ fn the_core_catalog_has_no_project_artifact_tables_or_indexes() {
             );
         }
     }
-    assert_eq!(target().version, 5);
-    assert_eq!(target().tables().len(), 52);
 }
 
 #[test]

@@ -971,6 +971,12 @@ mod tests {
             self.root.join("synthetic.redb")
         }
 
+        fn restored(&self) -> PathBuf {
+            let restored = self.root.join("restored.redb");
+            std::fs::copy(backup::path(&self.path()), &restored).unwrap();
+            restored
+        }
+
         fn decimal(unknown: bool, mixed_sign: bool) -> Self {
             let fixture = Self::new(unknown);
             let database = redb::Database::open(fixture.path()).unwrap();
@@ -1046,6 +1052,7 @@ mod tests {
                 }
             }
             let catalog = native::catalog(DatabaseKind::Core);
+            super::super::artifact_removal::apply(&write, previous()).unwrap();
             let existing = previous().names();
             for name in catalog.names() {
                 if !existing.contains(&name) {
@@ -1114,7 +1121,7 @@ mod tests {
             super::super::core(&path, Options::core(), |_| Ok(u64::MAX)).unwrap(),
             Outcome::Upgraded(Predecessor::BeforeNonnegativeUsageCost)
         );
-        for upgraded in [&path, &backup::path(&path)] {
+        for upgraded in [&path, &fixture.restored()] {
             let store = Store::open(
                 upgraded,
                 Options::core(),
@@ -1142,8 +1149,9 @@ mod tests {
             );
             drop(snapshot);
             store.shutdown().unwrap();
-            assert!(backup::upgrade_path(upgraded).exists());
         }
+        assert!(backup::upgrade_path(&path).exists());
+        assert!(backup::upgrade_path(&backup::path(&path)).exists());
         assert_eq!(
             super::super::core(&path, Options::core(), |_| panic!(
                 "current store requested backup space"
@@ -1469,7 +1477,7 @@ mod tests {
             assert!(!backup::upgrade_path(&path).exists());
             assert!(backup::upgrade_path(&pruned).exists());
             let store = Store::open(
-                &pruned,
+                fixture.restored(),
                 Options::core(),
                 native::catalog(DatabaseKind::Core),
             )
@@ -1520,7 +1528,7 @@ mod tests {
             upgrade::core(&path, Options::core(), |_| Ok(u64::MAX)).unwrap(),
             Outcome::Upgraded(Predecessor::BeforeUsageDecimal)
         );
-        for upgraded in [&path, &backup::path(&path)] {
+        for upgraded in [&path, &fixture.restored()] {
             let store = Store::open(
                 upgraded,
                 Options::core(),

@@ -242,6 +242,8 @@ fn owned_panic_and_already_queued_fenced_work_each_report_their_terminal_failure
     release.send(()).unwrap();
     assert!(first_result.recv_timeout(BOUND).unwrap());
     assert!(second_result.recv_timeout(BOUND).unwrap());
+    assert!(store.is_fenced());
+    store.shutdown().unwrap();
     assert!(matches!(
         first_result.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
@@ -250,7 +252,6 @@ fn owned_panic_and_already_queued_fenced_work_each_report_their_terminal_failure
         second_result.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
-    assert!(store.is_fenced());
 }
 
 #[test]
