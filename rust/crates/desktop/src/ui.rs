@@ -687,6 +687,7 @@ pub struct ModelChoice {
 pub struct Message {
     pub id: String,
     pub created: u64,
+    pub streaming: bool,
     pub author: String,
     pub text: String,
     pub from_user: bool,

@@ -115,6 +115,7 @@ pub struct CacheTokens {
 pub struct Message {
     pub id: String,
     pub created: u64,
+    pub streaming: bool,
     pub author: String,
     pub text: String,
     pub from_user: bool,
@@ -838,9 +839,11 @@ impl Workspace {
                 }
                 _ => continue,
             };
+            let time = field(message, "time")?;
             messages.push(Message {
                 id,
-                created: integer(field(message, "time")?, "created")?,
+                created: integer(time, "created")?,
+                streaming: role == "assistant" && time.get("completed").is_none_or(Value::is_null),
                 author,
                 text,
                 from_user,

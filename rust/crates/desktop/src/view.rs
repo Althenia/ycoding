@@ -872,6 +872,10 @@ pub(crate) enum TranscriptBlock {
         index: usize,
         text: String,
     },
+    Reasoning {
+        index: usize,
+        text: String,
+    },
     Tools {
         index: usize,
         summary: String,
@@ -891,14 +895,18 @@ pub(crate) fn transcript_blocks(
         }];
     }
 
-    let is_tool = |part: &MessagePart| matches!(part, MessagePart::Tool { .. });
+    let part_kind = |part: &MessagePart| match part {
+        MessagePart::Tool { .. } => 0,
+        MessagePart::Reasoning(_) => 1,
+        _ => 2,
+    };
     let mut blocks = Vec::new();
     let mut start = 0;
     for run in message
         .parts
-        .chunk_by(|left, right| is_tool(left) == is_tool(right))
+        .chunk_by(|left, right| part_kind(left) == part_kind(right))
     {
-        if is_tool(&run[0]) {
+        if matches!(run[0], MessagePart::Tool { .. }) {
             let parts = run.iter().collect::<Vec<_>>();
             let mut index = start;
             for group in crate::presentation::tool_disclosures(&parts, presentation.grouping) {
@@ -932,10 +940,25 @@ pub(crate) fn transcript_blocks(
                 });
                 index += group.len();
             }
+        } else if matches!(run[0], MessagePart::Reasoning(_)) {
+            let text = run
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::Reasoning(text) if !text.trim().is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !text.is_empty() {
+                blocks.push(TranscriptBlock::Reasoning {
+                    index: start,
+                    text: bounded_transcript_text(&text),
+                });
+            }
         } else {
             let text = run
                 .iter()
-                .filter_map(|part| transcript_part(part, presentation.thinking))
+                .filter_map(|part| transcript_part(part, false))
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if !text.is_empty() {
@@ -1525,6 +1548,7 @@ mod transcript_projection_tests {
         let message = Message {
             id: "msg_test".into(),
             created: 1,
+            streaming: false,
             author: "Build".into(),
             text: String::new(),
             from_user: false,
@@ -1542,12 +1566,14 @@ mod transcript_projection_tests {
             TranscriptBlock::Tools { index: 0, summary, evidence },
             TranscriptBlock::Text { index: 2, text },
             TranscriptBlock::Tools { index: 3, .. },
+            TranscriptBlock::Reasoning { index: 4, text: reasoning },
             TranscriptBlock::Tools { index: 5, .. },
         ] if summary == "2 tools · 1 failed"
             && evidence[0].contains("first output")
             && evidence[1].contains("second output")
             && !evidence[1].contains("forbidden")
-            && text == "Prose separates runs."));
+            && text == "Prose separates runs."
+            && reasoning == "Hidden thought"));
         let separate = transcript_blocks(
             &message,
             Presentation {
@@ -1561,7 +1587,7 @@ mod transcript_projection_tests {
             TranscriptBlock::Tools { index: 1, summary: second, .. },
             TranscriptBlock::Text { index: 2, .. },
             TranscriptBlock::Tools { index: 3, .. },
-            TranscriptBlock::Text { index: 4, text },
+            TranscriptBlock::Reasoning { index: 4, text },
             TranscriptBlock::Tools { index: 5, .. },
         ] if first == "first (completed)" && second == "second (error)" && text.contains("Hidden thought")));
     }

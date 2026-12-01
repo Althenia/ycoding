@@ -115,6 +115,7 @@ impl Scene {
                 ui::Message {
                     id: "msg_prompt_239".into(),
                     created: 240,
+                    streaming: false,
                     author: "You".into(),
                     text: PROMPT.into(),
                     from_user: true,
@@ -131,6 +132,7 @@ impl Scene {
                 ui::Message {
                     id: "msg_response".into(),
                     created: 500,
+                    streaming: self == Self::Streaming,
                     author: "build".into(),
                     text: REPLY.into(),
                     from_user: false,

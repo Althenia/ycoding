@@ -776,15 +776,30 @@ fn transcript_rows(
                         text: text.into(),
                     });
                 }
+                TranscriptBlock::Reasoning { index, text } => {
+                    row = row.child(TranscriptDisclosure {
+                        id: format!("reasoning-{}-{}-{index}", messages.revision, message.id)
+                            .into(),
+                        summary: if message.streaming {
+                            "Thinking"
+                        } else {
+                            "Thought"
+                        }
+                        .into(),
+                        evidence: vec![text],
+                        initially_open: presentation.thinking,
+                    });
+                }
                 TranscriptBlock::Tools {
                     index,
                     summary,
                     evidence,
                 } => {
-                    row = row.child(ToolDisclosure {
+                    row = row.child(TranscriptDisclosure {
                         id: format!("tools-{}-{}-{index}", messages.revision, message.id).into(),
                         summary,
                         evidence,
+                        initially_open: false,
                     });
                 }
             }
@@ -858,15 +873,20 @@ fn transcript_rows(
 }
 
 #[derive(IntoElement)]
-struct ToolDisclosure {
+struct TranscriptDisclosure {
     id: SharedString,
     summary: String,
     evidence: Vec<String>,
+    initially_open: bool,
 }
 
-impl RenderOnce for ToolDisclosure {
+impl RenderOnce for TranscriptDisclosure {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let state = window.use_keyed_state(
+            format!("{}-{}", self.id, self.initially_open),
+            cx,
+            |_, _| self.initially_open,
+        );
         let open = *state.read(cx);
         let keyboard = state.clone();
         let pointer = state.clone();
@@ -1050,6 +1070,30 @@ impl RenderOnce for TranscriptText {
 mod conversation_layout_tests {
     use super::*;
     use gpui::{Context, TestAppContext, px, size};
+
+    #[gpui::test]
+    fn reasoning_disclosure_opens_from_keyboard_and_closes_with_pointer(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                TranscriptDisclosure {
+                    id: "reasoning-fixture".into(),
+                    summary: "Thinking".into(),
+                    evidence: vec!["Synthetic thought".into()],
+                    initially_open: false,
+                }
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        let summary = cx.debug_bounds("reasoning-fixture-summary").unwrap();
+        assert!(cx.debug_bounds("reasoning-fixture-evidence").is_none());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("reasoning-fixture-evidence").is_some());
+        cx.simulate_click(summary.center(), Default::default());
+        assert!(cx.debug_bounds("reasoning-fixture-evidence").is_none());
+    }
 
     #[gpui::test]
     fn composer_and_transcript_share_the_conversation_gutters(cx: &mut TestAppContext) {

@@ -2661,6 +2661,7 @@ async fn refresh_with_usage(
                     .map(|message| ui::Message {
                         id: message.id,
                         created: message.created,
+                        streaming: message.streaming,
                         author: message.author,
                         text: message.text,
                         from_user: message.from_user,
@@ -5398,6 +5399,7 @@ mod workspace_page_tests {
         let rendered = ui::Message {
             id: message.id.clone(),
             created: message.created,
+            streaming: message.streaming,
             author: message.author.clone(),
             text: message.text.clone(),
             from_user: message.from_user,
@@ -5430,6 +5432,7 @@ mod workspace_page_tests {
         let rendered = ui::Message {
             id: message.id.clone(),
             created: message.created,
+            streaming: message.streaming,
             author: message.author.clone(),
             text: message.text.clone(),
             from_user: message.from_user,
@@ -5446,6 +5449,7 @@ mod workspace_page_tests {
         let message = ui::Message {
             id: "msg_example".into(),
             created: 1,
+            streaming: false,
             author: "Agent".into(),
             text: String::new(),
             from_user: false,
