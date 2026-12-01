@@ -2630,6 +2630,7 @@ impl Desktop {
                 }))
                 .flex_1()
                 .min_w_0()
+                .when(state.page == Page::Chat, |title| title.text_size(px(16.)))
                 .truncate(),
             )
             .child(
@@ -2722,7 +2723,25 @@ impl Desktop {
                 }
             }
         };
-        let content = column()
+        let (chat_header, inner_header) = if state.page == Page::Chat {
+            (
+                Some(
+                    header.relative().w_full().px_6().child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(1.))
+                            .bg(rgb(edge)),
+                    ),
+                ),
+                None,
+            )
+        } else {
+            (None, Some(header))
+        };
+        let inner = column()
             .scene_probe("reading-track")
             .w_full()
             .max_w(px(
@@ -2741,7 +2760,7 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .child(header)
+            .children(inner_header)
             .when_some(self.notice(), |view, notice| {
                 view.child(
                     div()
@@ -2751,6 +2770,14 @@ impl Desktop {
                 )
             })
             .child(body);
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .children(chat_header)
+            .child(inner);
         let show_companion = state.page == Page::Chat
             && self.companion.state.open
             && self.chrome_proposal.is_none()
