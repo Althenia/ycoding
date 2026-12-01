@@ -471,6 +471,11 @@ jobs:
           for viewport in 1180x645 1181x645; do
             "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
           done
+          for viewport in 1000x600 1440x645; do
+            for scene in context-meter context-breakdown; do
+              "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
+            done
+          done
           "$fixture" --editor-focus 1000x600 || outcome=1
           exit "$outcome"
 
