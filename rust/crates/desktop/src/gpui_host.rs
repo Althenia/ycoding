@@ -3009,13 +3009,16 @@ impl Desktop {
                 let _ = release.send(Action::EndRailDrag);
             })
             .on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
+                let Some(desktop) = &root.0 else {
+                    return;
+                };
                 let modifiers = event.keystroke.modifiers;
                 if event.keystroke.key == "escape"
                     && let Some(action) = escape.clone()
                     && (!matches!(action, Action::CloseSystem)
-                        || root.system != Some(management::Tab::Providers)
+                        || desktop.system != Some(management::Tab::Providers)
                         || keyboard::provider_dialog_escape(
-                            root.inputs.values().any(Input::is_composing),
+                            desktop.inputs.values().any(Input::is_composing),
                             [
                                 modifiers.alt,
                                 modifiers.control,

@@ -2,7 +2,7 @@ use std::{ops::Range, rc::Rc};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Div, FocusHandle, HighlightStyle, MouseButton, Role,
-    ScrollHandle, SharedString, Stateful, StyledText, Toggled, Window, div, prelude::*, rgb,
+    ScrollHandle, SharedString, Stateful, StyledText, Toggled, Window, div, prelude::*, px, rgb,
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
