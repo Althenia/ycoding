@@ -946,6 +946,47 @@ fn startup_refuses_to_seal_a_first_pruning_backup_after_the_canonical_snapshot_h
 }
 
 #[test]
+fn pruning_retry_seals_a_backup_when_the_store_rows_still_match() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = interrupted_first_prune_backup(&path);
+    let backup_before = std::fs::read(backup::path(&path)).unwrap();
+
+    assert_eq!(
+        store
+            .prepare_pruning(NOW + 1, |_| panic!("retry must use the existing backup"))
+            .unwrap(),
+        backup::Status::Ready
+    );
+    assert_eq!(std::fs::read(backup::path(&path)).unwrap(), backup_before);
+    assert!(backup::marker(&path).is_file());
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn pruning_retry_refuses_to_seal_a_backup_that_misses_later_commits() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = interrupted_first_prune_backup(&path);
+    store
+        .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_later", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let backup_before = std::fs::read(backup::path(&path)).unwrap();
+
+    assert!(matches!(
+        store
+            .prepare_pruning(NOW + 1, |_| panic!("retry must use the existing backup"))
+            .unwrap(),
+        backup::Status::Blocked { .. }
+    ));
+    assert_eq!(std::fs::read(backup::path(&path)).unwrap(), backup_before);
+    assert!(!backup::marker(&path).exists());
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn startup_preserves_a_foreign_first_pruning_marker_even_when_both_databases_match() {
     let directory = Directory::new();
     let path = directory.database();

@@ -443,23 +443,24 @@ impl State {
         let result = (|| {
             let budget = Budget::for_store(source)?;
             if target.try_exists()? {
+                if !completion.try_exists()? {
+                    let snapshot = snapshot()?;
+                    seal_first_backup(source, &snapshot.read, catalog, metadata, &budget)?;
+                    self.verified = true;
+                    return Ok(());
+                }
                 if !std::fs::symlink_metadata(&target)?.is_file() {
                     return Err(Error::Rejected("backup is not a regular file"));
                 }
-                let completed = completion.try_exists()?;
-                if !self.verified || !completed {
+                if !self.verified {
                     verify(&target, catalog, metadata, &budget, None)?;
                 }
                 let seal = seal(metadata, std::fs::metadata(&target)?.len());
-                if completed {
-                    if !std::fs::symlink_metadata(&completion)?.is_file()
-                        || std::fs::metadata(&completion)?.len() != seal.len() as u64
-                        || std::fs::read(&completion)? != seal
-                    {
-                        return Err(Error::Rejected("backup completion marker mismatch"));
-                    }
-                } else {
-                    publish_marker(&completion, &seal, &budget)?;
+                if !std::fs::symlink_metadata(&completion)?.is_file()
+                    || std::fs::metadata(&completion)?.len() != seal.len() as u64
+                    || std::fs::read(&completion)? != seal
+                {
+                    return Err(Error::Rejected("backup completion marker mismatch"));
                 }
                 self.verified = true;
                 return Ok(());
