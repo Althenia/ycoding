@@ -896,7 +896,7 @@ mod tests {
         editor.replace("ab ");
         editor.attach(vec![clipboard::File {
             name: "staged.png".into(),
-            mime: "image/png".into(),
+            mime: "image/png",
             bytes: vec![1],
         }]);
         editor.insert("tail");
