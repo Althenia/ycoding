@@ -461,7 +461,8 @@ impl Core {
                 )
             })),
         ));
-        let configuration = factory.configuration(&global)?;
+        // Location composition resolves prompts with the repository layer available.
+        let configuration = factory.configuration_with_agents(&global, Vec::new())?;
         let sessions = Service::new(client.clone());
         reconcile(&sessions, &client).await?;
         let keep_awake = ycoding_core::platform::keep_awake::Service::open(
