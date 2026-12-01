@@ -1,5 +1,6 @@
 use crate::{
     dialog::{self, PANEL, Panel, SUBDUED, TEXT, style},
+    keymap::DIALOG_PROMPT_SUBMIT,
     palette::Command,
     session::App,
     terminal::{self, Editor, Frame, Key},
@@ -45,6 +46,7 @@ pub(crate) enum Form {
 pub(crate) struct Prompt {
     pub form: Form,
     pub input: Editor,
+    leader: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,10 +144,14 @@ pub(crate) fn toast(
     });
 }
 
-fn open(app: &mut App, form: Form, value: &str) {
+pub(crate) fn open(app: &mut App, form: Form, value: &str) {
     let mut input = Editor::default();
     input.insert(value);
-    app.actions.prompt = Some(Prompt { form, input });
+    app.actions.prompt = Some(Prompt {
+        form,
+        input,
+        leader: None,
+    });
 }
 
 pub(crate) fn reverted(app: &App) -> bool {
@@ -453,11 +459,26 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let Some(prompt) = app.actions.prompt.as_mut() else {
         return Next::None;
     };
+    if matches!(prompt.form, Form::Goal)
+        && key != Key::Escape
+        && app.keymap.uses_leader(DIALOG_PROMPT_SUBMIT)
+        && app.keymap.leader(&key)
+    {
+        prompt.leader = Some(Instant::now());
+        return Next::None;
+    }
+    let prefixed = prompt
+        .leader
+        .take()
+        .is_some_and(|started| started.elapsed() <= app.settings.leader_timeout());
     match key {
         Key::Escape => app.actions.prompt = None,
         key if match prompt.form {
             Form::Rename => key == Key::Enter,
-            Form::Goal => app.keymap.dialog_prompt_submit(&key),
+            Form::Goal => app
+                .keymap
+                .commands(prefixed, &key)
+                .contains(&DIALOG_PROMPT_SUBMIT),
         } =>
         {
             let value = prompt.input.text().trim().to_owned();
@@ -469,6 +490,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 Form::Goal => Op::Goal(value),
             });
         }
+        _ if prefixed => {}
         Key::Enter | Key::Newline | Key::Tab | Key::Wheel { .. } | Key::Click { .. } => {}
         key => prompt.input.edit(key),
     }
@@ -846,7 +868,10 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     if let Some(prompt) = &app.actions.prompt {
         let submit = match prompt.form {
             Form::Rename => "Enter".into(),
-            Form::Goal => app.keymap.dialog_prompt_hint(),
+            Form::Goal => app
+                .keymap
+                .display(DIALOG_PROMPT_SUBMIT)
+                .replace("enter", "Enter"),
         };
         dialog::overlay(frame, prompt_panel(prompt, submit, size));
     }
@@ -965,6 +990,42 @@ mod tests {
         assert!(matches!(key(&mut app, submit, size), Next::None));
         assert!(
             matches!(key(&mut app, Key::Enter, size), Next::Act(Op::Rename(value)) if value == "New title")
+        );
+    }
+
+    #[test]
+    fn goal_dialog_uses_leader_submit_without_remapping_rename() {
+        let size = (80, 24);
+        let mut app = self::app(manual(false));
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit": "<leader>g"}));
+        for ch in "/goal".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        assert!(app.press(Key::Enter, size).is_none());
+        assert!(engaged(&app));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("⌃x g confirm"))
+        );
+        assert!(
+            app.press(Key::Paste("Keep this goal".into()), size)
+                .is_none()
+        );
+        for stroke in [Key::Enter, Key::Ctrl('x'), Key::Char('p'), Key::Ctrl('x')] {
+            assert!(app.press(stroke, size).is_none());
+        }
+        assert!(matches!(
+            app.press(Key::Char('g'), size),
+            Some(Op::Goal(text)) if text == "Keep this goal"
+        ));
+
+        open(&mut app, Form::Rename, "New title");
+        assert!(app.press(Key::Ctrl('x'), size).is_none());
+        assert!(app.press(Key::Char('g'), size).is_none());
+        assert!(
+            matches!(app.press(Key::Enter, size), Some(Op::Rename(text)) if text == "New titleg")
         );
     }
 

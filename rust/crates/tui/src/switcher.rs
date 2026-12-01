@@ -1,12 +1,12 @@
 use crate::{
-    actions::{Form, Prompt, Variant, failure, toast},
+    actions::{self, Form, Variant, failure, toast},
     chrome::{DESTRUCTIVE_TEXT, ERROR, WARNING},
     dialog::{
         self, FOCUSED, FOCUSED_TEXT, Layout, PANEL, Panel, SUBDUED, Select, SelectOption, TEXT,
         View, style,
     },
     session::{App, Modal},
-    terminal::{self, Editor, Key, Line},
+    terminal::{self, Key, Line},
     wire::{self, field},
 };
 use crossterm::style::{Attribute, Color, ContentStyle};
@@ -306,13 +306,8 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             })
         }
         (Some("session_rename"), Some(session), Some(id)) => {
-            let mut input = Editor::default();
-            input.insert(title(&session));
             app.modal = Modal::None;
-            app.actions.prompt = Some(Prompt {
-                form: Form::Rename,
-                input,
-            });
+            actions::open(app, Form::Rename, title(&session));
             app.switcher.renaming = Some(id);
             Next::None
         }
