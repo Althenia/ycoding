@@ -113,6 +113,7 @@ pub(crate) enum Command {
     HalfPageUp,
     HalfPageDown,
     Chrome,
+    IsolatedBrowser,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -970,6 +971,14 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
+        Command::IsolatedBrowser,
+        "Isolated browser",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
         Command::Context,
         "Open context breakdown",
         "Session",
@@ -1308,6 +1317,8 @@ mod tests {
             Some(&"Fork session".to_owned())
         );
         assert!(position("Connect Chrome") > position("Move session"));
+        assert!(position("Isolated browser") > position("Connect Chrome"));
+        assert!(position("Open context breakdown") > position("Isolated browser"));
         assert!(position("Pending decisions").is_some());
     }
 

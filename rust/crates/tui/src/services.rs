@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::{ops::Range, time::Duration};
 use tokio::time::timeout;
 use ycoding_client::{Client, Location, Scope};
+use ycoding_schema::{JsonPath, LosslessString, ObjectDecoder, isolated_browser};
 
 pub(crate) const DOCS: &str = "https://ycoding.althenia.app/docs";
 const DOTS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -23,6 +24,7 @@ const REMOTE_HINT: &str =
     "Run `ycoding service set hostname 0.0.0.0` to access the service remotely.";
 
 pub(crate) struct State {
+    isolated_browser_serial: u64,
     pub keep_awake: Option<Value>,
     pub remote: RemoteState,
     pub telemetry: bool,
@@ -33,6 +35,7 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            isolated_browser_serial: 0,
             keep_awake: None,
             remote: RemoteState::default(),
             telemetry: false,
@@ -224,7 +227,138 @@ pub(crate) enum Dialog {
     },
     Dots(Box<Dots>),
     Pair(Pair),
+    IsolatedBrowser(IsolatedBrowser),
     Connect(Box<crate::connect::Connect>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserOrigin {
+    session: String,
+    location: Location,
+    epoch: String,
+    serial: u64,
+}
+
+impl BrowserOrigin {
+    fn capture(app: &mut App) -> Option<Self> {
+        let session = app.id.clone()?;
+        app.services.isolated_browser_serial += 1;
+        Some(Self {
+            session,
+            location: app.location.clone(),
+            epoch: app.backend_epoch().to_owned(),
+            serial: app.services.isolated_browser_serial,
+        })
+    }
+
+    fn current(&self, app: &App) -> bool {
+        app.id.as_deref() == Some(self.session.as_str())
+            && app.location == self.location
+            && app.backend_epoch() == self.epoch
+    }
+}
+
+pub(crate) struct IsolatedBrowser {
+    origin: BrowserOrigin,
+    status: BrowserStatus,
+}
+
+pub(crate) enum BrowserStatus {
+    Loading,
+    Reported {
+        label: &'static str,
+        reason: Option<String>,
+        target: Option<String>,
+    },
+    Failed(String),
+}
+
+impl BrowserStatus {
+    fn read(session: &str, result: Result<isolated_browser::Status, String>) -> Self {
+        let status = match result {
+            Ok(status) => status,
+            Err(message) => return Self::Failed(message),
+        };
+        if status
+            .tab
+            .as_ref()
+            .is_some_and(|tab| tab.session_id.as_lossless() != &LosslessString::from(session))
+        {
+            return Self::Failed(
+                "Browser status belongs to another Session. Refresh to check again.".into(),
+            );
+        }
+        let label = match status.state {
+            isolated_browser::State::Unavailable => "Unavailable",
+            isolated_browser::State::Starting => "Starting",
+            isolated_browser::State::Ready => "Ready",
+            isolated_browser::State::Paused => "Paused",
+            isolated_browser::State::Stopped => "Stopped",
+        };
+        let target = status.tab.and_then(|tab| {
+            let page = tab.page;
+            Some(format!(
+                "{}{}",
+                page.origin.to_utf8().ok()?,
+                page.path.to_utf8().ok()?
+            ))
+        });
+        Self::Reported {
+            label,
+            reason: status.reason.and_then(|reason| reason.to_utf8().ok()),
+            target,
+        }
+    }
+}
+
+impl IsolatedBrowser {
+    fn panel(&self, app: &App, size: (usize, usize)) -> Panel {
+        let (x, y, width, height) = dialog::palette_geometry(size);
+        let ink = |role, bold| style(role, PANEL, bold);
+        let visible =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
+        let line = |text, role, bold| row(width, vec![(2, text, ink(role, bold))]);
+        let (state, reason, target) = if !self.origin.current(app) {
+            (
+                "Status unknown",
+                Some("The Session or connection changed. Refresh to check again."),
+                None,
+            )
+        } else {
+            match &self.status {
+                BrowserStatus::Loading => ("Loading", None, None),
+                BrowserStatus::Failed(message) => ("Status unknown", Some(message.as_str()), None),
+                BrowserStatus::Reported {
+                    label,
+                    reason,
+                    target,
+                } => (*label, reason.as_deref(), target.as_deref()),
+            }
+        };
+        let wrap =
+            |text: &str| crate::projects::wrap(&visible(text), width.saturating_sub(4).max(1));
+        let reason = reason
+            .into_iter()
+            .flat_map(wrap)
+            .map(|text| line(text, ERROR, false));
+        let target = target
+            .into_iter()
+            .flat_map(|text| wrap(&format!("Target {text}")))
+            .map(|text| line(text, SUBDUED, false));
+        let mut lines = vec![
+            line("Isolated browser".into(), TEXT, true),
+            line(state.into(), TEXT, false),
+        ];
+        lines.extend(reason.chain(target).take(height.saturating_sub(3)));
+        lines.push(line("r refresh · esc close".into(), SUBDUED, false));
+        Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -259,6 +393,7 @@ pub(crate) enum Pair {
 #[derive(Debug)]
 pub(crate) enum Request {
     KeepAwakeGet,
+    IsolatedBrowser(BrowserOrigin),
     KeepAwakeSet(bool),
     Remote(u64, Option<bool>),
     Telemetry,
@@ -273,6 +408,7 @@ pub(crate) enum Request {
 
 pub(crate) enum Response {
     KeepAwake(Option<bool>, Result<Value, String>),
+    IsolatedBrowser(BrowserOrigin, BrowserStatus),
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
@@ -301,6 +437,18 @@ pub(crate) fn startup(app: &mut App) -> Vec<Request> {
 
 pub(crate) fn open(app: &mut App, command: Command) -> Next {
     let (dialog, requests) = match command {
+        Command::IsolatedBrowser => {
+            let Some(origin) = BrowserOrigin::capture(app) else {
+                return Next::None;
+            };
+            (
+                Dialog::IsolatedBrowser(IsolatedBrowser {
+                    origin: origin.clone(),
+                    status: BrowserStatus::Loading,
+                }),
+                vec![Request::IsolatedBrowser(origin)],
+            )
+        }
         Command::Status => (
             Dialog::Status(List::default()),
             vec![
@@ -1050,6 +1198,18 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
 
 fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) -> (bool, Next) {
     match dialog {
+        Dialog::IsolatedBrowser(browser) => match key {
+            Key::Escape => (false, Next::None),
+            Key::Char('r') => match BrowserOrigin::capture(app) {
+                Some(origin) => {
+                    browser.origin = origin.clone();
+                    browser.status = BrowserStatus::Loading;
+                    (true, Next::Requests(vec![Request::IsolatedBrowser(origin)]))
+                }
+                None => (false, Next::None),
+            },
+            _ => (true, Next::None),
+        },
         Dialog::Status(list) => {
             let items = status_items(app);
             let spec = spec("Status", &items);
@@ -1233,6 +1393,7 @@ fn dots_key(online: bool, dots: &mut Dots, key: Key, size: (usize, usize)) -> (b
 
 pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
     match dialog {
+        Dialog::IsolatedBrowser(browser) => browser.panel(app, size),
         Dialog::Status(list) => {
             let items = status_items(app);
             crate::listing::panel(&spec("Status", &items), list, size)
@@ -1508,6 +1669,13 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
         })
     };
     match request {
+        Request::IsolatedBrowser(origin) => {
+            let status = BrowserStatus::read(
+                &origin.session,
+                isolated_browser_status(client, &origin.session).await,
+            );
+            Response::IsolatedBrowser(origin, status)
+        }
         Request::KeepAwakeGet => {
             Response::KeepAwake(None, data(machine("keepAwake.get", json!({})).await))
         }
@@ -1592,6 +1760,34 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
     }
 }
 
+async fn isolated_browser_status(
+    client: &Client,
+    session: &str,
+) -> Result<isolated_browser::Status, String> {
+    let result = timeout(
+        wire::READ_TIMEOUT,
+        client.call(
+            "isolatedBrowser.status",
+            Scope::Session(session.into()),
+            wire::encode(json!({"params": {"sessionID": session}})),
+        ),
+    )
+    .await
+    .map_err(|_| "Reading isolated browser status timed out.".to_owned())?
+    .map_err(crate::actions::failure)?;
+    decode_isolated_browser_status(result)
+}
+
+fn decode_isolated_browser_status(
+    result: ycoding_client::Domain,
+) -> Result<isolated_browser::Status, String> {
+    let value = ycoding_client::to_json(result).map_err(|error| error.to_string())?;
+    let path = JsonPath::default();
+    ObjectDecoder::new(&value, &path)
+        .and_then(|result| result.field("data"))
+        .map_err(|_| "The backend returned an invalid isolated browser status.".to_owned())
+}
+
 pub(crate) async fn call(
     client: &Client,
     operation: &'static str,
@@ -1608,6 +1804,15 @@ pub(crate) async fn call(
 
 pub(crate) fn settle(app: &mut App, response: Response) {
     match response {
+        Response::IsolatedBrowser(origin, status) => {
+            if origin.current(app)
+                && let Modal::Service(dialog) = &mut app.modal
+                && let Dialog::IsolatedBrowser(browser) = dialog.as_mut()
+                && browser.origin == origin
+            {
+                browser.status = status;
+            }
+        }
         Response::KeepAwake(None, result) => {
             app.services.keep_awake =
                 Some(result.unwrap_or_else(|message| json!({"state":"error","message":message})));
@@ -1736,8 +1941,9 @@ pub(crate) fn palette_status(app: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, Command, Dialog, Info, Key, Location, Modal, Next, Request, Response, Value, dialog,
-        encode_qr, json, key, open, palette_status, panel, settle,
+        App, BrowserOrigin, BrowserStatus, Command, Dialog, Info, Key, Location, Modal, Next,
+        Request, Response, Value, decode_isolated_browser_status, dialog, encode_qr, json, key,
+        open, palette_status, panel, settle, wire,
     };
     use crate::{
         launch::Selection,
@@ -1870,6 +2076,127 @@ mod tests {
             password: String::new(),
         };
         app
+    }
+
+    fn isolated_browser_request(next: Next) -> BrowserOrigin {
+        let Next::Requests(mut requests) = next else {
+            panic!("expected a browser status read")
+        };
+        assert_eq!(requests.len(), 1);
+        let Request::IsolatedBrowser(origin) = requests.remove(0) else {
+            panic!("expected an isolated browser status read")
+        };
+        origin
+    }
+
+    fn browser_read_result(origin: BrowserOrigin, result: Value) -> Response {
+        let status = decode_isolated_browser_status(wire::encode(result));
+        let status = BrowserStatus::read(&origin.session, status);
+        Response::IsolatedBrowser(origin, status)
+    }
+
+    #[test]
+    fn isolated_browser_palette_reads_and_refreshes_status_without_mutations() {
+        let mut app = app();
+        let size = (48, 16);
+        app.press(Key::Ctrl('p'), size);
+        for ch in "isolated browser".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size);
+        let Modal::Service(dialog) = &app.modal else {
+            panic!("expected a service dialog")
+        };
+        let Dialog::IsolatedBrowser(browser) = dialog.as_ref() else {
+            panic!("expected isolated browser status")
+        };
+        let first = browser.origin.clone();
+        assert_eq!(first.session, "ses_palette_keyboard");
+        assert_eq!(first.location, app.location);
+        assert!(render(&app, size).contains("Loading"));
+        let second = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        settle(
+            &mut app,
+            browser_read_result(
+                first,
+                json!({
+                    "data": { "mode": "isolated", "state": "stopped" }
+                }),
+            ),
+        );
+        assert!(render(&app, size).contains("Loading"));
+        settle(
+            &mut app,
+            browser_read_result(
+                second,
+                json!({
+                    "data": { "mode": "isolated", "state": "unavailable",
+                        "reason": "Isolated browser requires macOS arm64" }
+                }),
+            ),
+        );
+        let screen = render(&app, size);
+        assert!(screen.contains("Unavailable"));
+        assert!(screen.contains("Isolated browser requires macOS arm64"));
+        for control in ['s', 'p', 'x'] {
+            assert!(matches!(
+                key(&mut app, Key::Char(control), size),
+                Next::None
+            ));
+        }
+        let closed = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        app.press(Key::Escape, size);
+        settle(
+            &mut app,
+            browser_read_result(
+                closed,
+                json!({
+                    "data": { "mode": "isolated", "state": "starting" }
+                }),
+            ),
+        );
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn isolated_browser_rejects_foreign_tabs_and_obsolete_locations() {
+        let mut app = app();
+        let size = (85, 20);
+        let first = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+        let fixture = |session: &str| {
+            json!({
+                "data": { "mode": "isolated", "state": "ready", "tab": {
+                    "id": "btab_fixture", "sessionID": session, "title": "Hidden title",
+                    "page": {"origin": "https://example.test", "path": "/page"},
+                    "status": "shared", "generation": 1, "documentGeneration": 1,
+                    "observationRevision": 0
+                }}
+            })
+        };
+        settle(&mut app, browser_read_result(first, fixture("ses_other")));
+        let screen = render(&app, size);
+        assert!(screen.contains("another Session"));
+        assert!(!screen.contains("example.test"));
+
+        let second = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        app.location.directory.push_str("/moved");
+        settle(
+            &mut app,
+            browser_read_result(second, fixture("ses_palette_keyboard")),
+        );
+        let screen = render(&app, size);
+        assert!(screen.contains("Session or connection changed"));
+        assert!(!screen.contains("example.test"));
+
+        let third = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        settle(
+            &mut app,
+            browser_read_result(third, fixture("ses_palette_keyboard")),
+        );
+        let screen = render(&app, size);
+        assert!(screen.contains("Ready"));
+        assert!(screen.contains("Target https://example.test/page"));
+        assert!(!screen.contains("Hidden title"));
     }
 
     fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {

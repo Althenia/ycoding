@@ -1876,7 +1876,7 @@ The Chrome setup command in the landing, Mini and Session palettes shows the [Ch
 
 ## Isolated browser availability
 
-Temporary headless browsing is started explicitly from the current Session's **Isolated browser** command, not by enabling a config key. The implementation requires macOS arm64 and installed Google Chrome major 152 or newer in its standard application location. It does not install Chrome, accept an arbitrary executable or debugging endpoint, or reuse a personal profile. Unsupported environments report unavailable; matching the version does not bypass startup capability checks.
+The native terminal’s **Isolated browser** command reads the current Session’s status and configuration errors. Press `r` to refresh or Escape to close. The Bun terminal also starts temporary headless browsing explicitly from this command. The implementation requires macOS arm64 and installed Google Chrome major 152 or newer in its standard application location. It does not install Chrome, accept an arbitrary executable or debugging endpoint, or reuse a personal profile. Unsupported environments report unavailable; matching the version does not bypass startup capability checks.
 
 The URL must use HTTP or HTTPS without embedded credentials. Stop the paired Chrome bridge before starting isolated mode, or stop isolated mode before creating extension pairing. Browser permissions and Session guardrails still govern model actions. See the [isolated-browser contract](../specs/isolated-browser.md) for temporary-state semantics, restrictions, and environment-specific validation evidence and limits.
 

@@ -720,7 +720,7 @@ enum Action {
 }
 
 impl App {
-    pub(crate) fn skills_epoch(&self) -> &str {
+    pub(crate) fn backend_epoch(&self) -> &str {
         &self.epoch
     }
 
@@ -3794,6 +3794,7 @@ impl App {
             Command::Connect
             | Command::Settings
             | Command::Status
+            | Command::IsolatedBrowser
             | Command::Pair
             | Command::Debug
             | Command::Dots

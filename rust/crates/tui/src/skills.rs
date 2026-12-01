@@ -89,7 +89,7 @@ fn request(app: &mut App, resolution: Option<[String; 2]>) -> Option<Op> {
         session,
         location: app.location.clone(),
         serial: app.skills.serial,
-        epoch: app.skills_epoch().to_owned(),
+        epoch: app.backend_epoch().to_owned(),
         resolution,
     })
 }
@@ -186,7 +186,7 @@ fn conflict_key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
             .as_ref()
             .is_some_and(|(session, epoch, location)| {
                 app.id.as_ref() == Some(session)
-                    && app.skills_epoch() == epoch
+                    && app.backend_epoch() == epoch
                     && &app.location == location
             });
     if !owned {
@@ -410,7 +410,7 @@ fn scopes(value: &Value, home: Option<&Path>, config: Option<&Path>) -> Vec<(Str
 pub(crate) fn apply(app: &mut App, outcome: Outcome) {
     if app.id.as_ref() != Some(&outcome.session)
         || app.skills.serial != outcome.serial
-        || app.skills_epoch() != outcome.epoch
+        || app.backend_epoch() != outcome.epoch
     {
         return;
     }
