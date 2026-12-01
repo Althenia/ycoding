@@ -4,8 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
 };
+use ycoding_schema::{event, schema::DateTimeUtcFromMillis, session_message};
 
 pub(crate) const PAGE: usize = 100;
+pub(crate) const HISTORY_STATUS: &str = "history-status";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Anchor {
@@ -53,6 +55,12 @@ impl Transcript {
             self.older.clear();
             self.promoted.clear();
         }
+        let anchored = same_source
+            && page.before.is_some()
+            && self
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| self.find(&anchor.id).is_some());
         let incoming = page
             .messages
             .iter()
@@ -91,6 +99,19 @@ impl Transcript {
             self.before = page.before.map(str::to_owned);
         }
         self.compaction_boundary();
+        if anchored
+            && self.before.is_some()
+            && !self.checkpoint
+            && self
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| self.find(&anchor.id).is_none())
+        {
+            self.anchor = Some(Anchor {
+                id: HISTORY_STATUS.into(),
+                line: 0,
+            });
+        }
         Ok(())
     }
 
@@ -169,11 +190,9 @@ impl Transcript {
         if self.checkpoint {
             self.before = None;
         }
-        let compaction = |message: &Value, current: bool| {
-            message["type"] == "compaction" && message["jobID"].is_string() == current
-        };
         if let Some(index) = self.messages.iter().rposition(|message| {
-            compaction(message, true)
+            message["type"] == "compaction"
+                && message["jobID"].is_string()
                 && (message["status"] != "failed"
                     || matches!(field(message, "code"), Some("cancelled" | "superseded")))
         }) && self.messages[index]["status"] == "completed"
@@ -181,9 +200,10 @@ impl Transcript {
             let settled = self.messages.remove(index);
             self.messages.insert(0, settled);
         }
-        let (running, rest) = self.messages.drain(..).partition::<Vec<_>, _>(|message| {
-            compaction(message, false) && message["status"] == "running"
-        });
+        let (running, rest) = self
+            .messages
+            .drain(..)
+            .partition::<Vec<_>, _>(legacy_running_compaction);
         self.messages = rest;
         self.messages.extend(running);
     }
@@ -331,6 +351,20 @@ impl Transcript {
             }
             "session.renamed" => self.info["title"] = data["title"].clone(),
             "session.cue.detected" | "session.recall.recorded" => {}
+            "session.synthetic" => {
+                let Some(message) = dots_write_notice(session, event) else {
+                    return Event::Resnapshot;
+                };
+                if field(&message, "id").is_some_and(|id| self.find(id).is_some()) {
+                    return Event::Ignored;
+                }
+                let index = self
+                    .messages
+                    .iter()
+                    .rposition(|message| !legacy_running_compaction(message))
+                    .map_or(0, |index| index + 1);
+                self.messages.insert(index, message);
+            }
             "session.moved"
             | "session.deleted"
             | "session.archived"
@@ -343,9 +377,7 @@ impl Transcript {
             | "session.compaction.failed"
             | "session.shell.started"
             | "session.shell.ended"
-            | "session.fileChange.recorded"
             | "session.context.observed"
-            | "session.synthetic"
             | "session.skill.activated"
             | "session.model.selected"
             | "session.agent.selected"
@@ -427,6 +459,37 @@ impl Transcript {
     }
 }
 
+fn legacy_running_compaction(message: &Value) -> bool {
+    message["type"] == "compaction"
+        && !message["jobID"].is_string()
+        && message["status"] == "running"
+}
+
+fn dots_write_notice(session: &str, event: &Value) -> Option<Value> {
+    let data = &event["data"];
+    let metadata = &data["metadata"];
+    let dots = &metadata["dots"];
+    if event["durable"]["version"] != 1
+        || field(data, "sessionID") != Some(session)
+        || metadata.as_object()?.len() != 1
+        || dots["operation"] != "write"
+        || field(dots, "path").is_none()
+    {
+        return None;
+    }
+    let event_id = event::Id::new(field(event, "id")?).ok()?;
+    let id = session_message::Id::from_event(&event_id);
+    let created = DateTimeUtcFromMillis::new(event["created"].as_f64()?).ok()?;
+    Some(json!({
+        "id": id.as_lossless().as_str()?,
+        "type": "synthetic",
+        "text": data["text"].as_str()?,
+        "description": field(data, "description")?,
+        "time": {"created": created.epoch_millis()},
+        "metadata": metadata,
+    }))
+}
+
 struct Page<'a> {
     messages: &'a [Value],
     before: Option<&'a str>,
@@ -474,6 +537,140 @@ mod tests {
             result["before"] = json!(before);
         }
         result
+    }
+
+    fn dots_write(epoch: &str, seq: u64, id: &str) -> Value {
+        json!({"id":id,"type":"session.synthetic","sourceEpoch":epoch,"created":20,
+            "durable":{"aggregateID":"ses_a","seq":seq,"version":1},
+            "data":{"sessionID":"ses_a","text":"Wrote 3 bytes to changed.rs",
+                "description":"Wrote 3 bytes to changed.rs",
+                "metadata":{"dots":{"operation":"write","path":"changed.rs","bytes":3}}}})
+    }
+
+    #[test]
+    fn dots_write_notice_renders_without_snapshot_in_transcript_order() {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_a".into()),
+        );
+        let mut page = snapshot("epoch_a", 10, None, &["msg_previous", "msg_compacting"]);
+        page["messages"][0]["time"] = json!({"created":25});
+        page["messages"][1] = json!({"id":"msg_compacting","type":"compaction","status":"running"});
+        app.transcript.latest("ses_a", "epoch_a", page).unwrap();
+        assert_eq!(
+            app.transcript
+                .event("ses_a", "epoch_a", &dots_write("epoch_a", 12, "evt_write")),
+            Event::Applied
+        );
+        assert_eq!(
+            app.transcript
+                .messages
+                .iter()
+                .filter_map(|row| field(row, "id"))
+                .collect::<Vec<_>>(),
+            ["msg_previous", "msg_write", "msg_compacting"]
+        );
+        assert_eq!(
+            app.transcript.find("msg_write"),
+            Some(&json!({"id":"msg_write","type":"synthetic",
+            "text":"Wrote 3 bytes to changed.rs","description":"Wrote 3 bytes to changed.rs","time":{"created":20},
+            "metadata":{"dots":{"operation":"write","path":"changed.rs","bytes":3}}}))
+        );
+        let frame = crate::view::frame(&app, (110, 40));
+        assert!(frame.lines.iter().any(|line| {
+            line.text.contains("Wrote 3 bytes to changed.rs")
+                || line
+                    .spans
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<String>()
+                    .contains("Wrote 3 bytes to changed.rs")
+        }));
+    }
+
+    #[test]
+    fn dots_write_notice_fences_replay_and_reconciles_canonical_snapshots() {
+        let mut view = Transcript::default();
+        view.latest(
+            "ses_a",
+            "epoch_a",
+            snapshot("epoch_a", 10, None, &["msg_previous"]),
+        )
+        .unwrap();
+        let write = dots_write("epoch_a", 12, "evt_write");
+        assert_eq!(
+            view.event(
+                "ses_a",
+                "epoch_a",
+                &dots_write("epoch_b", 15, "evt_foreign")
+            ),
+            Event::WrongEpoch
+        );
+        let mut other = dots_write("epoch_a", 15, "evt_foreign");
+        other["durable"]["aggregateID"] = json!("ses_b");
+        other["data"]["sessionID"] = json!("ses_b");
+        assert_eq!(view.event("ses_a", "epoch_a", &other), Event::Ignored);
+        assert_eq!(view.event("ses_a", "epoch_a", &write), Event::Applied);
+        assert_eq!(view.event("ses_a", "epoch_a", &write), Event::Ignored);
+        let patch = json!({"id":"evt_patch","type":"session.file-change.recorded","sourceEpoch":"epoch_a","created":21,
+            "durable":{"aggregateID":"ses_a","seq":13,"version":1},"data":{"sessionID":"ses_a",
+                "change":{"path":"changed.rs","patch":"@@ -1 +1 @@\n-old\n+new\n","additions":1,"deletions":1}}});
+        assert_eq!(view.event("ses_a", "epoch_a", &patch), Event::Ignored);
+        assert!(
+            view.latest(
+                "ses_a",
+                "epoch_a",
+                snapshot("epoch_a", 12, None, &["msg_previous"])
+            )
+            .is_err()
+        );
+        assert_eq!(view.messages.len(), 2);
+        let mut page = snapshot("epoch_a", 13, None, &["msg_previous", "msg_write"]);
+        page["messages"][1] = json!({"id":"msg_write","type":"synthetic","text":"Canonical text","description":"Canonical notice","time":{"created":20}});
+        view.latest("ses_a", "epoch_a", page).unwrap();
+        assert_eq!(view.event("ses_a", "epoch_a", &write), Event::Ignored);
+        assert_eq!(
+            view.find("msg_write").unwrap()["description"],
+            "Canonical notice"
+        );
+        assert_eq!(view.messages.len(), 2);
+        view.latest(
+            "ses_a",
+            "epoch_b",
+            snapshot("epoch_b", 3, None, &["msg_new_epoch"]),
+        )
+        .unwrap();
+        assert_eq!(view.event("ses_a", "epoch_b", &write), Event::WrongEpoch);
+        assert_eq!(
+            view.event(
+                "ses_a",
+                "epoch_b",
+                &dots_write("epoch_b", 4, "evt_new_write")
+            ),
+            Event::Applied
+        );
+        assert!(view.find("msg_write").is_none());
+        assert_eq!(view.messages.len(), 2);
+    }
+
+    #[test]
+    fn unsupported_synthetic_notices_still_request_a_snapshot() {
+        let mut view = Transcript::default();
+        view.latest("ses_a", "epoch_a", snapshot("epoch_a", 10, None, &[]))
+            .unwrap();
+        let mut read = dots_write("epoch_a", 11, "evt_read");
+        read["data"]["metadata"]["dots"]["operation"] = json!("read");
+        let mut checkpoint = dots_write("epoch_a", 12, "evt_checkpoint");
+        checkpoint["data"]["metadata"]["compactionCheckpoint"] = json!({});
+        let mut no_id = dots_write("epoch_a", 13, "not_an_event_id");
+        no_id["data"]["description"] = Value::Null;
+        for event in [read, checkpoint, no_id] {
+            assert_eq!(view.event("ses_a", "epoch_a", &event), Event::Resnapshot);
+        }
+        assert!(view.messages.is_empty());
     }
 
     #[test]

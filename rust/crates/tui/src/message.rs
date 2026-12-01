@@ -1226,18 +1226,16 @@ fn outcome(output: &str) -> Option<Outcome> {
 
 fn activity_tool(frame: &mut Frame, part: &Value) {
     let name = field(part, "name").unwrap_or("tool");
+    let kind = display(name);
     let input = input_of(part);
     let status = field(&part["state"], "status").unwrap_or("completed");
-    let command = field(&input, "command").filter(|_| display(name) == "shell");
+    let command = field(&input, "command").filter(|_| kind == "shell");
     let result = command
         .filter(|_| !matches!(status, "error" | "streaming"))
         .and_then(|_| output_of(part))
         .and_then(|output| outcome(&output));
-    let background = display(name) == "shell"
-        && field(&part["state"]["structured"], "shellID")
-            .filter(|_| status != "streaming")
-            .is_some_and(|id| frame.shells.iter().any(|shell| shell.id == id));
-    let (tool, detail) = if display(name) == "shell" {
+    let background = background_shell(part, kind, status, frame.shells);
+    let (tool, detail) = if kind == "shell" {
         (
             match (&result, command) {
                 (Some(_), Some(command)) => command.to_owned(),
@@ -1245,7 +1243,7 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
             },
             String::new(),
         )
-    } else if display(name) == "subagent" {
+    } else if kind == "subagent" {
         (
             "subagent".to_owned(),
             [
@@ -1282,6 +1280,18 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
         &lines_glyphs(&text, TEXT),
         &lifecycle.status(),
     );
+}
+
+fn background_shell(
+    part: &Value,
+    kind: &str,
+    status: &str,
+    shells: &[crate::shell::Shell],
+) -> bool {
+    kind == "shell"
+        && status != "streaming"
+        && field(&part["state"]["structured"], "shellID")
+            .is_some_and(|id| shells.iter().any(|shell| shell.id == id))
 }
 
 fn decision(frame: &mut Frame, part: &Value) {
@@ -2186,6 +2196,53 @@ pub(crate) struct Assistant<'a> {
     pub closing: bool,
     pub now: u64,
     pub still: bool,
+}
+
+pub(crate) fn clock_dependent(
+    message: &Value,
+    still: bool,
+    shells: &[crate::shell::Shell],
+) -> bool {
+    match field(message, "type") {
+        Some("shell") => field(message, "status").unwrap_or("running") == "running",
+        Some("compaction") => true,
+        Some("assistant") => message["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| match field(part, "type") {
+                Some("reasoning") => {
+                    !still
+                        && !part["time"]["completed"].is_number()
+                        && !message["time"]["completed"].is_number()
+                }
+                Some("tool") => {
+                    let status = field(&part["state"], "status").unwrap_or("completed");
+                    let name = display(field(part, "name").unwrap_or_default());
+                    if !matches!(status, "completed" | "error")
+                        || background_shell(part, name, status, shells)
+                    {
+                        return true;
+                    }
+                    if still || status == "error" {
+                        return false;
+                    }
+                    let input = &part["state"]["input"];
+                    match name {
+                        "write" | "read" => field(input, "path").is_none(),
+                        "glob" | "grep" => field(input, "pattern").is_none(),
+                        "webfetch" => field(input, "url").is_none(),
+                        "websearch" => field(input, "query").is_none(),
+                        "question" => input["questions"].as_array().is_none_or(|questions| {
+                            !questions
+                                .iter()
+                                .any(|question| field(question, "question").is_some())
+                        }),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
 }
 
 enum Row<'a> {

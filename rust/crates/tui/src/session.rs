@@ -30,6 +30,7 @@ pub(crate) struct App {
     pub location: Location,
     pub id: Option<String>,
     pub transcript: Transcript,
+    pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     pub recall: crate::recall::Recall,
     pub editor_selection: Option<Value>,
     pub editor_sent: bool,
@@ -562,6 +563,57 @@ impl App {
         self.sync_slash(true);
     }
 
+    fn clipboard_settled(
+        &mut self,
+        epoch: &str,
+        id: &Option<String>,
+        result: io::Result<crate::clipboard::Content>,
+    ) {
+        if self.epoch != epoch || &self.id != id {
+            return;
+        }
+        match result {
+            Ok(content) => self.paste_content(content),
+            Err(error) => self.status(format!("Clipboard read failed: {error}"), true),
+        }
+    }
+
+    fn upload_settled(
+        &mut self,
+        id: &str,
+        epoch: &str,
+        mut submission: Submission,
+        result: io::Result<Vec<Value>>,
+    ) -> Option<Call> {
+        if self.id.as_deref() != Some(id) || self.epoch != epoch {
+            return None;
+        }
+        match result {
+            Ok(mut files) => {
+                for (file, mention) in files.iter_mut().zip(&submission.prompt.mentions) {
+                    file["mention"] = mention.clone();
+                }
+                submission.prompt.uploaded.extend(files);
+                let call = submission.admission(id);
+                if self.draft.text == submission.prompt.text
+                    && self.draft.attachments() == submission.prompt.files
+                {
+                    self.draft.clear();
+                }
+                self.receipt = Some(submission);
+                Some(call)
+            }
+            Err(error) => {
+                self.busy = None;
+                self.status(
+                    format!("Attachment upload failed: {error} · draft retained"),
+                    true,
+                );
+                None
+            }
+        }
+    }
+
     fn act(&mut self, next: crate::actions::Next) -> Action {
         match next {
             crate::actions::Next::None => Action::None,
@@ -669,6 +721,7 @@ impl App {
             location,
             id,
             transcript: Transcript::default(),
+            transcript_layout: std::cell::RefCell::default(),
             recall: crate::recall::Recall::default(),
             editor_selection: None,
             editor_sent: false,
@@ -1045,11 +1098,14 @@ impl App {
                     }
                 }
             }
-            Key::Ctrl('c')
-                if self
-                    .text_selection
-                    .as_ref()
-                    .is_some_and(|selection| selection.dragging) =>
+            ref copy
+                if (matches!(copy, Key::Ctrl('c'))
+                    || cfg!(target_os = "macos")
+                        && matches!(copy, Key::Chord(name, mods) if name == "c" && mods.command))
+                    && self
+                        .text_selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.dragging) =>
             {
                 let text = self
                     .text_selection
@@ -1059,9 +1115,14 @@ impl App {
                 if !text.is_empty() {
                     return Action::Copy(text);
                 }
-                return Action::None;
             }
             _ => {}
+        }
+        if self.text_selection.is_some() && key.stroke().is_some() {
+            self.text_selection = None;
+            if matches!(key, Key::Escape) {
+                return Action::None;
+            }
         }
         if crate::actions::engaged(self) {
             if self.exits(&key) {
@@ -1102,9 +1163,15 @@ impl App {
         }
         // Only consume wheel and button events in the body of the active surface.
         let key = match key {
-            Key::Wheel { up, row } if (2..dimensions.1.saturating_sub(1)).contains(&row) => {
+            Key::Wheel { up, row, col } if (2..dimensions.1.saturating_sub(1)).contains(&row) => {
                 if matches!(self.modal, Modal::None) {
-                    if row >= 3 + view::chat_rows(self, dimensions) {
+                    let rail = crate::rail::placement(self, dimensions.0).filter(|placement| {
+                        col >= dimensions
+                            .0
+                            .saturating_sub(crate::rail::columns(*placement, dimensions.0))
+                            && (3..dimensions.1.saturating_sub(3)).contains(&row)
+                    });
+                    if rail.is_none() && row >= 3 + view::chat_rows(self, dimensions) {
                         return Action::None;
                     }
                     let multiplier = if self.settings.scroll_acceleration() {
@@ -1148,6 +1215,19 @@ impl App {
                     if step == 0 {
                         return Action::None;
                     }
+                    if let Some(placement) = rail {
+                        let cols = crate::rail::columns(placement, dimensions.0);
+                        let rows = dimensions.1.saturating_sub(6);
+                        let max =
+                            crate::rail::render(self, cols, crate::rail::width(dimensions.0), rows)
+                                .max_scroll;
+                        self.rail.scroll = if up {
+                            self.rail.scroll.min(max).saturating_sub(step)
+                        } else {
+                            self.rail.scroll.saturating_add(step).min(max)
+                        };
+                        return Action::None;
+                    }
                     if view::scroll(self, dimensions, up, Some(step))
                         && self.transcript.before.is_some()
                     {
@@ -1163,6 +1243,13 @@ impl App {
             Key::Click { row, col } => {
                 if matches!(self.modal, Modal::None) {
                     use crate::terminal::Hit;
+                    if let Some((draft_row, draft_col, width, height)) =
+                        view::composer_hit(self, dimensions, row, col)
+                    {
+                        self.draft.place_cursor(draft_row, draft_col, width, height);
+                        self.sync_slash(true);
+                        return Action::None;
+                    }
                     if let Some(section) = view::rail_hit(self, dimensions, row, col) {
                         self.rail.toggle_section(section);
                         return Action::None;
@@ -1212,23 +1299,17 @@ impl App {
                     }
                     return self.edit(Key::Enter, dimensions);
                 }
+                if matches!(self.modal, Modal::Models { .. }) {
+                    let Some(index) = crate::model::hit(self, dimensions, row, col) else {
+                        return Action::None;
+                    };
+                    if let Modal::Models { selected, .. } = &mut self.modal {
+                        *selected = index;
+                    }
+                    return self.edit(Key::Enter, dimensions);
+                }
                 let body = dimensions.1.saturating_sub(3);
                 let (selected, count) = match &mut self.modal {
-                    Modal::Models {
-                        selected,
-                        filter,
-                        stage,
-                    } => (
-                        selected,
-                        crate::model::options(
-                            &self.models,
-                            stage,
-                            &filter.text,
-                            self.actions.models.as_ref(),
-                            &self.providers,
-                        )
-                        .len(),
-                    ),
                     Modal::Terminals(selected) => (selected, self.terminals.len()),
                     Modal::Attachments(selected) => (
                         selected,
@@ -2033,6 +2114,11 @@ impl App {
                     Key::Paste(text) if text.is_empty() => return Action::Clipboard,
                     Key::Paste(text) => self.paste_content(crate::clipboard::from_text(text)),
                     Key::Ctrl('v') => return Action::Clipboard,
+                    Key::Chord(name, mods)
+                        if cfg!(target_os = "macos") && name == "v" && mods.command =>
+                    {
+                        return Action::Clipboard;
+                    }
                     Key::Ctrl('d') => self.draft.edit(Key::Delete),
                     key => self.draft.edit(key),
                 }
@@ -3755,31 +3841,13 @@ async fn connected(
             result=jobs.join_next(), if !jobs.is_empty()=>{
                 let Some(Ok(result))=result else {return Ok(Flow::Lost);};
                 match result {
-                    Reply::Uploaded(id,epoch,mut submission,result)=>{
-                        if app.id.as_deref()==Some(id.as_str()) && app.epoch==epoch {
-                            match result {
-                                Ok(mut files)=>{
-                                    for (file,mention) in files.iter_mut().zip(&submission.prompt.mentions) {file["mention"]=mention.clone();}
-                                    submission.prompt.uploaded.extend(files);
-                                    let call=submission.admission(&id);
-                                    if app.draft.text==submission.prompt.text && app.draft.attachments()==submission.prompt.files {app.draft.clear();}
-                                    app.receipt=Some(submission);
-                                    write(&mut jobs,client,Mutation::Admitted,call);
-                                }
-                                Err(error)=>{
-                                    app.busy=None;
-                                    app.status(format!("Attachment upload failed: {error} · draft retained"),true);
-                                }
-                            }
+                    Reply::Uploaded(id,epoch,submission,result)=>{
+                        if let Some(call)=app.upload_settled(&id,&epoch,submission,result) {
+                            write(&mut jobs,client,Mutation::Admitted,call);
                         }
                     }
                     Reply::Clipboard(epoch,id,result)=>{
-                        if app.epoch==epoch && app.id==id {
-                            match result {
-                                Ok(content)=>app.paste_content(content),
-                                Err(error)=>app.status(format!("Clipboard read failed: {error}"),true),
-                            }
-                        }
+                        app.clipboard_settled(&epoch,&id,result);
                     }
                     Reply::Attachment(id,epoch,serial,result)=>{
                         if app.id.as_deref()==Some(&id) && app.epoch==epoch && matches!(app.modal,Modal::AttachmentLoading(current) if current==serial) {
@@ -4830,6 +4898,241 @@ mod tests {
     }
 
     #[test]
+    fn escape_dismisses_transcript_selection_before_other_actions() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.messages = vec![
+            json!({"id":"msg_test","type":"assistant","content":[{"type":"text","text":"select me"}]}),
+        ];
+        let size = (100, 30);
+        let frame = view::frame(&app, size);
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("select me"))
+            .unwrap();
+        let col = line.text.find("select me").unwrap();
+        let drag = format!(
+            "\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 5,
+            row + 1,
+            col + 5,
+            row + 1
+        );
+        for key in crate::terminal::decode_input(drag.as_bytes()) {
+            app.edit(key, size);
+        }
+        assert!(
+            app.text_selection
+                .as_ref()
+                .is_some_and(|selection| selection.dragging)
+        );
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(app.text_selection.is_none());
+        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+    }
+
+    #[test]
+    fn composer_mouse_click_places_cursor_in_visible_text() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.draft.insert("one 世界\ntwo");
+        let size = (80, 24);
+        let frame = view::frame(&app, size);
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("one 世界"))
+            .unwrap();
+        let col = 3 + 4;
+        let click = format!(
+            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 1,
+            row + 1
+        );
+        for key in crate::terminal::decode_input(click.as_bytes()) {
+            app.edit(key, size);
+        }
+        app.edit(Key::Char('X'), size);
+        assert_eq!(app.draft.text, "one X世界\ntwo");
+    }
+
+    #[test]
+    fn composer_mouse_targets_scrolled_multiline_view() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let text = (0..12)
+            .map(|i| format!("line{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.draft.insert(&text);
+        let size = (80, 30);
+        let frame = view::frame(&app, size);
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("line06"))
+            .unwrap();
+        assert!(line.text.contains("line06"));
+        let click = format!("\x1b[<0;6;{}M\x1b[<0;6;{}m", row + 1, row + 1);
+        for key in crate::terminal::decode_input(click.as_bytes()) {
+            app.edit(key, size);
+        }
+        app.edit(Key::Char('X'), size);
+        assert_eq!(app.draft.text, text.replace("line06", "liXne06"));
+    }
+
+    #[test]
+    fn composer_mouse_places_wrapped_cursor_and_preserves_attachment() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.draft.insert(&format!("{}B界Z\nnext", "a".repeat(44)));
+        let size = (50, 30);
+        let frame = view::frame(&app, size);
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("B界Z"))
+            .unwrap();
+        let col = 4;
+        let click = format!(
+            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 1,
+            row + 1
+        );
+        for key in crate::terminal::decode_input(click.as_bytes()) {
+            app.edit(key, size);
+        }
+        app.edit(Key::Char('X'), size);
+        assert_eq!(app.draft.text, format!("{}BX界Z\nnext", "a".repeat(44)));
+        let before = app.draft.cursor();
+        let click = format!("\x1b[<0;1;{}M\x1b[<0;1;{}m", row + 1, row + 1);
+        for key in crate::terminal::decode_input(click.as_bytes()) {
+            app.edit(key, size);
+        }
+        assert_eq!(app.draft.cursor(), before);
+        app.draft.clear();
+        app.draft.insert("before ");
+        app.draft.attach(vec![crate::clipboard::File {
+            name: "test.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        app.draft.insert("after");
+        let frame = view::frame(&app, size);
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("[Image 1]"))
+            .unwrap();
+        let col = 3 + 7 + 4;
+        let click = format!(
+            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 1,
+            row + 1
+        );
+        for key in crate::terminal::decode_input(click.as_bytes()) {
+            app.edit(key, size);
+        }
+        app.edit(Key::Char('X'), size);
+        assert!(app.draft.text.contains("[Image 1]"));
+        assert_eq!(app.draft.attachments()[0].bytes, [1, 2, 3]);
+    }
+
+    #[test]
+    fn sidebar_wheel_reaches_bottom_and_keeps_transcript_and_draft() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.info = json!({"title":"Synthetic session"});
+        app.transcript.messages = (0..40)
+            .map(|i| json!({"id":format!("msg_{i}"),"type":"user","text":format!("message {i}")}))
+            .collect();
+        app.todos = (0..30).map(|i| json!({"content":format!("task {i:02}"),"status":"pending","priority":"medium"})).collect();
+        app.draft.insert("keep draft");
+        let size = (140, 30);
+        let before = app.transcript.anchor.clone();
+        for _ in 0..60 {
+            for key in crate::terminal::decode_input(b"\x1b[<65;130;7M") {
+                app.edit(key, size);
+            }
+        }
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("task 29"))
+        );
+        assert_eq!(app.transcript.anchor, before);
+        assert_eq!(app.draft.text, "keep draft");
+        let mut hit = None;
+        for _ in 0..50 {
+            hit = (3..size.1 - 3)
+                .find_map(|row| view::rail_hit(&app, size, row, 129).map(|section| (row, section)));
+            if hit.is_some() && app.rail.scroll > 0 {
+                break;
+            }
+            for key in crate::terminal::decode_input(b"\x1b[<64;130;7M") {
+                app.edit(key, size);
+            }
+        }
+        let (row, section) = hit.expect("scrolled sidebar header");
+        assert!(app.rail.scroll > 0);
+        let was_expanded = app.rail.expanded.contains(&section);
+        let click = format!("\x1b[<0;130;{}M\x1b[<0;130;{}m", row + 1, row + 1);
+        for key in crate::terminal::decode_input(click.as_bytes()) {
+            app.edit(key, size);
+        }
+        assert_ne!(app.rail.expanded.contains(&section), was_expanded);
+        for _ in 0..60 {
+            for key in crate::terminal::decode_input(b"\x1b[<64;130;7M") {
+                app.edit(key, size);
+            }
+        }
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("SESSION"))
+        );
+        assert_eq!(app.transcript.anchor, before);
+    }
+
+    #[test]
     fn disabled_mouse_does_not_scroll_the_transcript() {
         let mut app = App::new(
             Location {
@@ -4842,10 +5145,24 @@ mod tests {
             .map(|index| json!({"id":format!("msg_{index:02}"),"type":"user","text":format!("message {index}")}))
             .collect();
         app.apply_settings(crate::settings::Settings::with(json!({"mouse":false})));
-        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        app.edit(
+            Key::Wheel {
+                up: true,
+                row: 5,
+                col: 0,
+            },
+            (80, 24),
+        );
         assert!(app.transcript.anchor.is_none());
         app.apply_settings(crate::settings::Settings::with(json!({"mouse":true})));
-        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        app.edit(
+            Key::Wheel {
+                up: true,
+                row: 5,
+                col: 0,
+            },
+            (80, 24),
+        );
         assert!(app.transcript.anchor.is_some());
     }
 
@@ -4867,8 +5184,22 @@ mod tests {
         };
         let mut slow = create(1);
         let mut fast = create(8);
-        slow.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
-        fast.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        slow.edit(
+            Key::Wheel {
+                up: true,
+                row: 5,
+                col: 0,
+            },
+            (80, 24),
+        );
+        fast.edit(
+            Key::Wheel {
+                up: true,
+                row: 5,
+                col: 0,
+            },
+            (80, 24),
+        );
         assert_ne!(slow.transcript.anchor, fast.transcript.anchor);
     }
 
@@ -4897,9 +5228,33 @@ mod tests {
         let now = Instant::now();
         for delay in [0, 20] {
             let at = now + Duration::from_millis(delay);
-            normal.edit_at(Key::Wheel { up: true, row: 5 }, (80, 24), at);
-            accelerated.edit_at(Key::Wheel { up: true, row: 5 }, (80, 24), at);
-            accelerated_fast.edit_at(Key::Wheel { up: true, row: 5 }, (80, 24), at);
+            normal.edit_at(
+                Key::Wheel {
+                    up: true,
+                    row: 5,
+                    col: 0,
+                },
+                (80, 24),
+                at,
+            );
+            accelerated.edit_at(
+                Key::Wheel {
+                    up: true,
+                    row: 5,
+                    col: 0,
+                },
+                (80, 24),
+                at,
+            );
+            accelerated_fast.edit_at(
+                Key::Wheel {
+                    up: true,
+                    row: 5,
+                    col: 0,
+                },
+                (80, 24),
+                at,
+            );
         }
         assert_ne!(normal.transcript.anchor, accelerated.transcript.anchor);
         assert_eq!(
@@ -4923,9 +5278,23 @@ mod tests {
         app.apply_settings(crate::settings::Settings::with(
             json!({"scroll":{"speed":0.5}}),
         ));
-        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        app.edit(
+            Key::Wheel {
+                up: true,
+                row: 5,
+                col: 0,
+            },
+            (80, 24),
+        );
         assert!(app.transcript.anchor.is_none());
-        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        app.edit(
+            Key::Wheel {
+                up: true,
+                row: 5,
+                col: 0,
+            },
+            (80, 24),
+        );
         assert!(app.transcript.anchor.is_some());
     }
 
@@ -5090,6 +5459,389 @@ mod tests {
             app.actions.models.as_ref().unwrap().variant["p/old"],
             "fast"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn clipboard_file_and_image_reach_session_upload_and_prompt() {
+        use std::{cell::RefCell, rc::Rc};
+        use ycoding_client::Domain;
+        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".local/share/ycoding/tasks")
+            .join(new_id("tui-clipboard").unwrap());
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("synthetic file.pdf");
+        std::fs::write(&path, b"synthetic pdf").unwrap();
+        let uri = url::Url::from_file_path(&path).unwrap().to_string();
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.info = json!({"agent":"build","model":{"providerID":"test","id":"model"}});
+        app.agents = vec![json!({"id":"build","mode":"primary"})];
+        app.models = vec![json!({"providerID":"test","id":"model","enabled":true})];
+        app.catalog.settle(true, None);
+        for (raw, output) in [
+            (b"\x1b[118;9u".as_slice(), json!({"text":uri})),
+            (
+                b"\x16".as_slice(),
+                json!({"image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="}),
+            ),
+        ] {
+            let key = crate::terminal::decode_input(raw).pop().unwrap();
+            assert!(matches!(app.edit(key, (100, 30)), Action::Clipboard));
+            let data = output.to_string();
+            let result =
+                crate::clipboard::read_with(|| crate::clipboard::parse_macos(data.as_bytes()));
+            let epoch = app.epoch.clone();
+            let id = app.id.clone();
+            app.clipboard_settled(&epoch, &id, result);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        let Action::Send(prompt) = app.edit(
+            crate::terminal::decode_input(b"\r").pop().unwrap(),
+            (100, 30),
+        ) else {
+            panic!("prompt not admitted")
+        };
+        assert_eq!(prompt.files.len(), 2);
+        assert_eq!(prompt.files[0].bytes, b"synthetic pdf");
+        assert!(prompt.files[1].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(prompt.files[1].bytes.len() > 60);
+        let expected_image = prompt.files[1].bytes.clone();
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let uploaded = crate::clipboard::upload_with(&prompt.files, |request| {
+            let sent = sent.clone();
+            async move {
+                let Domain::Object(request) = request else {
+                    panic!("request")
+                };
+                let Domain::Object(payload) = &request[0].1 else {
+                    panic!("payload")
+                };
+                let field = |name: &str| {
+                    &payload
+                        .iter()
+                        .find(|(key, _)| String::from_utf16_lossy(key) == name)
+                        .unwrap()
+                        .1
+                };
+                let Domain::Text(id) = field("uploadID") else {
+                    panic!("id")
+                };
+                let Domain::Bytes(bytes) = field("data") else {
+                    panic!("data")
+                };
+                sent.borrow_mut().push(bytes.clone());
+                Ok(crate::wire::encode(
+                    json!({"uri":format!("ycoding-upload://{}",String::from_utf16(id).unwrap())}),
+                ))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *sent.borrow(),
+            vec![b"synthetic pdf".to_vec(), expected_image]
+        );
+        let submission = Submission {
+            id: "msg_test".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        let epoch = app.epoch.clone();
+        let call = app
+            .upload_settled("ses_test", &epoch, submission, Ok(uploaded))
+            .unwrap();
+        assert_eq!(call.operation, "session.prompt");
+        assert_eq!(
+            call.request["payload"]["files"].as_array().unwrap().len(),
+            2
+        );
+        let receipt = app.receipt.as_mut().unwrap();
+        let payload = call.request["payload"].clone();
+        assert!(receipt.accept("ses_test", json!({"data":{"id":"msg_test","sessionID":"ses_test","type":"user","delivery":"steer","data":payload}})));
+        let wake = receipt.wake("ses_test", &epoch).unwrap();
+        assert_eq!(
+            wake.request["payload"]["files"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn clipboard_paths_prefer_literal_and_preserve_url_escapes() {
+        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".local/share/ycoding/tasks")
+            .join(new_id("tui-clipboard").unwrap());
+        std::fs::create_dir_all(&directory).unwrap();
+        let literal = directory.join("literal\\ file.pdf");
+        let unescaped = directory.join("literal file.pdf");
+        let other = directory.join("unknownx.pdf");
+        std::fs::write(&literal, b"literal").unwrap();
+        std::fs::write(&unescaped, b"other").unwrap();
+        std::fs::write(&other, b"wrong").unwrap();
+        let uri = url::Url::from_file_path(&literal).unwrap().to_string();
+        let results =
+            [literal.to_string_lossy().into_owned(), uri].map(crate::clipboard::from_text);
+        let unknown = directory
+            .join("unknown\\x.pdf")
+            .to_string_lossy()
+            .into_owned();
+        let unknown_result = crate::clipboard::from_text(unknown.clone());
+        std::fs::remove_file(literal).unwrap();
+        std::fs::remove_file(unescaped).unwrap();
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        for result in results {
+            let crate::clipboard::Content::Files(files) = result else {
+                panic!("file not attached")
+            };
+            assert_eq!(files[0].bytes, b"literal");
+        }
+        assert_eq!(unknown_result, crate::clipboard::Content::Text(unknown));
+    }
+
+    #[test]
+    fn terminal_paste_handles_escaped_file_and_preserves_text() {
+        use std::io::Write;
+        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".local/share/ycoding/tasks")
+            .join(new_id("tui-clipboard").unwrap());
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("synthetic image.png");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"synthetic image")
+            .unwrap();
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let escaped = path.to_string_lossy().replace(' ', "\\ ");
+        let raw = format!("\x1b[200~{escaped}\x1b[201~");
+        for key in crate::terminal::decode_input(raw.as_bytes()) {
+            app.edit(key, (100, 30));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        assert_eq!(app.draft.attachments()[0].bytes, b"synthetic image");
+        for key in crate::terminal::decode_input(b"\x1b[200~hello normal text\x1b[201~") {
+            assert!(matches!(app.edit(key, (100, 30)), Action::None));
+        }
+        assert_eq!(app.draft.text.matches("hello normal text").count(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_clipboard_gestures_route_from_terminal_input() {
+        for raw in [
+            &b"\x1b[118;9u"[..],
+            &b"\x16"[..],
+            &b"\x1b[200~\x1b[201~"[..],
+        ] {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                Selection::Home,
+            );
+            let keys = crate::terminal::decode_input(raw);
+            assert_eq!(keys.len(), 1);
+            assert!(matches!(
+                app.edit(keys.into_iter().next().unwrap(), (100, 30)),
+                Action::Clipboard
+            ));
+            let content = crate::clipboard::read_with(|| {
+                crate::clipboard::parse_macos(br#"{"image":"iVBORw=="}"#)
+            });
+            let epoch = app.epoch.clone();
+            let id = app.id.clone();
+            app.clipboard_settled(&epoch, &id, content);
+            assert_eq!(app.draft.attachments()[0].bytes, [137, 80, 78, 71]);
+            let before = app.draft.text.clone();
+            app.clipboard_settled(
+                &epoch,
+                &id,
+                crate::clipboard::parse_macos(br#"{"text":""}"#),
+            );
+            assert_eq!(app.draft.text, before);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn terminal_copy_and_paste_use_named_macos_pasteboard() {
+        let name = new_id("ycoding-clipboard-test").unwrap();
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.messages = vec![
+            json!({"id":"msg_test","type":"assistant","content":[{"type":"text","text":"世界"}]}),
+        ];
+        let size = (100, 30);
+        let frame = view::frame(&app, size);
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("世界"))
+            .unwrap();
+        let col = line.text.find("世界").unwrap();
+        let drag = format!(
+            "\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+            col + 2,
+            row + 1,
+            col + 3,
+            row + 1,
+            col + 3,
+            row + 1
+        );
+        for key in crate::terminal::decode_input(drag.as_bytes()) {
+            app.edit(key, size);
+        }
+        let frame = view::frame(&app, size);
+        let cells = crate::terminal::cells(&frame.lines[row], size.0);
+        assert_eq!(
+            cells[col].0.background_color,
+            Some(crossterm::style::Color::DarkGrey)
+        );
+        assert_eq!(
+            cells[col + 1].0.background_color,
+            Some(crossterm::style::Color::DarkGrey)
+        );
+        let mut copied = None;
+        for key in crate::terminal::decode_input(b"\x03") {
+            if let Action::Copy(text) = app.edit(key, size) {
+                crate::clipboard::write_macos(&text, Some(&name)).unwrap();
+                copied = Some(text);
+            }
+        }
+        assert_eq!(copied.as_deref(), Some("世界"));
+        assert_eq!(
+            crate::clipboard::read_macos(Some(&name)).unwrap(),
+            crate::clipboard::Content::Text("世界".into())
+        );
+        let script = r#"ObjC.import('AppKit'); function run(argv) { const b=$.NSPasteboard.pasteboardWithName(argv[0]); b.clearContents; const d=$.NSData.alloc.initWithBase64EncodedStringOptions('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',0); b.setDataForType(d,$.NSPasteboardTypePNG); }"#;
+        assert!(
+            std::process::Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", script, &name])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for key in crate::terminal::decode_input(b"\x16") {
+            assert!(matches!(app.edit(key, size), Action::Clipboard));
+            let epoch = app.epoch.clone();
+            let id = app.id.clone();
+            app.clipboard_settled(&epoch, &id, crate::clipboard::read_macos(Some(&name)));
+        }
+        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".local/share/ycoding/tasks")
+            .join(&name);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("synthetic file.pdf");
+        std::fs::write(&path, b"file data").unwrap();
+        let files = r#"ObjC.import('AppKit'); function run(argv) { const b=$.NSPasteboard.pasteboardWithName(argv[0]); b.clearContents; b.writeObjects($.NSArray.arrayWithObject($.NSURL.fileURLWithPath(argv[1]))); }"#;
+        assert!(
+            std::process::Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", files, &name])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for key in crate::terminal::decode_input(b"\x16") {
+            assert!(matches!(app.edit(key, size), Action::Clipboard));
+            let epoch = app.epoch.clone();
+            let id = app.id.clone();
+            app.clipboard_settled(&epoch, &id, crate::clipboard::read_macos(Some(&name)));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
+        assert!(
+            std::process::Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", cleanup, &name])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            app.draft.attachments()[0]
+                .bytes
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
+        assert_eq!(app.draft.attachments()[1].bytes, b"file data");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn modified_mouse_selection_copies_utf8_at_writer_boundary() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.messages = vec![
+            json!({"id":"msg_test","type":"assistant","content":[{"type":"text","text":"héllo 世界"}]}),
+        ];
+        let frame = view::frame(&app, (100, 30));
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("héllo 世界"))
+            .unwrap();
+        let col = line.text.find("héllo 世界").unwrap();
+        let drag = format!(
+            "\x1b[<4;{};{}M\x1b[<36;{};{}M\x1b[<4;{};{}m",
+            col + 1,
+            row + 1,
+            col + 10,
+            row + 1,
+            col + 10,
+            row + 1
+        );
+        for key in crate::terminal::decode_input(drag.as_bytes()) {
+            assert!(!matches!(app.edit(key, (100, 30)), Action::Copy(_)));
+        }
+        let mut copied = String::new();
+        for key in crate::terminal::decode_input(b"\x1b[99;9u") {
+            if let Action::Copy(text) = app.edit(key, (100, 30)) {
+                crate::clipboard::write_with(
+                    &text,
+                    |_| Ok(()),
+                    |text| {
+                        copied = text.to_owned();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(copied, "héllo 世界");
     }
 
     #[test]

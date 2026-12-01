@@ -417,14 +417,42 @@ mod tests {
     fn wheel_scrolls_the_transcript_body_only() {
         let size = (110, 50);
         let mut app = sample();
-        app.press(Key::Wheel { up: true, row: 0 }, size);
+        app.press(
+            Key::Wheel {
+                up: true,
+                row: 0,
+                col: 0,
+            },
+            size,
+        );
         assert!(app.transcript.anchor.is_none());
-        app.press(Key::Wheel { up: true, row: 10 }, size);
+        app.press(
+            Key::Wheel {
+                up: true,
+                row: 10,
+                col: 0,
+            },
+            size,
+        );
         let up = app.transcript.anchor.clone().unwrap();
-        app.press(Key::Wheel { up: true, row: 10 }, size);
+        app.press(
+            Key::Wheel {
+                up: true,
+                row: 10,
+                col: 0,
+            },
+            size,
+        );
         assert_ne!(app.transcript.anchor.clone().unwrap(), up);
         for _ in 0..40 {
-            app.press(Key::Wheel { up: false, row: 10 }, size);
+            app.press(
+                Key::Wheel {
+                    up: false,
+                    row: 10,
+                    col: 0,
+                },
+                size,
+            );
         }
         assert!(app.transcript.anchor.is_none());
     }

@@ -253,7 +253,9 @@ fn btw(app: &mut App, text: Option<String>) -> Next {
 
 pub(crate) fn chosen(app: &mut App, model: &Value) -> Option<Op> {
     let (parent, text) = app.drafting.btw.take()?;
-    app.draft.clear();
+    if text.is_some() {
+        app.draft.clear();
+    }
     Some(Op::Btw {
         parent,
         location: app.location.clone(),
@@ -2389,6 +2391,18 @@ mod tests {
         assert!(app.draft.text.is_empty());
         apply(&mut app, Outcome::Btw(Ok("ses_btw".into())));
         assert_eq!(destination(&mut app).as_deref(), Some("ses_btw"));
+    }
+
+    #[test]
+    fn opening_side_chat_from_palette_preserves_parent_draft() {
+        let mut app = app();
+        app.draft.insert("unfinished parent message");
+        assert!(matches!(run(&mut app, Command::Btw), Next::Models));
+        let op = chosen(&mut app, &json!({"providerID":"test","id":"test-model"}));
+        assert!(matches!(op, Some(Op::Btw { text: None, .. })));
+        assert_eq!(app.draft.text, "unfinished parent message");
+        apply(&mut app, Outcome::Btw(Err("offline".into())));
+        assert_eq!(app.draft.text, "unfinished parent message");
     }
 
     #[test]

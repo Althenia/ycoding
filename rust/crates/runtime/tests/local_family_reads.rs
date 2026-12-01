@@ -70,6 +70,239 @@ fn patch(path: &str) -> JsonValue {
     parse_json(&format!(r#"{{"type":"tool","id":"patch_call","name":"patch","state":{{"status":"completed","input":{{}},"content":[],"structured":{{"files":[{{"file":"{path}","patch":"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+new\n"}}]}}}},"time":{{"created":1,"completed":2}}}}"#)).unwrap()
 }
 
+fn patch_with_content(path: &str, content: &str) -> JsonValue {
+    let diff = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{content}\n");
+    patch_with_diff(path, &diff.into())
+}
+
+fn patch_with_diff(path: &str, diff: &ycoding_core::ycoding_schema::LosslessString) -> JsonValue {
+    let file = ObjectEncoder::new()
+        .field("file", path)
+        .field("patch", diff)
+        .finish();
+    let structured = ObjectEncoder::new()
+        .field("files", &JsonValue::Array(vec![file]))
+        .finish();
+    let state = ObjectEncoder::new()
+        .field("status", "completed")
+        .field("input", &parse_json("{}").unwrap())
+        .field("content", &JsonValue::Array(vec![]))
+        .field("structured", &structured)
+        .finish();
+    ObjectEncoder::new()
+        .field("type", "tool")
+        .field("id", path)
+        .field("name", "patch")
+        .field("state", &state)
+        .field(
+            "time",
+            &parse_json(r#"{"created":1,"completed":2}"#).unwrap(),
+        )
+        .finish()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn captured_large_diff_and_capped_group_are_available_over_wire() {
+    let fixture = Fixture::new().await;
+    let content = "x".repeat(70_000);
+    let mut lone_diff = "--- /dev/null\n+++ b/lone.txt\n@@ -0,0 +1 @@\n+"
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    lone_diff.extend([0xd800, 10]);
+    message(
+        &fixture.root,
+        "patch",
+        "assistant",
+        1,
+        &assistant(
+            vec![
+                patch_with_content("large.txt", &content),
+                patch_with_content("capped.txt", &"x".repeat(520_000)),
+                patch_with_diff(
+                    "lone.txt",
+                    &ycoding_core::ycoding_schema::LosslessString::from_utf16(lone_diff.clone()),
+                ),
+            ],
+            true,
+        ),
+    )
+    .await;
+    let (server, mut client) = open(&fixture).await;
+    let result: v5::SessionCapturedChangesListResult = ask(
+        &mut client,
+        "session.capturedChanges.list",
+        session_scope(&fixture.root),
+        captured(None),
+    )
+    .await;
+    assert_eq!(result.data.items.len(), 3);
+    let large = &result.data.items[0];
+    assert_eq!(units(&large.path), "large.txt");
+    assert_eq!(
+        units(&large.files.items[0].diff),
+        format!("--- /dev/null\n+++ b/large.txt\n@@ -0,0 +1 @@\n+{content}\n")
+    );
+    assert_eq!(large.files.items[0].unavailable, None);
+    let capped = &result.data.items[1];
+    assert_eq!(units(&capped.path), "capped.txt");
+    assert_eq!(capped.files.items[0].unavailable, Some(true));
+    assert_eq!(units(&capped.files.items[0].diff), "");
+    let lone = &result.data.items[2];
+    assert_eq!(units(&lone.path), "lone.txt");
+    assert_eq!(
+        ycoding_protocol::decode_lossless(&lone.files.items[0].diff, usize::MAX).unwrap(),
+        lone_diff
+    );
+    assert!(result.cursor.is_none());
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn captured_pages_obey_utf16_array_limits_and_keep_an_oversize_first_group() {
+    const LIMIT: usize = 512_000;
+    for (target, oversize_first, first_count) in
+        [(LIMIT, false, 2), (LIMIT + 1, false, 1), (LIMIT, true, 1)]
+    {
+        let fixture = Fixture::new().await;
+        let placement = format!("msg_{}_patch", fixture.root);
+        let first_path = "first.txt";
+        let second_path = "é😀.txt";
+        let diff = |path: &str, content: &str| {
+            format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{content}\n")
+        };
+        let json_group = |path: &str, contents: &[String]| {
+            let files = contents
+                .iter()
+                .map(|content| {
+                    ObjectEncoder::new()
+                        .field("diff", diff(path, content).as_str())
+                        .field("path", path)
+                        .field("additions", &1.0)
+                        .field("deletions", &0.0)
+                        .field("status", "created")
+                        .finish()
+                })
+                .collect();
+            ObjectEncoder::new()
+                .field("placementMessageID", placement.as_str())
+                .field("path", path)
+                .field("additions", &(contents.len() as f64))
+                .field("deletions", &0.0)
+                .field("status", "created")
+                .field("files", &JsonValue::Array(files))
+                .finish()
+        };
+        let base = vec!["base".to_owned()];
+        let mut large = vec!["é😀\"\\".to_owned(); 9];
+        let initial = if oversize_first {
+            stringify_json(&json_group(first_path, &large))
+                .encode_utf16()
+                .count()
+        } else {
+            stringify_json(&JsonValue::Array(vec![
+                json_group(first_path, &base),
+                json_group(second_path, &large),
+            ]))
+            .encode_utf16()
+            .count()
+        };
+        let padding = target - initial;
+        for (index, content) in large.iter_mut().enumerate() {
+            content.push_str(&"x".repeat(padding / 9 + usize::from(index < padding % 9)));
+        }
+        let (first_content, second_content) = if oversize_first {
+            (large, base)
+        } else {
+            (base, large)
+        };
+        let tool = |path: &str, content: &str| {
+            let file = ObjectEncoder::new()
+                .field("file", path)
+                .field("patch", diff(path, content).as_str())
+                .finish();
+            let structured = ObjectEncoder::new()
+                .field("files", &JsonValue::Array(vec![file]))
+                .finish();
+            let state = ObjectEncoder::new()
+                .field("status", "completed")
+                .field("input", &parse_json("{}").unwrap())
+                .field("content", &JsonValue::Array(vec![]))
+                .field("structured", &structured)
+                .finish();
+            ObjectEncoder::new()
+                .field("type", "tool")
+                .field("id", path)
+                .field("name", "patch")
+                .field("state", &state)
+                .field(
+                    "time",
+                    &parse_json(r#"{"created":1,"completed":2}"#).unwrap(),
+                )
+                .finish()
+        };
+        message(
+            &fixture.root,
+            "patch",
+            "assistant",
+            1,
+            &assistant(
+                first_content
+                    .iter()
+                    .map(|content| tool(first_path, content))
+                    .chain(
+                        second_content
+                            .iter()
+                            .map(|content| tool(second_path, content)),
+                    )
+                    .collect(),
+                true,
+            ),
+        )
+        .await;
+        let (server, mut client) = open(&fixture).await;
+        let scope = session_scope(&fixture.root);
+        let first: v5::SessionCapturedChangesListResult = ask(
+            &mut client,
+            "session.capturedChanges.list",
+            scope.clone(),
+            captured(None),
+        )
+        .await;
+        assert_eq!(first.data.items.len(), first_count);
+        assert_eq!(units(&first.data.items[0].path), first_path);
+        assert_eq!(first.data.items[0].files.items.len(), first_content.len());
+        for (file, content) in first.data.items[0].files.items.iter().zip(&first_content) {
+            assert_eq!(units(&file.diff), diff(first_path, content));
+        }
+        if first_count == 1 {
+            let second: v5::SessionCapturedChangesListResult = ask(
+                &mut client,
+                "session.capturedChanges.list",
+                scope,
+                captured(first.cursor.unwrap().next),
+            )
+            .await;
+            assert_eq!(second.data.items.len(), 1);
+            assert_eq!(units(&second.data.items[0].path), second_path);
+            assert_eq!(second.data.items[0].files.items.len(), second_content.len());
+            for (file, content) in second.data.items[0].files.items.iter().zip(&second_content) {
+                assert_eq!(units(&file.diff), diff(second_path, content));
+            }
+            assert!(second.cursor.is_none());
+        } else {
+            assert_eq!(units(&first.data.items[1].path), second_path);
+            assert_eq!(first.data.items[1].files.items.len(), second_content.len());
+            for (file, content) in first.data.items[1].files.items.iter().zip(&second_content) {
+                assert_eq!(units(&file.diff), diff(second_path, content));
+            }
+            assert!(first.cursor.is_none());
+        }
+        server.shutdown().await.unwrap();
+        fixture.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_captured_changes_read_retained_family_history_and_bind_cursors_to_the_projection() {
     let fixture = Fixture::new().await;
@@ -134,6 +367,26 @@ async fn local_captured_changes_read_retained_family_history_and_bind_cursors_to
         && group.status == 1
         && units(&group.placement_message_id) == format!("msg_{}_launch", fixture.root)));
     let cursor = first.cursor.unwrap().next.unwrap();
+    message(
+        &fixture.root,
+        "progress",
+        "user",
+        3,
+        r#"{"text":"Progress","time":{"created":3,"consumed":3}}"#,
+    )
+    .await;
+    world()
+        .core
+        .sessions
+        .publish(ycoding_core::ycoding_store::session::NewEvent {
+            id: format!("evt_{}_file_change", fixture.root).into(),
+            aggregate_id: fixture.root.as_str().into(),
+            created: 3,
+            type_: "session.file-change.recorded.1".into(),
+            data: parse_json(&format!(r#"{{"sessionID":"{}","change":{{"path":"progress.txt","patch":"--- /dev/null\n+++ b/progress.txt\n@@ -0,0 +1 @@\n+new\n","additions":1,"deletions":0}}}}"#, fixture.root)).unwrap(),
+        })
+        .await
+        .unwrap();
     let next: v5::SessionCapturedChangesListResult = ask(
         &mut client,
         "session.capturedChanges.list",
@@ -177,7 +430,7 @@ async fn local_captured_changes_read_retained_family_history_and_bind_cursors_to
         &fixture.root,
         "changed",
         "assistant",
-        3,
+        5,
         &assistant(vec![patch("changed.txt")], true),
     )
     .await;
@@ -189,6 +442,28 @@ async fn local_captured_changes_read_retained_family_history_and_bind_cursors_to
     )
     .await;
     assert_eq!(stale.code, 1);
+    assert_eq!(
+        units(&stale.message),
+        "Captured change cursor is invalid or stale"
+    );
+    let restarted: v5::SessionCapturedChangesListResult = ask(
+        &mut client,
+        "session.capturedChanges.list",
+        session_scope(&fixture.root),
+        captured(None),
+    )
+    .await;
+    assert_eq!(restarted.data.items.len(), 100);
+    let remainder: v5::SessionCapturedChangesListResult = ask(
+        &mut client,
+        "session.capturedChanges.list",
+        session_scope(&fixture.root),
+        captured(restarted.cursor.unwrap().next),
+    )
+    .await;
+    assert_eq!(remainder.data.items.len(), 2);
+    assert_eq!(units(&remainder.data.items[1].path), "changed.txt");
+    assert!(remainder.cursor.is_none());
     server.shutdown().await.unwrap();
     fixture.close().await;
 }

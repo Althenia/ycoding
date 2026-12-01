@@ -77,10 +77,45 @@ pub(crate) fn apply(frame: &mut Frame, name: &str) {
 }
 
 pub(crate) fn system_light(value: Option<&str>) -> bool {
-    value
+    let Some(index) = value
         .and_then(|text| text.rsplit(';').next())
         .and_then(|text| text.parse::<u8>().ok())
-        .is_some_and(|color| color == 7 || (9..=15).contains(&color) || color >= 250)
+    else {
+        return false;
+    };
+    let (r, g, b) = match index {
+        0..=15 => {
+            const ANSI: [(u32, u32, u32); 16] = [
+                (0, 0, 0),
+                (128, 0, 0),
+                (0, 128, 0),
+                (128, 128, 0),
+                (0, 0, 128),
+                (128, 0, 128),
+                (0, 128, 128),
+                (192, 192, 192),
+                (128, 128, 128),
+                (255, 0, 0),
+                (0, 255, 0),
+                (255, 255, 0),
+                (0, 0, 255),
+                (255, 0, 255),
+                (0, 255, 255),
+                (255, 255, 255),
+            ];
+            ANSI[usize::from(index)]
+        }
+        16..=231 => {
+            let n = u32::from(index - 16);
+            let component = |v| if v == 0 { 0 } else { 55 + 40 * v };
+            (component(n / 36), component(n / 6 % 6), component(n % 6))
+        }
+        _ => {
+            let gray = 8 + 10 * u32::from(index - 232);
+            (gray, gray, gray)
+        }
+    };
+    299 * r + 587 * g + 114 * b > 127_500
 }
 
 pub(crate) fn apply_light(frame: &mut Frame, name: &str) {
@@ -3097,6 +3132,114 @@ const SYNTAX: &[(&str, [u32; 19])] = &[
 mod tests {
     use super::*;
     use crate::terminal::{Ink, Line};
+
+    #[test]
+    fn default_dark_themes_ignore_light_terminal_reports_unless_system_selected() {
+        for (name, dark, light) in [
+            ("ycoding", 0x15181d, 0xffffff),
+            ("one-dark", 0x282c34, 0xfafafa),
+            ("one-dark-pro", 0x282c34, 0xfafafa),
+        ] {
+            for (mode, expected) in [
+                (None, dark),
+                (Some("dark"), dark),
+                (Some("light"), light),
+                (Some("system"), light),
+            ] {
+                let mut app = crate::session::App::new(
+                    ycoding_client::Location {
+                        directory: "/repo".into(),
+                        workspace_id: None,
+                    },
+                    crate::launch::Selection::Home,
+                );
+                let mut settings = serde_json::json!({"theme": {"name": name}});
+                if let Some(mode) = mode {
+                    settings["theme"]["mode"] = mode.into();
+                }
+                app.apply_settings(crate::settings::Settings::with(settings));
+                app.system_light = false;
+                for key in terminal::decode_input(b"\x1b[?997;2n") {
+                    app.press(key, (100, 30));
+                }
+                let frame = crate::view::frame(&app, (100, 30));
+                let line = frame
+                    .lines
+                    .iter()
+                    .find(|line| line.ink == Ink::Normal)
+                    .unwrap();
+                assert_eq!(
+                    terminal::cells(line, frame.width)[0].0.background_color,
+                    Some(color(expected)),
+                    "{name} {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dark_themes_follow_terminal_background_and_explicit_mode() {
+        for (name, dark_background, dark_text, light_background, light_text) in [
+            ("ycoding", 0x15181d, 0xf2f4f7, 0xffffff, 0x1a1a1a),
+            ("one-dark", 0x282c34, 0xabb2bf, 0xfafafa, 0x383a42),
+            ("one-dark-pro", 0x282c34, 0xabb2bf, 0xfafafa, 0x383a42),
+        ] {
+            for (mode, background, expected_background, expected_text) in [
+                ("system", "15;12", dark_background, dark_text),
+                ("system", "15;13", dark_background, dark_text),
+                ("system", "0;15", light_background, light_text),
+                ("dark", "0;15", dark_background, dark_text),
+                ("light", "15;12", light_background, light_text),
+            ] {
+                let mut app = crate::session::App::new(
+                    ycoding_client::Location {
+                        directory: "/repo".into(),
+                        workspace_id: None,
+                    },
+                    crate::launch::Selection::Home,
+                );
+                app.apply_settings(crate::settings::Settings::with(serde_json::json!({
+                    "theme": {"name": name, "mode": mode}
+                })));
+                app.system_light = system_light(Some(background));
+                let frame = crate::view::frame(&app, (100, 30));
+                let line = frame
+                    .lines
+                    .iter()
+                    .find(|line| line.ink == Ink::Normal)
+                    .unwrap();
+                let style = terminal::cells(line, frame.width)[0].0;
+                assert_eq!(
+                    style.background_color,
+                    Some(color(expected_background)),
+                    "{name} {mode} {background}"
+                );
+                assert_eq!(
+                    style.foreground_color,
+                    Some(color(expected_text)),
+                    "{name} {mode} {background}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_background_palette_uses_luminance() {
+        for (value, expected) in [
+            ("15;9", false),
+            ("15;10", true),
+            ("15;12", false),
+            ("15;13", false),
+            ("0;7", true),
+            ("0;231", true),
+            ("15;16", false),
+            ("0;243", false),
+            ("0;244", true),
+            ("bad", false),
+        ] {
+            assert_eq!(system_light(Some(value)), expected, "{value}");
+        }
+    }
 
     #[test]
     fn github_keyword_and_markdown_code_keep_distinct_mode_colours() {

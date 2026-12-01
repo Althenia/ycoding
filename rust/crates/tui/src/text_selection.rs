@@ -42,16 +42,22 @@ impl Selection {
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
             .map(|(row, line)| {
                 let cells = terminal::cells(line, self.frame.width);
-                let first = if row == start.0 {
+                let mut first = if row == start.0 {
                     start.1.min(cells.len())
                 } else {
                     0
                 };
-                let last = if row == end.0 {
+                let mut last = if row == end.0 {
                     end.1.saturating_add(1).min(cells.len())
                 } else {
                     cells.len()
                 };
+                while first > 0 && first < cells.len() && cells[first].1.is_empty() {
+                    first -= 1;
+                }
+                while last < cells.len() && cells[last].1.is_empty() {
+                    last += 1;
+                }
                 let text = if first < last {
                     cells[first..last]
                         .iter()
@@ -78,16 +84,22 @@ impl Selection {
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
         {
             let mut cells = terminal::cells(line, frame.width);
-            let first = if row == start.0 {
+            let mut first = if row == start.0 {
                 start.1.min(cells.len())
             } else {
                 0
             };
-            let last = if row == end.0 {
+            let mut last = if row == end.0 {
                 end.1.saturating_add(1).min(cells.len())
             } else {
                 cells.len()
             };
+            while first > 0 && first < cells.len() && cells[first].1.is_empty() {
+                first -= 1;
+            }
+            while last < cells.len() && cells[last].1.is_empty() {
+                last += 1;
+            }
             for (style, _) in cells.iter_mut().take(last).skip(first) {
                 style.background_color = Some(Color::DarkGrey);
                 style.foreground_color = Some(Color::White);

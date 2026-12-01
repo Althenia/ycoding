@@ -31,11 +31,29 @@ pub(crate) fn from_text(text: String) -> Content {
 }
 
 fn read_file(input: &str) -> Option<File> {
+    let literal = Path::new(input);
     let input = input.trim_matches(['\'', '"']);
     let path = if input.starts_with("file:") {
         url::Url::parse(input).ok()?.to_file_path().ok()?
-    } else {
+    } else if literal.exists() {
+        literal.to_path_buf()
+    } else if cfg!(windows) || Path::new(input).exists() {
         input.into()
+    } else {
+        let mut unescaped = String::new();
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && chars.peek().is_some_and(|next| {
+                    next.is_ascii_whitespace() || "\\'\"$`!#&()[]{};*?<>|~".contains(*next)
+                })
+            {
+                unescaped.push(chars.next().unwrap());
+            } else {
+                unescaped.push(ch);
+            }
+        }
+        unescaped.into()
     };
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -76,8 +94,11 @@ pub(crate) fn write_with(
 
 #[cfg(unix)]
 pub(crate) fn write_platform(text: &str) -> io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
     use std::io::Write;
+    #[cfg(not(target_os = "macos"))]
     use std::process::Stdio;
+    #[cfg(not(target_os = "macos"))]
     fn run(program: &str, args: &[&str], text: &str) -> io::Result<()> {
         let mut child = Command::new(program)
             .args(args)
@@ -98,11 +119,47 @@ pub(crate) fn write_platform(text: &str) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        run("pbcopy", &[], text)
+        write_macos(text, None)
     }
     #[cfg(not(target_os = "macos"))]
     {
         run("wl-copy", &[], text).or_else(|_| run("xclip", &["-selection", "clipboard"], text))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_macos(text: &str, name: Option<&str>) -> io::Result<()> {
+    use std::{io::Write, process::Stdio};
+    let script = r#"
+ObjC.import('AppKit');
+function run(argv) {
+  const board = argv.length ? $.NSPasteboard.pasteboardWithName(argv[0]) : $.NSPasteboard.generalPasteboard;
+  const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+  if (text.isNil()) throw new Error('Invalid UTF-8');
+  board.clearContents;
+  if (!board.setStringForType(text, $.NSPasteboardTypeString)) throw new Error('Clipboard write failed');
+}
+"#;
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-l", "JavaScript", "-e", script]);
+    if let Some(name) = name {
+        command.arg(name);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("Clipboard input unavailable"))?
+        .write_all(text.as_bytes())?;
+    if child.wait()?.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("Clipboard write failed"))
     }
 }
 
@@ -130,7 +187,10 @@ pub(crate) async fn upload(
 }
 
 #[cfg(unix)]
-async fn upload_with<F, Fut>(files: &[File], mut call: F) -> io::Result<Vec<serde_json::Value>>
+pub(crate) async fn upload_with<F, Fut>(
+    files: &[File],
+    mut call: F,
+) -> io::Result<Vec<serde_json::Value>>
 where
     F: FnMut(ycoding_client::Domain) -> Fut,
     Fut: std::future::Future<Output = io::Result<ycoding_client::Domain>>,
@@ -230,10 +290,15 @@ pub(crate) fn read() -> io::Result<Content> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn read() -> io::Result<Content> {
-    let output = Command::new("/usr/bin/osascript").args(["-l", "JavaScript", "-e", r#"
+    read_macos(None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos(name: Option<&str>) -> io::Result<Content> {
+    let script = r#"
 ObjC.import('AppKit');
-function run() {
-const board = $.NSPasteboard.generalPasteboard;
+function run(argv) {
+const board = argv.length ? $.NSPasteboard.pasteboardWithName(argv[0]) : $.NSPasteboard.generalPasteboard;
 const only = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
 const files = board.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), only);
 if (!files.isNil() && files.count > 0) {
@@ -256,12 +321,22 @@ if (!files.isNil() && files.count > 0) {
   }
 }
 }
-"#]).output()?;
+"#;
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-l", "JavaScript", "-e", script]);
+    if let Some(name) = name {
+        command.arg(name);
+    }
+    let output = command.output()?;
     if !output.status.success() {
         return Err(io::Error::other("Clipboard read failed"));
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+    parse_macos(&output.stdout)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
+    let value: serde_json::Value = serde_json::from_slice(output).map_err(io::Error::other)?;
     if let Some(encoded) = value["image"].as_str() {
         let bytes = decode_base64(encoded)?;
         return Ok(Content::Files(vec![File {
@@ -282,7 +357,7 @@ pub(crate) fn read() -> io::Result<Content> {
     ))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut bits = 0u32;
@@ -316,6 +391,90 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
     use ycoding_client::Domain;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_named_pasteboard_reads_files_image_and_utf8_text() {
+        let name = crate::session::new_id("ycoding-clipboard-test").unwrap();
+        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".local/share/ycoding/tasks")
+            .join(&name);
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("one file.pdf");
+        let second = directory.join("two file.pdf");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let script = r#"
+ObjC.import('AppKit');
+function run(argv) {
+  const board = $.NSPasteboard.pasteboardWithName(argv[0]);
+  board.clearContents;
+  if (argv[1] === 'files') {
+    const urls = $.NSMutableArray.array;
+    urls.addObject($.NSURL.fileURLWithPath(argv[2]));
+    urls.addObject($.NSURL.fileURLWithPath(argv[3]));
+    board.writeObjects(urls);
+  } else if (argv[1] === 'image' || argv[1] === 'tiff') {
+    const data = $.NSData.alloc.initWithBase64EncodedStringOptions('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 0);
+    if (argv[1] === 'tiff') {
+      const bitmap = $.NSBitmapImageRep.imageRepWithData(data);
+      board.setDataForType(bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypeTIFF, $.NSDictionary.dictionary), $.NSPasteboardTypeTIFF);
+    } else board.setDataForType(data, $.NSPasteboardTypePNG);
+  } else {
+    board.setStringForType('héllo 世界', $.NSPasteboardTypeString);
+  }
+}
+"#;
+        let set = |kind: &str| {
+            assert!(
+                Command::new("/usr/bin/osascript")
+                    .args(["-l", "JavaScript", "-e", script, &name, kind])
+                    .arg(&first)
+                    .arg(&second)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            read_macos(Some(&name)).unwrap()
+        };
+        let files = set("files");
+        let image = set("image");
+        let tiff = set("tiff");
+        let text = set("text");
+        write_macos("{\\rtf héllo 世界}", Some(&name)).unwrap();
+        let copied = read_macos(Some(&name)).unwrap();
+        let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
+        assert!(
+            Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", cleanup, &name])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        let Content::Files(files) = files else {
+            panic!("files")
+        };
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.bytes.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"one".as_slice(), b"two".as_slice()]
+        );
+        let Content::Files(image) = image else {
+            panic!("image")
+        };
+        assert!(image[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let Content::Files(tiff) = tiff else {
+            panic!("tiff")
+        };
+        assert!(tiff[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(text, Content::Text("héllo 世界".into()));
+        assert_eq!(copied, Content::Text("{\\rtf héllo 世界}".into()));
+    }
 
     #[test]
     fn write_calls_terminal_and_platform_helpers_once() {

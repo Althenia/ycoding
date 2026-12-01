@@ -32,6 +32,7 @@ pub(crate) struct State {
     pub expanded: Vec<Section>,
     pub open: bool,
     pub hidden: bool,
+    pub scroll: usize,
 }
 
 impl Default for State {
@@ -40,6 +41,7 @@ impl Default for State {
             expanded: vec![Section::Session, Section::Context, Section::Todo],
             open: false,
             hidden: false,
+            scroll: 0,
         }
     }
 }
@@ -172,6 +174,7 @@ impl Canvas {
 pub(crate) struct Rendered {
     pub lines: Vec<Line>,
     pub bands: Vec<(usize, Section)>,
+    pub max_scroll: usize,
 }
 
 struct Builder {
@@ -314,11 +317,15 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     todo(&mut builder, &app.todos, expanded(Section::Todo));
     subagents(&mut builder, app, expanded(Section::Subagents));
     mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
-    let overflow = builder.rows.len() > rows.saturating_sub(1);
+    let viewport = rows.saturating_sub(1);
+    let max_scroll = builder.rows.len().saturating_sub(viewport);
+    let offset = app.rail.scroll.min(max_scroll);
+    let overflow = max_scroll > 0;
     let mut canvases = builder
         .rows
         .into_iter()
-        .take(rows.saturating_sub(1))
+        .skip(offset)
+        .take(viewport)
         .collect::<Vec<_>>();
     if overflow
         && let Some(cell) = canvases
@@ -335,9 +342,17 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     let bands = builder
         .bands
         .into_iter()
-        .filter(|(row, _)| *row < rows.saturating_sub(1))
+        .filter_map(|(row, section)| {
+            row.checked_sub(offset)
+                .filter(|row| *row < viewport)
+                .map(|row| (row, section))
+        })
         .collect();
-    Rendered { lines, bands }
+    Rendered {
+        lines,
+        bands,
+        max_scroll,
+    }
 }
 
 fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
@@ -985,6 +1000,21 @@ pub(crate) fn cover(base: &Line, width: usize, rail: Line, cols: usize) -> Line 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docked_join_pads_plain_rows_before_the_sidebar() {
+        let left = Line::new("hi", Ink::Normal).action(crate::terminal::Hit::RetryChanges);
+        let mut sidebar = Canvas::new(4);
+        sidebar.put(1, "abc", TEXT, false);
+        let joined = join(left, sidebar.line());
+        let cells = terminal::cells(&joined, 10);
+        assert_eq!(cells[0].1, "h");
+        assert_eq!(cells[5].1, " ");
+        assert_eq!(cells[6].1, "│");
+        assert_eq!(cells[7].1, "a");
+        assert_eq!(cells[5].0.background_color, cells[0].0.background_color);
+        assert_eq!(joined.hit, Some(crate::terminal::Hit::RetryChanges));
+    }
 
     #[test]
     fn money_and_grouping_follow_intl_en_us() {

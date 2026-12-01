@@ -364,6 +364,72 @@ impl Editor {
         self.cursor
     }
 
+    pub(crate) fn place_cursor(&mut self, row: usize, col: usize, width: usize, height: usize) {
+        let width = width.max(1);
+        let absolute_cursor_row = self.view(width, usize::MAX).1.1;
+        let target_row = absolute_cursor_row.saturating_sub(height.saturating_sub(1)) + row;
+        let mut tokens = Vec::new();
+        let mut index = 0;
+        let mut spans = self.pastes.iter().peekable();
+        while index < self.text.len() {
+            if spans.peek().is_some_and(|span| span.start == index) {
+                let span = spans.next().unwrap();
+                let parts = span.label.graphemes(true).collect::<Vec<_>>();
+                for (position, part) in parts.iter().enumerate() {
+                    let start = if position * 2 < parts.len() {
+                        span.start
+                    } else {
+                        span.end
+                    };
+                    let end = if (position + 1) * 2 < parts.len() {
+                        span.start
+                    } else {
+                        span.end
+                    };
+                    tokens.push((safe_lines(part), start, end));
+                }
+                index = span.end;
+            } else {
+                let part = self.text[index..].graphemes(true).next().unwrap();
+                let end = index + part.len();
+                for visible in safe_lines(part).graphemes(true) {
+                    tokens.push((visible.to_owned(), index, end));
+                }
+                index = end;
+            }
+        }
+        let mut candidates = vec![(0usize, 0usize, 0usize)];
+        let (mut y, mut x) = (0usize, 0usize);
+        for (part, start, end) in tokens {
+            if part == "\n" {
+                candidates.push((y, x.min(width), start));
+                y += 1;
+                x = 0;
+                candidates.push((y, x, end));
+                continue;
+            }
+            let cells = cell_width(&part).min(width);
+            if x + cells > width {
+                y += 1;
+                x = 0;
+            }
+            candidates.push((y, x, start));
+            x += cells;
+            if x == width {
+                candidates.push((y + 1, 0, end));
+            } else {
+                candidates.push((y, x, end));
+            }
+        }
+        if let Some((_, _, offset)) = candidates
+            .into_iter()
+            .filter(|(y, _, _)| *y == target_row)
+            .min_by_key(|(_, x, _)| x.abs_diff(col))
+        {
+            self.cursor = offset;
+        }
+    }
+
     pub fn cursor_cells(&self) -> usize {
         cell_width(&safe(&self.text[..self.cursor]))
     }
@@ -582,7 +648,7 @@ pub(crate) enum Key {
     Delete,
     PageUp,
     PageDown,
-    Wheel { up: bool, row: usize },
+    Wheel { up: bool, row: usize, col: usize },
     Click { col: usize, row: usize },
     MouseDown { col: usize, row: usize },
     MouseDrag { col: usize, row: usize },
@@ -855,12 +921,14 @@ fn mouse(sequence: &[u8]) -> Option<Key> {
     if fields.next().is_some() {
         return None;
     }
+    let button = button & !28;
     match (button, *end) {
         (0, b'M') => Some(Key::MouseDown { col, row }),
         (32, b'M') => Some(Key::MouseDrag { col, row }),
         (64 | 65, b'M') => Some(Key::Wheel {
             up: button == 64,
             row,
+            col,
         }),
         (0, b'm') => Some(Key::Click { col, row }),
         _ => None,
@@ -1664,7 +1732,11 @@ mod tests {
             decoder.feed(b";4m\x1b[<64;4;8M", false),
             [
                 Key::Click { col: 11, row: 3 },
-                Key::Wheel { up: true, row: 7 }
+                Key::Wheel {
+                    up: true,
+                    row: 7,
+                    col: 3
+                }
             ]
         );
         assert!(decoder.feed(b"\x1b[<0;0;0m", false).is_empty());
@@ -1948,7 +2020,11 @@ mod tests {
                 Key::Focus(true),
                 stroke("alt+end"),
                 Key::Focus(false),
-                Key::Wheel { up: true, row: 7 },
+                Key::Wheel {
+                    up: true,
+                    row: 7,
+                    col: 3
+                },
                 stroke("ctrl+alt+g"),
                 Key::Click { col: 1, row: 2 },
             ]

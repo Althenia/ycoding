@@ -314,7 +314,7 @@ mod tests {
             "Disable file context",
             "Disable diff wrapping",
             "Disable paste summary",
-            "Lock theme mode",
+            "Unlock theme mode",
             "Telemetry: off",
         ] {
             assert!(before.iter().any(|item| item == title), "{title}");
@@ -325,10 +325,21 @@ mod tests {
             "Disable file context",
             "Disable diff wrapping",
             "Disable paste summary",
-            "Lock theme mode",
         ] {
             palette(&mut app, title);
         }
+        assert_eq!(mode(&app), "dark");
+        palette(&mut app, "Unlock theme mode");
+        assert_eq!(app.settings.theme_mode(), None);
+        app.press(crate::terminal::Key::ThemeMode(true), (110, 50));
+        assert_eq!(mode(&app), "light");
+        assert!(titles(&app).iter().any(|item| item == "Lock theme mode"));
+        palette(&mut app, "Lock theme mode");
+        assert_eq!(app.settings.theme_mode(), Some("light"));
+        app.press(crate::terminal::Key::ThemeMode(false), (110, 50));
+        assert_eq!(mode(&app), "light");
+        palette(&mut app, "Switch to dark mode");
+        assert_eq!(mode(&app), "dark");
         let saved: Value = serde_json::from_str(&ycoding_schema::stringify_json(
             &ycoding_jsonc::parse(&std::fs::read_to_string(&file).unwrap()).unwrap(),
         ))
@@ -437,7 +448,8 @@ mod tests {
     #[test]
     fn new_rows_follow_the_bun_catalog() {
         let bun = crate::testing::fixture("palette-catalog-session.tsv");
-        let app = crate::browse::sample();
+        let mut app = crate::browse::sample();
+        app.apply_settings(Settings::with(json!({"theme": {"mode": "system"}})));
         let options = crate::palette::options(&app, 110).0;
         for title in [
             "Find in loaded history",

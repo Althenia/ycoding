@@ -37,6 +37,7 @@ pub(crate) struct State {
     pub page: Option<Page>,
     pub dirty: bool,
     loading: bool,
+    error: Option<(String, String)>,
     generation: u64,
     cache: BTreeMap<String, f64>,
     recovery: BTreeMap<String, Recovery>,
@@ -273,6 +274,11 @@ fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
         .as_ref()
         .filter(|page| page.parent == parent);
     let next = match key {
+        Key::Char('r') if app.composer.error.as_ref().is_some_and(|(owner, _)| owner == &parent) => {
+            app.composer.error = None;
+            app.composer.dirty = true;
+            Next::None
+        }
         Key::Up if index == 0 => return Some(close(app)),
         Key::Up => {
             app.composer.selected = id(index - 1);
@@ -430,7 +436,8 @@ pub(crate) fn due(app: &mut App) -> Option<Op> {
     let state = &mut app.composer;
     let stale = state.page.as_ref().is_none_or(|page| page.parent != parent);
     let showing = state.tab == Some(Tab::Subagents);
-    if !state.loading && (state.dirty || (showing && stale)) {
+    let failed = state.error.as_ref().is_some_and(|(owner, _)| owner == &parent);
+    if !state.loading && !failed && (state.dirty || (showing && stale)) {
         state.loading = true;
         state.dirty = false;
         return Some(Op::Tasks {
@@ -459,12 +466,13 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
         Outcome::Tasks(_, _, generation, _) if generation != app.composer.generation => {}
         Outcome::Tasks(parent, top, _, result) => {
             app.composer.loading = false;
-            let Ok((mut page, cache)) = result else {
-                return;
-            };
             if Some(&parent) != self::parent(app).as_ref() {
                 return;
             }
+            let (mut page, cache) = match result {
+                Ok(value) => { app.composer.error = None; value }
+                Err(error) => { app.composer.error = Some((parent, error)); return; }
+            };
             let tasks = page["data"]
                 .as_array_mut()
                 .map(std::mem::take)
@@ -996,7 +1004,9 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
     let index = selected_index(app, &entries);
     let mut rows = Vec::new();
     let mut focus = 0;
-    if entries.is_empty() {
+    if let Some((_, error)) = app.composer.error.as_ref().filter(|(owner, _)| Some(owner) == parent.as_ref()) {
+        rows.push(vec![text(format!("Unable to load subagents: {} · r Retry", terminal::safe(error)), ERROR)]);
+    } else if entries.is_empty() {
         rows.push(vec![text(
             if older || newer {
                 "No subagents on this page"
@@ -1414,6 +1424,19 @@ mod tests {
             tasks_request("ses_parent", None)["query"],
             json!({"limit":page})
         );
+    }
+
+    #[test]
+    fn failed_subagent_list_is_visible_and_retryable() {
+        let mut app=app();
+        app.composer.tab=Some(Tab::Subagents);
+        let Some(Op::Tasks {parent,top,generation,..})=due(&mut app) else {panic!("expected task read")};
+        apply(&mut app,Outcome::Tasks(parent,top,generation,Err("offline".into())));
+        let rendered=text(&app,SIZE).join("\n");
+        assert!(rendered.contains("offline"),"{rendered}");
+        assert!(rendered.contains("Retry"),"{rendered}");
+        assert!(matches!(key(&mut app,&Key::Char('r')),Some(Next::None)));
+        assert!(matches!(due(&mut app),Some(Op::Tasks { .. })));
     }
 
     fn app() -> App {
