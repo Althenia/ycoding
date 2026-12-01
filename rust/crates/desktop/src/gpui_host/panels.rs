@@ -1476,11 +1476,22 @@ impl Desktop {
 pub(super) fn appearance_panel(
     dialog: &AppearanceDialog,
     appearance: presentation::Presentation,
-    colors: presentation::ShellPalette,
+    system_dark: bool,
     notice: Option<&str>,
     sender: mpsc::UnboundedSender<Action>,
 ) -> Div {
     use gpui::AnimationExt as _;
+    let colors = presentation::shell_palette(appearance.theme, system_dark);
+    let dark = presentation::resolve_theme(appearance.theme, system_dark).0
+        == presentation::Appearance::Dark;
+    let (near_opacity, far_opacity) = if dark { (0.35, 0.5) } else { (0.08, 0.12) };
+    let elevation = vec![
+        gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(near_opacity))
+            .blur_radius(px(2.)),
+        gpui::BoxShadow::new(px(0.), px(12.), gpui::black().opacity(far_opacity))
+            .blur_radius(px(32.))
+            .spread_radius(px(-8.)),
+    ];
     let keyboard = sender.clone();
     let backdrop = sender.clone();
     let focus_order: Vec<_> = std::iter::once(&dialog.close)
@@ -1540,6 +1551,7 @@ pub(super) fn appearance_panel(
         .border_1()
         .border_color(rgb(colors.subtle))
         .bg(rgb(colors.raised))
+        .shadow(elevation)
         .on_key_down(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
             if modifiers.alt || modifiers.control || modifiers.platform {
@@ -1986,7 +1998,7 @@ mod appearance_tests {
                     appearance_panel(
                         dialog,
                         presentation::Presentation::default(),
-                        presentation::shell_palette("system", false),
+                        false,
                         None,
                         self.actions.clone(),
                     )
@@ -2063,7 +2075,7 @@ mod appearance_tests {
                 appearance_panel(
                     &self.dialog,
                     self.appearance,
-                    presentation::shell_palette(self.appearance.theme, false),
+                    false,
                     None,
                     self.actions.clone(),
                 )

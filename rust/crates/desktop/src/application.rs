@@ -1083,6 +1083,7 @@ async fn run(
                                 ui::SessionManage::Unarchive => SessionChange::Unarchive,
                                 ui::SessionManage::Background => SessionChange::Background,
                                 ui::SessionManage::Defer => SessionChange::Defer,
+                                ui::SessionManage::SetDeferral { expected } => SessionChange::SetDeferral { expected },
                                 ui::SessionManage::Delete => SessionChange::Delete,
                                 ui::SessionManage::Compact => SessionChange::Compact,
                                 ui::SessionManage::RedoAt(id) => SessionChange::Redo(id),
@@ -1441,13 +1442,13 @@ async fn run(
                             if confirmed {
                                 state.session_action.completed = state.session_action.started;
                                 if change == ui::SessionManage::Compact { state.notice = Some(COMPACTION_REQUESTED.into()); }
-                                if change == ui::SessionManage::Defer { state.notice = Some("Review deferral updated.".into()); }
+                                if change.changes_deferral() { state.notice = Some("Review deferral updated.".into()); }
                             } else if owner {
                                 state.session_action.uncertain = Some(session_id.clone());
                                 state.session_action.note = Some(outcome.err().map_or_else(|| SESSION_ACTION_UNCONFIRMED.to_owned(), |error| error.to_string()));
                             }
                         });
-                        if confirmed && change == ui::SessionManage::Defer {
+                        if owner && workspace.revision() == Some(revision) && change.changes_deferral() {
                             let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
                                 matches!(&data.context, ui::Read::Ready(_)).then(|| data.owner.clone())
                             });
@@ -3339,6 +3340,7 @@ pub enum SessionChange {
     Daybreak(Option<Daybreak>),
     Background,
     Defer,
+    SetDeferral { expected: bool },
     Compact,
     Redo(String),
     CancelSubagent(String),
@@ -3615,7 +3617,7 @@ impl Workspace {
                 "session.daybreak.set",
                 json!({"params":params,"payload":{"daybreak": daybreak.map(|daybreak| match daybreak { Daybreak::Blue => "daybreak_blue", Daybreak::Red => "daybreak_red" })}}),
             ),
-            SessionChange::Defer => {
+            SessionChange::Defer | SessionChange::SetDeferral { .. } => {
                 let response = self
                     .read(
                         &lease,
@@ -3628,7 +3630,15 @@ impl Workspace {
                 let deferred = |response: &Value| {
                     workspace::boolean(field(field(response, "data")?, "effective")?, "deferred")
                 };
-                let defer = !deferred(&response).map_err(not_sent)?;
+                let current = deferred(&response).map_err(not_sent)?;
+                if let SessionChange::SetDeferral { expected } = change
+                    && current != expected
+                {
+                    return Err(WorkspaceError::NotSent(
+                        "Review deferral changed. Refresh the Session before trying again.",
+                    ));
+                }
+                let defer = !current;
                 let response = self
                     .mutate(
                         &lease,
@@ -6283,14 +6293,30 @@ mod workspace_page_tests {
                 .is_err()
         );
         assert!(client.calls().is_empty());
+        assert!(matches!(
+            workspace
+                .manage_session(
+                    2,
+                    "ses_policy",
+                    SessionChange::SetDeferral { expected: true }
+                )
+                .await,
+            Err(WorkspaceError::NotSent(_))
+        ));
+        assert_eq!(client.calls().len(), 1);
         workspace
-            .manage_session(2, "ses_policy", SessionChange::Defer)
+            .manage_session(
+                2,
+                "ses_policy",
+                SessionChange::SetDeferral { expected: false },
+            )
             .await
             .unwrap();
         let calls = client.calls();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert_eq!(operation(&calls[0]).diagnostic_name, "session.autonomy.get");
-        assert_eq!(operation(&calls[1]).diagnostic_name, "session.autonomy.set");
+        assert_eq!(operation(&calls[1]).diagnostic_name, "session.autonomy.get");
+        assert_eq!(operation(&calls[2]).diagnostic_name, "session.autonomy.set");
     }
 
     #[tokio::test]

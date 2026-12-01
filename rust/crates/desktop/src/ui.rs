@@ -570,6 +570,7 @@ pub enum SessionManage {
     Unarchive,
     Background,
     Defer,
+    SetDeferral { expected: bool },
     Delete,
     Compact,
     Redo,
@@ -621,7 +622,7 @@ impl SessionManage {
             Self::Archive => "archive",
             Self::Unarchive => "unarchive",
             Self::Background => "background",
-            Self::Defer => "defer",
+            Self::Defer | Self::SetDeferral { .. } => "defer",
             Self::Delete => "delete",
             Self::Compact => "compact",
             Self::Redo | Self::RedoAt(_) => "redo",
@@ -632,8 +633,14 @@ impl SessionManage {
         }
     }
 
+    pub(crate) fn changes_deferral(&self) -> bool {
+        matches!(self, Self::Defer | Self::SetDeferral { .. })
+    }
+
     pub fn prompt(&self) -> String {
         match self {
+            Self::SetDeferral { expected: true } => "Disable deferral of unresolved decisions?".into(),
+            Self::SetDeferral { expected: false } => "Enable persistent deferral of unresolved decisions?".into(),
             Self::Delete => "Permanently delete this Session and its descendants?".into(),
             Self::Compact => {
                 "Compact this Session now? Earlier messages are replaced by a summary.".into()

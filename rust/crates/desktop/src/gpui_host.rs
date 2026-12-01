@@ -3042,7 +3042,7 @@ impl Desktop {
                 root.child(div().absolute().inset_0().child(panels::appearance_panel(
                     dialog,
                     self.appearance,
-                    palette,
+                    dark,
                     self.presentation_notice,
                     self.sender.clone(),
                 )))

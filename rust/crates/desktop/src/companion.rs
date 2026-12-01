@@ -32,6 +32,28 @@ impl Owner {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn review_deferral_intent(
+    state: &State,
+    owner: &Owner,
+    expected: bool,
+) -> Option<crate::ui::Intent> {
+    if Owner::current(state).as_ref() != Some(owner) {
+        return None;
+    }
+    let data = state
+        .companion
+        .as_ref()
+        .filter(|data| &data.owner == owner)?;
+    let Read::Ready(context) = &data.context else {
+        return None;
+    };
+    if context.policy.as_ref().ok()?.deferred != expected {
+        return None;
+    }
+    crate::view::manage_session(state, crate::ui::SessionManage::SetDeferral { expected }).ok()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Request {
     pub owner: Owner,
@@ -751,6 +773,25 @@ mod tests {
         };
         let owner = Owner::current(&state).expect("connected Session");
         assert!(owner.can_retry_context_report(&state));
+        let mut data = Snapshot::new(owner.clone());
+        data.context = Read::Ready(Context {
+            policy: Ok(SessionPolicy {
+                goal: None,
+                permissions: "manual".into(),
+                guardrails: "manual".into(),
+                answers: "manual".into(),
+                deferred: false,
+            }),
+            guardrails: Err("not reported".into()),
+            sections: Vec::new(),
+        });
+        state.companion = Some(data);
+        assert!(matches!(
+            review_deferral_intent(&state, &owner, false),
+            Some(ui::Intent::ManageSession { revision: 7, session_id, change: ui::SessionManage::SetDeferral { expected: false } })
+                if session_id == "session"
+        ));
+        assert!(review_deferral_intent(&state, &owner, true).is_none());
         let previous = Owner {
             session: "previous".into(),
             ..owner.clone()
@@ -758,6 +799,7 @@ mod tests {
         assert!(!previous.can_retry_context_report(&state));
         state.connection.generation += 1;
         assert!(!owner.can_retry_context_report(&state));
+        assert!(review_deferral_intent(&state, &owner, false).is_none());
         let owner = Owner::current(&state).expect("reconnected Session");
         for report in [
             Read::Loading,

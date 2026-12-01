@@ -31,7 +31,7 @@ pub(super) enum Action {
     FullChanges,
     Disclosure(&'static str),
     GuardrailDetails(usize),
-    ToggleReviewDeferral(Owner),
+    ToggleReviewDeferral(Owner, bool),
 }
 
 pub(super) struct Panel {
@@ -370,13 +370,33 @@ impl Desktop {
                 }
                 None
             }
-            Action::ToggleReviewDeferral(owner) => {
+            Action::ToggleReviewDeferral(owner, expected) => {
                 if was_open
                     && previous == Tab::Context
-                    && Owner::current(&self.state).as_ref() == Some(&owner)
-                    && self.current_companion_policy().is_some()
+                    && let Some(intent) =
+                        crate::companion::review_deferral_intent(&self.state, &owner, expected)
                 {
-                    self.manage_session(ui::SessionManage::Defer, false, window, cx);
+                    self.prompt(
+                        "Confirm Session action",
+                        &ui::SessionManage::SetDeferral { expected }.prompt(),
+                        &["Cancel", "Confirm"],
+                        window,
+                        cx,
+                        move |root, _, _| {
+                            if root.companion.state.open
+                                && root.visible_companion_tab() == Tab::Context
+                                && crate::companion::review_deferral_intent(
+                                    &root.state,
+                                    &owner,
+                                    expected,
+                                )
+                                .as_ref()
+                                    == Some(&intent)
+                            {
+                                root.write(intent);
+                            }
+                        },
+                    );
                 }
                 None
             }
@@ -1274,13 +1294,18 @@ impl Desktop {
                     panel = panel.child(view::safe_text(goal));
                 }
                 if let Some(owner) = &self.companion.owner
-                    && view::manage_session(&self.state, ui::SessionManage::Defer).is_ok()
+                    && crate::companion::review_deferral_intent(&self.state, owner, policy.deferred)
+                        .is_some()
                 {
                     panel = panel.child(self.companion_button(
                         "companion-policy-defer",
-                        "Toggle review deferral",
+                        if policy.deferred {
+                            "Defer on"
+                        } else {
+                            "Defer off"
+                        },
                         Some(policy.deferred),
-                        Action::ToggleReviewDeferral(owner.clone()),
+                        Action::ToggleReviewDeferral(owner.clone(), policy.deferred),
                     ));
                 }
             } else {
