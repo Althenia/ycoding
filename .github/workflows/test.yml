@@ -448,6 +448,7 @@ jobs:
         run: cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke
 
       - name: Build the native visual acceptance harness
+        id: desktop-visual-build
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.gpui-rust.outcome == 'success' }}
         timeout-minutes: 10
         env:
@@ -457,7 +458,7 @@ jobs:
 
       - name: Capture synthetic AppKit Desktop scenes
         id: desktop-visual
-        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.gpui-rust.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 10
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
@@ -483,9 +484,14 @@ jobs:
               "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
             done
           done
-          "$fixture" --editor-focus 1000x600 || outcome=1
-          "$fixture" --plugins-recovery 1000x600 || outcome=1
-          "$fixture" --usage-journey 1000x600 || outcome=1
+          for journey in editor-focus plugins-recovery usage-journey; do
+            if "$fixture" "--$journey" 1000x600; then
+              echo "AppKit journey passed: $journey"
+            else
+              echo "::error::AppKit journey failed: $journey"
+              outcome=1
+            fi
+          done
           exit "$outcome"
 
       - name: Upload synthetic Desktop scene captures
