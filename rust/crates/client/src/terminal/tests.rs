@@ -1,9 +1,7 @@
 use super::*;
+use crate::tests::InspectHandshake;
 use tokio::net::TcpListener;
-use tokio_tungstenite::{
-    accept_hdr_async,
-    tungstenite::handshake::server::{Request, Response},
-};
+use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
 
 fn control(value: Value) -> Message {
     let mut bytes = vec![0];
@@ -53,25 +51,28 @@ async fn ticketed_attachment_replays_then_accepts_only_the_current_writer() {
             ("control", "3", Some("4"), "second"),
         ] {
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut socket = accept_hdr_async(tcp, |request: &Request, response: Response| {
-                assert_eq!(request.uri().path(), "/api/pty/pty_test/connect");
-                assert!(!request.headers().contains_key("authorization"));
-                let query = url::form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
-                    .collect::<std::collections::HashMap<_, _>>();
-                for (key, value) in [
-                    ("sessionID", "ses_test"),
-                    ("generation", "2"),
-                    ("access", mode),
-                    ("offset", offset),
-                    ("ticket", ticket),
-                    ("location[directory]", "/synthetic location"),
-                    ("location[workspace]", "ws_test"),
-                ] {
-                    assert_eq!(query.get(key).map(|s| s.as_ref()), Some(value));
-                }
-                assert_eq!(query.get("fence").map(|s| s.as_ref()), fence);
-                Ok(response)
-            })
+            let mut socket = accept_hdr_async(
+                tcp,
+                InspectHandshake(|request: &Request| {
+                    assert_eq!(request.uri().path(), "/api/pty/pty_test/connect");
+                    assert!(!request.headers().contains_key("authorization"));
+                    let query =
+                        url::form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
+                            .collect::<std::collections::HashMap<_, _>>();
+                    for (key, value) in [
+                        ("sessionID", "ses_test"),
+                        ("generation", "2"),
+                        ("access", mode),
+                        ("offset", offset),
+                        ("ticket", ticket),
+                        ("location[directory]", "/synthetic location"),
+                        ("location[workspace]", "ws_test"),
+                    ] {
+                        assert_eq!(query.get(key).map(|s| s.as_ref()), Some(value));
+                    }
+                    assert_eq!(query.get("fence").map(|s| s.as_ref()), fence);
+                }),
+            )
             .await
             .unwrap();
             let start: u64 = offset.parse().unwrap();

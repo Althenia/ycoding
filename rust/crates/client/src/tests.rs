@@ -7,6 +7,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
 use ycoding_moq::{Carrier, Incoming, LOCAL_PATH, Listener, dial_webtransport};
 use ycoding_protocol::{
     OPERATIONS,
@@ -14,6 +17,15 @@ use ycoding_protocol::{
     decode_strict, domain_json, limits, v5,
 };
 use ycoding_schema::parse_json;
+
+pub(super) struct InspectHandshake<F>(pub(super) F);
+
+impl<F: FnOnce(&Request)> Callback for InspectHandshake<F> {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        (self.0)(request);
+        Ok(response)
+    }
+}
 
 const SOURCE: &str = "source-current";
 const EPOCH: &str = "connection-current";
