@@ -5525,10 +5525,14 @@ mod workspace_page_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use workspace_support::{json_domain, operation, success};
 
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/incident-journey.json")).unwrap();
+        let fixture_reply = fixture.clone();
         let cleared = Arc::new(AtomicBool::new(false));
         let observed = cleared.clone();
         let client = workspace_support::Script::new(move |request| {
             let observed = observed.clone();
+            let fixture = fixture_reply.clone();
             Box::pin(async move {
                 let descriptor = operation(&request);
                 let name = descriptor.diagnostic_name.as_str();
@@ -5541,49 +5545,39 @@ mod workspace_page_tests {
                     .unwrap();
                     request.payload == expected
                 };
-                let guidance = json!({"query":{
-                    "provider":"openai","model":"gpt-5.6",
-                    "location":{"directory":"/synthetic","workspace":"ws_original"}
-                }});
                 let result = match name {
                     "incident.report" => {
-                        assert!(matches_payload(json!({"query":{
-                            "group":"model","from":86_400_125,"offset":0,"limit":50
-                        }})));
-                        json!({"data":{"rows":[],"groups":0}})
+                        assert!(matches_payload(json!({"query":fixture["reportQuery"]})));
+                        json!({"data":fixture["report"]})
                     }
                     "incident.recent" => {
-                        assert!(matches_payload(json!({"query":{
-                            "provider":"openai","model":"gpt-5.6","agent":"build","limit":50
-                        }})));
-                        json!({"data":{"items":[]}})
+                        assert!(matches_payload(json!({"query":fixture["recentQuery"]})));
+                        json!({"data":fixture["recent"]})
                     }
                     "session.get" => {
-                        let alternate =
-                            matches_payload(json!({"params":{"sessionID":"ses_alternate"}}));
-                        let (id, workspace) = if alternate {
-                            ("ses_alternate", "ws_alternate")
-                        } else {
-                            ("ses_fixture", "ws_original")
-                        };
-                        assert!(matches_payload(json!({"params":{"sessionID":id}})));
-                        json!({"data":{"id":id,"projectID":"prj_example","scope":"bound","cost":0,
-                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
-                            "time":{"created":1,"updated":1},"title":"Test",
-                            "location":{"directory":"/synthetic","workspaceID":workspace}}})
+                        let mut session = fixture["session"].clone();
+                        if matches_payload(json!({"params":{"sessionID":"ses_alternate"}})) {
+                            session["id"] = json!("ses_alternate");
+                            session["location"]["workspaceID"] = json!("ws_alternate");
+                        }
+                        assert!(matches_payload(
+                            json!({"params":{"sessionID":session["id"]}})
+                        ));
+                        json!({"data":session})
                     }
                     "incident.guidance.get" => {
-                        assert!(matches_payload(guidance));
-                        if observed.load(Ordering::SeqCst) {
-                            json!({"data":{"enabled":true,"clearedAt":86_400_200}})
+                        assert!(matches_payload(json!({"query":fixture["guidanceQuery"]})));
+                        let key = if observed.load(Ordering::SeqCst) {
+                            "clearedGuidance"
                         } else {
-                            json!({"data":{"enabled":true,"text":"Use the reported context limit"}})
-                        }
+                            "guidance"
+                        };
+                        json!({"data":fixture[key]})
                     }
                     "incident.guidance.clear" => {
-                        assert!(matches_payload(guidance));
+                        assert!(matches_payload(json!({"query":fixture["guidanceQuery"]})));
                         assert!(!observed.swap(true, Ordering::SeqCst));
-                        json!({"data":{"enabled":true,"clearedAt":86_400_200}})
+                        json!({"data":fixture["clearedGuidance"]})
                     }
                     _ => panic!("unexpected operation {name}"),
                 };
@@ -5629,7 +5623,10 @@ mod workspace_page_tests {
             state
                 .usage_query
                 .change(
-                    Control::ReadIncidentReport("1970-01-02T00:00:00.125Z".into(), "".into()),
+                    Control::ReadIncidentReport(
+                        fixture["rangeFrom"].as_str().unwrap().into(),
+                        "".into(),
+                    ),
                     None,
                 )
                 .unwrap();
@@ -5639,7 +5636,10 @@ mod workspace_page_tests {
             if report.value.status.as_deref() == Some("No incidents reported for this range.")
             && report.value.guidance_clear.is_none()));
 
-        let fields = || ["openai".into(), "gpt-5.6".into(), "build".into()];
+        let fields = || {
+            ["provider", "model", "agent"]
+                .map(|key| fixture["recentQuery"][key].as_str().unwrap().to_owned())
+        };
         update(&snapshot, |state| {
             state
                 .usage_query
