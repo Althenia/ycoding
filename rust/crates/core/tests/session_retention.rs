@@ -14,44 +14,14 @@ use ycoding_core::{
 };
 use ycoding_schema::{LosslessString, domain, instruction, parse_json, session};
 use ycoding_store::{
-    Catalog, IndexOrder, IndexQuery, KeyPart, Metadata, Options, Store, TableDeclaration,
-    analytics, project, resources, session as tables, tuple_key,
+    Catalog, IndexOrder, IndexQuery, KeyPart, Metadata, Options, Store,
+    native::{self, DatabaseKind},
+    project, resources, session as tables, tuple_key,
 };
 
-const CATALOG: Catalog = Catalog::new(
-    1,
-    &[
-        TableDeclaration::of::<project::ProjectTable>(),
-        TableDeclaration::of::<project::WorkspaceTable>(),
-        TableDeclaration::of::<tables::SequenceTable>(),
-        TableDeclaration::of::<tables::EventTable>(),
-        TableDeclaration::of::<tables::SessionTable>(),
-        TableDeclaration::of::<tables::MessageTable>(),
-        TableDeclaration::of::<tables::PendingTable>(),
-        TableDeclaration::of::<tables::TaskTable>(),
-        TableDeclaration::of::<tables::NotificationTable>(),
-        TableDeclaration::of::<tables::TodoTable>(),
-        TableDeclaration::of::<tables::TodoStateTable>(),
-        TableDeclaration::of::<tables::FileChangeTable>(),
-        TableDeclaration::of::<tables::JobTable>(),
-        TableDeclaration::of::<tables::RevisionTable>(),
-        TableDeclaration::of::<tables::ContextStateTable>(),
-        TableDeclaration::of::<tables::InstructionEntryTable>(),
-        TableDeclaration::of::<tables::InstructionBlobTable>(),
-        TableDeclaration::of::<tables::InstructionStateTable>(),
-        TableDeclaration::of::<resources::RequestTable>(),
-        TableDeclaration::of::<resources::SequenceTable>(),
-        TableDeclaration::of::<resources::UsageTable>(),
-        TableDeclaration::of::<resources::ContinuationGenerationTable>(),
-        TableDeclaration::of::<resources::ContinuationTable>(),
-        TableDeclaration::of::<resources::StateBlobTable>(),
-        TableDeclaration::of::<resources::StateLinkTable>(),
-        TableDeclaration::of::<tables::ManifestTable>(),
-        TableDeclaration::of::<tables::ExclusionTable>(),
-        TableDeclaration::of::<analytics::DeliveryTable>(),
-        TableDeclaration::of::<analytics::IntentTable>(),
-    ],
-);
+fn catalog() -> Catalog {
+    native::catalog(DatabaseKind::Core)
+}
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 const NOW: i64 = 100 * DAY;
@@ -77,7 +47,12 @@ struct Seed {
 }
 
 fn store() -> Store {
-    let store = Store::disposable(Options::core(), CATALOG, Metadata::new([9; 16], 1)).unwrap();
+    let store = Store::disposable(Options::core(), catalog(), Metadata::new([9; 16], 1)).unwrap();
+    seed_project(&store);
+    store
+}
+
+fn seed_project(store: &Store) {
     store
         .submit(|tx| {
             project::ProjectTable::insert(
@@ -101,7 +76,6 @@ fn store() -> Store {
         .unwrap()
         .wait()
         .unwrap();
-    store
 }
 
 fn digest(value: &str) -> LosslessString {
@@ -722,8 +696,9 @@ async fn idle_retention_seals_backup_only_for_an_eligible_family() {
     fs::create_dir(&path).unwrap();
     let directory = Directory(path);
     let path = directory.0.join("core.redb");
-    let store = Store::initialize(&path, Options::core(), CATALOG, Metadata::new([9; 16], 1))
+    let store = Store::initialize(&path, Options::core(), catalog(), Metadata::new([9; 16], 1))
         .unwrap();
+    seed_project(&store);
     let root = "ses_idle_backup";
     let child = "ses_idle_backup_child";
     seed(
@@ -754,6 +729,22 @@ async fn idle_retention_seals_backup_only_for_an_eligible_family() {
     assert_eq!(artifacts(), (false, false), "pinned descendant");
 
     update(&store, child, |row| row.time_pinned = None);
+    let activity_checks = AtomicU64::new(0);
+    let removal = sessions
+        .remove_idle(&id(root), NOW, CUTOFF, move || {
+            if activity_checks.fetch_add(1, Ordering::Relaxed) == 0 {
+                Vec::new()
+            } else {
+                vec![id(child)]
+            }
+        })
+        .await
+        .unwrap();
+    assert!(removal.members.is_empty());
+    assert_eq!(artifacts(), (true, true));
+    kept(&store, root);
+    kept(&store, child);
+
     assert_eq!(cleanup(&store, 7, &set).await, 2);
     removed(&store, root);
     removed(&store, child);
