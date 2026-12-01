@@ -34,6 +34,7 @@ const OVERLAY: Color = Color::Rgb {
 pub(crate) struct State {
     dialog: Option<Dialog>,
     pub diff: Option<crate::diff::Diff>,
+    diff_request: u64,
     pub preview: Option<String>,
 }
 
@@ -77,7 +78,7 @@ pub(crate) enum Purpose {
 pub(crate) enum Op {
     Transcript(Purpose),
     Daybreak(Value),
-    Diff(&'static str),
+    Diff { mode: &'static str, request: u64 },
 }
 
 pub(crate) struct Clip {
@@ -207,9 +208,19 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         Command::Daybreak => daybreak(app, None),
         Command::Diff => {
             app.history.diff = Some(crate::diff::Diff::new());
-            Next::Op(Op::Diff("working"))
+            app.history.load_diff("working")
         }
         _ => Next::None,
+    }
+}
+
+impl State {
+    fn load_diff(&mut self, mode: &'static str) -> Next {
+        self.diff_request = self.diff_request.wrapping_add(1);
+        Next::Op(Op::Diff {
+            mode,
+            request: self.diff_request,
+        })
     }
 }
 
@@ -495,7 +506,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 app.history.diff = None;
                 Next::None
             }
-            crate::diff::Outcome::Reload => Next::Op(Op::Diff(diff.mode)),
+            crate::diff::Outcome::Reload => {
+                let mode = diff.mode;
+                app.history.load_diff(mode)
+            }
         };
     }
     let Some(dialog) = app.history.dialog.take() else {
@@ -737,7 +751,7 @@ pub(crate) async fn perform(
     op: Op,
 ) -> Done {
     let result = match (&op, session.as_deref()) {
-        (Op::Diff(mode), _) => {
+        (Op::Diff { mode, .. }, _) => {
             call(
                 client,
                 "vcs.diff",
@@ -776,8 +790,10 @@ pub(crate) async fn perform(
 pub(crate) fn settle(app: &mut App, done: Done) -> Option<Clip> {
     let current = done.session.is_none() || done.session == app.id;
     match (done.op, done.result) {
-        (Op::Diff(mode), result) => {
-            if let Some(diff) = app.history.diff.as_mut()
+        (Op::Diff { mode, request }, result) => {
+            if current
+                && app.history.diff_request == request
+                && let Some(diff) = app.history.diff.as_mut()
                 && diff.mode == mode
             {
                 diff.loaded(result);
@@ -924,11 +940,20 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             &[0],
             &[],
         ),
-        Dialog::Themes(select, _) => {
+        Dialog::Themes(select, fresh) => {
             let options = theme_options(app);
+            let mut select = select.clone();
+            if *fresh {
+                let view = View::new(&options, &select.filter.text(), &[]);
+                select.offset = centered(
+                    select.selected,
+                    options.len(),
+                    dialog::viewport(Layout::Dialog, size, &view),
+                );
+            }
             panel(
                 "Select theme",
-                select,
+                &select,
                 &options,
                 size,
                 &[],
@@ -1731,7 +1756,10 @@ mod tests {
         }
         assert!(matches!(
             app.edit_history(Key::Enter, size),
-            Some(Op::Diff("working"))
+            Some(Op::Diff {
+                mode: "working",
+                request: 1
+            })
         ));
         assert!(engaged(&app));
         assert!(
@@ -1742,7 +1770,10 @@ mod tests {
         settle(
             &mut app,
             Done {
-                op: Op::Diff("working"),
+                op: Op::Diff {
+                    mode: "working",
+                    request: 1,
+                },
                 session: None,
                 result: Ok(json!({"data": []})),
             },
@@ -1754,8 +1785,34 @@ mod tests {
         );
         assert!(matches!(
             app.edit_history(Key::Char('d'), size),
-            Some(Op::Diff("branch"))
+            Some(Op::Diff {
+                mode: "branch",
+                request: 2
+            })
         ));
+        assert!(matches!(
+            app.edit_history(Key::Char('d'), size),
+            Some(Op::Diff {
+                mode: "working",
+                request: 3
+            })
+        ));
+        settle(
+            &mut app,
+            Done {
+                op: Op::Diff {
+                    mode: "working",
+                    request: 1,
+                },
+                session: None,
+                result: Err("old result".into()),
+            },
+        );
+        assert!(
+            view::frame(&app, size).lines[2]
+                .text
+                .contains("Loading diff…")
+        );
         app.press(Key::Escape, size);
         assert!(!engaged(&app));
         app.press(Key::Ctrl('x'), size);

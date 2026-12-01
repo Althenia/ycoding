@@ -117,4 +117,17 @@ test("skills empty", () => capture("skills-empty", 110, 50, palette("Session ski
 test("skills down", () => capture("skills-down", 110, 50, [...palette("Session skills"), async (screen) => screen.input.pressArrow("down")], { route: skilled }), 40_000)
 test("skills filter", () => capture("skills-filter", 110, 50, [...palette("Session skills"), type("dep")], { route: skilled }), 40_000)
 test("skills detail", () => capture("skills-detail", 110, 50, [...palette("Session skills"), key("RETURN")], { route: skilled }), 40_000)
-test("skills detail expanded", () => capture("skills-detail-open", 110, 50, [...palette("Session skills"), key("RETURN"), key("RETURN")], { route: skilled }), 40_000)
+test("skills detail expanded", () => capture("skills-detail-open", 110, 50, [
+  ...palette("Session skills"),
+  key("RETURN"),
+  async (screen) => {
+    const label = "+ Skill content"
+    const row = screen.lines().findIndex((line) => line.includes(label))
+    if (row < 0) throw new Error("Missing skill disclosure")
+    await screen.mouse.click(screen.lines()[row]!.indexOf(label), row)
+    await screen.renderOnce()
+    if (!screen.lines().some((line) => line.includes("- Skill content"))) {
+      throw new Error("Skill content did not expand")
+    }
+  },
+], { route: skilled }), 40_000)

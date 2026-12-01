@@ -1,7 +1,7 @@
 import { test } from "bun:test"
 import { json, sessionSnapshot } from "../fixture/tui-client"
 import { renderScreen } from "../screen/harness"
-import { encode, fixtures, idle, route, stableRoute, sessionID, type Screen } from "./common"
+import { encode, fixtures, hex, idle, route, stableRoute, sessionID, type Screen } from "./common"
 
 type Step = (screen: Screen) => Promise<void>
 type Handler = (url: URL, request: Request) => Promise<Response | undefined> | Response | undefined
@@ -99,13 +99,25 @@ test("daybreak unavailable", () => capture("daybreak-none", 110, 50, slash("dayb
 test("daybreak bad argument", () => capture("daybreak-bad", 110, 50, [type("/daybreak green"), key("RETURN")]), 40_000)
 
 const diff = [
-  { file: "src/app.ts", patch: "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,3 @@\n import a\n-const b = 1\n+const b = 2\n export a\n", additions: 1, deletions: 1, status: "modified" },
+  { file: "src/app.ts", patch: "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,3 @@\n // start\n-const b = 1\n+const b = 2\n // end\n", additions: 1, deletions: 1, status: "modified" },
   { file: "README.md", patch: "diff --git a/README.md b/README.md\nnew file mode 100644\n--- /dev/null\n+++ b/README.md\n@@ -0,0 +1,2 @@\n+# Title\n+Body\n", additions: 2, deletions: 0, status: "added" },
 ]
 const vcs = (data: unknown, status = 200): Handler => (url) =>
   url.pathname === "/api/vcs/diff" ? (status === 200 ? json({ location, data }) : json({ message: "boom" }, { status })) : undefined
+const waitForDiffSyntax = (...tokens: string[]): Step => async (screen) => {
+  const deadline = performance.now() + 15_000
+  for (;;) {
+    const spans = screen.spans().lines.flatMap((line) => line.spans)
+    if (tokens.every((token) => spans.some((span) =>
+      span.text.includes(token) && hex(span.fg.toInts()) === "9d7cd8"
+    ))) return
+    if (performance.now() > deadline) throw new Error(`Diff syntax did not settle for: ${tokens.join(", ")}`)
+    await Bun.sleep(100)
+    await screen.renderOnce()
+  }
+}
 for (const [width, height] of [[110, 50], [80, 24]]) {
-  test(`diff ${width}x${height}`, () => capture("diff", width, height, slash("diff"), vcs(diff)), 40_000)
+  test(`diff ${width}x${height}`, () => capture("diff", width, height, [...slash("diff"), waitForDiffSyntax("const")], vcs(diff)), 40_000)
 }
 const languages = [
   { file: "src/cache.rs", patch: "--- a/src/cache.rs\n+++ b/src/cache.rs\n@@ -1,3 +1,3 @@\n pub fn warm(map: &mut Vec<u32>) -> bool {\n-    map.is_empty()\n+    map.len() > 0 // warm\n }\n", additions: 1, deletions: 1, status: "modified" },
@@ -113,6 +125,6 @@ const languages = [
   { file: "tools/config.json", patch: "--- a/tools/config.json\n+++ b/tools/config.json\n@@ -1,1 +1,1 @@\n-{\"warm\": false}\n+{\"warm\": true, \"count\": 2}\n", additions: 1, deletions: 1, status: "modified" },
   { file: "run.sh", patch: "--- a/run.sh\n+++ b/run.sh\n@@ -1,1 +1,1 @@\n-echo \"cold\"\n+echo \"warm $HOME\"\n", additions: 1, deletions: 1, status: "modified" },
 ]
-test("diff languages", () => capture("diff-languages", 110, 50, [...slash("diff"), async () => Bun.sleep(3_000)], vcs(languages)), 60_000)
+test("diff languages", () => capture("diff-languages", 110, 50, [...slash("diff"), waitForDiffSyntax("pub", "def")], vcs(languages)), 60_000)
 test("diff empty", () => capture("diff-empty", 110, 50, slash("diff"), vcs([])), 40_000)
 test("diff error", () => capture("diff-error", 110, 50, slash("diff"), vcs([], 500)), 40_000)

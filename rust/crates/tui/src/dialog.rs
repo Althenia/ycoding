@@ -97,10 +97,12 @@ impl View {
                     ]
                 })
                 .collect::<Vec<_>>();
-            crate::fuzzy::go(&filter.to_lowercase(), &keys, &[2.0, 1.0, 1.0])
-                .into_iter()
-                .map(|index| (index, options[index].category.clone()))
-                .collect()
+            crate::fuzzy::command_rank(&filter.to_lowercase(), &keys, |_, scores, _| {
+                scores[0] * 2.0 + scores[1] + scores[2]
+            })
+            .into_iter()
+            .map(|index| (index, options[index].category.clone()))
+            .collect()
         };
         let mut categories = Vec::<String>::new();
         let mut members = Vec::<Vec<usize>>::new();

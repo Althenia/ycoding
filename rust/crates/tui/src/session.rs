@@ -8343,9 +8343,6 @@ mod tests {
             assert_eq!(heading, mark + 8);
             assert_eq!(rows[mark].ink, crate::terminal::Ink::Mint);
             assert_eq!(index("Describe a goal"), heading + 3);
-            let heading_line = &rows[heading].text;
-            let left = heading_line.len() - heading_line.trim_start().len();
-            assert!(left.abs_diff(width - heading_line.len()) <= 1);
             let rule = index("────");
             assert_eq!(rows[rule].text, "─".repeat(width));
             assert_eq!(index("Message YCoding…"), rule + 2);

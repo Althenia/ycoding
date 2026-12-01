@@ -3,6 +3,16 @@ use nucleo_matcher::{
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
 };
 
+mod bun;
+
+pub(crate) fn command_rank(
+    needle: &str,
+    items: &[Vec<&str>],
+    score_fn: impl Fn(usize, &[f64], f64) -> f64,
+) -> Vec<usize> {
+    bun::rank(needle, items, score_fn)
+}
+
 pub(crate) fn go(needle: &str, items: &[Vec<&str>], weights: &[f64]) -> Vec<usize> {
     rank(needle, items, |_, keys, _| {
         weights

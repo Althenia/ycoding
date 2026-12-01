@@ -46,6 +46,10 @@ pub(crate) struct Diff {
     pub load: Load,
     pub scroll: usize,
     pub reviewed: BTreeSet<String>,
+    tree_visible: bool,
+    tree_focused: bool,
+    tree_index: usize,
+    tree_offset: usize,
 }
 
 pub(crate) enum Outcome {
@@ -61,28 +65,38 @@ impl Diff {
             load: Load::Loading,
             scroll: 0,
             reviewed: BTreeSet::new(),
+            tree_visible: true,
+            tree_focused: false,
+            tree_index: 0,
+            tree_offset: 0,
         }
     }
 
     pub(crate) fn loaded(&mut self, result: Result<Value, String>) {
         self.scroll = 0;
-        self.load = match result {
-            Ok(value) => Load::Ready(
-                value["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|item| File {
-                        name: item["file"].as_str().unwrap_or_default().to_owned(),
-                        patch: item["patch"].as_str().unwrap_or_default().to_owned(),
-                        additions: item["additions"].as_u64().unwrap_or_default(),
-                        deletions: item["deletions"].as_u64().unwrap_or_default(),
-                        status: item["status"].as_str().unwrap_or_default().to_owned(),
+        self.tree_index = 0;
+        self.tree_offset = 0;
+        self.tree_focused = false;
+        let files = result.ok().and_then(|value| {
+            value["data"]
+                .as_array()?
+                .iter()
+                .map(|item| {
+                    let name = item["file"].as_str()?.to_owned();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(File {
+                        name,
+                        patch: item["patch"].as_str()?.to_owned(),
+                        additions: item["additions"].as_u64()?,
+                        deletions: item["deletions"].as_u64()?,
+                        status: item["status"].as_str()?.to_owned(),
                     })
-                    .collect(),
-            ),
-            Err(_) => Load::Failed,
-        };
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        self.load = files.map_or(Load::Failed, Load::Ready);
     }
 
     fn files(&self) -> &[File] {
@@ -92,12 +106,88 @@ impl Diff {
         }
     }
 
+    fn tree_visible(&self, width: usize) -> bool {
+        self.tree_visible && self.files().len() > 1 && width >= TREE + 20
+    }
+
+    fn select_tree(&mut self, index: usize, length: usize, page: usize) {
+        self.tree_index = index.min(length.saturating_sub(1));
+        if self.tree_index < self.tree_offset {
+            self.tree_offset = self.tree_index;
+        } else if self.tree_index >= self.tree_offset + page {
+            self.tree_offset = self.tree_index + 1 - page;
+        }
+    }
+
     pub(crate) fn key(&mut self, key: &Key, size: (usize, usize)) -> Outcome {
-        let rows = self.rows(size.0).len();
+        let rows = self.rows(size.0);
         let page = size.1.saturating_sub(6).max(1);
-        let max = rows.saturating_sub(page);
+        let max = rows.len().saturating_sub(page);
+        let tree_page = size.1.saturating_sub(5).max(1);
+        let tree = self.tree_visible(size.0).then(|| flatten(self.files()));
+        let focused = self.tree_focused && tree.is_some();
+        let current_file = rows.iter().take(self.scroll + 1).rev().find_map(|row| {
+            if let Row::Header(index) = row {
+                Some(*index)
+            } else {
+                None
+            }
+        });
+        if let Some(tree) = &tree {
+            if matches!(key, Key::Tab | Key::BackTab) {
+                self.tree_focused = !focused;
+                if self.tree_focused
+                    && let Some(at) = tree
+                        .iter()
+                        .position(|(_, _, file)| file.is_some() && *file == current_file)
+                {
+                    self.select_tree(at, tree.len(), tree_page);
+                }
+                return Outcome::None;
+            }
+            let clicked = match key {
+                Key::Click { row, col } if *col < TREE && *row >= 2 && *row < tree_page + 2 => {
+                    let at = self.tree_offset + *row - 2;
+                    (at < tree.len()).then_some(at)
+                }
+                _ => None,
+            };
+            if let Some(at) = clicked {
+                self.tree_focused = true;
+                self.select_tree(at, tree.len(), tree_page);
+            }
+            if clicked.is_some() || focused && matches!(key, Key::Enter) {
+                if let Some((_, _, Some(file))) = tree.get(self.tree_index)
+                    && let Some(at) = rows
+                        .iter()
+                        .position(|row| matches!(row, Row::Header(index) if index == file))
+                {
+                    self.scroll = at.min(max);
+                }
+                return Outcome::None;
+            }
+            if focused {
+                let selection = match key {
+                    Key::Up | Key::Char('k') => Some(self.tree_index.saturating_sub(1)),
+                    Key::Down | Key::Char('j') => Some(self.tree_index + 1),
+                    Key::PageUp => Some(self.tree_index.saturating_sub(tree_page)),
+                    Key::PageDown => Some(self.tree_index + tree_page),
+                    Key::Home => Some(0),
+                    Key::End => Some(tree.len().saturating_sub(1)),
+                    _ => None,
+                };
+                if let Some(selection) = selection {
+                    self.select_tree(selection, tree.len(), tree_page);
+                    return Outcome::None;
+                }
+            }
+        }
         match key {
             Key::Escape | Key::Char('q') => return Outcome::Close,
+            Key::Char('b') => {
+                self.tree_visible = !self.tree_visible;
+                self.tree_focused = false;
+            }
             Key::Char('d') => {
                 self.mode = if self.mode == "working" {
                     "branch"
@@ -136,15 +226,13 @@ impl Diff {
                 }
             }
             Key::Char('m') => {
-                let current = self
-                    .rows(size.0)
-                    .iter()
-                    .take(self.scroll + 1)
-                    .rev()
-                    .find_map(|row| match row {
-                        Row::Header(index) => Some(*index),
-                        _ => None,
-                    });
+                let current = if focused {
+                    tree.as_ref()
+                        .and_then(|tree| tree.get(self.tree_index))
+                        .and_then(|(_, _, file)| *file)
+                } else {
+                    current_file
+                };
                 if let Some(name) = current.and_then(|index| self.files().get(index)) {
                     let name = name.name.clone();
                     if !self.reviewed.remove(&name) {
@@ -257,8 +345,7 @@ impl Diff {
     }
 
     pub(crate) fn render(&self, (width, height): (usize, usize), theme: &str) -> Frame {
-        let files = self.files();
-        let tree = files.len() > 1 && width >= TREE + 20;
+        let tree = self.tree_visible(width);
         let mut lines = Vec::new();
         let label = if self.mode == "branch" {
             "main branch"
@@ -330,9 +417,16 @@ impl Diff {
                 let painted = self.highlight(files, &rows, theme);
                 for at in 0..body {
                     let mut cells = Vec::new();
-                    if let Some((parts, status)) = tree_rows.get(at) {
+                    let tree_at = self.tree_offset + at;
+                    if let Some((parts, status)) = tree_rows.get(tree_at) {
+                        let selected = self.tree_focused && self.tree_index == tree_at;
                         for (column, text, color) in parts {
-                            cells.push((*column, text.clone(), style(*color, BACKGROUND, false)));
+                            let label = if selected && *column == 0 {
+                                format!("›{}", text.chars().skip(1).collect::<String>())
+                            } else {
+                                text.clone()
+                            };
+                            cells.push((*column, label, style(*color, BACKGROUND, false)));
                         }
                         if !status.is_empty() {
                             cells.push((
@@ -444,7 +538,18 @@ impl Diff {
             vec![(0, rule("┴"), style(BORDER, BACKGROUND, false))],
         ));
         let hints = [
-            ("tab", "focus file tree"),
+            if !self.tree_visible {
+                ("b", "show file tree")
+            } else {
+                (
+                    "tab",
+                    if tree && self.tree_focused {
+                        "focus patches"
+                    } else {
+                        "focus file tree"
+                    },
+                )
+            },
             ("n", "next file"),
             ("]", "next hunk"),
             ("[", "previous hunk"),
@@ -732,6 +837,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(fixture("empty"), lines[..4]);
+        diff.loaded(Ok(json!({"data": [{"file": "incomplete.ts"}]})));
+        assert!(matches!(diff.load, Load::Failed));
         diff.loaded(Err("boom".into()));
         assert_eq!(
             fixture("error"),
@@ -742,7 +849,7 @@ mod tests {
             " Could not load diff. Reopen the diff viewer to try again."
         );
         diff.loaded(Ok(json!({"data": [
-            {"file": "src/app.ts", "patch": "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,3 @@\n import a\n-const b = 1\n+const b = 2\n export a\n", "additions": 1, "deletions": 1, "status": "modified"},
+            {"file": "src/app.ts", "patch": "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,3 @@\n // start\n-const b = 1\n+const b = 2\n // end\n", "additions": 1, "deletions": 1, "status": "modified"},
             {"file": "README.md", "patch": "@@ -0,0 +1,2 @@\n+# Title\n+Body\n", "additions": 2, "deletions": 0, "status": "added"},
         ]})));
         let lines = text(&diff.render((110, 50), DEFAULT));
@@ -751,7 +858,7 @@ mod tests {
         assert!(lines[2].ends_with(
             "│ src/app.ts                                                            +1 -1"
         ));
-        assert!(lines[4].ends_with("A│ 1   import a"));
+        assert!(lines[4].ends_with("A│ 1   // start"));
         assert!(lines[5].ends_with("│ 2 - const b = 1"));
         assert!(lines[6].ends_with("│ 2 + const b = 2"));
         assert!(lines[9].ends_with(
@@ -790,6 +897,44 @@ mod tests {
         ));
         assert_eq!(diff.mode, "branch");
         assert!(matches!(diff.key(&Key::Escape, (110, 50)), Outcome::Close));
+    }
+
+    #[test]
+    fn diff_tree_focus_and_click_jump_to_a_file() {
+        let mut diff = Diff::new();
+        let size = (110, 11);
+        let patch = "@@ -1,3 +1,3 @@\n one\n two\n three\n";
+        diff.loaded(Ok(json!({"data": [
+            {"file": "src/a.ts", "patch": patch, "additions": 0, "deletions": 0, "status": "modified"},
+            {"file": "src/b.ts", "patch": patch, "additions": 0, "deletions": 0, "status": "modified"},
+            {"file": "src/c.ts", "patch": patch, "additions": 0, "deletions": 0, "status": "modified"},
+        ]})));
+        diff.key(&Key::Tab, size);
+        assert!(diff.tree_focused);
+        diff.key(&Key::Down, size);
+        diff.key(&Key::Enter, size);
+        assert!(
+            diff.render(size, DEFAULT).lines[2]
+                .text
+                .contains("src/b.ts")
+        );
+        assert!(
+            diff.render(size, DEFAULT)
+                .lines
+                .iter()
+                .any(|line| line.text.starts_with("›"))
+        );
+        diff.key(&Key::Click { row: 3, col: 4 }, size);
+        assert!(
+            diff.render(size, DEFAULT).lines[2]
+                .text
+                .contains("src/a.ts")
+        );
+        diff.key(&Key::Char('b'), size);
+        assert!(!diff.tree_focused);
+        assert!(!diff.tree_visible(size.0));
+        diff.key(&Key::Char('b'), size);
+        assert!(diff.tree_visible(size.0));
     }
 
     #[test]

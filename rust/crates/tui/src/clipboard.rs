@@ -407,7 +407,7 @@ function run(argv) {
     parse_macos(&output.stdout)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
     let value: serde_json::Value = serde_json::from_slice(output).map_err(io::Error::other)?;
     if value["imageTooLarge"] == true {
@@ -426,7 +426,7 @@ pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
     ))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut bits = 0u32;

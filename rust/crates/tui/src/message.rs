@@ -1555,7 +1555,7 @@ fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
     let (left, right) = (1, frame.span().saturating_sub(2));
     frame.blank();
     frame.blank();
-    for (at, (kind, text, number)) in lines.iter().enumerate() {
+    for (kind, text, number) in lines {
         let (fg, row_bg, gutter_bg, body) = match kind {
             '+' => (
                 ADDED,
@@ -1574,52 +1574,7 @@ fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
         let gutter = format!("{number}    ").chars().take(6).collect::<String>();
         let mut content = glyphs(" ", fg, false);
         content.extend(glyphs(&gutter, HINT, false));
-        let pair = if *kind == '-' {
-            let first = lines[..at]
-                .iter()
-                .rposition(|line| line.0 != '-')
-                .map_or(0, |i| i + 1);
-            let next = lines[at..]
-                .iter()
-                .position(|line| line.0 != '-')
-                .map(|i| at + i);
-            next.and_then(|next| lines.get(next + at - first))
-                .filter(|line| line.0 == '+')
-        } else if *kind == '+' {
-            let first = lines[..at]
-                .iter()
-                .rposition(|line| line.0 != '+')
-                .map_or(0, |i| i + 1);
-            let start = lines[..first]
-                .iter()
-                .rposition(|line| line.0 != '-')
-                .map_or(0, |i| i + 1);
-            lines.get(start + at - first).filter(|line| line.0 == '-')
-        } else {
-            None
-        };
-        if let Some(pair) = pair {
-            let (old, new) = if *kind == '-' {
-                (text.trim_start(), pair.1.trim_start())
-            } else {
-                (pair.1.trim_start(), text.trim_start())
-            };
-            content.extend(glyphs(
-                if *kind == '-' { "  - " } else { "  + " },
-                fg,
-                false,
-            ));
-            for (tag, part) in similar::utils::diff_chars(similar::Algorithm::Myers, old, new) {
-                if tag == similar::ChangeTag::Equal
-                    || (*kind == '-' && tag == similar::ChangeTag::Delete)
-                    || (*kind == '+' && tag == similar::ChangeTag::Insert)
-                {
-                    content.extend(glyphs(part, fg, tag != similar::ChangeTag::Equal));
-                }
-            }
-        } else {
-            content.extend(glyphs(&format!("  {body}"), fg, false));
-        }
+        content.extend(glyphs(&format!("  {body}"), fg, false));
         let rows = if frame.clipped { 1 } else { usize::MAX };
         for (index, row) in wrap(&content, right - left)
             .into_iter()

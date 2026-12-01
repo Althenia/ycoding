@@ -716,6 +716,14 @@ impl Projects {
             }
             return self.pane_key(key);
         }
+        if self.view == View::New
+            && *key == Key::Enter
+            && self.form.editing.as_ref().is_some_and(|editing| {
+                editing.key == "name" && editing.editor.text().trim().is_empty()
+            })
+        {
+            return Outcome::None;
+        }
         if self.form.editing.is_some() {
             match self.form.edit_key(key.clone()) {
                 Edit::Commit(field, text) => return self.commit(&field, text),

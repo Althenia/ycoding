@@ -153,9 +153,9 @@ impl Settings {
 
     pub(crate) fn theme_mode(&self) -> Option<&str> {
         match self.value["theme"]["mode"].as_str() {
-            Some("system") => None,
             Some("light") => Some("light"),
-            _ => Some("dark"),
+            Some("dark") => Some("dark"),
+            _ => None,
         }
     }
 

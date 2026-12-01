@@ -11639,7 +11639,6 @@ dependencies = [
  "ratatui",
  "ratatui-crossterm",
  "serde_json",
- "similar",
  "symphonia",
  "syntect",
  "tokio",

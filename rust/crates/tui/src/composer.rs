@@ -1531,7 +1531,7 @@ pub(crate) fn duration(millis: u64) -> String {
     }
 }
 
-fn shells(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) {
+fn shells(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints<'_>) {
     let shells = shell_order(&app.shells);
     if shells.is_empty() {
         return (

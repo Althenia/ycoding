@@ -584,7 +584,10 @@ mod tests {
         assert!(keys.leader(&Key::Ctrl('a')));
         assert!(!keys.leader(&Key::Ctrl('x')));
         assert!(keys.commands(false, &Key::Ctrl('p')).is_empty());
-        assert_eq!(keys.commands(false, &Key::Ctrl('k')), ["command_list"]);
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('k')),
+            ["command_list", "input_delete_to_line_end"]
+        );
         assert_eq!(keys.commands(true, &Key::Char('K')), ["command_list"]);
         assert!(keys.commands(true, &Key::Char('k')).is_empty());
         assert_eq!(
