@@ -859,7 +859,18 @@ pub(crate) fn landing_frame(
     }
     lines.resize_with(rule, || Line::new("", Ink::Normal));
     lines.push(Line::new("─".repeat(width), Ink::Mint));
-    lines.push(clipboard_notice(app, width));
+    if app.clipboard_notice.is_none()
+        && let Some(name) = crate::drafting::home_copy_name(app)
+    {
+        lines.push(chrome::body(
+            &format!("New copy: {name}"),
+            chrome::PLACEHOLDER,
+            inset,
+            width,
+        ));
+    } else {
+        lines.push(clipboard_notice(app, width));
+    }
     for (index, text) in draft.into_iter().enumerate() {
         let (value, ink) = if app.draft.text().is_empty() {
             ("Message YCoding…", Ink::Subdued)

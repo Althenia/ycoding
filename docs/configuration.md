@@ -1815,6 +1815,8 @@ Attention sound names are `default`, `question`, `permission`, `error`, `done`, 
 
 `keybinds` is a record of command names to key sequences. The complete current key map lives in `packages/tui/src/config/keybind.ts`; that file is authoritative when bindings are added or renamed.
 
+The focused prompt reads the host clipboard on `ctrl+v` or `super+v` when the terminal forwards the key. Set `keybinds.input_paste` to change these shortcuts or use `none` to unbind them. Terminal bracketed paste remains available.
+
 **Remove editor context** dismisses the current editor selection from the native TUI prompt. Configure `keybinds.prompt_editor_context_clear` to give it a shortcut. It is unbound by default.
 
 The native TUI’s Goal, reviewed side-chat export, Usage text filters, and custom UTC date range dialogs accept a single-stroke override at `keybinds["dialog.prompt.submit"]`. Return submits by default.
@@ -1996,6 +1998,8 @@ The native TUI honors `keybinds` for `leader`, `app_exit`, `command_list`, `help
 The native TUI also accepts single-stroke overrides for `input_move_up`, `input_move_down`, `input_backspace`, and `input_delete` while editing a draft. `dialog.mcp.toggle` controls the selected MCP server. The Approval dialog uses `dialog.autonomous.mode_previous`, `dialog.autonomous.mode_next`, `dialog.autonomous.all_manual`, `dialog.autonomous.all_yolo`, and `dialog.autonomous.all_auto`. Enabling YOLO requires confirmation. In the Approval dialog, `dialog.autonomous.default_save` (S) saves the selected category’s local mode for new root Sessions, and `dialog.autonomous.default_reset` (R) resets that category to Manual. Saving a YOLO default requires its own confirmation. Shell Output uses `shell_output_back` (Escape) and `shell_output_kill` (Ctrl+D) for the selected running shell. Killing a shell requires verification and confirmation.
 
 Use `session_task_pin_toggle` (`p`) to pin or unpin the selected task in the Subagents picker. Use `dialog.move_session.refresh` (Ctrl+R) to reload the Move Session directory list without choosing a destination. Both accept single-stroke overrides.
+
+In Move Session, press `dialog.move_session.delete` (Ctrl+D) twice on the selected Git worktree copy to request removal. If the backend reports that force is required, review the file changes and confirm separately. Cancel is the initial choice. Deleting the current copy requires a known project checkout to return to.
 
 In Move Session for an existing project-bound Session, `dialog.move_session.new` (Ctrl+M) opens the copy-name prompt. Use `dialog.project_copy.generate` (Tab) to replace the name with a generated adjective and noun. Terminals that report Ctrl+M as Return keep the directory selection action. Configure a distinct override in those terminals.
 

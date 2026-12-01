@@ -677,22 +677,7 @@ impl Workspaces {
         if !self.deletable(project, directory, current) {
             return;
         }
-        let target = truncate(&crate::terminal::safe(directory), 52);
-        let mut message = format!("This working copy has file changes. Delete {target} anyway?");
-        if let Some(files) = files.filter(|files| !files.is_empty()) {
-            for file in files.iter().take(8) {
-                message.push_str(" • ");
-                message.push_str(file);
-            }
-            if files.len() > 8 {
-                message.push_str(&format!(" • {} more", files.len() - 8));
-            }
-        } else {
-            message.push_str(" File details unavailable.");
-        }
-        let mut confirmation =
-            crate::confirm::Confirm::new("Delete working copy?", "Delete", message);
-        confirmation.confirm = false;
+        let confirmation = copy_delete_confirmation(directory, files);
         self.dirty_copy = Some(DirtyCopy {
             project: project.into(),
             directory: directory.into(),
@@ -844,6 +829,28 @@ impl From<&str> for WriteError {
     fn from(error: &str) -> Self {
         Self::Failed(error.into())
     }
+}
+
+pub(crate) fn copy_delete_confirmation(
+    directory: &str,
+    files: Option<Vec<String>>,
+) -> crate::confirm::Confirm {
+    let target = truncate(&crate::terminal::safe(directory), 52);
+    let mut message = format!("This working copy has file changes. Delete {target} anyway?");
+    if let Some(files) = files.filter(|files| !files.is_empty()) {
+        for file in files.iter().take(8) {
+            message.push_str(" • ");
+            message.push_str(file);
+        }
+        if files.len() > 8 {
+            message.push_str(&format!(" • {} more", files.len() - 8));
+        }
+    } else {
+        message.push_str(" File details unavailable.");
+    }
+    let mut confirmation = crate::confirm::Confirm::new("Delete working copy?", "Delete", message);
+    confirmation.confirm = false;
+    confirmation
 }
 
 fn force_required(error: &ycoding_client::Error) -> bool {

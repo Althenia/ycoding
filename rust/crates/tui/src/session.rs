@@ -148,6 +148,7 @@ pub(crate) struct App {
     epoch: String,
     busy: Option<Mutation>,
     auto_prompt: Option<(String, String, Prompt)>,
+    home_copy_prompt: Option<(u64, Prompt)>,
     uncertain: BTreeSet<Identity>,
     saved: BTreeMap<String, Editor>,
     saved_composers: BTreeMap<String, crate::composer::State>,
@@ -971,6 +972,15 @@ impl App {
         }
     }
 
+    fn clipboard_binding(&self, commands: &[&str]) -> bool {
+        commands.contains(&"input_paste")
+            && matches!(self.modal, Modal::None)
+            && self.recall_focus.is_none()
+            && !crate::find::engaged(self)
+            && !crate::composer::worker(self)
+            && crate::composer::visible(self).is_none()
+    }
+
     fn read_clipboard(&mut self) -> Action {
         if self.clipboard_pending {
             return Action::None;
@@ -1242,6 +1252,7 @@ impl App {
             epoch: String::new(),
             busy: None,
             auto_prompt: None,
+            home_copy_prompt: None,
             uncertain: BTreeSet::new(),
             saved: BTreeMap::new(),
             saved_composers: BTreeMap::new(),
@@ -1768,7 +1779,10 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.home_copy_prompt = None;
+        crate::drafting::clear_home_copy(self);
         crate::drafting::cancel_copy(self);
+        crate::drafting::cancel_removal(self);
         self.prediction.clear();
         self.prompt_history = None;
         self.rail_swarm = None;
@@ -1800,7 +1814,9 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.home_copy_prompt = None;
         crate::drafting::cancel_copy(self);
+        crate::drafting::cancel_removal(self);
         self.prediction.clear();
         self.autonomy_defaults = Value::Null;
         self.autonomy_defaults_revision = self.autonomy_defaults_revision.wrapping_add(1);
@@ -2413,6 +2429,9 @@ impl App {
             {
                 return Action::None;
             }
+            if self.clipboard_binding(&commands) {
+                return self.read_clipboard();
+            }
             if self.edit_prompt_history(&commands)
                 || self.edit_prompt_binding(&commands, dimensions)
             {
@@ -2544,6 +2563,9 @@ impl App {
                     return Action::None;
                 }
             }
+        }
+        if self.clipboard_binding(&commands) {
+            return self.read_clipboard();
         }
         if self.edit_prompt_binding(&commands, dimensions) {
             return Action::None;
@@ -3204,12 +3226,6 @@ impl App {
                     }
                     Key::Paste(text) if text.is_empty() => return self.read_clipboard(),
                     Key::Paste(text) => self.paste_content(crate::clipboard::from_text(text)),
-                    Key::Ctrl('v') => return self.read_clipboard(),
-                    Key::Chord(name, mods)
-                        if cfg!(target_os = "macos") && name == "v" && mods.command =>
-                    {
-                        return self.read_clipboard();
-                    }
                     key => self.draft.edit(key),
                 }
                 self.sync_slash(before != self.draft.text());
@@ -4161,6 +4177,25 @@ impl App {
         )
     }
 
+    fn start_home_copy(
+        &mut self,
+        prompt: Prompt,
+    ) -> Result<Option<crate::drafting::Op>, Box<Prompt>> {
+        let Some((serial, operation)) = crate::drafting::begin_home_copy(self) else {
+            return Err(Box::new(prompt));
+        };
+        self.home_copy_prompt = operation.as_ref().map(|_| (serial, prompt));
+        Ok(operation)
+    }
+
+    fn take_home_copy_prompt(&mut self) -> Option<Prompt> {
+        let serial = crate::drafting::take_home_copy_ready(self)?;
+        self.home_copy_prompt
+            .take()
+            .filter(|(owner, _)| *owner == serial)
+            .map(|(_, prompt)| prompt)
+    }
+
     fn send(&mut self, delivery: Delivery) -> Action {
         if crate::composer::worker(self) {
             return Action::None;
@@ -4771,6 +4806,55 @@ pub(crate) fn new_id(prefix: &str) -> io::Result<String> {
         order & 0xffff_ffff_ffff,
         &random[..14]
     ))
+}
+
+fn begin_session_creation(
+    app: &mut App,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    prompt: Option<Prompt>,
+) -> io::Result<()> {
+    let identity = create_identity(&app.location);
+    if app.uncertain.contains(&identity) {
+        app.status(
+            "Session creation is uncertain; inspect the Session list before starting again",
+            true,
+        );
+        return Ok(());
+    }
+    if app
+        .receipt
+        .as_ref()
+        .is_some_and(|item| !matches!(item.state, SendState::Sent))
+    {
+        app.status(
+            "Resolve the current send receipt before switching Sessions",
+            true,
+        );
+        return Ok(());
+    }
+    let mut location = json!({"directory":app.location.directory});
+    if let Some(workspace) = &app.location.workspace_id {
+        location["workspaceID"] = json!(workspace);
+    }
+    let id = new_id("ses")?;
+    let mut payload = json!({"id":id,"location":location});
+    if let Some(model) = crate::target::model(app) {
+        payload["model"] = model;
+    }
+    if let Some(agent) = crate::target::agent(app).and_then(|agent| wire::field(agent, "id")) {
+        payload["agent"] = json!(agent);
+    }
+    let call = Call {
+        operation: "session.create",
+        scope: Scope::Location(app.location.clone()),
+        request: json!({"payload":payload}),
+    };
+    app.auto_prompt = prompt.map(|prompt| (app.epoch.clone(), id, prompt));
+    let mutation = Mutation::Create(identity);
+    app.busy = Some(mutation.clone());
+    write(jobs, client, mutation, call);
+    Ok(())
 }
 
 fn write(jobs: &mut JoinSet<Reply>, client: &Client, mutation: Mutation, call: Call) {
@@ -5821,11 +5905,23 @@ async fn connected(
                         service_jobs(&mut jobs,client,&app.location,requests);
                     },
                     Reply::Composer(outcome)=>crate::composer::apply(app,outcome),
+                    Reply::Drafting(crate::drafting::Outcome::RemovedCopy(target, force, result))=>{
+                        match crate::drafting::removal_response(app,*target,force,result) {
+                            crate::drafting::Removed::None=>{},
+                            crate::drafting::Removed::Home(directory)=>return Ok(Flow::Home(directory)),
+                            crate::drafting::Removed::Reload(op)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
+                            }
+                        }
+                    }
                     Reply::Drafting(crate::drafting::Outcome::Copy(response))=>{
                         let before=app.location.clone();
                         if let Some(op)=crate::drafting::copy_response(app,*response) {
                             let client=client.clone();
                             jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
+                        } else if let Some(prompt) = app.take_home_copy_prompt() {
+                            begin_session_creation(app, &mut jobs, client, Some(prompt))?;
                         } else if app.location!=before {
                             return Ok(Flow::Resume);
                         }
@@ -6040,21 +6136,20 @@ async fn connected(
                             }
                         },
                         Action::Create(prompt) if app.can_write()=>{
-                            let identity=create_identity(&app.location);
-                            if app.uncertain.contains(&identity) {app.status("Session creation is uncertain; inspect the Session list before starting again",true);continue;}
-                            if app.receipt.as_ref().is_some_and(|item|!matches!(item.state,SendState::Sent)) {
-                                app.status("Resolve the current send receipt before switching Sessions",true);continue;
-                            }
-                            let mut location=json!({"directory":app.location.directory});
-                            if let Some(workspace)=&app.location.workspace_id {location["workspaceID"]=json!(workspace);}
-                            let id=new_id("ses")?;
-                            let mut payload=json!({"id":id,"location":location});
-                            if let Some(model)=crate::target::model(app) {payload["model"]=model;}
-                            if let Some(agent)=crate::target::agent(app).and_then(|agent|wire::field(agent,"id")) {payload["agent"]=json!(agent);}
-                            let call=Call{operation:"session.create",scope:Scope::Location(app.location.clone()),request:json!({"payload":payload})};
-                            app.auto_prompt=prompt.map(|prompt|(app.epoch.clone(),id,prompt));
-                            let mutation=Mutation::Create(identity);app.busy=Some(mutation.clone());
-                            write(&mut jobs,client,mutation,call);
+                            let prompt = match prompt {
+                                Some(prompt) => match app.start_home_copy(prompt) {
+                                    Ok(operation) => {
+                                        if let Some(op) = operation {
+                                            let client = client.clone();
+                                            jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
+                                        }
+                                        continue;
+                                    }
+                                    Err(prompt) => Some(*prompt),
+                                },
+                                None => None,
+                            };
+                            begin_session_creation(app, &mut jobs, client, prompt)?;
                         }
                         Action::Control(identity,call,label)=>{
                             if !app.can_write() {app.status("Waiting for fresh state; nothing was sent",false);continue;}
@@ -6636,6 +6731,58 @@ mod tests {
     }
 
     #[test]
+    fn input_paste_uses_defaults_and_overrides_without_remapping_terminal_paste() {
+        let size = (100, 30);
+        let key = |bytes: &[u8]| crate::terminal::decode_input(bytes).pop().unwrap();
+        let mut app = image_app("Keep ");
+        assert!(matches!(app.edit(Key::Ctrl('v'), size), Action::Clipboard));
+        let serial = app.clipboard_serial;
+        let command_v = key(b"\x1b[118;9u");
+        assert!(matches!(app.edit(command_v.clone(), size), Action::None));
+        assert_eq!(app.clipboard_serial, serial);
+        app.edit(Key::Escape, size);
+        assert!(!app.clipboard_pending);
+        assert!(matches!(app.edit(command_v, size), Action::Clipboard));
+        app.edit(Key::Escape, size);
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_paste": "f8,<leader>v"
+        }})));
+        assert!(matches!(app.edit(Key::Ctrl('v'), size), Action::None));
+        assert!(matches!(
+            app.edit(key(b"\x1b[19~"), size),
+            Action::Clipboard
+        ));
+        let epoch = app.epoch.clone();
+        let id = app.id.clone();
+        app.clipboard_settled(
+            &epoch,
+            &id,
+            Ok(crate::clipboard::Content::Text("more".into())),
+        );
+        assert!(app.draft.text().contains("more"));
+        app.edit(Key::Ctrl('x'), size);
+        assert!(matches!(app.edit(Key::Char('v'), size), Action::Clipboard));
+        app.edit(Key::Escape, size);
+
+        app.edit(Key::Ctrl('p'), size);
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        let serial = app.clipboard_serial;
+        app.edit(key(b"\x1b[19~"), size);
+        assert_eq!(app.clipboard_serial, serial);
+        app.edit(Key::Escape, size);
+
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"keybinds": {"input_paste": "none"}}),
+        ));
+        assert!(matches!(app.edit(Key::Ctrl('v'), size), Action::None));
+        assert!(matches!(app.edit(key(b"\x1b[118;9u"), size), Action::None));
+        app.edit(Key::Paste(" terminal paste".into()), size);
+        assert!(app.draft.text().contains("terminal paste"));
+        assert_eq!(app.clipboard_serial, serial);
+    }
+
+    #[test]
     fn image_clipboard_diagnostic_redraw_preserves_the_draft() {
         let mut app = image_app("Review ");
         let epoch = app.epoch.clone();
@@ -6771,6 +6918,93 @@ mod tests {
         app.disconnected("Fixture disconnected");
         assert!(app.prediction_text().is_none());
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn home_copy_stages_until_send_and_releases_the_exact_first_prompt_once() {
+        use crate::drafting::{CopyRequest, CopyResponse, Op, Outcome};
+        let size = (96, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "keybinds":{"dialog.move_session.new":"f8"}
+        })));
+        let Action::Drafting(Op::Directories { generation, .. }) = app.run(Command::Move, size.0)
+        else {
+            panic!("Move did not request directories");
+        };
+        crate::drafting::apply(
+            &mut app,
+            Outcome::Directories(
+                generation,
+                Some("proj_example".into()),
+                Ok(vec![json!({"directory":"/repo"})]),
+            ),
+        );
+        assert!(matches!(
+            app.edit(Key::Function(8, false), size),
+            Action::None
+        ));
+        for ch in "My Copy".chars() {
+            assert!(matches!(app.edit(Key::Char(ch), size), Action::None));
+        }
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert_eq!(crate::drafting::home_copy_name(&app), Some("my-copy"));
+        assert!(app.home_copy_prompt.is_none());
+        assert_eq!(app.location.directory, "/repo");
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("New copy: my-copy"))
+        );
+
+        app.draft.insert("first message");
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Queue, &[], &[]).unwrap();
+        let Ok(Some(Op::Copy(request))) = app.start_home_copy(prompt) else {
+            panic!("submission did not prepare the staged copy");
+        };
+        let CopyRequest::Prepare(owner, name) = *request else {
+            panic!("copy skipped setup")
+        };
+        assert_eq!(name, "my-copy");
+        assert!(app.take_home_copy_prompt().is_none());
+        assert!(
+            matches!(crate::drafting::copy_response(&mut app, CopyResponse::Prepared(owner.clone(), Ok(("/backend/copies".into(), name)))),
+            Some(Op::Copy(request)) if matches!(&*request, CopyRequest::Create(_, _, name) if name == "my-copy"))
+        );
+        let path = "/backend/copies/my-copy-2";
+        assert!(
+            matches!(crate::drafting::copy_response(&mut app, CopyResponse::Created(owner.clone(), Ok(path.into()))),
+            Some(Op::Copy(request)) if matches!(&*request, CopyRequest::Initialize(_, directory) if directory == path))
+        );
+        assert!(
+            crate::drafting::copy_response(
+                &mut app,
+                CopyResponse::Initialized(owner.clone(), "/foreign".into(), Ok(()))
+            )
+            .is_none()
+        );
+        assert!(app.take_home_copy_prompt().is_none());
+        assert!(
+            crate::drafting::copy_response(
+                &mut app,
+                CopyResponse::Initialized(owner, path.into(), Ok(()))
+            )
+            .is_none()
+        );
+        assert_eq!(app.location.directory, path);
+        assert_eq!(app.take_home_copy_prompt().unwrap().text, "first message");
+        assert!(app.take_home_copy_prompt().is_none());
+        assert_eq!(app.draft.text(), "first message");
+        assert!(crate::drafting::home_copy_name(&app).is_none());
     }
 
     #[test]

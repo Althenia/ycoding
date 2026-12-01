@@ -44,17 +44,60 @@ pub(crate) struct State {
     destination: Option<String>,
     pub creating: bool,
     generation: u64,
+    removal: Option<Removal>,
     copy: Option<CopyDialog>,
-    copy_blockers: std::collections::BTreeMap<String, (CopyOwner, String)>,
+    copy_blockers: std::collections::BTreeMap<CopyScope, (CopyOwner, String)>,
+    home_copy: Option<(Location, String, String)>,
+    home_copy_ready: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoveTarget {
+    generation: u64,
+    epoch: String,
+    session: Option<String>,
+    location: Location,
+    project: String,
+    directory: String,
+    fallback: Option<String>,
+}
+
+enum Removal {
+    Armed(RemoveTarget),
+    Sending(RemoveTarget, bool),
+    Review(RemoveTarget, crate::confirm::Confirm),
+}
+
+pub(crate) enum Removed {
+    None,
+    Reload(Op),
+    Home(String),
+}
+
+type CopyScope = (Option<String>, String, Option<String>, String);
+
+fn copy_scope(session: &Option<String>, location: &Location, project: &str) -> CopyScope {
+    (
+        session.clone(),
+        location.directory.clone(),
+        location.workspace_id.clone(),
+        project.into(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CopyOwner {
     serial: u64,
     epoch: String,
-    session: String,
+    session: Option<String>,
     project: String,
     location: Location,
+}
+
+impl CopyOwner {
+    fn scope(&self) -> CopyScope {
+        copy_scope(&self.session, &self.location, &self.project)
+    }
 }
 
 enum CopyDialog {
@@ -179,6 +222,7 @@ pub(crate) enum Op {
         location: Location,
         generation: u64,
     },
+    RemoveCopy(Box<RemoveTarget>, bool),
     Copy(Box<CopyRequest>),
     TaskCosts {
         parent: String,
@@ -202,6 +246,11 @@ pub(crate) enum Outcome {
     Cd(Result<(), String>),
     Moved(Result<(), String>),
     Directories(u64, Option<String>, Result<Vec<Value>, String>),
+    RemovedCopy(
+        Box<RemoveTarget>,
+        bool,
+        Result<(), crate::workspaces::WriteError>,
+    ),
     Copy(Box<CopyResponse>),
     TaskCosts(String, Result<Vec<Value>, String>),
     Killed(Result<(), String>),
@@ -454,6 +503,21 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     if app.drafting.copy.is_some() {
         return copy_key(app, key);
     }
+    if matches!(
+        app.drafting.removal,
+        Some(Removal::Sending(..) | Removal::Review(..))
+    ) {
+        return removal_key(app, &key);
+    }
+    let deleting = app
+        .keymap
+        .commands(false, &key)
+        .contains(&"dialog.move_session.delete");
+    if !deleting {
+        app.drafting.removal = None;
+    }
+    let writable = app.can_write() && !app.has_send_recovery();
+    let epoch = app.backend_epoch().to_owned();
     let Some(dialog) = app.drafting.dialog.as_mut() else {
         return Next::None;
     };
@@ -609,19 +673,19 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 .commands(false, &key)
                 .contains(&"dialog.move_session.new")
                 && key != Key::Enter
-                && let (Some(session), Some(project)) = (&app.id, project)
+                && let Some(project) = project
             {
-                let input = if let Some((_, message)) = app
-                    .drafting
-                    .copy_blockers
-                    .get(session)
-                    .filter(|(owner, _)| {
-                        owner.project == *project && owner.location == app.location
-                    }) {
+                let input = if let Some((_, message)) =
+                    app.drafting
+                        .copy_blockers
+                        .get(&copy_scope(&app.id, &app.location, project))
+                {
                     CopyDialog::Notice(message.clone())
                 } else {
                     let mut input = Editor::default();
-                    if let Some(title) = field(&app.transcript.info, "title") {
+                    if app.id.is_some()
+                        && let Some(title) = field(&app.transcript.info, "title")
+                    {
                         input.insert(&format!("{title} (copy)"));
                     }
                     CopyDialog::Name {
@@ -635,6 +699,26 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let roots = move_roots(list, current);
             let options = move_options(&roots, current);
             let view = dialog::View::new(&options, &select.filter.text(), &[]);
+            if deleting && key != Key::Enter {
+                let target = writable
+                    .then(|| {
+                        let project = project.as_deref()?;
+                        let selected = view.order.get(select.selected)?;
+                        removal_target(
+                            MoveOwner {
+                                generation: app.drafting.generation,
+                                epoch,
+                                session: app.id.clone(),
+                                location: app.location.clone(),
+                            },
+                            project,
+                            list,
+                            &roots[*selected].0,
+                        )
+                    })
+                    .flatten();
+                return arm_removal(app, target);
+            }
             let viewport = dialog::viewport(dialog::Layout::Dialog, size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 dialog::Outcome::Close => app.drafting.dialog = None,
@@ -865,6 +949,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 Err(_) => {}
             }
         }
+        Outcome::RemovedCopy(..) => unreachable!("removal responses use guarded settlement"),
         Outcome::Copy(_) => unreachable!("copy responses use guarded settlement"),
         Outcome::TaskCosts(owner, result) => {
             let Some(Dialog::Cost {
@@ -914,6 +999,164 @@ fn goal_text(text: &str) -> String {
     format!("/goal {trimmed}")
 }
 
+struct MoveOwner {
+    generation: u64,
+    epoch: String,
+    session: Option<String>,
+    location: Location,
+}
+
+fn removable_copy<'a>(
+    list: &'a [Value],
+    current: &str,
+    directory: &str,
+) -> Option<Option<&'a str>> {
+    let target = std::path::Path::new(directory);
+    if !target.is_absolute()
+        || !list.iter().any(|item| {
+            field(item, "directory") == Some(directory)
+                && field(item, "strategy") == Some("git_worktree")
+        })
+    {
+        return None;
+    }
+    if !std::path::Path::new(current).starts_with(target) {
+        return Some(None);
+    }
+    let fallback = list.iter().rev().find_map(|item| {
+        let directory = field(item, "directory")?;
+        let path = std::path::Path::new(directory);
+        (field(item, "strategy").is_none() && path.is_absolute() && !path.starts_with(target))
+            .then_some(directory)
+    })?;
+    Some(Some(fallback))
+}
+
+fn removal_target(
+    owner: MoveOwner,
+    project: &str,
+    list: &[Value],
+    directory: &str,
+) -> Option<RemoveTarget> {
+    let fallback = removable_copy(list, &owner.location.directory, directory)?.map(str::to_owned);
+    Some(RemoveTarget {
+        generation: owner.generation,
+        epoch: owner.epoch,
+        session: owner.session,
+        location: owner.location,
+        project: project.into(),
+        directory: directory.into(),
+        fallback,
+    })
+}
+
+fn owns_removal(app: &App, target: &RemoveTarget) -> bool {
+    app.drafting.generation == target.generation
+        && app.backend_epoch() == target.epoch
+        && app.id == target.session
+        && app.location == target.location
+        && matches!(&app.drafting.dialog,
+            Some(Dialog::Move { project: Some(project), directories: Some(list), error: None, .. })
+                if target.project == *project
+                    && removable_copy(list, &target.location.directory, &target.directory)
+                        == Some(target.fallback.as_deref()))
+}
+
+fn arm_removal(app: &mut App, target: Option<RemoveTarget>) -> Next {
+    let Some(target) = target else {
+        app.drafting.removal = None;
+        return Next::None;
+    };
+    if matches!(&app.drafting.removal, Some(Removal::Armed(armed)) if *armed == target) {
+        app.drafting.removal = Some(Removal::Sending(target.clone(), false));
+        Next::Op(Op::RemoveCopy(Box::new(target), false))
+    } else {
+        app.drafting.removal = Some(Removal::Armed(target));
+        Next::None
+    }
+}
+
+fn removal_key(app: &mut App, key: &Key) -> Next {
+    let Some(Removal::Review(target, confirm)) = &mut app.drafting.removal else {
+        return Next::None;
+    };
+    let answer = match key {
+        Key::Left => confirm.key(&Key::Up),
+        Key::Right => confirm.key(&Key::Down),
+        key => confirm.key(key),
+    };
+    let Some(answer) = answer else {
+        return Next::None;
+    };
+    let target = target.clone();
+    app.drafting.removal = None;
+    if answer && owns_removal(app, &target) && app.can_write() && !app.has_send_recovery() {
+        app.drafting.removal = Some(Removal::Sending(target.clone(), true));
+        Next::Op(Op::RemoveCopy(Box::new(target), true))
+    } else {
+        Next::None
+    }
+}
+
+pub(crate) fn cancel_removal(app: &mut App) {
+    app.drafting.removal = None;
+}
+
+pub(crate) fn removal_response(
+    app: &mut App,
+    target: RemoveTarget,
+    force: bool,
+    result: Result<(), crate::workspaces::WriteError>,
+) -> Removed {
+    if !matches!(&app.drafting.removal, Some(Removal::Sending(pending, sent_force))
+        if *pending == target && *sent_force == force)
+    {
+        return Removed::None;
+    }
+    app.drafting.removal = None;
+    if !owns_removal(app, &target) {
+        return Removed::None;
+    }
+    match result {
+        Ok(()) => {
+            if let Some(fallback) = target.fallback {
+                app.drafting.dialog = None;
+                return Removed::Home(fallback);
+            }
+            if let Some(Dialog::Move {
+                directories: Some(list),
+                ..
+            }) = &mut app.drafting.dialog
+            {
+                list.retain(|item| field(item, "directory") != Some(&target.directory));
+            }
+            app.drafting.generation = app.drafting.generation.wrapping_add(1);
+            Removed::Reload(Op::Directories {
+                project: Some(target.project),
+                location: target.location,
+                generation: app.drafting.generation,
+            })
+        }
+        Err(crate::workspaces::WriteError::Dirty(files)) if !force => {
+            let confirmation =
+                crate::workspaces::copy_delete_confirmation(&target.directory, files);
+            app.drafting.removal = Some(Removal::Review(target, confirmation));
+            Removed::None
+        }
+        Err(crate::workspaces::WriteError::Failed(error)) => {
+            actions::toast(
+                app,
+                Variant::Error,
+                Some("Failed to delete project copy"),
+                error,
+                5000,
+            );
+            Removed::None
+        }
+        Err(crate::workspaces::WriteError::Dirty(_)) => Removed::None,
+    }
+}
+
 fn copy_key(app: &mut App, key: Key) -> Next {
     let writable = app.can_write() && !app.has_send_recovery();
     let Some(copy) = &mut app.drafting.copy else {
@@ -929,19 +1172,22 @@ fn copy_key(app: &mut App, key: Key) -> Next {
             app.drafting.copy = None;
         }
         CopyDialog::Name { input, project } => {
-            if key == Key::Enter
-                && writable
-                && let Some(session) = app.id.clone()
-            {
+            if key == Key::Enter && writable {
                 let Some(name) = copy_slug(&input.text()) else {
                     return Next::None;
                 };
+                if app.id.is_none() {
+                    app.drafting.home_copy = Some((app.location.clone(), project.clone(), name));
+                    app.drafting.copy = None;
+                    app.drafting.dialog = None;
+                    return Next::None;
+                }
                 app.drafting.generation = app.drafting.generation.wrapping_add(1);
                 let project = project.clone();
                 let owner = CopyOwner {
                     serial: app.drafting.generation,
                     epoch: app.backend_epoch().into(),
-                    session,
+                    session: app.id.clone(),
                     project,
                     location: app.location.clone(),
                 };
@@ -1013,10 +1259,56 @@ fn copy_slug(input: &str) -> Option<String> {
 }
 
 fn owns_copy(app: &App, owner: &CopyOwner) -> bool {
-    app.id.as_ref() == Some(&owner.session)
+    app.id == owner.session
         && app.backend_epoch() == owner.epoch
         && app.location == owner.location
         && matches!(&app.drafting.copy, Some(CopyDialog::Busy { owner: expected, .. }) if expected == owner)
+}
+
+pub(crate) fn home_copy_name(app: &App) -> Option<&str> {
+    app.drafting
+        .home_copy
+        .as_ref()
+        .filter(|(location, _, _)| app.id.is_none() && *location == app.location)
+        .map(|(_, _, name)| name.as_str())
+}
+
+pub(crate) fn clear_home_copy(app: &mut App) {
+    app.drafting.home_copy = None;
+    app.drafting.home_copy_ready = None;
+}
+
+pub(crate) fn take_home_copy_ready(app: &mut App) -> Option<u64> {
+    app.drafting.home_copy_ready.take()
+}
+
+pub(crate) fn begin_home_copy(app: &mut App) -> Option<(u64, Option<Op>)> {
+    home_copy_name(app)?;
+    let (_, project, name) = app.drafting.home_copy.as_ref()?.clone();
+    if let Some((_, message)) =
+        app.drafting
+            .copy_blockers
+            .get(&copy_scope(&None, &app.location, &project))
+    {
+        app.drafting.copy = Some(CopyDialog::Notice(message.clone()));
+        return Some((0, None));
+    }
+    app.drafting.generation = app.drafting.generation.wrapping_add(1);
+    let owner = CopyOwner {
+        serial: app.drafting.generation,
+        epoch: app.backend_epoch().into(),
+        session: None,
+        project,
+        location: app.location.clone(),
+    };
+    app.drafting.copy = Some(CopyDialog::Busy {
+        owner: owner.clone(),
+        stage: CopyStage::Preparing,
+    });
+    Some((
+        owner.serial,
+        Some(Op::Copy(Box::new(CopyRequest::Prepare(owner, name)))),
+    ))
 }
 
 pub(crate) fn cancel_copy(app: &mut App) {
@@ -1040,8 +1332,8 @@ pub(crate) fn copy_response(app: &mut App, response: CopyResponse) -> Option<Op>
             match result {
                 Ok((parent, name)) if app.can_write() && !app.has_send_recovery() => {
                     app.drafting.copy_blockers.insert(
-                        owner.session.clone(),
-                        (owner.clone(), "Copy creation is unconfirmed. Inspect Workspaces for the result. Creating another copy for this Session is blocked in this client.".into()),
+                        owner.scope(),
+                        (owner.clone(), "Copy creation is unconfirmed. Inspect Workspaces for the result. Creating another copy for this Location is blocked in this client.".into()),
                     );
                     app.drafting.copy = Some(CopyDialog::Busy {
                         owner: owner.clone(),
@@ -1060,19 +1352,25 @@ pub(crate) fn copy_response(app: &mut App, response: CopyResponse) -> Option<Op>
             if !app
                 .drafting
                 .copy_blockers
-                .get(&owner.session)
+                .get(&owner.scope())
                 .is_some_and(|(expected, _)| *expected == owner)
             {
                 return None;
             }
             let notice = match result {
                 Ok(directory) => {
-                    let notice = format!(
-                        "Copy created at {directory}. Select this directory in Move Session to recover it."
-                    );
+                    let notice = if owner.session.is_none() {
+                        format!(
+                            "Copy created at {directory}. Open this directory from Workspaces to recover it."
+                        )
+                    } else {
+                        format!(
+                            "Copy created at {directory}. Select this directory in Move Session to recover it."
+                        )
+                    };
                     app.drafting
                         .copy_blockers
-                        .insert(owner.session.clone(), (owner.clone(), notice.clone()));
+                        .insert(owner.scope(), (owner.clone(), notice.clone()));
                     if owns_copy(app, &owner)
                         && matches!(
                             app.drafting.copy,
@@ -1095,11 +1393,11 @@ pub(crate) fn copy_response(app: &mut App, response: CopyResponse) -> Option<Op>
                     notice
                 }
                 Err(CopyFailure::Unsent(error)) => {
-                    app.drafting.copy_blockers.remove(&owner.session);
+                    app.drafting.copy_blockers.remove(&owner.scope());
                     error
                 }
                 Err(CopyFailure::Unconfirmed) => {
-                    app.drafting.copy_blockers[&owner.session].1.clone()
+                    app.drafting.copy_blockers[&owner.scope()].1.clone()
                 }
             };
             (owner, Err(notice))
@@ -1111,16 +1409,32 @@ pub(crate) fn copy_response(app: &mut App, response: CopyResponse) -> Option<Op>
                 return None;
             }
             if result.is_ok() && app.can_write() && !app.has_send_recovery() {
+                if owner.session.is_none() {
+                    app.drafting.copy_blockers.remove(&owner.scope());
+                    clear_home_copy(app);
+                    app.drafting.home_copy_ready = Some(owner.serial);
+                    app.drafting.copy = None;
+                    app.location = Location {
+                        directory,
+                        workspace_id: None,
+                    };
+                    return None;
+                }
                 app.drafting.copy = Some(CopyDialog::Busy {
                     owner: owner.clone(),
                     stage: CopyStage::Moving(directory.clone()),
                 });
                 return Some(Op::Copy(Box::new(CopyRequest::Move(owner, directory))));
             }
+            let operation = if owner.session.is_none() {
+                "the first Session was not created"
+            } else {
+                "its Session was not moved"
+            };
             (
                 owner,
                 Err(format!(
-                    "Copy created at {directory}, but its Session was not moved. {}",
+                    "Copy created at {directory}, but {operation}. {}",
                     result.err().unwrap_or_default()
                 )),
             )
@@ -1133,7 +1447,7 @@ pub(crate) fn copy_response(app: &mut App, response: CopyResponse) -> Option<Op>
             }
             match result {
                 Ok(()) => {
-                    app.drafting.copy_blockers.remove(&owner.session);
+                    app.drafting.copy_blockers.remove(&owner.scope());
                     app.drafting.copy = None;
                     app.drafting.dialog = None;
                     app.location = Location {
@@ -1155,7 +1469,7 @@ pub(crate) fn copy_response(app: &mut App, response: CopyResponse) -> Option<Op>
                     );
                     app.drafting
                         .copy_blockers
-                        .insert(owner.session.clone(), (owner.clone(), notice.clone()));
+                        .insert(owner.scope(), (owner.clone(), notice.clone()));
                     (owner, Err(notice))
                 }
             }
@@ -1198,16 +1512,18 @@ async fn perform_copy(client: &Client, request: CopyRequest) -> CopyResponse {
     match request {
         CopyRequest::Prepare(owner, name) => {
             let result = async {
-                let response = read(client, "session.get", Scope::Session(owner.session.clone()),
-                    json!({"params":{"sessionID":owner.session}})).await?;
+                if let Some(session_id) = &owner.session {
+                let response = read(client, "session.get", Scope::Session(session_id.clone()),
+                    json!({"params":{"sessionID":session_id}})).await?;
                 let session = &response["data"];
-                if field(session, "id") != Some(owner.session.as_str())
+                if field(session, "id") != Some(session_id.as_str())
                     || field(session, "scope") != Some("bound")
                     || field(session, "projectID") != Some(owner.project.as_str())
                     || field(&session["location"], "directory") != Some(owner.location.directory.as_str())
                     || field(&session["location"], "workspaceID") != owner.location.workspace_id.as_deref()
                 {
                     return Err("Only a bound Session in the selected Project Location can move into a new copy.".into());
+                }
                 }
                 let data = copy_location(client, &owner.location).await?;
                 if field(&data["project"], "id") != Some(owner.project.as_str()) {
@@ -1286,7 +1602,10 @@ async fn perform_copy(client: &Client, request: CopyRequest) -> CopyResponse {
             CopyResponse::Initialized(owner, directory, result)
         }
         CopyRequest::Move(owner, directory) => {
-            let result = move_session(client, &owner.session, &directory).await;
+            let result = match owner.session.as_deref() {
+                Some(session) => move_session(client, session, &directory).await,
+                None => Err("Home copy cannot move an existing Session.".into()),
+            };
             CopyResponse::Moved(owner, directory, result)
         }
     }
@@ -1416,6 +1735,22 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
         ),
         Op::Move { session, directory } => {
             Outcome::Moved(move_session(client, &session, &directory).await)
+        }
+        Op::RemoveCopy(target, force) => {
+            let write = if force {
+                crate::workspaces::Write::ForceDeleteCopy
+            } else {
+                crate::workspaces::Write::DeleteCopy
+            };
+            let result = crate::workspaces::write(
+                client,
+                write,
+                &target.project,
+                &target.directory,
+                &target.location,
+            )
+            .await;
+            Outcome::RemovedCopy(target, force, result)
         }
         Op::Copy(request) => Outcome::Copy(Box::new(perform_copy(client, *request).await)),
         Op::Directories {
@@ -1804,8 +2139,27 @@ fn cost_rows(height: usize) -> usize {
 
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     if let Some(copy) = &app.drafting.copy {
-        dialog::overlay(frame, copy_panel(copy, &app.keymap, size));
+        dialog::overlay(frame, copy_panel(copy, &app.keymap, app.id.is_none(), size));
         return;
+    }
+    match &app.drafting.removal {
+        Some(Removal::Review(_, confirm)) => {
+            confirm.overlay(frame, size);
+            return;
+        }
+        Some(Removal::Sending(target, _)) => {
+            let label = format!("Deleting {}", terminal::safe(&target.directory));
+            dialog::overlay(
+                frame,
+                message_panel(
+                    "Move session",
+                    vec![(label, style(ERROR, PANEL, false))],
+                    size,
+                ),
+            );
+            return;
+        }
+        _ => {}
     }
     let Some(dialog) = &app.drafting.dialog else {
         return;
@@ -1896,6 +2250,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
         ),
         Dialog::Move {
             select,
+            project,
             current,
             directories,
             error,
@@ -1926,8 +2281,19 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             ),
             (Some(list), None) => {
                 let roots = move_roots(list, current);
-                let options = move_options(&roots, current);
+                let mut options = move_options(&roots, current);
                 let view = dialog::View::new(&options, &select.filter.text(), &[]);
+                let delete = app
+                    .keymap
+                    .display("dialog.move_session.delete")
+                    .replace('⌃', "ctrl+");
+                if let Some(Removal::Armed(target)) = &app.drafting.removal
+                    && let Some(index) = roots
+                        .iter()
+                        .position(|(directory, _)| directory == &target.directory)
+                {
+                    options[index].title = format!("Press {delete} again to confirm");
+                }
                 let mut panel = dialog::select_panel(
                     "Move session",
                     select,
@@ -1936,10 +2302,12 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                     size,
                     dialog::Layout::Dialog,
                 );
-                let deletable = view
-                    .order
-                    .get(select.selected)
-                    .is_some_and(|&index| roots[index].1);
+                let deletable = project.is_some()
+                    && app.can_write()
+                    && !app.has_send_recovery()
+                    && view.order.get(select.selected).is_some_and(|&index| {
+                        removable_copy(list, &app.location.directory, &roots[index].0).is_some()
+                    });
                 let key = |enabled: bool| if enabled { TEXT } else { SUBDUED };
                 let blank = dialog::row(panel.width, Vec::new());
                 panel.lines.push(blank.clone());
@@ -1951,13 +2319,16 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                 let mut column = 6;
                 if !new.is_empty() {
                     let label = column + terminal::cell_width(&new) + 1;
-                    hints.push((column, new, style(key(app.id.is_some()), PANEL, false)));
+                    hints.push((column, new, style(TEXT, PANEL, false)));
                     hints.push((label, "new".into(), style(SUBDUED, PANEL, false)));
                     column = label + 5;
                 }
-                hints.push((column, "ctrl+d".into(), style(key(deletable), PANEL, false)));
-                hints.push((column + 7, "delete".into(), style(SUBDUED, PANEL, false)));
-                column += 15;
+                if !delete.is_empty() {
+                    let label = column + terminal::cell_width(&delete) + 1;
+                    hints.push((column, delete, style(key(deletable), PANEL, false)));
+                    hints.push((label, "delete".into(), style(SUBDUED, PANEL, false)));
+                    column = label + 8;
+                }
                 let refresh = app
                     .keymap
                     .display("dialog.move_session.refresh")
@@ -2010,7 +2381,12 @@ fn heading(width: usize, title: &str) -> terminal::Line {
     )
 }
 
-fn copy_panel(copy: &CopyDialog, keys: &crate::keymap::Keymap, size: (usize, usize)) -> Panel {
+fn copy_panel(
+    copy: &CopyDialog,
+    keys: &crate::keymap::Keymap,
+    home: bool,
+    size: (usize, usize),
+) -> Panel {
     match copy {
         CopyDialog::Name { input, .. } => {
             let (x, y, width) = origin(size);
@@ -2026,10 +2402,11 @@ fn copy_panel(copy: &CopyDialog, keys: &crate::keymap::Keymap, size: (usize, usi
                 )
             };
             let shortcut = keys.display("dialog.project_copy.generate");
+            let action = if home { "stage" } else { "create" };
             let footer = if shortcut.is_empty() {
-                "Enter create · Esc cancel".to_owned()
+                format!("Enter {action} · Esc cancel")
             } else {
-                format!("Enter create · {shortcut} generate · Esc cancel")
+                format!("Enter {action} · {shortcut} generate · Esc cancel")
             };
             Panel {
                 x,
@@ -2044,7 +2421,11 @@ fn copy_panel(copy: &CopyDialog, keys: &crate::keymap::Keymap, size: (usize, usi
                         width,
                         vec![(
                             6,
-                            "Create a copy and move this Session into it".into(),
+                            if home {
+                                "Use this copy for the first prompt".into()
+                            } else {
+                                "Create a copy and move this Session into it".into()
+                            },
                             style(SUBDUED, PANEL, false),
                         )],
                     ),
@@ -2687,6 +3068,160 @@ mod tests {
     }
 
     #[test]
+    fn move_delete_uses_the_selected_copy_and_requires_typed_force_review() {
+        let mut app = app();
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "dialog.move_session.delete": "ctrl+y"
+        }})));
+        typed(&mut app, "/move", SIZE);
+        assert!(matches!(
+            enter(&mut app, SIZE),
+            Some(Op::Directories { .. })
+        ));
+        let generation = app.drafting.generation;
+        let directory = "/tmp/ycoding/copies/palette-a";
+        apply(
+            &mut app,
+            Outcome::Directories(
+                generation,
+                None,
+                Ok(vec![
+                    json!({"directory": "/tmp/ycoding/palette-keyboard"}),
+                    json!({"directory": directory, "strategy": "git_worktree"}),
+                ]),
+            ),
+        );
+        let delete = Key::Ctrl('y');
+        assert!(app.drafting_key(delete.clone(), SIZE).is_none());
+        assert!(app.drafting.removal.is_none());
+        app.drafting_key(Key::Down, SIZE);
+        assert!(app.drafting_key(Key::Ctrl('d'), SIZE).is_none());
+        assert!(app.drafting.removal.is_none());
+        assert!(app.drafting_key(delete.clone(), SIZE).is_none());
+        assert!(matches!(app.drafting.removal, Some(Removal::Armed(_))));
+        assert!(
+            view::frame(&app, SIZE)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Press ctrl+y again to confirm"))
+        );
+        app.drafting_key(Key::Up, SIZE);
+        assert!(app.drafting.removal.is_none());
+        app.drafting_key(Key::Down, SIZE);
+        let arm = |app: &mut App| {
+            assert!(app.drafting_key(delete.clone(), SIZE).is_none());
+            let Some(Op::RemoveCopy(target, false)) = app.drafting_key(delete.clone(), SIZE) else {
+                panic!("expected an ordinary removal");
+            };
+            target
+        };
+        let target = arm(&mut app);
+        assert_eq!(target.project, "proj_palette_keyboard");
+        assert_eq!(target.directory, directory);
+        assert_eq!(target.location, app.location);
+        assert_eq!(target.fallback, None);
+        assert!(matches!(
+            removal_response(
+                &mut app,
+                *target,
+                false,
+                Err(crate::workspaces::WriteError::Dirty(Some(vec![
+                    "M src/main.rs +1 -0".into()
+                ])))
+            ),
+            Removed::None
+        ));
+        assert!(
+            view::frame(&app, SIZE)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Delete working copy?"))
+        );
+        assert!(
+            app.drafting_key(Key::Enter, SIZE).is_none(),
+            "Cancel is the default"
+        );
+        assert!(app.drafting.removal.is_none());
+
+        let target = arm(&mut app);
+        removal_response(
+            &mut app,
+            *target,
+            false,
+            Err(crate::workspaces::WriteError::Dirty(None)),
+        );
+        app.drafting_key(Key::Right, SIZE);
+        let Some(Op::RemoveCopy(target, true)) = app.drafting_key(Key::Enter, SIZE) else {
+            panic!("expected reviewed force removal");
+        };
+        assert_eq!(target.directory, directory);
+        assert!(matches!(
+            removal_response(&mut app, *target, true, Ok(())),
+            Removed::Reload(Op::Directories { .. })
+        ));
+        assert!(
+            !view::frame(&app, SIZE)
+                .lines
+                .iter()
+                .any(|line| line.text.contains(directory))
+        );
+    }
+
+    #[test]
+    fn move_deleting_the_current_copy_requires_a_verified_fallback_and_ignores_stale_results() {
+        let mut app = app();
+        let directory = "/tmp/ycoding/copies/palette-a";
+        let fallback = "/tmp/ycoding/palette-keyboard";
+        app.location.directory = format!("{directory}/src");
+        app.transcript.info["location"]["directory"] = json!(app.location.directory);
+        typed(&mut app, "/move", SIZE);
+        assert!(matches!(
+            enter(&mut app, SIZE),
+            Some(Op::Directories { .. })
+        ));
+        let generation = app.drafting.generation;
+        apply(
+            &mut app,
+            Outcome::Directories(
+                generation,
+                None,
+                Ok(vec![
+                    json!({"directory": directory, "strategy":"git_worktree"}),
+                ]),
+            ),
+        );
+        let delete = Key::Ctrl('d');
+        assert!(app.drafting_key(delete.clone(), SIZE).is_none());
+        assert!(app.drafting.removal.is_none());
+        apply(
+            &mut app,
+            Outcome::Directories(
+                generation,
+                None,
+                Ok(vec![
+                    json!({"directory": fallback}),
+                    json!({"directory": directory, "strategy":"git_worktree"}),
+                ]),
+            ),
+        );
+        assert!(app.drafting_key(delete.clone(), SIZE).is_none());
+        let Some(Op::RemoveCopy(target, false)) = app.drafting_key(delete.clone(), SIZE) else {
+            panic!("expected current copy removal with a known fallback");
+        };
+        assert_eq!(target.fallback.as_deref(), Some(fallback));
+        let mut stale = (*target).clone();
+        stale.epoch.push_str("-other");
+        assert!(matches!(
+            removal_response(&mut app, stale, false, Ok(())),
+            Removed::None
+        ));
+        assert!(matches!(
+            removal_response(&mut app, *target, false, Ok(())),
+            Removed::Home(directory) if directory == fallback
+        ));
+    }
+
+    #[test]
     fn move_refresh_uses_the_configured_stroke_without_selecting_a_destination() {
         let mut app = app();
         app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
@@ -2855,7 +3390,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            app.drafting.copy_blockers[&owner.session]
+            app.drafting.copy_blockers[&owner.scope()]
                 .1
                 .contains("/backend/copies/name")
         );
