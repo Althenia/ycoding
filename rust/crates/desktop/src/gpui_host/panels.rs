@@ -299,13 +299,12 @@ impl Desktop {
         panel = panel.child(title("Keep machine awake"));
         panel = match &current.keep_awake {
             Read::Ready(value) => {
-                let state = match value.manual {
-                    Some(true) => "Manual keep awake is on.",
-                    Some(false) => "Manual keep awake is off.",
-                    None if value.state == "unsupported" => {
-                        "Keep awake is unsupported on this machine."
-                    }
-                    None => "Keep awake is unavailable.",
+                let state = match (value.state.as_str(), value.manual) {
+                    ("unsupported", _) => "Keep awake is unsupported on this machine.",
+                    ("error", _) => "Keep awake is unavailable.",
+                    (_, Some(true)) => "Manual keep awake is on.",
+                    (_, Some(false)) => "Manual keep awake is off.",
+                    (_, None) => "Keep awake is unavailable.",
                 };
                 let mut region = column().child(state);
                 if let Some(message) = &value.message {

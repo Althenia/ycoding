@@ -657,6 +657,30 @@ fn render(
                     .child(safe_text(status)),
             );
         }
+        if let Some(detail) = &report.accounting {
+            body = body.child(
+                div()
+                    .id("usage-accounting-details")
+                    .role(Role::Group)
+                    .aria_label(safe_text(&detail.label))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(safe_text(&detail.label)),
+                    )
+                    .children(detail.lines.iter().map(|line| div().child(safe_text(line))))
+                    .child(button(
+                        "close-accounting",
+                        "Close cost details",
+                        None,
+                        Control::CloseAccounting,
+                        &submit,
+                    )),
+            );
+        }
         if !report.incident_details.is_empty() {
             body = body.child(
                 div()
@@ -755,6 +779,15 @@ fn render(
                             &submit,
                         )
                         .into_any_element()
+                    } else if let Some(target) = &row.accounting {
+                        button(
+                            &format!("accounting-{index}"),
+                            &format!("View costs · {}", safe_text(&row.label)),
+                            Some(query.accounting.as_ref() == Some(target)),
+                            Control::ReadAccounting(target.clone()),
+                            &submit,
+                        )
+                        .into_any_element()
                     } else {
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -828,6 +861,7 @@ mod tests {
                     label: provider.into(),
                     lines: vec![],
                     incident: None,
+                    accounting: None,
                     quota: Some(crate::usage::QuotaProvider {
                         account: Some("Team".into()),
                         status: Some("available".into()),

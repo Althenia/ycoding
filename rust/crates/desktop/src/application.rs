@@ -649,6 +649,10 @@ async fn run(
                                     matches!(&state.usage, ui::Read::Ready(report)
                                         if state.connection.revision() == Some(report.revision)
                                             && report.value.rows.iter().any(|row| row.incident.as_ref() == Some(target))),
+                                crate::usage::Control::ReadAccounting(target) =>
+                                    matches!(&state.usage, ui::Read::Ready(report)
+                                        if state.connection.revision() == Some(report.revision)
+                                            && report.value.rows.iter().any(|row| row.accounting.as_ref() == Some(target))),
                                 _ => true,
                             }
                         };
@@ -4917,6 +4921,105 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
+    async fn backend_settings_keep_awake_accepts_canonical_confirmation_states() {
+        for (enabled, state, manual, defer_hold, confirmed) in [
+            (true, "on", None, false, true),
+            (false, "off", None, false, true),
+            (true, "on", Some(true), true, true),
+            (false, "on", Some(false), true, true),
+            (true, "unsupported", None, false, true),
+            (false, "unsupported", Some(false), false, true),
+            (true, "off", None, false, false),
+            (false, "on", None, false, false),
+            (true, "on", Some(false), true, false),
+            (false, "on", Some(true), true, false),
+            (true, "error", Some(true), false, false),
+            (false, "error", None, false, false),
+        ] {
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    assert_eq!(
+                        workspace_support::operation(&request).diagnostic_name,
+                        "keepAwake.set"
+                    );
+                    assert_eq!(request.scope.target, Some(machine()));
+                    assert_eq!(
+                        workspace_support::request_data(&request),
+                        workspace_support::json_domain(json!({"payload":{"enabled":enabled}}))
+                    );
+                    let mut reply = json!({"state":state,"deferHold":defer_hold});
+                    if let Some(manual) = manual {
+                        reply["manual"] = json!(manual);
+                    }
+                    Ok(workspace_support::success(request, json!({"data":reply})))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let result = crate::settings::apply_backend_change(
+                &workspace,
+                1,
+                &ui::ModelSource::Directory(None),
+                ui::BackendSettingsChange::KeepAwake(enabled),
+            )
+            .await;
+            assert_eq!(
+                result.is_ok(),
+                confirmed,
+                "{state}, requested {enabled:?}, reported {manual:?}"
+            );
+            assert_eq!(client.calls().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_settings_returns_saved_permissions_when_telemetry_samples_stall() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let name = workspace_support::operation(&request)
+                    .diagnostic_name
+                    .as_str();
+                let data = match name {
+                    "keepAwake.get" => json!({"state":"on","manual":true}),
+                    "telemetry.consent.get" => json!({"noticeVersion":1,
+                        "consent":{"enabled":true,"noticeVersion":1,"decidedAt":1}}),
+                    "permission.saved.list" => json!([]),
+                    "telemetry.list" => {
+                        assert_eq!(request.scope.target, Some(machine()));
+                        assert_eq!(
+                            workspace_support::request_data(&request),
+                            workspace_support::json_domain(json!({"query":{"limit":10}}))
+                        );
+                        return std::future::pending().await;
+                    }
+                    _ => panic!("Unexpected Settings operation"),
+                };
+                Ok(workspace_support::success(request, json!({"data":data})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let source = ui::ModelSource::Directory(Some("/synthetic".into()));
+        let settings = tokio::time::timeout(
+            Duration::from_secs(8),
+            crate::settings::backend(&workspace, 1, source),
+        )
+        .await
+        .expect("Settings must settle despite the sample read")
+        .unwrap()
+        .value;
+        assert_eq!(settings.telemetry, ui::Read::Ready(Some(true)));
+        assert_eq!(settings.saved_permissions, ui::Read::Ready(Vec::new()));
+        assert!(
+            matches!(settings.keep_awake, ui::Read::Ready(ref status) if status.manual == Some(true))
+        );
+        assert!(
+            matches!(settings.samples, ui::Read::Failed(ref message) if message.contains("Telemetry samples could not be read."))
+        );
+        assert_eq!(client.calls().len(), 4);
+    }
+
+    #[tokio::test]
     async fn backend_settings_scope_consent_and_saved_permission_mutations() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use workspace_support::{json_domain, operation, success};
@@ -5309,7 +5412,16 @@ mod workspace_page_tests {
         use workspace_support::{get, operation, request_data, success};
         const SESSION: &str = "ses_fixture";
         const MESSAGE: &str = "msg_11111111-1111-4111-8111-111111111111";
-        for unknown in [false, true] {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/editor-literal-prompt-journey.json"
+        ))
+        .unwrap();
+        let literal = fixture["prompt"].as_str().unwrap();
+        for (unknown, prompt) in [
+            (false, "First prompt"),
+            (true, "First prompt"),
+            (false, literal),
+        ] {
             let owner = crate::editor_context::Owner {
                 revision: 2,
                 session: Some(SESSION.into()),
@@ -5328,7 +5440,7 @@ mod workspace_page_tests {
                     message_id: MESSAGE.into(),
                 },
                 target: ui::DraftTarget::Existing,
-                text: "First prompt".into(),
+                text: prompt.into(),
                 picks: Vec::new(),
                 images: Default::default(),
                 restored: None,
@@ -5337,9 +5449,17 @@ mod workspace_page_tests {
             };
             shown.editor = report.key(&shown);
             let admission = report.capture(&shown).unwrap();
+            if prompt == literal {
+                for key in ["knownCommand", "backendCommand"] {
+                    shown.text = fixture[key].as_str().unwrap().into();
+                    assert!(report.key(&shown).is_none());
+                }
+            }
             let editor_id = admission.id.clone();
+            let prompt_text = prompt.to_owned();
             let client = workspace_support::Script::new(move |request| {
                 let editor_id = editor_id.clone();
+                let prompt_text = prompt_text.clone();
                 Box::pin(async move {
                     let name = operation(&request).diagnostic_name.as_str();
                     let input = request_data(&request);
@@ -5367,8 +5487,12 @@ mod workspace_page_tests {
                         }
                         "session.prompt" => {
                             assert!(!unknown, "draft was sent before editor admission");
+                            assert_eq!(
+                                get(get(&input, "payload"), "text"),
+                                &workspace_support::json_domain(json!(prompt_text))
+                            );
                             json!({"data":{"id":MESSAGE,"sessionID":SESSION,"admittedSeq":2,"timeCreated":1,
-                                "type":"user","delivery":"steer","data":{"text":"First prompt"}}})
+                                "type":"user","delivery":"steer","data":{"text":prompt_text}}})
                         }
                         _ => panic!("unexpected operation {name}"),
                     };
@@ -5382,7 +5506,7 @@ mod workspace_page_tests {
                 session_id: SESSION.into(),
                 message_id: MESSAGE.into(),
                 target: DraftTarget::Existing,
-                text: "First prompt".into(),
+                text: prompt.into(),
                 picks: Vec::new(),
             };
             let mut progress = workspace::DraftProgress::default();
@@ -5522,6 +5646,143 @@ mod workspace_page_tests {
         let state = lock(&snapshot);
         assert!(matches!(&state.usage, ui::Read::Ready(report)
             if report.value.rows.iter().any(|row| row.label == "Total" && row.lines.contains(&"Steps 2".into()))));
+    }
+
+    #[tokio::test]
+    async fn usage_reads_exact_prompt_and_task_accounting_from_retained_rows() {
+        use crate::usage::{AccountingTarget, Control, Query, View as UsageView};
+        use workspace_support::{json_domain, operation, success};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/usage-accounting-drilldown.json"
+        ))
+        .unwrap();
+        let pairs = [
+            (
+                UsageView::Prompts,
+                "prompt",
+                "session.promptCosts",
+                "inputIDs",
+                "units",
+            ),
+            (
+                UsageView::Tasks,
+                "task",
+                "session.taskCosts",
+                "sessionIDs",
+                "tasks",
+            ),
+        ];
+        for (usage_view, group, cost_op, filter, response_key) in pairs {
+            let local = fixture.clone();
+            let client = workspace_support::Script::new(move |request| {
+                let fixture = local.clone();
+                Box::pin(async move {
+                    let descriptor = operation(&request);
+                    let verify = |val| {
+                        assert_eq!(
+                            request.payload,
+                            ycoding_protocol::domain_json::encode(
+                                &descriptor.request_type,
+                                &json_domain(val),
+                                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                            )
+                            .unwrap()
+                        )
+                    };
+                    let session = &fixture["session"];
+                    let input = &fixture["input"];
+                    let metrics = json!({"logical":3,"physical":3,"helpers":1,"continued":0,"fallback":0,"tokens":fixture["total"]["tokens"]});
+                    let result = match descriptor.diagnostic_name.as_str() {
+                        "usage.dashboard" => {
+                            verify(
+                                json!({"payload":{"breakdown":{"group":group,"offset":0,"limit":100,"sort":"tokens","order":"desc"}}}),
+                            );
+                            let mut retained = metrics.clone();
+                            retained["key"] = json!("fixture");
+                            retained["label"] = json!("Fixture");
+                            retained["dimensions"] = if group == "prompt" {
+                                json!({"group":group,"anchor":{"sessionID":session,"inputID":input},"attribution":"partial"})
+                            } else {
+                                json!({"group":group,"sessionID":session,"attribution":"partial"})
+                            };
+                            json!({"data":{"status":"ready","asOf":5,"revision":"fixture",
+                                "summary":metrics,"quota":{"status":"preparing"},
+                                "live":{"asOf":5,"active":0,"streaming":0,"models":[],"history":[]},
+                                "breakdown":{"group":group,"rows":[retained],"total":metrics,"rowCount":1}}})
+                        }
+                        name if name == cost_op => {
+                            let filter_value = if group == "prompt" { input } else { session };
+                            verify(
+                                json!({"params":{"sessionID":session}, "query":{(filter):[filter_value]}}),
+                            );
+                            let mut unit = json!({"status":"so-far","attribution":"partial","history":"partial",
+                                "total":fixture["total"],"main":fixture["main"],"children":fixture["children"],"helpers":fixture["helpers"]});
+                            let mut data = json!({"history":"partial"});
+                            if group == "prompt" {
+                                unit["anchor"] = json!({"sessionID":session,"inputID":input});
+                                data["unattributed"] = fixture["children"].clone();
+                            } else {
+                                unit["sessionID"] = session.clone();
+                                data["total"] = fixture["total"].clone();
+                            }
+                            data[response_key] = json!([unit]);
+                            json!({"data":data})
+                        }
+                        name => panic!("unexpected operation {name}"),
+                    };
+                    Ok(success(request, result))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(2, client.clone()).unwrap();
+            let mut query = Query {
+                view: usage_view,
+                ..Query::default()
+            };
+            let initial = crate::usage::read(&workspace, 2, None, &query, false)
+                .await
+                .unwrap();
+            assert!(initial.value.accounting.is_none());
+            let target = initial.value.rows[1].accounting.clone().unwrap();
+            assert_eq!(
+                matches!(target, AccountingTarget::Prompt { .. }),
+                group == "prompt"
+            );
+            query.change(Control::ReadAccounting(target), None).unwrap();
+            let loaded = crate::usage::read(&workspace, 2, None, &query, false)
+                .await
+                .unwrap();
+            let detail = loaded.value.accounting.unwrap();
+            for line in fixture["expected"].as_array().unwrap() {
+                assert!(
+                    detail
+                        .lines
+                        .iter()
+                        .any(|actual| Some(actual.as_str()) == line.as_str())
+                );
+            }
+            assert!(detail.lines.iter().any(|line| line == "Main $0.01"));
+            assert!(
+                !detail
+                    .lines
+                    .iter()
+                    .any(|line| line.starts_with("Children $"))
+            );
+            query.change(Control::CloseAccounting, None).unwrap();
+            let closed = crate::usage::read(&workspace, 2, None, &query, false)
+                .await
+                .unwrap();
+            assert!(closed.value.accounting.is_none());
+            assert_eq!(
+                client
+                    .calls()
+                    .iter()
+                    .filter(|request| operation(request).diagnostic_name == cost_op)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

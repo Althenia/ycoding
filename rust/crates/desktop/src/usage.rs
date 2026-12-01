@@ -261,6 +261,7 @@ pub struct Query {
     pub group_incidents_by_agent: bool,
     pub incident: Option<IncidentTarget>,
     pub incident_detail: Option<IncidentDetail>,
+    pub accounting: Option<AccountingTarget>,
     pub incident_bounds: (Option<u64>, Option<u64>),
     pub custom: Option<(u64, u64)>,
     pub group: Option<&'static str>,
@@ -283,6 +284,8 @@ pub enum Control {
     Filter(usize, String),
     ToggleIncidentGroup,
     SelectIncident(IncidentTarget),
+    ReadAccounting(AccountingTarget),
+    CloseAccounting,
     ReadIncidentDetail(IncidentDetail, [String; 3]),
     AskClear(IncidentTarget),
     ConfirmClear(IncidentTarget),
@@ -295,6 +298,35 @@ pub struct Row {
     pub lines: Vec<String>,
     pub incident: Option<IncidentTarget>,
     pub quota: Option<QuotaProvider>,
+    pub accounting: Option<AccountingTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AccountingTarget {
+    Prompt { session: String, input: String },
+    Task { session: String },
+}
+
+impl AccountingTarget {
+    fn from_dimensions(dimensions: &Value) -> Option<Self> {
+        match text(dimensions, "group")? {
+            "prompt" => Some(Self::Prompt {
+                session: text(&dimensions["anchor"], "sessionID")?.into(),
+                input: text(&dimensions["anchor"], "inputID")?.into(),
+            }),
+            "task" => Some(Self::Task {
+                session: text(dimensions, "sessionID")?.into(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn matches_group(&self, group: Option<&str>) -> bool {
+        matches!(
+            (self, group),
+            (Self::Prompt { .. }, Some("prompt")) | (Self::Task { .. }, Some("task"))
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -416,6 +448,7 @@ pub struct Report {
     pub activity: Vec<ActivityDay>,
     pub incident_details: Vec<Row>,
     pub guidance_clear: Option<GuidanceClear>,
+    pub accounting: Option<Row>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -447,7 +480,17 @@ impl Query {
             &control,
             Control::Refresh | Control::Select(View::Incidents)
         );
+        let keep_accounting = matches!(&control, Control::Refresh)
+            || matches!(&control, Control::Select(view) if *view == self.view);
         match control {
+            Control::ReadAccounting(target) if target.matches_group(self.group_key()) => {
+                self.accounting = Some(target);
+                return Ok(());
+            }
+            Control::CloseAccounting => {
+                self.accounting = None;
+                return Ok(());
+            }
             Control::Select(view) if self.view != view => {
                 let retain = self.scope_filters() && view.group().is_some();
                 *self = Self {
@@ -543,6 +586,9 @@ impl Query {
                 return Ok(());
             }
             _ => {}
+        }
+        if !keep_accounting {
+            self.accounting = None;
         }
         if !keep_incident {
             self.incident = None;
@@ -732,6 +778,14 @@ pub(crate) async fn read(
         }
     }
     let mut report = present(query, &value, now);
+    if let Some(target) = &query.accounting
+        && report
+            .rows
+            .iter()
+            .any(|row| row.accounting.as_ref() == Some(target))
+    {
+        report.accounting = Some(read_accounting(workspace, &lease, target).await);
+    }
     if query.view == View::Incidents {
         let target = query
             .incident
@@ -756,6 +810,130 @@ pub(crate) async fn read(
         revision,
         value: report,
     })
+}
+
+async fn read_accounting(workspace: &Workspace, lease: &Lease, target: &AccountingTarget) -> Row {
+    let (session, operation, query, key, label) = match target {
+        AccountingTarget::Prompt { session, input } => (
+            session,
+            "session.promptCosts",
+            json!({"inputIDs":[input]}),
+            "units",
+            "Prompt cost",
+        ),
+        AccountingTarget::Task { session } => (
+            session,
+            "session.taskCosts",
+            json!({"sessionIDs":[session]}),
+            "tasks",
+            "Task cost (inclusive)",
+        ),
+    };
+    let result = workspace
+        .read(
+            lease,
+            operation,
+            crate::workspace::session_scope(session),
+            json!({"params":{"sessionID":session},"query":query}),
+        )
+        .await;
+    let Ok(result) = result else {
+        return row(
+            label,
+            vec!["Cost details could not be read. Refresh to retry.".into()],
+        );
+    };
+    let Some(units) = result["data"][key].as_array() else {
+        return row(
+            label,
+            vec!["Cost details could not be read. Refresh to retry.".into()],
+        );
+    };
+    let matching = units.iter().find(|unit| match target {
+        AccountingTarget::Prompt { session, input } => {
+            text(&unit["anchor"], "sessionID") == Some(session)
+                && text(&unit["anchor"], "inputID") == Some(input)
+        }
+        AccountingTarget::Task { session } => text(unit, "sessionID") == Some(session),
+    });
+    if units.len() > 1 || (!units.is_empty() && matching.is_none()) {
+        return row(
+            label,
+            vec!["Cost details could not be read. Refresh to retry.".into()],
+        );
+    }
+    row(
+        label,
+        matching.map_or_else(
+            || vec!["No cost details were reported.".into()],
+            unit_cost_lines,
+        ),
+    )
+}
+
+fn unit_cost_lines(unit: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (name, entry) in [
+        ("Total", &unit["total"]),
+        ("Main", &unit["main"]),
+        ("Children", &unit["children"]),
+    ] {
+        if let Some(cost) = unit_cost(&entry["cost"]) {
+            lines.push(format!("{name} {cost}"));
+        }
+    }
+    for helper in entries(&unit["helpers"]) {
+        if let (Some(source), Some(cost)) = (text(helper, "source"), unit_cost(&helper["cost"])) {
+            let name = match source {
+                "prompt" => "Prompt generator".into(),
+                _ => {
+                    let mut chars = source.chars();
+                    let first = chars.next().unwrap_or_default();
+                    format!("{}{}", first.to_uppercase(), chars.as_str())
+                }
+            };
+            lines.push(format!("{name} {cost}"));
+        }
+    }
+    let coverage = &unit["total"]["cost"];
+    if let (Some(priced), Some(unpriced)) = (
+        coverage["pricedRequests"].as_u64(),
+        coverage["unpricedRequests"].as_u64(),
+    ) {
+        let provenance = if coverage["provenance"] == "current_catalog" {
+            " · current-catalog estimate"
+        } else {
+            ""
+        };
+        lines.push(format!("{priced} priced · {unpriced} unpriced{provenance}"));
+    }
+    match text(unit, "attribution") {
+        Some("partial") => lines.push("Partial attribution".into()),
+        Some("unattributed") => lines.push("Unattributed usage".into()),
+        _ => {}
+    }
+    if unit["history"] == "partial" {
+        lines.push("Incomplete retained history".into());
+    }
+    if unit["status"] == "so-far" {
+        lines.push("Costs so far".into());
+    }
+    lines
+}
+
+fn unit_cost(cost: &Value) -> Option<String> {
+    let value = cost["total"].as_f64().or_else(|| cost["known"].as_f64())?;
+    let decimals = if value > 0. && value < 0.01 { 4 } else { 2 };
+    let mut label = usd(value, decimals);
+    while decimals == 4
+        && label
+            .split_once('.')
+            .is_some_and(|(_, fraction)| fraction.len() > 2)
+        && label.ends_with('0')
+    {
+        label.pop();
+    }
+    Some(label)
 }
 
 fn incident_detail_query(target: &IncidentTarget, detail: IncidentDetail) -> Value {
@@ -924,6 +1102,7 @@ fn row(label: impl Into<String>, lines: Vec<String>) -> Row {
         lines,
         incident: None,
         quota: None,
+        accounting: None,
     }
 }
 
@@ -1697,7 +1876,11 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                                 ));
                             }
                         }
-                        Some(row(format!("{name}{inclusive}"), lines))
+                        let mut row = row(format!("{name}{inclusive}"), lines);
+                        if request_accounting && text(dimensions, "group") == group {
+                            row.accounting = AccountingTarget::from_dimensions(dimensions);
+                        }
+                        Some(row)
                     }));
             }
         }

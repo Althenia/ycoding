@@ -139,7 +139,7 @@ impl Report {
             && !self.excluded()
             && !self.sent()
             && self.owner.owns(draft)
-            && !draft.text.trim_start().starts_with('/'))
+            && !crate::slash::command_candidate(&draft.text))
         .then_some(Key {
             generation: self.generation,
             sequence: self.sequence,

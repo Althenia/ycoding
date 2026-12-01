@@ -161,6 +161,10 @@ fn split(text: &str) -> Option<(&str, &str)> {
     Some((name, rest.trim_start_matches([' ', '\t'])))
 }
 
+pub(crate) fn command_candidate(text: &str) -> bool {
+    split(text).is_some()
+}
+
 pub fn slash_action(text: &str, local: &[&str], backend: &[&str]) -> SlashAction {
     let Some((name, rest)) = split(text) else {
         return SlashAction::Prompt;

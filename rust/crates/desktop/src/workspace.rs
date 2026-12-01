@@ -1263,7 +1263,7 @@ impl Workspace {
                 }
             }
         }
-        let command = if draft.text.starts_with('/') {
+        let command = if crate::slash::command_candidate(&draft.text) {
             let catalog = self
                 .composer_catalog(draft.revision, Source::Session(draft.session_id.clone()))
                 .await?;

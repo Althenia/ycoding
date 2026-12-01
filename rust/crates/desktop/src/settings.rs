@@ -414,6 +414,7 @@ use crate::{
 use serde_json::{Value, json};
 
 const NOTICE_VERSION: u8 = 1;
+const TELEMETRY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SETTINGS_CHANGED: &str =
     "The settings change could not be confirmed. Refresh settings before retrying.";
 
@@ -534,15 +535,19 @@ pub(crate) async fn backend(
     let telemetry = telemetry.and_then(|reply| consent(field(&reply, "data")?));
     let samples = if matches!(telemetry, Ok(Some(true))) {
         read(
-            workspace
-                .read(
+            tokio::time::timeout(
+                TELEMETRY_READ_TIMEOUT,
+                workspace.read(
                     &lease,
                     "telemetry.list",
                     machine(),
                     json!({"query":{"limit":10}}),
-                )
-                .await
-                .and_then(|reply| latency(field(&reply, "data")?)),
+                ),
+            )
+            .await
+            .map_err(|_| WorkspaceError::Read("Telemetry samples could not be read."))
+            .flatten()
+            .and_then(|reply| latency(field(&reply, "data")?)),
         )
     } else {
         Read::Unavailable
@@ -590,7 +595,10 @@ pub(crate) async fn apply_backend_change(
                 .await?;
             let result =
                 awake(field(&result, "data").map_err(not_confirmed)?).map_err(not_confirmed)?;
-            if !matches!(result.state.as_str(), "on" | "off") || result.manual != Some(enabled) {
+            if result.state != "unsupported"
+                && (!matches!(result.state.as_str(), "on" | "off")
+                    || result.manual != Some(enabled))
+            {
                 return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
             }
         }
