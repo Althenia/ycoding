@@ -11681,7 +11681,7 @@ mod tests {
             json!({"id":"msg_launch","type":"assistant","content":[{"type":"text","text":"Ready"}]}),
         ];
         app.changes = vec![
-            json!({"path":"child.txt","placementMessageID":"msg_launch","status":"created","additions":1,"files":[{"diff":"+created"}]}),
+            json!({"path":"child.txt","placementMessageID":"msg_launch","status":"created","additions":1,"files":[{"diff":"@@ -0,0 +1 @@\n+created"}]}),
         ];
         let size = (80, 24);
         let row = |app: &App, label: &str| {
@@ -11704,7 +11704,7 @@ mod tests {
                 Action::None
             ));
         }
-        assert!(row(&app, "+created").is_some());
+        assert!(row(&app, "+ created").is_some());
     }
 
     #[test]

@@ -333,18 +333,15 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                         .push(Line::new(spaced(&label, &counts, width), Ink::Normal).action(hit));
                     if expanded {
                         for file in group["files"].as_array().into_iter().flatten() {
-                            for row in terminal::wrap(
-                                field(file, "diff").unwrap_or("Diff unavailable"),
-                                width.saturating_sub(6),
-                            ) {
-                                let ink = if row.starts_with('+') {
-                                    Ink::Mint
-                                } else if row.starts_with('-') {
-                                    Ink::Error
-                                } else {
-                                    Ink::Subdued
-                                };
-                                changes.push(Line::new(format!("      {row}"), ink));
+                            if let Some(text) = field(file, "diff") {
+                                changes.extend(crate::message::captured_diff(
+                                    text,
+                                    width,
+                                    app.settings.diff_viewer().2,
+                                    app.settings.diff_wrap(),
+                                ));
+                            } else {
+                                changes.push(Line::new("      Diff unavailable", Ink::Subdued));
                             }
                         }
                     }
@@ -2937,6 +2934,79 @@ mod tests {
         assert_eq!(composer_hit(&app, overlay, draft_start + 1, 68), None);
         crate::find::open(&mut app);
         assert_eq!(composer_hit(&app, overlay, draft_start, 3), None);
+    }
+
+    #[test]
+    fn captured_transcript_diff_respects_split_threshold_and_wrap() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.info = json!({"id":"ses_test"});
+        app.transcript.messages =
+            vec![json!({"id":"msg_capture","type":"user","text":"Make the reported edit"})];
+        let long = "continuation ".repeat(14);
+        app.changes = vec![json!({
+            "path": "file.txt", "placementMessageID": "msg_capture",
+            "additions": 1, "deletions": 1, "status": "modified",
+            "files": [{"path":"file.txt","diff": format!("--- a/file.txt\n+++ b/file.txt\n@@ -3,2 +8,2 @@\n-before-edit {long}lastword\n+after-edit {long}lastword\n context-edit")}],
+        })];
+        app.expanded_changes.insert(Hit::Change {
+            message: "msg_capture".into(),
+            path: None,
+        });
+        app.expanded_changes.insert(Hit::Change {
+            message: "msg_capture".into(),
+            path: Some("file.txt".into()),
+        });
+        let rendered = |app: &App, width| {
+            let layout = transcript(app, width);
+            layout
+                .visible(0, layout.len)
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+        };
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"diffs":{"view":"split","wrap":"none"}}),
+        ));
+        let narrow = rendered(&app, 116);
+        assert!(
+            narrow
+                .iter()
+                .any(|line| line.contains("before-edit") && !line.contains("after-edit"))
+        );
+        assert!(
+            narrow
+                .iter()
+                .any(|line| line.contains("after-edit") && !line.contains("before-edit"))
+        );
+        let wide = rendered(&app, 117);
+        assert!(
+            wide.iter()
+                .any(|line| line.contains("before-edit") && line.contains("after-edit"))
+        );
+        assert!(wide.iter().any(|line| line.contains("4")
+            && line.contains("9")
+            && line.matches("context-edit").count() == 2));
+        assert!(!wide.iter().any(|line| line.contains("lastword")
+            || line.contains("@@")
+            || line.contains("+++ b/")));
+
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"diffs":{"view":"unified","wrap":"word"}}),
+        ));
+        let wrapped = rendered(&app, 117);
+        assert!(wrapped.iter().any(|line| line.contains("lastword")));
+        assert!(
+            wrapped
+                .iter()
+                .all(|line| !line.contains("before-edit") || !line.contains("after-edit"))
+        );
+        app.changes_status = "Captured changes unavailable · Backend timeout".into();
+        assert_eq!(rendered(&app, 117), wrapped);
     }
 
     #[test]

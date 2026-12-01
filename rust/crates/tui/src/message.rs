@@ -1086,12 +1086,20 @@ fn output_of(part: &Value) -> Option<String> {
     }
 }
 
+struct PatchLine {
+    kind: char,
+    text: String,
+    old: usize,
+    new: usize,
+    starts_hunk: bool,
+}
+
 struct Patch {
     path: String,
     additions: usize,
     deletions: usize,
     status: &'static str,
-    lines: Vec<(char, String, usize)>,
+    lines: Vec<PatchLine>,
 }
 
 fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> {
@@ -1099,6 +1107,7 @@ fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> 
     let lines = diff.split('\n').collect::<Vec<_>>();
     let (mut old_path, mut new_path) = (None::<String>, None::<String>);
     let (mut hunk, mut found) = (false, false);
+    let mut starts_hunk = false;
     let (mut old_expected, mut new_expected, mut old_used, mut new_used) = (0, 0, 0, 0);
     let (mut additions, mut deletions) = (0, 0);
     let (mut first, mut old_line, mut new_line, mut rows) = (true, 0, 0, Vec::new());
@@ -1136,6 +1145,7 @@ fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> 
             (old_line, new_line) = (old_start, new_start);
             hunk = true;
             found = true;
+            starts_hunk = true;
             continue;
         }
         if hunk
@@ -1162,10 +1172,16 @@ fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> 
             .chars()
             .next()
             .filter(|kind| matches!(kind, ' ' | '-' | '+'))?;
-        let number = if kind == '-' { old_line } else { new_line };
         if first {
-            rows.push((kind, line[1..].to_owned(), number));
+            rows.push(PatchLine {
+                kind,
+                text: line[1..].to_owned(),
+                old: old_line,
+                new: new_line,
+                starts_hunk,
+            });
         }
+        starts_hunk = false;
         if kind != '+' {
             old_used += 1;
             old_line += 1;
@@ -1551,12 +1567,14 @@ fn file_changes(frame: &mut Frame, patches: Vec<Patch>, base: &str, part: &str) 
     }
 }
 
-fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
+fn inline_diff(frame: &mut Frame, lines: &[PatchLine]) {
     let (left, right) = (1, frame.span().saturating_sub(2));
     frame.blank();
     frame.blank();
-    for (kind, text, number) in lines {
-        let (fg, row_bg, gutter_bg, body) = match kind {
+    for line in lines {
+        let text = &line.text;
+        let number = if line.kind == '-' { line.old } else { line.new };
+        let (fg, row_bg, gutter_bg, body) = match line.kind {
             '+' => (
                 ADDED,
                 Some(ADDED_ROW),
@@ -1594,6 +1612,156 @@ fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
     }
     frame.blank();
     frame.blank();
+}
+
+type CapturedSide<'a> = (&'a PatchLine, usize);
+
+fn captured_side(
+    (line, number): CapturedSide<'_>,
+    width: usize,
+    word_wrap: bool,
+    split: bool,
+) -> (Vec<Vec<Glyph>>, Color, Color) {
+    let (foreground, fill, gutter) = match line.kind {
+        '+' => (ADDED, ADDED_ROW, ADDED_GUTTER),
+        '-' => (ERROR, REMOVED_ROW, REMOVED_GUTTER),
+        _ => (SUBDUED, BACKGROUND, GUTTER),
+    };
+    let contents = if line.kind != ' ' && !split {
+        line.text.trim_start()
+    } else {
+        &line.text
+    };
+    let heading = format!(" {number:<6} {} ", line.kind);
+    let body_width = width.saturating_sub(terminal::cell_width(&heading));
+    let mut rows = if body_width == 0 {
+        vec![Vec::new()]
+    } else if word_wrap {
+        wrap(&glyphs(contents, foreground, false), body_width)
+    } else {
+        vec![glyphs(
+            &terminal::trim_cells(&terminal::safe(contents), body_width),
+            foreground,
+            false,
+        )]
+    };
+    if let Some(first) = rows.first_mut() {
+        let mut prefix = glyphs(&heading, HINT, false);
+        prefix.append(first);
+        *first = prefix;
+    }
+    (rows, fill, gutter)
+}
+
+fn paint_captured_row(
+    output: &mut Vec<Line>,
+    width: usize,
+    left: Option<CapturedSide<'_>>,
+    right: Option<CapturedSide<'_>>,
+    split: bool,
+    word_wrap: bool,
+) {
+    let inner = width.saturating_sub(17);
+    let start = 6;
+    let middle = if split { inner / 2 } else { inner };
+    let left = left.map(|side| captured_side(side, middle, word_wrap, split));
+    let right = right.map(|side| captured_side(side, inner - middle, word_wrap, split));
+    let rows = left
+        .as_ref()
+        .map_or(0, |(rows, _, _)| rows.len())
+        .max(right.as_ref().map_or(0, |(rows, _, _)| rows.len()));
+    for index in 0..rows {
+        let mut canvas = Canvas::new(width);
+        for (side, start, end) in [
+            (left.as_ref(), start, start + middle),
+            (right.as_ref(), start + middle, start + inner),
+        ] {
+            if let Some((rows, fill, gutter)) = side
+                && let Some(row) = rows.get(index)
+            {
+                canvas.paint(start, end, *fill);
+                if index == 0 {
+                    canvas.paint(start + 1, (start + 7).min(end), *gutter);
+                }
+                let mut room = end - start;
+                let count = row
+                    .iter()
+                    .take_while(|(text, _, _)| {
+                        let cells = terminal::cell_width(text);
+                        if cells > room {
+                            return false;
+                        }
+                        room -= cells;
+                        true
+                    })
+                    .count();
+                canvas.at(start, &row[..count]);
+            }
+        }
+        output.push(canvas.line());
+    }
+}
+
+pub(crate) fn captured_diff(
+    text: &str,
+    width: usize,
+    preference: Option<bool>,
+    word_wrap: bool,
+) -> Vec<Line> {
+    let Some(patch) = patch(text, None, None) else {
+        return Vec::new();
+    };
+    if width.saturating_sub(17) < 11 {
+        return Vec::new();
+    }
+    let split = width.saturating_sub(17) >= 100 && preference != Some(false);
+    let mut output = Vec::new();
+    if !split {
+        for line in &patch.lines {
+            let number = if line.kind == '-' { line.old } else { line.new };
+            paint_captured_row(
+                &mut output,
+                width,
+                Some((line, number)),
+                None,
+                false,
+                word_wrap,
+            );
+        }
+        return output;
+    }
+
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    let flush = |output: &mut Vec<Line>,
+                 old: &mut Vec<CapturedSide<'_>>,
+                 new: &mut Vec<CapturedSide<'_>>| {
+        let count = old.len().max(new.len());
+        let mut old = old.drain(..);
+        let mut new = new.drain(..);
+        for _ in 0..count {
+            paint_captured_row(output, width, old.next(), new.next(), true, word_wrap);
+        }
+    };
+    for line in &patch.lines {
+        if line.starts_hunk || line.kind == ' ' {
+            flush(&mut output, &mut old, &mut new);
+        }
+        match line.kind {
+            '-' => old.push((line, line.old)),
+            '+' => new.push((line, line.new)),
+            _ => paint_captured_row(
+                &mut output,
+                width,
+                Some((line, line.old)),
+                Some((line, line.new)),
+                true,
+                word_wrap,
+            ),
+        }
+    }
+    flush(&mut output, &mut old, &mut new);
+    output
 }
 
 fn block_tool(frame: &mut Frame, label: &str, path: &str, part: &Value, body: &[Vec<Glyph>]) {

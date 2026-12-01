@@ -90,7 +90,6 @@ pub(crate) enum Ink {
     Mint,
     Subdued,
     Warning,
-    Error,
     Composer,
     Selected,
 }
@@ -1405,7 +1404,6 @@ fn colors(ink: Ink) -> (crossterm::style::Color, crossterm::style::Color) {
         Ink::Primary => (primary, background),
         Ink::Subdued => (rgb(152, 162, 179), background),
         Ink::Warning => (rgb(240, 190, 98), background),
-        Ink::Error => (rgb(239, 125, 132), background),
         Ink::Composer => (text, rgb(29, 33, 40)),
         Ink::Selected => (chrome, primary),
     }
