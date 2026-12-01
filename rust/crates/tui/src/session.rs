@@ -868,14 +868,16 @@ impl App {
         let newline = commands.contains(&"input_newline");
         let submit =
             !newline && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit"));
-        let word_edit = [
+        let editor_action = [
+            ("input_undo", DraftEdit::Undo),
+            ("input_redo", DraftEdit::Redo),
             ("input_word_forward", DraftEdit::Forward),
             ("input_word_backward", DraftEdit::Backward),
             ("input_delete_word_forward", DraftEdit::DeleteForward),
         ]
         .into_iter()
         .find_map(|(name, edit)| commands.contains(&name).then_some(edit));
-        let bound = newline || submit || word_edit.is_some();
+        let bound = newline || submit || editor_action.is_some();
         if leader && !bound && !self.inline_child_answer() {
             return None;
         }
@@ -916,7 +918,7 @@ impl App {
             let before = self.child_answer.text();
             if newline {
                 self.child_answer.edit(Key::Newline);
-            } else if let Some(edit) = word_edit {
+            } else if let Some(edit) = editor_action {
                 self.child_answer.edit_bound(edit);
             } else if !matches!(key, Key::Enter | Key::Newline) {
                 self.child_answer.edit(key.clone());
@@ -1282,7 +1284,7 @@ impl App {
             changes: Vec::new(),
             expanded_changes: BTreeSet::new(),
             recall_focus: None,
-            child_answer: Editor::default(),
+            child_answer: Editor::tracked(),
             child_answer_owner: None,
             child_answer_completed: None,
             child_answer_revision: 0,
@@ -7515,6 +7517,9 @@ mod tests {
         app.edit(Key::Paste("/goal literal answer".into()), size);
         app.edit(Key::Ctrl('j'), size);
         app.edit(Key::Char('a'), size);
+        assert!(matches!(app.edit(Key::Ctrl('-'), size), Action::None));
+        assert_eq!(app.child_answer.text(), "/goal literal answer\n");
+        assert!(matches!(app.edit(Key::Ctrl('.'), size), Action::None));
         let Action::Control(_, call, _) = app.edit(Key::Enter, (80, 24)) else {
             panic!("expected exact child answer");
         };
@@ -7528,6 +7533,8 @@ mod tests {
             "input_submit": "ctrl+o",
             "prompt_submit": "<leader>s",
             "input_newline": "ctrl+g,<leader>j",
+            "input_undo": "<leader>u",
+            "input_redo": "ctrl+r",
             "input_word_forward": "ctrl+l",
             "input_word_backward": "ctrl+t,<leader>w",
             "input_delete_word_forward": "ctrl+y"
@@ -7543,6 +7550,9 @@ mod tests {
             Action::None
         ));
         assert!(app.inline_child_answer());
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('u'), size), Action::None));
+        assert!(app.child_answer.text().is_empty());
         app.edit(Key::Paste("first".into()), size);
         app.modal = Modal::Decisions(0);
         assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
@@ -7560,6 +7570,11 @@ mod tests {
         assert!(matches!(app.edit(Key::Char('w'), size), Action::None));
         assert_eq!(app.child_answer.cursor(), "first ".len());
         assert!(matches!(app.edit(Key::Ctrl('y'), size), Action::None));
+        assert_eq!(app.child_answer.text(), "first ");
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('u'), size), Action::None));
+        assert_eq!(app.child_answer.text(), "first spare");
+        assert!(matches!(app.edit(Key::Ctrl('r'), size), Action::None));
         assert_eq!(app.child_answer.text(), "first ");
         assert!(matches!(app.edit(Key::Backspace, size), Action::None));
         for key in [

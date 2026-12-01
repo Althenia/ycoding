@@ -373,6 +373,8 @@ impl Keymap {
             "input_submit",
             "prompt_submit",
             "input_newline",
+            "input_undo",
+            "input_redo",
             "input_word_forward",
             "input_word_backward",
             "input_delete_word_forward",
