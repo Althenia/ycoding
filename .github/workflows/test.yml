@@ -463,6 +463,14 @@ jobs:
           for viewport in 1000x600 1180x900 1181x900; do
             "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
           done
+          # Hosted AppKit previously realized only 645 points of content height.
+          # Keep the 900-point targets above and collect explicit matched references too.
+          for scene in streaming settings new-chat; do
+            "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" 1440x645 || outcome=1
+          done
+          for viewport in 1180x645 1181x645; do
+            "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
+          done
           exit "$outcome"
 
       - name: Upload synthetic Desktop scene captures
