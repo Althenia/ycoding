@@ -5735,11 +5735,7 @@ async fn connected(
                         Reply::Projects(crate::projects::load(&client).await)
                     });
                 }
-                if app.attention.event(app.settings.attention(),&event,app.terminal_focused,|effect|app.attention_player.apply(effect))
-                    && let Some(body)=event["data"]["body"].as_str() {
-                    let title=event["data"]["title"].as_str().unwrap_or("Quota");
-                    crate::actions::toast(app,crate::actions::Variant::Warning,Some(title),body,5000);
-                }
+                notification_event(app, &event);
                 if wire::field(&event,"type").is_some_and(|kind|kind.starts_with("coordination.") || kind=="server.connected") {
                     let client=client.clone();
                     project_reads=project_reads.wrapping_add(1);
@@ -6474,6 +6470,28 @@ fn workspace_jobs(jobs: &mut JoinSet<Reply>, client: &Client, load: crate::works
             let result = crate::workspaces::recent(&client, &directory).await;
             Reply::Recent(generation, directory, result)
         });
+    }
+}
+
+fn notification_event(app: &mut App, event: &Value) {
+    if !app.settings.builtin_enabled("internal:notifications") {
+        return;
+    }
+    if app.attention.event(
+        app.settings.attention(),
+        event,
+        app.terminal_focused,
+        |effect| app.attention_player.apply(effect),
+    ) && let Some(body) = event["data"]["body"].as_str()
+    {
+        let title = event["data"]["title"].as_str().unwrap_or("Quota");
+        crate::actions::toast(
+            app,
+            crate::actions::Variant::Warning,
+            Some(title),
+            body,
+            5000,
+        );
     }
 }
 
@@ -8099,6 +8117,57 @@ mod tests {
                 && !app.expanded_changes.contains(&hit("second"))
         );
         assert_eq!(app.draft.text(), "draft");
+    }
+
+    #[test]
+    fn notifications_selector_preserves_permission_refresh_and_filters_quota_attention() {
+        for (plugins, enabled) in [
+            (json!(["-internal:notifications"]), false),
+            (json!(["-internal:notifications", "*"]), true),
+        ] {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_notice".into()),
+            );
+            app.apply_settings(crate::settings::Settings::with(json!({
+                "plugins": plugins,
+                "attention": {"notifications": true, "sound": false}
+            })));
+            let quota = json!({
+                "id":"evt_quota_fixture", "type":"provider.quota.pace",
+                "data":{"title":"Quota fixture","body":"Quota metering"}
+            });
+            notification_event(&mut app, &quota);
+            assert_eq!(app.actions.toast.is_some(), enabled);
+            let mut effects = Vec::new();
+            app.attention
+                .deliver_quotas(app.settings.attention(), false, |effect| {
+                    effects.push(effect);
+                    true
+                });
+            assert_eq!(
+                effects,
+                if enabled {
+                    vec![crate::attention::Effect::Notify("Quota metering".into())]
+                } else {
+                    vec![]
+                }
+            );
+
+            let permission = json!({
+                "id":"evt_permission_fixture", "type":"permission.asked",
+                "data":{"id":"permission_fixture","sessionID":"ses_notice"}
+            });
+            app.fresh = true;
+            notification_event(&mut app, &permission);
+            let mut needs_sync = false;
+            assert!(apply_event(&mut app, &permission, &mut needs_sync));
+            assert!(needs_sync);
+            assert!(!app.fresh);
+        }
     }
 
     #[test]

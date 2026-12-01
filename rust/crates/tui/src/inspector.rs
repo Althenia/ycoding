@@ -89,6 +89,37 @@ impl Attachment<'_> {
     }
 }
 
+enum PtyLifecycle {
+    Updated(Value, Binding),
+    Exited,
+    Deleted,
+}
+
+fn lifecycle(event: &Value, target: &Target<'_>, epoch: &str) -> Option<PtyLifecycle> {
+    let location = &event["location"];
+    if field(event, "sourceEpoch") != Some(epoch)
+        || field(location, "directory") != Some(target.location.directory.as_str())
+        || field(location, "workspaceID") != target.location.workspace_id.as_deref()
+    {
+        return None;
+    }
+    let data = &event["data"];
+    match field(event, "type") {
+        Some("pty.updated") => {
+            let response = json!({"location":location,"data":data["info"]});
+            let (info, binding) = target.info(&response).ok()?;
+            Some(PtyLifecycle::Updated(info.clone(), binding))
+        }
+        Some("pty.exited") if field(data, "id") == Some(target.id) => Some(PtyLifecycle::Exited),
+        Some("pty.deleted") if field(data, "id") == Some(target.id) => Some(PtyLifecycle::Deleted),
+        _ => None,
+    }
+}
+
+fn accepts_update(previous: Binding, next: Binding) -> bool {
+    next.generation == previous.generation && (next.fence > previous.fence || next == previous)
+}
+
 fn input(key: Key, screen: &vt100::Screen) -> Option<Vec<u8>> {
     let key = key.semantic_newline();
     let (normal, application) = match key {
@@ -310,15 +341,19 @@ fn frame(
     let owner = field(&info["control"], "owner").unwrap_or("unknown");
     let mut lines = vec![
         Line::new(
-            format!(
-                "{} · {} · {} · {}×{} · {}",
-                field(info, "title").unwrap_or_default(),
-                field(info, "sessionID").unwrap_or_default(),
-                field(info, "status").unwrap_or_default(),
-                info["size"]["cols"],
-                info["size"]["rows"],
-                if owner == "user" { "You" } else { owner }
-            ),
+            if info.is_null() {
+                "Terminal unavailable".into()
+            } else {
+                format!(
+                    "{} · {} · {} · {}×{} · {}",
+                    field(info, "title").unwrap_or_default(),
+                    field(info, "sessionID").unwrap_or_default(),
+                    field(info, "status").unwrap_or_default(),
+                    info["size"]["cols"],
+                    info["size"]["rows"],
+                    if owner == "user" { "You" } else { owner }
+                )
+            },
             Ink::Chrome,
         ),
         Line::new(status, Ink::Subdued),
@@ -371,6 +406,7 @@ pub(crate) async fn run(
             id,
         },
     };
+    let mut events = crate::projects::subscribe(client).await;
     let (mut info, mut binding) = attach.info("pty.get", attach.target.info_request()).await?;
     let (rows, cols) = dimensions(&info)?;
     let mut emulator = vt100::Parser::new(rows, cols, 2000);
@@ -378,13 +414,16 @@ pub(crate) async fn run(
     let mut socket = Some(attach.connect(binding, 0).await?);
     let mut status = "Connecting".to_owned();
     let mut reconnect_at = None;
+    let mut exited = field(&info, "status") == Some("exited");
+    let mut unavailable = false;
+    let mut exit_read = None;
     let mut painted_controls = None;
     let mut painted_output = None;
     let mut selection = OutputSelection::default();
     loop {
         if term.paint_due() {
             let size = term.size()?;
-            let ready = socket.is_some() && replay.synchronized();
+            let ready = socket.is_some() && replay.synchronized() && !exited && !unavailable;
             let mut next = frame(
                 size,
                 emulator.screen(),
@@ -392,7 +431,7 @@ pub(crate) async fn run(
                 &status,
                 binding.owner,
                 ready,
-                replay.ended(),
+                replay.ended() || exited || unavailable,
             );
             let copy = selection.text().is_some();
             if size.1 >= 2
@@ -406,6 +445,62 @@ pub(crate) async fn run(
             painted_controls = Some((size, binding, ready, copy));
         }
         tokio::select! {
+            incoming = async { events.as_mut().unwrap().next().await }, if events.is_some() => {
+                let event = match incoming {
+                    Ok(Some(event)) => wire::decode(event).ok(),
+                    _ => { events = None; None }
+                };
+                let Some(live) = event.as_ref().and_then(|event| lifecycle(event, &attach.target, client.source_epoch())) else {
+                    continue;
+                };
+                match live {
+                    PtyLifecycle::Updated(next, next_binding)
+                        if !exited && !unavailable && accepts_update(binding, next_binding) =>
+                    {
+                        let Ok(next_size) = dimensions(&next) else { continue; };
+                        if emulator.screen().size() != next_size {
+                            emulator.screen_mut().set_size(next_size.0, next_size.1);
+                            selection = OutputSelection::default();
+                            painted_output = None;
+                        }
+                        if binding != next_binding {
+                            socket = None;
+                            reconnect_at = Some(tokio::time::Instant::now());
+                            status = "Terminal control changed · reconnecting".into();
+                        }
+                        binding = next_binding;
+                        info = next;
+                    }
+                    PtyLifecycle::Exited if !exited && !unavailable => {
+                        exited = true;
+                        reconnect_at = None;
+                        status = "Terminal exited".into();
+                        exit_read = Some(Box::pin(attach.info("pty.get", attach.target.info_request())));
+                    }
+                    PtyLifecycle::Deleted if !unavailable => {
+                        unavailable = true;
+                        socket = None;
+                        exit_read = None;
+                        reconnect_at = None;
+                        info = Value::Null;
+                        let (rows, cols) = emulator.screen().size();
+                        emulator = vt100::Parser::new(rows, cols, 2000);
+                        selection = OutputSelection::default();
+                        painted_output = None;
+                        status = "Terminal is no longer available".into();
+                    }
+                    _ => {}
+                }
+            }
+            refreshed = async { exit_read.as_mut().unwrap().await }, if exit_read.is_some() => {
+                exit_read = None;
+                if let Ok((next, next_binding)) = refreshed
+                    && next_binding.generation == binding.generation
+                    && field(&next, "status") == Some("exited")
+                {
+                    info = next;
+                }
+            }
             event=async {socket.as_mut().unwrap().next().await}, if socket.is_some()=>{
                 let result=match event {
                     Ok(bytes)=>replay.frame(&bytes).map(|data| { if let Some(data) = data {
@@ -417,7 +512,7 @@ pub(crate) async fn run(
                 };
                 if let Err(error)=result {status=error.to_string();socket=None;}
                 else if replay.ended() {status="Terminal ended".into();socket=None;}
-                else if replay.synchronized() {status="Synchronized".into();}
+                else if replay.synchronized() && !exited {status="Synchronized".into();}
             }
             event=term.event(ticks)=>{
                 let event=event?;
@@ -429,10 +524,10 @@ pub(crate) async fn run(
                 let mut keys=event.keys;
                 if event.tick && reconnect_at.is_some_and(|at|tokio::time::Instant::now()>=at) {
                     reconnect_at=None;
-                    if socket.is_none() && !replay.ended() {keys.push(Key::Char('r'));}
+                    if socket.is_none() && !replay.ended() && !exited && !unavailable {keys.push(Key::Char('r'));}
                 }
                 for key in keys {
-                    let ready = socket.is_some() && replay.synchronized();
+                    let ready = socket.is_some() && replay.synchronized() && !exited && !unavailable;
                     let control = ready && binding.owner == Owner::User;
                     let (screen_rows, screen_cols) = emulator.screen().size();
                     let rows = usize::from(screen_rows).min(size.1.saturating_sub(4));
@@ -459,7 +554,7 @@ pub(crate) async fn run(
                         continue;
                     }
                     if action == Some(InspectorAction::Close) || (!control && key == Key::Escape) {
-                        if binding.owner == Owner::User && !replay.ended()
+                        if binding.owner == Owner::User && !replay.ended() && !exited && !unavailable
                             && let Err(error)=attach.control(binding,Control::Pause).await {
                             status = error.to_string();
                             continue;
@@ -493,10 +588,10 @@ pub(crate) async fn run(
                         }
                     } else if matches!(key,Key::Char('r'|'t'|'a')|Key::Ctrl(']')) {
                         let action=match key {
-                            Key::Char('t') if replay.synchronized() && socket.is_some()=>Some(Control::Take),
-                            Key::Char('a') if binding.owner == Owner::Paused && replay.synchronized() && socket.is_some()=>Some(Control::Agent),
+                            Key::Char('t') if ready=>Some(Control::Take),
+                            Key::Char('a') if binding.owner == Owner::Paused && ready=>Some(Control::Agent),
                             Key::Ctrl(']') if control=>Some(Control::Pause),
-                            Key::Char('r') if !replay.ended()=>None,
+                            Key::Char('r') if !replay.ended() && !exited && !unavailable=>None,
                             _=>continue,
                         };
                         socket=None;
@@ -572,6 +667,84 @@ mod tests {
                 ),)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn inspector_lifecycle_checks_exact_ownership_and_monotonic_fences() {
+        let location = Location {
+            directory: "/repo".into(),
+            workspace_id: Some("wrk_own".into()),
+        };
+        let target = Target {
+            location: &location,
+            session: "ses_own",
+            id: "pty_own",
+        };
+        let epoch = "epoch-own";
+        let event = |kind, data| {
+            json!({
+                "type": kind, "sourceEpoch": epoch,
+                "location": {"directory":"/repo", "workspaceID":"wrk_own"}, "data": data
+            })
+        };
+        let updated = |id, owner, fence| {
+            event(
+                "pty.updated",
+                json!({"info":{
+                    "id":id, "sessionID":owner, "title":"Updated", "generation":3,
+                    "control":{"owner":"paused","fence":fence}
+                }}),
+            )
+        };
+        let old = Binding {
+            generation: 3,
+            fence: 6,
+            owner: Owner::User,
+        };
+        let Some(PtyLifecycle::Updated(info, binding)) =
+            lifecycle(&updated("pty_own", "ses_own", 7), &target, epoch)
+        else {
+            panic!("expected owned terminal update");
+        };
+        assert_eq!(info["title"], "Updated");
+        assert!(accepts_update(old, binding));
+        assert!(!accepts_update(binding, old));
+        assert!(!accepts_update(
+            old,
+            Binding {
+                owner: Owner::Paused,
+                ..old
+            }
+        ));
+        assert!(!accepts_update(
+            old,
+            Binding {
+                generation: 4,
+                ..binding
+            }
+        ));
+        assert!(lifecycle(&updated("pty_foreign", "ses_own", 7), &target, epoch).is_none());
+        assert!(lifecycle(&updated("pty_own", "ses_foreign", 7), &target, epoch).is_none());
+        assert!(lifecycle(&updated("pty_own", "ses_own", 7), &target, "another-epoch").is_none());
+        let mut foreign = event("pty.deleted", json!({"id":"pty_own"}));
+        foreign["location"]["workspaceID"] = json!("wrk_other");
+        assert!(lifecycle(&foreign, &target, epoch).is_none());
+        assert!(matches!(
+            lifecycle(
+                &event("pty.exited", json!({"id":"pty_own","exitCode":0})),
+                &target,
+                epoch
+            ),
+            Some(PtyLifecycle::Exited)
+        ));
+        assert!(matches!(
+            lifecycle(
+                &event("pty.deleted", json!({"id":"pty_own"})),
+                &target,
+                epoch
+            ),
+            Some(PtyLifecycle::Deleted)
+        ));
     }
 
     #[test]
