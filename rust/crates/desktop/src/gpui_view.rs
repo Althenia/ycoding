@@ -1,0 +1,661 @@
+use std::{ops::Range, rc::Rc};
+
+use gpui::{
+    AnyElement, App, ClipboardItem, Div, FocusHandle, HighlightStyle, MouseButton, Role,
+    ScrollHandle, SharedString, Stateful, StyledText, Toggled, Window, div, prelude::*, rgb,
+};
+
+use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+pub use crate::view::RailFilter;
+pub use crate::view::RequestKey;
+
+pub(crate) fn action_button(
+    id: String,
+    text: String,
+    label: String,
+    pressed: Option<bool>,
+    activate: Rc<dyn Fn()>,
+) -> Stateful<Div> {
+    let keyboard = activate.clone();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .when_some(pressed, |element, pressed| {
+            element.aria_toggled(if pressed {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        })
+        .when(pressed == Some(true), |button| {
+            button.font_weight(gpui::FontWeight::SEMIBOLD)
+        })
+        .focusable()
+        .tab_stop(true)
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .focus_visible(|style| style.underline())
+        .child(text)
+        .on_key_down(move |event, _, cx| {
+            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                keyboard();
+                cx.stop_propagation();
+            }
+        })
+        .on_click(move |_, _, _| activate())
+}
+
+pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+    let mut bar = div()
+        .id("navigation")
+        .role(Role::Group)
+        .aria_label("Navigation")
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(gpui::px(96.))
+        .gap_2();
+    for page in crate::view::PAGES {
+        let name = crate::view::PageLabel::label(page);
+        let navigate = submit.clone();
+        if page == ui::Page::Settings {
+            bar = bar.child(div().flex_1());
+        }
+        bar = bar.child(action_button(
+            format!("navigation-{name}"),
+            name.into(),
+            name.into(),
+            Some(state.page == page),
+            Rc::new(move || navigate(Intent::Show(page))),
+        ));
+    }
+    bar
+}
+
+pub fn connection_banner(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+    let mut panel = div()
+        .id("connection-banner")
+        .role(Role::Group)
+        .aria_label("Backend status")
+        .flex()
+        .gap_2();
+    let Some(banner) =
+        crate::view::connection_banner(&state.connection, state.preferences_error.as_deref())
+    else {
+        return panel;
+    };
+    panel = panel.child(
+        div()
+            .id("connection-error")
+            .role(Role::Alert)
+            .child(banner.message),
+    );
+    if let Some(message) = banner.own_backend {
+        panel = panel.child(message);
+    }
+    for action in banner.actions {
+        let submit = submit.clone();
+        panel = panel.child(action_button(
+            format!("connection-{}", action.label()),
+            action.label().into(),
+            action.label().into(),
+            None,
+            Rc::new(move || submit(action.intent())),
+        ));
+    }
+    panel
+}
+
+pub fn workspace_shell(
+    state: &ui::State,
+    focus: &FocusHandle,
+    submit: Rc<dyn Fn(Intent)>,
+    rail: AnyElement,
+    content: AnyElement,
+) -> impl IntoElement {
+    div()
+        .track_focus(focus)
+        .flex()
+        .flex_col()
+        .size_full()
+        .on_key_down(|event, window, cx| {
+            if event.keystroke.key == "tab" {
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(navigation(state, submit.clone()))
+                .child(rail)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(connection_banner(state, submit))
+                        .child(content),
+                ),
+        )
+}
+
+pub fn chat(
+    state: &ui::State,
+    thinking: bool,
+    submit: Rc<dyn Fn(Intent)>,
+    save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+    open_request: Rc<dyn Fn(RequestKey)>,
+    composer: AnyElement,
+    scroll: Option<&ScrollHandle>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_h_0()
+        .child(transcript(
+            state,
+            thinking,
+            submit.clone(),
+            save_attachment,
+            scroll,
+        ))
+        .when(state.chat.session.is_some(), |panel| {
+            panel.child(requests(state, open_request))
+        })
+        .child(pending_inputs(state, submit))
+        .child(composer)
+}
+
+pub fn workspace_rows(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+    let mut panel = div()
+        .id("workspace-rows")
+        .role(Role::Group)
+        .aria_label("Workspace")
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .gap_2()
+        .overflow_y_scroll();
+    let rows = match &state.workspace {
+        Read::Unavailable => return panel.child("Workspace unavailable."),
+        Read::Loading => return panel.child("Loading workspace…"),
+        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
+        Read::Ready(rows) if state.connection.revision() == Some(rows.revision) => rows,
+        Read::Ready(_) => return panel.child("Workspace unavailable."),
+    };
+    if rows.value.is_empty() {
+        return panel.child("Nothing was reported for this view.");
+    }
+    for (index, row) in rows.value.iter().enumerate() {
+        let title = crate::view::safe_text(&row.title);
+        panel = panel
+            .child(title.clone())
+            .child(crate::view::display(&row.details));
+        if let Some(id) = &row.session_id {
+            let session_id = id.clone();
+            let action = submit.clone();
+            let revision = rows.revision;
+            panel = panel.child(action_button(
+                format!("workspace-session-{index}"),
+                "Open Session".into(),
+                format!("Open Session: {title}"),
+                None,
+                Rc::new(move || {
+                    action(Intent::SelectSession {
+                        revision,
+                        session_id: session_id.clone(),
+                    })
+                }),
+            ));
+        }
+    }
+    panel
+}
+
+pub(crate) fn request_label(request: &ui::PendingRequest) -> String {
+    let kind = match &request.kind {
+        ui::RequestKind::Permission { .. } => "Permission",
+        ui::RequestKind::Guardrail { .. } => "Guardrail review",
+        ui::RequestKind::Form(_) => "Form",
+        ui::RequestKind::Question(_) => "Question",
+        ui::RequestKind::Review(_) => "Deferred review",
+    };
+    format!(
+        "{kind}: {}\nSession {} · Request {}",
+        crate::view::safe_text(&request.title),
+        crate::view::safe_text(&request.owner_session_id),
+        crate::view::safe_text(&request.id)
+    )
+}
+
+pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoElement {
+    let mut panel = div()
+        .id("requests")
+        .role(Role::Group)
+        .aria_label("Pending requests")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .max_h(gpui::px(128.))
+        .overflow_y_scroll();
+    let requests = match &state.chat.requests {
+        Read::Unavailable => return panel.child("Requests unavailable."),
+        Read::Loading => return panel.child("Loading requests…"),
+        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
+        Read::Ready(requests) if state.connection.revision() == Some(requests.revision) => requests,
+        Read::Ready(_) => return panel.child("Requests unavailable."),
+    };
+    if requests.value.is_empty() {
+        return panel.child("No pending requests for this Session.");
+    }
+    for item in &requests.value {
+        let title = request_label(item);
+        let key = RequestKey::new(requests.revision, item);
+        let action = open.clone();
+        panel = panel
+            .child(crate::view::display(&item.details))
+            .child(action_button(
+                format!("request-{}-{}", item.owner_session_id, item.id),
+                title.clone(),
+                format!("Open request: {title}"),
+                None,
+                Rc::new(move || action(key.clone())),
+            ));
+    }
+    panel
+}
+
+pub fn session_rail(
+    state: &ui::State,
+    searched: bool,
+    filter: RailFilter,
+    submit: Rc<dyn Fn(Intent)>,
+    set_filter: Rc<dyn Fn(RailFilter)>,
+) -> impl IntoElement {
+    let mut panel = div()
+        .id("session-rail")
+        .role(Role::Group)
+        .aria_label("Sessions")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_h_0()
+        .flex_1()
+        .overflow_y_scroll();
+    if state.connection.revision().is_some() {
+        let new_chat = submit.clone();
+        panel = panel.child(action_button(
+            "new-chat".into(),
+            "New Chat".into(),
+            "New Chat".into(),
+            None,
+            Rc::new(move || new_chat(Intent::NewChat)),
+        ));
+    }
+    let Some(revision) = state.connection.revision() else {
+        return panel.child("Sessions unavailable.");
+    };
+    let page = match crate::view::rail_status(&state.sessions, Some(revision)) {
+        Ok(page) => page,
+        Err(status) => return panel.child(status),
+    };
+    let rail = crate::view::rail(&page.items, searched, filter);
+    let footer = crate::view::rail_footer(rail.counts[0].1, page.next.is_some(), false);
+    let mut filters = div().flex().flex_wrap().gap_1();
+    for button in crate::view::filter_buttons(&rail, filter) {
+        let change = set_filter.clone();
+        filters = filters.child(action_button(
+            format!("session-filter-{}", button.filter.label()),
+            button.text,
+            button.label,
+            Some(button.pressed),
+            Rc::new(move || change(button.filter)),
+        ));
+    }
+    panel = panel.child(filters);
+    if let Some(empty) = rail.empty {
+        panel = panel.child(empty);
+    }
+    for section in rail.sections {
+        panel = panel.child(section.key.label());
+        for entry in section.entries {
+            let session_id = entry.row.id.clone();
+            let select = submit.clone();
+            let intent = crate::view::pin_intent(revision, entry.row);
+            let pin = submit.clone();
+            let row = div()
+                .flex()
+                .gap_2()
+                .child(action_button(
+                    format!("session-{session_id}"),
+                    crate::view::safe_text(&entry.row.title),
+                    crate::view::safe_text(&entry.label),
+                    Some(
+                        state
+                            .chat
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.id == entry.row.id),
+                    ),
+                    Rc::new(move || {
+                        select(Intent::SelectSession {
+                            revision,
+                            session_id: session_id.clone(),
+                        })
+                    }),
+                ))
+                .child(action_button(
+                    format!("pin-{}", entry.row.id),
+                    if entry.row.pinned { "Unpin" } else { "Pin" }.into(),
+                    crate::view::safe_text(&crate::view::pin_label(entry.row)),
+                    None,
+                    Rc::new(move || pin(intent.clone())),
+                ));
+            panel = panel.child(row);
+        }
+    }
+    if let Some(archived) = rail.archived {
+        panel = panel.child(archived);
+    }
+    if let (Some(cursor), Some((loaded, more))) = (&page.next, footer) {
+        let next = cursor.clone();
+        panel = panel.child(loaded).child(action_button(
+            "more-sessions".into(),
+            more.into(),
+            "Load more Sessions".into(),
+            None,
+            Rc::new(move || {
+                submit(Intent::MoreSessions {
+                    revision,
+                    cursor: next.clone(),
+                })
+            }),
+        ));
+    }
+    panel
+}
+
+pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+    let mut panel = div()
+        .id("pending-inputs")
+        .role(Role::Group)
+        .aria_label("Pending messages")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .max_h(gpui::px(144.))
+        .overflow_y_scroll();
+    let Some(session) = &state.chat.session else {
+        return panel;
+    };
+    match &state.chat.pending_inputs {
+        Read::Unavailable => panel,
+        Read::Loading => panel.child("Loading pending messages…"),
+        Read::Failed(error) => panel.child(crate::view::safe_text(error)),
+        Read::Ready(items) if state.connection.revision() != Some(items.revision) => panel,
+        Read::Ready(items) if items.value.is_empty() => panel,
+        Read::Ready(items) => {
+            panel = panel.child(format!("Pending messages ({})", items.value.len()));
+            for item in &items.value {
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(crate::view::safe_text(&item.text))
+                    .child(match item.delivery {
+                        PendingDelivery::Queue => "Queued",
+                        PendingDelivery::Steer => "Steering",
+                    });
+                if !state.chat.pending_input_busy {
+                    for (label, action) in [
+                        ("Remove", PendingInputAction::Remove),
+                        ("Steer", PendingInputAction::Steer),
+                    ] {
+                        let submit = submit.clone();
+                        let session_id = session.id.clone();
+                        let message_id = item.id.clone();
+                        let revision = items.revision;
+                        row = row.child(action_button(
+                            format!("{label}-{message_id}"),
+                            label.into(),
+                            format!("{label} pending message"),
+                            None,
+                            Rc::new(move || {
+                                submit(Intent::ChangePendingInput {
+                                    revision,
+                                    session_id: session_id.clone(),
+                                    message_id: message_id.clone(),
+                                    action,
+                                })
+                            }),
+                        ));
+                    }
+                }
+                panel = panel.child(row);
+            }
+            panel
+        }
+    }
+}
+
+pub fn transcript(
+    state: &ui::State,
+    thinking: bool,
+    submit: Rc<dyn Fn(Intent)>,
+    save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+    scroll: Option<&ScrollHandle>,
+) -> impl IntoElement {
+    let mut panel = div()
+        .id("transcript")
+        .role(Role::Group)
+        .aria_label("Transcript")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .flex_1()
+        .min_h_0()
+        .when_some(scroll, |element, scroll| element.track_scroll(scroll))
+        .overflow_y_scroll();
+    let messages = match &state.chat.transcript {
+        Read::Unavailable => return panel.child("Transcript unavailable."),
+        Read::Loading => return panel.child("Loading transcript…"),
+        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
+        Read::Ready(messages) if state.connection.revision() == Some(messages.revision) => messages,
+        Read::Ready(_) => return panel.child("Transcript unavailable."),
+    };
+    if messages.value.is_empty() {
+        return panel.child("No messages in this Session.");
+    }
+    for message in &messages.value {
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(message.from_user, |row| row.items_end());
+        if !message.from_user {
+            row = row.child(crate::view::safe_text(&message.author));
+        }
+        row = row.child(TranscriptText {
+            id: format!("transcript-{}-{}", messages.revision, message.id).into(),
+            text: crate::view::transcript_body(message, thinking).into(),
+        });
+        if message.from_user
+            && let Some(session) = &state.chat.session
+        {
+            for part in &message.parts {
+                if let ui::MessagePart::Attachment { name, digest, .. } = part {
+                    if !state.attachment.as_ref().is_some_and(|item| item.pending) {
+                        let action = save_attachment.clone();
+                        let session_id = session.id.clone();
+                        let message_id = message.id.clone();
+                        let digest = digest.clone();
+                        let revision = messages.revision;
+                        let label = format!("Save attachment: {}", crate::view::safe_text(name));
+                        row = row.child(action_button(
+                            format!("save-{message_id}-{digest}"),
+                            label.clone(),
+                            label,
+                            None,
+                            Rc::new(move || {
+                                action(
+                                    revision,
+                                    session_id.clone(),
+                                    message_id.clone(),
+                                    digest.clone(),
+                                )
+                            }),
+                        ));
+                    }
+                    if let Some(item) = state
+                        .attachment
+                        .as_ref()
+                        .filter(|item| item.message_id == message.id && item.digest == *digest)
+                    {
+                        row = row.child(item.notice.clone());
+                        if item.pending {
+                            let cancel = submit.clone();
+                            row = row.child(action_button(
+                                "cancel-attachment".into(),
+                                "Cancel attachment save".into(),
+                                "Cancel attachment save".into(),
+                                None,
+                                Rc::new(move || cancel(Intent::CancelAttachment)),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        panel = panel.child(row);
+    }
+    panel
+}
+
+#[derive(IntoElement)]
+struct TranscriptText {
+    id: SharedString,
+    text: SharedString,
+}
+
+struct TextSelection {
+    focus: FocusHandle,
+    text: SharedString,
+    anchor: usize,
+    end: usize,
+}
+
+impl TextSelection {
+    fn range(&self, text: &SharedString) -> Range<usize> {
+        if self.text != *text {
+            return 0..0;
+        }
+        self.anchor.min(self.end)..self.anchor.max(self.end)
+    }
+}
+
+impl RenderOnce for TranscriptText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let selection = window.use_keyed_state(self.id.clone(), cx, |_, cx| TextSelection {
+            focus: cx.focus_handle(),
+            text: self.text.clone(),
+            anchor: 0,
+            end: 0,
+        });
+        let state = selection.read(cx);
+        let focus = state.focus.clone();
+        let range = state.range(&self.text);
+        let selected = (focus.is_focused(window) && !range.is_empty()).then_some((
+            range,
+            HighlightStyle {
+                color: Some(rgb(0xffffff).into()),
+                background_color: Some(rgb(0x2459a8).into()),
+                ..Default::default()
+            },
+        ));
+        let text = StyledText::new(self.text.clone()).with_highlights(selected);
+        let layout = text.layout().clone();
+        div()
+            .id(self.id)
+            .track_focus(&focus)
+            .cursor_text()
+            .child(text)
+            .on_mouse_down(MouseButton::Left, {
+                let selection = selection.clone();
+                let layout = layout.clone();
+                let text = self.text.clone();
+                move |event, window, cx| {
+                    let index = layout
+                        .index_for_position(event.position)
+                        .unwrap_or_else(|i| i);
+                    let index = text.floor_char_boundary(index.min(text.len()));
+                    window.focus(&focus, cx);
+                    selection.update(cx, |state, cx| {
+                        if state.text != text || !event.modifiers.shift {
+                            state.anchor = index;
+                        }
+                        state.text = text.clone();
+                        state.end = index;
+                        cx.notify();
+                    });
+                }
+            })
+            .on_mouse_move({
+                let text = self.text.clone();
+                let selection = selection.clone();
+                move |event, window, cx| {
+                    if event.pressed_button != Some(MouseButton::Left)
+                        || !selection.read(cx).focus.is_focused(window)
+                    {
+                        return;
+                    }
+                    let index = layout
+                        .index_for_position(event.position)
+                        .unwrap_or_else(|i| i);
+                    let index = text.floor_char_boundary(index.min(text.len()));
+                    selection.update(cx, |state, cx| {
+                        if state.text == text && state.end != index {
+                            state.end = index;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_key_down(move |event, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if !modifiers.platform || modifiers.control || modifiers.alt || modifiers.shift {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "a" => selection.update(cx, |state, cx| {
+                        state.text = self.text.clone();
+                        state.anchor = 0;
+                        state.end = self.text.len();
+                        cx.notify();
+                    }),
+                    "c" => {
+                        let range = selection.read(cx).range(&self.text);
+                        if !range.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.text[range].to_owned(),
+                            ));
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+    }
+}

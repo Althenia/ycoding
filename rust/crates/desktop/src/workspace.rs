@@ -33,6 +33,10 @@ pub enum WorkspaceError {
         "Session created: {0}. Project membership not confirmed. Add the existing Session instead of creating another."
     )]
     ProjectMember(String),
+    #[error(
+        "Side chat {0} was created, but setup was not confirmed. Open it from Sessions instead of creating another."
+    )]
+    SideChatSetup(String),
 }
 
 pub(crate) const INVALID_DATA: WorkspaceError =
@@ -129,6 +133,8 @@ pub struct SessionData<T> {
     pub session_id: String,
     pub data: T,
 }
+
+use crate::ui::{PendingDelivery, PendingInput, PendingInputAction};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
@@ -250,13 +256,22 @@ pub struct DraftProgress {
     created: bool,
     model_attempted: bool,
     autonomy_attempted: bool,
+    pub(crate) desktop: Option<DesktopDraft>,
+    revert_attempted: bool,
+    revert_committed: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DesktopDraft {
+    pub(crate) revert: Option<String>,
+    pub(crate) restored: Option<Arc<crate::session_tools::UndoDraft>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Lease {
     pub(crate) revision: Revision,
-    client: Arc<dyn Client>,
-    cancel: Cancellation,
+    pub(crate) client: Arc<dyn Client>,
+    pub(crate) cancel: Cancellation,
 }
 
 #[derive(Default)]
@@ -817,6 +832,105 @@ impl Workspace {
         self.stop_at(&lease, id).await
     }
 
+    pub async fn pending_inputs(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Vec<PendingInput>>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: self.pending_inputs_at(&lease, id).await?,
+        }))
+    }
+
+    async fn pending_inputs_at(
+        &self,
+        lease: &Lease,
+        id: &str,
+    ) -> Result<Vec<PendingInput>, WorkspaceError> {
+        let response = self
+            .read(
+                lease,
+                "session.pending.list",
+                session_scope(id),
+                session_params(id),
+            )
+            .await?;
+        let mut items = Vec::new();
+        for item in array(field(&response, "data")?)? {
+            if text(item, "sessionID")? != id {
+                return Err(INVALID_DATA);
+            }
+            if text(item, "type")? != "user" {
+                continue;
+            }
+            let message_id = text(item, "id")?;
+            if message_id.len() > 256
+                || ycoding_schema::session_message_id::Id::new(message_id).is_err()
+            {
+                return Err(INVALID_DATA);
+            }
+            integer(item, "admittedSeq")?;
+            integer(item, "timeCreated")?;
+            let payload = field(item, "data")?;
+            let content = text(payload, "text")?;
+            if payload
+                .get("metadata")
+                .and_then(|value| value.get("source"))
+                .and_then(Value::as_str)
+                .is_some()
+                || content.starts_with("Subagent notification:")
+                || content.starts_with("Project notification:")
+            {
+                continue;
+            }
+            let delivery = match text(item, "delivery")? {
+                "queue" => PendingDelivery::Queue,
+                "steer" => PendingDelivery::Steer,
+                _ => return Err(INVALID_DATA),
+            };
+            items.push(PendingInput {
+                id: message_id.into(),
+                text: content.into(),
+                delivery,
+            });
+        }
+        Ok(items)
+    }
+
+    pub async fn change_pending_input(
+        &self,
+        revision: Revision,
+        session_id: &str,
+        message_id: &str,
+        action: PendingInputAction,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(session_id)?;
+        let lease = self.lease(Some(revision), true)?;
+        if !self
+            .pending_inputs_at(&lease, session_id)
+            .await?
+            .iter()
+            .any(|item| item.id == message_id)
+        {
+            return Err(WorkspaceError::NotSent(
+                "That message is no longer pending.",
+            ));
+        }
+        self.mutate(
+            &lease,
+            match action {
+                PendingInputAction::Remove => "session.pending.remove",
+                PendingInputAction::Steer => "session.pending.steer",
+            },
+            session_scope(session_id),
+            json!({"params":{"sessionID":session_id,"messageID":message_id}}),
+        )
+        .await
+        .map(drop)
+    }
+
     pub async fn stop_at_revision(
         &self,
         revision: Revision,
@@ -884,8 +998,20 @@ impl Workspace {
                 "Enter a message with a valid draft ID.",
             ));
         }
-        let (files, agents) = crate::slash::prompt_mentions(&draft.text, &draft.picks)
+        let (mut files, mut agents) = crate::slash::prompt_mentions(&draft.text, &draft.picks)
             .map_err(WorkspaceError::NotSent)?;
+        if let Some(restored) = progress
+            .desktop
+            .as_ref()
+            .and_then(|draft| draft.restored.as_ref())
+        {
+            restored.append_context(&draft.text, &mut files, &mut agents);
+        }
+        if files.len() > 20 || agents.len() > 20 {
+            return Err(WorkspaceError::NotSent(
+                "A draft can include at most 20 files and 20 agents.",
+            ));
+        }
         if let Some((original, selected, mode)) = &progress.owner {
             if original != draft || selected.as_ref() != model || *mode != autonomy {
                 return Err(WorkspaceError::NotSent(
@@ -1003,6 +1129,44 @@ impl Workspace {
         }
         if !agents.is_empty() {
             payload["agents"] = Value::Array(agents);
+        }
+        if matches!(draft.target, DraftTarget::Existing)
+            && let Some(desktop) = &progress.desktop
+        {
+            let record = self
+                .session_at(&lease, &draft.session_id)
+                .await
+                .map_err(not_sent)?;
+            let pending_revert = if progress.revert_committed {
+                None
+            } else {
+                desktop.revert.as_ref()
+            };
+            if progress.revert_attempted && !progress.revert_committed {
+                return Err(WorkspaceError::NotConfirmed(
+                    "Check whether the revert was committed before sending this draft.",
+                ));
+            }
+            if record.item.revert.as_ref() != pending_revert
+                || pending_revert.is_some() && operation != "session.prompt"
+            {
+                return Err(WorkspaceError::NotSent(
+                    "The staged revert changed or must be resolved before sending a command.",
+                ));
+            }
+            if pending_revert.is_some() {
+                let outcome = self
+                    .mutate(
+                        &lease,
+                        "session.revert.commit",
+                        session_scope(&draft.session_id),
+                        session_params(&draft.session_id),
+                    )
+                    .await;
+                progress.revert_attempted = !matches!(outcome, Err(WorkspaceError::NotSent(_)));
+                outcome?;
+                progress.revert_committed = true;
+            }
         }
         let result = self
             .mutate(
@@ -1142,7 +1306,11 @@ impl Workspace {
         Ok(lease.at(items))
     }
 
-    async fn admit_directory(&self, lease: &Lease, directory: &str) -> Result<(), WorkspaceError> {
+    pub(crate) async fn admit_directory(
+        &self,
+        lease: &Lease,
+        directory: &str,
+    ) -> Result<(), WorkspaceError> {
         validate_directory(directory)?;
         let (items, _) = self
             .inventory(lease, json!({"limit":50,"search":directory}))
@@ -1351,7 +1519,11 @@ impl Workspace {
         Ok(lease.at(self.models_at(&lease, &source).await?))
     }
 
-    async fn models_at(&self, lease: &Lease, source: &Source) -> Result<Models, WorkspaceError> {
+    pub(crate) async fn models_at(
+        &self,
+        lease: &Lease,
+        source: &Source,
+    ) -> Result<Models, WorkspaceError> {
         let (directory, workspace_id, current, running) = match source {
             Source::Session(id) => {
                 validate_session(id)?;
@@ -1578,7 +1750,7 @@ impl Lease {
 }
 
 impl ModelItem {
-    fn accepts(&self, choice: &ModelChoice) -> bool {
+    pub(crate) fn accepts(&self, choice: &ModelChoice) -> bool {
         if self.identity != choice.identity {
             return false;
         }

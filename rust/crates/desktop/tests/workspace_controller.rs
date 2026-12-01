@@ -13,6 +13,8 @@ use ycoding_desktop::{
     workspace::{Draft, DraftTarget, PageInput},
 };
 
+mod session_tools;
+
 #[tokio::test]
 async fn redo_checks_the_staged_revert_before_clearing_it() {
     use ycoding_desktop::application::SessionChange;
@@ -61,6 +63,119 @@ async fn disconnected_workspace_does_not_send() {
         Workspace::default().stop("ses_example").await,
         Err(WorkspaceError::NotSent(_))
     ));
+}
+
+#[tokio::test]
+async fn pending_messages_keep_user_order_and_actions_recheck_the_live_revision() {
+    use ycoding_desktop::ui::{PendingDelivery, PendingInputAction};
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const FIRST: &str = "msg_22345678-1234-4abc-8def-123456789abc";
+    const SECOND: &str = "msg_32345678-1234-4abc-8def-123456789abc";
+    const SYNTHETIC: &str = "msg_42345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let data = match operation(&request).diagnostic_name.as_str() {
+                "session.pending.list" => json!({"data":[
+                {"id":FIRST,"sessionID":SESSION,"admittedSeq":1,"timeCreated":1,"type":"user","delivery":"queue","data":{"text":"first"}},
+                {"id":SYNTHETIC,"sessionID":SESSION,"admittedSeq":2,"timeCreated":2,"type":"synthetic","delivery":"queue","data":{"text":"internal"}},
+                {"id":"msg_52345678-1234-4abc-8def-123456789abc","sessionID":SESSION,"admittedSeq":3,"timeCreated":3,"type":"user","delivery":"queue","data":{"text":"internal","metadata":{"source":"system"}}},
+                {"id":"msg_62345678-1234-4abc-8def-123456789abc","sessionID":SESSION,"admittedSeq":4,"timeCreated":4,"type":"user","delivery":"queue","data":{"text":"Project notification: internal"}},
+                {"id":SECOND,"sessionID":SESSION,"admittedSeq":3,"timeCreated":3,"type":"user","delivery":"steer","data":{"text":"second"}}
+                ]}),
+                "session.pending.remove" | "session.pending.steer" => json!({"data":{}}),
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, data))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let items = workspace.pending_inputs(SESSION).await.unwrap();
+    assert_eq!(items.revision, 1);
+    assert_eq!(
+        items
+            .value
+            .data
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        [FIRST, SECOND]
+    );
+    assert_eq!(items.value.data[0].delivery, PendingDelivery::Queue);
+    assert_eq!(items.value.data[1].delivery, PendingDelivery::Steer);
+    assert!(
+        workspace
+            .change_pending_input(1, SESSION, SYNTHETIC, PendingInputAction::Remove)
+            .await
+            .is_err()
+    );
+    assert!(
+        workspace
+            .change_pending_input(2, SESSION, FIRST, PendingInputAction::Steer)
+            .await
+            .is_err()
+    );
+    workspace
+        .change_pending_input(1, SESSION, FIRST, PendingInputAction::Remove)
+        .await
+        .unwrap();
+    workspace
+        .change_pending_input(1, SESSION, SECOND, PendingInputAction::Steer)
+        .await
+        .unwrap();
+    let mutations: Vec<_> = client
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                operation(call).diagnostic_name.as_str(),
+                "session.pending.remove" | "session.pending.steer"
+            )
+        })
+        .collect();
+    assert_eq!(mutations.len(), 2);
+    assert_eq!(
+        operation(&mutations[0]).diagnostic_name,
+        "session.pending.remove"
+    );
+    assert_eq!(
+        text_of(get(
+            get(&request_data(&mutations[0]), "params"),
+            "messageID"
+        )),
+        FIRST
+    );
+    assert_eq!(
+        operation(&mutations[1]).diagnostic_name,
+        "session.pending.steer"
+    );
+    assert_eq!(
+        text_of(get(
+            get(&request_data(&mutations[1]), "params"),
+            "messageID"
+        )),
+        SECOND
+    );
+}
+
+#[tokio::test]
+async fn pending_messages_refuse_rows_owned_by_another_session() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            Ok(success(
+                request,
+                json!({"data":[{
+                    "id":"msg_22345678-1234-4abc-8def-123456789abc",
+                    "sessionID":"ses_22345678-1234-4abc-8def-123456789abc",
+                    "admittedSeq":1,"timeCreated":1,"type":"user","delivery":"queue","data":{"text":"wrong owner"}
+                }]}),
+            ))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client).unwrap();
+    assert!(workspace.pending_inputs(SESSION).await.is_err());
 }
 
 #[tokio::test]

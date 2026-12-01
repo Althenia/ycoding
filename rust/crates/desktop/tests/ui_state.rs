@@ -18,7 +18,7 @@ use ui::{
     SendResult, State,
 };
 use view::{ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible};
-use ycoding_desktop::preferences;
+use ycoding_desktop::{inspector, interaction, preferences, session_tools};
 
 #[test]
 fn pairing_copy_requires_current_revision_and_session() {
@@ -158,7 +158,7 @@ fn unconfirmed_draft_reuses_its_ids_and_only_a_matching_confirmation_clears_it()
         session_id: "ses_example".into(),
         message_id: "msg_example".into(),
     };
-    let Intent::Send(first) = editor.send(&state, ids).unwrap() else {
+    let Intent::Send(first) = editor.send(&state, None, ids).unwrap() else {
         panic!("expected send")
     };
     assert_eq!(first.text, "  exact draft\nwith Unicode ✨  ");
@@ -173,7 +173,7 @@ fn unconfirmed_draft_reuses_its_ids_and_only_a_matching_confirmation_clears_it()
     editor.sync(&state);
     assert_eq!(editor.action(&state), ComposerAction::Retry);
     let retry = editor
-        .send(&state, || panic!("retry must not issue IDs"))
+        .send(&state, None, || panic!("retry must not issue IDs"))
         .unwrap();
     assert_eq!(
         retry,
@@ -211,7 +211,7 @@ fn connection_replacement_does_not_replay_or_clear_the_previous_draft() {
     let mut editor = DraftEditor::default();
     editor.edit("keep me".into());
     let Intent::Send(first) = editor
-        .send(&old, || DraftIds {
+        .send(&old, None, || DraftIds {
             session_id: "ses_a".into(),
             message_id: "msg_a".into(),
         })
@@ -231,7 +231,9 @@ fn connection_replacement_does_not_replay_or_clear_the_previous_draft() {
     assert_eq!(editor.text(), "keep me");
     assert!(
         editor
-            .send(&replacement, || panic!("stale draft cannot issue IDs"))
+            .send(&replacement, None, || panic!(
+                "stale draft cannot issue IDs"
+            ))
             .is_none()
     );
 }
@@ -502,11 +504,11 @@ fn new_chat_captures_staged_controls_at_their_directory_and_revision() {
         session_id: "ses_example".into(),
         message_id: "msg_example".into(),
     };
-    assert!(editor.send(&connected(7), ids).is_none());
+    assert!(editor.send(&connected(7), None, ids).is_none());
     editor.directory = Some("/another".into());
-    assert!(editor.send(&connected(6), ids).is_none());
+    assert!(editor.send(&connected(6), None, ids).is_none());
     editor.directory = None;
-    let Some(Intent::Send(draft)) = editor.send(&connected(6), ids) else {
+    let Some(Intent::Send(draft)) = editor.send(&connected(6), None, ids) else {
         panic!("expected new chat");
     };
     assert_eq!(
@@ -733,13 +735,13 @@ fn composer_session_built_ins_await_their_operations_and_never_send_as_prompts()
         for name in std::iter::once(command.name).chain(command.aliases.iter().copied()) {
             for text in [format!("/{name}"), format!("/{name} argument")] {
                 editor.edit(text.clone());
-                assert_eq!(editor.send(&state, ids), None, "{text}");
+                assert_eq!(editor.send(&state, None, ids), None, "{text}");
                 assert_eq!(editor.action(&state), ComposerAction::Send, "{text}");
             }
         }
     }
     editor.edit("/review this".into());
-    assert!(editor.send(&state, ids).is_some());
+    assert!(editor.send(&state, None, ids).is_some());
 }
 
 #[test]
@@ -767,7 +769,7 @@ fn mention_picks_follow_the_draft_text_into_the_send_intent() {
         session_id: "ses_a".into(),
         message_id: "msg_a".into(),
     };
-    let Some(Intent::Send(draft)) = editor.send(&state, ids) else {
+    let Some(Intent::Send(draft)) = editor.send(&state, None, ids) else {
         panic!("expected send")
     };
     assert_eq!(draft.text, "Ask @revie about @src/main.rs ");
@@ -777,7 +779,7 @@ fn mention_picks_follow_the_draft_text_into_the_send_intent() {
     editor.pick(agent);
     editor.clear();
     editor.edit("@review".into());
-    let Some(Intent::Send(draft)) = editor.send(&state, ids) else {
+    let Some(Intent::Send(draft)) = editor.send(&state, None, ids) else {
         panic!("expected send")
     };
     assert!(draft.picks.is_empty());
@@ -819,7 +821,7 @@ fn restoring_a_stashed_draft_keeps_its_mention_picks() {
         session_id: "ses_a".into(),
         message_id: "msg_a".into(),
     };
-    let Some(Intent::Send(draft)) = editor.send(&state, ids) else {
+    let Some(Intent::Send(draft)) = editor.send(&state, None, ids) else {
         panic!("expected send")
     };
     assert_eq!(draft.text, "Ask @review about @src/main.rs");

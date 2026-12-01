@@ -1,4 +1,6 @@
-use std::{io, path::Path, process::Command};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::{io, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct File {
@@ -55,6 +57,10 @@ fn read_file(input: &str) -> Option<File> {
         }
         unescaped.into()
     };
+    read_path(&path)
+}
+
+fn read_path(path: &Path) -> Option<File> {
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -67,16 +73,31 @@ fn read_file(input: &str) -> Option<File> {
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         _ => return None,
     };
-    let info = std::fs::metadata(&path).ok()?;
+    let info = std::fs::metadata(path).ok()?;
     if !info.is_file() || info.len() > 20 * 1024 * 1024 {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
     Some(File {
-        name: Path::new(&path).file_name()?.to_string_lossy().into_owned(),
+        name: path.file_name()?.to_string_lossy().into_owned(),
         mime,
         bytes,
     })
+}
+
+#[cfg(unix)]
+fn files_from_paths(paths: &[std::path::PathBuf]) -> Option<Content> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let files: Option<Vec<_>> = paths
+        .iter()
+        .map(|path| {
+            read_path(path).or_else(|| {
+                let bytes = path.as_os_str().as_bytes().strip_suffix(b"\r")?;
+                read_path(Path::new(&std::ffi::OsString::from_vec(bytes.to_vec())))
+            })
+        })
+        .collect();
+    files.filter(|files| !files.is_empty()).map(Content::Files)
 }
 
 pub(crate) fn read_with(reader: impl FnOnce() -> io::Result<Content>) -> io::Result<Content> {
@@ -92,42 +113,32 @@ pub(crate) fn write_with(
     platform(text)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
+thread_local! {
+    static COPY_CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn write_platform(text: &str) -> io::Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    use std::io::Write;
-    #[cfg(not(target_os = "macos"))]
-    use std::process::Stdio;
-    #[cfg(not(target_os = "macos"))]
-    fn run(program: &str, args: &[&str], text: &str) -> io::Result<()> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("Clipboard input unavailable"))?
-            .write_all(text.as_bytes())?;
-        if child.wait()?.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("Clipboard helper failed"))
+    COPY_CLIPBOARD.with(|slot| {
+        let mut slot = slot.try_borrow_mut().map_err(io::Error::other)?;
+        if slot.is_none() {
+            *slot = Some(arboard::Clipboard::new().map_err(io::Error::other)?);
         }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        write_macos(text, None)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        run("wl-copy", &[], text).or_else(|_| run("xclip", &["-selection", "clipboard"], text))
-    }
+        slot.as_mut()
+            .ok_or_else(|| io::Error::other("Clipboard unavailable"))?
+            .set_text(text)
+            .map_err(io::Error::other)
+    })
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn write_platform(text: &str) -> io::Result<()> {
+    let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
+    clipboard.set_text(text).map_err(io::Error::other)
+}
+
+#[cfg(all(target_os = "macos", test))]
 pub(crate) fn write_macos(text: &str, name: Option<&str>) -> io::Result<()> {
     use std::{io::Write, process::Stdio};
     let script = r#"
@@ -253,47 +264,92 @@ fn wire_string(value: &str) -> ycoding_client::Domain {
     ycoding_client::Domain::Text(value.encode_utf16().collect())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn read() -> io::Result<Content> {
-    fn get(kind: &str) -> Option<Vec<u8>> {
-        let output = Command::new("wl-paste")
-            .args(["-t", kind])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .or_else(|| {
-                Command::new("xclip")
-                    .args(["-selection", "clipboard", "-t", kind, "-o"])
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-            })?;
-        (!output.stdout.is_empty()).then_some(output.stdout)
-    }
-    if let Some(bytes) = get("text/uri-list") {
-        let content = from_text(String::from_utf8_lossy(&bytes).into_owned());
-        if matches!(content, Content::Files(_)) {
-            return Ok(content);
+    let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
+    match clipboard.get().file_list() {
+        Ok(paths) => {
+            if let Some(files) = files_from_paths(&paths) {
+                return Ok(files);
+            }
         }
+        Err(arboard::Error::ContentNotAvailable) => {}
+        Err(error) => return Err(io::Error::other(error)),
     }
-    if let Some(bytes) = get("image/png") {
-        return Ok(Content::Files(vec![File {
-            name: "clipboard.png".into(),
-            mime: "image/png",
-            bytes,
-        }]));
+    match clipboard.get_image() {
+        Ok(image) => return image_file(image),
+        Err(arboard::Error::ContentNotAvailable) =>
+        {
+            #[cfg(target_os = "macos")]
+            if let Some(image) = png_clipboard()? {
+                return Ok(image);
+            }
+        }
+        Err(error) => return Err(io::Error::other(error)),
     }
-    Ok(get("text/plain").map_or(Content::Empty, |bytes| {
-        from_text(String::from_utf8_lossy(&bytes).into_owned())
-    }))
+    match clipboard.get_text() {
+        Ok(text) => Ok(from_text(text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(Content::Empty),
+        Err(error) => Err(io::Error::other(error)),
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn read() -> io::Result<Content> {
-    read_macos(None)
+fn png_clipboard() -> io::Result<Option<Content>> {
+    let script = r#"ObjC.import('AppKit'); function run() { const data = $.NSPasteboard.generalPasteboard.dataForType($.NSPasteboardTypePNG); return data.isNil() ? '' : ObjC.unwrap(data.base64EncodedStringWithOptions(0)); }"#;
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("Clipboard image read failed"));
+    }
+    let encoded = std::str::from_utf8(&output.stdout)
+        .map_err(io::Error::other)?
+        .trim();
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    let bytes = decode_base64(encoded)?;
+    Ok(Some(Content::Files(vec![File {
+        name: "clipboard.png".into(),
+        mime: "image/png",
+        bytes,
+    }])))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+fn image_file(image: arboard::ImageData<'_>) -> io::Result<Content> {
+    let width = u32::try_from(image.width).map_err(io::Error::other)?;
+    let height = u32::try_from(image.height).map_err(io::Error::other)?;
+    let expected = image
+        .width
+        .checked_mul(image.height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| io::Error::other("Invalid clipboard image dimensions"))?;
+    if width == 0 || height == 0 || expected != image.bytes.len() {
+        return Err(io::Error::other("Invalid clipboard image dimensions"));
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(io::Error::other)?;
+        writer
+            .write_image_data(&image.bytes)
+            .map_err(io::Error::other)?;
+    }
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err(io::Error::other("Clipboard image too large"));
+    }
+    Ok(Content::Files(vec![File {
+        name: "clipboard.png".into(),
+        mime: "image/png",
+        bytes,
+    }]))
+}
+
+#[cfg(all(target_os = "macos", test))]
 pub(crate) fn read_macos(name: Option<&str>) -> io::Result<Content> {
     let script = r#"
 ObjC.import('AppKit');
@@ -334,7 +390,7 @@ if (!files.isNil() && files.count > 0) {
     parse_macos(&output.stdout)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
     let value: serde_json::Value = serde_json::from_slice(output).map_err(io::Error::other)?;
     if let Some(encoded) = value["image"].as_str() {
@@ -347,13 +403,6 @@ pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
     }
     Ok(from_text(
         value["text"].as_str().unwrap_or_default().to_owned(),
-    ))
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn read() -> io::Result<Content> {
-    Err(io::Error::other(
-        "Clipboard is unavailable on this platform",
     ))
 }
 
@@ -391,6 +440,76 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
     use ycoding_client::Domain;
+
+    #[test]
+    fn rgba_image_becomes_png_attachment_and_invalid_dimensions_fail() {
+        let image = arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: std::borrow::Cow::Borrowed(&[255, 0, 0, 255, 0, 128, 255, 128]),
+        };
+        let Content::Files(files) = image_file(image).unwrap() else {
+            panic!("image attachment")
+        };
+        assert_eq!(files[0].mime, "image/png");
+        let decoder = png::Decoder::new(files[0].bytes.as_slice());
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (2, 1));
+        assert_eq!(
+            &pixels[..info.buffer_size()],
+            &[255, 0, 0, 255, 0, 128, 255, 128]
+        );
+        let invalid = arboard::ImageData {
+            width: 2,
+            height: 2,
+            bytes: std::borrow::Cow::Borrowed(&[1, 2, 3, 4]),
+        };
+        assert!(image_file(invalid).is_err());
+    }
+
+    #[test]
+    fn multiple_file_urls_become_ordered_attachments_and_text_is_preserved() {
+        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".local/share/ycoding/tasks")
+            .join(format!(
+                "clipboard-files-{}",
+                crate::launch::random_hex().unwrap()
+            ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("one file.pdf");
+        let second = directory.join("two file.png");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let input = [
+            url::Url::from_file_path(&first).unwrap().to_string(),
+            url::Url::from_file_path(&second).unwrap().to_string(),
+        ]
+        .join("\r\n");
+        let content = from_text(input);
+        let mut crlf_path = second.as_os_str().to_owned();
+        crlf_path.push("\r");
+        let native = files_from_paths(&[first.clone(), crlf_path.into()]).unwrap();
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        let Content::Files(files) = content else {
+            panic!("file attachments")
+        };
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.bytes.as_slice())
+                .collect::<Vec<_>>(),
+            [b"first".as_slice(), b"second".as_slice()]
+        );
+        assert_eq!(native, Content::Files(files));
+        assert_eq!(
+            from_text("héllo\r\n世界".into()),
+            Content::Text("héllo\n世界".into())
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

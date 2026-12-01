@@ -292,7 +292,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         app.press(Key::Char('?'), (130, 40));
         assert!(matches!(app.modal, crate::session::Modal::None));
-        assert_eq!(app.draft.text, "?");
+        assert_eq!(app.draft.text(), "?");
     }
 
     #[test]

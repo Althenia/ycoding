@@ -1,26 +1,55 @@
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
 
-pub(crate) fn zed_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("YCODING_ZED_DB")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-    {
-        return Some(path);
+pub fn zed_selection(directory: &Path) -> Result<Option<Value>, String> {
+    let explicit = std::env::var_os("YCODING_ZED_DB").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidates = explicit
+        .into_iter()
+        .chain(home.into_iter().flat_map(|home| {
+            [
+                home.join("Library/Application Support/Zed/db/0-stable/db.sqlite"),
+                home.join(".local/share/zed/db/0-stable/db.sqlite"),
+            ]
+        }));
+    for path in candidates.filter(|path| path.is_file()) {
+        if let Ok(result) = zed(&path, directory) {
+            return Ok(result);
+        }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    [
-        std::env::var_os("YCODING_ZED_DB").map(PathBuf::from),
-        Some(home.join("Library/Application Support/Zed/db/0-stable/db.sqlite")),
-        Some(home.join(".local/share/zed/db/0-stable/db.sqlite")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|path| path.is_file())
+    Err("Zed selection is unavailable".into())
 }
 
-pub(crate) fn context(selection: &Value) -> Option<String> {
+pub(crate) fn workspace_score(parent: &str, directory: &Path) -> usize {
+    let normalize = |path: &Path| -> Option<PathBuf> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut root = PathBuf::from("/");
+        for part in path.components() {
+            match part {
+                Component::Normal(part) => root.push(part),
+                Component::ParentDir => {
+                    root.pop();
+                }
+                _ => {}
+            }
+        }
+        Some(root)
+    };
+    match (normalize(Path::new(parent)), normalize(directory)) {
+        (Some(parent), Some(directory)) if directory.starts_with(&parent) => {
+            parent.to_string_lossy().encode_utf16().count()
+        }
+        _ => 0,
+    }
+}
+
+pub fn context(selection: &Value) -> Option<String> {
     let path = selection["filePath"].as_str()?;
     let ranges = selection["ranges"].as_array()?;
     let selected = ranges
@@ -60,7 +89,7 @@ pub(crate) fn context(selection: &Value) -> Option<String> {
     ))
 }
 
-pub(crate) fn zed(path: &Path, cwd: &Path) -> Result<Option<Value>, String> {
+fn zed(path: &Path, cwd: &Path) -> Result<Option<Value>, String> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| e.to_string())?;
     query(&db, cwd)
@@ -85,12 +114,12 @@ fn query(db: &Connection, cwd: &Path) -> Result<Option<Value>, String> {
     for row in rows {
         let row = row.map_err(|e| e.to_string())?;
         let paths = row.3.as_deref().unwrap_or("");
-        let parsed = serde_json::from_str::<Vec<String>>(paths)
-            .unwrap_or_else(|_| paths.lines().map(str::to_owned).collect());
+        let parsed = serde_json::from_str::<Vec<Value>>(paths)
+            .unwrap_or_else(|_| paths.lines().map(|p| json!(p)).collect());
         let score = parsed
             .iter()
-            .filter(|path| cwd.starts_with(Path::new(path)))
-            .map(String::len)
+            .filter_map(Value::as_str)
+            .map(|path| workspace_score(path, cwd))
             .max()
             .unwrap_or_default();
         if score > 0 && selected.as_ref().is_none_or(|(old, _)| score > *old) {
@@ -106,27 +135,57 @@ fn query(db: &Connection, cwd: &Path) -> Result<Option<Value>, String> {
     let Some((id, path)) = id.zip(path) else {
         return Ok(None);
     };
+    const BUFFER_LIMIT: u64 = 8 * 1024 * 1024;
     let text = match contents {
         Some(text) => text,
-        None => std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
+        None => {
+            if !Path::new(&path).is_absolute() {
+                return Err("Invalid Zed buffer path".into());
+            }
+            let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+                return Err("Invalid Zed buffer path".into());
+            }
+            let mut text = String::new();
+            file.take(BUFFER_LIMIT + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            text
+        }
     };
+    if text.len() as u64 > BUFFER_LIMIT || !Path::new(&path).is_absolute() {
+        return Err("Zed buffer is unavailable".into());
+    }
     let mut statement = db
-        .prepare("select start, end from editor_selections where editor_id=?1 and workspace_id=?2")
+        .prepare("select start, end from editor_selections where editor_id=?1 and workspace_id=?2 limit 1025")
         .map_err(|e| e.to_string())?;
     let mut ranges = statement
         .query_map([id, workspace], |row| {
             Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
         })
         .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter_map(|(a, b)| a.zip(b))
-        .map(|(a, b)| (a.min(b).max(0) as usize, a.max(b).max(0) as usize))
-        .collect::<Vec<_>>();
+        .map(|range| {
+            let (a, b) = range.map_err(|e| e.to_string())?;
+            let a = a
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Invalid Zed selection")?;
+            let b = b
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Invalid Zed selection")?;
+            Ok::<_, String>((a.min(b), a.max(b)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     ranges.sort();
-    if ranges.is_empty() {
+    if ranges.is_empty() || ranges.len() > 1024 {
         return Err("Zed selection is unavailable".into());
+    }
+    if ranges
+        .iter()
+        .map(|&(a, b)| boundary(&text, b) - boundary(&text, a))
+        .sum::<usize>()
+        > 1024 * 1024
+    {
+        return Err("Zed selection is too large".into());
     }
     let ranges=ranges.into_iter().map(|(start,end)|{
         let start=boundary(&text,start);let end=boundary(&text,end);

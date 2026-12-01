@@ -502,7 +502,8 @@ fn advance(
         } => match key {
             Key::Escape => (None, Next::None),
             Key::Enter => {
-                let text = input.text.trim();
+                let input_text = input.text();
+                let text = input_text.trim();
                 let label = if text.is_empty() {
                     fallback(&integration)
                 } else {
@@ -553,7 +554,7 @@ fn advance(
             error,
         } => match key {
             Key::Escape => (None, Next::None),
-            Key::Enter if input.text.is_empty() => (
+            Key::Enter if input.text().is_empty() => (
                 Some(Stage::Key {
                     integration,
                     method,
@@ -568,7 +569,7 @@ fn advance(
                 let request = Request::Key {
                     integration: wire::field(&integration, "id").unwrap_or_default().into(),
                     name: name(&integration),
-                    key: input.text.clone(),
+                    key: input.text().clone(),
                     label: label.clone(),
                     credential: credential
                         .as_ref()

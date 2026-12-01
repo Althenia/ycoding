@@ -103,7 +103,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
     };
     let ordered = ordered(skills);
     let options = options(&ordered, &state.scopes);
-    let view = View::new(&options, &state.select.filter.text, &[]);
+    let view = View::new(&options, &state.select.filter.text(), &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     match state.select.key(key, &view, viewport) {
         dialog::Outcome::Close => app.skills.dialog = None,
@@ -291,7 +291,7 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
     };
     let ordered = ordered(skills);
     let options = options(&ordered, &state.scopes);
-    let view = View::new(&options, &state.select.filter.text, &[]);
+    let view = View::new(&options, &state.select.filter.text(), &[]);
     let mut panel = dialog::select_panel(
         "Session skills",
         &state.select,

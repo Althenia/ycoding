@@ -107,6 +107,9 @@ pub struct State {
     pub system_busy: bool,
     pub project_busy: bool,
     pub attachment: Option<AttachmentExport>,
+    pub session_tool: Option<crate::session_tools::Progress>,
+    pub inspector: Option<(u64, crate::inspector::Content)>,
+    pub interaction: Option<crate::interaction::View>,
     pub attention_events: Vec<serde_json::Value>,
 }
 
@@ -349,11 +352,33 @@ pub struct SessionRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
     pub session: Option<SessionRow>,
+    pub tool_session: Option<crate::session_tools::Session>,
     pub revert: Read<AtRevision<Option<String>>>,
     pub transcript: Read<AtRevision<Vec<Message>>>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
+    pub pending_inputs: Read<AtRevision<Vec<PendingInput>>>,
+    pub pending_input_busy: bool,
     pub files: Read<AtRevision<Vec<DisplayRow>>>,
     pub directories: Read<AtRevision<Vec<Directory>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingInput {
+    pub id: String,
+    pub text: String,
+    pub delivery: PendingDelivery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingDelivery {
+    Queue,
+    Steer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingInputAction {
+    Remove,
+    Steer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -630,6 +655,8 @@ pub struct Draft {
     pub target: DraftTarget,
     pub text: String,
     pub picks: Vec<crate::slash::MentionPick>,
+    pub restored: Option<std::sync::Arc<crate::session_tools::UndoDraft>>,
+    pub revert: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -649,6 +676,11 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    Interaction(crate::interaction::Owner, crate::interaction::Command),
+    SessionTool(crate::session_tools::Request),
+    CloseSessionTool(u64),
+    Inspect(crate::inspector::Request),
+    TerminalCommand(u64, u64, crate::inspector::Command),
     ExportAttachment {
         revision: u64,
         session_id: String,
@@ -676,6 +708,12 @@ pub enum Intent {
     Stop {
         revision: u64,
         session_id: String,
+    },
+    ChangePendingInput {
+        revision: u64,
+        session_id: String,
+        message_id: String,
+        action: PendingInputAction,
     },
     Pin {
         revision: u64,

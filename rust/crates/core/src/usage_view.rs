@@ -5,7 +5,10 @@ use crate::session::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use ycoding_schema::{
@@ -35,6 +38,7 @@ pub struct Service {
     epoch: Arc<Mutex<u64>>,
     prices: Arc<Mutex<PriceCache>>,
     price_epochs: Arc<Mutex<BTreeMap<analytics::UsagePriceKey, u64>>>,
+    canonical_capacity_blocked: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -54,6 +58,7 @@ impl Service {
             epoch: Arc::new(Mutex::new(0)),
             prices: Arc::default(),
             price_epochs: Arc::default(),
+            canonical_capacity_blocked: Arc::default(),
         }
     }
 
@@ -147,9 +152,28 @@ impl Service {
             Err(Error::Domain {
                 kind: "Usage.PreparedUnavailable",
                 ..
-            }) => Ok(None),
+            }) => {
+                if self.canonical_capacity_blocked.load(Ordering::Acquire)
+                    && self
+                        .sessions
+                        .client
+                        .analytics()
+                        .map_err(usage_read::analytics_error)?
+                        .prepared_revision()
+                        .map_err(usage_read::analytics_error)?
+                        .is_none()
+                {
+                    return Err(Error::StorageBudgetExceeded);
+                }
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
+    }
+
+    pub fn canonical_capacity_blocked(&self, blocked: bool) {
+        self.canonical_capacity_blocked
+            .store(blocked, Ordering::Release);
     }
 
     pub fn publish(&self) -> Result<bool, Error> {
@@ -205,7 +229,7 @@ impl Service {
             .map_err(usage_read::analytics_error)?;
         let published = match handle.usage_data() {
             Ok(value) => value,
-            Err(analytics::Error::Preparation) => None,
+            Err(analytics::Error::Preparation | analytics::Error::StorageBudgetExceeded) => None,
             Err(error) => return Err(usage_read::analytics_error(error)),
         };
         if published.is_some() {

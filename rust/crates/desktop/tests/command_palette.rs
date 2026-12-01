@@ -22,7 +22,7 @@ mod ui;
 #[path = "../src/view.rs"]
 #[allow(dead_code)]
 mod view;
-use ycoding_desktop::preferences;
+use ycoding_desktop::{inspector, interaction, preferences, session_tools};
 
 use palette::{
     Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,
@@ -296,6 +296,19 @@ fn interaction_actions_follow_the_interaction_state() {
     assert_eq!(chrome[0].label, "Request Chrome control");
     assert_eq!(chrome[1].label, "Request macOS control");
     assert_eq!(chrome[0].group, Group::Session);
+}
+
+#[test]
+fn palette_interaction_actions_dispatch_for_the_current_session() {
+    let scope = commands::Scope::default();
+    for run in [Run::RefreshInteraction, Run::RequestChrome, Run::RequestMacos] {
+        assert!(palette::effect(&run, &scope).is_none());
+    }
+    let session = row("ses_a", "Example");
+    let scope = commands::Scope { revision: Some(7), session: Some(&session), ..Default::default() };
+    for run in [Run::RefreshInteraction, Run::RequestChrome, Run::RequestMacos] {
+        assert!(palette::effect(&run, &scope).is_some(), "{run:?} does not dispatch");
+    }
 }
 
 #[test]
@@ -678,6 +691,41 @@ fn palette_offers_commands_that_require_typed_arguments() {
         assert_eq!(
             palette::effect(&action.run, &scope),
             Some(palette::Effect::ComposeCommand(expected))
+        );
+    }
+}
+
+#[test]
+fn palette_routes_session_tools_and_only_offers_parent_messaging_in_a_side_chat() {
+    use palette::{Effect, SessionTool::*};
+
+    let rows = [row("ses_a", "Alpha")];
+    let mut owner = session_owner("ses_a");
+    let scope = commands::Scope {
+        revision: Some(4),
+        session: Some(&rows[0]),
+    };
+    let list = palette::native_actions(actions(&context(&rows, Some(&owner))), &scope);
+    assert!(!list.iter().any(|action| action.id == "command-btw-send"));
+    owner.can_send_to_parent = true;
+    let list = palette::native_actions(actions(&context(&rows, Some(&owner))), &scope);
+    for (name, tool) in [
+        ("btw", SideChat(String::new())),
+        ("btw-send", MessageParent(String::new())),
+        ("editor", EditDraft),
+        ("prompt", Generation(String::new())),
+        ("suggest", Prediction(String::new())),
+        ("session-actions", Assist),
+        ("terminals", Terminals),
+        ("undo", Undo),
+    ] {
+        let action = list
+            .iter()
+            .find(|action| action.id == format!("command-{name}"))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(
+            palette::effect(&action.run, &scope),
+            Some(Effect::SessionTool(tool))
         );
     }
 }

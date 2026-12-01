@@ -27,8 +27,14 @@ const PATHS_BYTES: u64 = 65_536;
 const MANAGED_POLL: Duration = Duration::from_millis(100);
 pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Cancellation(watch::Sender<bool>);
+
+impl PartialEq for Cancellation {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
 
 impl Default for Cancellation {
     fn default() -> Self {
@@ -118,6 +124,10 @@ pub struct AttachmentAsset {
 }
 
 pub trait Client: Send + Sync {
+    fn origin(&self) -> Option<&Url> {
+        None
+    }
+
     fn read_attachment<'a>(
         &'a self,
         session: &'a str,
@@ -499,6 +509,10 @@ impl NativeClient {
 }
 
 impl Client for NativeClient {
+    fn origin(&self) -> Option<&Url> {
+        Some(self.client.origin())
+    }
+
     fn read_attachment<'a>(
         &'a self,
         session: &'a str,

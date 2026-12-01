@@ -98,7 +98,6 @@ struct LayoutContext {
     agents: Vec<Value>,
     shells: Vec<String>,
     expanded: BTreeSet<Hit>,
-    active: Option<crate::find::Match>,
     theme: String,
     thinking: bool,
     grouping: bool,
@@ -112,6 +111,8 @@ struct CachedMessage {
     closing: bool,
     time: Option<u64>,
     receipt: Option<(String, Color)>,
+    active_part: Option<String>,
+    markdown: crate::message::MarkdownCache,
     lines: Arc<[Line]>,
 }
 
@@ -162,11 +163,11 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 .and_then(|message| field(message, "id"))
         })
         .flatten();
-    let now = app.transcript.clock.unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64)
-    });
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(|| app.presentation_time());
+    let active = crate::find::active(app);
     let context = LayoutContext {
         width,
         root,
@@ -176,7 +177,6 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         agents: app.agents.clone(),
         shells: app.shells.iter().map(|shell| shell.id.clone()).collect(),
         expanded: app.expanded_changes.clone(),
-        active: crate::find::active(app),
         theme: crate::history::theme(app).into(),
         thinking: app.settings.thinking_hidden(),
         grouping: app.settings.grouping(),
@@ -231,6 +231,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             continue;
         };
         let closing = closing == Some(id);
+        let selected = active.as_ref().filter(|found| found.message == id);
         let time = crate::message::clock_dependent(
             message,
             app.transcript.still || !app.settings.animations(),
@@ -247,11 +248,26 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 && entry.closing == closing
                 && entry.time == time
                 && entry.receipt == receipt
+                && entry.active_part.as_deref() == selected.map(|found| found.part.as_str())
         });
         let lines = if let Some(entry) = cached {
             Arc::clone(&entry.lines)
         } else {
-            let lines: Arc<[Line]> = message_lines(app, message, root, closing, now, width).into();
+            let mut markdown = cache
+                .messages
+                .remove(id)
+                .map(|entry| entry.markdown)
+                .unwrap_or_default();
+            let lines: Arc<[Line]> = message_lines(
+                app,
+                message,
+                (root, closing),
+                now,
+                width,
+                selected,
+                &mut markdown,
+            )
+            .into();
             cache.messages.insert(
                 id.into(),
                 CachedMessage {
@@ -259,6 +275,8 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                     closing,
                     time,
                     receipt,
+                    active_part: selected.map(|found| found.part.clone()),
+                    markdown,
                     lines: Arc::clone(&lines),
                 },
             );
@@ -372,12 +390,22 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
 fn message_lines(
     app: &App,
     message: &Value,
-    root: bool,
-    closing: bool,
+    (root, closing): (bool, bool),
     now: u64,
     width: usize,
+    active_find: Option<&crate::find::Match>,
+    markdown_cache: &mut crate::message::MarkdownCache,
 ) -> Vec<Line> {
     let width = width + 2;
+    let mut context = crate::message::Assistant {
+        app,
+        root,
+        closing,
+        now,
+        still: app.transcript.still || !app.settings.animations(),
+        active_find,
+        markdown_cache,
+    };
     match field(message, "type") {
         Some("recall") => {
             let hit = Hit::Toggle {
@@ -402,28 +430,8 @@ fn message_lines(
             root,
             width,
         ),
-        Some("assistant") => crate::message::assistant(
-            &crate::message::Assistant {
-                app,
-                root,
-                closing,
-                now,
-                still: app.transcript.still || !app.settings.animations(),
-            },
-            message,
-            width,
-        ),
-        _ => crate::message::other(
-            &crate::message::Assistant {
-                app,
-                root,
-                closing,
-                now,
-                still: app.transcript.still || !app.settings.animations(),
-            },
-            message,
-            width,
-        ),
+        Some("assistant") => crate::message::assistant(&mut context, message, width),
+        _ => crate::message::other(&context, message, width),
     }
 }
 
@@ -841,7 +849,7 @@ pub(crate) fn landing_frame(
     lines.push(Line::new("─".repeat(width), Ink::Mint));
     lines.push(Line::new("", Ink::Normal));
     for text in draft {
-        let (value, ink) = if app.draft.text.is_empty() {
+        let (value, ink) = if app.draft.text().is_empty() {
             ("Message YCoding…", Ink::Subdued)
         } else {
             (text.as_str(), Ink::Normal)
@@ -958,7 +966,7 @@ pub(crate) fn commands_panel(
     size: (usize, usize),
 ) -> crate::dialog::Panel {
     let (options, promoted, _) = crate::palette::options(app, size.0);
-    let view = crate::dialog::View::new(&options, &select.filter.text, &promoted);
+    let view = crate::dialog::View::new(&options, &select.filter.text(), &promoted);
     crate::dialog::select_panel(
         "Commands",
         select,
@@ -975,7 +983,7 @@ pub(crate) fn agents_panel(
     size: (usize, usize),
 ) -> crate::dialog::Panel {
     let options = app.agent_options();
-    let view = crate::dialog::View::new(&options, &select.filter.text, &[]);
+    let view = crate::dialog::View::new(&options, &select.filter.text(), &[]);
     crate::dialog::select_panel(
         "Select agent",
         select,
@@ -987,7 +995,7 @@ pub(crate) fn agents_panel(
 }
 
 fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
-    let now = crate::session::epoch_millis();
+    let now = app.presentation_time();
     match modal {
         Modal::Board(board) => return board.render(size),
         Modal::Projects(state) => {
@@ -1035,9 +1043,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         return landing_frame(app, (size.0, height), &entries);
     }
     if matches!(modal, Modal::None) && height >= 14 {
-        let tick = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| (elapsed.as_millis() / 160) as usize);
+        let tick = (now / 160) as usize;
         let home = std::env::var("HOME").ok();
         return session_frame(
             app,
@@ -1089,12 +1095,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     }
     let body = height.saturating_sub(lines.len() + 1);
     match modal {
-        Modal::Usage(usage) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
-            return usage.frame(size, now);
-        }
+        Modal::Usage(usage) => return usage.frame(size, now as f64),
         Modal::Context(scroll) => {
             let diagnostics = app.diagnostics.as_ref().unwrap_or(&Value::Null);
             let info = &app.transcript.info;
@@ -1313,7 +1314,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 let first = lines.len();
                 for (index, text) in draft.into_iter().enumerate() {
                     lines.push(Line::new(
-                        if index == 0 && app.id.is_none() && app.draft.text.is_empty() {
+                        if index == 0 && app.id.is_none() && app.draft.text().is_empty() {
                             "> Message YCoding…".into()
                         } else {
                             format!("{}{text}", if index == 0 { "> " } else { "  " })
@@ -1352,7 +1353,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             let rows = crate::model::options(
                 &app.models,
                 stage,
-                &filter.text,
+                &filter.text(),
                 app.actions.models.as_ref(),
                 &app.providers,
             )
@@ -1366,7 +1367,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             };
             picker(
                 &mut lines,
-                &format!("{title}  {}", filter.text),
+                &format!("{title}  {}", filter.text()),
                 &rows,
                 *selected,
                 body,
@@ -1431,10 +1432,6 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         Modal::ShellOutput {
             shell, text, back, ..
         } => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
             return shell_frame(shell, text, &app.shell_notice, *back, size, now);
         }
         Modal::Changes { selected, detail } => {
@@ -1975,7 +1972,7 @@ impl SessionGeometry {
         let text_width = main.saturating_sub(6).max(1);
         let (draft, caret) = app.draft.view(text_width, DRAFT_ROWS);
         let footer_start = height.saturating_sub(FOOTER_ROWS);
-        let mut picker = crate::composer::panel(app, main, height, crate::session::epoch_millis());
+        let mut picker = crate::composer::panel(app, main, height, app.presentation_time());
         let find = crate::find::bar(app, main);
         picker.extend(find.iter().flat_map(|(lines, _)| lines.iter().cloned()));
         let bottom_pad = (height / 16).clamp(1, 4) - 1;
@@ -2014,10 +2011,7 @@ pub(crate) fn composer_hit(
     row: usize,
     col: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    if !matches!(app.modal, Modal::None)
-        || app.slash.is_some()
-        || crate::find::rows(app, size.0) > 0
-    {
+    if !matches!(app.modal, Modal::None) || app.slash.is_some() || crate::find::engaged(app) {
         return None;
     }
     let (width, height) = size;
@@ -2059,7 +2053,8 @@ pub(crate) fn overlay_slash(
     entries: &[crate::slash::Entry],
     selected: usize,
 ) {
-    let search = crate::slash::search(&app.draft.text, app.draft.cursor());
+    let draft = app.draft.text();
+    let search = crate::slash::search(&draft, app.draft.cursor());
     let shown = crate::slash::matches(entries, search);
     let popup = crate::slash::popup(entries, &shown, selected, search, main, rule);
     for (offset, line) in popup.lines.into_iter().enumerate() {
@@ -2067,6 +2062,39 @@ pub(crate) fn overlay_slash(
             *base = crate::slash::splice(base, width, line, main);
         }
     }
+}
+
+fn btw_back_label(app: &App, width: usize) -> Option<String> {
+    if !crate::drafting::side_chat(app) {
+        return None;
+    }
+    let label = if width < 40 {
+        "↑"
+    } else if width < 60 {
+        "main"
+    } else {
+        "Back to main"
+    };
+    let hint = if width >= 120 {
+        app.keymap.led("⌃x ↑")
+    } else {
+        String::new()
+    };
+    let text = if hint.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{hint} {label}")
+    };
+    Some(terminal::trim_cells(&text, width.saturating_sub(3)))
+}
+
+pub(crate) fn btw_back_hit(app: &App, size: (usize, usize), row: usize, col: usize) -> bool {
+    let Some(label) = btw_back_label(app, size.0) else {
+        return false;
+    };
+    size.1 >= HEADER_ROWS + FOOTER_ROWS
+        && row == size.1 - 2
+        && (3..3 + terminal::cell_width(&label)).contains(&col)
 }
 
 pub(crate) fn session_frame(
@@ -2098,7 +2126,11 @@ pub(crate) fn session_frame(
         rule,
         footer_start,
     } = layout;
-    let footer = chrome::footer(
+    let back = btw_back_label(app, width);
+    let back_width = back
+        .as_ref()
+        .map_or(0, |label| terminal::cell_width(label) + 2);
+    let mut footer = chrome::footer(
         &chrome::FooterInput {
             branch: app.branch.as_deref(),
             subagents: app.subagents,
@@ -2106,8 +2138,26 @@ pub(crate) fn session_frame(
             autonomy: &app.autonomy,
             hints,
         },
-        width,
+        width.saturating_sub(back_width),
     );
+    if let Some(label) = back {
+        use crossterm::style::ContentStyle;
+        let muted = ContentStyle {
+            foreground_color: Some(chrome::TEXT),
+            background_color: Some(chrome::CHROME),
+            ..ContentStyle::default()
+        };
+        let action = ContentStyle {
+            foreground_color: Some(chrome::INFO),
+            background_color: Some(chrome::CHROME),
+            ..ContentStyle::default()
+        };
+        let mut spans = vec![(muted, "   ".into()), (action, label), (muted, "  ".into())];
+        spans.extend(footer[1].spans.iter().skip(1).cloned());
+        footer[1] = chrome::line(spans, width, chrome::CHROME);
+        footer[0] = chrome::line(vec![], width, chrome::CHROME);
+        footer[2] = chrome::line(vec![], width, chrome::CHROME);
+    }
     let all = transcript(app, content_width);
     let start = transcript_start(app, &all, chat);
     let total = all.len;
@@ -2163,7 +2213,7 @@ pub(crate) fn session_frame(
         || chrome::empty(main),
         |text| chrome::body(&text, chrome::WARNING, 3, main).action(Hit::RetryChanges),
     ));
-    if app.draft.text.is_empty() {
+    if app.draft.text().is_empty() {
         lines.push(chrome::body(
             "Message YCoding…",
             chrome::PLACEHOLDER,
@@ -2454,6 +2504,125 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn docked_rail_draws_aligned_through_recall_and_compaction_rows() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        let size = (144, 40);
+        let cols = crate::rail::columns(crate::rail::Placement::Docked, size.0);
+        let main = size.0 - cols;
+        app.system_light = false;
+        app.transcript.info = json!({"id":"ses_test","title":"Synthetic session"});
+        app.transcript.messages = vec![
+            json!({"id":"msg_user","type":"user","text":"Inspect the transcript","time":{"created":1,"consumed":1}}),
+            json!({"id":"msg_compaction","type":"compaction","jobID":"cmp_1","trigger":"manual","status":"completed","metrics":{"excludedMessages":12,"inputTokens":1200,"retainedTokens":300},"time":{"created":5,"completed":6}}),
+        ];
+        for (id, created, outcome, item) in [
+            ("first", 2, "injected", "parser".to_owned()),
+            ("restored", 4, "restored", "guide".to_owned()),
+            ("long", 8, "injected", "long-notice-".repeat(30)),
+        ] {
+            app.recall.event(&json!({"id":id,"type":"session.recall.recorded","created":created,"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":outcome,"items":[{"kind":"memory","id":item,"stage":if outcome == "restored" {"restored"} else {"injected"}}],"elapsedMs":2,"injectedTokens":9}}));
+        }
+        app.todos = (0..8)
+            .map(|i| json!({"content":format!("Task {i}"),"status":"pending"}))
+            .collect();
+        let frame = frame(&app, size);
+        for text in ["Recalled", "Restored", "long-notice", "compacted"] {
+            assert!(
+                frame.lines.iter().any(|line| line.text.contains(text)),
+                "missing {text}"
+            );
+        }
+        let rail = crate::rail::render(
+            &app,
+            cols,
+            crate::rail::width(size.0),
+            size.1 - HEADER_ROWS - FOOTER_ROWS,
+        );
+        let mut output = Vec::new();
+        {
+            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
+            let mut terminal = ratatui::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
+                        0,
+                        0,
+                        size.0 as u16,
+                        size.1 as u16,
+                    )),
+                },
+            )
+            .unwrap();
+            terminal
+                .draw(|target| terminal::render_screen(target, &frame, false))
+                .unwrap();
+        }
+        let mut screen = vt100::Parser::new(size.1 as u16, size.0 as u16, 0);
+        screen.process(&output);
+        for (row, _) in
+            frame.lines.iter().enumerate().filter(|(_, line)| {
+                line.text.contains("Recalled") || line.text.contains("Restored")
+            })
+        {
+            let left = screen.screen().cell(row as u16, (main - 1) as u16).unwrap();
+            let previous = screen.screen().cell(row as u16, (main - 2) as u16).unwrap();
+            assert_eq!(
+                left.bgcolor(),
+                previous.bgcolor(),
+                "transcript edge row {row}"
+            );
+        }
+        let right = Frame {
+            width: cols,
+            lines: rail.lines,
+            cursor: None,
+        };
+        output.clear();
+        {
+            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
+            let mut terminal = ratatui::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
+                        0,
+                        0,
+                        cols as u16,
+                        size.1 as u16,
+                    )),
+                },
+            )
+            .unwrap();
+            terminal
+                .draw(|target| terminal::render_screen(target, &right, false))
+                .unwrap();
+        }
+        let mut expected = vt100::Parser::new(size.1 as u16, cols as u16, 0);
+        expected.process(&output);
+        for row in 0..right.lines.len() {
+            for col in 0..cols {
+                let actual = screen
+                    .screen()
+                    .cell((HEADER_ROWS + row) as u16, (main + col) as u16)
+                    .unwrap();
+                let wanted = expected.screen().cell(row as u16, col as u16).unwrap();
+                assert_eq!(
+                    (actual.contents(), actual.bgcolor(), actual.fgcolor()),
+                    (wanted.contents(), wanted.bgcolor(), wanted.fgcolor()),
+                    "row {} col {col}",
+                    HEADER_ROWS + row
+                );
+            }
+        }
+    }
+
+    #[test]
     fn docked_rail_keeps_its_columns_on_short_transcript_and_capture_warning_rows() {
         let mut app = App::new(
             ycoding_client::Location {
@@ -2682,6 +2851,119 @@ mod tests {
     }
 
     #[test]
+    fn streaming_parts_reuse_markdown_across_message_rebuilds() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.clock = Some(10_000);
+        app.transcript.running = true;
+        app.transcript.messages = vec![json!({
+            "id": "stream", "type": "assistant",
+            "content": [
+                {"type":"text", "text":"**stable first**"},
+                {"type":"tool", "name":"read", "state":{"status":"running", "input":{"path":"a"}}},
+                {"type":"text", "text":"live second"}
+            ]
+        })];
+        let initial = frame(&app, (110, 40));
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            2
+        );
+
+        app.transcript.clock = Some(10_100);
+        let clock = frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 2);
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            2
+        );
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(clock, frame(&app, (110, 40)));
+
+        app.transcript.messages[0]["content"][2]["text"] = json!("live second updated");
+        let delta = frame(&app, (110, 40));
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            3
+        );
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(delta, frame(&app, (110, 40)));
+        assert_ne!(initial, delta);
+
+        let resized = frame(&app, (80, 25));
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            2
+        );
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(resized, frame(&app, (80, 25)));
+    }
+
+    #[test]
+    fn find_navigation_reuses_unaffected_transcript_and_keeps_highlights_visible() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.fresh = true;
+        app.transcript.running = true;
+        app.transcript.messages = (0..6)
+            .map(|index| {
+                json!({
+                    "id": format!("m{index}"), "type": "assistant",
+                    "content": [{"type":"text", "text": format!("needle {index}")}]
+                })
+            })
+            .collect();
+        crate::find::open(&mut app);
+        crate::find::key(&mut app, &terminal::Key::Paste("needle".into()));
+        let initial = frame(&app, (110, 40));
+        let built = app.transcript_layout.borrow().constructed;
+        assert_eq!(built, 6);
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "m0");
+        crate::find::key(&mut app, &terminal::Key::Down);
+        let next = frame(&app, (110, 40));
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "m1");
+        assert_eq!(app.transcript_layout.borrow().constructed, built + 2);
+        assert_eq!(
+            app.transcript_layout.borrow().messages["m0"]
+                .markdown
+                .rebuilds(),
+            1
+        );
+        assert_eq!(
+            app.transcript_layout.borrow().messages["m1"]
+                .markdown
+                .rebuilds(),
+            1
+        );
+        assert_ne!(initial, next);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(next, frame(&app, (110, 40)));
+        crate::find::key(&mut app, &terminal::Key::Up);
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "m0");
+        let previous = frame(&app, (110, 40));
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(previous, frame(&app, (110, 40)));
+    }
+
+    #[test]
     fn cached_transcript_matches_fresh_frames_across_rendering_changes() {
         let mut app = App::new(
             ycoding_client::Location {
@@ -2890,14 +3172,15 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_a".into()),
         );
-        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),true,false,0,20).is_empty());
+        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,false),0,20,None,&mut Default::default()).is_empty());
         let lines = message_lines(
             &app,
             &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"decision","state":{"status":"completed","content":"secret"}},{"type":"text","text":"Reply"}]}),
-            true,
-            false,
+            (true, false),
             0,
             70,
+            None,
+            &mut Default::default(),
         );
         let text = lines
             .iter()

@@ -586,10 +586,16 @@ impl PaletteState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionTool {
     Terminals,
     Assist,
+    SideChat(String),
+    MessageParent(String),
+    Prediction(String),
+    Generation(String),
+    EditDraft,
+    Undo,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -607,6 +613,7 @@ pub enum Effect {
     Stash,
     ComposeCommand(&'static str),
     SessionTool(SessionTool),
+    Interaction(Run),
     Processes,
     Panel(crate::management::Tab),
     Note(String),
@@ -616,7 +623,10 @@ pub enum Effect {
 
 impl Effect {
     pub fn clears_composer(&self) -> bool {
-        !matches!(self, Self::Note(_) | Self::ConfirmQuit)
+        !matches!(
+            self,
+            Self::Note(_) | Self::ConfirmQuit | Self::SessionTool(_) | Self::Interaction(_)
+        )
     }
 }
 
@@ -644,6 +654,8 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         }
         Run::ToggleAnimations => Some(Effect::ToggleAnimations),
         Run::ToggleRail => Some(Effect::ToggleRail),
+        Run::RefreshInteraction | Run::RequestChrome | Run::RequestMacos
+            if scope.revision.is_some() && scope.session.is_some() => Some(Effect::Interaction(run.clone())),
         _ => None,
     }
 }

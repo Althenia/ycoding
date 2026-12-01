@@ -276,6 +276,15 @@ function emit(object: ts.ObjectLiteralExpression, path: string[] = []): string {
   )
 }
 const surface = emit(result)
+const cliSurfacePath = `${import.meta.dir}/../src/v5/generated/cli-surface.json`
+const cliSurface = JSON.stringify(coverage, null, 2) + "\n"
+if (process.argv.includes("--check-cli-surface")) {
+  if (!(await Bun.file(cliSurfacePath).exists()) || (await Bun.file(cliSurfacePath).text()) !== cliSurface)
+    throw new Error("Generated CLI surface is stale")
+  process.exit(0)
+}
+await Bun.write(cliSurfacePath, cliSurface)
+if (process.argv.includes("--emit-cli-surface")) process.exit(0)
 const familyMethods = [
   ["capturedChanges", "list", "CapturedChanges"],
   ["team", "economics", "TeamEconomics"],

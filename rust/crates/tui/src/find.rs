@@ -6,6 +6,7 @@ use crate::{
 };
 use crossterm::style::Color;
 use serde_json::Value;
+use std::cell::RefCell;
 use unicode_segmentation::UnicodeSegmentation;
 
 const HINT: &str = "enter/↓ next · shift+enter/↑ previous · esc close";
@@ -35,6 +36,14 @@ pub(crate) struct State {
     open: bool,
     query: Editor,
     active: Option<Match>,
+    cache: RefCell<Option<SearchCache>>,
+}
+
+struct SearchCache {
+    query: String,
+    root: bool,
+    messages: Vec<Value>,
+    matches: Vec<Match>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,13 +78,13 @@ pub(crate) fn key(app: &mut App, key: &Key) -> bool {
         | Key::Home
         | Key::End
         | Key::Ctrl('u') => {
-            let before = app.find.query.text.clone();
+            let before = app.find.query.text().clone();
             let input = match key {
                 Key::Paste(text) => Key::Paste(text.replace('\n', " ")),
                 key => key.clone(),
             };
             app.find.query.edit(input);
-            if app.find.query.text != before {
+            if app.find.query.text() != before {
                 let first = matches(app).into_iter().next();
                 app.find.active = first.clone();
                 if let Some(found) = first {
@@ -116,12 +125,21 @@ fn jump(app: &mut App, found: &Match) {
 }
 
 pub(crate) fn matches(app: &App) -> Vec<Match> {
-    let query = app.find.query.text.trim().to_lowercase();
+    let query = app.find.query.text().trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
     }
     let root = app.transcript.info["parentID"].is_null();
-    app.transcript
+    let mut cache = app.find.cache.borrow_mut();
+    if let Some(cached) = cache.as_ref()
+        && cached.query == query
+        && cached.root == root
+        && cached.messages == app.transcript.messages
+    {
+        return cached.matches.clone();
+    }
+    let matches = app
+        .transcript
         .messages
         .iter()
         .flat_map(|message| {
@@ -140,7 +158,14 @@ pub(crate) fn matches(app: &App) -> Vec<Match> {
                 })
                 .collect::<Vec<_>>()
         })
-        .collect()
+        .collect::<Vec<_>>();
+    *cache = Some(SearchCache {
+        query,
+        root,
+        messages: app.transcript.messages.clone(),
+        matches: matches.clone(),
+    });
+    matches
 }
 
 fn entries(message: &Value, root: bool) -> Vec<(String, String)> {
@@ -199,10 +224,6 @@ pub(crate) fn active(app: &App) -> Option<Match> {
         .or_else(|| found.into_iter().next())
 }
 
-pub(crate) fn rows(app: &App, width: usize) -> usize {
-    bar(app, width).map_or(0, |(lines, _)| lines.len())
-}
-
 pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
     if !app.find.open {
         return None;
@@ -216,15 +237,15 @@ pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
             .and_then(|active| found.iter().position(|item| item == active))
             .unwrap_or(0);
         format!("{} of {}", at + 1, found.len())
-    } else if !app.find.query.text.is_empty() {
+    } else if !app.find.query.text().is_empty() {
         "No matches".into()
     } else {
         String::new()
     };
-    let (text, fg) = if app.find.query.text.is_empty() {
+    let (text, fg) = if app.find.query.text().is_empty() {
         ("Find in loaded history".to_owned(), SUBDUED)
     } else {
-        (terminal::safe(&app.find.query.text), LABEL)
+        (terminal::safe(&app.find.query.text()), LABEL)
     };
     let hint = terminal::cell_width(HINT) as f64;
     let counted = terminal::cell_width(&count) as f64;
@@ -338,8 +359,29 @@ mod tests {
         typed(&mut app, "answer 2", size);
         app.press(Key::Escape, size);
         failures.extend(check("find-close", &app, size));
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn cached_matches_follow_message_and_visibility_changes() {
+        let mut app = sample();
+        app.transcript.messages = vec![serde_json::json!({
+            "id": "m1", "type": "assistant", "content": [
+                {"type":"text", "text":"needle"},
+                {"type":"tool", "id":"hidden", "name":"subagent", "state":{"status":"running", "input":{"text":"needle"}}}
+            ]
+        })];
+        open(&mut app);
+        app.find.query.insert("needle");
+        let before = matches(&app);
+        assert_eq!(matches(&app), before);
+        app.transcript.messages[0]["content"][0]["text"] = serde_json::json!("changed");
+        assert!(!matches(&app).iter().any(|found| found.part == "text:0"));
+        app.transcript
+            .messages
+            .push(serde_json::json!({"id":"m2", "type":"user", "text":"needle"}));
+        assert!(matches(&app).iter().any(|found| found.message == "m2"));
     }
 
     #[test]

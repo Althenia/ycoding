@@ -8,10 +8,10 @@ const BIDI: &[char] = &[
 ];
 
 pub(crate) fn safe(text: &str) -> String {
-    safe_lines(text).replace('\n', " ")
+    safe_multiline(text).replace('\n', " ")
 }
 
-fn safe_lines(text: &str) -> String {
+pub(crate) fn safe_multiline(text: &str) -> String {
     use std::fmt::Write as _;
     let mut output = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -55,7 +55,7 @@ pub(crate) fn trim_cells(text: &str, width: usize) -> String {
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut result = Vec::new();
     let width = width.max(1);
-    for line in safe_lines(text).split('\n') {
+    for line in safe_multiline(text).split('\n') {
         let mut current = String::new();
         let mut used = 0;
         for part in line.graphemes(true) {
@@ -187,403 +187,7 @@ pub(crate) struct Frame {
     pub cursor: Option<(u16, u16)>,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Editor {
-    pub text: String,
-    cursor: usize,
-    pub pasted: bool,
-    pastes: Vec<PasteSpan>,
-}
-
-#[derive(Clone)]
-struct PasteSpan {
-    start: usize,
-    end: usize,
-    label: String,
-    file: Option<crate::clipboard::File>,
-    reference: Option<(String, String)>,
-}
-
-impl Editor {
-    pub fn insert(&mut self, text: &str) {
-        if self.text.len().saturating_add(text.len()) <= 65_536 {
-            self.adjust(self.cursor, self.cursor, text.len());
-            self.text.insert_str(self.cursor, text);
-            self.cursor += text.len();
-        }
-    }
-
-    pub fn paste(&mut self, text: String, compact: bool) {
-        let normalized = safe_lines(&text.replace("\r\n", "\n").replace('\r', "\n"));
-        let trimmed = normalized.trim();
-        let lines = trimmed.matches('\n').count() + 1;
-        let summary = compact && (lines >= 3 || trimmed.len() > 150);
-        let value = normalized.as_str();
-        let start = self.cursor;
-        self.pasted = true;
-        self.insert(value);
-        if summary && self.cursor == start + value.len() {
-            self.pastes.push(PasteSpan {
-                start,
-                end: self.cursor,
-                label: format!("[Pasted ~{lines} lines]"),
-                file: None,
-                reference: None,
-            });
-            self.pastes.sort_by_key(|span| span.start);
-        }
-    }
-
-    pub(crate) fn attach(&mut self, files: Vec<crate::clipboard::File>) {
-        for file in files {
-            let kind = if file.mime == "application/pdf" {
-                "PDF"
-            } else if file.mime.contains("excel") || file.mime.contains("spreadsheet") {
-                "Excel"
-            } else {
-                "Image"
-            };
-            let count = self
-                .pastes
-                .iter()
-                .filter(|span| {
-                    span.file.as_ref().is_some_and(|file| {
-                        if kind == "Image" {
-                            file.mime.starts_with("image/")
-                        } else if kind == "PDF" {
-                            file.mime == "application/pdf"
-                        } else {
-                            file.mime.contains("excel") || file.mime.contains("spreadsheet")
-                        }
-                    })
-                })
-                .count()
-                + 1;
-            let label = format!("[{kind} {count}]");
-            let start = self.cursor;
-            self.insert(&label);
-            if self.cursor == start + label.len() {
-                self.pastes.push(PasteSpan {
-                    start,
-                    end: self.cursor,
-                    label,
-                    file: Some(file),
-                    reference: None,
-                });
-                self.pastes.sort_by_key(|span| span.start);
-                self.pasted = true;
-                self.insert(" ");
-            }
-        }
-    }
-
-    pub(crate) fn attachments(&self) -> Vec<crate::clipboard::File> {
-        self.pastes
-            .iter()
-            .filter_map(|span| span.file.clone())
-            .collect()
-    }
-
-    pub(crate) fn attachment_mentions(&self) -> Vec<serde_json::Value> {
-        self.pastes
-            .iter()
-            .filter(|span| span.file.is_some())
-            .map(|span| {
-                serde_json::json!({
-                    "start": self.text[..span.start].encode_utf16().count(),
-                    "end": self.text[..span.end].encode_utf16().count(),
-                    "text": span.label,
-                })
-            })
-            .collect()
-    }
-
-    pub(crate) fn reference(&mut self, path: &str, directory: &str, start: u64, end: u64) {
-        let Ok(mut uri) = url::Url::from_file_path(path) else {
-            return;
-        };
-        uri.query_pairs_mut()
-            .append_pair("start", &start.to_string());
-        if end > start {
-            uri.query_pairs_mut().append_pair("end", &end.to_string());
-        }
-        let display = std::path::Path::new(path)
-            .strip_prefix(directory)
-            .ok()
-            .filter(|value| !value.as_os_str().is_empty())
-            .and_then(|value| value.to_str())
-            .unwrap_or(path);
-        let name = format!(
-            "{display}#{start}{}",
-            if end > start {
-                format!("-{end}")
-            } else {
-                String::new()
-            }
-        );
-        let label = format!("@{name}");
-        let pos = self.cursor;
-        self.insert(&label);
-        if self.cursor == pos + label.len() {
-            self.pastes.push(PasteSpan {
-                start: pos,
-                end: self.cursor,
-                label,
-                file: None,
-                reference: Some((uri.to_string(), name)),
-            });
-            self.pastes.sort_by_key(|span| span.start);
-            if !self.text[self.cursor..].starts_with(' ') {
-                self.insert(" ");
-            }
-        }
-    }
-
-    pub(crate) fn references(&self) -> Vec<serde_json::Value> {
-        self.pastes.iter().filter_map(|span|span.reference.as_ref().map(|(uri,name)|serde_json::json!({"uri":uri,"name":name,"mention":{"start":self.text[..span.start].encode_utf16().count(),"end":self.text[..span.end].encode_utf16().count(),"text":span.label}}))).collect()
-    }
-
-    fn adjust(&mut self, start: usize, end: usize, inserted: usize) {
-        self.pastes.retain_mut(|span| {
-            if end <= span.start {
-                span.start = span.start - (end - start) + inserted;
-                span.end = span.end - (end - start) + inserted;
-                true
-            } else {
-                start >= span.end
-            }
-        });
-    }
-
-    fn remove(&mut self, start: usize, end: usize) {
-        self.adjust(start, end, 0);
-        self.text.drain(start..end);
-    }
-
-    pub fn cursor(&self) -> usize {
-        self.cursor
-    }
-
-    pub(crate) fn place_cursor(&mut self, row: usize, col: usize, width: usize, height: usize) {
-        let width = width.max(1);
-        let absolute_cursor_row = self.view(width, usize::MAX).1.1;
-        let target_row = absolute_cursor_row.saturating_sub(height.saturating_sub(1)) + row;
-        let mut tokens = Vec::new();
-        let mut index = 0;
-        let mut spans = self.pastes.iter().peekable();
-        while index < self.text.len() {
-            if spans.peek().is_some_and(|span| span.start == index) {
-                let span = spans.next().unwrap();
-                let parts = span.label.graphemes(true).collect::<Vec<_>>();
-                for (position, part) in parts.iter().enumerate() {
-                    let start = if position * 2 < parts.len() {
-                        span.start
-                    } else {
-                        span.end
-                    };
-                    let end = if (position + 1) * 2 < parts.len() {
-                        span.start
-                    } else {
-                        span.end
-                    };
-                    tokens.push((safe_lines(part), start, end));
-                }
-                index = span.end;
-            } else {
-                let part = self.text[index..].graphemes(true).next().unwrap();
-                let end = index + part.len();
-                for visible in safe_lines(part).graphemes(true) {
-                    tokens.push((visible.to_owned(), index, end));
-                }
-                index = end;
-            }
-        }
-        let mut candidates = vec![(0usize, 0usize, 0usize)];
-        let (mut y, mut x) = (0usize, 0usize);
-        for (part, start, end) in tokens {
-            if part == "\n" {
-                candidates.push((y, x.min(width), start));
-                y += 1;
-                x = 0;
-                candidates.push((y, x, end));
-                continue;
-            }
-            let cells = cell_width(&part).min(width);
-            if x + cells > width {
-                y += 1;
-                x = 0;
-            }
-            candidates.push((y, x, start));
-            x += cells;
-            if x == width {
-                candidates.push((y + 1, 0, end));
-            } else {
-                candidates.push((y, x, end));
-            }
-        }
-        if let Some((_, _, offset)) = candidates
-            .into_iter()
-            .filter(|(y, _, _)| *y == target_row)
-            .min_by_key(|(_, x, _)| x.abs_diff(col))
-        {
-            self.cursor = offset;
-        }
-    }
-
-    pub fn cursor_cells(&self) -> usize {
-        cell_width(&safe(&self.text[..self.cursor]))
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn edit(&mut self, input: Key) {
-        match input {
-            Key::Char(ch) => {
-                let mut buffer = [0; 4];
-                self.insert(ch.encode_utf8(&mut buffer));
-            }
-            Key::Paste(text) => {
-                self.paste(text, false);
-            }
-            Key::Newline => self.insert("\n"),
-            Key::Left | Key::Ctrl('b') => self.cursor = self.previous(),
-            Key::Right | Key::Ctrl('f') => self.cursor = self.next(),
-            Key::Ctrl('a') => {
-                self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
-            }
-            Key::Ctrl('e') => {
-                self.cursor = self.text[self.cursor..]
-                    .find('\n')
-                    .map_or(self.text.len(), |i| self.cursor + i)
-            }
-            Key::Home => self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1),
-            Key::End => {
-                self.cursor = self.text[self.cursor..]
-                    .find('\n')
-                    .map_or(self.text.len(), |i| self.cursor + i)
-            }
-            Key::Up | Key::Down => {
-                let start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
-                let column = self.text[start..self.cursor].graphemes(true).count();
-                let target = if input == Key::Up {
-                    start
-                        .checked_sub(1)
-                        .map(|newline| self.text[..newline].rfind('\n').map_or(0, |i| i + 1))
-                } else {
-                    self.text[self.cursor..]
-                        .find('\n')
-                        .map(|i| self.cursor + i + 1)
-                };
-                if let Some(target) = target {
-                    let rest = &self.text[target..];
-                    let line = rest.split('\n').next().unwrap_or_default();
-                    self.cursor = target
-                        + line
-                            .grapheme_indices(true)
-                            .nth(column)
-                            .map_or(line.len(), |(i, _)| i);
-                }
-            }
-            Key::Backspace => {
-                let start = self.previous();
-                self.remove(start, self.cursor);
-                self.cursor = start;
-            }
-            Key::Delete => {
-                let end = self.next();
-                self.remove(self.cursor, end);
-            }
-            Key::Ctrl('u') => {
-                let start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
-                self.remove(start, self.cursor);
-                self.cursor = start;
-            }
-            Key::Ctrl('k') => {
-                let end = self.text[self.cursor..]
-                    .find('\n')
-                    .map_or(self.text.len(), |i| self.cursor + i);
-                self.remove(self.cursor, end);
-            }
-            Key::Ctrl('w') => {
-                let line = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
-                let before = &self.text[line..self.cursor];
-                let end = before.trim_end_matches(char::is_whitespace).len();
-                let start = before[..end]
-                    .char_indices()
-                    .rev()
-                    .find(|(_, ch)| ch.is_whitespace())
-                    .map_or(0, |(i, ch)| i + ch.len_utf8());
-                self.remove(line + start, self.cursor);
-                self.cursor = line + start;
-            }
-            _ => {}
-        }
-        if self.text.is_empty() {
-            self.pasted = false;
-        }
-    }
-
-    fn previous(&self) -> usize {
-        if let Some(span) = self.pastes.iter().find(|span| span.end == self.cursor) {
-            return span.start;
-        }
-        self.text[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-
-    fn next(&self) -> usize {
-        if let Some(span) = self.pastes.iter().find(|span| span.start == self.cursor) {
-            return span.end;
-        }
-        self.cursor
-            + self.text[self.cursor..]
-                .graphemes(true)
-                .next()
-                .map_or(0, str::len)
-    }
-
-    pub fn view(&self, width: usize, height: usize) -> (Vec<String>, (usize, usize)) {
-        let width = width.max(1);
-        let mut display = String::new();
-        let mut display_cursor = None;
-        let mut start = 0;
-        for span in &self.pastes {
-            if self.cursor >= start && self.cursor < span.start {
-                display_cursor = Some(display.len() + self.cursor - start);
-            }
-            display.push_str(&self.text[start..span.start]);
-            if self.cursor >= span.start && self.cursor < span.end {
-                display_cursor = Some(display.len());
-            }
-            display.push_str(&span.label);
-            start = span.end;
-        }
-        if self.cursor >= start {
-            display_cursor = Some(display.len() + self.cursor - start);
-        }
-        display.push_str(&self.text[start..]);
-        let mut lines = wrap(&display, width);
-        let before = wrap(&display[..display_cursor.unwrap_or(display.len())], width);
-        let mut row = before.len().saturating_sub(1);
-        let mut column = before.last().map_or(0, |line| cell_width(line));
-        if column >= width {
-            row += 1;
-            column = 0;
-            if row >= lines.len() {
-                lines.push(String::new());
-            }
-        }
-        let first = row.saturating_sub(height.saturating_sub(1));
-        (
-            lines.into_iter().skip(first).take(height).collect(),
-            (column, row.saturating_sub(first)),
-        )
-    }
-}
+pub(crate) use crate::composer_editor::Editor;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Mods {
@@ -1357,12 +961,241 @@ const MODES_OFF: &[u8] =
     b"\x1b[>4;0m\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
 
 #[cfg(unix)]
-pub(crate) struct Terminal {
-    stdout: io::Stdout,
+pub(crate) const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(35);
+#[cfg(unix)]
+const INPUT_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+#[cfg(unix)]
+pub(crate) struct Event {
+    pub tick: bool,
+    pub keys: Vec<Key>,
+}
+
+#[cfg(unix)]
+async fn wait_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct PaintClock {
+    last: Option<tokio::time::Instant>,
+    requested: Option<tokio::time::Instant>,
+    pending: bool,
+    interactive: bool,
+}
+
+#[cfg(unix)]
+impl PaintClock {
+    fn request(&mut self, now: tokio::time::Instant) -> bool {
+        self.pending = self.next().is_some_and(|next| now < next);
+        if self.pending {
+            return false;
+        }
+        self.requested = Some(now);
+        self.interactive = false;
+        true
+    }
+
+    fn presented(&mut self, changed: bool) {
+        if let Some(requested) = self.requested.take()
+            && changed
+        {
+            self.last = Some(requested);
+        }
+    }
+
+    fn input(&mut self, keys: &[Key]) {
+        self.interactive |= keys
+            .iter()
+            .any(|key| !matches!(key, Key::Wheel { .. } | Key::Focus(_) | Key::ThemeMode(_)));
+    }
+
+    fn next(&self) -> Option<tokio::time::Instant> {
+        self.last.map(|last| {
+            last + if self.interactive {
+                INPUT_FRAME_INTERVAL
+            } else {
+                FRAME_INTERVAL
+            }
+        })
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.next().filter(|_| self.pending)
+    }
+}
+
+#[cfg(unix)]
+struct Input {
+    tty: tokio::io::unix::AsyncFd<std::fs::File>,
     decoder: Decoder,
-    last_byte: std::time::Instant,
+    last_byte: tokio::time::Instant,
+}
+
+#[cfg(unix)]
+impl Input {
+    fn open(inherited: std::os::fd::BorrowedFd<'_>) -> io::Result<Self> {
+        use std::os::{
+            fd::AsRawFd as _,
+            unix::{
+                ffi::OsStrExt as _,
+                fs::{MetadataExt as _, OpenOptionsExt as _},
+            },
+        };
+        let mut name = [0; libc::PATH_MAX as usize];
+        let error =
+            unsafe { libc::ttyname_r(inherited.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))?;
+        let actual = tty.metadata()?;
+        let expected = std::fs::File::from(inherited.try_clone_to_owned()?).metadata()?;
+        if (actual.dev(), actual.ino(), actual.rdev())
+            != (expected.dev(), expected.ino(), expected.rdev())
+        {
+            return Err(io::Error::other(
+                "the reopened input is not the inherited terminal",
+            ));
+        }
+        Ok(Self {
+            tty: tokio::io::unix::AsyncFd::with_interest(tty, tokio::io::Interest::READABLE)?,
+            decoder: Decoder::default(),
+            last_byte: tokio::time::Instant::now(),
+        })
+    }
+
+    async fn next(&mut self) -> io::Result<Vec<Key>> {
+        let mut bytes = [0; 8192];
+        loop {
+            let deadline = (self.decoder.paste.is_none()
+                && self.decoder.raw.first() == Some(&0x1b))
+            .then(|| self.last_byte + std::time::Duration::from_millis(55));
+            let keys = tokio::select! {
+                biased;
+                length = self.read(&mut bytes) => {
+                    self.last_byte = tokio::time::Instant::now();
+                    self.decoder.feed(&bytes[..length?], false)
+                }
+                _ = wait_until(deadline) => self.decoder.feed(&[], true),
+            };
+            if !keys.is_empty() {
+                return Ok(keys);
+            }
+        }
+    }
+
+    async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        use std::io::Read as _;
+        loop {
+            let mut ready = self.tty.readable().await?;
+            let closed = ready.ready().is_read_closed();
+            match ready.try_io(|tty| tty.get_ref().read(bytes)) {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => return Ok(n),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => break,
+                Ok(Err(error)) => return Err(error),
+                Err(_) if closed => break,
+                Err(_) => continue,
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "terminal input closed",
+        ))
+    }
+}
+
+pub(crate) fn render_screen(target: &mut ratatui::Frame<'_>, source: &Frame, monochrome: bool) {
+    use ratatui::{
+        layout::{Constraint, Layout},
+        style::{Modifier, Style},
+        text::{Line as TextLine, Span},
+        widgets::Paragraph,
+    };
+    use ratatui_crossterm::FromCrossterm as _;
+    let area = target.area();
+    let rows = Layout::vertical(vec![Constraint::Length(1); source.lines.len()]).split(area);
+    for (line, row) in source.lines.iter().zip(rows.iter()) {
+        let (fg, bg) = colors(line.ink);
+        let mut base = Style::default();
+        if !monochrome {
+            base = base
+                .fg(ratatui::style::Color::from_crossterm(fg))
+                .bg(ratatui::style::Color::from_crossterm(bg));
+        }
+        let spans = if line.spans.is_empty() {
+            let style = if matches!(line.ink, Ink::Primary | Ink::Chrome | Ink::Selected) {
+                base.add_modifier(Modifier::BOLD)
+            } else {
+                base
+            };
+            vec![Span::styled(safe(&line.text), style)]
+        } else {
+            line.spans
+                .iter()
+                .map(|(style, text)| {
+                    let mut style = *style;
+                    if monochrome {
+                        style.foreground_color = None;
+                        style.background_color = None;
+                        style.underline_color = None;
+                    }
+                    Span::styled(safe(text), base.patch(Style::from_crossterm(style)))
+                })
+                .collect()
+        };
+        target.render_widget(Paragraph::new(TextLine::from(spans)).style(base), *row);
+    }
+    if let Some((column, row)) = source.cursor
+        && column < area.width
+        && row < area.height
+    {
+        target.set_cursor_position((area.x + column, area.y + row));
+    }
+}
+
+#[cfg(unix)]
+struct Screen<B: ratatui::backend::Backend> {
+    terminal: ratatui::Terminal<B>,
     frame: Option<Frame>,
     monochrome: bool,
+}
+
+#[cfg(unix)]
+impl<B: ratatui::backend::Backend> Screen<B> {
+    fn draw(&mut self, frame: Frame) -> Result<bool, B::Error> {
+        if self.frame.as_ref() == Some(&frame) {
+            return Ok(false);
+        }
+        self.terminal
+            .draw(|target| render_screen(target, &frame, self.monochrome))?;
+        self.frame = Some(frame);
+        Ok(true)
+    }
+
+    fn clear(&mut self) -> Result<(), B::Error> {
+        self.terminal.clear()?;
+        self.frame = None;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct Terminal {
+    stdout: io::Stdout,
+    screen: Screen<ratatui_crossterm::CrosstermBackend<io::Stdout>>,
+    input: Input,
+    paint_clock: PaintClock,
     title: Option<String>,
     mouse: bool,
 }
@@ -1385,14 +1218,21 @@ impl Terminal {
 
     pub fn open() -> io::Result<Self> {
         use crossterm::{cursor, execute, terminal};
-        use std::io::Write as _;
+        use std::{io::Write as _, os::fd::AsFd as _};
+        let input = Input::open(io::stdin().as_fd())?;
+        let screen = Screen {
+            terminal: ratatui::Terminal::new(ratatui_crossterm::CrosstermBackend::new(
+                io::stdout(),
+            ))?,
+            frame: None,
+            monochrome: std::env::var_os("NO_COLOR").is_some(),
+        };
         terminal::enable_raw_mode()?;
         let mut owner = Self {
             stdout: io::stdout(),
-            decoder: Decoder::default(),
-            last_byte: std::time::Instant::now(),
-            frame: None,
-            monochrome: std::env::var_os("NO_COLOR").is_some(),
+            screen,
+            input,
+            paint_clock: PaintClock::default(),
             title: None,
             mouse: true,
         };
@@ -1411,117 +1251,34 @@ impl Terminal {
         crossterm::terminal::size().map(|(cols, rows)| (usize::from(cols), usize::from(rows)))
     }
 
-    pub fn keys(&mut self) -> io::Result<Vec<Key>> {
-        let mut descriptor = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let mut bytes = [0u8; 8192];
-        let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
+    pub async fn event(&mut self, ticks: &mut tokio::time::Interval) -> io::Result<Event> {
+        use futures_util::FutureExt as _;
+        tokio::select! {
+            biased;
+            keys = self.input.next() => {
+                let mut keys = keys?;
+                for _ in 0..32 {
+                    let Some(next) = self.input.next().now_or_never() else { break };
+                    keys.extend(next?);
+                }
+                self.paint_clock.input(&keys);
+                Ok(Event { keys, tick: ticks.tick().now_or_never().is_some() })
+            },
+            _ = ticks.tick() => Ok(Event { tick: true, keys: Vec::new() }),
+            _ = wait_until(self.paint_clock.deadline()) => {
+                self.paint_clock.pending = false;
+                Ok(Event { tick: false, keys: Vec::new() })
             }
         }
-        if ready > 0 && descriptor.revents & libc::POLLIN != 0 {
-            let length =
-                unsafe { libc::read(descriptor.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
-            if length > 0 {
-                self.last_byte = std::time::Instant::now();
-                return Ok(self.decoder.feed(&bytes[..length as usize], false));
-            }
-            if length < 0
-                && matches!(
-                    io::Error::last_os_error().kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                )
-            {
-                return Ok(Vec::new());
-            }
-            return Err(io::Error::other("terminal input closed"));
-        }
-        if ready > 0 && descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(io::Error::other("terminal input closed"));
-        }
-        Ok(self.decoder.feed(
-            &[],
-            self.last_byte.elapsed() >= std::time::Duration::from_millis(55),
-        ))
+    }
+
+    pub fn paint_due(&mut self) -> bool {
+        self.paint_clock.request(tokio::time::Instant::now())
     }
 
     pub fn draw(&mut self, frame: Frame) -> io::Result<()> {
-        use crossterm::{cursor, queue, style, terminal};
-        use std::io::Write as _;
-        if self.frame.as_ref() == Some(&frame) {
-            return Ok(());
-        }
-        queue!(
-            self.stdout,
-            cursor::Hide,
-            style::SetAttribute(style::Attribute::Reset)
-        )?;
-        for (row, line) in frame.lines.iter().enumerate() {
-            queue!(self.stdout, cursor::MoveTo(0, row as u16))?;
-            if !self.monochrome {
-                let (ink, fill) = colors(line.ink);
-                queue!(
-                    self.stdout,
-                    style::SetForegroundColor(ink),
-                    style::SetBackgroundColor(fill)
-                )?;
-            }
-            if !line.spans.is_empty() {
-                let mut room = frame.width;
-                for (style, text) in &line.spans {
-                    let value = trim_cells(&safe(text), room);
-                    room = room.saturating_sub(cell_width(&value));
-                    let mut style = *style;
-                    if self.monochrome {
-                        style.foreground_color = None;
-                        style.background_color = None;
-                    }
-                    queue!(self.stdout, style::PrintStyledContent(style.apply(value)))?;
-                    if room == 0 {
-                        break;
-                    }
-                }
-                queue!(
-                    self.stdout,
-                    style::SetAttribute(style::Attribute::Reset),
-                    style::Print(" ".repeat(room))
-                )?;
-                continue;
-            }
-            if matches!(line.ink, Ink::Primary | Ink::Chrome | Ink::Selected) {
-                queue!(self.stdout, style::SetAttribute(style::Attribute::Bold))?;
-            }
-            let text = trim_cells(&safe(&line.text), frame.width);
-            let pad = frame.width.saturating_sub(cell_width(&text));
-            queue!(
-                self.stdout,
-                style::Print(text),
-                style::Print(" ".repeat(pad)),
-                style::SetAttribute(style::Attribute::NormalIntensity)
-            )?;
-        }
-        if self
-            .frame
-            .as_ref()
-            .is_some_and(|old| old.lines.len() > frame.lines.len())
-        {
-            queue!(
-                self.stdout,
-                cursor::MoveTo(0, frame.lines.len() as u16),
-                terminal::Clear(terminal::ClearType::FromCursorDown)
-            )?;
-        }
-        if let Some((column, row)) = frame.cursor {
-            queue!(self.stdout, cursor::MoveTo(column, row), cursor::Show)?;
-        }
-        self.stdout.flush()?;
-        self.frame = Some(frame);
+        let changed = self.screen.draw(frame)?;
+        self.paint_clock.presented(changed);
         Ok(())
     }
 
@@ -1600,7 +1357,8 @@ impl Terminal {
         self.mouse = true;
         self.mouse(mouse)?;
         self.stdout.flush()?;
-        self.frame = None;
+        self.screen.clear()?;
+        self.paint_clock = PaintClock::default();
         Ok(result)
     }
 }
@@ -1668,12 +1426,227 @@ impl Drop for Terminal {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn ratatui_screen_preserves_cells_cursor_and_resize() {
+        let backend = ratatui::backend::TestBackend::new(8, 2);
+        let mut screen = Screen {
+            terminal: ratatui::Terminal::new(backend).unwrap(),
+            frame: None,
+            monochrome: false,
+        };
+        let frame = Frame {
+            width: 8,
+            lines: vec![
+                Line::new("A界B", Ink::Normal),
+                Line::new("next", Ink::Chrome),
+            ],
+            cursor: Some((3, 1)),
+        };
+        assert!(screen.draw(frame.clone()).unwrap());
+        let backend = screen.terminal.backend();
+        assert_eq!(backend.buffer()[(0, 0)].symbol(), "A");
+        assert_eq!(backend.buffer()[(1, 0)].symbol(), "界");
+        assert_eq!(backend.buffer()[(3, 0)].symbol(), "B");
+        assert!(backend.cursor_visible());
+        assert_eq!(
+            backend.cursor_position(),
+            ratatui::layout::Position::new(3, 1)
+        );
+        assert!(!screen.draw(frame).unwrap());
+        screen.terminal.backend_mut().resize(5, 3);
+        let resized = Frame {
+            width: 5,
+            lines: vec![Line::new("short", Ink::Normal)],
+            cursor: None,
+        };
+        assert!(screen.draw(resized.clone()).unwrap());
+        assert_eq!(screen.terminal.backend().buffer()[(4, 0)].symbol(), "t");
+        assert!(!screen.terminal.backend().cursor_visible());
+        screen.clear().unwrap();
+        assert!(screen.draw(resized).unwrap());
+        assert_eq!(screen.terminal.backend().buffer()[(4, 0)].symbol(), "t");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ratatui_crossterm_screen_emits_no_output_for_unchanged_frame() {
+        let mut output = Vec::new();
+        {
+            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
+            let terminal = ratatui::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 8, 2)),
+                },
+            )
+            .unwrap();
+            let mut screen = Screen {
+                terminal,
+                frame: None,
+                monochrome: false,
+            };
+            let frame = Frame {
+                width: 8,
+                lines: vec![Line::new("A界B", Ink::Normal)],
+                cursor: None,
+            };
+            assert!(screen.draw(frame.clone()).unwrap());
+            assert!(!screen.draw(frame).unwrap());
+        }
+        let mut parser = vt100::Parser::new(2, 8, 0);
+        parser.process(&output);
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "A");
+        assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "界");
+        assert_eq!(parser.screen().cell(0, 3).unwrap().contents(), "B");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_input_wakes_without_a_frame_tick_and_keeps_packet_order() -> io::Result<()> {
+        use std::{
+            io::Write as _,
+            os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _},
+        };
+        let (mut master, mut slave) = (-1, -1);
+        if unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(slave.as_raw_fd(), settings.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut settings = unsafe { settings.assume_init() };
+        unsafe { libc::cfmakeraw(&mut settings) };
+        if unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bound = std::time::Duration::from_secs(1);
+        let mut input = Input::open(slave.as_fd())?;
+        let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK == 0);
+
+        master.write_all(b"a\x1b[<64;4;8M\x1b[20")?;
+        let keys = tokio::time::timeout(bound, input.next()).await??;
+        assert!(matches!(
+            keys.as_slice(),
+            [
+                Key::Char('a'),
+                Key::Wheel {
+                    up: true,
+                    col: 3,
+                    row: 7
+                }
+            ]
+        ));
+        master.write_all(b"0~\x03paste\x1b[201~b\x1b")?;
+        let keys = tokio::time::timeout(bound, input.next()).await??;
+        assert!(
+            matches!(keys.as_slice(), [Key::Paste(text), Key::Char('b')] if text == "\x03paste")
+        );
+        assert!(matches!(
+            tokio::time::timeout(bound, input.next()).await??.as_slice(),
+            [Key::Escape]
+        ));
+
+        drop(master);
+        assert_eq!(
+            tokio::time::timeout(bound, input.next())
+                .await?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_frame_does_not_delay_next_wheel_paint() {
+        let mut clock = PaintClock::default();
+        let mut screen = Screen {
+            terminal: ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 2)).unwrap(),
+            frame: None,
+            monochrome: false,
+        };
+        let frame = Frame {
+            width: 8,
+            lines: vec![Line::new("first", Ink::Normal)],
+            cursor: None,
+        };
+        let start = tokio::time::Instant::now();
+        assert!(clock.request(start));
+        let changed = screen.draw(frame.clone()).unwrap();
+        assert!(changed);
+        clock.presented(changed);
+        assert!(clock.request(start + FRAME_INTERVAL));
+        let changed = screen.draw(frame).unwrap();
+        assert!(!changed);
+        clock.presented(changed);
+        clock.input(&[Key::Wheel {
+            up: false,
+            row: 0,
+            col: 0,
+        }]);
+        let wheel_time = start + FRAME_INTERVAL + std::time::Duration::from_millis(1);
+        assert!(clock.request(wheel_time));
+        let changed = screen
+            .draw(Frame {
+                width: 8,
+                lines: vec![Line::new("second", Ink::Normal)],
+                cursor: None,
+            })
+            .unwrap();
+        assert!(changed);
+        clock.presented(changed);
+        assert!(!clock.request(wheel_time + std::time::Duration::from_millis(1)));
+        assert_eq!(clock.deadline(), Some(wheel_time + FRAME_INTERVAL));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paint_clock_coalesces_input_without_delaying_the_first_frame() {
+        let mut clock = PaintClock::default();
+        let start = tokio::time::Instant::now();
+        assert!(clock.request(start));
+        clock.presented(true);
+        assert!(clock.deadline().is_none());
+        let deadline = start + FRAME_INTERVAL;
+        assert!(!clock.request(start));
+        assert!(!clock.request(deadline - std::time::Duration::from_millis(1)));
+        assert_eq!(clock.deadline(), Some(deadline));
+        clock.input(&[Key::Wheel {
+            up: true,
+            row: 0,
+            col: 0,
+        }]);
+        assert_eq!(clock.deadline(), Some(deadline));
+        clock.input(&[Key::Char('a')]);
+        let interactive = start + INPUT_FRAME_INTERVAL;
+        assert_eq!(clock.deadline(), Some(interactive));
+        assert!(!clock.request(interactive - std::time::Duration::from_millis(1)));
+        assert!(clock.request(interactive));
+        clock.presented(true);
+        assert!(clock.deadline().is_none());
+    }
+
     #[test]
     fn editor_file_mention_tracks_utf16_offsets_and_uri() {
         let mut editor = Editor::default();
         editor.insert("😀 ");
         editor.reference("/repo/src/a.rs", "/repo", 3, 5);
-        assert_eq!(editor.text, "😀 @src/a.rs#3-5 ");
+        assert_eq!(editor.text(), "😀 @src/a.rs#3-5 ");
         assert_eq!(
             editor.references(),
             vec![
@@ -1690,7 +1663,7 @@ mod tests {
             editor.edit(Key::Left);
         }
         editor.reference("/repo/a.rs", "/repo", 2, 2);
-        assert_eq!(editor.text, "before@a.rs#2 after");
+        assert_eq!(editor.text(), "before@a.rs#2 after");
         assert_eq!(editor.references()[0]["mention"]["text"], "@a.rs#2");
     }
 
@@ -1703,16 +1676,16 @@ mod tests {
         editor.edit(Key::Ctrl('f'));
         editor.edit(Key::Ctrl('b'));
         editor.edit(Key::Char('X'));
-        assert_eq!(editor.text, "first\nXhello world\nlast");
+        assert_eq!(editor.text(), "first\nXhello world\nlast");
         editor.edit(Key::Ctrl('e'));
         editor.edit(Key::Ctrl('w'));
-        assert_eq!(editor.text, "first\nXhello \nlast");
+        assert_eq!(editor.text(), "first\nXhello \nlast");
         editor.edit(Key::Ctrl('a'));
         editor.edit(Key::Ctrl('k'));
-        assert_eq!(editor.text, "first\n\nlast");
+        assert_eq!(editor.text(), "first\n\nlast");
         editor.insert("a\u{2003}é");
         editor.edit(Key::Ctrl('w'));
-        assert_eq!(editor.text, "first\na\u{2003}\nlast");
+        assert_eq!(editor.text(), "first\na\u{2003}\nlast");
     }
 
     #[test]
@@ -1755,7 +1728,7 @@ mod tests {
         let mut editor = Editor::default();
         editor.edit(keys.into_iter().next().unwrap());
         assert!(editor.pasted);
-        assert_eq!(editor.text, "/interrupt\n\\u{3}");
+        assert_eq!(editor.text(), "/interrupt\n\\u{3}");
     }
 
     #[test]
@@ -1764,12 +1737,12 @@ mod tests {
         editor.insert("前");
         editor.paste("\nα\nβ\nγ\n".into(), true);
         editor.insert("後");
-        assert_eq!(editor.text, "前\nα\nβ\nγ\n後");
+        assert_eq!(editor.text(), "前\nα\nβ\nγ\n後");
         let (lines, _) = editor.view(80, 5);
         assert_eq!(lines, vec!["前[Pasted ~3 lines]後"]);
         editor.edit(Key::Left);
         editor.edit(Key::Backspace);
-        assert_eq!(editor.text, "前後");
+        assert_eq!(editor.text(), "前後");
         assert_eq!(editor.view(80, 5).0, vec!["前後"]);
     }
 
@@ -1794,7 +1767,7 @@ mod tests {
         assert_eq!(lines, ["界e\u{301}"]);
         assert_eq!(caret, (3, 0));
         editor.edit(Key::Backspace);
-        assert_eq!(editor.text, "first\n界");
+        assert_eq!(editor.text(), "first\n界");
     }
 
     fn stroke(text: &str) -> Key {

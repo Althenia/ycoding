@@ -126,6 +126,7 @@ pub struct DraftEditor {
     pub model: Option<(u64, Option<String>, ModelChoice)>,
     pub autonomy: Option<crate::ui::Autonomy>,
     awaiting: Option<(String, u64)>,
+    restored: Option<(String, std::sync::Arc<crate::session_tools::UndoDraft>)>,
 }
 
 impl DraftEditor {
@@ -153,6 +154,11 @@ impl DraftEditor {
         picks.into_iter().for_each(|pick| self.pick(pick));
     }
 
+    pub(crate) fn restore_undo(&mut self, owner: String, draft: crate::session_tools::UndoDraft) {
+        self.restore(draft.text.clone(), Vec::new());
+        self.restored = Some((owner, std::sync::Arc::new(draft)));
+    }
+
     pub fn pick(&mut self, pick: MentionPick) {
         if !self.locked() && self.text.contains(pick.display()) {
             self.picks.push(pick);
@@ -171,6 +177,7 @@ impl DraftEditor {
             self.text.clear();
             self.picks.clear();
             self.awaiting = None;
+            self.restored = None;
         }
     }
 
@@ -192,6 +199,7 @@ impl DraftEditor {
             if *text == self.text {
                 self.text.clear();
                 self.picks.clear();
+                self.restored = None;
             }
             self.awaiting = None;
         }
@@ -212,6 +220,7 @@ impl DraftEditor {
                 self.failure = None;
                 self.text.clear();
                 self.picks.clear();
+                self.restored = None;
                 self.model = None;
                 self.autonomy = None;
             }
@@ -255,7 +264,12 @@ impl DraftEditor {
         ComposerAction::Send
     }
 
-    pub fn send(&mut self, state: &State, ids: impl FnOnce() -> DraftIds) -> Option<Intent> {
+    pub(crate) fn send(
+        &mut self,
+        state: &State,
+        revert: Option<String>,
+        ids: impl FnOnce() -> DraftIds,
+    ) -> Option<Intent> {
         let revision = state.connection.revision()?;
         let draft = match self.action(state) {
             ComposerAction::Retry => {
@@ -294,6 +308,11 @@ impl DraftEditor {
                         autonomy: self.autonomy,
                     }
                 };
+                let restored = self
+                    .restored
+                    .as_ref()
+                    .filter(|(owner, _)| owner == &ids.session_id)
+                    .map(|(_, draft)| draft.clone());
                 Draft {
                     revision,
                     attempt: 1,
@@ -301,6 +320,8 @@ impl DraftEditor {
                     target,
                     text: self.text.clone(),
                     picks: self.picks.clone(),
+                    restored,
+                    revert,
                 }
             }
             _ => return None,

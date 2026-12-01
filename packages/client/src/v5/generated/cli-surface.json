@@ -1,0 +1,1265 @@
+[
+  {
+    "method": "health.get",
+    "operation": "health.get",
+    "operationID": 3016,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "health.stop",
+    "operation": "health.stop",
+    "operationID": 3017,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "server.get",
+    "operation": "server.get",
+    "operationID": 3039
+  },
+  {
+    "method": "server.telemetry.append",
+    "operation": "telemetry.append",
+    "operationID": 3046
+  },
+  {
+    "method": "server.telemetry.list",
+    "operation": "telemetry.list",
+    "operationID": 3049,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "server.telemetry.consent.get",
+    "operation": "telemetry.consent.get",
+    "operationID": 3047,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "server.telemetry.consent.set",
+    "operation": "telemetry.consent.set",
+    "operationID": 3048,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "location.get",
+    "operation": "location.get",
+    "operationID": 2035,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "agent.list",
+    "operation": "agent.list",
+    "operationID": 2000
+  },
+  {
+    "method": "plugin.list",
+    "operation": "plugin.list",
+    "operationID": 2044
+  },
+  {
+    "method": "session.list",
+    "operation": "session.list",
+    "operationID": 4038,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.create",
+    "operation": "session.create",
+    "operationID": 4018
+  },
+  {
+    "method": "session.active",
+    "operation": "session.active",
+    "operationID": 4008
+  },
+  {
+    "method": "session.outstanding",
+    "operation": "session.outstanding",
+    "operationID": 4043
+  },
+  {
+    "method": "session.completions",
+    "operation": "session.completions",
+    "operationID": 4016,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.get",
+    "operation": "session.get",
+    "operationID": 4030
+  },
+  {
+    "method": "session.snapshot",
+    "operation": "session.snapshot",
+    "operationID": 4063,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.attachment.read",
+    "operation": "session.attachment.read",
+    "operationID": 4010
+  },
+  {
+    "method": "session.diagnostics",
+    "operation": "session.diagnostics",
+    "operationID": 4020
+  },
+  {
+    "method": "session.autonomy.get",
+    "operation": "session.autonomy.get",
+    "operationID": 4011
+  },
+  {
+    "method": "session.autonomy.set",
+    "operation": "session.autonomy.set",
+    "operationID": 4012
+  },
+  {
+    "method": "session.remove",
+    "operation": "session.remove",
+    "operationID": 4054,
+    "empty": true
+  },
+  {
+    "method": "session.archive",
+    "operation": "session.archive",
+    "operationID": 4009,
+    "empty": true
+  },
+  {
+    "method": "session.unarchive",
+    "operation": "session.unarchive",
+    "operationID": 4075,
+    "empty": true
+  },
+  {
+    "method": "session.pin",
+    "operation": "session.pin",
+    "operationID": 4049,
+    "empty": true
+  },
+  {
+    "method": "session.unpin",
+    "operation": "session.unpin",
+    "operationID": 4076,
+    "empty": true
+  },
+  {
+    "method": "session.subagent.list",
+    "operation": "session.subagent.list",
+    "operationID": 4067,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.subagent.launch",
+    "operation": "session.subagent.launch",
+    "operationID": 4066
+  },
+  {
+    "method": "session.subagent.message",
+    "operation": "session.subagent.message",
+    "operationID": 4068
+  },
+  {
+    "method": "session.subagent.answer",
+    "operation": "session.subagent.answer",
+    "operationID": 4064
+  },
+  {
+    "method": "session.subagent.cancel",
+    "operation": "session.subagent.cancel",
+    "operationID": 4065
+  },
+  {
+    "method": "session.subagent.switchModel",
+    "operation": "session.subagent.switchModel",
+    "operationID": 4089
+  },
+  {
+    "method": "session.subagent.resume",
+    "operation": "session.subagent.resume",
+    "operationID": 4069
+  },
+  {
+    "method": "session.todo.list",
+    "operation": "session.todo.list",
+    "operationID": 4073,
+    "cliAlias": "server.session.session.todo.list"
+  },
+  {
+    "method": "session.todo.update",
+    "operation": "session.todo.update",
+    "operationID": 4074,
+    "cliAlias": "server.session.session.todo.update"
+  },
+  {
+    "method": "session.fork",
+    "operation": "session.fork",
+    "operationID": 4022
+  },
+  {
+    "method": "session.switchAgent",
+    "operation": "session.switchAgent",
+    "operationID": 4070,
+    "empty": true
+  },
+  {
+    "method": "session.switchModel",
+    "operation": "session.switchModel",
+    "operationID": 4071,
+    "empty": true
+  },
+  {
+    "method": "session.rename",
+    "operation": "session.rename",
+    "operationID": 4055,
+    "empty": true
+  },
+  {
+    "method": "session.daybreak.set",
+    "operation": "session.daybreak.set",
+    "operationID": 4019
+  },
+  {
+    "method": "session.move",
+    "operation": "session.move",
+    "operationID": 4042,
+    "empty": true
+  },
+  {
+    "method": "session.prompt",
+    "operation": "session.prompt",
+    "operationID": 4050
+  },
+  {
+    "method": "session.command",
+    "operation": "session.command",
+    "operationID": 4014
+  },
+  {
+    "method": "session.skill",
+    "operation": "session.skill",
+    "operationID": 4061,
+    "empty": true
+  },
+  {
+    "method": "session.usage",
+    "operation": "session.usage",
+    "operationID": 4077
+  },
+  {
+    "method": "session.usageReport",
+    "operation": "session.usageReport",
+    "operationID": 4078
+  },
+  {
+    "method": "session.promptCosts",
+    "operation": "session.promptCosts",
+    "operationID": 4084
+  },
+  {
+    "method": "session.taskCosts",
+    "operation": "session.taskCosts",
+    "operationID": 4085
+  },
+  {
+    "method": "session.skills",
+    "operation": "session.skills",
+    "operationID": 4062
+  },
+  {
+    "method": "session.resolveSkillConflict",
+    "operation": "session.resolveSkillConflict",
+    "operationID": 4056,
+    "empty": true
+  },
+  {
+    "method": "session.synthetic",
+    "operation": "session.synthetic",
+    "operationID": 4072
+  },
+  {
+    "method": "session.shell",
+    "operation": "session.shell",
+    "operationID": 4060,
+    "empty": true
+  },
+  {
+    "method": "session.compact",
+    "operation": "session.compact",
+    "operationID": 4015
+  },
+  {
+    "method": "session.compaction.list",
+    "operation": "session.compaction.list",
+    "operationID": 4081,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.wait",
+    "operation": "session.wait",
+    "operationID": 4079,
+    "empty": true
+  },
+  {
+    "method": "session.revert.stage",
+    "operation": "session.revert.stage",
+    "operationID": 4059
+  },
+  {
+    "method": "session.revert.clear",
+    "operation": "session.revert.clear",
+    "operationID": 4057,
+    "empty": true
+  },
+  {
+    "method": "session.revert.commit",
+    "operation": "session.revert.commit",
+    "operationID": 4058,
+    "empty": true
+  },
+  {
+    "method": "session.context",
+    "operation": "session.context",
+    "operationID": 4017
+  },
+  {
+    "method": "session.file-change.list",
+    "operation": "session.fileChange.list",
+    "operationID": 4021
+  },
+  {
+    "method": "session.pending.list",
+    "operation": "session.pending.list",
+    "operationID": 4044
+  },
+  {
+    "method": "session.pending.remove",
+    "operation": "session.pending.remove",
+    "operationID": 4105,
+    "empty": true
+  },
+  {
+    "method": "session.pending.steer",
+    "operation": "session.pending.steer",
+    "operationID": 4106,
+    "empty": true
+  },
+  {
+    "method": "session.instructions.entry.list",
+    "operation": "session.instructions.entry.list",
+    "operationID": 4034
+  },
+  {
+    "method": "session.instructions.entry.put",
+    "operation": "session.instructions.entry.put",
+    "operationID": 4035,
+    "empty": true
+  },
+  {
+    "method": "session.instructions.entry.remove",
+    "operation": "session.instructions.entry.remove",
+    "operationID": 4036,
+    "empty": true
+  },
+  {
+    "method": "session.generate",
+    "operation": "session.generate",
+    "operationID": 4029,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.prediction",
+    "operation": "session.prediction",
+    "operationID": 4082,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.promptGenerate",
+    "operation": "session.promptGenerate",
+    "operationID": 4083,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "session.log",
+    "operation": "session.log",
+    "operationID": 4039
+  },
+  {
+    "method": "session.interrupt",
+    "operation": "session.interrupt",
+    "operationID": 4037,
+    "empty": true
+  },
+  {
+    "method": "session.background",
+    "operation": "session.background",
+    "operationID": 4013,
+    "empty": true
+  },
+  {
+    "method": "session.message",
+    "operation": "session.message",
+    "operationID": 4040
+  },
+  {
+    "method": "session.deleteMessage",
+    "operation": "session.deleteMessage",
+    "operationID": 4112,
+    "empty": true
+  },
+  {
+    "method": "guardrail.status",
+    "operation": "session.guardrail.status",
+    "operationID": 4033
+  },
+  {
+    "method": "guardrail.request.list",
+    "operation": "session.guardrail.request.list",
+    "operationID": 4031
+  },
+  {
+    "method": "guardrail.request.reply",
+    "operation": "session.guardrail.request.reply",
+    "operationID": 4032,
+    "empty": true
+  },
+  {
+    "method": "guardrail.request.cancel",
+    "operation": "session.guardrail.request.cancel",
+    "operationID": 4103,
+    "empty": true
+  },
+  {
+    "method": "guardrail.request.retry",
+    "operation": "session.guardrail.request.retry",
+    "operationID": 4104
+  },
+  {
+    "method": "message.list",
+    "operation": "session.messages",
+    "operationID": 4041,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "message.capturedInputs",
+    "operation": "session.capturedInputs",
+    "operationID": 4080,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "model.list",
+    "operation": "model.list",
+    "operationID": 2043
+  },
+  {
+    "method": "model.default",
+    "operation": "model.default",
+    "operationID": 2042
+  },
+  {
+    "method": "generate.text",
+    "operation": "generate.text",
+    "operationID": 4003,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "provider.integrations",
+    "operation": "provider.integrations",
+    "operationID": 2051
+  },
+  {
+    "method": "provider.list",
+    "operation": "provider.list",
+    "operationID": 2052
+  },
+  {
+    "method": "provider.refresh",
+    "operation": "provider.refresh",
+    "operationID": 2053,
+    "empty": true
+  },
+  {
+    "method": "provider.get",
+    "operation": "provider.get",
+    "operationID": 2050
+  },
+  {
+    "method": "providerUsage.forecast",
+    "operation": "providerUsage.forecast",
+    "operationID": 2063
+  },
+  {
+    "method": "providerUsage.list",
+    "operation": "providerUsage.list",
+    "operationID": 2055
+  },
+  {
+    "method": "providerUsage.get",
+    "operation": "providerUsage.get",
+    "operationID": 2054
+  },
+  {
+    "method": "integration.list",
+    "operation": "integration.list",
+    "operationID": 2029
+  },
+  {
+    "method": "integration.get",
+    "operation": "integration.get",
+    "operationID": 2028
+  },
+  {
+    "method": "integration.wellknown.add",
+    "operation": "integration.wellknown.add",
+    "operationID": 2034,
+    "cliAlias": "experimental.integration.wellknown.add",
+    "empty": true
+  },
+  {
+    "method": "integration.connect.key",
+    "operation": "integration.connect.key",
+    "operationID": 2027,
+    "empty": true
+  },
+  {
+    "method": "integration.oauth.connect",
+    "operation": "integration.oauth.connect",
+    "operationID": 2032
+  },
+  {
+    "method": "integration.oauth.status",
+    "operation": "integration.oauth.status",
+    "operationID": 2033
+  },
+  {
+    "method": "integration.oauth.complete",
+    "operation": "integration.oauth.complete",
+    "operationID": 2031,
+    "empty": true
+  },
+  {
+    "method": "integration.oauth.cancel",
+    "operation": "integration.oauth.cancel",
+    "operationID": 2030,
+    "empty": true
+  },
+  {
+    "method": "integration.command.connect",
+    "operation": "integration.command.connect",
+    "operationID": 2025
+  },
+  {
+    "method": "integration.command.status",
+    "operation": "integration.command.status",
+    "operationID": 2026
+  },
+  {
+    "method": "integration.command.cancel",
+    "operation": "integration.command.cancel",
+    "operationID": 2024,
+    "empty": true
+  },
+  {
+    "method": "integration.accountSkills.read",
+    "operation": "integration.accountSkills.read",
+    "operationID": 2072
+  },
+  {
+    "method": "mcp.list",
+    "operation": "mcp.list",
+    "operationID": 2039
+  },
+  {
+    "method": "mcp.add",
+    "operation": "mcp.add",
+    "operationID": 2036,
+    "empty": true
+  },
+  {
+    "method": "mcp.remove",
+    "operation": "mcp.remove",
+    "operationID": 2040,
+    "empty": true
+  },
+  {
+    "method": "mcp.connect",
+    "operation": "mcp.connect",
+    "operationID": 2037,
+    "empty": true
+  },
+  {
+    "method": "mcp.disconnect",
+    "operation": "mcp.disconnect",
+    "operationID": 2038,
+    "empty": true
+  },
+  {
+    "method": "mcp.resource.catalog",
+    "operation": "mcp.resource.catalog",
+    "operationID": 2041
+  },
+  {
+    "method": "mcp.app.view",
+    "operation": "mcp.app.view",
+    "operationID": 2084
+  },
+  {
+    "method": "credential.update",
+    "operation": "credential.update",
+    "operationID": 2023,
+    "empty": true
+  },
+  {
+    "method": "credential.activate",
+    "operation": "credential.activate",
+    "operationID": 2021,
+    "empty": true
+  },
+  {
+    "method": "credential.refresh",
+    "operation": "credential.refresh",
+    "operationID": 2073
+  },
+  {
+    "method": "credential.remove",
+    "operation": "credential.remove",
+    "operationID": 2022,
+    "empty": true
+  },
+  {
+    "method": "project.list",
+    "operation": "project.list",
+    "operationID": 2049
+  },
+  {
+    "method": "project.inventory",
+    "operation": "project.inventory",
+    "operationID": 2048,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "project.current",
+    "operation": "project.current",
+    "operationID": 2045,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "project.directories",
+    "operation": "project.directories",
+    "operationID": 2046,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "project.forget",
+    "operation": "project.forget",
+    "operationID": 2047,
+    "empty": true
+  },
+  {
+    "method": "form.request.list",
+    "operation": "form.request.list",
+    "operationID": 4002
+  },
+  {
+    "method": "form.list",
+    "operation": "session.form.list",
+    "operationID": 4026
+  },
+  {
+    "method": "form.create",
+    "operation": "session.form.create",
+    "operationID": 4024
+  },
+  {
+    "method": "form.get",
+    "operation": "session.form.get",
+    "operationID": 4025
+  },
+  {
+    "method": "form.state",
+    "operation": "session.form.state",
+    "operationID": 4028
+  },
+  {
+    "method": "form.reply",
+    "operation": "session.form.reply",
+    "operationID": 4027,
+    "empty": true
+  },
+  {
+    "method": "form.cancel",
+    "operation": "session.form.cancel",
+    "operationID": 4023,
+    "empty": true
+  },
+  {
+    "method": "permission.request.list",
+    "operation": "permission.request.list",
+    "operationID": 4004
+  },
+  {
+    "method": "permission.saved.list",
+    "operation": "permission.saved.list",
+    "operationID": 4005
+  },
+  {
+    "method": "permission.saved.remove",
+    "operation": "permission.saved.remove",
+    "operationID": 4006,
+    "empty": true
+  },
+  {
+    "method": "permission.create",
+    "operation": "session.permission.create",
+    "operationID": 4045
+  },
+  {
+    "method": "permission.list",
+    "operation": "session.permission.list",
+    "operationID": 4047
+  },
+  {
+    "method": "permission.get",
+    "operation": "session.permission.get",
+    "operationID": 4046
+  },
+  {
+    "method": "permission.reply",
+    "operation": "session.permission.reply",
+    "operationID": 4048,
+    "empty": true
+  },
+  {
+    "method": "permission.reject",
+    "operation": "session.permission.reject",
+    "operationID": 4088,
+    "empty": true
+  },
+  {
+    "method": "file.read",
+    "operation": "fs.read",
+    "operationID": 3015
+  },
+  {
+    "method": "file.list",
+    "operation": "fs.list",
+    "operationID": 3014
+  },
+  {
+    "method": "file.find",
+    "operation": "fs.find",
+    "operationID": 3013
+  },
+  {
+    "method": "command.list",
+    "operation": "command.list",
+    "operationID": 2019
+  },
+  {
+    "method": "skill.list",
+    "operation": "skill.list",
+    "operationID": 2057
+  },
+  {
+    "method": "event.subscribe",
+    "operation": "event.subscribe",
+    "operationID": 4000
+  },
+  {
+    "method": "pty.list",
+    "operation": "pty.list",
+    "operationID": 3034
+  },
+  {
+    "method": "pty.create",
+    "operation": "pty.create",
+    "operationID": 3032
+  },
+  {
+    "method": "pty.get",
+    "operation": "pty.get",
+    "operationID": 3033
+  },
+  {
+    "method": "pty.update",
+    "operation": "pty.update",
+    "operationID": 3036
+  },
+  {
+    "method": "pty.remove",
+    "operation": "pty.remove",
+    "operationID": 3035,
+    "empty": true
+  },
+  {
+    "method": "pty.control",
+    "operation": "pty.control",
+    "operationID": 3031
+  },
+  {
+    "method": "pty.connect.token",
+    "operation": "pty.connectToken",
+    "operationID": 3030
+  },
+  {
+    "method": "shell.list",
+    "operation": "shell.list",
+    "operationID": 3042
+  },
+  {
+    "method": "shell.create",
+    "operation": "shell.create",
+    "operationID": 3040
+  },
+  {
+    "method": "shell.get",
+    "operation": "shell.get",
+    "operationID": 3041
+  },
+  {
+    "method": "shell.timeout",
+    "operation": "shell.timeout",
+    "operationID": 3045
+  },
+  {
+    "method": "shell.output",
+    "operation": "shell.output",
+    "operationID": 3043
+  },
+  {
+    "method": "shell.remove",
+    "operation": "shell.remove",
+    "operationID": 3044,
+    "empty": true
+  },
+  {
+    "method": "question.request.list",
+    "operation": "question.request.list",
+    "operationID": 4007
+  },
+  {
+    "method": "question.list",
+    "operation": "session.question.list",
+    "operationID": 4051
+  },
+  {
+    "method": "question.reply",
+    "operation": "session.question.reply",
+    "operationID": 4053,
+    "empty": true
+  },
+  {
+    "method": "question.reject",
+    "operation": "session.question.reject",
+    "operationID": 4052,
+    "empty": true
+  },
+  {
+    "method": "reference.list",
+    "operation": "reference.list",
+    "operationID": 2056
+  },
+  {
+    "method": "projectCopy.create",
+    "operation": "projectCopy.create",
+    "operationID": 3027,
+    "cliResultPath": [
+      "data"
+    ]
+  },
+  {
+    "method": "projectCopy.remove",
+    "operation": "projectCopy.remove",
+    "operationID": 3029,
+    "empty": true
+  },
+  {
+    "method": "projectCopy.refresh",
+    "operation": "projectCopy.refresh",
+    "operationID": 3028,
+    "empty": true
+  },
+  {
+    "method": "vcs.status",
+    "operation": "vcs.status",
+    "operationID": 3052
+  },
+  {
+    "method": "vcs.branch",
+    "operation": "vcs.branch",
+    "operationID": 3050
+  },
+  {
+    "method": "vcs.diff",
+    "operation": "vcs.diff",
+    "operationID": 3051
+  },
+  {
+    "method": "debug.location.list",
+    "operation": "debug.location",
+    "operationID": 3011
+  },
+  {
+    "method": "debug.location.evict",
+    "operation": "debug.location.evict",
+    "operationID": 3012,
+    "empty": true
+  },
+  {
+    "method": "browser.status",
+    "operation": "browser.status",
+    "operationID": 3008
+  },
+  {
+    "method": "browser.tabs",
+    "operation": "browser.tabs",
+    "operationID": 3010
+  },
+  {
+    "method": "browser.start",
+    "operation": "browser.start",
+    "operationID": 3007
+  },
+  {
+    "method": "browser.observe",
+    "operation": "browser.observe",
+    "operationID": 3004
+  },
+  {
+    "method": "browser.open",
+    "operation": "browser.open",
+    "operationID": 3005
+  },
+  {
+    "method": "browser.close",
+    "operation": "browser.close",
+    "operationID": 3001,
+    "empty": true
+  },
+  {
+    "method": "browser.release",
+    "operation": "browser.release",
+    "operationID": 3006,
+    "empty": true
+  },
+  {
+    "method": "browser.action",
+    "operation": "browser.action",
+    "operationID": 3000
+  },
+  {
+    "method": "browser.control",
+    "operation": "browser.control",
+    "operationID": 3002
+  },
+  {
+    "method": "browser.stop",
+    "operation": "browser.stop",
+    "operationID": 3009,
+    "empty": true
+  },
+  {
+    "method": "browser.forget",
+    "operation": "browser.forget",
+    "operationID": 3003,
+    "empty": true
+  },
+  {
+    "method": "isolatedBrowser.status",
+    "operation": "isolatedBrowser.status",
+    "operationID": 3022
+  },
+  {
+    "method": "isolatedBrowser.start",
+    "operation": "isolatedBrowser.start",
+    "operationID": 3021
+  },
+  {
+    "method": "isolatedBrowser.tabs",
+    "operation": "isolatedBrowser.tabs",
+    "operationID": 3024
+  },
+  {
+    "method": "isolatedBrowser.observe",
+    "operation": "isolatedBrowser.observe",
+    "operationID": 3020
+  },
+  {
+    "method": "isolatedBrowser.action",
+    "operation": "isolatedBrowser.action",
+    "operationID": 3018
+  },
+  {
+    "method": "isolatedBrowser.control",
+    "operation": "isolatedBrowser.control",
+    "operationID": 3019
+  },
+  {
+    "method": "isolatedBrowser.stop",
+    "operation": "isolatedBrowser.stop",
+    "operationID": 3023,
+    "empty": true
+  },
+  {
+    "method": "usage.get",
+    "operation": "usage.get",
+    "operationID": 2058
+  },
+  {
+    "method": "usage.report",
+    "operation": "usage.report",
+    "operationID": 2059
+  },
+  {
+    "method": "usage.dashboard",
+    "operation": "usage.dashboard",
+    "operationID": 2070
+  },
+  {
+    "method": "incident.report",
+    "operation": "incident.report",
+    "operationID": 2064
+  },
+  {
+    "method": "incident.recent",
+    "operation": "incident.recent",
+    "operationID": 2065
+  },
+  {
+    "method": "incident.guidance.get",
+    "operation": "incident.guidance.get",
+    "operationID": 2066
+  },
+  {
+    "method": "incident.guidance.clear",
+    "operation": "incident.guidance.clear",
+    "operationID": 2067
+  },
+  {
+    "method": "remote.get",
+    "operation": "remote.get",
+    "operationID": 3037
+  },
+  {
+    "method": "remote.set",
+    "operation": "remote.set",
+    "operationID": 3038
+  },
+  {
+    "method": "keepAwake.get",
+    "operation": "keepAwake.get",
+    "operationID": 3025
+  },
+  {
+    "method": "keepAwake.set",
+    "operation": "keepAwake.set",
+    "operationID": 3026
+  },
+  {
+    "method": "autonomyDefaults.get",
+    "operation": "autonomyDefaults.get",
+    "operationID": 3056
+  },
+  {
+    "method": "autonomyDefaults.set",
+    "operation": "autonomyDefaults.set",
+    "operationID": 3057
+  },
+  {
+    "method": "config.diagnostics",
+    "operation": "config.diagnostics",
+    "operationID": 2020
+  },
+  {
+    "method": "review.list",
+    "operation": "session.review.list",
+    "operationID": 4086
+  },
+  {
+    "method": "review.decide",
+    "operation": "session.review.decide",
+    "operationID": 4087,
+    "empty": true
+  },
+  {
+    "method": "coordination.settings",
+    "operation": "coordination.settings",
+    "operationID": 6000
+  },
+  {
+    "method": "coordination.list",
+    "operation": "coordination.list",
+    "operationID": 6001
+  },
+  {
+    "method": "coordination.create",
+    "operation": "coordination.create",
+    "operationID": 6002
+  },
+  {
+    "method": "coordination.get",
+    "operation": "coordination.get",
+    "operationID": 6003
+  },
+  {
+    "method": "coordination.update",
+    "operation": "coordination.update",
+    "operationID": 6004
+  },
+  {
+    "method": "coordination.delete",
+    "operation": "coordination.delete",
+    "operationID": 6005,
+    "empty": true
+  },
+  {
+    "method": "coordination.attach",
+    "operation": "coordination.attach",
+    "operationID": 6006
+  },
+  {
+    "method": "coordination.detach",
+    "operation": "coordination.detach",
+    "operationID": 6007
+  },
+  {
+    "method": "coordination.board",
+    "operation": "coordination.board",
+    "operationID": 6008
+  },
+  {
+    "method": "dots.get",
+    "operation": "dots.get",
+    "operationID": 2068
+  },
+  {
+    "method": "dots.set",
+    "operation": "dots.set",
+    "operationID": 2069
+  },
+  {
+    "method": "dots.attach",
+    "operation": "dots.attach",
+    "operationID": 2071
+  },
+  {
+    "method": "dots.detach",
+    "operation": "dots.detach",
+    "operationID": 2074
+  },
+  {
+    "method": "dots.remove",
+    "operation": "dots.remove",
+    "operationID": 2075
+  },
+  {
+    "method": "dots.threads",
+    "operation": "dots.threads",
+    "operationID": 2076
+  },
+  {
+    "method": "dots.task.updates",
+    "operation": "dots.task.updates",
+    "operationID": 2077
+  },
+  {
+    "method": "dots.thread.read",
+    "operation": "dots.thread.read",
+    "operationID": 2078
+  },
+  {
+    "method": "dots.thread.send",
+    "operation": "dots.thread.send",
+    "operationID": 2079
+  },
+  {
+    "method": "dots.thread.interrupt",
+    "operation": "dots.thread.interrupt",
+    "operationID": 2080
+  },
+  {
+    "method": "dots.thread.requests",
+    "operation": "dots.thread.requests",
+    "operationID": 2082
+  },
+  {
+    "method": "dots.thread.respond",
+    "operation": "dots.thread.respond",
+    "operationID": 2083
+  },
+  {
+    "method": "dots.resume",
+    "operation": "dots.resume",
+    "operationID": 2081
+  },
+  {
+    "method": "decision.list",
+    "operation": "decision.list",
+    "operationID": 4102
+  },
+  {
+    "method": "sessionInteraction.status",
+    "operation": "session.interaction.status",
+    "operationID": 4107
+  },
+  {
+    "method": "sessionInteraction.request",
+    "operation": "session.interaction.request",
+    "operationID": 4108
+  },
+  {
+    "method": "sessionInteraction.preview",
+    "operation": "session.interaction.preview",
+    "operationID": 4109
+  },
+  {
+    "method": "sessionInteraction.stop",
+    "operation": "session.interaction.stop",
+    "operationID": 4110
+  },
+  {
+    "method": "sessionInteraction.resume",
+    "operation": "session.interaction.resume",
+    "operationID": 4111
+  }
+]

@@ -1,0 +1,479 @@
+use super::*;
+use crate::ui::{Allow, AnswerValue, Decision, FieldKind, RequestKind, ReviewDecision, ReviewKind};
+
+pub(super) struct RequestEditor {
+    pub key: RequestKey,
+    pub item: ui::PendingRequest,
+    values: HashMap<usize, AnswerValue>,
+    opener: Option<FocusHandle>,
+}
+
+impl Desktop {
+    pub(super) fn open_request(&mut self, key: RequestKey, window: &mut Window, cx: &mut App) {
+        if self.sent_requests.contains(&key) {
+            self.notice =
+                Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
+            return;
+        }
+        let Some(item) = key.current(&self.state).cloned() else {
+            return;
+        };
+        self.close_request();
+        self.pane = Pane::Requests;
+        self.find = false;
+        let opener = window.focused(cx);
+        self.request = Some(RequestEditor {
+            key,
+            item,
+            values: HashMap::new(),
+            opener,
+        });
+        window.focus(&self.focus, cx);
+    }
+
+    pub(super) fn close_request(&mut self) {
+        self.request = None;
+        self.inputs
+            .retain(|id, _| !id.starts_with("request-field-"));
+    }
+
+    pub(super) fn dismiss_request(&mut self, window: &mut Window, cx: &mut App) {
+        let opener = self
+            .request
+            .as_mut()
+            .and_then(|request| request.opener.take());
+        self.close_request();
+        window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
+    }
+
+    pub(super) fn answer(
+        &mut self,
+        key: RequestKey,
+        decision: Decision,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.sent_requests.contains(&key) {
+            return;
+        }
+        if !self.request.as_ref().is_some_and(|request| {
+            request.key == key && key.current(&self.state) == Some(&request.item)
+        }) {
+            self.notice = Some("The request changed. Open it again before answering.".into());
+            return;
+        }
+        let Some(intent) = view::decide(&self.state, &key, decision) else {
+            self.notice =
+                Some("Check the answer fields or refresh this request before submitting.".into());
+            return;
+        };
+        if self.write(intent) {
+            self.sent_requests.push(key);
+            self.notice =
+                Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
+            self.dismiss_request(window, cx);
+        }
+    }
+
+    pub(super) fn request_choice(&mut self, index: usize, choice: String, multiple: bool) {
+        if let Some(editor) = &mut self.request {
+            if multiple {
+                let value = editor
+                    .values
+                    .entry(index)
+                    .or_insert_with(|| AnswerValue::Choices(Vec::new()));
+                if let AnswerValue::Choices(values) = value {
+                    if let Some(index) = values.iter().position(|value| value == &choice) {
+                        values.remove(index);
+                    } else {
+                        values.push(choice);
+                    }
+                }
+            } else if editor.values.get(&index) == Some(&AnswerValue::Text(choice.clone())) {
+                editor.values.remove(&index);
+            } else {
+                editor.values.insert(index, AnswerValue::Text(choice));
+            }
+        }
+    }
+
+    pub(super) fn request_value(&mut self, index: usize, value: AnswerValue) {
+        if let Some(editor) = &mut self.request {
+            if editor.values.get(&index) == Some(&value) {
+                editor.values.remove(&index);
+            } else {
+                editor.values.insert(index, value);
+            }
+        }
+    }
+
+    fn read_choices(
+        &self,
+        index: usize,
+        options: &[ui::Choice],
+        multiple: bool,
+        custom: bool,
+    ) -> Result<Option<AnswerValue>, ()> {
+        let selected = self
+            .request
+            .as_ref()
+            .and_then(|request| request.values.get(&index));
+        let extra = custom
+            .then(|| self.field_text(&format!("request-field-{index}")))
+            .filter(|text| !text.is_empty());
+        if multiple {
+            let mut values = match selected {
+                Some(AnswerValue::Choices(choices)) => options
+                    .iter()
+                    .filter(|option| choices.contains(&option.value))
+                    .map(|option| option.value.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            values.extend(extra);
+            Ok((!values.is_empty()).then_some(AnswerValue::Choices(values)))
+        } else {
+            match (selected, extra) {
+                (Some(_), Some(_)) => Err(()),
+                (Some(value), _) => Ok(Some(value.clone())),
+                (None, text) => Ok(text.map(AnswerValue::Text)),
+            }
+        }
+    }
+
+    fn form_answers(&self, fields: &[ui::FormField]) -> ui::FormAnswer {
+        let mut answers = ui::FormAnswer::new();
+        for (index, field) in fields.iter().enumerate() {
+            let value = match &field.kind {
+                FieldKind::Text | FieldKind::Number { .. } => {
+                    let text = self.field_text(&format!("request-field-{index}"));
+                    if text.is_empty() {
+                        None
+                    } else if matches!(field.kind, FieldKind::Number { .. }) {
+                        Some(AnswerValue::Number(text.trim().parse().unwrap_or(f64::NAN)))
+                    } else {
+                        Some(AnswerValue::Text(text))
+                    }
+                }
+                FieldKind::Boolean | FieldKind::External => self
+                    .request
+                    .as_ref()
+                    .and_then(|request| request.values.get(&index).cloned()),
+                FieldKind::Choice {
+                    options,
+                    multiple,
+                    custom,
+                } => self
+                    .read_choices(index, options, *multiple, *custom)
+                    .unwrap_or(Some(AnswerValue::Number(f64::NAN))),
+            };
+            if let Some(value) = value {
+                answers.insert(field.key.clone(), value);
+            }
+        }
+        answers
+    }
+
+    fn request_decision(&self, kind: &RequestKind) -> Result<Decision, ()> {
+        use RequestKind as K;
+        use ReviewKind as R;
+        match kind {
+            K::Form(fields) => Ok(Decision::Form(self.form_answers(fields))),
+            K::Review(R::Form(fields)) => Ok(Decision::Review(ReviewDecision::Form(
+                self.form_answers(fields),
+            ))),
+            K::Question(questions) | K::Review(R::Question(questions)) => {
+                let answers = questions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, q)| {
+                        match self.read_choices(index, &q.choices, q.multiple, q.custom)? {
+                            Some(AnswerValue::Text(text)) => Ok(vec![text]),
+                            Some(AnswerValue::Choices(values)) => Ok(values),
+                            _ => Err(()),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, ()>>()?;
+                Ok(if matches!(kind, K::Review(_)) {
+                    Decision::Review(ReviewDecision::Question(answers))
+                } else {
+                    Decision::Question(answers)
+                })
+            }
+            K::Review(R::SubagentQuestion) => {
+                let answer = self.field_text("request-field-0");
+                if answer.trim().is_empty() {
+                    Err(())
+                } else {
+                    Ok(Decision::Review(ReviewDecision::SubagentQuestion(answer)))
+                }
+            }
+            _ => Err(()),
+        }
+    }
+
+    pub(super) fn submit_form(&mut self, key: RequestKey, window: &mut Window, cx: &mut App) {
+        if self
+            .inputs
+            .iter()
+            .any(|(id, input)| id.starts_with("request-field-") && input.is_composing())
+        {
+            return;
+        }
+        match self
+            .request
+            .as_ref()
+            .filter(|editor| editor.key == key)
+            .ok_or(())
+            .and_then(|editor| self.request_decision(&editor.item.kind))
+        {
+            Ok(decision) => self.answer(key, decision, window, cx),
+            Err(()) => {
+                self.notice = Some("Select or enter valid answers before submitting.".into())
+            }
+        }
+    }
+
+    fn choice_fields(
+        &mut self,
+        index: usize,
+        label: &str,
+        options: &[ui::Choice],
+        modes: (bool, bool),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let mut panel = column();
+        let (multiple, custom) = modes;
+        let selected = self
+            .request
+            .as_ref()
+            .and_then(|request| request.values.get(&index));
+        for (option, choice) in options.iter().enumerate() {
+            let pressed = match selected {
+                Some(AnswerValue::Choices(values)) => values.contains(&choice.value),
+                Some(AnswerValue::Text(value)) => value == &choice.value,
+                _ => false,
+            };
+            panel = panel.child(self.button(
+                format!("request-choice-{index}-{option}"),
+                format!("{label}: {}", view::safe_text(&choice.label)),
+                Some(pressed),
+                Action::RequestChoice(index, choice.value.clone(), multiple),
+            ));
+        }
+        if custom {
+            panel = panel.child("Other answer").child(self.field(
+                &format!("request-field-{index}"),
+                &format!("Other answer for {label}"),
+                "",
+                None,
+                window,
+                cx,
+            ));
+        }
+        panel
+    }
+
+    pub(super) fn request_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
+        use RequestKind as K;
+        use ReviewKind as R;
+        let Some(editor) = &self.request else {
+            return div();
+        };
+        let (key, item) = (editor.key.clone(), editor.item.clone());
+        let mut panel = column()
+            .child(title(&gpui_view::request_label(&item)))
+            .child(view::display(&item.details))
+            .child(self.button(
+                "close-request",
+                "Back to pending requests",
+                None,
+                Action::CloseRequest,
+            ));
+        if key.current(&self.state) != Some(&item) {
+            return panel.child("Refreshing request…");
+        }
+        if matches!(&item.kind, K::Guardrail { .. }) {
+            for (label, action) in [
+                ("Cancel guardrail request", ui::GuardrailRecovery::Cancel),
+                (
+                    "Retry presenting guardrail request",
+                    ui::GuardrailRecovery::Retry,
+                ),
+            ] {
+                panel = panel.child(self.button(
+                    label,
+                    label,
+                    None,
+                    Action::Recover(key.clone(), action),
+                ));
+            }
+        }
+        let review = matches!(&item.kind, K::Review(_));
+        let mut decisions = Vec::new();
+        match &item.kind {
+            K::Permission { allow_always }
+            | K::Guardrail { allow_always }
+            | K::Review(R::Permission { allow_always } | R::Guardrail { allow_always }) => {
+                for (label, reply) in [
+                    ("Approve once", Allow::Once),
+                    ("Always approve", Allow::Always),
+                    ("Reject request", Allow::Reject),
+                ] {
+                    if reply == Allow::Always && !allow_always {
+                        continue;
+                    }
+                    let decision = match &item.kind {
+                        K::Permission { .. } => Decision::Permission {
+                            reply,
+                            message: None,
+                        },
+                        K::Guardrail { .. } => Decision::Guardrail(reply),
+                        K::Review(R::Permission { .. }) => {
+                            Decision::Review(ReviewDecision::Permission(reply))
+                        }
+                        _ => Decision::Review(ReviewDecision::Guardrail(reply)),
+                    };
+                    decisions.push((label, decision));
+                }
+            }
+            K::Form(fields) | K::Review(R::Form(fields)) => {
+                for (index, field) in fields.iter().enumerate() {
+                    let label = view::safe_text(&field.title);
+                    panel = panel.child(title(&label));
+                    if let Some(description) = &field.description {
+                        panel = panel.child(view::safe_text(description));
+                    }
+                    if !field.when.is_empty() {
+                        panel = panel.child("This field applies only when the preceding answers match its conditions.");
+                    }
+                    match &field.kind {
+                        FieldKind::Text | FieldKind::Number { .. } => {
+                            panel = panel.child(self.field(
+                                &format!("request-field-{index}"),
+                                &label,
+                                "",
+                                None,
+                                window,
+                                cx,
+                            ))
+                        }
+                        FieldKind::Choice {
+                            options,
+                            multiple,
+                            custom,
+                        } => {
+                            panel = panel.child(self.choice_fields(
+                                index,
+                                &label,
+                                options,
+                                (*multiple, *custom),
+                                window,
+                                cx,
+                            ));
+                        }
+                        FieldKind::Boolean | FieldKind::External => {
+                            let options: &[(&str, bool)] = if field.kind == FieldKind::Boolean {
+                                &[("Yes", true), ("No", false)]
+                            } else {
+                                &[("I completed the external step", true)]
+                            };
+                            for (name, value) in options {
+                                let value = AnswerValue::Boolean(*value);
+                                let pressed = self
+                                    .request
+                                    .as_ref()
+                                    .and_then(|editor| editor.values.get(&index))
+                                    == Some(&value);
+                                panel = panel.child(self.button(
+                                    format!("request-value-{index}-{name}"),
+                                    format!("{label}: {name}"),
+                                    Some(pressed),
+                                    Action::RequestValue(index, value),
+                                ));
+                            }
+                        }
+                    }
+                }
+                panel = panel.child(self.button(
+                    "submit-form",
+                    "Submit form",
+                    None,
+                    Action::Form(key.clone()),
+                ));
+                decisions.push(if review {
+                    (
+                        "Dismiss review",
+                        Decision::Review(ReviewDecision::DismissQuestion),
+                    )
+                } else {
+                    ("Cancel form", Decision::CancelForm)
+                });
+            }
+            K::Question(questions) | K::Review(R::Question(questions)) => {
+                for (index, q) in questions.iter().enumerate() {
+                    let label = view::safe_text(&q.title);
+                    panel = panel.child(title(&label)).child(self.choice_fields(
+                        index,
+                        &label,
+                        &q.choices,
+                        (q.multiple, q.custom),
+                        window,
+                        cx,
+                    ));
+                }
+                panel = panel.child(self.button(
+                    "submit-answers",
+                    "Submit answers",
+                    None,
+                    Action::Form(key.clone()),
+                ));
+                decisions.push(if review {
+                    (
+                        "Dismiss review",
+                        Decision::Review(ReviewDecision::DismissQuestion),
+                    )
+                } else {
+                    ("Reject question", Decision::RejectQuestion)
+                });
+            }
+            K::Review(R::SubagentQuestion) => {
+                panel = panel
+                    .child(self.field(
+                        "request-field-0",
+                        "Answer to the child Session",
+                        "",
+                        None,
+                        window,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "submit-child-answer",
+                        "Send answer",
+                        None,
+                        Action::Form(key.clone()),
+                    ));
+                decisions.push((
+                    "Dismiss review",
+                    Decision::Review(ReviewDecision::DismissSubagentQuestion),
+                ));
+            }
+            K::Review(R::Recovery) => decisions.extend([
+                (
+                    "Continue Session recovery",
+                    Decision::Review(ReviewDecision::ContinueRecovery),
+                ),
+                (
+                    "Stop Session recovery",
+                    Decision::Review(ReviewDecision::StopRecovery),
+                ),
+            ]),
+        }
+        for (label, decision) in decisions {
+            panel =
+                panel.child(self.button(label, label, None, Action::Answer(key.clone(), decision)));
+        }
+        panel
+    }
+}

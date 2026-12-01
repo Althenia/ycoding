@@ -36,6 +36,44 @@ const RULE: Color = crate::theme::semantic(18);
 
 type Glyph = (String, Color, bool);
 
+#[derive(Default)]
+pub(crate) struct MarkdownCache {
+    width: usize,
+    theme: String,
+    parts: Vec<Option<(String, Vec<Vec<Glyph>>)>>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+impl MarkdownCache {
+    fn rows(&mut self, index: usize, text: &str, width: usize, theme: &str) -> &[Vec<Glyph>] {
+        if self.width != width || self.theme != theme {
+            self.parts.clear();
+            self.width = width;
+            self.theme = theme.to_owned();
+        }
+        if self.parts.len() <= index {
+            self.parts.resize_with(index + 1, || None);
+        }
+        if self.parts[index]
+            .as_ref()
+            .is_none_or(|(source, _)| source != text)
+        {
+            self.parts[index] = Some((text.to_owned(), markdown(text, width, theme)));
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        &self.parts[index].as_ref().unwrap().1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuilds(&self) -> usize {
+        self.rebuilds
+    }
+}
+
 const ORIGIN: usize = 3;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const WHITE: Color = rgb(255, 255, 255);
@@ -188,56 +226,55 @@ fn wrap_text(text: &str, fg: Color, bold: bool, width: usize) -> Vec<Vec<Glyph>>
 
 fn inline(text: &str, base: Color) -> Vec<Glyph> {
     let mut result = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let marked = [
-            ("**", STRONG, true),
-            ("__", STRONG, true),
-            ("`", CODE, false),
-        ]
-        .into_iter()
-        .chain([("*", EMPHASIS, false), ("_", EMPHASIS, false)])
-        .find_map(|(mark, fg, bold)| {
-            let body = rest.strip_prefix(mark)?;
-            let end = body.find(mark).filter(|end| *end > 0)?;
-            Some((mark.len() * 2 + end, &body[..end], fg, bold))
-        });
-        if let Some((consumed, body, fg, bold)) = marked {
-            let body = if fg == CODE {
-                glyphs(body, fg, bold)
-            } else {
-                inline(body, fg)
-                    .into_iter()
-                    .map(|(text, color, strong)| {
-                        (text, if color == base { fg } else { color }, strong || bold)
-                    })
-                    .collect()
-            };
-            result.extend(body);
-            rest = &rest[consumed..];
-            continue;
+    for (index, row) in inline_rows(text, base).into_iter().enumerate() {
+        if index > 0 {
+            result.extend(glyphs(" ", base, false));
         }
-        if let Some(link) = rest.strip_prefix('[')
-            && let Some(close) = link.find("](")
-            && let Some(end) = link[close + 2..].find(')')
-        {
-            result.extend(glyphs(&link[..close], LINK, false));
-            result.push((" ".into(), TEXT, false));
-            result.extend(glyphs(
-                &format!("({})", &link[close + 2..close + 2 + end]),
-                URL,
-                false,
-            ));
-            rest = &link[close + 3 + end..];
-            continue;
+        result.extend(row);
+    }
+    result
+}
+
+fn inline_rows(text: &str, base: Color) -> Vec<Vec<Glyph>> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut result = vec![Vec::new()];
+    let mut styles = Vec::new();
+    let mut links = Vec::new();
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::Strong) => styles.push((STRONG, true)),
+            Event::Start(Tag::Emphasis) => styles.push((EMPHASIS, false)),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                styles.push((LINK, false));
+                links.push(dest_url.into_string());
+            }
+            Event::End(TagEnd::Strong | TagEnd::Emphasis) => {
+                styles.pop();
+            }
+            Event::End(TagEnd::Link) => {
+                styles.pop();
+                if let Some(url) = links.pop() {
+                    result
+                        .last_mut()
+                        .unwrap()
+                        .extend(glyphs(&format!(" ({url})"), URL, false));
+                }
+            }
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                let (fg, bold) = styles.last().copied().unwrap_or((base, false));
+                result.last_mut().unwrap().extend(glyphs(
+                    &text,
+                    fg,
+                    bold || styles.iter().any(|(_, bold)| *bold),
+                ));
+            }
+            Event::Code(text) => result
+                .last_mut()
+                .unwrap()
+                .extend(glyphs(&text, CODE, false)),
+            Event::SoftBreak | Event::HardBreak => result.push(Vec::new()),
+            _ => {}
         }
-        let next = rest
-            .char_indices()
-            .skip(1)
-            .find(|(_, ch)| matches!(ch, '*' | '_' | '`' | '['))
-            .map_or(rest.len(), |(index, _)| index);
-        result.extend(glyphs(&rest[..next], base, false));
-        rest = &rest[next..];
     }
     result
 }
@@ -251,108 +288,115 @@ enum Block {
     Rule,
 }
 
-fn rule(line: &str) -> bool {
-    let compact = line.trim().replace(' ', "");
-    compact.len() >= 3
-        && ["-", "*", "_"]
-            .into_iter()
-            .any(|mark| compact.chars().all(|ch| ch.to_string() == mark))
-}
-
-fn list_item(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim_start();
-    for bullet in ["- ", "* ", "+ "] {
-        if let Some(text) = trimmed.strip_prefix(bullet) {
-            return Some((bullet[..1].to_owned(), text.trim().to_owned()));
-        }
-    }
-    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-    let rest = &trimmed[digits..];
-    if digits > 0 && (rest.starts_with(". ") || rest.starts_with(") ")) {
-        return Some((
-            trimmed[..digits + 1].to_owned(),
-            rest[2..].trim().to_owned(),
-        ));
-    }
-    None
-}
-
 fn blocks(text: &str) -> Vec<Block> {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
     let mut blocks = Vec::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence = &trimmed[..3];
-            let info = trimmed.trim_start_matches(['`', '~']).trim().to_owned();
-            let mut code = Vec::new();
-            for line in lines.by_ref() {
-                if line.trim().starts_with(fence) {
-                    break;
-                }
-                code.push(line.to_owned());
+    let mut events = Parser::new(text).into_offset_iter();
+    let mut lists: Vec<(Option<u64>, usize)> = Vec::new();
+    let mut items = Vec::new();
+    while let Some((event, range)) = events.next() {
+        match event {
+            Event::Start(Tag::Heading { .. }) if lists.is_empty() => {
+                let source = &text[range];
+                let heading = source.lines().next().unwrap_or_default().trim();
+                let heading = heading.trim_start_matches('#').trim();
+                blocks.push(Block::Heading(heading.to_owned()));
             }
-            blocks.push(Block::Code(info, code));
-            continue;
-        }
-        let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
-        if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
-            blocks.push(Block::Heading(trimmed[hashes..].trim().to_owned()));
-            continue;
-        }
-        if rule(trimmed) {
-            blocks.push(Block::Rule);
-            continue;
-        }
-        if let Some(quote) = trimmed.strip_prefix('>') {
-            let mut quoted = vec![quote.trim().to_owned()];
-            while let Some(next) = lines.peek().map(|next| next.trim()) {
-                let Some(quote) = next.strip_prefix('>') else {
-                    break;
+            Event::Start(Tag::Paragraph) if lists.is_empty() => {
+                blocks.push(Block::Paragraph(text[range].trim().to_owned()));
+            }
+            Event::Start(Tag::BlockQuote(_)) if lists.is_empty() => {
+                let lines = text[range]
+                    .lines()
+                    .map(|line| {
+                        line.trim()
+                            .strip_prefix('>')
+                            .unwrap_or(line)
+                            .trim()
+                            .to_owned()
+                    })
+                    .collect();
+                blocks.push(Block::Quote(lines));
+                let mut depth = 1;
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::Start(Tag::BlockQuote(_)) => depth += 1,
+                        Event::End(TagEnd::BlockQuote(_)) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                if !items.is_empty() {
+                    blocks.push(Block::List(std::mem::take(&mut items)));
+                }
+                let info = match kind {
+                    CodeBlockKind::Fenced(info) => info.into_string(),
+                    CodeBlockKind::Indented => String::new(),
                 };
-                quoted.push(quote.trim().to_owned());
-                lines.next();
-            }
-            blocks.push(Block::Quote(quoted));
-            continue;
-        }
-        if let Some(item) = list_item(line) {
-            let mut items = vec![item];
-            while let Some(next) = lines.peek() {
-                if next.trim().is_empty() {
-                    break;
+                let mut content = String::new();
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::Text(text) => content.push_str(&text),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
                 }
-                if let Some(item) = list_item(next) {
-                    items.push(item);
-                } else if let Some(last) = items.last_mut() {
-                    last.1.push(' ');
-                    last.1.push_str(next.trim());
+                blocks.push(Block::Code(
+                    info,
+                    content.lines().map(str::to_owned).collect(),
+                ));
+            }
+            Event::Rule if lists.is_empty() => blocks.push(Block::Rule),
+            Event::Start(Tag::List(start)) => lists.push((start, 0)),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+                if lists.is_empty() && !items.is_empty() {
+                    blocks.push(Block::List(std::mem::take(&mut items)));
                 }
-                lines.next();
             }
-            blocks.push(Block::List(items));
-            continue;
-        }
-        let mut paragraph = trimmed.to_owned();
-        while let Some(next) = lines.peek() {
-            let next = next.trim();
-            if next.is_empty()
-                || next.starts_with('#')
-                || next.starts_with("```")
-                || next.starts_with('>')
-                || rule(next)
-                || list_item(next).is_some()
-            {
-                break;
+            Event::Start(Tag::Item) => {
+                let mut source_lines = text[range].lines();
+                let source = source_lines.next().unwrap_or_default().trim_start();
+                let (start, count) = lists.last_mut().expect("list item");
+                let marker = if let Some(start) = start {
+                    let marker = format!("{}.", *start + *count as u64);
+                    *count += 1;
+                    marker
+                } else {
+                    source.chars().next().unwrap_or('-').to_string()
+                };
+                let mut body = source
+                    .split_once(' ')
+                    .map_or("", |(_, body)| body)
+                    .trim()
+                    .to_owned();
+                for continuation in source_lines {
+                    let continuation = continuation.trim();
+                    if continuation.is_empty()
+                        || continuation.starts_with("```")
+                        || continuation.starts_with("~~~")
+                        || continuation.starts_with("- ")
+                        || continuation.starts_with("* ")
+                        || continuation.starts_with("+ ")
+                    {
+                        break;
+                    }
+                    body.push(' ');
+                    body.push_str(continuation);
+                }
+                items.push((
+                    format!("{}{}", "  ".repeat(lists.len().saturating_sub(1)), marker),
+                    body,
+                ));
             }
-            paragraph.push('\n');
-            paragraph.push_str(next);
-            lines.next();
+            _ => {}
         }
-        blocks.push(Block::Paragraph(paragraph));
     }
     blocks
 }
@@ -372,8 +416,8 @@ fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
                 width,
             )),
             Block::Paragraph(text) => {
-                for line in text.split('\n') {
-                    rows.extend(wrap(&inline(line, TEXT), width));
+                for line in inline_rows(&text, TEXT) {
+                    rows.extend(wrap(&line, width));
                 }
             }
             Block::Quote(lines) => {
@@ -1422,7 +1466,7 @@ fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
     let (left, right) = (1, frame.span().saturating_sub(2));
     frame.blank();
     frame.blank();
-    for (kind, text, number) in lines {
+    for (at, (kind, text, number)) in lines.iter().enumerate() {
         let (fg, row_bg, gutter_bg, body) = match kind {
             '+' => (
                 ADDED,
@@ -1441,7 +1485,52 @@ fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
         let gutter = format!("{number}    ").chars().take(6).collect::<String>();
         let mut content = glyphs(" ", fg, false);
         content.extend(glyphs(&gutter, HINT, false));
-        content.extend(glyphs(&format!("  {body}"), fg, false));
+        let pair = if *kind == '-' {
+            let first = lines[..at]
+                .iter()
+                .rposition(|line| line.0 != '-')
+                .map_or(0, |i| i + 1);
+            let next = lines[at..]
+                .iter()
+                .position(|line| line.0 != '-')
+                .map(|i| at + i);
+            next.and_then(|next| lines.get(next + at - first))
+                .filter(|line| line.0 == '+')
+        } else if *kind == '+' {
+            let first = lines[..at]
+                .iter()
+                .rposition(|line| line.0 != '+')
+                .map_or(0, |i| i + 1);
+            let start = lines[..first]
+                .iter()
+                .rposition(|line| line.0 != '-')
+                .map_or(0, |i| i + 1);
+            lines.get(start + at - first).filter(|line| line.0 == '-')
+        } else {
+            None
+        };
+        if let Some(pair) = pair {
+            let (old, new) = if *kind == '-' {
+                (text.trim_start(), pair.1.trim_start())
+            } else {
+                (pair.1.trim_start(), text.trim_start())
+            };
+            content.extend(glyphs(
+                if *kind == '-' { "  - " } else { "  + " },
+                fg,
+                false,
+            ));
+            for (tag, part) in similar::utils::diff_chars(similar::Algorithm::Myers, old, new) {
+                if tag == similar::ChangeTag::Equal
+                    || (*kind == '-' && tag == similar::ChangeTag::Delete)
+                    || (*kind == '+' && tag == similar::ChangeTag::Insert)
+                {
+                    content.extend(glyphs(part, fg, tag != similar::ChangeTag::Equal));
+                }
+            }
+        } else {
+            content.extend(glyphs(&format!("  {body}"), fg, false));
+        }
         let rows = if frame.clipped { 1 } else { usize::MAX };
         for (index, row) in wrap(&content, right - left)
             .into_iter()
@@ -2192,6 +2281,8 @@ fn structured_patches_completed(part: &Value) -> Vec<Patch> {
 
 pub(crate) struct Assistant<'a> {
     pub app: &'a App,
+    pub active_find: Option<&'a crate::find::Match>,
+    pub markdown_cache: &'a mut MarkdownCache,
     pub root: bool,
     pub closing: bool,
     pub now: u64,
@@ -2258,7 +2349,7 @@ fn complete(rows: &mut [Row]) {
     }
 }
 
-pub(crate) fn assistant(context: &Assistant, message: &Value, width: usize) -> Vec<Line> {
+pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) -> Vec<Line> {
     let mut frame = Frame {
         width,
         lines: Vec::new(),
@@ -2279,6 +2370,9 @@ pub(crate) fn assistant(context: &Assistant, message: &Value, width: usize) -> V
                 let index = texts;
                 texts += 1;
                 if field(part, "text").unwrap_or_default().trim().is_empty() {
+                    if let Some(entry) = context.markdown_cache.parts.get_mut(index) {
+                        *entry = None;
+                    }
                     continue;
                 }
                 complete(&mut rows);
@@ -2310,6 +2404,7 @@ pub(crate) fn assistant(context: &Assistant, message: &Value, width: usize) -> V
             _ => {}
         }
     }
+    context.markdown_cache.parts.truncate(texts);
     let footer_row = field(message, "finish")
         .is_some_and(|finish| !matches!(finish, "tool-calls" | "unknown"))
         || !message["error"].is_null()
@@ -2326,7 +2421,8 @@ pub(crate) fn assistant(context: &Assistant, message: &Value, width: usize) -> V
         match row {
             Row::Text(part, index) => {
                 frame.blank();
-                frame.fill = crate::find::active(context.app)
+                frame.fill = context
+                    .active_find
                     .filter(|found| {
                         found.message == frame.message && found.part == format!("text:{index}")
                     })
@@ -2348,12 +2444,13 @@ pub(crate) fn assistant(context: &Assistant, message: &Value, width: usize) -> V
                     frame.row(0, &glyphs(&label, color, true));
                     frame.blank();
                 }
-                for row in markdown(
+                for row in context.markdown_cache.rows(
+                    index,
                     field(part, "text").unwrap_or_default(),
                     frame.span(),
                     crate::history::theme(context.app),
                 ) {
-                    frame.row(0, &row);
+                    frame.row(0, row);
                 }
                 frame.fill = None;
             }
@@ -2844,6 +2941,82 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn markdown_cache_reuses_unchanged_parts_and_invalidates_inputs() {
+        let mut cache = super::MarkdownCache::default();
+        let settled = cache.rows(0, "**settled**", 80, "ycoding").to_vec();
+        let partial = cache.rows(1, "stream", 80, "ycoding").to_vec();
+        assert_eq!(cache.rebuilds(), 2);
+        assert_eq!(cache.rows(0, "**settled**", 80, "ycoding"), settled);
+        assert_eq!(cache.rows(1, "stream", 80, "ycoding"), partial);
+        assert_eq!(cache.rebuilds(), 2);
+        assert_eq!(
+            cache.rows(1, "streaming", 80, "ycoding"),
+            super::markdown("streaming", 80, "ycoding")
+        );
+        assert_eq!(cache.rebuilds(), 3);
+        assert_eq!(
+            cache.rows(0, "**settled**", 40, "ycoding"),
+            super::markdown("**settled**", 40, "ycoding")
+        );
+        assert_eq!(cache.rebuilds(), 4);
+        assert_eq!(
+            cache.rows(0, "**settled**", 40, "github"),
+            super::markdown("**settled**", 40, "github")
+        );
+        assert_eq!(cache.rebuilds(), 5);
+    }
+
+    #[test]
+    fn nested_markdown_and_streaming_fences_keep_content() {
+        let rows = super::markdown(
+            "- parent\n  - child\n\n```unknown\nunfinished",
+            80,
+            "ycoding",
+        );
+        let text = rows
+            .iter()
+            .map(|row| row.iter().map(|glyph| glyph.0.as_str()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(text.iter().any(|row| row == "- parent"));
+        assert!(text.iter().any(|row| row == "  - child"));
+        assert!(text.iter().any(|row| row == "unfinished"));
+    }
+
+    #[test]
+    fn markdown_keeps_multiline_list_content_and_nested_code() {
+        let rows = super::markdown(
+            "- parent\n  continued\n\n  ```rust\n  let x = 1;\n  ```\n\n- next",
+            80,
+            "ycoding",
+        );
+        let text = rows
+            .iter()
+            .map(|row| row.iter().map(|glyph| glyph.0.as_str()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(text.iter().any(|row| row.contains("continued")));
+        assert!(text.iter().any(|row| row.contains("let x = 1;")));
+        let parent = text.iter().position(|row| row.contains("parent")).unwrap();
+        let code = text
+            .iter()
+            .position(|row| row.contains("let x = 1;"))
+            .unwrap();
+        let next = text.iter().position(|row| row.contains("next")).unwrap();
+        assert!(parent < code && code < next);
+    }
+
+    #[test]
+    fn multiline_emphasis_preserves_text_and_style() {
+        let rows = super::markdown("**first\nsecond**", 80, "ycoding");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(
+                row.iter()
+                    .all(|(_, color, bold)| *color == super::STRONG && *bold)
+            );
+        }
+    }
+
     use crate::{
         session::App,
         terminal::Key,

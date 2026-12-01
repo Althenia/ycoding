@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::{env, sync::Arc};
 #[cfg(target_os = "macos")]
-use ycoding_desktop::{DesktopApplication, appkit, client::NativeClientFactory};
+use ycoding_desktop::{DesktopApplication, client::NativeClientFactory, gpui_host};
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
@@ -40,7 +40,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         preferences,
         Arc::new(NativeClientFactory::new()),
     )?;
-    appkit::run(Box::new(application), layout)?;
+    gpui_host::run(Box::new(application), layout)?;
     Ok(())
 }
 

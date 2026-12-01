@@ -10,6 +10,7 @@ use std::sync::{
 use support::{machine, operation, services, world};
 use ycoding_core::{
     usage_dashboard, usage_view,
+    ycoding_schema::DomainDecode,
     ycoding_store::{Metadata, Options, Store, native},
 };
 use ycoding_protocol::{
@@ -17,6 +18,199 @@ use ycoding_protocol::{
     v5,
 };
 use ycoding_runtime::{Environment, LocalAuth, Settled, Staging, Subscriptions, standard};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
+    fn domain(value: &ycoding_core::ycoding_schema::JsonValue) -> Domain {
+        use ycoding_core::ycoding_schema::JsonValue;
+        match value {
+            JsonValue::Null => Domain::Null,
+            JsonValue::Bool(value) => Domain::Bool(*value),
+            JsonValue::Number(value) => Domain::Number(*value),
+            JsonValue::String(value) => Domain::Text(value.code_units().collect()),
+            JsonValue::Array(values) => Domain::List(values.iter().map(domain).collect()),
+            JsonValue::Object(values) => Domain::Object(
+                values
+                    .iter()
+                    .map(|(key, value)| (key.code_units().collect(), domain(value)))
+                    .collect(),
+            ),
+        }
+    }
+    let store = world().store.clone();
+    store
+        .submit(|tx| {
+            use ycoding_core::ycoding_schema::parse_json;
+            use ycoding_core::ycoding_store::{
+                resources::{UsageAnalyticsRequest, UsageAnalyticsRequestTable},
+                session::Document,
+            };
+            UsageAnalyticsRequestTable::insert(
+                tx,
+                &UsageAnalyticsRequest {
+                    id: "prq_web_dashboard".into(),
+                    session_id: "ses_rich".into(),
+                    project_id: "prj_one".into(),
+                    directory: "/project".into(),
+                    workspace_id: None,
+                    session_updated: 1_789_000_000_000,
+                    agent: "build".into(),
+                    source: "step".into(),
+                    model: Document::new(
+                        parse_json(r#"{"providerID":"fixture","id":"sample"}"#).unwrap(),
+                    )?,
+                    usage_anchor: None,
+                    task_path: Document::new(parse_json("[]").unwrap())?,
+                    request: 1,
+                    attempts: 1,
+                    continuation: "full".into(),
+                    invalidation: "first-request".into(),
+                    prompt_cache_key: "samplekey".into(),
+                    cache_read_reported: Some(1),
+                    tokens: Document::new(
+                        parse_json(
+                            r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}"#,
+                        )
+                        .unwrap(),
+                    )?,
+                    cost: Some(0.25),
+                    timing: None,
+                    time_created: 1_789_000_000_000,
+                    outcome: Some("completed".into()),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    while ycoding_core::ycoding_store::usage_cells::consume(&store)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    let views = usage_view::Service::new(
+        ycoding_core::session::store::Service::new(store.clone()),
+        None,
+    );
+    prepared_support::publish(&store, &views);
+    let mut configured = services(LocalAuth::disabled(), true);
+    let core = configured.core.as_mut().unwrap();
+    let location = ycoding_core::ycoding_schema::location::Ref::decode(
+        &ycoding_core::ycoding_schema::parse_json(r#"{"directory":"/project"}"#).unwrap(),
+    )
+    .unwrap();
+    core.locations
+        .location(location.directory.as_lossless(), None)
+        .unwrap();
+    core.platform_default_location = Some(location);
+    core.provider_usage = Some(Arc::new(|_| Err("Synthetic quota failure".into())));
+    core.usage_dashboard = Some(usage_dashboard::Service::new(
+        views,
+        core.generation.clone(),
+        Arc::new(|| (1_790_000_000_000, 0)),
+    ));
+    let environment = Arc::new(Environment {
+        services: configured,
+        urls: vec![],
+        subscriptions: Subscriptions::default(),
+        uploads: Staging::default(),
+    });
+    let descriptor = operation("usage.dashboard");
+    let dispatcher = standard().unwrap();
+    for zone in [Some("Asia/Bangkok"), None] {
+        let (from, to, month) = if zone.is_some() {
+            (
+                1_787_331_600_000_i64,
+                1_789_923_600_000_i64,
+                1_788_195_600_000_i64,
+            )
+        } else {
+            (
+                1_787_356_800_000_i64,
+                1_789_948_800_000_i64,
+                1_788_220_800_000_i64,
+            )
+        };
+        let tz = zone.map_or(String::new(), |zone| format!(r#", "timeZone":"{zone}""#));
+        let input = format!(
+            r#"{{"refresh":true,"daily":{{"group":"day","from":{from},"to":{to}{tz},"limit":30,"sort":"key","order":"asc"}},"monthly":{{"group":"model","from":{month},"to":{to}{tz},"limit":200,"sort":"cost","order":"desc"}},"breakdown":{{"group":"model","from":{from},"to":{to}{tz},"offset":0,"limit":25,"sort":"cost","order":"desc"}}}}"#
+        );
+        let parsed = ycoding_core::ycoding_schema::parse_json(&input).unwrap();
+        let request =
+            ycoding_core::ycoding_schema::usage_dashboard::Input::decode(&parsed).unwrap();
+        let dashboard = environment
+            .services
+            .core
+            .as_ref()
+            .unwrap()
+            .usage_dashboard
+            .as_ref()
+            .unwrap();
+        let first = dashboard.read(
+            ycoding_core::ycoding_schema::usage_dashboard::Quota::Preparing,
+            &request,
+        );
+        assert!(
+            matches!(
+                first,
+                ycoding_core::ycoding_schema::usage_dashboard::Info::Preparing
+            ),
+            "{zone:?}: {first:?}"
+        );
+        store
+            .analytics()
+            .unwrap()
+            .prepare_presentations()
+            .expect("presentation preparation");
+        for refresh in [true, false] {
+            let parsed = ycoding_core::ycoding_schema::parse_json(
+                &input.replace("\"refresh\":true", &format!("\"refresh\":{refresh}")),
+            )
+            .unwrap();
+            let payload = domain_json::encode(
+                &descriptor.request_type,
+                &Domain::Object(vec![("payload".encode_utf16().collect(), domain(&parsed))]),
+                65536,
+            )
+            .unwrap();
+            let Settled::Result(result) = dispatcher
+                .invoke(
+                    environment.clone(),
+                    "usage-test".into(),
+                    v5::Request {
+                        request_id: format!("usage-{zone:?}-{refresh}"),
+                        operation_id: descriptor.operation_id,
+                        scope: machine(),
+                        payload,
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("inline result expected")
+            };
+            let Some(v5::result::Outcome::Success(success)) = result.outcome else {
+                panic!("wire request failed")
+            };
+            let result = v5::UsageDashboardResult::decode(success.payload.as_slice()).unwrap();
+            let Some(v5::usage_dashboard_info::Kind::Value3(ready)) = result.data.kind else {
+                panic!("{zone:?}: {:?}", result.data);
+            };
+            assert_eq!(ready.summary.logical, 1);
+            assert!(matches!(
+                ready.quota.kind,
+                Some(v5::usage_dashboard_quota::Kind::Value3(_))
+            ));
+            for report in [ready.daily, ready.monthly, ready.breakdown] {
+                let report = report.expect("requested report");
+                assert_eq!(report.total.logical, 1, "{zone:?}");
+                assert_eq!(report.total.cost, Some(0.25), "{zone:?}");
+            }
+        }
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_stage_returns_preparing_without_provider_resolution_or_pricing_even_on_refresh() {

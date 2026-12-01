@@ -209,7 +209,7 @@ fn top(spec: &Spec) -> usize {
 
 impl List {
     pub fn key(&mut self, key: Key, spec: &Spec, size: (usize, usize)) -> Outcome {
-        let layout = layout(spec, &self.filter.text, size);
+        let layout = layout(spec, &self.filter.text(), size);
         let count = layout.order.len();
         let delta = match key {
             Key::Escape => return Outcome::Close,
@@ -228,9 +228,9 @@ impl List {
             Key::Home => -(self.selected as isize),
             Key::End => count as isize - 1 - self.selected as isize,
             key if spec.filter => {
-                let before = self.filter.text.clone();
+                let before = self.filter.text().clone();
                 self.filter.edit(key);
-                if self.filter.text != before {
+                if self.filter.text() != before {
                     self.selected = 0;
                     self.offset = 0;
                 }
@@ -267,7 +267,7 @@ impl List {
     }
 
     pub fn focused(&self, spec: &Spec, size: (usize, usize)) -> Option<usize> {
-        layout(spec, &self.filter.text, size)
+        layout(spec, &self.filter.text(), size)
             .order
             .get(self.selected)
             .copied()
@@ -275,7 +275,7 @@ impl List {
 }
 
 pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
-    let layout = layout(spec, &list.filter.text, size);
+    let layout = layout(spec, &list.filter.text(), size);
     let view = viewport(spec, &layout, size);
     let (x, _, width, _) = dialog::palette_geometry(size);
     let y = (size.1 as f64 / 4.0).round() as usize;
@@ -300,7 +300,7 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
     if spec.filter {
         lines.push(blank());
         lines.push(blank());
-        if list.filter.text.is_empty() {
+        if list.filter.text().is_empty() {
             lines.push(row(
                 width,
                 vec![
@@ -310,7 +310,7 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
             ));
         } else {
             let room = width.saturating_sub(9);
-            let shown = terminal::trim_cells(&terminal::safe(&list.filter.text), room);
+            let shown = terminal::trim_cells(&terminal::safe(&list.filter.text()), room);
             lines.push(row(width, vec![(6, shown, style(TEXT, PANEL, false))]));
             cursor = Some((
                 x + 6 + list.filter.cursor_cells().min(room),
@@ -320,7 +320,7 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
         lines.push(blank());
     }
     if layout.order.is_empty() {
-        let message = if list.filter.text.is_empty() {
+        let message = if list.filter.text().is_empty() {
             "No items available"
         } else {
             "No results found"
@@ -466,16 +466,16 @@ pub(crate) fn prompt(
     let blank = || row(panel, Vec::new());
     let content = panel.saturating_sub(1);
     let room = panel.saturating_sub(10);
-    let value = if input.text.is_empty() {
+    let value = if input.text().is_empty() {
         (6, placeholder.to_owned(), style(SUBDUED, PANEL, false))
     } else if mask {
         (
             6,
-            "•".repeat(input.text.chars().count().min(room)),
+            "•".repeat(input.text().chars().count().min(room)),
             style(FORMFIELD, PANEL, false),
         )
     } else {
-        let text = terminal::trim_cells(&terminal::safe(&input.text), room);
+        let text = terminal::trim_cells(&terminal::safe(&input.text()), room);
         (6, text, style(FORMFIELD, PANEL, false))
     };
     let mut lines = vec![

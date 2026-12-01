@@ -409,7 +409,7 @@ pub(crate) fn arrive(app: &mut App) {
 }
 
 fn goal_command(app: &mut App, candidate: Option<String>) -> Next {
-    let draft = app.draft.text.clone();
+    let draft = app.draft.text().clone();
     if app.id.is_none() {
         return landing_goal(app, candidate);
     }
@@ -431,7 +431,8 @@ fn goal_command(app: &mut App, candidate: Option<String>) -> Next {
 }
 
 pub(crate) fn submit(app: &mut App) -> Option<Next> {
-    let text = app.draft.text.trim();
+    let draft_text = app.draft.text();
+    let text = draft_text.trim();
     let rest = text.strip_prefix("/goal")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
@@ -455,7 +456,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     match key {
         Key::Escape => app.actions.prompt = None,
         Key::Enter => {
-            let value = prompt.input.text.trim().to_owned();
+            let value = prompt.input.text().trim().to_owned();
             if value.is_empty() {
                 return Next::None;
             }
@@ -624,7 +625,7 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
         (Op::GoalCommand(_, message, draft), Ok(mut state)) => {
             if current {
                 app.autonomy = state["data"].take();
-                if app.draft.text == draft {
+                if app.draft.text() == draft {
                     app.draft.clear();
                 }
             }
@@ -690,14 +691,14 @@ fn prompt_panel(prompt: &Prompt, (width, height): (usize, usize)) -> Panel {
     let blank = || dialog::row(panel, Vec::new());
     let content = panel.saturating_sub(1);
     let room = panel.saturating_sub(10);
-    let input = if prompt.input.text.is_empty() {
+    let input = if prompt.input.text().is_empty() {
         (
             6,
             prompt.form.placeholder().to_owned(),
             style(SUBDUED, PANEL, false),
         )
     } else {
-        let text = terminal::trim_cells(&terminal::safe(&prompt.input.text), room);
+        let text = terminal::trim_cells(&terminal::safe(&prompt.input.text()), room);
         (6, text, style(FORMFIELD, PANEL, false))
     };
     let lines = vec![
@@ -1004,7 +1005,7 @@ mod tests {
         let size = (110, 50);
         let mut app = self::app(manual(false));
         assert_eq!(typed(&mut app, "/goal", size), None);
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         let failures = check("goal", &app, size).into_iter().collect::<Vec<_>>();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
         for ch in "ship it".chars() {
@@ -1086,7 +1087,7 @@ mod tests {
             )
         );
         settle(&mut app, "ses_palette_keyboard", op, Err("busy".into()));
-        assert_eq!(app.draft.text, "/goal  land the rail ");
+        assert_eq!(app.draft.text(), "/goal  land the rail ");
         assert_eq!(
             app.actions.toast.as_ref().unwrap().title.as_deref(),
             Some("Failed to set goal")
@@ -1112,7 +1113,7 @@ mod tests {
             op,
             Ok(json!({"data": {}})),
         );
-        assert_eq!(app.draft.text, "second");
+        assert_eq!(app.draft.text(), "second");
         app.draft.clear();
         app.transcript.info["revert"] = json!({"messageID": "msg_4"});
         app.press(Key::Ctrl('x'), size);
@@ -1312,7 +1313,7 @@ mod tests {
         assert_eq!(destination(&app).as_deref(), Some("ses_forked"));
         app.id = Some("ses_forked".into());
         arrive(&mut app);
-        assert_eq!(app.draft.text, "Plan the rail\nwith sections");
+        assert_eq!(app.draft.text(), "Plan the rail\nwith sections");
         assert!(destination(&app).is_none());
         app.draft.clear();
         typed(&mut app, "/fork", size);
@@ -1491,7 +1492,7 @@ mod tests {
         assert!(app.actions.goal_after.is_none());
         app.models = vec![json!({"providerID": "test", "id": "test-model"})];
         app.press(Key::Enter, size);
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         assert_eq!(app.actions.landing_goal.as_deref(), Some("ship the rail"));
         assert!(due(&mut app).is_none());
         created(&mut app, "ses_new");

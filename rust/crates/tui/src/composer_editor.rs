@@ -1,0 +1,383 @@
+use crate::{
+    clipboard,
+    editor_buffer::Buffer,
+    terminal::{self, Key},
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Default)]
+pub(crate) struct Editor {
+    buffer: Buffer,
+    pub pasted: bool,
+}
+
+impl Editor {
+    pub fn text(&self) -> String {
+        self.buffer.text()
+    }
+    pub fn cursor(&self) -> usize {
+        self.buffer.cursor()
+    }
+
+    pub fn replace(&mut self, text: &str) {
+        self.clear();
+        self.insert(text);
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        if self.text().len().saturating_add(text.len()) <= 65_536 {
+            let at = self.buffer.visible_cursor();
+            self.buffer.replace(at, at, text);
+        }
+    }
+
+    pub fn paste(&mut self, text: String, compact: bool) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = terminal::safe_multiline(&normalized);
+        let trimmed = normalized.trim();
+        let lines = trimmed.matches('\n').count() + 1;
+        self.pasted = true;
+        if self.text().len().saturating_add(normalized.len()) > 65_536 {
+            return;
+        }
+        if compact && (lines >= 3 || trimmed.len() > 150) {
+            let at = self.buffer.visible_cursor();
+            self.buffer
+                .insert_token(at, &format!("[Pasted ~{lines} lines]"), &normalized);
+        } else {
+            self.insert(&normalized);
+        }
+    }
+
+    pub(crate) fn attach(&mut self, files: Vec<clipboard::File>) {
+        for file in files {
+            let kind = if file.mime == "application/pdf" {
+                "PDF"
+            } else if file.mime.contains("excel") || file.mime.contains("spreadsheet") {
+                "Excel"
+            } else {
+                "Image"
+            };
+            let count = self
+                .buffer
+                .tokens
+                .iter()
+                .filter(|token| {
+                    token.file.as_ref().is_some_and(|file| match kind {
+                        "PDF" => file.mime == "application/pdf",
+                        "Excel" => file.mime.contains("excel") || file.mime.contains("spreadsheet"),
+                        _ => file.mime.starts_with("image/"),
+                    })
+                })
+                .count()
+                + 1;
+            let label = format!("[{kind} {count}]");
+            if self.text().len().saturating_add(label.len()) > 65_536 {
+                continue;
+            }
+            let at = self.buffer.visible_cursor();
+            self.buffer.insert_token(at, &label, &label);
+            self.buffer
+                .tokens
+                .iter_mut()
+                .find(|token| token.start == at)
+                .unwrap()
+                .file = Some(file);
+            self.pasted = true;
+            self.insert(" ");
+        }
+    }
+
+    pub(crate) fn attachments(&self) -> Vec<clipboard::File> {
+        self.buffer
+            .tokens
+            .iter()
+            .filter_map(|token| token.file.clone())
+            .collect()
+    }
+
+    fn token_offset(&self, offset: usize) -> usize {
+        self.buffer
+            .tokens
+            .iter()
+            .filter(|token| token.end <= offset)
+            .fold(offset, |at, token| {
+                at - (token.end - token.start) + token.payload.len()
+            })
+    }
+
+    pub(crate) fn attachment_mentions(&self) -> Vec<serde_json::Value> {
+        let text = self.text();
+        self.buffer.tokens.iter().filter(|token| token.file.is_some()).map(|token| {
+            let start = self.token_offset(token.start);
+            let end = start + token.payload.len();
+            serde_json::json!({"start": text[..start].encode_utf16().count(), "end": text[..end].encode_utf16().count(), "text": token.payload})
+        }).collect()
+    }
+
+    pub(crate) fn reference(&mut self, path: &str, directory: &str, start: u64, end: u64) {
+        let Ok(mut uri) = url::Url::from_file_path(path) else {
+            return;
+        };
+        uri.query_pairs_mut()
+            .append_pair("start", &start.to_string());
+        if end > start {
+            uri.query_pairs_mut().append_pair("end", &end.to_string());
+        }
+        let display = std::path::Path::new(path)
+            .strip_prefix(directory)
+            .ok()
+            .filter(|value| !value.as_os_str().is_empty())
+            .and_then(|value| value.to_str())
+            .unwrap_or(path);
+        let name = format!(
+            "{display}#{start}{}",
+            if end > start {
+                format!("-{end}")
+            } else {
+                String::new()
+            }
+        );
+        let label = format!("@{name}");
+        if self.text().len().saturating_add(label.len()) > 65_536 {
+            return;
+        }
+        let at = self.buffer.visible_cursor();
+        self.buffer.insert_token(at, &label, &label);
+        self.buffer
+            .tokens
+            .iter_mut()
+            .find(|token| token.start == at)
+            .unwrap()
+            .reference = Some((uri.to_string(), name));
+        let cursor = self.buffer.visible_cursor();
+        if !self.buffer.visible()[cursor..].starts_with(' ') {
+            self.insert(" ");
+        }
+    }
+
+    pub(crate) fn references(&self) -> Vec<serde_json::Value> {
+        let text = self.text();
+        self.buffer.tokens.iter().filter_map(|token| token.reference.as_ref().map(|(uri, name)| {
+            let start = self.token_offset(token.start);
+            let end = start + token.payload.len();
+            serde_json::json!({"uri":uri,"name":name,"mention":{"start":text[..start].encode_utf16().count(),"end":text[..end].encode_utf16().count(),"text":token.payload}})
+        })).collect()
+    }
+
+    pub(crate) fn place_cursor(&mut self, row: usize, col: usize, width: usize, height: usize) {
+        let width = width.max(1);
+        let absolute = self.view(width, usize::MAX).1.1;
+        let target = absolute.saturating_sub(height.saturating_sub(1)) + row;
+        let text = self.buffer.visible();
+        let mut candidates = vec![(0usize, 0usize, 0usize)];
+        let (mut y, mut x) = (0usize, 0usize);
+        for (offset, part) in text.grapheme_indices(true) {
+            let end = offset + part.len();
+            let start = self
+                .buffer
+                .tokens
+                .iter()
+                .find(|token| token.start <= offset && offset < token.end)
+                .map_or(offset, |token| {
+                    if (offset - token.start) * 2 < token.end - token.start {
+                        token.start
+                    } else {
+                        token.end
+                    }
+                });
+            let finish = self
+                .buffer
+                .tokens
+                .iter()
+                .find(|token| token.start < end && end <= token.end)
+                .map_or(end, |token| {
+                    if (end - token.start) * 2 < token.end - token.start {
+                        token.start
+                    } else {
+                        token.end
+                    }
+                });
+            if part == "\n" {
+                candidates.push((y, x.min(width), start));
+                y += 1;
+                x = 0;
+                candidates.push((y, x, finish));
+                continue;
+            }
+            for visible in terminal::safe_multiline(part).graphemes(true) {
+                let cells = terminal::cell_width(visible).min(width);
+                if x + cells > width {
+                    y += 1;
+                    x = 0;
+                }
+                candidates.push((y, x, start));
+                x += cells;
+                candidates.push(if x == width {
+                    (y + 1, 0, finish)
+                } else {
+                    (y, x, finish)
+                });
+            }
+        }
+        if let Some((_, _, at)) = candidates
+            .into_iter()
+            .filter(|(y, _, _)| *y == target)
+            .min_by_key(|(_, x, _)| x.abs_diff(col))
+        {
+            self.buffer.place(at);
+        }
+    }
+
+    pub fn cursor_cells(&self) -> usize {
+        terminal::cell_width(&terminal::safe(&self.text()[..self.cursor()]))
+    }
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn edit(&mut self, input: Key) {
+        let text = self.buffer.visible();
+        let cursor = self.buffer.visible_cursor();
+        let previous = || {
+            self.buffer
+                .tokens
+                .iter()
+                .find(|token| token.end == cursor)
+                .map_or_else(
+                    || {
+                        text[..cursor]
+                            .grapheme_indices(true)
+                            .next_back()
+                            .map_or(0, |(at, _)| at)
+                    },
+                    |token| token.start,
+                )
+        };
+        let next = || {
+            self.buffer
+                .tokens
+                .iter()
+                .find(|token| token.start == cursor)
+                .map_or_else(
+                    || cursor + text[cursor..].graphemes(true).next().map_or(0, str::len),
+                    |token| token.end,
+                )
+        };
+        match input {
+            Key::Char(ch) => {
+                let mut bytes = [0; 4];
+                self.insert(ch.encode_utf8(&mut bytes));
+            }
+            Key::Paste(text) => self.paste(text, false),
+            Key::Newline => self.insert("\n"),
+            Key::Left | Key::Ctrl('b') => self.buffer.place(previous()),
+            Key::Right | Key::Ctrl('f') => self.buffer.place(next()),
+            Key::Ctrl('a') | Key::Home => self
+                .buffer
+                .place(text[..cursor].rfind('\n').map_or(0, |at| at + 1)),
+            Key::Ctrl('e') | Key::End => self.buffer.place(
+                text[cursor..]
+                    .find('\n')
+                    .map_or(text.len(), |at| cursor + at),
+            ),
+            Key::Up | Key::Down => {
+                let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+                let column = text[start..cursor].graphemes(true).count();
+                let target = if input == Key::Up {
+                    start
+                        .checked_sub(1)
+                        .map(|at| text[..at].rfind('\n').map_or(0, |at| at + 1))
+                } else {
+                    text[cursor..].find('\n').map(|at| cursor + at + 1)
+                };
+                if let Some(target) = target {
+                    let line = text[target..].split('\n').next().unwrap_or_default();
+                    self.buffer.place(
+                        target
+                            + line
+                                .grapheme_indices(true)
+                                .nth(column)
+                                .map_or(line.len(), |(at, _)| at),
+                    );
+                }
+            }
+            Key::Backspace => self.buffer.backspace(),
+            Key::Delete => self.buffer.replace(cursor, next(), ""),
+            Key::Ctrl('u') => self.buffer.replace(
+                text[..cursor].rfind('\n').map_or(0, |at| at + 1),
+                cursor,
+                "",
+            ),
+            Key::Ctrl('k') => self.buffer.replace(
+                cursor,
+                text[cursor..]
+                    .find('\n')
+                    .map_or(text.len(), |at| cursor + at),
+                "",
+            ),
+            Key::Ctrl('w') => {
+                let line = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+                let before = &text[line..cursor];
+                let end = before.trim_end_matches(char::is_whitespace).len();
+                let start = before[..end]
+                    .char_indices()
+                    .rev()
+                    .find(|(_, ch)| ch.is_whitespace())
+                    .map_or(0, |(at, ch)| at + ch.len_utf8());
+                self.buffer.replace(line + start, cursor, "");
+            }
+            _ => {}
+        }
+        if self.text().is_empty() {
+            self.pasted = false;
+        }
+    }
+
+    pub fn view(&self, width: usize, height: usize) -> (Vec<String>, (usize, usize)) {
+        let width = width.max(1);
+        let display = self.buffer.visible();
+        let cursor = self.buffer.visible_cursor();
+        let mut lines = terminal::wrap(&display, width);
+        let before = terminal::wrap(&display[..cursor], width);
+        let mut row = before.len().saturating_sub(1);
+        let mut column = before.last().map_or(0, |line| terminal::cell_width(line));
+        if column >= width {
+            row += 1;
+            column = 0;
+            if row >= lines.len() {
+                lines.push(String::new());
+            }
+        }
+        let first = row.saturating_sub(height.saturating_sub(1));
+        (
+            lines.into_iter().skip(first).take(height).collect(),
+            (column, row.saturating_sub(first)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_delete_removes_compact_paste_as_one_unit() {
+        let mut editor = Editor::default();
+        editor.insert("before ");
+        editor.paste("one\ntwo\nthree".into(), true);
+        editor.edit(Key::Ctrl('w'));
+        assert_eq!(editor.text(), "before ");
+    }
+
+    #[test]
+    fn reference_offsets_follow_expanded_compact_paste() {
+        let mut editor = Editor::default();
+        editor.paste("😀\nsecond\nthird".into(), true);
+        editor.reference("/repo/a.rs", "/repo", 1, 1);
+        let text = editor.text();
+        assert_eq!(editor.cursor(), text.len());
+        let expected = "😀\nsecond\nthird".encode_utf16().count();
+        assert_eq!(editor.references()[0]["mention"]["start"], expected);
+    }
+}

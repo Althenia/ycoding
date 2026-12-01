@@ -111,7 +111,7 @@ pub(crate) fn key(servers: &[Value], state: &mut Dialog, key: Key, size: (usize,
     }
     let servers = sorted(servers);
     let options = options(&servers);
-    let view = View::new(&options, &state.select.filter.text, &[]);
+    let view = View::new(&options, &state.select.filter.text(), &[]);
     let focused = view
         .order
         .get(state.select.selected)
@@ -161,7 +161,7 @@ pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> 
     }
     let servers = sorted(servers);
     let options = options(&servers);
-    let view = View::new(&options, &state.select.filter.text, &[]);
+    let view = View::new(&options, &state.select.filter.text(), &[]);
     let mut panel = dialog::select_panel(
         "MCP servers",
         &state.select,

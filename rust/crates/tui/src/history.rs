@@ -220,7 +220,8 @@ fn centered(index: usize, count: usize, viewport: usize) -> usize {
 }
 
 pub(crate) fn submit(app: &mut App) -> Option<Next> {
-    let text = app.draft.text.trim();
+    let draft_text = app.draft.text();
+    let text = draft_text.trim();
     let rest = text.strip_prefix("/daybreak")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
@@ -391,7 +392,7 @@ pub(crate) fn followed(
     matches: impl Fn(usize) -> bool,
 ) -> Select {
     let mut select = select.clone();
-    let view = View::new(options, &select.filter.text, &[]);
+    let view = View::new(options, &select.filter.text(), &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     follow(&mut select, &view, viewport, matches);
     select
@@ -503,7 +504,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     match dialog {
         Dialog::Timeline(mut select, message) => {
             let (options, targets) = timeline(app, crate::fork::local_offset);
-            let view = View::new(&options, &select.filter.text, &[]);
+            let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             follow(&mut select, &view, viewport, |at| {
                 targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
@@ -520,7 +521,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     }
                 },
                 Outcome::None => {
-                    let view = View::new(&options, &select.filter.text, &[]);
+                    let view = View::new(&options, &select.filter.text(), &[]);
                     let target = view.order.get(select.selected).map(|at| &targets[*at]);
                     if let Some(Some((id, _))) = target {
                         app.transcript.anchor = Some(crate::transcript::Anchor {
@@ -537,7 +538,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         Dialog::Message(mut select, id, text) => {
             let options = message_options();
-            let view = View::new(&options, &select.filter.text, &[]);
+            let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             match select.key(key, &view, viewport) {
                 Outcome::Close => Next::None,
@@ -597,7 +598,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         Dialog::Result(mut select, path) => {
             let options = result_options(&path);
-            let view = View::new(&options, &select.filter.text, &[]);
+            let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             match select.key(key, &view, viewport) {
                 Outcome::Close => Next::None,
@@ -623,7 +624,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         Dialog::Themes(mut select, fresh) => {
             let options = theme_options(app);
-            let view = View::new(&options, &select.filter.text, &[]);
+            let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             if fresh {
                 select.offset = centered(select.selected, options.len(), viewport);
@@ -633,7 +634,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 Key::Right => Key::Down,
                 key => key,
             };
-            let before = select.filter.text.clone();
+            let before = select.filter.text().clone();
             match select.key(key, &view, viewport) {
                 Outcome::Close => {
                     app.history.preview = None;
@@ -657,9 +658,9 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     Next::None
                 }
                 Outcome::None => {
-                    let view = View::new(&options, &select.filter.text, &[]);
-                    app.history.preview = if select.filter.text != before {
-                        (!select.filter.text.is_empty())
+                    let view = View::new(&options, &select.filter.text(), &[]);
+                    app.history.preview = if select.filter.text() != before {
+                        (!select.filter.text().is_empty())
                             .then(|| view.order.first().map(|at| options[*at].title.clone()))
                             .flatten()
                     } else {
@@ -685,7 +686,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 crate::cycle::select(app, &input, Some(None));
                 return Next::None;
             }
-            let view = View::new(&options, &select.filter.text, &[]);
+            let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             match select.key(key, &view, viewport) {
                 Outcome::Close => {}
@@ -990,7 +991,7 @@ fn panel(
     connected: &[usize],
     hints: &[(&str, &str)],
 ) -> Panel {
-    let view = View::new(options, &select.filter.text, &[]);
+    let view = View::new(options, &select.filter.text(), &[]);
     let mut panel = dialog::select_panel(title, select, options, &view, size, Layout::Dialog);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     if !view.order.is_empty() && !connected.is_empty() {
@@ -1497,7 +1498,7 @@ mod tests {
             size,
         );
         assert!(submit(&mut app).is_some());
-        assert_eq!(app.draft.text, "");
+        assert_eq!(app.draft.text(), "");
         settle(
             &mut app,
             Done {

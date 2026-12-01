@@ -3,7 +3,7 @@ use crate::{
     decision::{self, Call},
     launch::{Selection, Target, random_hex},
     shell,
-    terminal::{Editor, Key, Terminal},
+    terminal::{self, Editor, Key, Terminal},
     transcript::{Event, PAGE, Transcript},
     view, wire,
 };
@@ -31,6 +31,7 @@ pub(crate) struct App {
     pub id: Option<String>,
     pub transcript: Transcript,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
+    presentation_time: Option<u64>,
     pub recall: crate::recall::Recall,
     pub editor_selection: Option<Value>,
     pub editor_sent: bool,
@@ -205,7 +206,8 @@ impl Prompt {
         commands: &[Value],
         skills: &[Value],
     ) -> Option<Self> {
-        let text = draft.text.trim();
+        let draft_text = draft.text();
+        let text = draft_text.trim();
         if text.is_empty() {
             return None;
         }
@@ -233,7 +235,7 @@ impl Prompt {
             None
         };
         Some(Self {
-            text: draft.text.clone(),
+            text: draft.text().clone(),
             delivery,
             command,
             skill,
@@ -595,7 +597,7 @@ impl App {
                 }
                 submission.prompt.uploaded.extend(files);
                 let call = submission.admission(id);
-                if self.draft.text == submission.prompt.text
+                if self.draft.text() == submission.prompt.text
                     && self.draft.attachments() == submission.prompt.files
                 {
                     self.draft.clear();
@@ -722,6 +724,7 @@ impl App {
             id,
             transcript: Transcript::default(),
             transcript_layout: std::cell::RefCell::default(),
+            presentation_time: None,
             recall: crate::recall::Recall::default(),
             editor_selection: None,
             editor_sent: false,
@@ -956,6 +959,31 @@ impl App {
         self.danger = danger;
     }
 
+    fn changes_result(&mut self, result: io::Result<Vec<Value>>) {
+        match result {
+            Ok(groups) => {
+                if let Modal::Changes { selected, detail } = &mut self.modal {
+                    let old = self.changes.get(*selected);
+                    let index = old.and_then(|old| {
+                        groups.iter().position(|item| {
+                            item["path"] == old["path"]
+                                && item["placementMessageID"] == old["placementMessageID"]
+                        })
+                    });
+                    *selected = index.unwrap_or(0);
+                    if index.is_none() {
+                        *detail = None;
+                    }
+                }
+                self.changes = groups;
+                self.changes_status.clear();
+            }
+            Err(error) => {
+                self.changes_status = format!("Captured changes unavailable · {error}");
+            }
+        }
+    }
+
     fn switch(&mut self, id: String) {
         if self.id.as_ref() == Some(&id) {
             self.modal = Modal::None;
@@ -1032,6 +1060,10 @@ impl App {
 
     fn can_write(&self) -> bool {
         self.online && self.fresh && self.busy.is_none()
+    }
+
+    pub(crate) fn presentation_time(&self) -> u64 {
+        self.presentation_time.unwrap_or_else(epoch_millis)
     }
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
@@ -1243,6 +1275,11 @@ impl App {
             Key::Click { row, col } => {
                 if matches!(self.modal, Modal::None) {
                     use crate::terminal::Hit;
+                    if view::btw_back_hit(self, dimensions, row, col)
+                        && let Some(parent) = wire::field(&self.transcript.info, "parentID")
+                    {
+                        return Action::Switch(parent.to_owned());
+                    }
                     if let Some((draft_row, draft_col, width, height)) =
                         view::composer_hit(self, dimensions, row, col)
                     {
@@ -1289,7 +1326,7 @@ impl App {
                         return Action::None;
                     }
                     let (options, promoted, _) = crate::palette::options(self, dimensions.0);
-                    let view = crate::dialog::View::new(&options, &select.filter.text, &promoted);
+                    let view = crate::dialog::View::new(&options, &select.filter.text(), &promoted);
                     let viewport = crate::dialog::palette_viewport(dimensions.1);
                     let Some(index) = select.hit(&view, row - y, viewport) else {
                         return Action::None;
@@ -1336,7 +1373,7 @@ impl App {
             key => key,
         };
         if matches!(self.modal, Modal::None)
-            && !self.draft.text.is_empty()
+            && !self.draft.text().is_empty()
             && self.keymap.commands(false, &key).contains(&"input_clear")
         {
             self.draft.clear();
@@ -1411,7 +1448,7 @@ impl App {
             let entries = crate::slash::catalog(self);
             let shown = crate::slash::matches(
                 &entries,
-                crate::slash::search(&self.draft.text, self.draft.cursor()),
+                crate::slash::search(&self.draft.text(), self.draft.cursor()),
             );
             let selected = self.slash.unwrap_or_default();
             match key {
@@ -1461,7 +1498,7 @@ impl App {
         {
             return self.compose(next);
         }
-        if matches!(self.modal, Modal::None) && !self.draft.text.is_empty() {
+        if matches!(self.modal, Modal::None) && !self.draft.text().is_empty() {
             let input = [
                 ("input_move_left", Key::Left),
                 ("input_move_right", Key::Right),
@@ -1495,7 +1532,8 @@ impl App {
                         && !self.receipt.as_ref().is_some_and(|item| {
                             matches!(item.state, SendState::Uncertain | SendState::NeedWake)
                         })
-                        && let Some(id) = crate::switcher::chosen(self, &select.filter.text, index)
+                        && let Some(id) =
+                            crate::switcher::chosen(self, &select.filter.text(), index)
                     {
                         return Action::Switch(id);
                     }
@@ -1508,7 +1546,7 @@ impl App {
             let Modal::Agents(select) = &mut self.modal else {
                 unreachable!()
             };
-            let view = crate::dialog::View::new(&options, &select.filter.text, &[]);
+            let view = crate::dialog::View::new(&options, &select.filter.text(), &[]);
             let viewport =
                 crate::dialog::viewport(crate::dialog::Layout::Dialog, dimensions, &view);
             match select.key(key, &view, viewport) {
@@ -1545,7 +1583,7 @@ impl App {
             let Modal::Commands(select) = &mut self.modal else {
                 unreachable!()
             };
-            let view = crate::dialog::View::new(&options, &select.filter.text, &promoted);
+            let view = crate::dialog::View::new(&options, &select.filter.text(), &promoted);
             let viewport = crate::dialog::palette_viewport(dimensions.1);
             match select.key(key, &view, viewport) {
                 crate::dialog::Outcome::Close => self.modal = Modal::None,
@@ -1629,7 +1667,7 @@ impl App {
                 let choices = options(
                     &self.models,
                     stage,
-                    &filter.text,
+                    &filter.text(),
                     self.actions.models.as_ref(),
                     &self.providers,
                 );
@@ -1989,7 +2027,7 @@ impl App {
             Modal::None => {}
         }
         match key {
-            Key::Ctrl('d') if self.draft.text.is_empty() && commands.contains(&"app_exit") => {
+            Key::Ctrl('d') if self.draft.text().is_empty() && commands.contains(&"app_exit") => {
                 Action::Quit
             }
             Key::Enter => {
@@ -2005,7 +2043,7 @@ impl App {
                     }
                     if let Some(command) = self
                         .draft
-                        .text
+                        .text()
                         .trim()
                         .strip_prefix('/')
                         .and_then(|name| crate::palette::slash(self, name))
@@ -2013,7 +2051,7 @@ impl App {
                         self.draft.clear();
                         return self.run(command, dimensions.0);
                     }
-                    match self.draft.text.trim() {
+                    match self.draft.text().trim() {
                         "/autonomous" => {
                             self.draft.clear();
                             return self.open_approval();
@@ -2030,7 +2068,7 @@ impl App {
                         }
                         "/discard-send" if self.busy.is_none() => {
                             if let Some(receipt) = self.receipt.take()
-                                && self.draft.text.trim() == "/discard-send"
+                                && self.draft.text().trim() == "/discard-send"
                             {
                                 self.draft.clear();
                                 self.draft.insert(receipt.text());
@@ -2109,7 +2147,7 @@ impl App {
                 ) {
                     return Action::None;
                 }
-                let before = self.draft.text.clone();
+                let before = self.draft.text().clone();
                 match key {
                     Key::Paste(text) if text.is_empty() => return Action::Clipboard,
                     Key::Paste(text) => self.paste_content(crate::clipboard::from_text(text)),
@@ -2122,7 +2160,7 @@ impl App {
                     Key::Ctrl('d') => self.draft.edit(Key::Delete),
                     key => self.draft.edit(key),
                 }
-                self.sync_slash(before != self.draft.text);
+                self.sync_slash(before != self.draft.text());
                 Action::None
             }
         }
@@ -2170,7 +2208,7 @@ impl App {
                     if session
                         && idle
                         && self.interrupt.is_none()
-                        && self.draft.text.is_empty() =>
+                        && self.draft.text().is_empty() =>
                 {
                     match crate::keymap::command(name) {
                         Some(command) => self.run(command, dimensions.0),
@@ -2178,7 +2216,7 @@ impl App {
                     }
                 }
                 "session_parent" | "session_child_cycle" | "session_child_cycle_reverse"
-                    if idle && self.draft.text.is_empty() =>
+                    if idle && self.draft.text().is_empty() =>
                 {
                     match crate::keymap::command(name) {
                         Some(command)
@@ -2274,7 +2312,7 @@ impl App {
     }
 
     fn hide_slash(&mut self) {
-        if self.draft.text.starts_with('/') && !self.draft.text.ends_with(' ') {
+        if self.draft.text().starts_with('/') && !self.draft.text().ends_with(' ') {
             self.draft.clear();
         }
         self.slash = None;
@@ -2282,11 +2320,11 @@ impl App {
 
     fn sync_slash(&mut self, changed: bool) {
         let cursor = self.draft.cursor();
-        let before = &self.draft.text[..cursor];
+        let before = &self.draft.text()[..cursor];
         if self.slash.is_some() {
             if cursor == 0
                 || before.contains(char::is_whitespace)
-                || crate::slash::hidden_text(&self.draft.text)
+                || crate::slash::hidden_text(&self.draft.text())
             {
                 self.hide_slash();
             } else if changed {
@@ -2296,7 +2334,7 @@ impl App {
         }
         if changed
             && cursor > 0
-            && self.draft.text.starts_with('/')
+            && self.draft.text().starts_with('/')
             && !before.contains(char::is_whitespace)
         {
             self.slash = Some(0);
@@ -2699,7 +2737,7 @@ impl App {
                                 return Action::None;
                             }
                         },
-                        None => draft.answer.text.clone(),
+                        None => draft.answer.text().clone(),
                     }
                 } else {
                     String::new()
@@ -2853,7 +2891,7 @@ pub(crate) async fn run(
     let mut app = App::new(location, selection);
     app.apply_settings(crate::settings::Settings::load());
     app.actions.models = Some(crate::cycle::load());
-    let mut ticks = interval(Duration::from_millis(35));
+    let mut ticks = interval(terminal::FRAME_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let Some(client) =
@@ -2962,18 +3000,28 @@ async fn while_waiting<F: Future>(
     loop {
         tokio::select! {
             output=&mut future=>return Ok(Some(output)),
-            _=ticks.tick()=>{
-                if app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false {app.attention_player.apply(crate::attention::Effect::Stop);}
+            event=terminal.event(ticks)=>{
+                let event=event?;
+                if event.tick && (app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false) {app.attention_player.apply(crate::attention::Effect::Stop);}
                 let dimensions=terminal.size()?;
-                for key in terminal.keys()? {
+                app.presentation_time.get_or_insert_with(epoch_millis);
+                for key in event.keys {
                     if matches!(app.edit(key,dimensions),Action::Quit) {return Ok(None);}
                 }
-                terminal.mouse(app.settings.mouse())?;
-                terminal.title(crate::system::terminal_title(app).as_deref())?;
-                terminal.draw(view::frame(app,dimensions))?;
+                present(terminal,app,dimensions)?;
             }
         }
     }
+}
+
+fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::Result<()> {
+    terminal.mouse(app.settings.mouse())?;
+    terminal.title(crate::system::terminal_title(app).as_deref())?;
+    if terminal.paint_due() {
+        terminal.draw(view::frame(app, size))?;
+        app.presentation_time = None;
+    }
+    Ok(())
 }
 
 async fn open(
@@ -3300,7 +3348,7 @@ fn admit(
         return Ok(());
     }
     let call = submission.admission(&session);
-    if app.draft.text == submission.prompt.text {
+    if app.draft.text() == submission.prompt.text {
         app.draft.clear();
     }
     app.receipt = Some(submission);
@@ -3331,7 +3379,7 @@ fn prompt_action(app: &App, prompt: Prompt) -> PromptAction {
         && let Some(text) = app
             .editor_selection
             .as_ref()
-            .and_then(crate::editor::context)
+            .and_then(ycoding_client::editor::context)
     {
         return PromptAction::Editor(text, prompt);
     }
@@ -3404,7 +3452,7 @@ async fn connected(
         tokio::sync::watch::channel(app.location.directory.clone());
     {
         jobs.spawn(async move {
-            crate::editor_socket::run(directory_rx, editor_tx).await;
+            ycoding_client::editor_socket::run(directory_rx, editor_tx).await;
             Reply::EditorSocketClosed
         });
     }
@@ -3747,10 +3795,16 @@ async fn connected(
         tokio::select! {
             biased;
             Some(event)=editor_rx.recv()=>{
+                if event["directory"].as_str() != Some(app.location.directory.as_str()) { continue; }
                 if event["method"]=="editor.connected" {app.editor_connected=true;}
-                if event["method"]=="editor.disconnected" {app.editor_connected=false;}
+                if event["method"]=="editor.disconnected" {
+                    app.editor_connected=false;
+                    if app.editor_selection.as_ref().is_some_and(|selection| selection["source"]=="websocket") {
+                        app.editor_selection=None;app.editor_sent=false;app.editor_uncertain=false;
+                    }
+                }
                 if event["method"]=="at_mentioned" && let (Some(path),Some(start),Some(end))=(event["params"]["filePath"].as_str(),event["params"]["lineStart"].as_u64(),event["params"]["lineEnd"].as_u64()) {app.draft.reference(path,&app.location.directory,start,end);}
-                if app.settings.editor_context() && event["method"]=="selection_changed" && let Some(selection)=crate::editor_socket::selection(&event["params"]) && app.editor_selection.as_ref()!=Some(&selection) {
+                if app.settings.editor_context() && event["method"]=="selection_changed" && let Some(selection)=ycoding_client::editor_socket::selection(&event["params"]) && app.editor_selection.as_ref()!=Some(&selection) {
                     app.editor_selection=Some(selection);app.editor_sent=false;app.editor_uncertain=false;
                 }
             }
@@ -4012,19 +4066,7 @@ async fn connected(
                     }
                     Reply::Changes(result)=>{
                         reading_changes=false;
-                        match result {
-                            Ok(groups)=>{
-                                if let Modal::Changes { selected, detail } = &mut app.modal {
-                                    let old=app.changes.get(*selected);
-                                    let index=old.and_then(|old| groups.iter().position(|item| item["path"]==old["path"] && item["placementMessageID"]==old["placementMessageID"]));
-                                    *selected=index.unwrap_or(0);
-                                    if index.is_none() { *detail=None; }
-                                }
-                                app.changes=groups;
-                                app.changes_status.clear();
-                            }
-                            Err(error)=>{app.changes.clear(); app.changes_status=format!("Captured changes unavailable · {error}");}
-                        }
+                        app.changes_result(result);
                     }
                     Reply::Sync(result)=>{
                         syncing=false;
@@ -4188,30 +4230,34 @@ async fn connected(
                     }
                 }
             }
-            _=ticks.tick()=>{
+            event=terminal.event(ticks)=>{
+                let event=event?;
                 let dimensions=terminal.size()?;
-                if app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false {app.attention_player.apply(crate::attention::Effect::Stop);}
-                if Instant::now()>=next_editor && !app.editor_connected && !app.editor_loading && app.settings.editor_context() && (std::env::var("ZED_TERM").as_deref()==Ok("true") || std::env::var("TERM_PROGRAM").is_ok_and(|value|value.eq_ignore_ascii_case("zed"))) {
-                    next_editor=Instant::now()+Duration::from_secs(3);
-                    app.editor_loading=true;
-                    let directory=app.location.directory.clone();
-                    jobs.spawn_blocking(move || {
-                        let result=crate::editor::zed_path().ok_or_else(||"Zed database unavailable".to_owned()).and_then(|path|crate::editor::zed(&path,std::path::Path::new(&directory)));
-                        Reply::Editor(directory,result)
-                    });
-                }
-                if Instant::now()>=next_refresh {
-                    next_refresh=Instant::now()+Duration::from_secs(10);
-                    needs_forms|=!reading_forms;
-                    if app.transcript.running {changes_dirty=true;}
-                    if !app.fresh && app.busy.is_none() {needs_sync|=!syncing;}
-                    if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {needs_sync|=!syncing;}
-                    if matches!(app.modal,Modal::Sessions(_)) {
-                        let client=client.clone(); let location=app.location.clone();
-                        jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,crate::switcher::Op::Activity).await)});
+                if event.tick {
+                    if app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false {app.attention_player.apply(crate::attention::Effect::Stop);}
+                    if Instant::now()>=next_editor && !app.editor_connected && !app.editor_loading && app.settings.editor_context() && (std::env::var("ZED_TERM").as_deref()==Ok("true") || std::env::var("TERM_PROGRAM").is_ok_and(|value|value.eq_ignore_ascii_case("zed"))) {
+                        next_editor=Instant::now()+Duration::from_secs(3);
+                        app.editor_loading=true;
+                        let directory=app.location.directory.clone();
+                        jobs.spawn_blocking(move || {
+                            let result=ycoding_client::editor::zed_selection(std::path::Path::new(&directory));
+                            Reply::Editor(directory,result)
+                        });
+                    }
+                    if Instant::now()>=next_refresh {
+                        next_refresh=Instant::now()+Duration::from_secs(10);
+                        needs_forms|=!reading_forms;
+                        if app.transcript.running {changes_dirty=true;}
+                        if !app.fresh && app.busy.is_none() {needs_sync|=!syncing;}
+                        if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {needs_sync|=!syncing;}
+                        if matches!(app.modal,Modal::Sessions(_)) {
+                            let client=client.clone(); let location=app.location.clone();
+                            jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,crate::switcher::Op::Activity).await)});
+                        }
                     }
                 }
-                for key in terminal.keys()? {
+                app.presentation_time.get_or_insert_with(epoch_millis);
+                for key in event.keys {
                     let action=app.edit(key,dimensions);
                     match action {
                         Action::Quit=>return Ok(Flow::Quit),
@@ -4395,9 +4441,7 @@ async fn connected(
                         _=>{}
                     }
                 }
-                terminal.mouse(app.settings.mouse())?;
-                terminal.title(crate::system::terminal_title(app).as_deref())?;
-                terminal.draw(view::frame(app,dimensions))?;
+                present(terminal,app,dimensions)?;
             }
         }
     }
@@ -4558,6 +4602,164 @@ mod tests {
     }
 
     #[test]
+    fn decoded_subagent_parent_navigation_switches_to_immediate_parent() {
+        let size = (110, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_parent".into()),
+        );
+        app.draft.insert("parent draft");
+        app.switch("ses_child".into());
+        app.transcript.info = json!({"id":"ses_child","parentID":"ses_parent","agent":"build"});
+        let mut action = Action::None;
+        for key in crate::terminal::decode_input(b"\x1b[A") {
+            action = app.edit(key, size);
+        }
+        let Action::Switch(parent) = action else {
+            panic!("child parent navigation must switch")
+        };
+        assert_eq!(parent, "ses_parent");
+        app.switch(parent);
+        assert_eq!(app.draft.text(), "parent draft");
+        app.switch("ses_child".into());
+        app.transcript.info = json!({"id":"ses_child","parentID":"ses_parent","agent":"build"});
+        app.draft.insert("child draft");
+        let mut action = Action::None;
+        for key in crate::terminal::decode_input(b"\x10Go to parent session\r") {
+            action = app.edit(key, size);
+        }
+        let Action::Switch(parent) = action else {
+            panic!("parent palette action must switch with a child draft")
+        };
+        assert_eq!(parent, "ses_parent");
+        app.switch(parent);
+        assert_eq!(app.draft.text(), "parent draft");
+        app.switch("ses_child".into());
+        assert_eq!(app.draft.text(), "child draft");
+    }
+
+    #[test]
+    fn decoded_up_preserves_draft_cursor_and_root_does_not_navigate_to_parent() {
+        let size = (110, 30);
+        for agent in ["build", "btw"] {
+            let mut app = App::new(
+                Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_child".into()),
+            );
+            app.transcript.info = json!({"id":"ses_child","parentID":"ses_parent","agent":agent});
+            app.draft.insert("first\nsecond");
+            let before = app.draft.cursor();
+            for key in crate::terminal::decode_input(b"\x1b[A") {
+                assert!(matches!(app.edit(key, size), Action::None));
+            }
+            assert!(app.draft.cursor() < before);
+            assert_eq!(app.id.as_deref(), Some("ses_child"));
+        }
+        let mut root = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_root".into()),
+        );
+        root.transcript.info = json!({"id":"ses_root","agent":"build"});
+        for key in crate::terminal::decode_input(b"\x18\x1b[A") {
+            assert!(!matches!(root.edit(key, size), Action::Switch(_)));
+        }
+        assert!(
+            !view::frame(&root, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Back to main"))
+        );
+    }
+
+    #[test]
+    fn decoded_btw_parent_shortcut_switches_and_restores_both_drafts() {
+        let size = (110, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_parent".into()),
+        );
+        app.draft.insert("parent draft");
+        app.switch("ses_btw".into());
+        app.transcript.info = json!({"id":"ses_btw","parentID":"ses_parent","agent":"btw"});
+        app.draft.insert("side draft");
+        let mut action = Action::None;
+        for key in crate::terminal::decode_input(b"\x18\x1b[A") {
+            action = app.edit(key, size);
+        }
+        let Action::Switch(parent) = action else {
+            panic!("parent shortcut must switch")
+        };
+        assert_eq!(parent, "ses_parent");
+        app.switch(parent);
+        assert_eq!(app.draft.text(), "parent draft");
+        app.switch("ses_btw".into());
+        assert_eq!(app.draft.text(), "side draft");
+    }
+
+    #[test]
+    fn btw_footer_click_switches_to_immediate_parent_and_restores_drafts() {
+        let size = (110, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_parent".into()),
+        );
+        app.draft.insert("parent draft");
+        app.switch("ses_btw".into());
+        app.transcript.info = json!({"id":"ses_btw","parentID":"ses_parent","agent":"btw"});
+        app.draft.insert("side draft");
+        let frame = view::frame(&app, size);
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("Back to main"))
+            .expect("BTW footer parent action");
+        let col = line.text.find("Back to main").unwrap();
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row,
+                    col: size.0 - 2
+                },
+                size
+            ),
+            Action::None
+        ));
+        assert!(matches!(
+            app.edit(Key::Click { row: 3, col: 3 }, (110, 5)),
+            Action::None
+        ));
+        let bytes = format!("\x1b[<0;{};{}m", col + 1, row + 1);
+        let mut action = Action::None;
+        for key in crate::terminal::decode_input(bytes.as_bytes()) {
+            action = app.edit(key, size);
+        }
+        let Action::Switch(parent) = action else {
+            panic!("footer click must switch")
+        };
+        assert_eq!(parent, "ses_parent");
+        app.switch(parent);
+        assert_eq!(app.draft.text(), "parent draft");
+        app.switch("ses_btw".into());
+        assert_eq!(app.draft.text(), "side draft");
+    }
+
+    #[test]
     fn swarm_board_command_opens_and_navigates_roster() {
         let mut app = App::new(
             Location {
@@ -4670,12 +4872,12 @@ mod tests {
         let size = (80, 24);
         app.draft.insert("keep typing");
         assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::None));
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
         app.draft.insert("abc");
         assert!(matches!(app.edit(Key::Ctrl('b'), size), Action::None));
         app.edit(Key::Char('X'), size);
-        assert_eq!(app.draft.text, "abXc");
+        assert_eq!(app.draft.text(), "abXc");
     }
 
     #[test]
@@ -4708,7 +4910,7 @@ mod tests {
             app.edit(Key::Char(character), size);
         }
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
-        assert_eq!(app.draft.text, "/summarize ");
+        assert_eq!(app.draft.text(), "/summarize ");
     }
 
     #[test]
@@ -4969,7 +5171,7 @@ mod tests {
             app.edit(key, size);
         }
         app.edit(Key::Char('X'), size);
-        assert_eq!(app.draft.text, "one X世界\ntwo");
+        assert_eq!(app.draft.text(), "one X世界\ntwo");
     }
 
     #[test]
@@ -5000,7 +5202,7 @@ mod tests {
             app.edit(key, size);
         }
         app.edit(Key::Char('X'), size);
-        assert_eq!(app.draft.text, text.replace("line06", "liXne06"));
+        assert_eq!(app.draft.text(), text.replace("line06", "liXne06"));
     }
 
     #[test]
@@ -5032,7 +5234,7 @@ mod tests {
             app.edit(key, size);
         }
         app.edit(Key::Char('X'), size);
-        assert_eq!(app.draft.text, format!("{}BX界Z\nnext", "a".repeat(44)));
+        assert_eq!(app.draft.text(), format!("{}BX界Z\nnext", "a".repeat(44)));
         let before = app.draft.cursor();
         let click = format!("\x1b[<0;1;{}M\x1b[<0;1;{}m", row + 1, row + 1);
         for key in crate::terminal::decode_input(click.as_bytes()) {
@@ -5065,7 +5267,7 @@ mod tests {
             app.edit(key, size);
         }
         app.edit(Key::Char('X'), size);
-        assert!(app.draft.text.contains("[Image 1]"));
+        assert!(app.draft.text().contains("[Image 1]"));
         assert_eq!(app.draft.attachments()[0].bytes, [1, 2, 3]);
     }
 
@@ -5098,7 +5300,7 @@ mod tests {
                 .any(|line| line.text.contains("task 29"))
         );
         assert_eq!(app.transcript.anchor, before);
-        assert_eq!(app.draft.text, "keep draft");
+        assert_eq!(app.draft.text(), "keep draft");
         let mut hit = None;
         for _ in 0..50 {
             hit = (3..size.1 - 3)
@@ -5315,7 +5517,7 @@ mod tests {
         app.edit(Key::Left, size);
         app.edit(Key::Ctrl('h'), size);
         app.edit(Key::Char('X'), size);
-        assert_eq!(app.draft.text, "abXc");
+        assert_eq!(app.draft.text(), "abXc");
     }
 
     #[test]
@@ -5643,7 +5845,7 @@ mod tests {
         for key in crate::terminal::decode_input(b"\x1b[200~hello normal text\x1b[201~") {
             assert!(matches!(app.edit(key, (100, 30)), Action::None));
         }
-        assert_eq!(app.draft.text.matches("hello normal text").count(), 1);
+        assert_eq!(app.draft.text().matches("hello normal text").count(), 1);
     }
 
     #[test]
@@ -5674,13 +5876,13 @@ mod tests {
             let id = app.id.clone();
             app.clipboard_settled(&epoch, &id, content);
             assert_eq!(app.draft.attachments()[0].bytes, [137, 80, 78, 71]);
-            let before = app.draft.text.clone();
+            let before = app.draft.text().clone();
             app.clipboard_settled(
                 &epoch,
                 &id,
                 crate::clipboard::parse_macos(br#"{"text":""}"#),
             );
-            assert_eq!(app.draft.text, before);
+            assert_eq!(app.draft.text(), before);
         }
     }
 
@@ -5857,7 +6059,7 @@ mod tests {
             app.edit(Key::Paste(String::new()), (100, 30)),
             Action::None
         ));
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
     }
 
     #[test]
@@ -6124,9 +6326,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("[Pasted ~3 lines]"));
-        assert_eq!(app.draft.text, text);
+        assert_eq!(app.draft.text(), text);
         app.edit(Key::Backspace, (100, 30));
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         app.apply_settings(crate::settings::Settings::with(
             json!({"prompt":{"paste":"full"}}),
         ));
@@ -6139,7 +6341,7 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("first"));
         assert!(!rendered.contains("[Pasted ~3 lines]"));
-        assert_eq!(app.draft.text, text);
+        assert_eq!(app.draft.text(), text);
     }
 
     #[test]
@@ -6325,7 +6527,7 @@ mod tests {
         assert_eq!(app.home_autonomy["permissions"], "manual");
         app.draft.insert("/auto");
         app.edit(Key::Enter, size);
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         assert_eq!(
             app.home_autonomy,
             json!({"permissions":"auto","guardrails":"auto","answers":"auto"})
@@ -6372,7 +6574,7 @@ mod tests {
             app.preferred_models[&Some("ses_a".into())],
             json!({"id":"test","providerID":"fixture","profile":"work","variant":"fast"})
         );
-        assert_eq!(app.draft.text, "untouched");
+        assert_eq!(app.draft.text(), "untouched");
         assert!(app.receipt.is_none());
     }
 
@@ -6588,14 +6790,14 @@ mod tests {
         assert_eq!(app.slash, Some(0));
         app.edit(Key::Char(' '), size);
         assert_eq!(app.slash, None);
-        assert_eq!(app.draft.text, "/mo ");
+        assert_eq!(app.draft.text(), "/mo ");
         app.edit(Key::Backspace, size);
         assert_eq!(app.slash, Some(0));
         app.edit(Key::Down, size);
         assert_eq!(app.slash, Some(1));
         app.edit(Key::Escape, size);
         assert_eq!(app.slash, None);
-        assert_eq!(app.draft.text, "");
+        assert_eq!(app.draft.text(), "");
         for c in "/mo".chars() {
             app.edit(Key::Char(c), size);
         }
@@ -6603,7 +6805,7 @@ mod tests {
         app.edit(Key::Ctrl('n'), size);
         assert!(matches!(app.edit(Key::Enter, size), Action::Models));
         assert_eq!(app.slash, None);
-        assert_eq!(app.draft.text, "");
+        assert_eq!(app.draft.text(), "");
     }
 
     #[test]
@@ -6643,7 +6845,56 @@ mod tests {
         ));
         assert!(matches!(app.modal, Modal::Sessions(_)));
         app.edit(Key::Escape, size);
-        assert_eq!(app.draft.text, "restore me");
+        assert_eq!(app.draft.text(), "restore me");
+    }
+
+    #[test]
+    fn captured_changes_refresh_failure_keeps_last_projection_until_success() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_root".into()),
+        );
+        app.transcript.messages = vec![
+            json!({"id":"msg_launch","type":"assistant","content":[{"type":"text","text":"Ready"}]}),
+        ];
+        let change = |path: &str| json!({"path":path,"placementMessageID":"msg_launch","status":"created","additions":1,"files":[{"diff":"+created"}]});
+        app.changes_result(Ok(vec![change("old.txt")]));
+        let rendered = |app: &App| {
+            view::frame(app, (100, 30))
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(rendered(&app).contains("Captured changes 1 file"));
+        let row = view::frame(&app, (100, 30))
+            .lines
+            .iter()
+            .position(|line| line.text.contains("Captured changes 1 file"))
+            .unwrap();
+        assert!(matches!(
+            app.edit(Key::Click { row, col: 12 }, (100, 30)),
+            Action::None
+        ));
+        assert!(rendered(&app).contains("old.txt"));
+        app.changes_result(Err(io::Error::other("offline")));
+        let failed = rendered(&app);
+        assert!(failed.contains("Captured changes 1 file"));
+        assert!(failed.contains("old.txt"));
+        assert!(failed.contains("Captured changes unavailable"));
+        assert!(failed.contains("Retry"));
+        app.changes_result(Ok(vec![change("new.txt")]));
+        assert_eq!(app.changes[0]["path"], "new.txt");
+        assert!(rendered(&app).contains("new.txt"));
+        assert!(!rendered(&app).contains("old.txt"));
+        assert!(!rendered(&app).contains("Captured changes unavailable"));
+        app.changes_result(Ok(vec![]));
+        assert!(app.changes.is_empty());
+        assert!(!rendered(&app).contains("Captured changes 1 file"));
     }
 
     #[test]
@@ -6791,7 +7042,7 @@ mod tests {
             .push(json!({"id":"msg_1","type":"user","text":"visible"}));
         app.disconnected("Offline");
         assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::None));
-        assert_eq!(app.draft.text, "unfinished draft");
+        assert_eq!(app.draft.text(), "unfinished draft");
         assert!(app.transcript.find("msg_1").is_some());
         assert!(matches!(app.edit(Key::Ctrl('q'), (80, 24)), Action::None));
         app.online = true;

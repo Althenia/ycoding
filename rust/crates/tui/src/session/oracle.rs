@@ -104,7 +104,7 @@ fn landing_prompt_without_a_model_warns_and_keeps_the_draft() {
     app.models.clear();
     typed(&mut app, "hello", size);
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
-    assert_eq!(app.draft.text, "hello");
+    assert_eq!(app.draft.text(), "hello");
     assert!(app.receipt.is_none());
     let name = "landing-model-warning-110x50";
     let failure = compare(
@@ -122,7 +122,7 @@ fn landing_prompt_waits_for_the_catalog_and_creates_with_the_default_agent_and_m
     app.catalog = crate::target::Catalog::default();
     typed(&mut app, "hello", size);
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
-    assert_eq!(app.draft.text, "hello");
+    assert_eq!(app.draft.text(), "hello");
     let toast = app.actions.toast.as_ref().unwrap();
     assert_eq!(
         toast.title.as_deref(),
@@ -164,7 +164,7 @@ fn session_prompt_with_an_unavailable_model_is_not_sent() {
         json!({"id":SESSION,"agent":"build","model":{"providerID":"gone","id":"retired"}});
     typed(&mut app, "hello", size);
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
-    assert_eq!(app.draft.text, "hello");
+    assert_eq!(app.draft.text(), "hello");
     assert!(
         app.actions
             .toast
@@ -399,7 +399,7 @@ fn landing_prompt_without_an_agent_opens_the_integration_dialog() {
     app.agents.clear();
     typed(&mut app, "hello", size);
     assert!(matches!(app.edit(Key::Enter, size), Action::Integrations));
-    assert_eq!(app.draft.text, "hello");
+    assert_eq!(app.draft.text(), "hello");
     let openai = json!({"id":"openai","name":"OpenAI","methods":[{"type":"key"}],"connections":[]});
     assert!(
         app.integrations(Ok(json!({"data":[{"id":"x","connections":[{"id":"c"}]}]})))

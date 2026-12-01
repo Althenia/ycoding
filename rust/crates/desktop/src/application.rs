@@ -3,9 +3,11 @@ use crate::{
     client::ClientFactory,
     connection::{self, Lifecycle, Notice},
     folders::{directory_on_disk, https_url, register},
+    interaction,
     pending::{PendingAnswer, display},
     preferences::{self, Preferences},
     resources::Bundle,
+    session_tools,
     ui::{self, Application, Intent},
     workspace::{
         self, AtRevision, Draft, DraftTarget, INVALID_DATA, PageInput, Revision, SessionItem,
@@ -160,8 +162,25 @@ struct View {
     file_request: u64,
     system_request: u64,
     attachment_request: u64,
+    pending_input_request: u64,
     attachment_job: Option<AbortHandle>,
     managing: bool,
+    session_tool: Option<ActiveTool>,
+    inspector: Option<ActiveInspector>,
+    interaction: Option<interaction::Flow>,
+    interaction_sequence: u64,
+}
+
+struct ActiveInspector {
+    request: crate::inspector::Request,
+    commands: mpsc::Sender<(u64, crate::inspector::Command)>,
+}
+
+struct ActiveTool {
+    request: session_tools::Request,
+    job: AbortHandle,
+    cancellation: crate::client::Cancellation,
+    closed: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -189,6 +208,12 @@ impl Reads {
 }
 
 enum Job {
+    Inspector(u64),
+    Interaction(u64, interaction::Output),
+    SessionTool {
+        token: u64,
+        outcome: Result<session_tools::Output, WorkspaceError>,
+    },
     Attachment {
         token: u64,
         revision: u64,
@@ -201,9 +226,15 @@ enum Job {
         revision: u64,
         outcome: Result<(), WorkspaceError>,
     },
+    PendingInput {
+        token: u64,
+        revision: u64,
+        session_id: String,
+        outcome: Result<(), WorkspaceError>,
+    },
     Send {
         draft: ui::Draft,
-        progress: workspace::DraftProgress,
+        progress: Box<workspace::DraftProgress>,
         outcome: Result<workspace::AtRevision<String>, WorkspaceError>,
     },
     Models {
@@ -326,6 +357,90 @@ async fn run(
             intent = commands.recv() => {
                 let Some(intent) = intent else { break; };
                 match intent {
+                    Intent::Interaction(owner, command) => {
+                        if workspace.revision() == Some(owner.revision)
+                            && interaction::Owner::current(&lock(&snapshot)).as_ref() == Some(&owner)
+                            && let Some(flow) = &mut view.interaction
+                            && flow.view.owner == owner
+                        {
+                            flow.command(command);
+                        }
+                    }
+                    Intent::Inspect(request) => {
+                        if !request.current(&lock(&snapshot)) || workspace.revision() != request.revision { continue; }
+                        if matches!(request.kind, crate::inspector::Kind::Draft { .. }) && view.pending_draft.is_some() {
+                            update(&snapshot, |state| state.inspector = Some((request.token, crate::inspector::Content::Error("The composer changed. The draft was not replaced.".into()))));
+                            continue;
+                        }
+                        if let Some(active) = view.inspector.take() { active.request.cancel.cancel(); }
+                        let token = request.token;
+                        let (commands, receiver) = mpsc::channel(16);
+                        update(&snapshot, |state| state.inspector = Some((token, crate::inspector::Content::Pending)));
+                        let (workspace, snapshot, task) = (workspace.clone(), snapshot.clone(), request.clone());
+                        jobs.spawn(async move {
+                            crate::inspector::run(&workspace, &task, receiver, |content| {
+                                let mut state = lock(&snapshot);
+                                if task.current(&state) && state.inspector.as_ref().is_some_and(|(id, prior)| *id == token && *prior != content) {
+                                    Arc::make_mut(&mut state).inspector = Some((token, content));
+                                }
+                            }).await;
+                            Job::Inspector(token)
+                        });
+                        view.inspector = Some(ActiveInspector { request, commands });
+                    }
+                    Intent::TerminalCommand(token, epoch, command) => {
+                        if let Some(active) = &view.inspector
+                            && active.request.token == token
+                            && workspace.revision() == active.request.revision
+                            && active.request.current(&lock(&snapshot))
+                            && active.commands.try_send((epoch, command)).is_err()
+                        {
+                            update(&snapshot, |state| state.notice = Some("Terminal input was not accepted. Check the inspector before typing again.".into()));
+                        }
+                    }
+                    Intent::SessionTool(request) => {
+                        let token = request.token;
+                        let allowed = {
+                            let state = lock(&snapshot);
+                            request.current(&state)
+                                && workspace.revision() == Some(request.revision)
+                                && match &request.owner {
+                                    session_tools::Owner::Session(owner) => view.selected.as_ref() == Some(&owner.id),
+                                    session_tools::Owner::NewChat(_) => view.selected.is_none(),
+                                }
+                                && (!request.action.durable() || view.pending_draft.is_none() && !view.managing && !state.chat.pending_input_busy)
+                        };
+                        if !allowed || view.session_tool.is_some() {
+                            let outcome = Err(WorkspaceError::NotSent("The Session changed or another action is pending. Refresh before trying again."));
+                            update(&snapshot, |state| state.session_tool = Some(session_tools::Progress::Settled { token, outcome }));
+                            continue;
+                        }
+                        update(&snapshot, |state| state.session_tool = Some(session_tools::Progress::Working(token)));
+                        let workspace = workspace.clone();
+                        let task_request = request.clone();
+                        let cancellation = crate::client::Cancellation::default();
+                        let task_cancel = cancellation.clone();
+                        let job = jobs.spawn(async move {
+                            let outcome = workspace.session_tool(&task_request, &task_cancel).await;
+                            Job::SessionTool { token, outcome }
+                        });
+                        view.session_tool = Some(ActiveTool { request, job, cancellation, closed: false });
+                    }
+                    Intent::CloseSessionTool(token) => {
+                        if let Some(tool) = view.session_tool.as_mut().filter(|tool| tool.request.token == token) {
+                            tool.closed = true;
+                            tool.cancellation.cancel();
+                            if !tool.request.action.durable() {
+                                tool.job.abort();
+                                view.session_tool = None;
+                            }
+                        }
+                        update(&snapshot, |state| {
+                            if matches!(&state.session_tool, Some(session_tools::Progress::Working(id) | session_tools::Progress::Settled { token: id, .. }) if *id == token) {
+                                state.session_tool = None;
+                            }
+                        });
+                    }
                     Intent::ExportAttachment { revision, session_id, message_id, digest, path } => {
                         let valid = workspace.revision() == Some(revision)
                             && view.selected.as_deref() == Some(session_id.as_str())
@@ -461,6 +576,21 @@ async fn run(
                         let workspace = workspace.clone();
                         jobs.spawn(async move { Job::Mutation { revision, outcome: workspace.stop_at_revision(revision,&session_id).await } });
                     }
+                    Intent::ChangePendingInput { revision, session_id, message_id, action } => {
+                        if workspace.revision() != Some(revision)
+                            || view.selected.as_deref() != Some(session_id.as_str())
+                            || lock(&snapshot).chat.pending_input_busy { continue; }
+                        let listed = matches!(&lock(&snapshot).chat.pending_inputs, ui::Read::Ready(items) if items.revision == revision && items.value.iter().any(|item| item.id == message_id));
+                        if !listed { continue; }
+                        view.pending_input_request = view.pending_input_request.wrapping_add(1);
+                        let token = view.pending_input_request;
+                        update(&snapshot, |state| state.chat.pending_input_busy = true);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace.change_pending_input(revision, &session_id, &message_id, action).await;
+                            Job::PendingInput { token, revision, session_id, outcome }
+                        });
+                    }
                     Intent::Pin { revision, session_id, pinned } => {
                         let title = {
                             let state = lock(&snapshot);
@@ -505,7 +635,7 @@ async fn run(
                     }
                     Intent::ManageSession { revision,session_id,change } => {
                         let uncertain = lock(&snapshot).session_action.uncertain.as_deref() == Some(session_id.as_str());
-                        if view.managing || uncertain || workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id.as_str()) { continue; }
+                        if view.managing || uncertain || view.session_tool.as_ref().is_some_and(|tool| tool.request.action.durable()) || workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id.as_str()) { continue; }
                         view.managing = true;
                         update(&snapshot, |state| {
                             state.session_action.busy = true;
@@ -561,19 +691,25 @@ async fn run(
                     Intent::Send(draft) => {
                         let allowed = if let Some(held) = &view.pending_draft {
                             let settled = matches!(&lock(&snapshot).send, Some(result) if result.attempt == held.attempt && matches!(result.outcome,ui::SendOutcome::Unconfirmed(_)));
-                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text
+                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text && draft.picks == held.picks && draft.revert == held.revert && draft.restored == held.restored
                         } else { draft.attempt == 1 };
                         let correct_target = match &draft.target {
                             ui::DraftTarget::Existing => view.selected.as_deref() == Some(draft.ids.session_id.as_str()),
                             ui::DraftTarget::New { .. } => view.selected.is_none(),
                         };
                         if !allowed { continue; }
+                        if view.session_tool.as_ref().is_some_and(|tool| tool.request.action.durable()) {
+                            view.pending_draft = Some(draft.clone());
+                            set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed("Not sent: a Session action is still settling.".into()));
+                            continue;
+                        }
                         view.pending_draft = Some(draft.clone());
                         if !correct_target || workspace.revision() != Some(draft.revision) {
                             set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed("Not sent: the original Session or connection changed.".into()));
                             continue;
                         }
-                        let mut progress = std::mem::take(&mut view.draft_progress);
+                        let mut progress = Box::new(std::mem::take(&mut view.draft_progress));
+                        progress.desktop = Some(workspace::DesktopDraft { revert: draft.revert.clone(), restored: draft.restored.clone() });
                         set_send(&snapshot,&draft,ui::SendOutcome::Pending);
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
@@ -591,11 +727,15 @@ async fn run(
                 let Some(notice) = notice else { break; };
                 match notice {
                     Notice::State(state) => {
+                        if let Some(active) = view.inspector.take() { active.request.cancel.cancel(); }
+                        if let Some(tool) = view.session_tool.take() {
+                            tool.job.abort();
+                        }
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         cursor = None;
                         pending_reads = Reads::default();
-                        update(&snapshot, |state| state.attention_events.clear());
+                        update(&snapshot, |state| { state.attention_events.clear(); state.session_tool = None; state.inspector = None; });
                         mark_connection(&snapshot,state);
                     }
                     Notice::Ready { ready, .. } if workspace.revision() == Some(ready.revision) => {
@@ -603,6 +743,10 @@ async fn run(
                         pending_reads = Reads::ALL;
                     }
                     Notice::Event { revision, event } if workspace.revision() == Some(revision) => {
+                        if let Some(flow) = &mut view.interaction
+                            && flow.view.owner.revision == revision
+                            && let Some(generation) = flow.view.owner.changed(&event)
+                        { flow.changed(generation.as_ref()); }
                         if let connection::Event::Native(raw) = &event
                             && let Ok(value) = serde_json::from_str::<Value>(raw)
                             && crate::attention::is_attention(&value)
@@ -618,6 +762,30 @@ async fn run(
             }
             completion = jobs.join_next(), if !jobs.is_empty() => {
                 match completion {
+                    Some(Ok(Job::Interaction(token, output))) => {
+                        if let Some(flow) = &mut view.interaction
+                            && flow.flight.as_ref().is_some_and(|(current, _, _)| *current == token)
+                            && let Some((_, call, _)) = flow.flight.take()
+                        { flow.finish(call, output); }
+                    }
+                    Some(Ok(Job::Inspector(token))) if view.inspector.as_ref().is_some_and(|active| active.request.token == token) => {
+                        view.inspector = None;
+                    }
+                    Some(Ok(Job::SessionTool { token, outcome })) if view.session_tool.as_ref().is_some_and(|tool| tool.request.token == token) => {
+                        if let Some(tool) = view.session_tool.take() {
+                            let current_revision = workspace.revision() == Some(tool.request.revision);
+                            if current_revision && tool.request.action.durable() {
+                                pending_reads.union(Reads { rail: true, chat: true, ..Reads::default() });
+                            }
+                            update(&snapshot, |state| {
+                                if current_revision && !tool.closed && tool.request.current(state) {
+                                    state.session_tool = Some(session_tools::Progress::Settled { token, outcome });
+                                } else if current_revision && tool.request.action.durable() && let Err(error) = outcome {
+                                    state.notice = Some(error.to_string());
+                                }
+                            });
+                        }
+                    }
                     Some(Ok(Job::Attachment { token, revision, session_id, path, outcome })) => finish_attachment(&workspace, &snapshot, &mut view, (token, revision, &session_id, &path), outcome),
                     Some(Ok(Job::Refresh(id))) if id == read_id => { view.refresh = None; view.active_reads = Reads::default(); }
                     Some(Ok(Job::Models { token,revision,source,outcome })) if token == view.model_request && workspace.revision() == Some(revision) => {
@@ -716,6 +884,15 @@ async fn run(
                         if let Err(error) = outcome { update(&snapshot, |state| state.notice = Some(error.to_string())); }
                         if workspace.revision() == Some(revision) { pending_reads.union(Reads { rail:true,chat:true,..Reads::default() }); }
                     }
+                    Some(Ok(Job::PendingInput { token, revision, session_id, outcome })) => {
+                        if token == view.pending_input_request && workspace.revision() == Some(revision) && view.selected.as_deref() == Some(session_id.as_str()) {
+                            update(&snapshot, |state| {
+                                state.chat.pending_input_busy = false;
+                                if let Err(error) = outcome { state.notice = Some(error.to_string()); }
+                            });
+                            pending_reads.chat = true;
+                        }
+                    }
                     Some(Ok(Job::Send { draft,progress,outcome })) if view.pending_draft.as_ref() == Some(&draft) => {
                         match outcome {
                             Ok(admission) if workspace.revision() == Some(admission.revision) => {
@@ -725,7 +902,7 @@ async fn run(
                                 pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
                             }
                             result => {
-                                view.draft_progress = progress;
+                                view.draft_progress = *progress;
                                 let error = result.err().unwrap_or(WorkspaceError::NotConfirmed(workspace::CHANGED));
                                 set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed(error.to_string()));
                             }
@@ -735,6 +912,16 @@ async fn run(
                 }
             }
         }
+        if view
+            .inspector
+            .as_ref()
+            .is_some_and(|active| !active.request.current(&lock(&snapshot)))
+            && let Some(active) = view.inspector.take()
+        {
+            active.request.cancel.cancel();
+            update(&snapshot, |state| state.inspector = None);
+        }
+        sync_interaction(&workspace, &snapshot, &mut view, &mut jobs);
         let Some(revision) = workspace.revision() else {
             continue;
         };
@@ -769,6 +956,27 @@ async fn run(
     {
         update(&snapshot, |state| state.notice = Some(error.to_string()));
     }
+}
+
+fn sync_interaction(workspace: &Workspace, snapshot: &Snapshot, view: &mut View, jobs: &mut JoinSet<Job>) {
+    let owner = interaction::Owner::current(&lock(snapshot)).filter(|owner| workspace.revision() == Some(owner.revision));
+    if view.interaction.as_ref().map(|flow| &flow.view.owner) != owner.as_ref() {
+        if let Some(flow) = view.interaction.take() { flow.cancel(); }
+        view.interaction = owner.map(|owner| {
+            let local = owner.local(workspace);
+            interaction::Flow::new(owner, local)
+        });
+    }
+    if let Some(flow) = &mut view.interaction && let Some(call) = flow.next() {
+        view.interaction_sequence = view.interaction_sequence.wrapping_add(1);
+        let token = view.interaction_sequence;
+        let (workspace, owner, work) = (workspace.clone(), flow.view.owner.clone(), call.clone());
+        let job = jobs.spawn(async move { Job::Interaction(token, interaction::execute(&workspace, &owner, work).await) });
+        flow.flight = Some((token, call, job));
+    }
+    let next = view.interaction.as_ref().map(|flow| &flow.view);
+    let mut state = lock(snapshot);
+    if state.interaction.as_ref() != next { Arc::make_mut(&mut state).interaction = next.cloned(); }
 }
 
 fn connection_ready(
@@ -817,6 +1025,7 @@ async fn begin_connection(jobs: &mut JoinSet<Job>, (selection, lifecycle): Nativ
 }
 
 fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, session_id: String) {
+    view.pending_input_request = view.pending_input_request.wrapping_add(1);
     if let Some(job) = view.attachment_job.take() {
         job.abort();
     }
@@ -935,7 +1144,7 @@ fn start_models(
     });
 }
 
-fn native_model(choice: ui::ModelChoice) -> workspace::ModelChoice {
+pub(crate) fn native_model(choice: ui::ModelChoice) -> workspace::ModelChoice {
     workspace::ModelChoice {
         identity: workspace::ModelIdentity {
             id: choice.identity.id,
@@ -1183,13 +1392,18 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
         update(&snapshot, |state| {
             state.chat.transcript = ui::Read::Loading;
             state.chat.requests = ui::Read::Loading;
+            state.chat.pending_inputs = ui::Read::Loading;
             state.chat.files = ui::Read::Loading;
             state.chat.revert = ui::Read::Loading;
         });
-        let (session, transcript, pending, files, running) = tokio::join!(
-            workspace.session(id),
+        let (session, transcript, pending, inputs, files, running) = tokio::join!(
+            async {
+                let lease = workspace.lease(Some(request.revision), false)?;
+                workspace.session_at(&lease, id).await
+            },
             workspace.transcript(id),
             workspace.pending(id),
+            workspace.pending_inputs(id),
             workspace.file_changes(id),
             async {
                 let lease = workspace.lease(Some(request.revision), false)?;
@@ -1198,11 +1412,12 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
         );
         publish(&workspace, &snapshot, request.revision, |state| {
             if let Ok(session) = session {
+                state.chat.tool_session = Some(session_tools::Session::from(&session));
                 state.chat.revert = ui::Read::Ready(ui::AtRevision {
                     revision: request.revision,
-                    value: session.value.revert.clone(),
+                    value: session.item.revert.clone(),
                 });
-                let mut row = session_row(session.value);
+                let mut row = session_row(session.item);
                 row.status_known = running.is_ok();
                 row.running = running.unwrap_or(false);
                 row.waiting = pending.as_ref().is_ok_and(|pending| {
@@ -1214,6 +1429,7 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
                 });
                 state.chat.session = Some(row);
             } else if let Err(error) = session {
+                state.chat.tool_session = None;
                 state.chat.revert = ui::Read::Failed(error.to_string());
                 state.notice = Some(error.to_string());
             }
@@ -1231,6 +1447,7 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
                     .collect()
             });
             state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
+            state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
             state.chat.files = to_read(files, |files| {
                 files.data.into_iter().map(|change| row(change.path, json!({"additions":change.additions,"deletions":change.deletions,"patch":change.patch}),None)).collect()
             });
@@ -2760,7 +2977,7 @@ fn nonempty(input: &str) -> Result<&str, WorkspaceError> {
     }
 }
 
-fn new_id(prefix: &str) -> Result<String, WorkspaceError> {
+pub(crate) fn new_id(prefix: &str) -> Result<String, WorkspaceError> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 16];
     SystemRandom::new()

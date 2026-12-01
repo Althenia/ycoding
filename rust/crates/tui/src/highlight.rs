@@ -1,6 +1,7 @@
 use crossterm::style::Color;
-use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator as _, Tree};
+use std::sync::OnceLock;
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator as _, Tree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ink {
@@ -12,152 +13,13 @@ pub(crate) struct Ink {
 }
 
 pub(crate) type Run = (String, Ink);
-
 pub(crate) type Lines = Vec<Vec<Run>>;
-
-type Cache = HashMap<(String, String), Option<Vec<Span>>>;
-
-struct Grammar {
-    name: &'static str,
-    aliases: &'static [&'static str],
-    language: fn() -> Language,
-    highlights: &'static str,
-}
-
-static GRAMMARS: [Grammar; 8] = [
-    Grammar {
-        name: "javascript",
-        aliases: &["javascriptreact"],
-        language: || tree_sitter_javascript::LANGUAGE.into(),
-        highlights: include_str!("../queries/javascript.scm"),
-    },
-    Grammar {
-        name: "typescript",
-        aliases: &["typescriptreact"],
-        language: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        highlights: include_str!("../queries/typescript.scm"),
-    },
-    Grammar {
-        name: "markdown",
-        aliases: &[],
-        language: || tree_sitter_md::LANGUAGE.into(),
-        highlights: include_str!("../queries/markdown.scm"),
-    },
-    Grammar {
-        name: "markdown_inline",
-        aliases: &[],
-        language: || tree_sitter_md::INLINE_LANGUAGE.into(),
-        highlights: include_str!("../queries/markdown_inline.scm"),
-    },
-    Grammar {
-        name: "python",
-        aliases: &[],
-        language: || tree_sitter_python::LANGUAGE.into(),
-        highlights: include_str!("../queries/python.scm"),
-    },
-    Grammar {
-        name: "rust",
-        aliases: &[],
-        language: || tree_sitter_rust::LANGUAGE.into(),
-        highlights: include_str!("../queries/rust.scm"),
-    },
-    Grammar {
-        name: "bash",
-        aliases: &[],
-        language: || tree_sitter_bash::LANGUAGE.into(),
-        highlights: include_str!("../queries/bash.scm"),
-    },
-    Grammar {
-        name: "json",
-        aliases: &[],
-        language: || tree_sitter_json::LANGUAGE.into(),
-        highlights: include_str!("../queries/json.scm"),
-    },
-];
-
-const MARKDOWN_INJECTIONS: &str = include_str!("../queries/markdown-injections.scm");
-
-const INFO_STRINGS: [(&str, &str); 10] = [
-    ("javascript", "javascript"),
-    ("js", "javascript"),
-    ("jsx", "javascriptreact"),
-    ("javascriptreact", "javascriptreact"),
-    ("typescript", "typescript"),
-    ("ts", "typescript"),
-    ("tsx", "typescriptreact"),
-    ("typescriptreact", "typescriptreact"),
-    ("markdown", "markdown"),
-    ("md", "markdown"),
-];
-
-const EXTENSIONS: [(&str, &str); 21] = [
-    ("bash", "bash"),
-    ("cjs", "javascript"),
-    ("cts", "typescript"),
-    ("ctsx", "typescriptreact"),
-    ("js", "javascript"),
-    ("json", "json"),
-    ("jsx", "javascriptreact"),
-    ("ksh", "bash"),
-    ("markdown", "markdown"),
-    ("md", "markdown"),
-    ("mdown", "markdown"),
-    ("mjs", "javascript"),
-    ("mkd", "markdown"),
-    ("mts", "typescript"),
-    ("mtsx", "typescriptreact"),
-    ("py", "python"),
-    ("pyi", "python"),
-    ("rs", "rust"),
-    ("sh", "bash"),
-    ("ts", "typescript"),
-    ("tsx", "typescriptreact"),
-];
-
-const BASENAMES: [&str; 11] = [
-    ".bash_aliases",
-    ".bash_logout",
-    ".bash_profile",
-    ".bashrc",
-    ".kshrc",
-    ".profile",
-    ".zlogin",
-    ".zlogout",
-    ".zprofile",
-    ".zshenv",
-    ".zshrc",
-];
-
-const PATHS: [(&str, &str); 16] = [
-    (".cjs", "typescript"),
-    (".ctsx", "typescript"),
-    (".cts", "typescript"),
-    (".ets", "typescript"),
-    (".js", "typescript"),
-    (".json", "json"),
-    (".jsx", "typescript"),
-    (".markdown", "markdown"),
-    (".md", "markdown"),
-    (".mjs", "typescript"),
-    (".mts", "typescript"),
-    (".mtsx", "typescript"),
-    (".py", "python"),
-    (".rs", "rust"),
-    (".ts", "typescript"),
-    (".tsx", "typescript"),
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tone {
     Text,
-    Accent,
     Warning,
-    Agent,
     Error,
-    Info,
-    Success,
-    Subdued,
-    Background,
     Syntax(usize),
 }
 
@@ -170,13 +32,6 @@ const NUMBER: Tone = Tone::Syntax(5);
 const TYPE: Tone = Tone::Syntax(6);
 const OPERATOR: Tone = Tone::Syntax(7);
 const PUNCTUATION: Tone = Tone::Syntax(8);
-const HEADING: Tone = Tone::Syntax(9);
-const STRONG: Tone = Tone::Syntax(10);
-const EMPHASIS: Tone = Tone::Syntax(11);
-const LIST: Tone = Tone::Syntax(12);
-const QUOTE: Tone = Tone::Syntax(13);
-const CODE: Tone = Tone::Syntax(14);
-const LINK: Tone = Tone::Syntax(15);
 const LINK_TEXT: Tone = Tone::Syntax(16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,13 +47,6 @@ impl Style {
     const fn italic(self) -> Self {
         Self {
             italic: true,
-            ..self
-        }
-    }
-
-    const fn underline(self) -> Self {
-        Self {
-            underline: true,
             ..self
         }
     }
@@ -224,16 +72,12 @@ const fn bold(fg: Tone) -> Style {
 const DEFAULT: Style = plain(Tone::Text);
 
 const RULES: &[(&[&str], Style)] = &[
-    (&["default"], DEFAULT),
-    (&["prompt"], plain(Tone::Accent)),
-    (&["extmark.file"], bold(Tone::Warning)),
-    (&["extmark.agent"], bold(Tone::Agent)),
-    (&["extmark.skill"], bold(Tone::Accent)),
-    (&["comment"], plain(COMMENT).italic()),
-    (&["comment.documentation"], plain(COMMENT).italic()),
-    (&["string", "symbol"], plain(STRING)),
+    (
+        &["comment", "comment.documentation"],
+        plain(COMMENT).italic(),
+    ),
+    (&["string", "character", "character.special"], plain(STRING)),
     (&["number", "boolean"], plain(NUMBER)),
-    (&["character.special"], plain(STRING)),
     (
         &[
             "keyword.return",
@@ -244,201 +88,43 @@ const RULES: &[(&[&str], Style)] = &[
         plain(KEYWORD).italic(),
     ),
     (&["keyword.type"], bold(TYPE).italic()),
-    (&["keyword.function", "function.method"], plain(FUNCTION)),
+    (&["keyword.function"], plain(FUNCTION)),
     (&["keyword"], plain(KEYWORD).italic()),
     (&["keyword.import"], plain(KEYWORD)),
     (
         &["operator", "keyword.operator", "punctuation.delimiter"],
         plain(OPERATOR),
     ),
-    (&["keyword.conditional.ternary"], plain(OPERATOR)),
     (
-        &[
-            "variable",
-            "variable.parameter",
-            "function.method.call",
-            "function.call",
-        ],
+        &["variable", "variable.parameter", "function.call"],
         plain(VARIABLE),
     ),
-    (
-        &["variable.member", "function", "constructor"],
-        plain(FUNCTION),
-    ),
+    (&["variable.member", "function"], plain(FUNCTION)),
     (&["type", "module"], plain(TYPE)),
     (&["constant"], plain(NUMBER)),
-    (&["property"], plain(VARIABLE)),
-    (&["class"], plain(TYPE)),
-    (&["parameter"], plain(VARIABLE)),
     (&["punctuation", "punctuation.bracket"], plain(PUNCTUATION)),
     (
-        &[
-            "variable.builtin",
-            "type.builtin",
-            "function.builtin",
-            "module.builtin",
-            "constant.builtin",
-        ],
+        &["variable.builtin", "type.builtin", "constant.builtin"],
         plain(Tone::Error),
     ),
-    (&["variable.super"], plain(Tone::Error)),
     (&["string.escape", "string.regexp"], plain(KEYWORD)),
-    (&["keyword.directive"], plain(KEYWORD).italic()),
+    (
+        &["keyword.directive", "keyword.modifier", "keyword.exception"],
+        plain(KEYWORD).italic(),
+    ),
     (&["punctuation.special"], plain(OPERATOR)),
-    (&["keyword.modifier"], plain(KEYWORD).italic()),
-    (&["keyword.exception"], plain(KEYWORD).italic()),
-    (&["markup.heading"], bold(HEADING)),
-    (&["markup.heading.1"], bold(HEADING).underline()),
-    (
-        &[
-            "markup.heading.2",
-            "markup.heading.3",
-            "markup.heading.4",
-            "markup.heading.5",
-            "markup.heading.6",
-        ],
-        bold(HEADING),
-    ),
-    (&["markup.bold", "markup.strong"], bold(STRONG)),
-    (&["markup.italic"], plain(EMPHASIS).italic()),
-    (&["markup.list"], plain(LIST)),
-    (&["markup.quote"], plain(QUOTE).italic()),
-    (&["markup.raw", "markup.raw.block"], plain(CODE)),
-    (
-        &["markup.raw.inline"],
-        Style {
-            bg: Some(Tone::Background),
-            ..plain(CODE)
-        },
-    ),
-    (&["markup.link"], plain(LINK).underline()),
-    (&["markup.link.label"], plain(LINK_TEXT).underline()),
-    (&["markup.link.url"], plain(LINK).underline()),
     (&["label"], plain(LINK_TEXT)),
-    (&["spell", "nospell"], plain(Tone::Text)),
-    (
-        &["string.special", "string.special.url"],
-        plain(LINK).underline(),
-    ),
-    (&["character"], plain(STRING)),
-    (&["float"], plain(NUMBER)),
-    (&["comment.error"], bold(Tone::Error).italic()),
-    (&["comment.warning"], bold(Tone::Warning).italic()),
-    (&["comment.todo", "comment.note"], bold(Tone::Info).italic()),
-    (&["namespace"], plain(TYPE)),
-    (&["field"], plain(VARIABLE)),
-    (&["type.definition"], bold(TYPE)),
-    (&["keyword.export"], plain(KEYWORD)),
-    (&["attribute", "annotation"], plain(Tone::Warning)),
-    (&["tag"], plain(Tone::Error)),
-    (&["tag.attribute"], plain(KEYWORD)),
-    (&["tag.delimiter"], plain(OPERATOR)),
-    (&["markup.strikethrough"], plain(Tone::Subdued)),
-    (&["markup.underline"], plain(Tone::Text).underline()),
-    (&["markup.list.checked"], plain(Tone::Success)),
-    (&["markup.list.unchecked"], plain(Tone::Subdued)),
-    (&["error"], bold(Tone::Error)),
-    (&["warning"], bold(Tone::Warning)),
-    (&["info"], plain(Tone::Info)),
-    (&["debug"], plain(Tone::Subdued)),
+    (&["spell"], plain(Tone::Text)),
+    (&["attribute"], plain(Tone::Warning)),
 ];
 
 struct Capture {
     start: usize,
     end: usize,
     name: &'static str,
-    injection: bool,
-    container: bool,
 }
 
 type Span = (usize, usize, Style);
-
-pub(crate) fn fence(info: &str) -> Option<&'static str> {
-    let token = info.split_whitespace().next()?;
-    let lower = token.to_lowercase();
-    if BASENAMES.contains(&lower.as_str()) {
-        return grammar("bash").map(|grammar| grammar.name);
-    }
-    let normalized = token
-        .trim()
-        .strip_prefix('.')
-        .unwrap_or(token.trim())
-        .to_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-    let base = normalized
-        .replace('\\', "/")
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    let filetype = if BASENAMES.contains(&base.as_str()) {
-        "bash".to_owned()
-    } else {
-        base.rsplit_once('.')
-            .and_then(|(_, extension)| extension_filetype(extension))
-            .or_else(|| extension_filetype(&normalized))
-            .map_or(normalized, str::to_owned)
-    };
-    grammar(&filetype).map(|grammar| grammar.name)
-}
-
-pub(crate) fn path(path: &str) -> Option<&'static str> {
-    let base = path.rsplit('/').next().unwrap_or_default();
-    let extension = base.rfind('.').filter(|at| *at > 0).map(|at| &base[at..])?;
-    PATHS
-        .iter()
-        .find(|(item, _)| *item == extension)
-        .map(|(_, filetype)| *filetype)
-}
-
-pub(crate) fn lines(filetype: &str, text: &str, _theme: &str) -> Option<Lines> {
-    let spans = cached(filetype, text)?;
-    let ink = |style: Style| Ink {
-        fg: tone(style.fg),
-        bg: style.bg.map(tone),
-        bold: style.bold,
-        italic: style.italic,
-        underline: style.underline,
-    };
-    let mut lines = vec![Vec::new()];
-    for (start, end, style) in spans {
-        for (index, piece) in text[start..end].split('\n').enumerate() {
-            if index > 0 {
-                lines.push(Vec::new());
-            }
-            if !piece.is_empty()
-                && let Some(line) = lines.last_mut()
-            {
-                line.push((piece.to_owned(), ink(style)));
-            }
-        }
-    }
-    Some(lines)
-}
-
-fn cached(filetype: &str, text: &str) -> Option<Vec<Span>> {
-    thread_local! {
-        static CACHE: RefCell<Cache> = RefCell::new(HashMap::new());
-    }
-    let key = (filetype.to_owned(), text.to_owned());
-    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
-        return hit;
-    }
-    let spans = grammar(filetype).and_then(|grammar| {
-        let captures = captures(grammar, text);
-        (!captures.is_empty()).then(|| spans(text, &captures))
-    });
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(key, spans.clone());
-    });
-    spans
-}
 
 fn tone(tone: Tone) -> Color {
     let rgb = |value: u32| Color::Rgb {
@@ -448,49 +134,10 @@ fn tone(tone: Tone) -> Color {
     };
     match tone {
         Tone::Text => rgb(0xf2f4f7),
-        Tone::Accent | Tone::Success => rgb(0x67d7a4),
         Tone::Warning => rgb(0xf0be62),
-        Tone::Agent => rgb(0x5c9cf5),
         Tone::Error => rgb(0xef7d84),
-        Tone::Info => rgb(0x79b8ff),
-        Tone::Subdued => rgb(0x98a2b3),
-        Tone::Background => rgb(0x15181d),
         Tone::Syntax(index) => crate::theme::semantic(index as u8),
     }
-}
-
-fn extension_filetype(extension: &str) -> Option<&'static str> {
-    EXTENSIONS
-        .iter()
-        .find(|(item, _)| *item == extension)
-        .map(|(_, filetype)| *filetype)
-}
-
-fn grammar(filetype: &str) -> Option<&'static Grammar> {
-    GRAMMARS
-        .iter()
-        .find(|grammar| grammar.name == filetype || grammar.aliases.contains(&filetype))
-}
-
-fn query(grammar: &'static Grammar) -> Option<&'static Query> {
-    static QUERIES: [OnceLock<Option<Query>>; GRAMMARS.len()] =
-        [const { OnceLock::new() }; GRAMMARS.len()];
-    let index = GRAMMARS
-        .iter()
-        .position(|item| std::ptr::eq(item, grammar))?;
-    QUERIES[index]
-        .get_or_init(|| Query::new(&(grammar.language)(), grammar.highlights).ok())
-        .as_ref()
-}
-
-fn injections(grammar: &Grammar) -> Option<&'static Query> {
-    static QUERY: OnceLock<Option<Query>> = OnceLock::new();
-    if grammar.name != "markdown" {
-        return None;
-    }
-    QUERY
-        .get_or_init(|| Query::new(&(grammar.language)(), MARKDOWN_INJECTIONS).ok())
-        .as_ref()
 }
 
 struct Parsed {
@@ -507,9 +154,11 @@ impl Parsed {
     }
 }
 
-fn parse(grammar: &Grammar, text: &str) -> Option<Parsed> {
+fn parse_rust(text: &str) -> Option<Parsed> {
     let mut parser = Parser::new();
-    parser.set_language(&(grammar.language)()).ok()?;
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
     let units = text.encode_utf16().collect::<Vec<_>>();
     let tree = parser.parse_utf16_le(&units, None)?;
     let offsets = text
@@ -520,29 +169,7 @@ fn parse(grammar: &Grammar, text: &str) -> Option<Parsed> {
     Some(Parsed { tree, offsets })
 }
 
-fn captures(grammar: &'static Grammar, text: &str) -> Vec<Capture> {
-    let (Some(query), Some(parsed)) = (query(grammar), parse(grammar, text)) else {
-        return Vec::new();
-    };
-    let mut found = matches(query, &parsed, text, 0);
-    let ranges = injected(grammar, &parsed, text, &mut found);
-    for capture in &mut found {
-        for (start, end) in &ranges {
-            if capture.start >= *start && capture.end <= *end {
-                capture.injection = true;
-                break;
-            }
-            if capture.start <= *start && capture.end >= *end {
-                capture.container = true;
-                break;
-            }
-        }
-    }
-    found.sort_by_key(|capture| capture.start);
-    found
-}
-
-fn matches(query: &'static Query, parsed: &Parsed, text: &str, offset: usize) -> Vec<Capture> {
+fn matches(query: &'static Query, parsed: &Parsed, text: &str) -> Vec<Capture> {
     let mut cursor = QueryCursor::new();
     let source = |node: Node| {
         let (start, end) = parsed.range(node);
@@ -554,98 +181,15 @@ fn matches(query: &'static Query, parsed: &Parsed, text: &str, offset: usize) ->
         let capture = item.captures[*index];
         let (start, end) = parsed.range(capture.node);
         found.push(Capture {
-            start: start + offset,
-            end: end + offset,
+            start,
+            end,
             name: query.capture_names()[capture.index as usize],
-            injection: false,
-            container: false,
         });
     }
     found
 }
 
-fn injected(
-    grammar: &Grammar,
-    parsed: &Parsed,
-    text: &str,
-    found: &mut Vec<Capture>,
-) -> Vec<(usize, usize)> {
-    let Some(query) = injections(grammar) else {
-        return Vec::new();
-    };
-    let mut groups: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
-    let mut cursor = QueryCursor::new();
-    let source = |node: Node| {
-        let (start, end) = parsed.range(node);
-        std::iter::once(&text.as_bytes()[start..end])
-    };
-    let mut items = cursor.captures(query, parsed.tree.root_node(), source);
-    while let Some((item, index)) = items.next() {
-        let capture = item.captures[*index];
-        if !query.capture_names()[capture.index as usize].contains("injection") {
-            continue;
-        }
-        let Some(target) = target(capture.node, parsed, text) else {
-            continue;
-        };
-        let range = parsed.range(capture.node);
-        match groups.iter_mut().find(|(language, _)| *language == target) {
-            Some((_, ranges)) => ranges.push(range),
-            None => groups.push((target, vec![range])),
-        }
-    }
-    let mut ranges = Vec::new();
-    for (language, nodes) in groups {
-        let Some(injected) = self::grammar(&language) else {
-            continue;
-        };
-        let Some(query) = self::query(injected) else {
-            continue;
-        };
-        for (start, end) in nodes {
-            ranges.push((start, end));
-            let source = &text[start..end];
-            if let Some(parsed) = parse(injected, source) {
-                found.extend(matches(query, &parsed, source, start));
-            }
-        }
-    }
-    ranges
-}
-
-fn target(node: Node, parsed: &Parsed, text: &str) -> Option<String> {
-    match node.kind() {
-        "inline" | "pipe_table_cell" => Some("markdown_inline".to_owned()),
-        "code_fence_content" => {
-            let parent = node.parent()?;
-            let mut cursor = parent.walk();
-            let info = parent
-                .children(&mut cursor)
-                .find(|child| child.kind() == "info_string")?;
-            let mut cursor = info.walk();
-            let language = info
-                .children(&mut cursor)
-                .find(|child| child.kind() == "language")?;
-            let (start, end) = parsed.range(language);
-            let name = &text[start..end];
-            Some(
-                INFO_STRINGS
-                    .iter()
-                    .find(|(item, _)| *item == name)
-                    .map_or(name, |(_, filetype)| *filetype)
-                    .to_owned(),
-            )
-        }
-        _ => None,
-    }
-}
-
 fn spans(text: &str, captures: &[Capture]) -> Vec<Span> {
-    let containers = captures
-        .iter()
-        .filter(|capture| capture.container && capture.start != capture.end)
-        .map(|capture| (capture.start, capture.end))
-        .collect::<Vec<_>>();
     let mut bounds = captures
         .iter()
         .enumerate()
@@ -658,8 +202,7 @@ fn spans(text: &str, captures: &[Capture]) -> Vec<Span> {
     let mut at = 0;
     for (offset, start, index) in bounds {
         if at < offset {
-            let inside = containers.iter().any(|(from, to)| at >= *from && at < *to);
-            spans.push((at, offset, merge(captures, &active, inside)));
+            spans.push((at, offset, merge(captures, &active)));
         }
         if start {
             active.push(index);
@@ -674,13 +217,10 @@ fn spans(text: &str, captures: &[Capture]) -> Vec<Span> {
     spans
 }
 
-fn merge(captures: &[Capture], active: &[usize], inside: bool) -> Style {
+fn merge(captures: &[Capture], active: &[usize]) -> Style {
     let mut groups = active
         .iter()
         .map(|index| (*index, &captures[*index]))
-        .filter(|(_, capture)| {
-            !(inside && !capture.injection && capture.name == "markup.raw.block")
-        })
         .collect::<Vec<_>>();
     groups.sort_by_key(|(index, capture)| (capture.name.split('.').count(), *index));
     let styles = groups
@@ -714,16 +254,376 @@ fn rule(name: &str) -> Option<Style> {
         .map(|(_, style)| *style)
 }
 
+fn rust_lines(text: &str) -> Option<Lines> {
+    static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+    let query = QUERY
+        .get_or_init(|| {
+            Query::new(
+                &tree_sitter_rust::LANGUAGE.into(),
+                include_str!("../queries/rust.scm"),
+            )
+            .ok()
+        })
+        .as_ref()?;
+    let parsed = parse_rust(text)?;
+    let captures = matches(query, &parsed, text);
+    let mut lines = vec![Vec::new()];
+    for (start, end, style) in spans(text, &captures) {
+        for (index, piece) in text[start..end].split('\n').enumerate() {
+            if index > 0 {
+                lines.push(Vec::new());
+            }
+            if !piece.is_empty() {
+                lines.last_mut()?.push((
+                    piece.to_owned(),
+                    Ink {
+                        fg: tone(style.fg),
+                        bg: style.bg.map(tone),
+                        bold: style.bold,
+                        italic: style.italic,
+                        underline: style.underline,
+                    },
+                ));
+            }
+        }
+    }
+    Some(lines)
+}
+
+fn syntaxes() -> &'static SyntaxSet {
+    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+    SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
+}
+
+fn syntax(filetype: &str) -> Option<&'static SyntaxReference> {
+    let name = match filetype {
+        "javascript" => "JavaScript",
+        "typescript" | "typescriptreact" => "TypeScript",
+        "python" => "Python",
+        "rust" => "Rust",
+        "bash" => "Bourne Again Shell (bash)",
+        "json" => "JSON",
+        "markdown" => "Markdown",
+        other => other,
+    };
+    syntaxes()
+        .find_syntax_by_name(name)
+        .or_else(|| syntaxes().find_syntax_by_token(name))
+}
+
+pub(crate) fn fence(info: &str) -> Option<&'static str> {
+    let token = info
+        .split_whitespace()
+        .next()?
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let token = token.rsplit('/').next().unwrap_or_default();
+    let token = token.rsplit('.').next().unwrap_or_default();
+    let name = match token {
+        "ts" | "tsx" | "typescript" => "typescript",
+        "js" | "jsx" | "javascript" => "javascript",
+        "py" | "python" => "python",
+        "rs" | "rust" => "rust",
+        "sh" | "bash" | "bashrc" => "bash",
+        "json" => "json",
+        "md" | "markdown" => "markdown",
+        "diff" | "text" | "" => return None,
+        _ => {
+            return syntaxes()
+                .find_syntax_by_token(token)
+                .map(|s| s.name.as_str());
+        }
+    };
+    syntax(name).map(|_| name)
+}
+
+pub(crate) fn path(path: &str) -> Option<&'static str> {
+    let base = path.rsplit('/').next().unwrap_or_default();
+    let (_, ext) = base.rsplit_once('.')?;
+    match ext {
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => Some("typescript"),
+        "rs" => Some("rust"),
+        "py" => Some("python"),
+        "json" => Some("json"),
+        "md" | "markdown" => Some("markdown"),
+        "sh" => None,
+        _ => syntaxes()
+            .find_syntax_by_extension(ext)
+            .map(|s| s.name.as_str()),
+    }
+}
+
+fn ink(stack: &ScopeStack, text: &str) -> Ink {
+    let mut index = None;
+    let mut italic = false;
+    let mut bold = false;
+    let json_key = stack
+        .as_slice()
+        .iter()
+        .any(|scope| scope.to_string().starts_with("meta.mapping.key.json"));
+    let numeric = stack
+        .as_slice()
+        .iter()
+        .any(|scope| scope.to_string().starts_with("constant.numeric"));
+    let json_constant = stack
+        .as_slice()
+        .iter()
+        .any(|scope| scope.to_string() == "constant.language.json");
+    let shell_for = stack
+        .as_slice()
+        .iter()
+        .any(|scope| scope.to_string() == "meta.group.for.shell");
+    let ts_call = stack
+        .as_slice()
+        .iter()
+        .any(|scope| scope.to_string() == "meta.function-call.ts");
+    let builtin_type = stack.as_slice().iter().any(|scope| {
+        let name = scope.to_string();
+        name.starts_with("support.type.primitive")
+            || name == "storage.type.rust"
+            || (name.starts_with("support.function.") && name.ends_with(".shell"))
+    });
+    for scope in stack.as_slice() {
+        let name = scope.to_string();
+        let candidate = if shell_for
+            && (name == "meta.group.for.shell"
+                || name == "keyword.operator.regexp.quantifier.shell")
+        {
+            Some(5)
+        } else if json_key
+            && (name.starts_with("string") || name.starts_with("punctuation.definition.string"))
+        {
+            Some(3)
+        } else if name.starts_with("punctuation.definition.string")
+            || name.starts_with("punctuation.definition.comment")
+            || name == "punctuation.definition.parameter.shell"
+            || (numeric && name.starts_with("punctuation.separator.decimal"))
+        {
+            None
+        } else if name == "comment.block.documentation.python" {
+            Some(4)
+        } else if name.starts_with("comment") {
+            italic = true;
+            Some(0)
+        } else if name.starts_with("storage.type.function") {
+            Some(2)
+        } else if name.starts_with("keyword.operator") {
+            Some(7)
+        } else if name.starts_with("keyword") || name.starts_with("storage") {
+            Some(1)
+        } else if (ts_call && (name == "entity.name.function.ts" || name == "support.function.ts"))
+            || (name == "meta.generic-name.python" && index.is_none())
+        {
+            Some(3)
+        } else if name.starts_with("entity.name.function")
+            || name.starts_with("support.function")
+            || name == "variable.other.property.ts"
+            || name == "variable.function.python"
+        {
+            Some(2)
+        } else if name.starts_with("variable.other.readwrite.alias")
+            || name == "variable.other.readwrite.ts"
+            || name == "variable.other.readwrite.shell"
+            || name == "variable.other.readwrite.assignment.shell"
+            || name == "string.unquoted.shell"
+            || name == "variable.other.constant.ts"
+            || name == "variable.other.object.ts"
+        {
+            Some(5)
+        } else if name == "meta.function-call.arguments.shell" || name.starts_with("variable") {
+            Some(3)
+        } else if name.starts_with("string") {
+            Some(4)
+        } else if name.starts_with("constant.numeric") || name.starts_with("constant.language") {
+            Some(5)
+        } else if name.starts_with("entity.name.type")
+            || name.starts_with("support.type")
+            || name.starts_with("storage.type")
+        {
+            Some(6)
+        } else if name == "punctuation.separator.annotation.return.python" {
+            Some(7)
+        } else if name.starts_with("punctuation.section.") && name.ends_with(".python")
+            || name == "punctuation.separator.annotation.parameter.python"
+            || name == "punctuation.accessor.dot.python"
+        {
+            None
+        } else if name == "punctuation.definition.variable.shell"
+            || name.starts_with("punctuation.separator")
+            || name.starts_with("punctuation.accessor")
+        {
+            Some(7)
+        } else if name.starts_with("punctuation") || name == "meta.brace.round.ts" {
+            Some(8)
+        } else if name.starts_with("markup.heading") {
+            bold = true;
+            Some(9)
+        } else if name.starts_with("markup.bold") {
+            bold = true;
+            Some(10)
+        } else if name.starts_with("markup.italic") {
+            italic = true;
+            Some(11)
+        } else if name.starts_with("markup.list") {
+            Some(12)
+        } else if name.starts_with("markup.quote") {
+            Some(13)
+        } else if name.starts_with("markup.raw") {
+            Some(14)
+        } else if name.starts_with("markup.underline.link") {
+            Some(15)
+        } else {
+            None
+        };
+        if candidate.is_some() {
+            index = candidate;
+        }
+    }
+    Ink {
+        fg: if builtin_type
+            || (json_constant && text == "null")
+            || stack.as_slice().iter().any(|scope| {
+                let name = scope.to_string();
+                name == "support.function.builtin.python"
+                    || (name == "constant.language.python" && text == "None")
+            }) {
+            Color::Rgb {
+                r: 239,
+                g: 125,
+                b: 132,
+            }
+        } else {
+            index.map(crate::theme::semantic).unwrap_or(Color::Rgb {
+                r: 242,
+                g: 244,
+                b: 247,
+            })
+        },
+        bg: None,
+        bold,
+        italic,
+        underline: false,
+    }
+}
+
+pub(crate) fn lines(filetype: &str, text: &str, _theme: &str) -> Option<Lines> {
+    if filetype == "rust" {
+        return rust_lines(text);
+    }
+    let syntax = syntax(filetype)?;
+    let mut state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    let mut output = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let ops = state.parse_line(line, syntaxes()).ok()?;
+        let mut row = Vec::new();
+        let shebang = filetype == "bash" && output.is_empty() && line.starts_with("#!");
+        let push = |row: &mut Vec<Run>, part: &str, stack: &ScopeStack| {
+            if part.is_empty() {
+                return;
+            }
+            let mut color = ink(stack, part);
+            if shebang {
+                color.fg = crate::theme::semantic(1);
+                color.italic = false;
+            }
+            row.push((part.to_owned(), color));
+        };
+        let mut start = 0;
+        for (at, op) in ops {
+            if at > start {
+                let part = line[start..at].trim_end_matches('\n');
+                if !part.is_empty() {
+                    push(&mut row, part, &stack);
+                }
+            }
+            stack.apply(&op).ok()?;
+            start = at;
+        }
+        let part = line[start..].trim_end_matches('\n');
+        if !part.is_empty() {
+            push(&mut row, part, &stack);
+        }
+        output.push(row);
+    }
+    if text.is_empty() || text.ends_with('\n') {
+        output.push(Vec::new());
+    }
+    Some(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn every_query_compiles_against_its_grammar() {
-        for grammar in &GRAMMARS {
-            assert!(query(grammar).is_some(), "{}", grammar.name);
-        }
-        assert!(injections(&GRAMMARS[2]).is_some());
+    fn python_import_and_docstring_use_semantic_colors() {
+        let rows = lines(
+            "python",
+            "import os\ndef load(path):\n    \"\"\"Read it.\"\"\"\n",
+            "ycoding",
+        )
+        .unwrap();
+        let ink =
+            |row: usize, needle: &str| rows[row].iter().find(|(text, _)| text == needle).unwrap().1;
+        assert_eq!(ink(0, "os").fg, crate::theme::semantic(3));
+        assert_eq!(
+            ink(1, "(").fg,
+            Color::Rgb {
+                r: 242,
+                g: 244,
+                b: 247
+            }
+        );
+        assert_eq!(ink(2, "Read it.").fg, crate::theme::semantic(4));
+    }
+
+    #[test]
+    fn multiline_syntax_and_unknown_language_preserve_text() {
+        let source = "let value = \"first\nsecond\";\n";
+        let lines = lines("rust", source, "ycoding").unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|row| row.iter().map(|run| run.0.as_str()).collect::<String>())
+                .collect::<Vec<_>>(),
+            vec!["let value = \"first", "second\";", ""]
+        );
+        assert!(
+            lines[1]
+                .iter()
+                .any(|(_, ink)| ink.fg == crate::theme::semantic(4))
+        );
+        assert!(fence("not-a-language").is_none());
+    }
+
+    #[test]
+    fn json_boolean_null_and_decimal_keep_semantic_colors() {
+        let source = "[true, null, 1.5]";
+        let runs = lines("json", source, "ycoding").unwrap().remove(0);
+        let cells = runs
+            .iter()
+            .flat_map(|(text, ink)| text.chars().map(move |ch| (ch, ink.fg)))
+            .collect::<Vec<_>>();
+        let colors = |start: usize, end: usize| {
+            cells[start..end]
+                .iter()
+                .map(|(_, color)| *color)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(colors(1, 5), vec![crate::theme::semantic(5); 4]);
+        assert_eq!(
+            colors(7, 11),
+            vec![
+                Color::Rgb {
+                    r: 239,
+                    g: 125,
+                    b: 132
+                };
+                4
+            ]
+        );
+        assert_eq!(colors(13, 16), vec![crate::theme::semantic(5); 3]);
     }
 
     #[test]

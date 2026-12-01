@@ -1029,7 +1029,7 @@ impl Usage {
         let size = self.size.get();
         match &mut self.dialog {
             Some(Dialog::Group(select)) => {
-                let list = crate::dialog::View::new(&options, &select.filter.text, &[]);
+                let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
                 let viewport = crate::dialog::dialog_viewport(size, &list);
                 let Some(index) = select.hit(&list, at, viewport) else {
                     return Vec::new();
@@ -1175,7 +1175,7 @@ impl Usage {
         match dialog {
             Dialog::Group(mut select) => {
                 let options = self.group_options();
-                let list = crate::dialog::View::new(&options, &select.filter.text, &[]);
+                let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
                 let viewport = crate::dialog::dialog_viewport(self.size.get(), &list);
                 match select.key(key, &list, viewport) {
                     crate::dialog::Outcome::Close => Vec::new(),
@@ -1245,7 +1245,8 @@ impl Usage {
                     let Some(view) = self.table_view() else {
                         return Vec::new();
                     };
-                    let text = value.text.trim();
+                    let input_text = value.text();
+                    let text = input_text.trim();
                     self.filters[field] = (!text.is_empty()).then(|| text.to_owned());
                     if field == 0 {
                         self.filters[1] = None;
@@ -1261,7 +1262,7 @@ impl Usage {
             },
             Dialog::Custom(mut value) => match key {
                 Key::Escape => Vec::new(),
-                Key::Enter => match Range::parse(&value.text) {
+                Key::Enter => match Range::parse(&value.text()) {
                     Some(range) => self.change_range(range),
                     None => {
                         match &mut self.incidents {
@@ -1592,7 +1593,7 @@ impl Usage {
         let title = match dialog {
             Dialog::Group(select) => {
                 let options = self.group_options();
-                let list = crate::dialog::View::new(&options, &select.filter.text, &[]);
+                let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
                 let title = if self.incidents.is_some() {
                     "Incident grouping"
                 } else {
@@ -1672,10 +1673,10 @@ impl Usage {
                 } else {
                     "Leave empty for all"
                 };
-                if value.text.is_empty() {
+                if value.text().is_empty() {
                     rows.push(vec![(6, span(placeholder, SUBDUED), None)]);
                 } else {
-                    rows.push(vec![(6, span(&value.text, TEXT), None)]);
+                    rows.push(vec![(6, span(&value.text(), TEXT), None)]);
                 }
                 cursor = Some((x + 6 + value.cursor_cells(), y + rows.len() - 1));
                 rows.push(Vec::new());

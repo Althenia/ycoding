@@ -107,7 +107,7 @@ fn place(app: &mut App, wanted: impl Fn(&str) -> bool) {
     let Modal::Sessions(select) = &app.modal else {
         return;
     };
-    let at = sessions(app, &select.filter.text)
+    let at = sessions(app, &select.filter.text())
         .iter()
         .position(|(session, _)| field(session, "id").is_some_and(&wanted))
         .unwrap_or_default();
@@ -124,7 +124,7 @@ fn selected(app: &App) -> Option<String> {
     if !app.switcher.placed {
         return None;
     }
-    chosen(app, &select.filter.text, select.selected)
+    chosen(app, &select.filter.text(), select.selected)
 }
 
 pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
@@ -268,7 +268,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let Modal::Sessions(select) = &app.modal else {
         return Next::None;
     };
-    let filter = select.filter.text.clone();
+    let filter = select.filter.text().clone();
     let target = sessions(app, &filter)
         .get(select.selected)
         .map(|(session, _)| (*session).clone());
@@ -324,11 +324,11 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     Next::None
                 }
                 dialog::Outcome::Submit(index) => Next::Submit(index),
-                dialog::Outcome::None if select.filter.text != filter => {
-                    if select.filter.text.is_empty() {
+                dialog::Outcome::None if select.filter.text() != filter => {
+                    if select.filter.text().is_empty() {
                         return Next::None;
                     }
-                    Next::Op(Op::Search(select.filter.text.clone()))
+                    Next::Op(Op::Search(select.filter.text().clone()))
                 }
                 dialog::Outcome::None => Next::None,
             }
@@ -385,9 +385,9 @@ pub(crate) fn click(
 pub(crate) fn follow(app: &App) -> Vec<Op> {
     let mut ops = vec![Op::Activity];
     if let Modal::Sessions(select) = &app.modal
-        && !select.filter.text.is_empty()
+        && !select.filter.text().is_empty()
     {
-        ops.push(Op::Search(select.filter.text.clone()));
+        ops.push(Op::Search(select.filter.text().clone()));
     }
     ops
 }
@@ -594,14 +594,14 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         return archive_panel(title, *archive, size);
     }
     let now = crate::session::epoch_millis();
-    let options = options(app, &select.filter.text, now);
+    let options = options(app, &select.filter.text(), now);
     let view = view(&options);
     let mut panel = dialog::select_panel(TITLE, select, &options, &view, size, Layout::Dialog);
     let room = size.1.saturating_sub(panel.y);
     let width = panel.width;
     let blank = || dialog::row(width, Vec::new());
     if options.is_empty() {
-        let (message, ink) = empty(app, &select.filter.text);
+        let (message, ink) = empty(app, &select.filter.text());
         panel.lines.truncate(dialog::LIST_TOP);
         panel.lines.extend([
             blank(),
@@ -653,7 +653,7 @@ fn decorate(
     panel: &mut Panel,
     size: (usize, usize),
 ) {
-    let sessions = sessions(app, &select.filter.text);
+    let sessions = sessions(app, &select.filter.text());
     let slots = crate::navigate::slots(
         &sessions
             .iter()
@@ -795,7 +795,7 @@ pub(crate) fn hit(
     size: (usize, usize),
     (row, col): (usize, usize),
 ) -> Option<usize> {
-    let options = options(app, &select.filter.text, crate::session::epoch_millis());
+    let options = options(app, &select.filter.text(), crate::session::epoch_millis());
     let view = view(&options);
     let (x, y, width, _) = dialog::geometry(Layout::Dialog, size, &view);
     if !(x..x + width).contains(&col) || row < y {

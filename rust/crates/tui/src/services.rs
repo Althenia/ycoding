@@ -965,7 +965,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
             }
         }
         Dialog::Settings { list, values } => {
-            let (items, indices) = settings_items(values, &list.filter.text);
+            let (items, indices) = settings_items(values, &list.filter.text());
             let footer = crate::listing::keyed("←/→", "change");
             let spec = Spec {
                 footer,
@@ -1119,7 +1119,7 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
             crate::listing::panel(&spec("Debug", &items), list, size)
         }
         Dialog::Settings { list, values } => {
-            let (items, _) = settings_items(values, &list.filter.text);
+            let (items, _) = settings_items(values, &list.filter.text());
             let spec = Spec {
                 footer: crate::listing::keyed("←/→", "change"),
                 ..spec("Settings", &items)

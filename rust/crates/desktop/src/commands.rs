@@ -39,6 +39,11 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
     if let Some(effect) = common(name, args) {
         return Some(effect);
     }
+    match name {
+        "editor" => return Some(Effect::SessionTool(SessionTool::EditDraft)),
+        "prompt" => return Some(Effect::SessionTool(SessionTool::Generation(args.into()))),
+        _ => {}
+    }
     let session_command = matches!(
         name,
         "parent"
@@ -47,6 +52,10 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
             | "find"
             | "terminals"
             | "session-actions"
+            | "btw"
+            | "btw-send"
+            | "suggest"
+            | "undo"
             | "processes"
             | "variants"
             | "background"
@@ -84,6 +93,10 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
         "find" => Effect::Find(args.trim().to_owned()),
         "terminals" => Effect::SessionTool(SessionTool::Terminals),
         "session-actions" => Effect::SessionTool(SessionTool::Assist),
+        "btw" => Effect::SessionTool(SessionTool::SideChat(args.into())),
+        "btw-send" => Effect::SessionTool(SessionTool::MessageParent(args.into())),
+        "suggest" => Effect::SessionTool(SessionTool::Prediction(args.into())),
+        "undo" => Effect::SessionTool(SessionTool::Undo),
         "processes" => Effect::Processes,
         "variants" => Effect::Models,
         "background" if !session.running => Effect::Note(NOT_RUNNING.into()),
@@ -99,10 +112,25 @@ pub fn composer(text: &str, locked: bool, state: &State) -> Option<Effect> {
     else {
         return None;
     };
-    Some(
-        run(&name, &args, &Scope::of(state))
-            .unwrap_or_else(|| Effect::Note(unavailable(&name, &args))),
-    )
+    if name == "btw-send"
+        && !state
+            .chat
+            .tool_session
+            .as_ref()
+            .is_some_and(|session| session.btw && session.parent_id.is_some())
+    {
+        return Some(Effect::Note(
+            "Only a BTW side chat can message its parent.".into(),
+        ));
+    }
+    let effect = run(&name, &args, &Scope::of(state))
+        .unwrap_or_else(|| Effect::Note(unavailable(&name, &args)));
+    if matches!(effect, Effect::ManageSession(SessionManage::Redo))
+        && let Err(Some(message)) = crate::view::manage_session(state, SessionManage::Redo)
+    {
+        return Some(Effect::Note(message.into()));
+    }
+    Some(effect)
 }
 
 fn unavailable(name: &str, args: &str) -> String {
@@ -350,6 +378,14 @@ mod tests {
             composer("/daybreak soon", false, &state),
             note("Use /daybreak blue, /daybreak red or /daybreak off.")
         );
+        assert_eq!(
+            composer("/redo", false, &state),
+            note("Refresh the Session before restoring a revert.")
+        );
+        state.chat.revert = crate::ui::Read::Ready(crate::ui::AtRevision {
+            revision: 2,
+            value: None,
+        });
         assert_eq!(
             composer("/redo", false, &state),
             note("No revert is staged.")

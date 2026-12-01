@@ -13,8 +13,13 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tempfile = "3"
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 url.workspace = true
 ycoding-moq = { path = "../moq" }
 ycoding-protocol = { path = "../protocol" }
 ycoding-schema = { path = "../schema" }
+
+[target.'cfg(unix)'.dependencies]
+rusqlite.workspace = true

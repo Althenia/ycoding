@@ -2,28 +2,18 @@ use crate::{
     terminal::{Frame, Ink, Key, Line, Terminal},
     wire::{self, field},
 };
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{io, time::Duration};
-use tokio::{
-    net::TcpStream,
-    time::{Interval, timeout},
+use tokio::time::Interval;
+use ycoding_client::{
+    Client, Location, Scope,
+    terminal::{Binding, Control, Owner, Replay, Socket, Target, place},
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
-use ycoding_client::{Client, Location, Scope};
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn invalid() -> io::Error {
     io::Error::other("Invalid terminal response")
 }
-fn place(location: &Location) -> Value {
-    let mut result = json!({"directory":location.directory});
-    if let Some(workspace) = &location.workspace_id {
-        result["workspace"] = json!(workspace);
-    }
-    result
-}
+
 pub(crate) async fn list(
     client: &Client,
     owner: &str,
@@ -47,186 +37,54 @@ pub(crate) async fn list(
 
 struct Attachment<'a> {
     client: &'a Client,
-    location: &'a Location,
-    owner: &'a str,
-    id: &'a str,
+    target: Target<'a>,
 }
 
 impl Attachment<'_> {
-    async fn read(&self, operation: &str, mut request: Value) -> io::Result<Value> {
-        request["params"] = json!({"ptyID":self.id});
-        request["query"]["location"] = place(self.location);
-        let mut reply = wire::read(
+    async fn request(&self, operation: &str, request: Value) -> io::Result<Value> {
+        wire::read(
             self.client,
             operation,
-            Scope::Location(self.location.clone()),
+            Scope::Location(self.target.location.clone()),
             request,
         )
-        .await?;
-        let data = reply["data"].take();
-        if operation != "pty.connectToken"
-            && (field(&data, "id") != Some(self.id)
-                || field(&data, "sessionID") != Some(self.owner))
-        {
-            return Err(invalid());
-        }
-        Ok(data)
+        .await
     }
 
-    async fn info(&self) -> io::Result<Value> {
-        self.read("pty.get", json!({"query":{"sessionID":self.owner}}))
+    async fn info(&self, operation: &str, request: Value) -> io::Result<(Value, Binding)> {
+        let result = self.request(operation, request).await?;
+        let (info, binding) = self.target.info(&result)?;
+        Ok((info.clone(), binding))
+    }
+
+    async fn connect(&self, binding: Binding, offset: u64) -> io::Result<Socket> {
+        let token = self
+            .request("pty.connectToken", self.target.ticket_request(binding))
+            .await?;
+        self.target
+            .connect(self.client.origin(), &token, binding, offset)
             .await
     }
 
-    async fn connect(&self, info: &Value, offset: u64) -> io::Result<Socket> {
-        let generation = info["generation"].as_u64().ok_or_else(invalid)?;
-        let control = info["control"]["owner"] == "user";
-        let access = if control { "control" } else { "inspect" };
-        let mut payload = json!({"sessionID":self.owner,"generation":generation,"access":access});
-        if control {
-            payload["expectedFence"] = info["control"]["fence"].clone();
-        }
-        let token = self
-            .read(
-                "pty.connectToken",
-                json!({"headers":{"x_ycoding_ticket":"1"},"payload":payload}),
-            )
-            .await?;
-        if token["generation"] != info["generation"]
-            || token["access"] != access
-            || control && token["fence"] != info["control"]["fence"]
-        {
-            return Err(invalid());
-        }
-        let mut url = self.client.origin().clone();
-        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        url.set_scheme(scheme).map_err(|_| invalid())?;
-        url.path_segments_mut()
-            .map_err(|_| invalid())?
-            .clear()
-            .extend(["api", "pty", self.id, "connect"]);
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("location[directory]", &self.location.directory);
-            if let Some(ws) = &self.location.workspace_id {
-                query.append_pair("location[workspace]", ws);
-            }
-            query
-                .append_pair("sessionID", self.owner)
-                .append_pair("generation", &generation.to_string())
-                .append_pair("access", access)
-                .append_pair("offset", &offset.to_string());
-            if control {
-                query.append_pair(
-                    "fence",
-                    &info["control"]["fence"]
-                        .as_u64()
-                        .ok_or_else(invalid)?
-                        .to_string(),
-                );
-            }
-            query.append_pair("ticket", field(&token, "ticket").ok_or_else(invalid)?);
-        }
-        timeout(
-            wire::READ_TIMEOUT,
-            tokio_tungstenite::connect_async(url.as_str()),
+    async fn control(&self, binding: Binding, action: Control) -> io::Result<(Value, Binding)> {
+        self.info("pty.control", self.target.control_request(binding, action))
+            .await
+    }
+
+    async fn fit(
+        &self,
+        binding: Binding,
+        (width, height): (usize, usize),
+    ) -> io::Result<(Value, Binding)> {
+        self.info(
+            "pty.update",
+            self.target.size_request(
+                binding,
+                height.saturating_sub(4).clamp(1, 200) as u16,
+                width.clamp(1, 500) as u16,
+            ),
         )
         .await
-        .map_err(|_| io::Error::other("Terminal attachment timed out"))?
-        .map(|(socket, _)| socket)
-        .map_err(|_| io::Error::other("Terminal attachment unavailable"))
-    }
-
-    async fn control(&self, info: &Value, action: &str) -> io::Result<Value> {
-        self.read("pty.control",json!({"payload":{"sessionID":self.owner,"generation":info["generation"],"expectedFence":info["control"]["fence"],"action":action}})).await
-    }
-
-    async fn fit(&self, info: &Value, (width, height): (usize, usize)) -> io::Result<Value> {
-        self.read("pty.update",json!({"payload":{"sessionID":self.owner,"generation":info["generation"],"expectedFence":info["control"]["fence"],"actor":"user","size":{"rows":height.saturating_sub(4).clamp(1,200),"cols":width.clamp(1,500)}}})).await
-    }
-}
-
-struct Replay {
-    generation: u64,
-    offset: u64,
-    started: bool,
-    through: Option<u64>,
-    chunk: Option<u64>,
-    ended: bool,
-}
-
-impl Replay {
-    fn new(generation: u64) -> Self {
-        Self {
-            generation,
-            offset: 0,
-            started: false,
-            through: None,
-            chunk: None,
-            ended: false,
-        }
-    }
-    fn reconnect(&mut self) {
-        self.started = false;
-        self.through = None;
-        self.chunk = None;
-    }
-    fn synchronized(&self) -> bool {
-        self.started && self.through.is_none() && !self.ended
-    }
-    fn frame(&mut self, bytes: &[u8], emulator: &mut vt100::Parser) -> io::Result<()> {
-        let fail = || io::Error::other("Terminal output sequence is not contiguous");
-        let (tag, body) = bytes.split_first().ok_or_else(fail)?;
-        if self.ended {
-            return Err(fail());
-        }
-        if *tag == 1 {
-            let end = self.chunk.take().ok_or_else(fail)?;
-            if self.offset.checked_add(body.len() as u64) != Some(end) {
-                return Err(fail());
-            }
-            emulator.process(body);
-            self.offset = end;
-            if self.through == Some(end) {
-                self.through = None;
-            }
-            return Ok(());
-        }
-        if *tag != 0 {
-            return Err(fail());
-        }
-        let control: Value = serde_json::from_slice(body).map_err(|_| fail())?;
-        if control["generation"].as_u64() != Some(self.generation) || self.chunk.is_some() {
-            return Err(fail());
-        }
-        match field(&control, "type") {
-            Some("end") => self.ended = true,
-            Some(kind @ ("replay" | "chunk")) => {
-                let start = control["startOffset"].as_u64().ok_or_else(fail)?;
-                let end = control["endOffset"].as_u64().ok_or_else(fail)?;
-                if start != self.offset || end < start {
-                    return Err(fail());
-                }
-                if kind == "replay" {
-                    if self.started || control["gap"] != false {
-                        return Err(fail());
-                    }
-                    self.started = true;
-                    self.through = (end != start).then_some(end);
-                } else {
-                    if !self.started
-                        || end == start
-                        || end - start > 65536
-                        || self.through.is_some_and(|target| end > target)
-                    {
-                        return Err(fail());
-                    }
-                    self.chunk = Some(end);
-                }
-            }
-            _ => return Err(fail()),
-        }
-        Ok(())
     }
 }
 
@@ -398,75 +256,82 @@ pub(crate) async fn run(
 ) -> io::Result<()> {
     let attach = Attachment {
         client,
-        location,
-        owner,
-        id,
+        target: Target {
+            location,
+            session: owner,
+            id,
+        },
     };
-    let mut info = attach.info().await?;
+    let (mut info, mut binding) = attach.info("pty.get", attach.target.info_request()).await?;
     let (rows, cols) = dimensions(&info)?;
     let mut emulator = vt100::Parser::new(rows, cols, 2000);
-    let mut replay = Replay::new(info["generation"].as_u64().ok_or_else(invalid)?);
-    let mut socket = Some(attach.connect(&info, 0).await?);
+    let mut replay = Replay::new(binding.generation);
+    let mut socket = Some(attach.connect(binding, 0).await?);
     let mut status = "Connecting".to_owned();
     let mut reconnect_at = None;
     loop {
-        let control =
-            socket.is_some() && replay.synchronized() && info["control"]["owner"] == "user";
-        draw(term, emulator.screen(), &info, &status, control)?;
+        let control = socket.is_some() && replay.synchronized() && binding.owner == Owner::User;
+        if term.paint_due() {
+            draw(term, emulator.screen(), &info, &status, control)?;
+        }
         tokio::select! {
             event=async {socket.as_mut().unwrap().next().await}, if socket.is_some()=>{
                 let result=match event {
-                    Some(Ok(Message::Binary(bytes)))=>replay.frame(&bytes,&mut emulator),
-                    Some(Ok(Message::Text(text)))=>replay.frame(text.as_bytes(),&mut emulator),
-                    Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
-                    _=>{reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));Err(io::Error::other("Terminal disconnected"))},
+                    Ok(bytes)=>replay.frame(&bytes).map(|data| { if let Some(data) = data { emulator.process(data); } }),
+                    Err(error)=>{reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));Err(error)},
                 };
                 if let Err(error)=result {status=error.to_string();socket=None;}
-                else if replay.ended {status="Terminal ended".into();socket=None;}
+                else if replay.ended() {status="Terminal ended".into();socket=None;}
                 else if replay.synchronized() {status="Synchronized".into();}
             }
-            _=ticks.tick()=>{
+            event=term.event(ticks)=>{
+                let event=event?;
                 let size=term.size()?;
-                let mut keys=term.keys()?;
-                if reconnect_at.is_some_and(|at|tokio::time::Instant::now()>=at) {
+                let mut keys=event.keys;
+                if event.tick && reconnect_at.is_some_and(|at|tokio::time::Instant::now()>=at) {
                     reconnect_at=None;
-                    if socket.is_none() && !replay.ended {keys.push(Key::Char('r'));}
+                    if socket.is_none() && !replay.ended() {keys.push(Key::Char('r'));}
                 }
                 for key in keys {
-                    let control=socket.is_some() && replay.synchronized() && info["control"]["owner"]=="user";
+                    let control=socket.is_some() && replay.synchronized() && binding.owner == Owner::User;
                     let fit=matches!(key,Key::Click{row,col} if row+2==size.1 && col<20);
                     if control && fit {
-                        match attach.fit(&info,size).await {
-                            Ok(next)=>{let (rows,cols)=dimensions(&next)?;emulator.screen_mut().set_size(rows,cols);info=next;}
+                        match attach.fit(binding,size).await {
+                            Ok((next, next_binding)) if next_binding == binding=>{let (rows,cols)=dimensions(&next)?;emulator.screen_mut().set_size(rows,cols);info=next;}
+                            Ok(_)=>{socket=None;reconnect_at=Some(tokio::time::Instant::now());}
                             Err(error)=>status=error.to_string(),
                         }
                     } else if control && key!=Key::Ctrl(']') {
                         if let Some(bytes)=input(key,emulator.screen()) && !bytes.is_empty() && bytes.len()<=65536
-                            && socket.as_mut().unwrap().send(Message::Binary(bytes.into())).await.is_err() {
-                            status="Terminal disconnected".into(); socket=None;
+                            && socket.as_mut().unwrap().write(binding,&replay,bytes).await.is_err() {
+                            status="Terminal input delivery was not confirmed".into(); socket=None;
+                            reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));
                         }
                     } else if key==Key::Escape {
-                        if info["control"]["owner"]=="user" && !replay.ended && let Err(error)=attach.control(&info,"pause").await {status=error.to_string();continue;}
+                        if binding.owner == Owner::User && !replay.ended() && let Err(error)=attach.control(binding,Control::Pause).await {status=error.to_string();continue;}
                         return Ok(());
                     } else if matches!(key,Key::Char('r'|'t'|'a')|Key::Ctrl(']')) {
                         let action=match key {
-                            Key::Char('t') if replay.synchronized() && socket.is_some()=>Some("take"),
-                            Key::Char('a') if info["control"]["owner"]=="paused"=>Some("agent"),
-                            Key::Ctrl(']') if control=>Some("pause"),
-                            Key::Char('r')=>None,
+                            Key::Char('t') if replay.synchronized() && socket.is_some()=>Some(Control::Take),
+                            Key::Char('a') if binding.owner == Owner::Paused && replay.synchronized() && socket.is_some()=>Some(Control::Agent),
+                            Key::Ctrl(']') if control=>Some(Control::Pause),
+                            Key::Char('r') if !replay.ended()=>None,
                             _=>continue,
                         };
-                        let next=if let Some(action)=action {attach.control(&info,action).await} else {attach.info().await};
+                        socket=None;
+                        let next=if let Some(action)=action {attach.control(binding,action).await} else {attach.info("pty.get",attach.target.info_request()).await};
                         match next {
-                            Ok(next) if info["generation"]==next["generation"]=>{
-                                info=next; replay.reconnect();socket=None;
-                                match attach.connect(&info,replay.offset).await {
+                            Ok((next, next_binding)) if binding.generation==next_binding.generation=>{
+                                let (rows,cols)=dimensions(&next)?;
+                                emulator.screen_mut().set_size(rows,cols);
+                                info=next; binding=next_binding; replay.reconnect();
+                                match attach.connect(binding,replay.offset()).await {
                                     Ok(next)=>{socket=Some(next);status="Connecting".into();}
                                     Err(error)=>{status=error.to_string();reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));},
                                 }
                             }
-                            Ok(_)=>{socket=None;status="Terminal generation changed · close and reopen".into();}
-                            Err(error)=>status=error.to_string(),
+                            Ok(_)=>{status="Terminal generation changed · close and reopen".into();}
+                            Err(error)=>{status=error.to_string();reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));}
                         }
                     } else if let Key::Wheel{up,..}=key {
                         let pos=emulator.screen().scrollback();
@@ -494,17 +359,20 @@ mod tests {
         let mut replay = Replay::new(9);
         let text = b"abc\r\x1b[32mZ";
         let end = text.len() as u64;
-        replay.frame(&frame(json!({"type":"replay","generation":9,"startOffset":0,"endOffset":end,"gap":false})),&mut emulator).unwrap();
+        replay
+            .frame(&frame(
+                json!({"type":"replay","generation":9,"startOffset":0,"endOffset":end,"gap":false}),
+            ))
+            .unwrap();
         assert!(!replay.synchronized());
         replay
-            .frame(
-                &frame(json!({"type":"chunk","generation":9,"startOffset":0,"endOffset":end})),
-                &mut emulator,
-            )
+            .frame(&frame(
+                json!({"type":"chunk","generation":9,"startOffset":0,"endOffset":end}),
+            ))
             .unwrap();
         let mut bytes = vec![1];
         bytes.extend(text);
-        replay.frame(&bytes, &mut emulator).unwrap();
+        emulator.process(replay.frame(&bytes).unwrap().unwrap());
         assert_eq!(emulator.screen().contents(), "Zbc");
         assert_eq!(
             emulator.screen().cell(0, 0).unwrap().fgcolor(),
@@ -512,27 +380,28 @@ mod tests {
         );
         assert!(replay.synchronized());
         replay.reconnect();
-        replay.frame(&frame(json!({"type":"replay","generation":9,"startOffset":end,"endOffset":end,"gap":false})),&mut emulator).unwrap();
+        replay.frame(&frame(json!({"type":"replay","generation":9,"startOffset":end,"endOffset":end,"gap":false}))).unwrap();
         assert!(replay.synchronized());
         assert!(
             replay
-                .frame(
-                    &frame(
-                        json!({"type":"chunk","generation":10,"startOffset":end,"endOffset":end+1})
-                    ),
-                    &mut emulator
-                )
+                .frame(&frame(
+                    json!({"type":"chunk","generation":10,"startOffset":end,"endOffset":end+1})
+                ),)
                 .is_err()
         );
     }
 
     #[test]
     fn inspector_refuses_gapped_replay_and_unframed_terminal_bytes() {
-        let mut emulator = vt100::Parser::new(2, 12, 0);
         let mut replay = Replay::new(1);
-        assert!(replay.frame(&frame(json!({"type":"replay","generation":1,"startOffset":7,"endOffset":9,"gap":true})),&mut emulator).is_err());
-        assert!(replay.frame(&[1, 65], &mut emulator).is_err());
-        assert_eq!(emulator.screen().contents(), "");
+        assert!(
+            replay
+                .frame(&frame(
+                    json!({"type":"replay","generation":1,"startOffset":7,"endOffset":9,"gap":true})
+                ))
+                .is_err()
+        );
+        assert!(replay.frame(&[1, 65]).is_err());
         assert!(!replay.synchronized());
     }
 }

@@ -92,7 +92,7 @@ pub(crate) fn panel(
     };
     let (options, choices) = choices(app, offset);
     let select = crate::history::followed(select, &options, size, |at| choices[at] == *chosen);
-    let view = View::new(&options, &select.filter.text, &[]);
+    let view = View::new(&options, &select.filter.text(), &[]);
     dialog::select_panel(
         "Fork session · loaded history",
         &select,
@@ -140,7 +140,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         return Next::None;
     };
-    let view = View::new(&options, &select.filter.text, &[]);
+    let view = View::new(&options, &select.filter.text(), &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     crate::history::follow(select, &view, viewport, |at| choices[at] == *chosen);
     match select.key(key, &view, viewport) {
@@ -158,7 +158,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             return Next::Act(op);
         }
         Outcome::None => {
-            let view = View::new(&options, &select.filter.text, &[]);
+            let view = View::new(&options, &select.filter.text(), &[]);
             if let Some(at) = view.order.get(select.selected) {
                 *chosen = choices[*at].clone();
             }

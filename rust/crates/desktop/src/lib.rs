@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-pub mod appkit;
+mod appkit;
 pub mod application;
 pub mod attention;
 pub mod backend;
@@ -8,6 +8,14 @@ pub mod commands;
 pub mod companion;
 pub mod connection;
 pub mod folders;
+#[cfg(target_os = "macos")]
+pub mod gpui_host;
+#[cfg(target_os = "macos")]
+pub mod gpui_input;
+#[cfg(target_os = "macos")]
+pub mod gpui_view;
+pub mod inspector;
+pub mod interaction;
 pub mod keyboard;
 pub mod management;
 pub mod members;
@@ -16,6 +24,7 @@ pub mod pending;
 pub mod preferences;
 pub mod presentation;
 pub mod resources;
+pub mod session_tools;
 pub mod settings;
 pub mod shortcuts;
 pub mod slash;

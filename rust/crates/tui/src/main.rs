@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod actions;
+#[cfg(unix)]
+mod api;
 mod attachment;
 #[cfg(unix)]
 mod attention;
@@ -17,6 +19,8 @@ mod clipboard;
 #[cfg(unix)]
 mod composer;
 #[cfg(unix)]
+mod composer_editor;
+#[cfg(unix)]
 mod confirm;
 #[cfg(unix)]
 mod connect;
@@ -25,15 +29,15 @@ mod cycle;
 #[cfg(unix)]
 mod decision;
 #[cfg(unix)]
+mod decision_cli;
+#[cfg(unix)]
 mod dialog;
 #[cfg(unix)]
 mod diff;
 #[cfg(unix)]
 mod drafting;
 #[cfg(unix)]
-mod editor;
-#[cfg(unix)]
-mod editor_socket;
+mod editor_buffer;
 #[cfg(unix)]
 mod export;
 #[cfg(unix)]
@@ -114,9 +118,65 @@ use std::{io, process::ExitCode};
 
 fn main() -> ExitCode {
     use launch::{Arguments, Invocation, USAGE, VERSION};
-    let options = match Arguments::parse(std::env::args_os().skip(1)) {
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        let position = if args
+            .first()
+            .is_some_and(|arg| arg == "api" || arg == "decision")
+        {
+            Some(0)
+        } else if args.first().is_some_and(|arg| arg == "--standalone")
+            && args.get(1).is_some_and(|arg| arg == "decision")
+        {
+            Some(1)
+        } else if args.first().is_some_and(|arg| arg == "--server")
+            && args
+                .get(2)
+                .is_some_and(|arg| arg == "api" || arg == "decision")
+        {
+            Some(2)
+        } else if args
+            .first()
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg.starts_with("--server="))
+            && args
+                .get(1)
+                .is_some_and(|arg| arg == "api" || arg == "decision")
+        {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(position) = position {
+            let command = args.remove(position);
+            if command == "decision" {
+                return decision_cli::run(args);
+            }
+            match api::parse(args) {
+                Ok(api::Invocation::Help) => {
+                    print!("{}", api::HELP);
+                    return ExitCode::SUCCESS;
+                }
+                Ok(api::Invocation::Request(request)) => {
+                    if let Err(error) = api::run(request) {
+                        eprintln!("ycoding: API request failed: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                Err(error) => {
+                    eprintln!("ycoding: API request failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    let options = match Arguments::parse(args) {
         Ok(Invocation::Help) => {
             print!("{USAGE}");
+            #[cfg(unix)]
+            println!("\nDecision commands: ycoding decision <list|watch> --help");
             return ExitCode::SUCCESS;
         }
         Ok(Invocation::Version) => {

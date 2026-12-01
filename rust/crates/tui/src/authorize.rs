@@ -353,7 +353,7 @@ pub(crate) fn key(
                 input.edit(key);
                 return (true, Next::None);
             }
-            let (index, value) = (*index, input.text.clone());
+            let (index, value) = (*index, input.text().clone());
             authorize.answer(index, value);
             (true, Next::None)
         }
@@ -386,22 +386,22 @@ pub(crate) fn key(
                 entry.input.edit(key);
                 return (true, Next::None);
             }
-            if entry.input.text.trim().is_empty() {
+            if entry.input.text().trim().is_empty() {
                 entry.error = Some("Enter an authorization code".into());
                 return (true, Next::None);
             }
             entry.busy = true;
-            (true, complete(&auto.attempt, &entry.input.text))
+            (true, complete(&auto.attempt, &entry.input.text()))
         }
         Step::Code(code) => {
             if key != Key::Enter {
                 code.input.edit(key);
                 return (true, Next::None);
             }
-            if code.input.text.is_empty() {
+            if code.input.text().is_empty() {
                 return (true, Next::None);
             }
-            (true, complete(&code.attempt, &code.input.text))
+            (true, complete(&code.attempt, &code.input.text()))
         }
     }
 }
@@ -1045,14 +1045,14 @@ fn prompt(
         lines.extend(text(wrap(error, room), ERROR));
     }
     let line = lines.len();
-    lines.push(if code.input.text.is_empty() {
+    lines.push(if code.input.text().is_empty() {
         row(width, vec![(6, placeholder.to_owned(), subdued)])
     } else {
         row(
             width,
             vec![(
                 6,
-                terminal::trim_cells(&terminal::safe(&code.input.text), room),
+                terminal::trim_cells(&terminal::safe(&code.input.text()), room),
                 style(FORMFIELD, PANEL, false),
             )],
         )

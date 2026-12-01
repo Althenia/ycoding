@@ -130,7 +130,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         }
         Command::QuickSwitch(slot) => Next::Op(Op::QuickSwitch(slot)),
         Command::Stash => {
-            let text = app.draft.text.clone();
+            let text = app.draft.text().clone();
             if text.is_empty() {
                 return Next::None;
             }
@@ -461,7 +461,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) {
         return;
     };
     let options = options(&entries, state.armed, &shortcut, now);
-    let view = View::new(&options, &state.select.filter.text, &[]);
+    let view = View::new(&options, &state.select.filter.text(), &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     let index = |state: &StashDialog| {
         view.order
@@ -612,7 +612,7 @@ pub(crate) fn panel(
     now: u64,
 ) -> Panel {
     let options = options(entries, state.armed, shortcut, now);
-    let view = View::new(&options, &state.select.filter.text, &[]);
+    let view = View::new(&options, &state.select.filter.text(), &[]);
     let mut panel = dialog::select_panel(
         "Stashes",
         &state.select,
@@ -789,7 +789,7 @@ mod tests {
         app.press(Key::Char('a'), size);
         app.press(Key::Home, size);
         assert!(app.transcript.anchor.is_none());
-        assert_eq!(app.draft.text, "a");
+        assert_eq!(app.draft.text(), "a");
     }
 
     #[test]

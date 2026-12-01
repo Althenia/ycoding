@@ -185,6 +185,7 @@ Every v5 connection travels over MoQ draft-16, as specified by the [MoQ transpor
 - `rust/crates/moq` owns the native carrier: WebTransport over QUIC for the runtime's local listener and `ycoding-client`, and QMux over WebSocket for the runtime's `/moq/v5/local` upgrade and the outbound connector. It does not depend on Protocol: callers pass the directional frame cap, and it carries no operation semantics.
 - `packages/protocol` owns the sans-IO TypeScript carrier (`@ycoding-ai/protocol/v5/moq`) with serializable state. The Bun client, the browser Remote transport and the relay Worker use it over QMux WebSocket.
 - The TUI and Desktop reach the runtime through `ycoding-client` over WebTransport, pinning the certificate digests from authenticated health. Bun clients use QMux WebSocket because Bun has no QUIC client. The relay Worker uses QMux WebSocket on both legs because Workers cannot terminate QUIC.
+- The native Session terminal inspectors share the ticketed PTY WebSocket transport and ordered replay decoder in `ycoding-client`. Each inspector owns its emulator, replay cursor, control actions, and attachment lifetime. The native clients also share local IDE discovery and selection decoding and the draft file used by the configured external editor.
 
 ## Runtime flow
 

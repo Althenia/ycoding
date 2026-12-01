@@ -217,7 +217,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
 }
 
 pub(crate) fn submit(app: &mut App) -> Option<Next> {
-    let text = app.draft.text.clone();
+    let text = app.draft.text().clone();
     let rest = text.strip_prefix('/')?;
     let (name, input) = match rest.find(char::is_whitespace) {
         Some(at) => {
@@ -271,7 +271,7 @@ fn export(app: &mut App, text: Option<String>) -> Next {
     let Some(parent) = field(&app.transcript.info, "parentID").map(str::to_owned) else {
         return Next::None;
     };
-    let draft = &app.draft.text;
+    let draft = &app.draft.text();
     let value = text.unwrap_or_else(|| {
         if draft.trim_start().starts_with("/btw-send") {
             String::new()
@@ -420,7 +420,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 return Next::None;
             };
             let options = skill_options(list);
-            let view = dialog::View::new(&options, &select.filter.text, &[]);
+            let view = dialog::View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(dialog::Layout::Dialog, size, &view);
             match select.key(key, &view, viewport) {
                 dialog::Outcome::Close => app.drafting.dialog = None,
@@ -486,7 +486,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             match key {
                 Key::Escape => app.drafting.dialog = None,
                 Key::Enter => {
-                    let value = input.text.clone();
+                    let value = input.text().clone();
                     if value.trim().is_empty() {
                         actions::toast(app, Variant::Error, None, "Export text is required", 5000);
                         return Next::None;
@@ -549,7 +549,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             };
             let roots = move_roots(list, current);
             let options = move_options(&roots, current);
-            let view = dialog::View::new(&options, &select.filter.text, &[]);
+            let view = dialog::View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(dialog::Layout::Dialog, size, &view);
             match select.key(key, &view, viewport) {
                 dialog::Outcome::Close => app.drafting.dialog = None,
@@ -642,7 +642,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
             Err(error) => actions::toast(app, Variant::Error, None, error, 5000),
             Ok(value) if value["status"] == "suggested" => {
                 let text = field(&value, "text").unwrap_or_default().to_owned();
-                if app.id.as_ref() == Some(&session) && app.draft.text.is_empty() {
+                if app.id.as_ref() == Some(&session) && app.draft.text().is_empty() {
                     app.draft.insert(&text);
                 }
             }
@@ -675,7 +675,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                     app.drafting.destination = Some(id);
                     return;
                 }
-                if app.id.as_ref() == Some(&id) && app.draft.text.is_empty() {
+                if app.id.as_ref() == Some(&id) && app.draft.text().is_empty() {
                     app.draft.insert(&draft);
                     return;
                 }
@@ -1184,42 +1184,24 @@ fn parent_slice(messages: &[Value]) -> String {
 }
 
 pub(crate) fn edit_draft(app: &mut App, terminal: &mut terminal::Terminal) {
-    let Some(editor) = ["VISUAL", "EDITOR"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.is_empty())
-    else {
-        return;
-    };
-    let file = std::env::temp_dir().join(format!("{}.md", crate::session::epoch_millis()));
-    if let Err(error) = std::fs::write(&file, &app.draft.text) {
-        actions::toast(app, Variant::Error, None, error.to_string(), 5000);
-        return;
-    }
-    let mut parts = editor.split(' ');
-    let program = parts.next().unwrap_or_default().to_owned();
-    let arguments = parts.map(str::to_owned).collect::<Vec<_>>();
     let directory = std::path::Path::new(&app.location.directory);
-    let mut command = std::process::Command::new(program);
-    command.args(arguments).arg(&file);
-    if directory.is_dir() {
-        command.current_dir(directory);
-    }
-    let status = terminal.suspend(|| command.status());
-    let content = std::fs::read_to_string(&file).unwrap_or_default();
-    let _ = std::fs::remove_file(&file);
-    let failure = match status {
-        Ok(Ok(status)) if status.success() => None,
-        Ok(Ok(status)) => Some(match status.code() {
-            Some(code) => format!("Editor exited with code {code}"),
-            None => "Editor exited with signal".to_owned(),
-        }),
-        Ok(Err(error)) | Err(error) => Some(error.to_string()),
+    let result = ycoding_client::draft_editor::Draft::from_env(&app.draft.text(), directory)
+        .and_then(|draft| {
+            draft
+                .map(|draft| {
+                    let status = terminal.suspend(|| draft.command().status())??;
+                    draft.finish(status)
+                })
+                .transpose()
+        });
+    let content = match result {
+        Ok(Some(text)) => text,
+        Ok(None) => return,
+        Err(error) => {
+            actions::toast(app, Variant::Error, None, error.to_string(), 5000);
+            return;
+        }
     };
-    if let Some(message) = failure {
-        actions::toast(app, Variant::Error, None, message, 5000);
-        return;
-    }
     if content.is_empty() {
         return;
     }
@@ -1397,7 +1379,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             ),
             (Some(list), None) => {
                 let options = skill_options(list);
-                let view = dialog::View::new(&options, &select.filter.text, &[]);
+                let view = dialog::View::new(&options, &select.filter.text(), &[]);
                 dialog::select_panel(
                     "Run skill",
                     select,
@@ -1471,7 +1453,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             (Some(list), None) => {
                 let roots = move_roots(list, current);
                 let options = move_options(&roots, current);
-                let view = dialog::View::new(&options, &select.filter.text, &[]);
+                let view = dialog::View::new(&options, &select.filter.text(), &[]);
                 let mut panel = dialog::select_panel(
                     "Move session",
                     select,
@@ -1648,7 +1630,7 @@ fn export_panel(
         }
     }
     let field_row = lines.len();
-    let value = if input.text.is_empty() {
+    let value = if input.text().is_empty() {
         (
             6,
             "Context to send to the parent".to_owned(),
@@ -1657,7 +1639,7 @@ fn export_panel(
     } else {
         (
             6,
-            terminal::trim_cells(&terminal::safe(&input.text), room),
+            terminal::trim_cells(&terminal::safe(&input.text()), room),
             style(FORMFIELD, PANEL, false),
         )
     };
@@ -1945,7 +1927,7 @@ mod tests {
             let mut app = app();
             typed(&mut app, "/suggest", size);
             assert_eq!(enter(&mut app, size), None);
-            assert_eq!(app.draft.text, "/suggest ");
+            assert_eq!(app.draft.text(), "/suggest ");
             assert_eq!(enter(&mut app, size), None);
             failures.extend(check("suggest", &app, size));
         }
@@ -1987,7 +1969,7 @@ mod tests {
         let mut app = app();
         typed(&mut app, "/suggest keep it short", SIZE);
         enter(&mut app, SIZE);
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         assert_eq!(
             enter(&mut app, SIZE),
             Some(Op::Prediction {
@@ -2039,7 +2021,7 @@ mod tests {
                 )),
             ),
         );
-        assert_eq!(app.draft.text, "/goal Tidy the rail");
+        assert_eq!(app.draft.text(), "/goal Tidy the rail");
 
         let mut app = self::app();
         typed(&mut app, "/prompt", SIZE);
@@ -2065,7 +2047,7 @@ mod tests {
                 )),
             ),
         );
-        assert_eq!(app.draft.text, "keep");
+        assert_eq!(app.draft.text(), "keep");
         assert_eq!(
             app.actions.toast.as_ref().unwrap().message,
             "Draft not empty; generated prompt discarded"
@@ -2093,7 +2075,7 @@ mod tests {
         let mut app = app();
         typed(&mut app, "/cd", SIZE);
         enter(&mut app, SIZE);
-        assert_eq!(app.draft.text, "/cd ");
+        assert_eq!(app.draft.text(), "/cd ");
         assert_eq!(enter(&mut app, SIZE), None);
         let failure = check("cd-empty", &app, SIZE);
         assert!(failure.is_none(), "{}", failure.unwrap_or_default());
@@ -2140,7 +2122,7 @@ mod tests {
         apply(&mut app, Outcome::Skills(Ok(skills())));
         app.drafting_key(Key::Down, SIZE);
         app.drafting_key(Key::Enter, SIZE);
-        assert_eq!(app.draft.text, "/release ");
+        assert_eq!(app.draft.text(), "/release ");
         failures.extend(check("skills-selected", &app, SIZE));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -2304,7 +2286,7 @@ mod tests {
                 (parent.as_str(), source.as_str(), value.as_str()),
                 ("ses_parent_main", "Side question", "ship the rail")
             );
-            assert_eq!(app.draft.text, "/btw-send ship the rail");
+            assert_eq!(app.draft.text(), "/btw-send ship the rail");
             apply(
                 &mut app,
                 Outcome::Parent(
@@ -2373,7 +2355,7 @@ mod tests {
         typed(&mut app, "/btw what about tests", SIZE);
         assert_eq!(enter(&mut app, SIZE), None);
         assert!(matches!(app.modal, Modal::Models { .. }));
-        assert_eq!(app.draft.text, "/btw what about tests");
+        assert_eq!(app.draft.text(), "/btw what about tests");
         let op = enter(&mut app, SIZE);
         let op = op.or_else(|| enter(&mut app, SIZE));
         let Some(Op::Btw {
@@ -2388,7 +2370,7 @@ mod tests {
         assert_eq!(parent, "ses_palette_keyboard");
         assert_eq!(model.unwrap()["id"], "test-model");
         assert_eq!(text.as_deref(), Some("what about tests"));
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft.text().is_empty());
         apply(&mut app, Outcome::Btw(Ok("ses_btw".into())));
         assert_eq!(destination(&mut app).as_deref(), Some("ses_btw"));
     }
@@ -2400,9 +2382,9 @@ mod tests {
         assert!(matches!(run(&mut app, Command::Btw), Next::Models));
         let op = chosen(&mut app, &json!({"providerID":"test","id":"test-model"}));
         assert!(matches!(op, Some(Op::Btw { text: None, .. })));
-        assert_eq!(app.draft.text, "unfinished parent message");
+        assert_eq!(app.draft.text(), "unfinished parent message");
         apply(&mut app, Outcome::Btw(Err("offline".into())));
-        assert_eq!(app.draft.text, "unfinished parent message");
+        assert_eq!(app.draft.text(), "unfinished parent message");
     }
 
     #[test]
@@ -2410,7 +2392,7 @@ mod tests {
         let mut app = app();
         typed(&mut app, "/btw", SIZE);
         enter(&mut app, SIZE);
-        assert_eq!(app.draft.text, "/btw ");
+        assert_eq!(app.draft.text(), "/btw ");
         enter(&mut app, SIZE);
         assert!(app.drafting.btw.is_some());
         app.drafting_key(Key::Escape, SIZE);

@@ -1,0 +1,414 @@
+use std::{cell::RefCell, collections::HashMap, ptr::NonNull, rc::Rc, sync::OnceLock};
+
+use gpui::{App, FocusHandle, Focusable, NativeView, Window, prelude::*};
+use objc2::{
+    class,
+    encode::{Encode, Encoding},
+    msg_send,
+    rc::{Allocated, Retained},
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+    sel,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Changed(String),
+    SelectionChanged { location: usize, length: usize },
+    Command { command: InputCommand, shift: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputCommand {
+    Enter,
+    Tab,
+    Backtab,
+    Escape,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+type Handler = Rc<dyn Fn(InputEvent) -> bool>;
+thread_local! { static HANDLERS: RefCell<HashMap<usize, Handler>> = RefCell::new(HashMap::new()); }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeRange {
+    location: usize,
+    length: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeSize {
+    width: f64,
+    height: f64,
+}
+
+unsafe impl Encode for NativeSize {
+    const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativePoint {
+    x: f64,
+    y: f64,
+}
+
+unsafe impl Encode for NativePoint {
+    const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeRect {
+    origin: NativePoint,
+    size: NativeSize,
+}
+
+unsafe impl Encode for NativeRect {
+    const ENCODING: Encoding =
+        Encoding::Struct("CGRect", &[NativePoint::ENCODING, NativeSize::ENCODING]);
+}
+
+unsafe impl Encode for NativeRange {
+    const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+}
+
+unsafe extern "C" {
+    fn pthread_main_np() -> i32;
+}
+
+extern "C" fn changed(_: &AnyObject, _: Sel, notification: *mut AnyObject) {
+    let editor: *mut AnyObject = unsafe { msg_send![notification, object] };
+    let Some(editor) = (unsafe { editor.as_ref() }) else {
+        return;
+    };
+    let text: *mut AnyObject = unsafe { msg_send![editor, string] };
+    let handler = HANDLERS.with(|handlers| {
+        handlers
+            .borrow()
+            .get(&(editor as *const AnyObject as usize))
+            .cloned()
+    });
+    if let Some(handler) = handler {
+        handler(InputEvent::Changed(string(text)));
+    }
+}
+
+extern "C" fn selection_changed(_: &AnyObject, _: Sel, notification: *mut AnyObject) {
+    let editor: *mut AnyObject = unsafe { msg_send![notification, object] };
+    if editor.is_null() {
+        return;
+    }
+    let range: NativeRange = unsafe { msg_send![editor, selectedRange] };
+    let handler = HANDLERS.with(|handlers| handlers.borrow().get(&(editor as usize)).cloned());
+    if let Some(handler) = handler {
+        handler(InputEvent::SelectionChanged {
+            location: range.location,
+            length: range.length,
+        });
+    }
+}
+
+extern "C" fn command(_: &AnyObject, _: Sel, editor: *mut AnyObject, selector: Sel) -> Bool {
+    if editor.is_null() {
+        return Bool::NO;
+    }
+    let marked: Bool = unsafe { msg_send![editor, hasMarkedText] };
+    if marked.as_bool() {
+        return Bool::NO;
+    }
+    let key = if selector == sel!(insertNewline:) {
+        InputCommand::Enter
+    } else if selector == sel!(insertTab:) {
+        InputCommand::Tab
+    } else if selector == sel!(insertBacktab:) {
+        InputCommand::Backtab
+    } else if selector == sel!(cancelOperation:) {
+        InputCommand::Escape
+    } else if selector == sel!(moveUp:) {
+        InputCommand::Up
+    } else if selector == sel!(moveDown:) {
+        InputCommand::Down
+    } else if selector == sel!(moveToBeginningOfDocument:) {
+        InputCommand::Home
+    } else if selector == sel!(moveToEndOfDocument:) {
+        InputCommand::End
+    } else {
+        return Bool::NO;
+    };
+    let application: *mut AnyObject =
+        unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let current: *mut AnyObject = unsafe { msg_send![application, currentEvent] };
+    let flags: usize = if current.is_null() {
+        0
+    } else {
+        unsafe { msg_send![current, modifierFlags] }
+    };
+    let handler = HANDLERS.with(|handlers| handlers.borrow().get(&(editor as usize)).cloned());
+    Bool::new(handler.is_some_and(|handler| {
+        handler(InputEvent::Command {
+            command: key,
+            shift: flags & (1 << 17) != 0,
+        })
+    }))
+}
+
+fn delegate_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let mut class = ClassBuilder::new(c"YCodingGPUITextDelegate", class!(NSObject))
+            .expect("unique text delegate class");
+        unsafe {
+            class.add_method(
+                sel!(textDidChange:),
+                changed as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            class.add_method(
+                sel!(textView:doCommandBySelector:),
+                command as extern "C" fn(_, Sel, *mut AnyObject, Sel) -> Bool,
+            );
+            class.add_method(
+                sel!(textViewDidChangeSelection:),
+                selection_changed as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+        }
+        class.register()
+    })
+}
+
+extern "C" fn accepts_focus(_: &AnyObject, _: Sel) -> Bool {
+    Bool::YES
+}
+
+extern "C" fn take_focus(scroll: &AnyObject, _: Sel) -> Bool {
+    unsafe {
+        let _: () = msg_send![scroll, performSelector: sel!(focusDocumentView:), withObject: std::ptr::null::<AnyObject>(), afterDelay: 0.0_f64];
+    }
+    Bool::YES
+}
+
+extern "C" fn focus_document(scroll: &AnyObject, _: Sel, _: *mut AnyObject) {
+    unsafe {
+        let window: *mut AnyObject = msg_send![scroll, window];
+        if !window.is_null() {
+            let responder: *const AnyObject = msg_send![window, firstResponder];
+            let editor: *mut AnyObject = msg_send![scroll, documentView];
+            if std::ptr::eq(responder, scroll) && !editor.is_null() {
+                let _: Bool = msg_send![window, makeFirstResponder: editor];
+            }
+        }
+    }
+}
+
+extern "C" fn tile(scroll: &AnyObject, _: Sel) {
+    unsafe {
+        let _: () = msg_send![super(scroll, class!(NSScrollView)), tile];
+        let document: *mut AnyObject = msg_send![scroll, documentView];
+        if document.is_null() {
+            return;
+        }
+        let clip: *mut AnyObject = msg_send![scroll, contentView];
+        let viewport: NativeRect = msg_send![clip, bounds];
+        let frame: NativeRect = msg_send![document, frame];
+        let minimum: NativeSize = msg_send![document, minSize];
+        if minimum.height != viewport.size.height {
+            let _: () = msg_send![document, setMinSize: NativeSize { width: 0.0, height: viewport.size.height }];
+        }
+        if frame.size.width != viewport.size.width || frame.size.height < viewport.size.height {
+            let _: () = msg_send![document, setFrameSize: NativeSize { width: viewport.size.width, height: frame.size.height.max(viewport.size.height) }];
+        }
+    }
+}
+
+fn scroll_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let mut class = ClassBuilder::new(c"YCodingGPUITextScrollView", class!(NSScrollView))
+            .expect("unique scroll view class");
+        unsafe {
+            class.add_method(
+                sel!(acceptsFirstResponder),
+                accepts_focus as extern "C" fn(_, Sel) -> Bool,
+            );
+            class.add_method(
+                sel!(becomeFirstResponder),
+                take_focus as extern "C" fn(_, Sel) -> Bool,
+            );
+            class.add_method(
+                sel!(focusDocumentView:),
+                focus_document as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            class.add_method(sel!(tile), tile as extern "C" fn(_, Sel));
+        }
+        class.register()
+    })
+}
+
+fn string(value: *mut AnyObject) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    let length: usize = unsafe { msg_send![value, length] };
+    let mut units = vec![0_u16; length];
+    unsafe {
+        let _: () = msg_send![value, getCharacters: units.as_mut_ptr()];
+    }
+    String::from_utf16_lossy(&units)
+}
+
+pub struct Input {
+    native: NativeView,
+    editor: Retained<AnyObject>,
+    _delegate: Retained<AnyObject>,
+}
+
+impl Input {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut App,
+        label: &str,
+        handler: Handler,
+    ) -> Result<Self, String> {
+        Self::attach(window, cx, label, true, handler)
+    }
+
+    pub(crate) fn attach(
+        window: &mut Window,
+        cx: &mut App,
+        label: &str,
+        multiline: bool,
+        handler: Handler,
+    ) -> Result<Self, String> {
+        if unsafe { pthread_main_np() } != 1 {
+            return Err("Text input must start on the main thread.".into());
+        }
+        let editor: Retained<AnyObject> = unsafe { msg_send![class!(NSTextView), new] };
+        let scroll: Retained<AnyObject> = unsafe { msg_send![scroll_class(), new] };
+        let delegate: Retained<AnyObject> = unsafe { msg_send![delegate_class(), new] };
+        let label_string: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+        let label_string: Retained<AnyObject> = unsafe {
+            msg_send![label_string, initWithBytes: label.as_ptr(), length: label.len(), encoding: 4usize]
+        };
+        unsafe {
+            let _: () = msg_send![&*editor, setRichText: Bool::NO];
+            let _: () = msg_send![&*editor, setAllowsUndo: Bool::YES];
+            let _: () = msg_send![&*editor, setAutomaticQuoteSubstitutionEnabled: Bool::NO];
+            let _: () = msg_send![&*editor, setAutomaticDashSubstitutionEnabled: Bool::NO];
+            let _: () = msg_send![&*editor, setAccessibilityLabel: &*label_string];
+            let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: 13.0_f64];
+            let _: () = msg_send![&*editor, setFont: font];
+            let _: () = msg_send![&*editor, setHorizontallyResizable: Bool::NO];
+            let _: () = msg_send![&*editor, setVerticallyResizable: Bool::YES];
+            let _: () = msg_send![&*editor, setAutoresizingMask: 2_usize];
+            let _: () =
+                msg_send![&*editor, setMaxSize: NativeSize { width: f64::MAX, height: f64::MAX }];
+            let _: () =
+                msg_send![&*editor, setTextContainerInset: NativeSize { width: 5.0, height: 4.0 }];
+            let container: *mut AnyObject = msg_send![&*editor, textContainer];
+            let _: () = msg_send![container, setWidthTracksTextView: Bool::YES];
+            let _: () =
+                msg_send![container, setContainerSize: NativeSize { width: 0.0, height: 1e7 }];
+            let _: () = msg_send![&*scroll, setHasVerticalScroller: Bool::new(multiline)];
+            let _: () = msg_send![&*scroll, setAutohidesScrollers: Bool::YES];
+            let _: () = msg_send![&*scroll, setDocumentView: &*editor];
+        }
+        let native = unsafe { NativeView::new(NonNull::from(&*scroll).cast(), window, cx) }
+            .map_err(|error| error.to_string())?;
+        HANDLERS.with(|handlers| {
+            handlers
+                .borrow_mut()
+                .insert((&*editor as *const AnyObject) as usize, handler)
+        });
+        unsafe {
+            let _: () = msg_send![&*editor, setDelegate: &*delegate];
+        }
+        Ok(Self {
+            native,
+            editor,
+            _delegate: delegate,
+        })
+    }
+
+    pub fn view(&self) -> impl IntoElement {
+        self.native.clone().into_element().tab_stop(true)
+    }
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.native.focus_handle(cx)
+    }
+    pub(crate) fn is_composing(&self) -> bool {
+        let marked: Bool = unsafe { msg_send![&*self.editor, hasMarkedText] };
+        marked.as_bool()
+    }
+
+    pub(crate) fn selection(&self) -> (usize, usize) {
+        let range: NativeRange = unsafe { msg_send![&*self.editor, selectedRange] };
+        (range.location, range.length)
+    }
+
+    pub(crate) fn native_window(&self) -> *mut std::ffi::c_void {
+        let window: *mut AnyObject = unsafe { msg_send![&*self.editor, window] };
+        window.cast()
+    }
+    pub fn text(&self) -> String {
+        let value: *mut AnyObject = unsafe { msg_send![&*self.editor, string] };
+        string(value)
+    }
+    pub fn set_editable(&self, editable: bool) {
+        unsafe {
+            let previous: Bool = msg_send![&*self.editor, isEditable];
+            if previous.as_bool() != editable {
+                let _: () = msg_send![&*self.editor, setEditable: Bool::new(editable)];
+            }
+        }
+    }
+    pub fn set_selection(&self, location: usize, length: usize) -> bool {
+        let marked: Bool = unsafe { msg_send![&*self.editor, hasMarkedText] };
+        if marked.as_bool() {
+            return false;
+        }
+        let text_length = self.text().encode_utf16().count();
+        if location > text_length || length > text_length - location {
+            return false;
+        }
+        unsafe {
+            let range = NativeRange { location, length };
+            let _: () = msg_send![&*self.editor, setSelectedRange: range];
+            let _: () = msg_send![&*self.editor, scrollRangeToVisible: range];
+        }
+        true
+    }
+    pub fn set_text(&self, value: &str) -> bool {
+        let marked: Bool = unsafe { msg_send![&*self.editor, hasMarkedText] };
+        if marked.as_bool() {
+            return false;
+        }
+        if self.text() == value {
+            return true;
+        }
+        let text: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+        let text: Retained<AnyObject> = unsafe {
+            msg_send![text, initWithBytes: value.as_ptr(), length: value.len(), encoding: 4usize]
+        };
+        unsafe {
+            let _: () = msg_send![&*self.editor, setString: &*text];
+        }
+        true
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        unsafe {
+            let _: () = msg_send![&*self.editor, setDelegate: std::ptr::null::<AnyObject>()];
+        }
+        HANDLERS.with(|handlers| {
+            handlers
+                .borrow_mut()
+                .remove(&((&*self.editor as *const AnyObject) as usize))
+        });
+    }
+}

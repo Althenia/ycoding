@@ -46,63 +46,85 @@ pub(crate) enum Invocation {
 }
 
 impl Arguments {
-    pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation> {
-        let mut options = Self {
-            mode: Mode::Managed,
+    #[cfg(unix)]
+    pub(crate) fn operator(server: Option<String>, standalone: bool) -> Self {
+        Self {
+            mode: server.map(Mode::Explicit).unwrap_or(if standalone {
+                Mode::Private
+            } else {
+                Mode::Managed
+            }),
             directory: None,
             workspace: None,
             selection: Selection::Home,
-        };
-        let mut args = args.into_iter();
-        let mut positional = false;
-        while let Some(arg) = args.next() {
-            let (flag, inline) = if positional {
-                (None, None)
-            } else {
-                arg.to_str().map_or((None, None), |arg| {
-                    arg.split_once('=')
-                        .map_or((Some(arg), None), |(key, val)| (Some(key), Some(val)))
-                })
-            };
-            if inline.is_some()
-                && !matches!(flag, Some("--server" | "--session" | "--workspace" | "-s"))
-            {
-                return Err(io::Error::other("unexpected option value"));
-            }
-            let mut value = || {
-                inline
-                    .map(str::to_owned)
-                    .or_else(|| args.next().and_then(|value| value.into_string().ok()))
-                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
-                    .ok_or_else(|| io::Error::other("option requires a value"))
-            };
-            match flag {
-                Some("--") => positional = true,
-                Some("-h" | "--help") => return Ok(Invocation::Help),
-                Some("-V" | "--version") => return Ok(Invocation::Version),
-                Some("--standalone" | "--server") if options.mode != Mode::Managed => {
-                    return Err(io::Error::other("choose one connection mode"));
-                }
-                Some("--standalone") => options.mode = Mode::Private,
-                Some("--server") => options.mode = Mode::Explicit(value()?),
-                Some("-c" | "--continue" | "-s" | "--session")
-                    if options.selection != Selection::Home =>
-                {
-                    return Err(io::Error::other("choose one initial Session"));
-                }
-                Some("-c" | "--continue") => options.selection = Selection::Latest,
-                Some("-s" | "--session") => options.selection = Selection::Exact(value()?),
-                Some("--workspace") if options.workspace.is_none() => {
-                    options.workspace = Some(value()?)
-                }
-                Some(option) if option.starts_with('-') => {
-                    return Err(io::Error::other("unrecognized option"));
-                }
-                _ if options.directory.is_none() => options.directory = Some(arg),
-                _ => return Err(io::Error::other("provide at most one directory")),
-            }
         }
-        Ok(Invocation::Run(options))
+    }
+
+    pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation> {
+        use clap::{
+            Arg, ArgAction, Command,
+            builder::{NonEmptyStringValueParser, OsStringValueParser},
+            error::ErrorKind,
+        };
+        let value = NonEmptyStringValueParser::new();
+        let command = Command::new("ycoding-tui")
+            .version(VERSION)
+            .arg(
+                Arg::new("server")
+                    .long("server")
+                    .value_parser(value)
+                    .conflicts_with("standalone"),
+            )
+            .arg(
+                Arg::new("standalone")
+                    .long("standalone")
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("continue")
+                    .short('c')
+                    .long("continue")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with("session"),
+            )
+            .arg(
+                Arg::new("session")
+                    .short('s')
+                    .long("session")
+                    .value_parser(value),
+            )
+            .arg(Arg::new("workspace").long("workspace").value_parser(value))
+            .arg(Arg::new("directory").value_parser(OsStringValueParser::new()));
+        let matches = match command
+            .try_get_matches_from(std::iter::once(OsString::from("ycoding-tui")).chain(args))
+        {
+            Ok(matches) => matches,
+            Err(error) if error.kind() == ErrorKind::DisplayHelp => return Ok(Invocation::Help),
+            Err(error) if error.kind() == ErrorKind::DisplayVersion => {
+                return Ok(Invocation::Version);
+            }
+            Err(error) => return Err(io::Error::other(error.to_string())),
+        };
+        let mode = if let Some(server) = matches.get_one::<String>("server") {
+            Mode::Explicit(server.clone())
+        } else if matches.get_flag("standalone") {
+            Mode::Private
+        } else {
+            Mode::Managed
+        };
+        let selection = if let Some(session) = matches.get_one::<String>("session") {
+            Selection::Exact(session.clone())
+        } else if matches.get_flag("continue") {
+            Selection::Latest
+        } else {
+            Selection::Home
+        };
+        Ok(Invocation::Run(Self {
+            mode,
+            directory: matches.get_one::<OsString>("directory").cloned(),
+            workspace: matches.get_one::<String>("workspace").cloned(),
+            selection,
+        }))
     }
 }
 
@@ -291,6 +313,16 @@ mod unix {
                     }
                     Ok(client)
                 }
+            }
+        }
+
+        pub(crate) async fn connect_operator(&mut self) -> io::Result<Client> {
+            match self {
+                Self::Managed(managed) => match registration(&managed.registration).await? {
+                    Some(current) => managed.authenticate(&current).await,
+                    None => managed.connect().await,
+                },
+                _ => self.connect().await,
             }
         }
 
@@ -805,7 +837,40 @@ pub(crate) use unix::random_hex;
 
 #[cfg(test)]
 mod tests {
-    use super::{Arguments, Invocation, Mode};
+    use super::{Arguments, Invocation, Mode, Selection};
+
+    #[test]
+    fn launch_options_preserve_values_and_reject_conflicts() {
+        let parse = |args: &[&str]| Arguments::parse(args.iter().map(|arg| (*arg).into()));
+        assert!(
+            matches!(parse(&["--server=https://example.invalid", "--session=ses_child", "--workspace", "space", "./repo"]), Ok(Invocation::Run(Arguments { mode: Mode::Explicit(server), directory: Some(directory), workspace: Some(workspace), selection: Selection::Exact(session) })) if server == "https://example.invalid" && directory == "./repo" && workspace == "space" && session == "ses_child")
+        );
+        assert!(
+            matches!(parse(&["--continue", "--", "-directory"]), Ok(Invocation::Run(Arguments { selection: Selection::Latest, directory: Some(directory), .. })) if directory == "-directory")
+        );
+        for args in [
+            &["--continue", "--session", "ses"] as &[_],
+            &["--server", "a", "--standalone"],
+            &["--workspace", "a", "--workspace", "b"],
+            &["--server"],
+            &["--session="],
+            &["--unknown"],
+            &["first", "second"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_directory_survives_argument_parsing() {
+        use std::os::unix::ffi::OsStringExt;
+        let directory = std::ffi::OsString::from_vec(vec![b'a', 0xff]);
+        let Ok(Invocation::Run(options)) = Arguments::parse([directory.clone()]) else {
+            panic!("directory argument")
+        };
+        assert_eq!(options.directory, Some(directory));
+    }
 
     #[test]
     fn launch_modes_are_disjoint_and_information_flags_need_no_target() {

@@ -172,9 +172,9 @@ impl Select {
                 None
             }
             key => {
-                let before = self.filter.text.clone();
+                let before = self.filter.text().clone();
                 self.filter.edit(key);
-                if self.filter.text != before {
+                if self.filter.text() != before {
                     self.selected = 0;
                     self.offset = 0;
                 }
@@ -323,7 +323,7 @@ pub(crate) fn select_panel(
     lines.push(row(width, header));
     lines.push(blank());
     lines.push(blank());
-    let cursor = if select.filter.text.is_empty() {
+    let cursor = if select.filter.text().is_empty() {
         lines.push(row(
             width,
             vec![
@@ -333,7 +333,7 @@ pub(crate) fn select_panel(
         ));
         None
     } else {
-        let text = terminal::safe(&select.filter.text);
+        let text = terminal::safe(&select.filter.text());
         let room = width.saturating_sub(9);
         let shown = terminal::trim_cells(&text, room);
         lines.push(row(width, vec![(6, shown, style(TEXT, PANEL, false))]));
@@ -344,7 +344,7 @@ pub(crate) fn select_panel(
     };
     lines.push(blank());
     if view.order.is_empty() {
-        let message = if select.filter.text.is_empty() {
+        let message = if select.filter.text().is_empty() {
             "No items available"
         } else {
             "No results found"
@@ -649,10 +649,10 @@ mod tests {
         let (options, promoted) = catalog(source, size.0);
         let mut select = Select::default();
         for key in keys {
-            let view = View::new(&options, &select.filter.text, &promoted);
+            let view = View::new(&options, &select.filter.text(), &promoted);
             select.key(key.clone(), &view, palette_viewport(size.1));
         }
-        let view = View::new(&options, &select.filter.text, &promoted);
+        let view = View::new(&options, &select.filter.text(), &promoted);
         let mut frame = Frame {
             width: size.0,
             lines: (0..size.1).map(|_| Line::new("", Ink::Normal)).collect(),

@@ -33,7 +33,7 @@ fn dialog_state(
     let options = options(
         &app.models,
         stage,
-        &filter.text,
+        &filter.text(),
         app.actions.models.as_ref(),
         &app.providers,
     )

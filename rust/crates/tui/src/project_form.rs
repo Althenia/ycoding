@@ -197,24 +197,26 @@ impl Form {
         match key {
             Key::Enter => {
                 let editing = self.editing.take().unwrap_or_else(|| unreachable!());
-                Edit::Commit(editing.key, editing.editor.text)
+                Edit::Commit(editing.key, editing.editor.text())
             }
             Key::Escape => {
                 let editing = self.editing.take().unwrap_or_else(|| unreachable!());
-                let changed = editing.editor.text != editing.initial;
+                let changed = editing.editor.text() != editing.initial;
                 Edit::Cancel(editing.key, editing.initial, changed)
             }
             Key::Newline | Key::Up | Key::Down => Edit::None,
             key => {
-                let before = editing.editor.text.clone();
+                let before = editing.editor.text().clone();
                 editing.editor.edit(key);
-                if editing.editor.text.contains('\n') {
-                    editing.editor.text = editing.editor.text.replace('\n', " ");
+                if editing.editor.text().contains('\n') {
+                    editing
+                        .editor
+                        .replace(&editing.editor.text().replace('\n', " "));
                 }
-                if editing.editor.text == before {
+                if editing.editor.text() == before {
                     Edit::None
                 } else {
-                    Edit::Input(editing.key.clone(), editing.editor.text.clone())
+                    Edit::Input(editing.key.clone(), editing.editor.text().clone())
                 }
             }
         }
@@ -334,7 +336,14 @@ impl Form {
             }
             match &self.editing {
                 Some(editing) if editing.key == row.key => {
-                    canvas.text(column_x, at, limit, &editing.editor.text, foreground, false);
+                    canvas.text(
+                        column_x,
+                        at,
+                        limit,
+                        &editing.editor.text(),
+                        foreground,
+                        false,
+                    );
                     caret = Some((
                         (column_x + editing.editor.cursor_cells()).min(limit.saturating_sub(1))
                             as u16,

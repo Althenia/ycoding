@@ -177,7 +177,8 @@ fn close(app: &mut App) -> Next {
 }
 
 pub(crate) fn prompt_moves(draft: &mut Editor, key: &Key) -> bool {
-    let (before, after) = draft.text.split_at(draft.cursor());
+    let text = draft.text();
+    let (before, after) = text.split_at(draft.cursor());
     match key {
         Key::Up if !before.is_empty() => {
             draft.edit(if before.contains('\n') {
@@ -1518,7 +1519,7 @@ mod tests {
             app.react(Key::Up, SIZE),
             Some(Next::Switch("ses_parent".into()))
         );
-        assert_eq!(app.draft.text, "side chat draft");
+        assert_eq!(app.draft.text(), "side chat draft");
     }
 
     fn app() -> App {
@@ -1836,11 +1837,11 @@ mod tests {
         app.react(Key::Down, SIZE);
         app.react(Key::Down, SIZE);
         assert!(app.composer.tab.is_none());
-        assert_eq!(app.draft.cursor(), app.draft.text.len());
+        assert_eq!(app.draft.cursor(), app.draft.text().len());
         app.react(Key::Down, SIZE);
         assert_eq!(app.composer.tab, Some(Tab::Subagents));
         app.react(Key::Char('x'), SIZE);
-        assert_eq!(app.draft.text, "one\ntwox");
+        assert_eq!(app.draft.text(), "one\ntwox");
         assert_eq!(app.composer.tab, Some(Tab::Subagents));
     }
 

@@ -108,7 +108,9 @@ impl Structured {
             .as_ref()
             .and_then(|answer| options.iter().position(|(_, value)| value == answer))
             .unwrap_or_else(|| {
-                if self.custom() && !options.is_empty() && !self.editors[self.index].text.is_empty()
+                if self.custom()
+                    && !options.is_empty()
+                    && !self.editors[self.index].text().is_empty()
                 {
                     options.len()
                 } else {
@@ -208,9 +210,9 @@ impl Structured {
                 }
             }
             key if self.custom() && (options.is_empty() || self.option == options.len()) => {
-                let previous = self.editors[self.index].text.clone();
+                let previous = self.editors[self.index].text().clone();
                 self.editors[self.index].edit(if key == Key::Enter { Key::Newline } else { key });
-                let text = &self.editors[self.index].text;
+                let text = &self.editors[self.index].text();
                 let kind = field(&self.fields[self.index], "type");
                 let multiple = (self.form && kind == Some("multiselect"))
                     || (!self.form && self.fields[self.index]["multiple"] == true);
@@ -299,7 +301,7 @@ impl Structured {
             ));
         }
         if self.custom() && (options.is_empty() || self.option == options.len()) {
-            lines.push(format!("> {}", self.editors[self.index].text));
+            lines.push(format!("> {}", self.editors[self.index].text()));
         }
         lines.push("↑↓ option · Space select · Ctrl+N/P field".into());
         lines
@@ -343,7 +345,7 @@ impl Structured {
                 ));
             }
             if matches!(field(item, "type"), Some("number" | "integer"))
-                && !self.editors[index].text.is_empty()
+                && !self.editors[index].text().is_empty()
                 && value.is_none()
             {
                 return Err(io::Error::other(format!(
