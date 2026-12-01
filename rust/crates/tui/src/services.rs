@@ -484,7 +484,7 @@ pub(crate) enum Request {
 pub(crate) enum Response {
     KeepAwake(Option<bool>, Result<Value, String>),
     IsolatedBrowser(BrowserOrigin, BrowserStatus),
-    IsolatedBrowserControl(BrowserOrigin, Result<isolated_browser::Status, String>),
+    IsolatedBrowserControl(BrowserOrigin, Result<BrowserStatus, String>),
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
@@ -1772,7 +1772,9 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             Response::IsolatedBrowser(origin, status)
         }
         Request::IsolatedBrowserControl(origin, control) => {
-            let result = call_isolated_browser_control(client, &origin.session, control).await;
+            let result = call_isolated_browser_control(client, &origin.session, control)
+                .await
+                .map(|status| BrowserStatus::read(&origin.session, Ok(status)));
             Response::IsolatedBrowserControl(origin, result)
         }
         Request::KeepAwakeGet => {
@@ -1942,12 +1944,14 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
                 && browser.origin == origin
                 && let BrowserStatus::Controlling(control) = browser.status
             {
-                if result.is_err() {
-                    browser.status = BrowserStatus::Loading;
-                    browser.notice = Some(control.uncertain());
-                    return Some(Request::IsolatedBrowser(origin));
+                match result {
+                    Ok(status) => browser.status = status,
+                    Err(_) => {
+                        browser.status = BrowserStatus::Loading;
+                        browser.notice = Some(control.uncertain());
+                        return Some(Request::IsolatedBrowser(origin));
+                    }
                 }
-                browser.status = BrowserStatus::read(&origin.session, result);
             }
         }
         Response::KeepAwake(None, result) => {
@@ -2401,7 +2405,8 @@ mod tests {
         for ch in ['p', 'r'] {
             assert!(matches!(key(&mut app, Key::Char(ch), size), Next::None));
         }
-        let result = decode_isolated_browser_status(wire::encode(fixture("paused", None)));
+        let result = decode_isolated_browser_status(wire::encode(fixture("paused", None)))
+            .map(|status| BrowserStatus::read(&pause.session, Ok(status)));
         assert!(settle(&mut app, Response::IsolatedBrowserControl(pause, result)).is_none());
         assert!(render(&app, size).contains("p resume"));
 
