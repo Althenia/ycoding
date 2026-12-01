@@ -1084,9 +1084,75 @@ fn metrics(value: &Value) -> Vec<String> {
     lines
 }
 
+fn grouped_decimal(value: f64, decimals: usize) -> String {
+    let formatted = format!("{value:.decimals$}");
+    let (whole, fraction) = formatted.split_once('.').unwrap_or((&formatted, ""));
+    let (sign, whole) = whole
+        .strip_prefix('-')
+        .map_or(("", whole), |digits| ("-", digits));
+    let mut result = sign.to_owned();
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    if !fraction.is_empty() {
+        result.push('.');
+        result.push_str(fraction);
+    }
+    result
+}
+
+fn usd(value: f64, decimals: usize) -> String {
+    let scale = 10_f64.powi(decimals as i32);
+    let rounded = (value * scale).round() / scale;
+    format!("${}", grouped_decimal(rounded, decimals))
+}
+
+fn compact_count(value: f64) -> String {
+    if value.abs() < 1_000. {
+        return grouped_decimal(value.round(), 0);
+    }
+    let mut tier = ((value.abs().log10() / 3.).floor() as usize).min(4);
+    let scale = |tier| (value / 1_000_f64.powi(tier as i32) * 10.).round() / 10.;
+    if scale(tier).abs() >= 1_000. && tier < 4 {
+        tier += 1;
+    }
+    let scaled = scale(tier);
+    let decimals = usize::from(scaled.fract() != 0.);
+    format!(
+        "{}{}",
+        grouped_decimal(scaled, decimals),
+        ["", "K", "M", "B", "T"][tier]
+    )
+}
+
 fn accounting_metrics(value: &Value) -> Vec<String> {
     let mut lines = metrics(value);
-    if value["cost"].is_number() {
+    if let Some(cost) = value["cost"].as_f64() {
+        if let Some(line) = lines.iter_mut().find(|line| line.starts_with("Cost $")) {
+            let decimals = if value["costCoverage"].is_object() && cost > 0. && cost < 0.01 {
+                4
+            } else {
+                2
+            };
+            let mut formatted = usd(cost, decimals);
+            while decimals == 4
+                && formatted
+                    .split_once('.')
+                    .is_some_and(|(_, fraction)| fraction.len() > 2)
+                && formatted.ends_with('0')
+            {
+                formatted.pop();
+            }
+            let partial = if line.ends_with(" partial") {
+                " partial"
+            } else {
+                ""
+            };
+            *line = format!("Cost {formatted}{partial}");
+        }
         match text(value, "costProvenance") {
             Some("current_catalog") => lines.push("Current-catalog estimate".into()),
             Some("recorded") => lines.push("Recorded cost".into()),
@@ -1096,7 +1162,7 @@ fn accounting_metrics(value: &Value) -> Vec<String> {
     lines
 }
 
-fn quota_window(window: &Value) -> Option<QuotaWindow> {
+fn quota_window(window: &Value, now: u64) -> Option<QuotaWindow> {
     let label = text(window, "label")?.into();
     let group = text(window, "group").map(str::to_owned);
     let mut details = Vec::new();
@@ -1113,21 +1179,39 @@ fn quota_window(window: &Value) -> Option<QuotaWindow> {
             _ => None,
         }
         .map(|value| (value.clamp(0., 100.) * 10.).round() / 10.);
-        details.extend(record(
-            window,
-            &[
-                ("used", "Used"),
-                ("limit", "Limit"),
-                ("remaining", "Remaining"),
-                ("unit", "Unit"),
-            ],
-        ));
-        if used.is_none() || (limit.is_none() && unit != Some("percent")) {
-            details.push("Usage or limit unreported".into());
+        let detail = match (percent, used, limit, unit) {
+            (Some(percent), _, _, Some("percent")) => format!("{percent}%"),
+            (Some(_), Some(used), Some(limit), Some("usd")) => {
+                format!("{} / {}", usd(used, 2), usd(limit, 2))
+            }
+            (Some(_), Some(used), Some(limit), Some("tokens")) => {
+                format!("{} / {} tokens", compact_count(used), compact_count(limit))
+            }
+            (_, used, limit, unit) => {
+                let label = |value: Option<f64>| {
+                    value.map_or_else(
+                        || "Unreported".into(),
+                        |value| grouped_decimal(value.round(), 0),
+                    )
+                };
+                let unit = unit.unwrap_or_default();
+                format!("{} / {} {unit}", label(used), label(limit))
+                    .trim_end()
+                    .to_owned()
+            }
+        };
+        details.push(detail);
+        details.extend(record(window, &[("remaining", "Remaining")]));
+        if let Some(reset) = window["resetAt"].as_u64() {
+            let seconds = reset.saturating_sub(now).div_ceil(1_000);
+            let label = match seconds {
+                0 => "Reset due".into(),
+                86_400.. => format!("Resets in {}d", seconds.div_ceil(86_400)),
+                3_600.. => format!("Resets in {}h", seconds.div_ceil(3_600)),
+                _ => format!("Resets in {}m", seconds.div_ceil(60)),
+            };
+            details.push(label);
         }
-    }
-    if let Some(reset) = window["resetAt"].as_u64() {
-        details.push(format!("Reset {}", utc_timestamp(reset)));
     }
     if let Some(reset) = window["nextRefillAt"].as_u64() {
         details.push(format!("Next refill {}", utc_timestamp(reset)));
@@ -1140,9 +1224,9 @@ fn quota_window(window: &Value) -> Option<QuotaWindow> {
     })
 }
 
-fn quota_windows(windows: &Value) -> Vec<QuotaWindow> {
+fn quota_windows(windows: &Value, now: u64) -> Vec<QuotaWindow> {
     let mut rows: Vec<_> = entries(windows)
-        .filter_map(|raw| quota_window(raw).map(|window| (raw, window)))
+        .filter_map(|raw| quota_window(raw, now).map(|window| (raw, window)))
         .collect();
     let mut groups =
         std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
@@ -1463,7 +1547,7 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 provider_row.quota = Some(QuotaProvider {
                     account,
                     status: text(provider, "status").map(str::to_owned),
-                    windows: quota_windows(&provider["windows"]),
+                    windows: quota_windows(&provider["windows"], now),
                 });
                 report.rows.push(provider_row);
             }
@@ -1629,6 +1713,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usage_matches_bun_quota_and_accounting_labels_from_common_fixture() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/usage-presentation.json"))
+                .unwrap();
+        let now = fixture["now"].as_u64().unwrap();
+        let windows: Vec<_> = entries(&fixture["quota"])
+            .map(|entry| entry["window"].clone())
+            .collect();
+        let input = json!({"status":"ready", "quota":{"status":"ready","providers":[{
+            "providerID":"synthetic", "label":"Synthetic", "status":"available", "windows":windows
+        }]}});
+        let report = present(
+            &Query {
+                view: View::Usage,
+                ..Default::default()
+            },
+            &input,
+            now,
+        );
+        for (window, expected) in report.rows[0]
+            .quota
+            .as_ref()
+            .unwrap()
+            .windows
+            .iter()
+            .zip(entries(&fixture["quota"]))
+        {
+            assert_eq!(window.details[0], expected["detail"].as_str().unwrap());
+            assert_eq!(
+                window.details.get(1).map(String::as_str),
+                expected["reset"].as_str()
+            );
+            assert_eq!(window.percent, expected["used"].as_f64());
+            let severity =
+                window
+                    .percent
+                    .map(|percent| match QuotaSeverity::for_percent(percent) {
+                        QuotaSeverity::Normal => "ok",
+                        QuotaSeverity::Warning => "warn",
+                        QuotaSeverity::Danger => "danger",
+                    });
+            assert_eq!(severity, expected["level"].as_str());
+        }
+
+        for view in [View::Prompts, View::Tasks] {
+            let rows: Vec<_> = entries(&fixture["accounting"])
+                .map(|entry| {
+                    let mut row = entry["input"].clone();
+                    row["label"] = json!("Fixture");
+                    row
+                })
+                .collect();
+            let report = present(
+                &Query {
+                    view,
+                    ..Default::default()
+                },
+                &json!({"status":"ready","breakdown":{"rows":rows}}),
+                now,
+            );
+            for (row, expected) in report
+                .rows
+                .iter()
+                .skip(1)
+                .zip(entries(&fixture["accounting"]))
+            {
+                let currency = expected["currency"].as_str().unwrap();
+                let suffix = if expected["partial"] == true {
+                    " partial"
+                } else {
+                    ""
+                };
+                let label = format!("Cost {currency}{suffix}");
+                assert_eq!(
+                    row.lines
+                        .iter()
+                        .find(|line| line.starts_with("Cost "))
+                        .map(String::as_str),
+                    (!currency.is_empty()).then_some(label.as_str()),
+                );
+                if let Some(source) = expected["source"].as_str() {
+                    assert!(row.lines.iter().any(|line| line == source));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn usage_accounting_keeps_reported_attribution_and_cost_source() {
         for (view, group, other) in [
             (View::Prompts, "prompt", "task"),
@@ -1675,7 +1847,7 @@ mod tests {
                 report.rows[2]
                     .lines
                     .iter()
-                    .any(|line| line == "Cost $0.0200 partial")
+                    .any(|line| line == "Cost $0.02 partial")
             );
             assert_eq!(
                 report.rows[0].label,
@@ -1690,14 +1862,17 @@ mod tests {
 
     #[test]
     fn usage_quota_windows_disambiguate_by_group_id_and_position() {
-        let windows = quota_windows(&serde_json::json!([
-            {"label":"5h","group":"Chat","id":"window-5h"},
-            {"label":"5h","group":"Tools","id":"window-5h"},
-            {"label":"Week","id":"limit-week-fast"},
-            {"label":"Week","id":"limit-week-slow"},
-            {"label":"Month","id":"month"},
-            {"label":"Month","id":"month"}
-        ]));
+        let windows = quota_windows(
+            &serde_json::json!([
+                {"label":"5h","group":"Chat","id":"window-5h"},
+                {"label":"5h","group":"Tools","id":"window-5h"},
+                {"label":"Week","id":"limit-week-fast"},
+                {"label":"Week","id":"limit-week-slow"},
+                {"label":"Month","id":"month"},
+                {"label":"Month","id":"month"}
+            ]),
+            0,
+        );
         assert_eq!(
             windows
                 .iter()
@@ -1847,7 +2022,7 @@ mod tests {
             windows[5]
                 .details
                 .iter()
-                .any(|line| line.contains("unreported"))
+                .any(|line| line.contains("Unreported"))
         );
         assert_eq!(windows[6].details, ["Unlimited"]);
     }

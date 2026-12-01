@@ -1,0 +1,16 @@
+{
+  "now": 1000,
+  "quota": [
+    {"window":{"label":"requests","used":1234,"limit":2000,"unit":"requests","resetAt":3601000},"detail":"1,234 / 2,000 requests","used":61.7,"level":"warn","reset":"Resets in 1h"},
+    {"window":{"label":"tokens","used":94252459504,"limit":100000000000,"unit":"tokens"},"detail":"94.3B / 100B tokens","used":94.3,"level":"danger"},
+    {"window":{"label":"budget","used":1.5,"limit":10,"unit":"usd","resetAt":1000},"detail":"$1.50 / $10.00","used":15,"level":"ok","reset":"Reset due"},
+    {"window":{"label":"relative","used":42.12,"unit":"percent","resetAt":1001},"detail":"42.1%","used":42.1,"level":"ok","reset":"Resets in 1m"},
+    {"window":{"label":"unknown","used":3,"unit":"tokens"},"detail":"3 / Unreported tokens"},
+    {"window":{"label":"unlimited","unlimited":true,"unit":"tokens","resetAt":1001},"detail":"Unlimited"}
+  ],
+  "accounting":[
+    {"input":{"cost":0.02,"costProvenance":"current_catalog","costCoverage":{"pricedRequests":3,"unpricedRequests":1}},"currency":"$0.02","partial":true,"source":"Current-catalog estimate"},
+    {"input":{"cost":0.0025,"costProvenance":"recorded","costCoverage":{"pricedRequests":1,"unpricedRequests":0}},"currency":"$0.0025","partial":false,"source":"Recorded cost"},
+    {"input":{"costCoverage":{"pricedRequests":0,"unpricedRequests":1}},"currency":"","partial":true}
+  ]
+}
