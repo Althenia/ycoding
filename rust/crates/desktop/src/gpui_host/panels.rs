@@ -1397,6 +1397,7 @@ pub(super) struct AppearanceDialog {
     themes: [FocusHandle; palette::THEMES.len()],
     close: FocusHandle,
     motion: FocusHandle,
+    scroll: ScrollHandle,
     animate_open: bool,
     pub(super) closing: bool,
 }
@@ -1415,6 +1416,7 @@ impl AppearanceDialog {
             themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             close: cx.focus_handle().tab_stop(true),
             motion: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
             animate_open: appearance.animations && !cx.reduce_motion(),
             closing: false,
         };
@@ -1494,6 +1496,7 @@ pub(super) fn appearance_panel(
     ];
     let keyboard = sender.clone();
     let backdrop = sender.clone();
+    let scroll = dialog.scroll.clone();
     let focus_order: Vec<_> = std::iter::once(&dialog.close)
         .chain(&dialog.themes)
         .chain(std::iter::once(&dialog.motion))
@@ -1572,6 +1575,11 @@ pub(super) fn appearance_panel(
                         (None, false) => 0,
                     };
                     window.focus(&focus_order[next], cx);
+                    if next == focus_order.len() - 1 {
+                        scroll.scroll_to_bottom();
+                    } else if next <= 1 {
+                        scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                 }
                 _ => return,
             }
@@ -1592,26 +1600,35 @@ pub(super) fn appearance_panel(
                 .child(title("Appearance"))
                 .child(close),
         )
-        .child(scroll_panel(
-            "appearance-themes",
-            column()
-                .p_4()
-                .gap_3()
-                .child(color_scheme_choices(
-                    appearance.theme,
-                    sender,
-                    &dialog.themes,
-                ))
-                .when_some(notice, |body, notice| {
-                    body.child(
-                        div()
-                            .id("appearance-notice")
-                            .role(Role::Alert)
-                            .child(view::safe_text(notice)),
-                    )
-                })
-                .child(selected),
-        ));
+        .child(
+            div()
+                .id("appearance-themes")
+                .debug_selector(|| "appearance-themes".into())
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .track_scroll(&dialog.scroll)
+                .child(
+                    column()
+                        .p_4()
+                        .gap_3()
+                        .child(color_scheme_choices(
+                            appearance.theme,
+                            sender,
+                            &dialog.themes,
+                        ))
+                        .when_some(notice, |body, notice| {
+                            body.child(
+                                div()
+                                    .id("appearance-notice")
+                                    .role(Role::Alert)
+                                    .child(view::safe_text(notice)),
+                            )
+                        })
+                        .child(selected),
+                ),
+        );
     let modal = if dialog.closing {
         modal
             .with_animation(
@@ -2089,6 +2106,7 @@ mod appearance_tests {
                 themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
                 close: cx.focus_handle().tab_stop(true),
                 motion: cx.focus_handle().tab_stop(true),
+                scroll: ScrollHandle::new(),
                 animate_open: false,
                 closing: false,
             },
@@ -2121,7 +2139,15 @@ mod appearance_tests {
         ));
         cx.simulate_keystrokes("escape");
         assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        cx.update(|_, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture.dialog.scroll.scroll_to_bottom();
+                cx.notify();
+            })
+        });
         let motion = cx.debug_bounds("appearance-animations").unwrap();
+        let body = cx.debug_bounds("appearance-themes").unwrap();
+        assert!(motion.center().y >= body.top() && motion.center().y < body.bottom());
         cx.simulate_click(motion.center(), Default::default());
         assert!(matches!(
             sent.try_recv(),
