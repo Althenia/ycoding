@@ -471,6 +471,9 @@ fn judge(output: &str, candidates: &[Candidate], probes: &[Execution]) -> Compos
         let Some(JsonValue::Number(index)) = member(verdict, "edit") else {
             continue;
         };
+        if *index < 0.0 || index.fract() != 0.0 {
+            continue;
+        }
         let index = *index as usize;
         let Some(edit) = found.edits.get(index) else {
             continue;

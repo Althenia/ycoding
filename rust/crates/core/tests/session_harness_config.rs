@@ -16,6 +16,15 @@ fn absent_configuration_leaves_the_harness_off() {
 }
 
 #[test]
+fn empty_configuration_selects_sequential_with_one_candidate_and_one_round() {
+    let values = layers(&["{}"]);
+    let resolved = resolve(values.iter()).unwrap().unwrap();
+    assert_eq!(resolved.settings.mode, Mode::Sequential);
+    assert_eq!(resolved.settings.steps, 1);
+    assert_eq!(resolved.settings.max_depth, 1);
+}
+
+#[test]
 fn every_mode_is_selectable_and_unset_fields_keep_their_defaults() {
     for (text, mode) in [
         ("adaptive", Mode::Adaptive),

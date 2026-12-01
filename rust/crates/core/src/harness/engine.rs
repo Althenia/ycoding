@@ -316,9 +316,14 @@ impl Engine {
         replay: &Replay,
         candidates: Vec<Candidate>,
     ) -> (Vec<Candidate>, Vec<Execution>) {
+        let concurrency = if self.settings.mode == Mode::Sequential {
+            1
+        } else {
+            self.settings.max_concurrency.max(1)
+        };
         let mut probed = Vec::new();
         let mut executions = Vec::new();
-        for chunk in candidates.chunks(self.settings.max_concurrency.max(1)) {
+        for chunk in candidates.chunks(concurrency) {
             let left = run.left();
             let share = Budget {
                 tokens: left.tokens / chunk.len() as u64,

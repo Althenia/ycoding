@@ -280,6 +280,8 @@ describe("public event manifest", () => {
         "session.renamed.1",
         "session.usage.recorded.1",
         "session.provider.request.recorded.1",
+        "session.harness.before.1",
+        "session.harness.after.1",
         "session.forked.2",
         "session.input.promoted.1",
         "session.input.admitted.1",
@@ -356,6 +358,8 @@ describe("public event manifest", () => {
       ...SessionEvent.Compaction.LegacyDurableDefinitions,
       SessionEvent.UsageRecorded,
       SessionEvent.ProviderRequestRecorded,
+      SessionEvent.HarnessBefore,
+      SessionEvent.HarnessAfter,
       SessionEvent.ProfileBound,
       SessionEvent.GuardrailApproved,
     ])
@@ -363,6 +367,10 @@ describe("public event manifest", () => {
     expect(SessionEvent.ProviderRequestRecorded.durability).toBe("durable")
     expect(EventManifest.Durable.get("session.usage.recorded.1")).toBe(SessionEvent.UsageRecorded)
     expect(EventManifest.Durable.get("session.provider.request.recorded.1")).toBe(SessionEvent.ProviderRequestRecorded)
+    for (const definition of [SessionEvent.HarnessBefore, SessionEvent.HarnessAfter]) {
+      expect(EventManifest.Durable.get(`${definition.type}.1`)).toBe(definition)
+      expect(EventManifest.Latest.has(definition.type)).toBe(false)
+    }
     expect(EventManifest.Durable.get("session.task.updated.1")).toBe(SessionEvent.Task.Updated)
     expect(SessionEvent.Definitions).not.toContain(SessionEvent.UsageRecorded)
     expect(SessionEvent.Definitions).not.toContain(SessionEvent.ProviderRequestRecorded)

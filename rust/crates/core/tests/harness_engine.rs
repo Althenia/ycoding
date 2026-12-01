@@ -88,6 +88,7 @@ type Proposals = Box<dyn Fn(&Version) -> Vec<Candidate> + Send + Sync>;
 
 struct Proposing {
     candidates: Proposals,
+    composition: Option<Composition>,
     reflection: Vec<Experience>,
     proposed: Mutex<Vec<(usize, usize)>>,
     reflected: AtomicUsize,
@@ -114,11 +115,14 @@ impl Proposer for Proposing {
         _probes: &[Execution],
         candidates: &[Candidate],
     ) -> Pending<'_, Composition> {
-        let edits = candidates
-            .iter()
-            .flat_map(|candidate| candidate.edits.clone())
-            .collect::<Vec<_>>();
-        Box::pin(async move { Ok(win(&edits)) })
+        let composition = self.composition.clone().unwrap_or_else(|| {
+            let edits = candidates
+                .iter()
+                .flat_map(|candidate| candidate.edits.clone())
+                .collect::<Vec<_>>();
+            win(&edits)
+        });
+        Box::pin(async move { Ok(composition) })
     }
     fn reflect(
         &self,
@@ -136,6 +140,7 @@ impl Proposer for Proposing {
 struct Probing {
     baseline: Execution,
     tokens: u64,
+    results: Mutex<HashMap<String, Result<Execution, Error>>>,
     baselines: AtomicUsize,
     probed: Mutex<Vec<(String, Budget)>>,
     in_flight: AtomicUsize,
@@ -167,7 +172,11 @@ impl Prober for Probing {
             self.widest.fetch_max(now, Ordering::SeqCst);
             tokio::task::yield_now().await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            Ok(execution(&id, Outcome::Completed, self.tokens, 10, vec![]))
+            self.results
+                .lock()
+                .unwrap()
+                .remove(&id)
+                .unwrap_or_else(|| Ok(execution(&id, Outcome::Completed, self.tokens, 10, vec![])))
         })
     }
 }
@@ -307,6 +316,8 @@ struct Setup {
     baseline: Execution,
     tokens: u64,
     candidates: Proposals,
+    composition: Option<Composition>,
+    results: HashMap<String, Result<Execution, Error>>,
     reflection: Vec<Experience>,
     lessons: Vec<Experience>,
     rival: Option<Version>,
@@ -320,6 +331,8 @@ impl Setup {
             baseline: failing(),
             tokens: 10,
             candidates,
+            composition: None,
+            results: HashMap::new(),
             reflection: vec![],
             lessons: vec![],
             rival: None,
@@ -333,6 +346,7 @@ impl Setup {
         let events = Arc::new(Recorder(Mutex::default()));
         let proposing = Arc::new(Proposing {
             candidates: self.candidates,
+            composition: self.composition,
             reflection: self.reflection,
             proposed: Mutex::default(),
             reflected: AtomicUsize::new(0),
@@ -340,6 +354,7 @@ impl Setup {
         let probing = Arc::new(Probing {
             baseline: self.baseline,
             tokens: self.tokens,
+            results: Mutex::new(self.results),
             baselines: AtomicUsize::new(0),
             probed: Mutex::default(),
             in_flight: AtomicUsize::new(0),
@@ -462,6 +477,7 @@ async fn zero_budget_is_refused() {
 #[tokio::test]
 async fn adaptive_mode_skips_when_the_baseline_is_sufficient() {
     let mut setup = Setup::new(single(vec![edit(Component::SystemPrompt, "p", "x")]));
+    setup.settings.mode = Mode::Adaptive;
     setup.baseline = execution(
         "baseline",
         Outcome::Completed,
@@ -501,6 +517,7 @@ async fn adaptive_mode_adopts_a_probed_improvement_as_a_persisted_child_version(
         "Stop repeating failing tools.",
     )];
     let mut setup = Setup::new(single(edits.clone()));
+    setup.settings.mode = Mode::Adaptive;
     setup.lessons = vec![lesson()];
     let rig = setup.rig();
     let genesis = rules::genesis();
@@ -684,6 +701,7 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
     let rig = setup.rig();
     let mixed = Arc::new(Mixed(Proposing {
         candidates: single(edits.clone()),
+        composition: None,
         reflection: vec![],
         proposed: Mutex::default(),
         reflected: AtomicUsize::new(0),
@@ -704,6 +722,171 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
         kept: 1,
         dropped: 2
     }));
+}
+
+#[tokio::test]
+async fn only_completed_in_budget_probes_with_matching_ids_can_authorize_edits() {
+    let attempts = [
+        ("valid", "valid", Outcome::Completed, 10, 10, "completed"),
+        (
+            "failed",
+            "failed",
+            Outcome::Failed("replay failed".into()),
+            2,
+            3,
+            "failed: replay failed",
+        ),
+        (
+            "exhausted",
+            "exhausted",
+            Outcome::Exhausted,
+            4,
+            5,
+            "exhausted",
+        ),
+        (
+            "abstained",
+            "abstained",
+            Outcome::Abstained,
+            6,
+            7,
+            "abstained",
+        ),
+        ("tokens", "tokens", Outcome::Completed, 11, 10, "completed"),
+        (
+            "latency",
+            "latency",
+            Outcome::Completed,
+            10,
+            11,
+            "completed",
+        ),
+        (
+            "mismatch",
+            "valid",
+            Outcome::Completed,
+            8,
+            9,
+            "mismatched-execution: valid",
+        ),
+    ];
+    let edits = attempts
+        .iter()
+        .map(|(id, ..)| edit(Component::Memory, id, "x"))
+        .chain([edit(Component::Memory, "error", "x")])
+        .collect::<Vec<_>>();
+    let proposed = edits.clone();
+    let mut setup = Setup::new(Box::new(move |base| {
+        proposed
+            .iter()
+            .map(|edit| candidate(&edit.key, base, vec![edit.clone()]))
+            .collect()
+    }));
+    setup.settings.mode = Mode::Parallel;
+    setup.settings.steps = 8;
+    setup.settings.max_concurrency = 8;
+    setup.settings.max_tokens = 180;
+    setup.settings.max_latency_ms = 60;
+    setup.composition = Some(win(&edits));
+    let executions = attempts
+        .iter()
+        .map(|(_, candidate, outcome, tokens, latency_ms, _)| {
+            execution(candidate, outcome.clone(), *tokens, *latency_ms, vec![])
+        })
+        .collect::<Vec<_>>();
+    setup.results.extend(
+        attempts
+            .iter()
+            .zip(&executions)
+            .map(|((id, ..), result)| ((*id).into(), Ok(result.clone()))),
+    );
+    setup.results.insert(
+        "error".into(),
+        Err(Error::Unavailable("replay unavailable".into())),
+    );
+    let rig = setup.rig();
+
+    let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+
+    assert_eq!(prepared.adopted, edits[..1]);
+    assert_eq!(prepared.probes, executions[..6]);
+    let expected = attempts
+        .into_iter()
+        .map(|(id, _, _, tokens, latency_ms, outcome)| Detail::Probed {
+            candidate: id.into(),
+            outcome: outcome.into(),
+            tokens,
+            latency_ms,
+        })
+        .chain([Detail::Probed {
+            candidate: "error".into(),
+            outcome: "error: unavailable: replay unavailable".into(),
+            tokens: 0,
+            latency_ms: 0,
+        }])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rig.events
+            .details()
+            .into_iter()
+            .filter(|detail| matches!(detail, Detail::Probed { .. }))
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn rejected_probe_costs_reduce_the_shared_budget_without_wrapping() {
+    let limit = u64::MAX;
+    for (id, tokens, latency) in [
+        ("unrelated", limit, limit),
+        ("over", limit, 1),
+        ("over", 1, limit),
+    ] {
+        let mut setup = Setup::new(Box::new(|base| {
+            ["failed", "valid", "over", "after"]
+                .into_iter()
+                .map(|id| candidate(id, base, vec![edit(Component::Memory, id, "x")]))
+                .collect()
+        }));
+        setup.settings.mode = Mode::Sequential;
+        setup.settings.steps = 4;
+        setup.settings.max_depth = 2;
+        setup.settings.max_tokens = limit;
+        setup.settings.max_latency_ms = limit;
+        setup.results.insert(
+            "failed".into(),
+            Ok(execution(
+                "failed",
+                Outcome::Failed("replay failed".into()),
+                5,
+                7,
+                vec![],
+            )),
+        );
+        setup.results.insert(
+            "over".into(),
+            Ok(execution(id, Outcome::Completed, tokens, latency, vec![])),
+        );
+        let rig = setup.rig();
+
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+
+        let probed = rig.probing.probed.lock().unwrap();
+        assert_eq!(
+            probed
+                .iter()
+                .map(|(id, budget)| (id.as_str(), budget.tokens, budget.latency_ms))
+                .collect::<Vec<_>>(),
+            [
+                ("failed", limit - 100, limit - 50),
+                ("valid", limit - 105, limit - 57),
+                ("over", limit - 115, limit - 67),
+            ]
+        );
+        assert_eq!(rig.probing.baselines.load(Ordering::SeqCst), 1);
+        assert_eq!(prepared.adopted, [edit(Component::Memory, "valid", "x")]);
+    }
 }
 
 #[tokio::test]
@@ -744,29 +927,38 @@ async fn guardrails_can_be_added_but_never_replaced_or_removed() {
 
 #[tokio::test]
 async fn probes_run_concurrently_inside_the_token_budget() {
-    let mut setup = Setup::new(Box::new(|base| {
-        (0..4)
-            .map(|n| {
-                candidate(
-                    &format!("c{n}"),
-                    base,
-                    vec![edit(Component::Memory, &format!("m{n}"), "x")],
-                )
-            })
-            .collect()
-    }));
-    setup.settings.steps = 4;
-    setup.settings.max_concurrency = 2;
-    setup.settings.max_tokens = 1_000;
-    setup.tokens = 450;
-    let rig = setup.rig();
-    let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
-    let probed = rig.probing.probed.lock().unwrap().clone();
-    assert_eq!(probed.len(), 2);
-    assert!(probed.iter().all(|(_, budget)| budget.tokens == 450));
-    assert_eq!(rig.probing.widest.load(Ordering::SeqCst), 2);
-    assert_eq!(prepared.probes.len(), 2);
-    assert_eq!(prepared.adopted.len(), 2);
+    for mode in [Mode::Parallel, Mode::Adaptive] {
+        let mut setup = Setup::new(Box::new(|base| {
+            (0..4)
+                .map(|n| {
+                    candidate(
+                        &format!("c{n}"),
+                        base,
+                        vec![edit(Component::Memory, &format!("m{n}"), "x")],
+                    )
+                })
+                .collect()
+        }));
+        setup.settings.mode = mode;
+        setup.settings.steps = 4;
+        setup.settings.max_concurrency = 2;
+        setup.settings.max_tokens = 1_000;
+        setup.tokens = 450;
+        let rig = setup.rig();
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+        let probed = rig.probing.probed.lock().unwrap();
+        assert_eq!(
+            probed
+                .iter()
+                .map(|(id, budget)| (id.as_str(), budget.tokens))
+                .collect::<Vec<_>>(),
+            [("c0", 450), ("c1", 450)],
+            "{mode:?}"
+        );
+        assert_eq!(rig.probing.widest.load(Ordering::SeqCst), 2, "{mode:?}");
+        assert_eq!(prepared.probes.len(), 2);
+        assert_eq!(prepared.adopted.len(), 2);
+    }
 }
 
 #[tokio::test]
@@ -801,6 +993,47 @@ async fn a_rival_publication_wins_and_the_session_continues_on_it() {
         Some(Detail::Skipped(reason)) if reason.starts_with("conflict")
     ));
     assert_eq!(rig.engine.current().await.unwrap(), rival);
+}
+
+#[tokio::test]
+async fn sequential_mode_runs_one_probe_at_a_time_with_a_shared_run_budget() {
+    let mut setup = Setup::new(Box::new(|base| {
+        (base.edits.len()..base.edits.len() + 3)
+            .map(|n| {
+                candidate(
+                    &format!("c{n}"),
+                    base,
+                    vec![edit(Component::Memory, &format!("m{n}"), "x")],
+                )
+            })
+            .collect()
+    }));
+    setup.settings.mode = Mode::Sequential;
+    setup.settings.steps = 2;
+    setup.settings.max_depth = 2;
+    setup.settings.max_concurrency = 2;
+    setup.settings.max_tokens = 240;
+    setup.settings.max_latency_ms = 140;
+    let rig = setup.rig();
+
+    let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+
+    assert_eq!(rig.probing.widest.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.probing.baselines.load(Ordering::SeqCst), 2);
+    let probed = rig.probing.probed.lock().unwrap();
+    assert_eq!(
+        probed
+            .iter()
+            .map(|(id, budget)| (id.as_str(), budget.tokens, budget.latency_ms))
+            .collect::<Vec<_>>(),
+        [
+            ("c0", 140, 90),
+            ("c1", 130, 80),
+            ("c2", 20, 20),
+            ("c3", 10, 10)
+        ]
+    );
+    assert_eq!(prepared.probes.len(), 4);
 }
 
 #[tokio::test]

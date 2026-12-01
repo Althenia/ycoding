@@ -9,6 +9,7 @@ use std::{
 };
 
 const CURRENT: &str = "current";
+const PUBLISH_LOCK: &str = "publish.lock";
 const VERSIONS: &str = "versions";
 
 pub struct FileVersions {
@@ -38,7 +39,20 @@ impl FileVersions {
         }
         let id = valid(&id.0)?;
         match fs::read_to_string(self.directory.join(VERSIONS).join(format!("{id}.json"))) {
-            Ok(text) => decode(&text).map(Some),
+            Ok(text) => {
+                let version = decode(&text)?;
+                if version.id.0 != id {
+                    return Err(Error::Invalid(format!(
+                        "stored version {id} has a different embedded id"
+                    )));
+                }
+                if version.id != rules::identify(version.parent.as_ref(), &version.harness) {
+                    return Err(Error::Invalid(format!(
+                        "stored version {id} does not match its parent and harness"
+                    )));
+                }
+                Ok(Some(version))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(unavailable(error)),
         }
@@ -54,6 +68,14 @@ impl FileVersions {
     fn advance(&self, version: Version, expected: &VersionId) -> Result<(), Error> {
         let _guard = self.guard.lock().map_err(poisoned)?;
         valid(&version.id.0)?;
+        fs::create_dir_all(&self.directory).map_err(unavailable)?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.directory.join(PUBLISH_LOCK))
+            .map_err(unavailable)?;
+        lock.lock().map_err(unavailable)?;
         let current = self.current_id()?;
         if current != *expected {
             return Err(Error::Conflict(format!(

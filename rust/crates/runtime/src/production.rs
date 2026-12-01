@@ -2236,7 +2236,9 @@ impl Factory {
                 Some(refresh) => runner.with_refresh(refresh),
                 None => runner,
             };
-            if let Some(harness) = harness {
+            if let Some(harness) = harness
+                && let Some(versions) = harness_versions(roots, repository.as_ref())?
+            {
                 let store = Service::new(self.client.clone());
                 let dependencies = ycoding_core::session::helper_generation::Dependencies {
                     store: store.clone(),
@@ -2257,9 +2259,7 @@ impl Factory {
                             dependencies,
                             self.globals.clock.clone(),
                         )),
-                        versions: Arc::new(ycoding_core::harness::FileVersions::new(
-                            roots.data.join("harness"),
-                        )),
+                        versions: Arc::new(versions),
                         experiences: Arc::new(ycoding_core::harness::MemoryExperiences::new(
                             memory.clone(),
                             ycoding_core::resources::memory::Scope::Repository,
@@ -2518,6 +2518,24 @@ impl Factory {
             }
         }
     }
+}
+
+fn harness_versions(
+    roots: &config::Roots,
+    repository: Option<&git::Repository>,
+) -> Result<Option<ycoding_core::harness::FileVersions>, Failure> {
+    let Some(repository) = repository else {
+        return Ok(None);
+    };
+    let key = ycoding_core::platform::worktree::repository_key(
+        repository,
+        "harness",
+        &repository.worktree,
+    )
+    .map_err(|_| unavailable("harness repository key"))?;
+    Ok(Some(ycoding_core::harness::FileVersions::new(
+        roots.data.join("harness").join(key),
+    )))
 }
 
 impl Factory {

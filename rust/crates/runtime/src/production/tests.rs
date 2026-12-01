@@ -35,6 +35,99 @@ const MODELS: &str = r#"{"openai":{"id":"openai","name":"OpenAI","api":"http://1
 
 static FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+#[tokio::test]
+async fn harness_versions_use_the_xdg_repository_path() {
+    use std::fs;
+    use ycoding_core::{
+        harness::{Component, Edit, FileVersions, Op, Origin, Version, Versions, rules},
+        platform::worktree,
+    };
+
+    struct DataDir(PathBuf);
+    impl Drop for DataDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-production-harness-{}-{}",
+        std::process::id(),
+        FIXTURE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = DataDir(root);
+    let xdg = root.0.join("custom-data");
+    let roots = config::Roots::runtime(
+        &root.0.join("home"),
+        &root.0,
+        &BTreeMap::from([("XDG_DATA_HOME".into(), xdg.to_str().unwrap().into())]),
+    )
+    .unwrap();
+    let repository = |checkout: &str, git_dir: &str, common_dir: &str| {
+        let repository = git::Repository {
+            worktree: root.0.join(checkout),
+            git_directory: root.0.join(git_dir),
+            common_directory: root.0.join(common_dir),
+        };
+        fs::create_dir_all(&repository.worktree).unwrap();
+        fs::create_dir_all(&repository.git_directory).unwrap();
+        repository
+    };
+    let primary = repository("one", "one/.git", "one/.git");
+    let linked = repository("linked", "one/.git/worktrees/linked", "linked/../one/.git");
+    let other = repository("two", "two/.git", "two/.git");
+    let genesis = rules::genesis();
+    let child = |key: &str| {
+        let edits = vec![Edit {
+            component: Component::SystemPrompt,
+            key: key.into(),
+            op: Op::Set("Synthetic guidance".into()),
+            origin: Origin::General,
+            rationale: "Storage isolation".into(),
+        }];
+        let harness = rules::apply(&genesis.harness, &edits);
+        Version {
+            id: rules::identify(Some(&genesis.id), &harness),
+            parent: Some(genesis.id.clone()),
+            harness,
+            edits,
+            ..genesis.clone()
+        }
+    };
+    let harness_root = xdg.join("ycoding/harness");
+    let unscoped = FileVersions::new(&harness_root);
+    let unscoped_version = child("unscoped");
+    unscoped
+        .publish(unscoped_version.clone(), &genesis.id)
+        .await
+        .unwrap();
+
+    let store = harness_versions(&roots, Some(&primary)).unwrap().unwrap();
+    assert_eq!(store.current().await.unwrap(), genesis);
+    assert!(store.get(&unscoped_version.id).await.unwrap().is_none());
+    let scoped_version = child("scoped");
+    store
+        .publish(scoped_version.clone(), &genesis.id)
+        .await
+        .unwrap();
+
+    let linked_store = harness_versions(&roots, Some(&linked)).unwrap().unwrap();
+    assert_eq!(linked_store.current().await.unwrap(), scoped_version);
+    let other_store = harness_versions(&roots, Some(&other)).unwrap().unwrap();
+    assert_eq!(other_store.current().await.unwrap(), genesis);
+    assert!(other_store.get(&scoped_version.id).await.unwrap().is_none());
+    assert!(harness_versions(&roots, None).unwrap().is_none());
+
+    let destination = worktree::managed_destination(&roots.data, &primary, "probe").unwrap();
+    let key = destination.parent().unwrap().file_name().unwrap();
+    assert_eq!(
+        fs::read_to_string(harness_root.join(key).join("current")).unwrap(),
+        scoped_version.id.0
+    );
+    assert_eq!(unscoped.current().await.unwrap(), unscoped_version);
+}
+
 #[test]
 fn location_policy_events_publish_once_with_the_owned_location() {
     let f = fixture("{}", "{}");

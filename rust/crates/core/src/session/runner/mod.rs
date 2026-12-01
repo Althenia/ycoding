@@ -21,8 +21,8 @@ pub use ycoding_ai::route::Executor;
 use ycoding_schema::recall as recall_schema;
 
 use super::{
-    cache_diagnostics, compaction_gate, context_pressure, continuation, execution, history,
-    live_state, orchestration, projector, prompt_cache, provider_request,
+    cache_diagnostics, compaction_gate, context_pressure, continuation, execution, harness_events,
+    history, live_state, orchestration, projector, prompt_cache, provider_request,
     run_coordinator::{Drain, DrainRequest, Error, Outcome, RunFuture},
     skill,
     store::Service,
@@ -47,8 +47,8 @@ use std::{
 };
 use ycoding_ai::{llm, provider_error};
 use ycoding_schema::{
-    DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, instruction, session,
-    session_message, session_pending, skill as skill_schema,
+    DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, event, harness::RunOutcome,
+    instruction, session, session_message, session_pending, skill as skill_schema,
 };
 
 pub trait Clock: Send + Sync {
@@ -242,12 +242,25 @@ struct Inner {
     instructions: Option<super::instruction_assembly::Context>,
     recall: Option<super::recall::Context>,
     harness: std::sync::OnceLock<harness_hooks::Hooks>,
+    harness_runs: Mutex<BTreeMap<session::Id, ActiveHarnessRun>>,
     title: Option<Arc<super::title::Service>>,
     titles: Mutex<BTreeMap<session::Id, TitleTask>>,
     providers: Result<Option<model::ProviderContext>, model::Error>,
     standalone: Option<Arc<super::standalone::State>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
     ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<tokio::sync::Mutex<()>>>>,
+}
+type ActiveHarnessRun = Arc<tokio::sync::Mutex<HarnessRun>>;
+
+struct HarnessRun {
+    id: event::Id,
+    phase: HarnessRunPhase,
+}
+
+enum HarnessRunPhase {
+    Before(ycoding_store::Receipt<()>),
+    Prepared { failed: bool },
+    After(ycoding_store::Receipt<()>),
 }
 pub(crate) struct CommandCue(pub(crate) Vec<String>);
 #[derive(Default)]
@@ -441,6 +454,7 @@ impl Local {
             instructions: None,
             recall: None,
             harness: std::sync::OnceLock::new(),
+            harness_runs: Mutex::default(),
             title: None,
             titles: Mutex::new(BTreeMap::new()),
             providers: providers.map(Some),
@@ -462,6 +476,7 @@ impl Local {
             instructions: None,
             recall: None,
             harness: std::sync::OnceLock::new(),
+            harness_runs: Mutex::default(),
             title: None,
             titles: Mutex::new(BTreeMap::new()),
             providers: Ok(None),
@@ -1099,25 +1114,40 @@ impl Local {
         let Some(hooks) = self.0.harness.get().cloned() else {
             return self.run_steps(request, &mut None).await;
         };
-        let task = match self.0.services.store.get(&request.session_id) {
-            Ok(Some(session)) => Some(harness_hooks::task(
-                &session.id,
-                session
-                    .agent
-                    .as_ref()
-                    .and_then(|agent| agent.as_str())
-                    .unwrap_or(""),
-                &self.pending_text(&request.session_id),
-            )),
-            _ => None,
+        let id = request.session_id.clone();
+        let Some(session) = self.0.services.store.get(&id)? else {
+            return self.run_steps(request, &mut None).await;
         };
-        let mut run = match task.clone() {
-            Some(task) => harness_hooks::prepare(&hooks, task).await,
-            None => None,
+        let lifecycle = self.start_harness_run(&id)?;
+        let before = {
+            let mut lifecycle = lifecycle.lock().await;
+            let HarnessRunPhase::Before(receipt) = &mut lifecycle.phase else {
+                unreachable!("new Harness run has a before receipt");
+            };
+            let result = receipt.await;
+            lifecycle.phase = HarnessRunPhase::Prepared { failed: false };
+            result
         };
-        let after = self.last_message(&request.session_id);
-        let outcome = self.run_steps(request.clone(), &mut run).await;
-        if let (Some(task), Some(run)) = (task, run) {
+        if let Err(error) = before {
+            self.remove_harness_run(&id);
+            return Err(error.into());
+        }
+        let task = harness_hooks::task(
+            &id,
+            session
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.as_str())
+                .unwrap_or(""),
+            &self.pending_text(&id),
+        );
+        let mut run = harness_hooks::prepare(&hooks, task.clone()).await;
+        lifecycle.lock().await.phase = HarnessRunPhase::Prepared {
+            failed: run.is_none(),
+        };
+        let after = self.last_message(&id);
+        let outcome = self.run_steps(request, &mut run).await;
+        if let Some(run) = run {
             let evidence = self.evidence(&task.session, after);
             let ran = outcome
                 .as_ref()
@@ -1127,7 +1157,77 @@ impl Local {
                 tracing::warn!(%error, "harness reflection failed");
             }
         }
-        outcome
+        let recorded = self.finish_harness_run(&id, &lifecycle, &outcome).await;
+        self.remove_harness_run(&id);
+        recorded.and(outcome)
+    }
+
+    fn start_harness_run(&self, session: &session::Id) -> Result<ActiveHarnessRun, Error> {
+        let mut active = self
+            .0
+            .harness_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let std::collections::btree_map::Entry::Vacant(entry) = active.entry(session.clone())
+        else {
+            return Err(error("harness.active", "Harness run is already active"));
+        };
+        let id = projector::random_event_id()?;
+        let receipt = harness_events::record_lifecycle(
+            &self.0.services.store,
+            session,
+            &id,
+            self.0.services.clock.now(),
+            None,
+        )?;
+        Ok(entry
+            .insert(Arc::new(tokio::sync::Mutex::new(HarnessRun {
+                id,
+                phase: HarnessRunPhase::Before(receipt),
+            })))
+            .clone())
+    }
+
+    fn remove_harness_run(&self, id: &session::Id) -> Option<ActiveHarnessRun> {
+        self.0
+            .harness_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(id)
+    }
+
+    async fn finish_harness_run(
+        &self,
+        session: &session::Id,
+        active: &ActiveHarnessRun,
+        outcome: &Outcome,
+    ) -> Outcome {
+        let mut run = active.lock().await;
+        let preparation_failed = match &mut run.phase {
+            HarnessRunPhase::After(receipt) => return receipt.await.map_err(Into::into),
+            HarnessRunPhase::Before(receipt) => {
+                receipt.await?;
+                false
+            }
+            HarnessRunPhase::Prepared { failed } => *failed,
+        };
+        let outcome = match outcome {
+            Err(Error::Interrupted(_)) => RunOutcome::Interrupted,
+            Err(_) => RunOutcome::Failed,
+            Ok(()) if preparation_failed => RunOutcome::PreparationFailed,
+            Ok(()) => RunOutcome::Succeeded,
+        };
+        run.phase = HarnessRunPhase::After(harness_events::record_lifecycle(
+            &self.0.services.store,
+            session,
+            &run.id,
+            self.0.services.clock.now(),
+            Some(outcome),
+        )?);
+        let HarnessRunPhase::After(receipt) = &mut run.phase else {
+            unreachable!("closing Harness run has an after receipt");
+        };
+        receipt.await.map_err(Into::into)
     }
 
     fn last_message(&self, id: &session::Id) -> Option<i64> {
@@ -4188,6 +4288,7 @@ impl Local {
         let local = self.clone();
         Box::pin(async move {
             let failed = outcome.is_err();
+            let lifecycle = local.remove_harness_run(&id);
             let cleanup = async {
                 let work = local
                     .0
@@ -4199,7 +4300,7 @@ impl Local {
                     work.cancellation.cancel();
                     let mut tasks = work.tasks.lock().await;
                     tasks.abort_all();
-                    let mut failure = outcome.err().unwrap_or_else(|| {
+                    let mut failure = outcome.clone().err().unwrap_or_else(|| {
                         error("aborted", "Step ownership ended before settlement")
                     });
                     while let Some(result) = tasks.join_next().await {
@@ -4248,7 +4349,16 @@ impl Local {
             }
             .await;
             let title = local.settle_title(&id, failed).await;
-            cleanup.and(title)
+            let cleaned = cleanup.and(title);
+            let recorded = match lifecycle {
+                Some(lifecycle) => {
+                    local
+                        .finish_harness_run(&id, &lifecycle, &outcome.and(cleaned.clone()))
+                        .await
+                }
+                None => Ok(()),
+            };
+            cleaned.and(recorded)
         })
     }
 }

@@ -15,7 +15,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mode: Mode::Adaptive,
+            mode: Mode::Sequential,
             steps: 1,
             max_concurrency: 2,
             max_depth: 1,

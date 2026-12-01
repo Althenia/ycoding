@@ -314,6 +314,8 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
       "session.prediction.updated": () => Effect.void,
       "session.usage.recorded": () => Effect.void,
       "session.provider.request.recorded": () => Effect.void,
+      "session.harness.before": () => Effect.void,
+      "session.harness.after": () => Effect.void,
       "session.agent.selected": (event) => {
         return adapter.appendMessage(
           SessionMessage.AgentSelected.make({

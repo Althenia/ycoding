@@ -441,6 +441,8 @@ const sessionEventAllDefinitions = [
   ...SessionEvent.Definitions,
   SessionEvent.UsageRecorded,
   SessionEvent.ProviderRequestRecorded,
+  SessionEvent.HarnessBefore,
+  SessionEvent.HarnessAfter,
   SessionEvent.ProfileBound,
   SessionEvent.GuardrailApproved,
 ]

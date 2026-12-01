@@ -419,6 +419,34 @@ fn compose_inputs() -> (Version, Vec<Candidate>, Vec<Execution>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_binds_evidence_only_to_an_exact_edit_index() {
+    let verdicts = r#"{"verdicts":[
+{"candidate":"cand-a","edit":0.5,"keep":true,"better":["fractional edit"],"observation":"wrong edit"},
+{"candidate":"cand-b","edit":-1,"keep":true,"better":["negative edit"],"observation":"wrong edit"},
+{"candidate":"cand-a","edit":0,"keep":true,"better":["names a test"],"observation":"The probe reply mentions a test; the baseline reply does not."}
+]}"#;
+    let fake = Fake::new(&[Some(verdicts)]);
+    let (_fixture, dependencies) = fixture(&fake).await;
+    let proposer = proposer(&fake, dependencies);
+    let (base, candidates, probes) = compose_inputs();
+    let baseline = execution("baseline", Outcome::Completed, "no checks suggested");
+    let composition = proposer
+        .compose(&task("fix", &[]), &base, &baseline, &probes, &candidates)
+        .await
+        .unwrap();
+    assert_eq!(composition.kept, candidates[0].edits);
+    assert_eq!(
+        composition.contrasts,
+        [Contrast {
+            edit: candidates[0].edits[0].clone(),
+            better: vec!["names a test".into()],
+            worse: vec![],
+            observation: "The probe reply mentions a test; the baseline reply does not.".into(),
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compose_keeps_only_edits_with_evidence_and_a_completed_probe() {
     let verdicts = r#"{"verdicts":[
 {"candidate":"cand-a","edit":0,"keep":true,"better":["verified with a test"],"worse":[],"observation":"The probe ran the test; the baseline did not."},
