@@ -194,6 +194,7 @@ struct Desktop {
     focus: FocusHandle,
     mode_focus: FocusHandle,
     composer: Input,
+    editor_context_focus: FocusHandle,
     inputs: HashMap<String, Input>,
     keyboard: Rc<RefCell<KeyboardState>>,
     completion_keys: Rc<RefCell<CompletionKeys>>,
@@ -461,6 +462,7 @@ impl Desktop {
             focus,
             mode_focus,
             composer,
+            editor_context_focus: cx.focus_handle().tab_stop(true),
             keyboard,
             completion_keys,
             inputs: HashMap::new(),
@@ -2828,7 +2830,7 @@ impl Desktop {
                             .right_0()
                             .bottom_0()
                             .h(px(1.))
-                            .bg(rgb(edge)),
+                            .bg(rgb(palette.subtle)),
                     ),
                 ),
                 None,
@@ -3169,16 +3171,19 @@ impl Desktop {
                     .gap_1()
                     .child(format!("IDE · {} · {disposition}", view::safe_text(name)));
                 if !self.draft.locked() && !self.composer.is_composing() {
-                    chip = chip.child(self.button(
-                        "composer-editor-context",
-                        if report.excluded() {
-                            "Include IDE selection"
-                        } else {
-                            "Exclude IDE selection"
-                        },
-                        None,
-                        Action::ToggleEditor(report.owner.clone()),
-                    ));
+                    chip = chip.child(
+                        self.button(
+                            "composer-editor-context",
+                            if report.excluded() {
+                                "Include IDE selection"
+                            } else {
+                                "Exclude IDE selection"
+                            },
+                            None,
+                            Action::ToggleEditor(report.owner.clone()),
+                        )
+                        .track_focus(&self.editor_context_focus),
+                    );
                 }
                 composer = composer.child(chip);
             }
