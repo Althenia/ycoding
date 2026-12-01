@@ -496,6 +496,7 @@ enum Mutation {
     ChildAnswer {
         owner: ChildAnswerOwner,
         revision: u64,
+        text: String,
     },
 }
 
@@ -948,14 +949,14 @@ impl App {
         &mut self,
         owner: &ChildAnswerOwner,
         revision: u64,
+        text: &str,
         result: Result<Value, Settlement>,
     ) -> bool {
-        let mutation = Mutation::ChildAnswer {
-            owner: owner.clone(),
-            revision,
-        };
-        if self.busy.as_ref() != Some(&mutation)
-            || self.epoch != owner.epoch
+        if !matches!(
+            &self.busy,
+            Some(Mutation::ChildAnswer { owner: sent_owner, revision: sent_revision, text: sent_text })
+                if sent_owner == owner && *sent_revision == revision && sent_text == text
+        ) || self.epoch != owner.epoch
             || self.id.as_ref() != Some(&owner.session)
         {
             return false;
@@ -979,7 +980,7 @@ impl App {
         let edited = self.child_answer_revision != revision;
         match result {
             Ok(_) => {
-                if edited {
+                if self.child_answer.text() != text {
                     self.child_answer_notice = "Answer accepted · later edits retained".into();
                 } else {
                     self.clear_child_answer();
@@ -6055,8 +6056,8 @@ async fn connected(
                         listing=false;
                         match result {Ok(items)=>crate::switcher::reload(app,items),Err(error)=>app.status(error.to_string(),true)}
                     }
-                    Reply::Write(Mutation::ChildAnswer { owner, revision }, result)=>{
-                        needs_sync |= app.settle_child_answer(&owner, revision, result);
+                    Reply::Write(Mutation::ChildAnswer { owner, revision, text }, result)=>{
+                        needs_sync |= app.settle_child_answer(&owner, revision, &text, result);
                     }
                     Reply::Write(mutation,result)=>{
                         app.busy=None;
@@ -6266,7 +6267,8 @@ async fn connected(
                             if app.uncertain.contains(&identity) {app.status("Outcome is uncertain; this operation will not be repeated",true);continue;}
                             let mutation=if let Identity::ChildAnswer(target)=&identity {
                                 let Some(owner)=app.child_answer_owner.clone().filter(|owner|owner.question.target==*target && app.current_child_answer(owner) && !app.child_answer_blocked()) else {continue;};
-                                Mutation::ChildAnswer { owner, revision: app.child_answer_revision }
+                                let Some(text) = call.request["payload"]["text"].as_str() else { continue; };
+                                Mutation::ChildAnswer { owner, revision: app.child_answer_revision, text: text.to_owned() }
                             } else {Mutation::Control(identity,label)};
                             app.busy=Some(mutation.clone());
                             write(&mut jobs,client,mutation,call);
@@ -7473,6 +7475,24 @@ mod tests {
         );
         assert_eq!(call.request["payload"]["text"], "option A");
         assert_eq!(app.draft.text(), "parent draft");
+
+        let owner = app.child_answer_owner.clone().expect("worker answer owner");
+        let revision = app.child_answer_revision;
+        let sent_text = call.request["payload"]["text"].as_str().unwrap().to_owned();
+        app.busy = Some(Mutation::ChildAnswer {
+            owner: owner.clone(),
+            revision,
+            text: sent_text.clone(),
+        });
+        assert!(matches!(app.edit(Key::Char('!'), (110, 30)), Action::None));
+        assert!(matches!(app.edit(Key::Ctrl('-'), (110, 30)), Action::None));
+        assert_ne!(app.child_answer_revision, revision);
+        assert_eq!(app.child_answer.text(), "option A");
+        assert!(app.settle_child_answer(&owner, revision, &sent_text, Ok(json!({}))));
+        assert!(app.child_answer.text().is_empty());
+        assert!(app.child_answer_submitted());
+        assert!(matches!(app.edit(Key::Enter, (110, 30)), Action::None));
+        assert_eq!(app.draft.text(), "parent draft");
     }
 
     #[test]
@@ -7603,15 +7623,17 @@ mod tests {
 
         let owner = app.child_answer_owner.clone().expect("inline answer owner");
         let revision = app.child_answer_revision;
+        let sent_text = call.request["payload"]["text"].as_str().unwrap().to_owned();
         app.busy = Some(Mutation::ChildAnswer {
             owner: owner.clone(),
             revision,
+            text: sent_text.clone(),
         });
         assert!(matches!(
             app.edit(Key::Paste(" revised".into()), size),
             Action::None
         ));
-        assert!(app.settle_child_answer(&owner, revision, Ok(json!({}))));
+        assert!(app.settle_child_answer(&owner, revision, &sent_text, Ok(json!({}))));
         assert!(app.child_answer_submitted());
         assert_eq!(app.child_answer.text(), "first\nb\nc revised");
         assert!(
