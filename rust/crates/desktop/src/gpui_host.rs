@@ -2710,7 +2710,6 @@ impl Desktop {
             chrome,
             canvas: background,
             ink: foreground,
-            divider: edge,
             ..
         } = palette;
         if self.tools.is_some() {

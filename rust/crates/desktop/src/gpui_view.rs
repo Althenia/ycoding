@@ -1007,8 +1007,9 @@ fn reasoning_icon() -> impl IntoElement {
         |_, origin, window, _| {
             let color = window.text_style().color;
             for (x, y, radius, neck) in [(10.5, 9.75, 6., 1.8), (17., 17.75, 2.5, 0.8)] {
-                let point =
-                    |x, y| gpui::point(origin.x + px(x * 2. / 3.), origin.y + px(y * 2. / 3.));
+                let point = |x: f32, y: f32| {
+                    gpui::point(origin.x + px(x * 2. / 3.), origin.y + px(y * 2. / 3.))
+                };
                 let mut path = gpui::PathBuilder::stroke(px(1.6 * 2. / 3.));
                 path.move_to(point(x, y - radius));
                 for (a, b) in [
