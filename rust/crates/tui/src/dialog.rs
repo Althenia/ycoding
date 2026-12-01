@@ -168,6 +168,7 @@ impl View {
 }
 
 impl Select {
+    #[cfg(test)]
     pub fn key(&mut self, key: Key, view: &View, viewport: usize) -> Outcome {
         static DEFAULT: std::sync::LazyLock<Keymap> = std::sync::LazyLock::new(Keymap::default);
         self.bound_key(key, &DEFAULT, view, viewport)

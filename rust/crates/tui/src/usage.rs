@@ -1089,7 +1089,11 @@ impl Usage {
                 let Some(index) = select.hit(&list, at, viewport) else {
                     return Vec::new();
                 };
-                select.selected = index;
+                let Some(&group) = list.order.get(index) else {
+                    return Vec::new();
+                };
+                self.dialog = None;
+                return self.select_group(group);
             }
             Some(Dialog::Range(selected)) if (3..3 + RANGES.len()).contains(&at) => {
                 *selected = at - 3;
@@ -1226,36 +1230,14 @@ impl Usage {
         let Some(dialog) = self.dialog.take() else {
             return Vec::new();
         };
-        let incidents = self.incidents.is_some();
         match dialog {
             Dialog::Group(mut select) => {
                 let options = self.group_options();
                 let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
                 let viewport = crate::dialog::dialog_viewport(self.size.get(), &list);
-                match select.key(key, &list, viewport) {
+                match select.bound_key(key, keymap, &list, viewport) {
                     crate::dialog::Outcome::Close => Vec::new(),
-                    crate::dialog::Outcome::Submit(index) if incidents => {
-                        let group = ["model", "agent"][index];
-                        let Some(state) = &mut self.incidents else {
-                            return Vec::new();
-                        };
-                        let changed = state.group != group || state.offset != 0;
-                        state.group = group;
-                        state.offset = 0;
-                        if changed {
-                            self.load_incidents(true)
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    crate::dialog::Outcome::Submit(index) => {
-                        let Some(view) = self.table_view() else {
-                            return Vec::new();
-                        };
-                        self.grouping = Some((view, GROUPS[index].0));
-                        self.page = Some((view, 0));
-                        self.load_report().into_iter().collect()
-                    }
+                    crate::dialog::Outcome::Submit(index) => self.select_group(index),
                     crate::dialog::Outcome::None => {
                         self.dialog = Some(Dialog::Group(select));
                         Vec::new()
@@ -1368,6 +1350,26 @@ impl Usage {
         };
         self.range = range;
         self.range_error = None;
+        self.page = Some((view, 0));
+        self.load_report().into_iter().collect()
+    }
+
+    fn select_group(&mut self, index: usize) -> Vec<Request> {
+        if let Some(state) = &mut self.incidents {
+            let group = ["model", "agent"][index];
+            let changed = state.group != group || state.offset != 0;
+            state.group = group;
+            state.offset = 0;
+            return if changed {
+                self.load_incidents(true)
+            } else {
+                Vec::new()
+            };
+        }
+        let Some(view) = self.table_view() else {
+            return Vec::new();
+        };
+        self.grouping = Some((view, GROUPS[index].0));
         self.page = Some((view, 0));
         self.load_report().into_iter().collect()
     }
@@ -5340,6 +5342,45 @@ mod tests {
             [Request::Report { query, .. }] if query["providerID"] == "openai"
                 && query["from"].as_i64() == Some(1_735_689_600_000)
                 && query["to"].as_i64() == Some(1_735_862_400_000)));
+    }
+
+    #[test]
+    fn usage_group_dialog_honors_shared_selection_bindings_and_mouse() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(json!({"keybinds":{
+            "dialog.select.next": "f8",
+            "dialog.select.submit": "f9",
+        }})));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+
+        crate::view::frame(&app, size);
+        assert!(app.usage(Key::Char('b'), size).unwrap().is_empty());
+        assert!(app.usage(Key::Down, size).unwrap().is_empty());
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(app.usage(Key::Function(8, false), size).unwrap().is_empty());
+        assert!(
+            matches!(app.usage(Key::Function(9, false), size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["group"] == "provider")
+        );
+
+        assert!(app.usage(Key::Char('b'), size).unwrap().is_empty());
+        crate::view::frame(&app, size);
+        let row = size.1 / 4 + crate::dialog::LIST_TOP;
+        assert!(
+            matches!(app.usage(Key::Click { col: 38, row }, size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["group"] == "model")
+        );
     }
 
     #[test]
