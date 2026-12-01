@@ -2550,8 +2550,7 @@ fn scroll_panel(id: &'static str, body: impl IntoElement) -> impl IntoElement {
 fn session_rail_frame(
     rail: Div,
     width: u16,
-    edge: u32,
-    foreground: u32,
+    palette: presentation::ShellPalette,
     tx: UnboundedSender<Action>,
 ) -> impl IntoElement {
     rail.id("session-list-frame")
@@ -2563,7 +2562,7 @@ fn session_rail_frame(
         .min_h_0()
         .p_2()
         .border_l_1()
-        .border_color(rgb(edge))
+        .border_color(rgb(palette.divider))
         .child(
             div()
                 .id("resize-session-list")
@@ -2575,7 +2574,7 @@ fn session_rail_frame(
                 .bottom_0()
                 .w_2()
                 .border_r_1()
-                .border_color(rgb(edge))
+                .border_color(rgb(palette.subtle))
                 .role(Role::Splitter)
                 .aria_orientation(gpui::Orientation::Vertical)
                 .aria_label("Session list width")
@@ -2586,8 +2585,8 @@ fn session_rail_frame(
                 .aria_numeric_value_step(f64::from(preferences::LIST_WIDTH_STEP))
                 .focusable()
                 .tab_stop(true)
-                .hover(move |style| style.bg(rgb(edge)))
-                .focus_visible(move |style| style.border_r_2().border_color(rgb(foreground)))
+                .hover(move |style| style.bg(rgb(palette.divider)))
+                .focus_visible(move |style| style.border_r_2().border_color(rgb(palette.ink)))
                 .cursor_ew_resize()
                 .on_mouse_down(gpui::MouseButton::Left, {
                     let tx = tx.clone();
@@ -2682,14 +2681,8 @@ impl Desktop {
                 .when_some(state.pin_note.as_ref(), |panel, note| {
                     panel.child(view::safe_text(&note.text))
                 });
-            session_rail_frame(
-                rail.bg(rgb(chrome)),
-                width,
-                edge,
-                foreground,
-                self.sender.clone(),
-            )
-            .into_any_element()
+            session_rail_frame(rail.bg(rgb(chrome)), width, palette, self.sender.clone())
+                .into_any_element()
         };
         let backend_status = view::connection_status(&state.connection);
         let header = div()
@@ -3350,8 +3343,7 @@ mod tests {
                 div().flex().size_full().child(session_rail_frame(
                     column().child("Sessions"),
                     280,
-                    0xc9d0d7,
-                    0x20252c,
+                    presentation::shell_palette("system", false),
                     self.0.clone(),
                 ))
             }
