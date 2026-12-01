@@ -79,7 +79,8 @@ for (const [width, height] of [[110, 50], [80, 24]]) {
   test(`timeline ${width}x${height}`, () => capture("timeline", width, height, slash("timeline")), 40_000)
   test(`export ${width}x${height}`, () => capture("export", width, height, slash("export")), 40_000)
   test(`themes ${width}x${height}`, () => capture("themes", width, height, slash("themes")), 40_000)
-  test(`variants ${width}x${height}`, () => capture("variants", width, height, slash("variants"), models({ variants: [{ id: "low" }, { id: "high" }] })), 40_000)
+  test(`variants ${width}x${height}`, () =>
+    capture("variants", width, height, slash("variants"), all(models({ variants: [{ id: "low" }, { id: "high" }] }), snapshot(), record({}))), 40_000)
 }
 test("timeline down", () => capture("timeline-down", 110, 50, [...slash("timeline"), arrow("down")]), 40_000)
 test("timeline message", () => capture("timeline-message", 110, 50, [...slash("timeline"), key("RETURN")]), 40_000)
@@ -113,20 +114,20 @@ const preloadDiffSyntax = (...filetypes: string[]): Step => async () => {
     if (!(await client.preloadParser(filetype))) throw new Error(`Diff parser unavailable: ${filetype}`)
   }))
 }
-const waitForDiffSyntax = (...tokens: string[]): Step => async (screen) => {
+const waitForDiffSyntax = (...tokens: [text: string, color: string][]): Step => async (screen) => {
   const deadline = performance.now() + 15_000
   for (;;) {
     const spans = screen.spans().lines.flatMap((line) => line.spans)
-    if (tokens.every((token) => spans.some((span) =>
-      span.text.includes(token) && hex(span.fg.toInts()) === "9d7cd8"
+    if (tokens.every(([text, color]) => spans.some((span) =>
+      span.text.includes(text) && hex(span.fg.toInts()) === color
     ))) return
-    if (performance.now() > deadline) throw new Error(`Diff syntax did not settle for: ${tokens.join(", ")}`)
+    if (performance.now() > deadline) throw new Error(`Diff syntax did not settle for: ${tokens.map(([text]) => text).join(", ")}`)
     await Bun.sleep(100)
     await screen.renderOnce()
   }
 }
 for (const [width, height] of [[110, 50], [80, 24]]) {
-  test(`diff ${width}x${height}`, () => capture("diff", width, height, [...slash("diff"), waitForDiffSyntax("const")], vcs(diff)), 40_000)
+  test(`diff ${width}x${height}`, () => capture("diff", width, height, [...slash("diff"), waitForDiffSyntax(["const", "9d7cd8"])], vcs(diff)), 40_000)
 }
 const languages = [
   { file: "src/cache.rs", patch: "--- a/src/cache.rs\n+++ b/src/cache.rs\n@@ -1,3 +1,3 @@\n pub fn warm(map: &mut Vec<u32>) -> bool {\n-    map.is_empty()\n+    map.len() > 0 // warm\n }\n", additions: 1, deletions: 1, status: "modified" },
@@ -134,6 +135,10 @@ const languages = [
   { file: "tools/config.json", patch: "--- a/tools/config.json\n+++ b/tools/config.json\n@@ -1,1 +1,1 @@\n-{\"warm\": false}\n+{\"warm\": true, \"count\": 2}\n", additions: 1, deletions: 1, status: "modified" },
   { file: "run.sh", patch: "--- a/run.sh\n+++ b/run.sh\n@@ -1,1 +1,1 @@\n-echo \"cold\"\n+echo \"warm $HOME\"\n", additions: 1, deletions: 1, status: "modified" },
 ]
-test("diff languages", () => capture("diff-languages", 110, 50, [preloadDiffSyntax("rust", "python"), ...slash("diff"), waitForDiffSyntax("pub", "def")], vcs(languages)), 60_000)
+test("diff languages", () => capture("diff-languages", 110, 50, [
+  preloadDiffSyntax("rust", "python", "json"),
+  ...slash("diff"),
+  waitForDiffSyntax(["pub", "9d7cd8"], ["def", "9d7cd8"], ['"count"', "e06c75"]),
+], vcs(languages)), 60_000)
 test("diff empty", () => capture("diff-empty", 110, 50, slash("diff"), vcs([])), 40_000)
 test("diff error", () => capture("diff-error", 110, 50, slash("diff"), vcs([], 500)), 40_000)
