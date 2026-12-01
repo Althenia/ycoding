@@ -2630,7 +2630,7 @@ fn session_rail_frame(
         .min_h_0()
         .p_2()
         .border_l_1()
-        .border_color(rgb(palette.divider))
+        .border_color(rgb(palette.chrome))
         .child(
             div()
                 .id("resize-session-list")
