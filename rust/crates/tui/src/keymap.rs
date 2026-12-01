@@ -423,19 +423,12 @@ impl Keymap {
         self.shown("prompt.prediction.accept", hidden.as_slice())
     }
 
-    pub(crate) fn dialog_prompt_submit(&self, key: &Key) -> bool {
-        self.commands(false, key).contains(&DIALOG_PROMPT_SUBMIT)
+    pub(crate) fn dialog_prompt_submit(&self, key: &Key, prefixed: bool) -> bool {
+        self.commands(prefixed, key).contains(&DIALOG_PROMPT_SUBMIT)
     }
 
     pub(crate) fn dialog_prompt_hint(&self) -> String {
-        let hidden = self
-            .sequences(DIALOG_PROMPT_SUBMIT)
-            .iter()
-            .filter(|sequence| sequence.leader)
-            .cloned()
-            .collect::<Vec<_>>();
-        self.shown(DIALOG_PROMPT_SUBMIT, &hidden)
-            .replace("enter", "Enter")
+        self.display(DIALOG_PROMPT_SUBMIT).replace("enter", "Enter")
     }
 
     pub(crate) fn select(&self, key: &Key) -> Option<SelectAction> {

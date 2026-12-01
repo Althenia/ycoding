@@ -1,6 +1,6 @@
 use crate::{
     dialog::{FOCUSED, FOCUSED_TEXT, PANEL, Panel, Select, SelectOption},
-    keymap::Keymap,
+    keymap::{DIALOG_PROMPT_SUBMIT, Keymap},
     terminal::{Editor, Frame, Ink, Key, Line, cell_width},
     wire,
 };
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     io,
+    time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
@@ -508,6 +509,7 @@ pub(crate) struct Usage {
     range: Range,
     range_error: Option<String>,
     dialog: Option<Dialog>,
+    prompt_leader: Option<Instant>,
     selected: Option<String>,
     report: Report,
     report_token: u64,
@@ -576,6 +578,7 @@ impl Usage {
             range: Range::All,
             range_error: None,
             dialog: None,
+            prompt_leader: None,
             selected: None,
             report: Report::default(),
             report_token: 0,
@@ -970,12 +973,39 @@ impl Usage {
         self.report.preparing = false;
     }
 
+    pub(crate) fn prompt_open(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Filter(..) | Dialog::Custom(_)))
+    }
+
+    pub(crate) fn prompt_key(
+        &mut self,
+        key: Key,
+        keymap: &Keymap,
+        timeout: Duration,
+    ) -> Vec<Request> {
+        if key != Key::Escape && keymap.uses_leader(DIALOG_PROMPT_SUBMIT) && keymap.leader(&key) {
+            self.prompt_leader = Some(Instant::now());
+            return Vec::new();
+        }
+        let prefixed = self
+            .prompt_leader
+            .take()
+            .is_some_and(|started| started.elapsed() <= timeout);
+        if prefixed && key != Key::Escape && !keymap.dialog_prompt_submit(&key, true) {
+            return Vec::new();
+        }
+        if matches!(key, Key::Click { .. }) {
+            return self.key(key, keymap).unwrap_or_default();
+        }
+        self.dialog_key(key, keymap, prefixed)
+    }
+
     pub(crate) fn key(&mut self, key: Key, keymap: &Keymap) -> Option<Vec<Request>> {
         if let Key::Click { col, row } = key {
             return self.click(col, row, keymap);
         }
         if self.dialog.is_some() {
-            return Some(self.dialog_key(key, keymap));
+            return Some(self.dialog_key(key, keymap, false));
         }
         let mut requests = Vec::new();
         match key {
@@ -1066,7 +1096,7 @@ impl Usage {
             }
             _ => return Vec::new(),
         }
-        self.dialog_key(Key::Enter, keymap)
+        self.dialog_key(Key::Enter, keymap, false)
     }
 
     fn select_view(&mut self, view: usize) -> Vec<Request> {
@@ -1192,7 +1222,7 @@ impl Usage {
         }
     }
 
-    fn dialog_key(&mut self, key: Key, keymap: &Keymap) -> Vec<Request> {
+    fn dialog_key(&mut self, key: Key, keymap: &Keymap, prefixed: bool) -> Vec<Request> {
         let Some(dialog) = self.dialog.take() else {
             return Vec::new();
         };
@@ -1266,7 +1296,10 @@ impl Usage {
             },
             Dialog::Filter(field, mut value) => match key {
                 Key::Escape => Vec::new(),
-                key if keymap.dialog_prompt_submit(&key) => {
+                key if keymap
+                    .commands(prefixed, &key)
+                    .contains(&DIALOG_PROMPT_SUBMIT) =>
+                {
                     let Some(view) = self.table_view() else {
                         return Vec::new();
                     };
@@ -1287,16 +1320,21 @@ impl Usage {
             },
             Dialog::Custom(mut value) => match key {
                 Key::Escape => Vec::new(),
-                key if keymap.dialog_prompt_submit(&key) => match Range::parse(&value.text()) {
-                    Some(range) => self.change_range(range),
-                    None => {
-                        match &mut self.incidents {
-                            Some(state) => state.range_error = Some(RANGE_ERROR.into()),
-                            None => self.range_error = Some(RANGE_ERROR.into()),
+                key if keymap
+                    .commands(prefixed, &key)
+                    .contains(&DIALOG_PROMPT_SUBMIT) =>
+                {
+                    match Range::parse(&value.text()) {
+                        Some(range) => self.change_range(range),
+                        None => {
+                            match &mut self.incidents {
+                                Some(state) => state.range_error = Some(RANGE_ERROR.into()),
+                                None => self.range_error = Some(RANGE_ERROR.into()),
+                            }
+                            Vec::new()
                         }
-                        Vec::new()
                     }
-                },
+                }
                 key => {
                     value.edit(key);
                     self.dialog = Some(Dialog::Custom(value));
@@ -5254,6 +5292,54 @@ mod tests {
                 && query["providerID"] == "openai")
         );
         assert!(!frame_contains(&app, "f8 confirm"));
+    }
+
+    #[test]
+    fn usage_filter_and_date_prompts_confirm_with_their_own_leader_override() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(
+            json!({"keybinds":{"dialog.prompt.submit":"<leader>g"}}),
+        ));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+
+        let confirm = |app: &mut App| {
+            assert!(app.usage(Key::Ctrl('x'), size).unwrap().is_empty());
+            app.usage(Key::Char('g'), size).unwrap()
+        };
+        app.usage(Key::Char('p'), size);
+        assert!(
+            crate::view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("⌃x g confirm"))
+        );
+        app.usage(Key::Paste("openai".into()), size);
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(app.usage(Key::Ctrl('x'), size).unwrap().is_empty());
+        assert!(app.usage(Key::Char('r'), size).unwrap().is_empty());
+        assert!(matches!(confirm(&mut app).as_slice(),
+            [Request::Report { query, .. }] if query["providerID"] == "openai"));
+
+        app.usage(Key::Char('f'), size);
+        app.usage(Key::Up, size);
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        app.usage(Key::Paste("2025-01-01..2025-01-03".into()), size);
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(matches!(confirm(&mut app).as_slice(),
+            [Request::Report { query, .. }] if query["providerID"] == "openai"
+                && query["from"].as_i64() == Some(1_735_689_600_000)
+                && query["to"].as_i64() == Some(1_735_862_400_000)));
     }
 
     #[test]

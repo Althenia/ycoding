@@ -2464,6 +2464,15 @@ impl App {
         {
             return Action::None;
         }
+        if let Modal::Usage(usage) = &mut self.modal
+            && usage.prompt_open()
+        {
+            return Action::Usage(usage.prompt_key(
+                key,
+                &self.keymap,
+                self.settings.leader_timeout(),
+            ));
+        }
         if self
             .leader
             .is_some_and(|when| when.elapsed() > self.settings.leader_timeout())
