@@ -1,6 +1,6 @@
 use crate::{
     clipboard,
-    editor_buffer::{Buffer, Token},
+    editor_buffer::{Buffer, Token, word_breaks, wrap_whitespace},
     terminal::{self, Key},
 };
 use std::{collections::VecDeque, ops::Range, sync::Arc};
@@ -227,14 +227,7 @@ impl Editor {
         let col = self
             .selection_column
             .filter(|&(wrap, _)| wrap == width)
-            .map_or_else(
-                || {
-                    let row = rows[current];
-                    terminal::cell_width(&terminal::safe_multiline(&text[row.start..cursor]))
-                        .min(row.cells)
-                },
-                |(_, col)| col,
-            );
+            .map_or_else(|| rows[current].column(&text, cursor), |(_, col)| col);
         let offset = self.snap_visual_target(target.offset(&text, col), down);
         self.extend_selection(cursor, offset);
         self.selection_column = Some((width, col));
@@ -330,15 +323,11 @@ impl Editor {
     ) -> Option<Range<usize>> {
         let selection = self.selected_range()?;
         let text = self.buffer.visible();
-        let (_, caret_row) = visual_position(&text, self.buffer.visible_cursor(), width);
-        let (start_col, start_row) = visual_position(&text, selection.start, width);
-        let (end_col, end_row) = visual_position(&text, selection.end, width);
-        let row = caret_row.saturating_sub(height.saturating_sub(1)) + row;
-        if row < start_row || row > end_row {
-            return None;
-        }
-        let start = if row == start_row { start_col } else { 0 };
-        let end = if row == end_row { end_col } else { width };
+        let rows = visual_rows(&text, width.max(1));
+        let caret_row = visual_row_at(&rows, self.buffer.visible_cursor());
+        let row = rows.get(caret_row.saturating_sub(height.saturating_sub(1)) + row)?;
+        let start = row.column(&text, selection.start);
+        let end = row.column(&text, selection.end);
         (start < end).then_some(start..end)
     }
 
@@ -526,66 +515,25 @@ impl Editor {
 
     pub(crate) fn place_cursor(&mut self, row: usize, col: usize, width: usize, height: usize) {
         self.clear_selection();
-        let width = width.max(1);
-        let absolute = self.view(width, usize::MAX).1.1;
-        let target = absolute.saturating_sub(height.saturating_sub(1)) + row;
         let text = self.buffer.visible();
-        let mut candidates = vec![(0usize, 0usize, 0usize)];
-        let (mut y, mut x) = (0usize, 0usize);
-        for (offset, part) in text.grapheme_indices(true) {
-            let end = offset + part.len();
-            let start = self
+        let rows = visual_rows(&text, width.max(1));
+        let absolute = visual_row_at(&rows, self.buffer.visible_cursor());
+        let target = absolute.saturating_sub(height.saturating_sub(1)) + row;
+        if let Some(row) = rows.get(target) {
+            let at = row.offset(&text, col);
+            let snapped = self
                 .buffer
                 .tokens
                 .iter()
-                .find(|token| token.start <= offset && offset < token.end)
-                .map_or(offset, |token| {
-                    if (offset - token.start) * 2 < token.end - token.start {
+                .find(|token| token.start < at && at < token.end)
+                .map_or(at, |token| {
+                    if (at - token.start) * 2 < token.end - token.start {
                         token.start
                     } else {
                         token.end
                     }
                 });
-            let finish = self
-                .buffer
-                .tokens
-                .iter()
-                .find(|token| token.start < end && end <= token.end)
-                .map_or(end, |token| {
-                    if (end - token.start) * 2 < token.end - token.start {
-                        token.start
-                    } else {
-                        token.end
-                    }
-                });
-            if part == "\n" {
-                candidates.push((y, x.min(width), start));
-                y += 1;
-                x = 0;
-                candidates.push((y, x, finish));
-                continue;
-            }
-            for visible in terminal::safe_multiline(part).graphemes(true) {
-                let cells = terminal::cell_width(visible).min(width);
-                if x + cells > width {
-                    y += 1;
-                    x = 0;
-                }
-                candidates.push((y, x, start));
-                x += cells;
-                candidates.push(if x == width {
-                    (y + 1, 0, finish)
-                } else {
-                    (y, x, finish)
-                });
-            }
-        }
-        if let Some((_, _, at)) = candidates
-            .into_iter()
-            .filter(|(y, _, _)| *y == target)
-            .min_by_key(|(_, x, _)| x.abs_diff(col))
-        {
-            self.buffer.place(at);
+            self.buffer.place(snapped);
         }
     }
 
@@ -604,62 +552,10 @@ impl Editor {
         if self.collapse_selection(end) {
             return;
         }
-        let width = width.max(1);
         let text = self.buffer.visible();
-        let cursor = self.buffer.visible_cursor();
-        let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
-        let finish = text[cursor..]
-            .find('\n')
-            .map_or(text.len(), |at| cursor + at);
-        let before = terminal::wrap(&text[start..cursor], width);
-        let mut row = before.len().saturating_sub(1);
-        if before
-            .last()
-            .is_some_and(|line| terminal::cell_width(line) >= width)
-        {
-            row += 1;
-        }
-        let mut row_start = start;
-        let mut cells = 0;
-        let mut target = None;
-        for (offset, grapheme) in text[start..finish].grapheme_indices(true) {
-            let at = start + offset;
-            let length = terminal::cell_width(&terminal::safe_multiline(grapheme));
-            if length > width {
-                if at > row_start {
-                    if row == 0 {
-                        target = Some((row_start, at));
-                        break;
-                    }
-                    row -= 1;
-                }
-                let next = at + grapheme.len();
-                if row == 0 {
-                    target = Some((at, next));
-                    break;
-                }
-                row -= 1;
-                row_start = next;
-                cells = 0;
-            } else {
-                if cells + length > width {
-                    if row == 0 {
-                        target = Some((row_start, at));
-                        break;
-                    }
-                    row -= 1;
-                    row_start = at;
-                    cells = 0;
-                }
-                cells += length;
-            }
-        }
-        let (first, last) = target.unwrap_or(if row == 0 {
-            (row_start, finish)
-        } else {
-            (finish, finish)
-        });
-        let target = if end { last } else { first };
+        let rows = visual_rows(&text, width.max(1));
+        let row = rows[visual_row_at(&rows, self.buffer.visible_cursor())];
+        let target = if end { row.end } else { row.start };
         let target = self
             .buffer
             .tokens
@@ -820,18 +716,19 @@ impl Editor {
     }
 
     pub fn view(&self, width: usize, height: usize) -> (Vec<String>, (usize, usize)) {
-        let width = width.max(1);
         let display = self.buffer.visible();
         let cursor = self.buffer.visible_cursor();
-        let mut lines = terminal::wrap(&display, width);
-        let (column, row) = visual_position(&display, cursor, width);
-        if row >= lines.len() {
-            lines.push(String::new());
-        }
+        let rows = visual_rows(&display, width.max(1));
+        let row = visual_row_at(&rows, cursor);
+        let column = rows[row].column(&display, cursor);
         let first = row.saturating_sub(height.saturating_sub(1));
         (
-            lines.into_iter().skip(first).take(height).collect(),
-            (column, row.saturating_sub(first)),
+            rows[first..]
+                .iter()
+                .take(height)
+                .map(|row| row.render(&display))
+                .collect(),
+            (column, row - first),
         )
     }
 }
@@ -845,6 +742,20 @@ struct VisualRow {
 }
 
 impl VisualRow {
+    fn column(self, text: &str, cursor: usize) -> usize {
+        let cursor = cursor.clamp(self.start, self.end);
+        terminal::cell_width(&terminal::safe_multiline(&text[self.start..cursor])).min(self.cells)
+    }
+
+    fn render(self, text: &str) -> String {
+        let value = terminal::safe_multiline(&text[self.start..self.end]);
+        if terminal::cell_width(&value) > self.cells {
+            "…".into()
+        } else {
+            value
+        }
+    }
+
     fn offset(self, text: &str, column: usize) -> usize {
         // At a soft wrap the insertion gap belongs to the next row. A cell
         // selection stays on this row instead, including wide graphemes.
@@ -871,62 +782,134 @@ fn visual_rows(text: &str, width: usize) -> Vec<VisualRow> {
     let mut rows = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
-        let end = line_start + line.len();
-        let mut start = line_start;
-        let mut cells = 0;
-        for (offset, grapheme) in line.grapheme_indices(true) {
-            let at = line_start + offset;
-            let length = terminal::cell_width(&terminal::safe_multiline(grapheme));
-            if cells + length > width && start < at {
-                rows.push(VisualRow {
-                    start,
-                    end: at,
-                    cells,
-                    soft_wrap: true,
-                });
-                start = at;
-                cells = 0;
+        let first_row = rows.len();
+        let line_end = line_start + line.len();
+        let mut row = VisualRow {
+            start: line_start,
+            end: line_start,
+            cells: 0,
+            soft_wrap: true,
+        };
+        let mut word_start = 0;
+        let mut has_word = false;
+        for (start, end, _) in
+            word_breaks(line).chain(std::iter::once((line.len(), line.len(), false)))
+        {
+            let whitespace = start < end && wrap_whitespace(&line[start..end]);
+            let word_end = if whitespace { start } else { end };
+            if word_start < word_end {
+                let word = &line[word_start..word_end];
+                let cells = terminal::cell_width(&terminal::safe_multiline(word));
+                let at = line_start + word_start;
+                if row.start < row.end && row.cells + cells > width {
+                    finish_visual_row(&mut rows, &mut row, at);
+                }
+                if cells <= width {
+                    row.cells += cells;
+                    row.end = line_start + word_end;
+                } else {
+                    for (offset, grapheme) in word.grapheme_indices(true) {
+                        let at = at + offset;
+                        let cells = terminal::cell_width(&terminal::safe_multiline(grapheme));
+                        if row.start < row.end && row.cells + cells > width {
+                            finish_visual_row(&mut rows, &mut row, at);
+                        }
+                        row.cells += if cells > width { 1 } else { cells };
+                        row.end = at + grapheme.len();
+                        if cells > width {
+                            let next = row.end;
+                            finish_visual_row(&mut rows, &mut row, next);
+                        }
+                    }
+                }
+                has_word = true;
             }
-            if length > width {
-                let after = at + grapheme.len();
-                rows.push(VisualRow {
-                    start: at,
-                    end: after,
-                    cells: 1,
-                    soft_wrap: after < end,
-                });
-                start = after;
-            } else {
-                cells += length;
+            if whitespace {
+                let cells = terminal::cell_width(&terminal::safe_multiline(&line[start..end]));
+                let next = line_start + end;
+                if row.cells + cells > width {
+                    finish_visual_row(&mut rows, &mut row, line_start + start);
+                }
+                if has_word && row.start == row.end {
+                    row.start = next;
+                    row.end = next;
+                } else {
+                    row.cells += cells.min(width);
+                    row.end = next;
+                }
             }
+            word_start = end;
         }
-        if start < end || line.is_empty() {
-            rows.push(VisualRow {
-                start,
-                end,
-                cells,
-                soft_wrap: false,
-            });
+        if row.start < row.end || first_row == rows.len() {
+            rows.push(row);
         }
-        line_start = end + 1;
+        rows.last_mut().unwrap().soft_wrap = false;
+        line_start = line_end + 1;
     }
     rows
 }
 
-fn visual_position(text: &str, cursor: usize, width: usize) -> (usize, usize) {
-    let before = terminal::wrap(&text[..cursor], width);
-    let row = before.len().saturating_sub(1);
-    let column = before.last().map_or(0, |line| terminal::cell_width(line));
-    if column >= width {
-        (0, row + 1)
-    } else {
-        (column, row)
+fn finish_visual_row(rows: &mut Vec<VisualRow>, row: &mut VisualRow, next: usize) {
+    if row.start < row.end {
+        rows.push(*row);
     }
+    row.start = next;
+    row.end = next;
+    row.cells = 0;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_wrapped_rows_match_bun_and_share_selection_hit_testing() {
+        for (text, width, expected) in [
+            ("abc de  xyz", 5, vec!["abc ", "de  ", "xyz"]),
+            ("abcde   xyz", 5, vec!["abcde", "xyz"]),
+            ("  abcde xyz", 5, vec!["  ", "abcde", "xyz"]),
+            ("ab雪cdxy", 5, vec!["ab雪", "cdxy"]),
+            ("ab　cd", 5, vec!["ab　", "cd"]),
+            ("ab-xyz", 5, vec!["ab-", "xyz"]),
+            (
+                "e\u{301}e\u{301} blue",
+                5,
+                vec!["e\u{301}e\u{301} ", "blue"],
+            ),
+            ("abcde   ", 5, vec!["abcde"]),
+            ("abcde\nZ", 5, vec!["abcde", "Z"]),
+        ] {
+            let mut editor = Editor::tracked();
+            editor.replace(text);
+            assert_eq!(editor.view(width, 8).0, expected, "{text}");
+        }
+
+        let mut editor = Editor::tracked();
+        editor.replace("abcde   xyz");
+        editor.place_cursor(1, 1, 5, 8);
+        assert_eq!(editor.cursor(), 9);
+        editor.select_visual_edge(5, false);
+        assert_eq!(editor.cursor(), 8);
+        assert_eq!(editor.selected_columns(0, 5, 8), None);
+        assert_eq!(editor.selected_columns(1, 5, 8), Some(0..2));
+
+        editor.replace("ab ");
+        editor.attach(vec![clipboard::File {
+            name: "staged.png".into(),
+            mime: "image/png".into(),
+            bytes: vec![1],
+        }]);
+        editor.insert("tail");
+        assert_eq!(editor.view(5, 8).0, ["ab [", "Image", "1] ", "tail"]);
+        editor.place_cursor(1, 0, 5, 8);
+        assert_eq!(editor.cursor(), "ab ".len());
+        editor.select_vertical(5, true);
+        assert_eq!(editor.cursor(), "ab [Image 1]".len());
+        for (row, columns) in [(0, 3..4), (1, 0..5), (2, 0..3)] {
+            assert_eq!(editor.selected_columns(row, 5, 8), Some(columns));
+        }
+        assert_eq!(editor.attachments().len(), 1);
+    }
 
     #[test]
     fn vertical_and_visual_selection_match_bun_rendered_row_targets() {
@@ -935,11 +918,11 @@ mod tests {
         editor.replace(text);
         editor.buffer.place(2);
         for (down, cursor, selected) in [
-            (true, 8, "雪cdxy"),
+            (true, 7, "雪cdx"),
             (true, 11, "雪cdxy\nZ"),
             (true, 14, "雪cdxy\nZ\n123"),
             (false, 11, "雪cdxy\nZ"),
-            (false, 8, "雪cdxy"),
+            (false, 7, "雪cdx"),
         ] {
             editor.select_vertical(5, down);
             assert_eq!(editor.cursor(), cursor);
@@ -949,8 +932,8 @@ mod tests {
         assert_eq!(editor.cursor(), 2);
         assert!(editor.selected_range().is_none());
         editor.select_visual_edge(5, true);
-        assert_eq!(editor.cursor(), 5);
-        assert_eq!(&text[editor.selected_range().unwrap()], "雪c");
+        assert_eq!(editor.cursor(), 2);
+        assert!(editor.selected_range().is_none());
         editor.select_visual_edge(5, false);
         assert_eq!(editor.cursor(), 0);
         assert_eq!(&text[editor.selected_range().unwrap()], "ab雪");
@@ -1093,10 +1076,10 @@ mod tests {
         editor.insert("ab雪cd\ne\u{301}f");
         editor.buffer.place("ab".len());
         editor.move_visual_edge(5, true);
-        assert_eq!(editor.cursor(), "ab雪c".len());
+        assert_eq!(editor.cursor(), "ab雪".len());
         editor.buffer.place("ab雪cd".len());
         editor.move_visual_edge(5, false);
-        assert_eq!(editor.cursor(), "ab雪c".len());
+        assert_eq!(editor.cursor(), "ab雪".len());
         editor.edit_bound(DraftEdit::BufferEnd);
         editor.move_visual_edge(5, false);
         assert_eq!(editor.cursor(), "ab雪cd\n".len());

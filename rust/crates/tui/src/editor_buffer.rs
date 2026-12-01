@@ -53,7 +53,17 @@ fn word_separator(ch: char) -> bool {
     )
 }
 
-fn word_breaks(text: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+pub(crate) fn wrap_whitespace(grapheme: &str) -> bool {
+    grapheme.chars().all(|ch| {
+        matches!(ch, ' ' | '\t')
+            || matches!(
+                ch as u32,
+                0x00a0 | 0x1680 | 0x2000..=0x200b | 0x202f | 0x205f | 0x3000
+            )
+    })
+}
+
+pub(crate) fn word_breaks(text: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
     let mut clusters = text.grapheme_indices(true).peekable();
     std::iter::from_fn(move || {
         loop {
