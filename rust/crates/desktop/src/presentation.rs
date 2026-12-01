@@ -219,6 +219,7 @@ pub struct ShellPalette {
     pub raised: u32,
     pub ink: u32,
     pub divider: u32,
+    pub field_edge: u32,
     pub subtle: u32,
     pub secondary_ink: u32,
     pub hover: u32,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    companion::{Companion, Owner, Query, Request, Section, Snapshot, Tab},
+    companion::{Companion, ContextLevel, Owner, Query, Request, Section, Snapshot, Tab},
     ui::DisplayValue,
 };
 
@@ -343,24 +343,62 @@ impl Desktop {
         .track_focus(&self.companion.toggle)
     }
 
-    pub(super) fn context_control(&self) -> gpui::Stateful<Div> {
+    pub(super) fn context_control(
+        &self,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
         let report = view::visible(&self.state.chat.context, self.state.connection.revision())
             .and_then(Option::as_ref)
-            .filter(|report| report.stale.is_none());
-        let label = report.map_or_else(
-            || "Context".into(),
-            |report| {
-                format!(
-                    "Context: {}",
-                    crate::companion::context_label(report.used, report.limit)
-                )
-            },
-        );
-        self.companion_button(
-            "companion-context",
-            label,
+            .filter(|report| report.stale.is_none())
+            .and_then(|report| {
+                let (fraction, percentage, level) =
+                    crate::companion::context_meter(report.used, report.limit)?;
+                Some((
+                    crate::companion::compact(report.used),
+                    fraction,
+                    percentage,
+                    level,
+                ))
+            });
+        let label = column().text_xs().font_family("JetBrains Mono");
+        let (label, description, fill) = if let Some((amount, fraction, percentage, level)) = report
+        {
+            let color = match level {
+                ContextLevel::Normal => palette.green_graphic,
+                ContextLevel::Warning => palette.amber_graphic,
+                ContextLevel::Danger => palette.coral_graphic,
+            };
+            let description =
+                format!("Toggle Session context, {amount} tokens, {percentage}% used");
+            let label = label
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(amount))
+                .child(
+                    div()
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(format!("{percentage}%")),
+                );
+            (label, description, Some((fraction, color)))
+        } else {
+            (
+                label.child("Unknown"),
+                "Toggle Session context, usage unknown".into(),
+                None,
+            )
+        };
+        let sender = self.sender.clone();
+        gpui_view::action_button_with_body(
+            "companion-context".into(),
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(context_meter_ring(palette.field_edge, fill))
+                .child(label.scene_probe("companion-context-values")),
+            description,
             Some(self.companion.state.open && self.visible_companion_tab() == Tab::Context),
-            Action::Context,
+            Rc::new(move || {
+                let _ = sender.send(super::Action::Companion(Action::Context));
+            }),
         )
         .track_focus(&self.companion.context)
     }
@@ -968,6 +1006,55 @@ impl Desktop {
         } else {
             body
         }
+    }
+}
+
+fn context_meter_ring(track: u32, fill: Option<(f64, u32)>) -> Div {
+    div()
+        .size(px(24.))
+        .flex_none()
+        .scene_probe("companion-context-ring")
+        .child(
+            gpui::canvas(
+                |bounds, _, _| gpui::point(bounds.origin.x + px(12.), bounds.origin.y + px(12.)),
+                move |_, center, window, _| {
+                    paint_context_meter_arc(center, 1., track, window);
+                    if let Some((fraction, color)) = fill
+                        && fraction > 0.
+                    {
+                        paint_context_meter_arc(center, fraction, color, window);
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+fn paint_context_meter_arc(
+    center: gpui::Point<gpui::Pixels>,
+    fraction: f64,
+    color: u32,
+    window: &mut Window,
+) {
+    let radius = px(9.);
+    let radii = gpui::point(radius, radius);
+    let top = gpui::point(center.x, center.y - radius);
+    let mut path = gpui::PathBuilder::stroke(px(2.));
+    path.move_to(top);
+    if fraction == 1. {
+        let bottom = gpui::point(center.x, center.y + radius);
+        path.arc_to(radii, px(0.), false, true, bottom);
+        path.arc_to(radii, px(0.), false, true, top);
+    } else {
+        let angle = fraction * std::f64::consts::TAU;
+        let end = gpui::point(
+            center.x + px(9. * angle.sin() as f32),
+            center.y - px(9. * angle.cos() as f32),
+        );
+        path.arc_to(radii, px(0.), fraction > 0.5, true, end);
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, rgb(color));
     }
 }
 

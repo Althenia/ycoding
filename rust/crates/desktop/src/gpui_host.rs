@@ -2728,7 +2728,7 @@ impl Desktop {
                 |header| {
                     header
                         .child(
-                            self.context_control()
+                            self.context_control(palette)
                                 .max_w(px(100.))
                                 .flex_none()
                                 .truncate(),

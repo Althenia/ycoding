@@ -232,6 +232,31 @@ pub fn context_label(used: u64, limit: u64) -> String {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContextLevel {
+    Normal,
+    Warning,
+    Danger,
+}
+
+/// The reported percentage can exceed 100, while the painted ring stays full.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn context_meter(used: u64, limit: u64) -> Option<(f64, u64, ContextLevel)> {
+    if limit == 0 {
+        return None;
+    }
+    let fraction = used as f64 / limit as f64;
+    let level = if fraction >= 0.9 {
+        ContextLevel::Danger
+    } else if fraction >= 0.7 {
+        ContextLevel::Warning
+    } else {
+        ContextLevel::Normal
+    };
+    Some((fraction.min(1.), (fraction * 100.).round() as u64, level))
+}
+
 pub(crate) fn compact(value: u64) -> String {
     let (scaled, suffix) = match value {
         0..1_000 => return value.to_string(),
@@ -357,5 +382,17 @@ mod tests {
         assert_eq!(context_label(950, 1_000), "950 · 95%");
         assert_eq!(context_label(12_345, 200_000), "12.3K · 6%");
         assert_eq!(context_label(2_000_000, 4_000_000), "2M · 50%");
+    }
+
+    #[test]
+    fn context_meter_uses_raw_thresholds_and_clamps_only_the_drawing() {
+        use ContextLevel::*;
+        assert_eq!(context_meter(10, 0), None);
+        assert_eq!(context_meter(0, 100), Some((0., 0, Normal)));
+        assert_eq!(context_meter(699, 1000), Some((0.699, 70, Normal)));
+        assert_eq!(context_meter(70, 100), Some((0.7, 70, Warning)));
+        assert_eq!(context_meter(899, 1000), Some((0.899, 90, Warning)));
+        assert_eq!(context_meter(90, 100), Some((0.9, 90, Danger)));
+        assert_eq!(context_meter(125, 100), Some((1., 125, Danger)));
     }
 }

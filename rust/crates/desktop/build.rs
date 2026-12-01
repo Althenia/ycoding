@@ -45,6 +45,7 @@ fn main() {
             ("raised", "plane-raised"),
             ("ink", "ink"),
             ("divider", "line-divider"),
+            ("field_edge", "line-field"),
             ("subtle", "line-subtle"),
             ("secondary_ink", "ink-secondary"),
             ("hover", "plane-hover"),
