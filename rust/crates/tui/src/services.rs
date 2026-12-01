@@ -326,6 +326,46 @@ pub(crate) enum BrowserStatus {
 }
 
 impl BrowserStatus {
+    fn has_mode_conflict(&self) -> bool {
+        let Self::Reported {
+            state: isolated_browser::State::Unavailable,
+            reason: Some(reason),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let reason = reason.to_ascii_lowercase();
+        ["conflict", "selected-tab", "selected extension"]
+            .into_iter()
+            .any(|marker| reason.contains(marker))
+    }
+
+    fn guidance(&self) -> Option<(&'static str, crossterm::style::Color)> {
+        match self {
+            Self::Reported {
+                state: isolated_browser::State::Paused,
+                ..
+            } => Some((
+                "Pause blocks new actions. In-flight work and page scripts may continue. Stop to end the browser.",
+                WARNING,
+            )),
+            Self::Reported {
+                state: isolated_browser::State::Ready,
+                control: None,
+                ..
+            } => Some((
+                "Current tab is stale or unreported. Stop and start fresh before browser actions.",
+                WARNING,
+            )),
+            _ if self.has_mode_conflict() => Some((
+                "Selected extension mode conflicts with isolated mode. Stop before switching modes in this Session.",
+                ERROR,
+            )),
+            _ => None,
+        }
+    }
+
     fn read(session: &str, result: Result<isolated_browser::Status, String>) -> Self {
         let status = match result {
             Ok(status) => status,
@@ -373,23 +413,13 @@ impl IsolatedBrowser {
         if !self.origin.current(app) {
             return false;
         }
-        match &self.status {
+        matches!(
+            self.status,
             BrowserStatus::Reported {
-                state: isolated_browser::State::Stopped,
+                state: isolated_browser::State::Stopped | isolated_browser::State::Unavailable,
                 ..
-            } => true,
-            BrowserStatus::Reported {
-                state: isolated_browser::State::Unavailable,
-                reason,
-                ..
-            } => !reason.as_ref().is_some_and(|reason| {
-                let reason = reason.to_ascii_lowercase();
-                ["conflict", "selected-tab", "selected extension"]
-                    .into_iter()
-                    .any(|marker| reason.contains(marker))
-            }),
-            _ => false,
-        }
+            }
+        ) && !self.status.has_mode_conflict()
     }
 
     fn can_stop(&self, app: &App) -> bool {
@@ -486,6 +516,22 @@ impl IsolatedBrowser {
             .into_iter()
             .flat_map(wrap)
             .map(|text| line(text, ERROR, false));
+        let guidance = self
+            .status
+            .guidance()
+            .filter(|_| self.origin.current(app))
+            .into_iter()
+            .flat_map(|(message, role)| {
+                wrap(message)
+                    .into_iter()
+                    .map(move |text| line(text, role, false))
+            });
+        let boundaries = [
+            ("Temporary disposable Chrome profile. Do not sign in to personal accounts. Closing this dialog does not stop it.", WARNING),
+            ("Isolated mode only. It never uses or changes selected-extension pairing. Stop before switching browser modes in this Session.", SUBDUED),
+        ].into_iter().flat_map(|(message, role)| {
+            wrap(message).into_iter().map(move |text| line(text, role, false))
+        });
         let mut shortcuts = Vec::new();
         if self.can_start(app) {
             shortcuts.push("s start");
@@ -504,14 +550,27 @@ impl IsolatedBrowser {
             shortcuts.push("r refresh");
         }
         shortcuts.push("esc close");
-        let footer: Vec<_> = wrap(&shortcuts.join(" · "))
-            .into_iter()
-            .map(|text| line(text, SUBDUED, false))
-            .collect();
+        let mut footer = Vec::new();
+        let mut hints = String::new();
+        for shortcut in shortcuts {
+            if !hints.is_empty()
+                && terminal::cell_width(&hints) + 3 + terminal::cell_width(shortcut)
+                    > width.saturating_sub(4)
+            {
+                footer.push(line(std::mem::take(&mut hints), SUBDUED, false));
+            }
+            if !hints.is_empty() {
+                hints.push_str(" · ");
+            }
+            hints.push_str(shortcut);
+        }
+        footer.push(line(hints, SUBDUED, false));
         lines.extend(
             notices
                 .chain(reason)
+                .chain(guidance)
                 .chain(target)
+                .chain(boundaries)
                 .take(height.saturating_sub(2 + footer.len())),
         );
         lines.extend(footer);
@@ -3061,6 +3120,49 @@ mod tests {
         ));
         settle(&mut app, browser_read_result(origin.clone(), stopped));
         assert!(render(&app, size).contains("Stopped"));
+    }
+
+    #[test]
+    fn isolated_browser_guidance_explains_state_and_keeps_narrow_controls_visible() {
+        let mut app = app();
+        let size = (42, 22);
+        let first = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+        let cases = [
+            (
+                json!({"mode": "isolated", "state": "ready"}),
+                "stale or unreported",
+                "p pause",
+            ),
+            (
+                json!({"mode": "isolated", "state": "paused"}),
+                "page scripts may continue",
+                "p pause",
+            ),
+            (
+                json!({"mode": "isolated", "state": "unavailable", "reason": "selected-tab conflict"}),
+                "Stop before switching",
+                "s start",
+            ),
+        ];
+        let mut origin = first;
+        for (data, guidance, disabled) in cases {
+            let is_paused = data["state"] == "paused";
+            settle(&mut app, browser_read_result(origin, json!({"data": data})));
+            let screen = render(&app, size)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(screen.contains(guidance), "{screen}");
+            assert!(screen.contains("Temporary disposable Chrome"));
+            assert!(screen.contains("Closing this dialog does not stop it"));
+            assert!(screen.contains("selected-extension pairing"));
+            assert!(screen.contains("x stop"));
+            assert!(screen.contains("r refresh"));
+            assert!(screen.contains("esc close"));
+            assert!(!screen.contains(disabled));
+            assert_eq!(screen.contains("p resume"), is_paused);
+            origin = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        }
     }
 
     fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {
