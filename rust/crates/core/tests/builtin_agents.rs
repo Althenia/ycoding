@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "bfa22d4fae328a5440cbb79b497272278eaec5fd5303d85c769fb1d643fc78f7",
+            "e18a8ea25dc3c9212df77d13a8d7e2222b49d8b4a21afcc635a9db6f60ec3a06",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "70448e418b7004f6f0bd644d82bc4d3bf05828c3ba6e074850d860aa3f4f751f",
+            "dc06c3082c9451298d61b6c8b5f19e03ea96cb69cefec14c8c1e267c45b85e8c",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "c1daa9e8cdc90535f21272b8792c1dbfe7cc4cfedd6ab1ac1281d5f788a51452",
+            "361a43ded8dca726a2c79c201fdc8d3b2d87b6581681fdaef0916adeb6791648",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "4a8510dfdaae60f3aa40d6b9f26476a0bba5a2ecdc01bd387f5d25d8c8c74fc6",
+            "b004adfc805f8c5a3eb77f5ef969208ba676976ec02e17425702d79d3d232b41",
         ),
         (
             "occam",
@@ -844,7 +844,7 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
         for clause in [
             "use bounded low-frequency observation needed to supervise active work and detect stalls early",
             "Handle every instruction at once. When several arrive together, or a new one arrives while work is running, read them as a set: fragments that continue one thought form one instruction, and each separate outcome is its own. Start every independent one in the same turn alongside the running work; none waits behind another or behind running work, and none is dropped. Account for each one in the reply.",
-            "Read each request for the goal behind it, never as a literal list: what it names are examples of that goal, not its limit, and the requested scope is the scope of that goal. Bring expert knowledge of the domain and imagination to it: work out what a complete result needs, including the entities, workflows, variants and failure cases the request left unnamed, confirm that against the source of truth, such as the product, contract, data or code that defines the goal, then cover it and report the scope you covered. A correction means the goal was misread: re-derive the whole scope from it instead of patching the one item named.",
+            "Read each request for the goal behind it, never as a literal list: what it names are examples of that goal, not its limit, and the requested scope is the scope of that goal. Bring expert knowledge of the domain and imagination to it: work out what a complete result needs, including the entities, workflows, variants and failure cases the request left unnamed, confirm that against the source of truth, such as the product, contract, data or code that defines the goal, then cover it and report the scope you covered. State what done means across that whole scope, measure progress against it and never against the slice you worked on, and keep working until the measure shows the goal is met. A correction means the goal was misread: re-derive the whole scope from it instead of patching the one item named.",
         ] {
             assert_eq!(system.matches(clause).count(), 1, "{id}: {clause}");
         }
