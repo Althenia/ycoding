@@ -2882,7 +2882,7 @@ impl Desktop {
             let full = self.companion_full_changes();
             companion::layout(
                 content,
-                self.companion_panel(palette.chrome, edge),
+                self.companion_panel(palette),
                 self.companion.docked,
                 full,
             )

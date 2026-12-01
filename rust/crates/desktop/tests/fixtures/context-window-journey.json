@@ -1,0 +1,16 @@
+{
+  "transcript": [
+    {
+      "type": "assistant",
+      "model": {"id": "synthetic", "providerID": "synthetic"},
+      "tokens": {"input": 4000, "output": 600, "reasoning": 200, "cache": {"read": 8000, "write": 0}},
+      "diagnostics": {
+        "contextLimit": 200000,
+        "contextBreakdown": {"system": 1000, "tools": 1000, "user": 2000, "assistant": 600, "reasoning": 200, "toolCalls": 0, "other": 0}
+      }
+    }
+  ],
+  "reported": 12800,
+  "estimated": 4800,
+  "limit": 200000
+}

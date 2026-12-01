@@ -55,6 +55,9 @@ fn main() {
             ("green_graphic", "green-graphic"),
             ("amber_graphic", "amber-graphic"),
             ("coral_graphic", "coral-graphic"),
+            ("sky_graphic", "sky-graphic"),
+            ("teal_graphic", "teal-graphic"),
+            ("violet_graphic", "violet-graphic"),
         ] {
             let prefix = format!("{indentation}{role}: \"#");
             let hex = colors

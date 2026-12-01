@@ -60,6 +60,7 @@ enum Scene {
     Settings,
     NewChat,
     ContextMeter,
+    ContextBreakdown,
 }
 
 impl Scene {
@@ -69,6 +70,7 @@ impl Scene {
             "settings" => Ok(Self::Settings),
             "new-chat" => Ok(Self::NewChat),
             "context-meter" => Ok(Self::ContextMeter),
+            "context-breakdown" => Ok(Self::ContextBreakdown),
             _ => Err("unknown visual scene".into()),
         }
     }
@@ -106,11 +108,26 @@ impl Scene {
                 next: None,
             },
         });
-        if !matches!(self, Self::Streaming | Self::ContextMeter) {
+        if !matches!(
+            self,
+            Self::Streaming | Self::ContextMeter | Self::ContextBreakdown
+        ) {
             return state;
         }
         state.chat.selected_session = Some(session.id.clone());
         state.chat.session = Some(session);
+        if self == Self::ContextBreakdown {
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../tests/fixtures/context-window-journey.json"
+            ))
+            .expect("Context window journey");
+            state.chat.context = Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: model::context_report(fixture["transcript"].as_array().expect("transcript"))
+                    .expect("valid Context report"),
+            });
+            return state;
+        }
         if self == Self::ContextMeter {
             state.chat.context = Read::Ready(ui::AtRevision {
                 revision: 1,
@@ -341,6 +358,32 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
+            if scene == Scene::ContextBreakdown {
+                use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+                let pressed = window.update(cx, |_, window, cx| {
+                    let meter = GEOMETRY.with(|geometry| {
+                        geometry.borrow().as_ref()
+                            .and_then(|items| items.get("companion-context").copied())
+                    });
+                    let Some([left, top, width, height]) = meter else {
+                        return false;
+                    };
+                    let position = gpui::point(px(left + width / 2.), px(top + height / 2.));
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left, position, click_count: 1, ..Default::default()
+                    }), cx);
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left, position, click_count: 1, ..Default::default()
+                    }), cx);
+                    true
+                });
+                if !matches!(pressed, Ok(true)) {
+                    *result.borrow_mut() = Err("Could not click the live Context meter".into());
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+            }
             let capture = window.update(cx, |root, window, cx| {
                 let desktop = root.0.as_ref()?;
                 let docked = (scene == Scene::Streaming).then_some(desktop.companion.docked);
@@ -364,16 +407,14 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
                     |(viewport, scale, docked, display, image)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
-                        if scene == Scene::ContextMeter {
+                        if matches!(scene, Scene::ContextMeter | Scene::ContextBreakdown) {
                             let viewport = (f32::from(viewport.width), f32::from(viewport.height));
                             if viewport != (f32::from(width), f32::from(height)) {
                                 return Err(format!(
                                     "Context meter requires a realized {width}×{height} viewport. Measured {viewport:?}"
                                 ));
                             }
-                            let ring = validate_context_meter_geometry(
-                                geometry.as_ref().ok_or("Missing Context meter geometry")?,
-                            )?;
+                            let geometry = geometry.as_ref().ok_or("Missing Context geometry")?;
                             let palette = presentation::shell_palette("dark", true);
                             let pixel_matches = |x: f32, y: f32, expected: u32| {
                                 let x = (x * scale).floor() as u32;
@@ -386,11 +427,28 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                                     actual.abs_diff((expected >> shift) as u8) <= 24
                                 })
                             };
-                            // A clockwise 42% sweep covers three o'clock and leaves nine o'clock on the track.
-                            if !pixel_matches(ring[0] + 21., ring[1] + 12., palette.green_graphic)
-                                || !pixel_matches(ring[0] + 3., ring[1] + 12., palette.field_edge)
-                            {
-                                return Err("Context meter raster did not show the expected sweep and track".into());
+                            if scene == Scene::ContextMeter {
+                                let ring = validate_context_meter_geometry(geometry)?;
+                                // A clockwise 42% sweep covers three o'clock and leaves nine o'clock on the track.
+                                if !pixel_matches(ring[0] + 21., ring[1] + 12., palette.green_graphic)
+                                    || !pixel_matches(ring[0] + 3., ring[1] + 12., palette.field_edge)
+                                {
+                                    return Err("Context meter raster did not show the expected sweep and track".into());
+                                }
+                            } else {
+                                let [left, top, width, height] = *geometry
+                                    .get("companion-context-category-chart")
+                                    .ok_or("Opening Context did not render the category chart")?;
+                                let [_, legend_top, legend_width, _] = *geometry
+                                    .get("companion-context-category-legend")
+                                    .ok_or("Context category legend was missing")?;
+                                if (width, height) != (104., 104.) || legend_top < top + height
+                                    || legend_width <= 0.
+                                    || !pixel_matches(left + 92., top + 52., palette.teal_graphic)
+                                    || !pixel_matches(left + 12., top + 52., palette.green_graphic)
+                                {
+                                    return Err("Context chart geometry or Tools and User segments did not match the fixture".into());
+                                }
                             }
                         }
                         let manifest = serde_json::json!({

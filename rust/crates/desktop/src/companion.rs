@@ -93,6 +93,21 @@ pub struct ContextReport {
     pub stale: Option<&'static str>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl ContextReport {
+    pub(crate) fn estimated_tokens(&self) -> Option<u128> {
+        if self.stale.is_some() {
+            return None;
+        }
+        let total = self
+            .breakdown
+            .iter()
+            .map(|(_, count)| u128::from(*count))
+            .sum();
+        (total != 0).then_some(total)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Changes {
     pub turns: Vec<Turn>,
@@ -394,5 +409,41 @@ mod tests {
         assert_eq!(context_meter(899, 1000), Some((0.899, 90, Warning)));
         assert_eq!(context_meter(90, 100), Some((0.9, 90, Danger)));
         assert_eq!(context_meter(125, 100), Some((1., 125, Danger)));
+    }
+
+    #[test]
+    fn context_window_journey_keeps_reported_and_estimated_counts_separate() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-window-journey.json"
+        ))
+        .unwrap();
+        let mut transcript = fixture["transcript"].as_array().unwrap().clone();
+        let report = context_report(&transcript).unwrap().unwrap();
+        assert_eq!(Some(report.used), fixture["reported"].as_u64());
+        assert_eq!(Some(report.limit), fixture["limit"].as_u64());
+        assert_eq!(
+            report.estimated_tokens(),
+            fixture["estimated"].as_u64().map(u128::from)
+        );
+        assert_eq!(
+            report.breakdown,
+            [
+                ("System", 1000),
+                ("Tools", 1000),
+                ("User", 2000),
+                ("Assistant", 600),
+                ("Reasoning", 200),
+                ("Tool calls", 0),
+                ("Other", 0),
+            ]
+        );
+        let (fraction, percentage, _) = context_meter(report.used, report.limit).unwrap();
+        assert_eq!((fraction, percentage), (0.064, 6));
+        transcript.push(serde_json::json!({"type": "compaction"}));
+        let stale = context_report(&transcript).unwrap().unwrap();
+        assert_eq!(stale.estimated_tokens(), None);
+        let mut empty = report;
+        empty.breakdown.iter_mut().for_each(|(_, count)| *count = 0);
+        assert_eq!(empty.estimated_tokens(), None);
     }
 }

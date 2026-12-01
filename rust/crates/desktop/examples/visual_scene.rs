@@ -2,7 +2,7 @@
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
-        "usage: visual_scene <streaming|settings|new-chat|context-meter> <output-directory> [WIDTHxHEIGHT] or --editor-focus [WIDTHxHEIGHT]",
+        "usage: visual_scene <streaming|settings|new-chat|context-meter|context-breakdown> <output-directory> [WIDTHxHEIGHT] or --editor-focus [WIDTHxHEIGHT]",
     )?;
     if scene == "--editor-focus" {
         let viewport = args

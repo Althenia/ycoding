@@ -403,7 +403,10 @@ impl Desktop {
         .track_focus(&self.companion.context)
     }
 
-    pub(super) fn companion_panel(&self, background: u32, edge: u32) -> gpui::Stateful<Div> {
+    pub(super) fn companion_panel(
+        &self,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
         let tab = self.visible_companion_tab();
         let data = self.companion_data();
         let content = if self.state.chat.session.is_none() && self.opening_session.is_none() {
@@ -417,7 +420,7 @@ impl Desktop {
             match tab {
                 Tab::Activity | Tab::Running => self.companion_activity(data, tab),
                 Tab::Changes => self.companion_changes(data),
-                Tab::Context => self.companion_context(data),
+                Tab::Context => self.companion_context(data, palette),
             }
         };
         let sender = self.sender.clone();
@@ -425,8 +428,8 @@ impl Desktop {
             &self.companion.focus,
             tab,
             self.companion_running(),
-            background,
-            edge,
+            palette.chrome,
+            palette.divider,
             content,
             Rc::new(move |action| {
                 let _ = sender.send(super::Action::Companion(action));
@@ -896,7 +899,11 @@ impl Desktop {
         })
     }
 
-    fn companion_context(&self, data: Option<&Snapshot>) -> Div {
+    fn companion_context(
+        &self,
+        data: Option<&Snapshot>,
+        palette: presentation::ShellPalette,
+    ) -> Div {
         let mut body = column()
             .gap_2()
             .child(title("Context"))
@@ -910,12 +917,9 @@ impl Desktop {
             Read::Ready(report) if Some(report.revision) == self.state.connection.revision() => {
                 match &report.value {
                     Some(report) if report.stale.is_none() => {
-                        let total = report
-                            .breakdown
-                            .iter()
-                            .fold(0u64, |total, (_, count)| total.saturating_add(*count));
-                        let mut report_view = column()
+                        let active = column()
                             .gap_1()
+                            .child(title("Active window"))
                             .child(format!(
                                 "{} of {} tokens · {} remaining",
                                 report.used,
@@ -923,20 +927,12 @@ impl Desktop {
                                 report.limit.saturating_sub(report.used)
                             ))
                             .child(format!(
-                                "Latest response · {} · {} retained messages",
+                                "Latest response · {}/{} · {} retained messages",
+                                view::safe_text(&report.provider),
                                 view::safe_text(&report.model),
                                 report.retained_messages
                             ));
-                        if total != 0 {
-                            report_view = report_view.child(title("Estimated input tokens"));
-                            for (label, count) in &report.breakdown {
-                                report_view = report_view.child(format!(
-                                    "{label}: {count} · {:.0}%",
-                                    *count as f64 * 100. / total as f64
-                                ));
-                            }
-                        }
-                        body.child(report_view)
+                        body.child(estimated_context_section(report, active, palette))
                     }
                     Some(report) => body.child(status(report.stale.unwrap_or_default(), false)),
                     None => body.child("No response has reported context usage."),
@@ -1018,11 +1014,11 @@ fn context_meter_ring(track: u32, fill: Option<(f64, u32)>) -> Div {
             gpui::canvas(
                 |bounds, _, _| gpui::point(bounds.origin.x + px(12.), bounds.origin.y + px(12.)),
                 move |_, center, window, _| {
-                    paint_context_meter_arc(center, 1., track, window);
+                    paint_context_ring_arc(center, 9., 2., 0., 1., track, window);
                     if let Some((fraction, color)) = fill
                         && fraction > 0.
                     {
-                        paint_context_meter_arc(center, fraction, color, window);
+                        paint_context_ring_arc(center, 9., 2., 0., fraction, color, window);
                     }
                 },
             )
@@ -1030,28 +1026,123 @@ fn context_meter_ring(track: u32, fill: Option<(f64, u32)>) -> Div {
         )
 }
 
-fn paint_context_meter_arc(
+fn estimated_context_section(
+    report: &crate::companion::ContextReport,
+    active: Div,
+    palette: presentation::ShellPalette,
+) -> Div {
+    let Some(total) = report.estimated_tokens() else {
+        return active.child("Per-category token breakdown is not reported for this turn.");
+    };
+    let mut offset = 0.;
+    let mut arcs = Vec::with_capacity(report.breakdown.len());
+    let mut legend = column()
+        .scene_probe("companion-context-category-legend")
+        .child(title("Estimated input tokens"))
+        .child(
+            "Estimated categories are separate from reported window usage and cumulative spend.",
+        );
+    for (label, count) in &report.breakdown {
+        let share = *count as f64 / total as f64;
+        let color = context_category_color(label, palette);
+        if *count > 0 {
+            arcs.push((offset, share, color));
+            offset += share;
+        }
+        legend = legend.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(8.)).flex_none().rounded_sm().bg(rgb(color)))
+                .child(format!("{label}: {count} · {:.1}%", share * 100.)),
+        );
+    }
+    column()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(context_category_ring(total, palette.subtle, arcs))
+                .child(active),
+        )
+        .child(legend)
+}
+
+fn context_category_color(label: &str, palette: presentation::ShellPalette) -> u32 {
+    match label {
+        "System" => palette.sky_graphic,
+        "Tools" => palette.teal_graphic,
+        "User" => palette.green_graphic,
+        "Assistant" => palette.amber_graphic,
+        "Reasoning" => palette.violet_graphic,
+        "Tool calls" => palette.coral_graphic,
+        _ => palette.secondary_ink,
+    }
+}
+
+fn context_category_ring(total: u128, track: u32, arcs: Vec<(f64, f64, u32)>) -> impl IntoElement {
+    let total = u64::try_from(total).map_or_else(|_| total.to_string(), crate::companion::compact);
+    div()
+        .id("companion-context-category-chart")
+        .role(Role::Image)
+        .aria_label(format!(
+            "Estimated input token categories, {total} estimated tokens"
+        ))
+        .relative()
+        .size(px(104.))
+        .flex_none()
+        .scene_probe("companion-context-category-chart")
+        .child(
+            gpui::canvas(
+                |bounds, _, _| gpui::point(bounds.origin.x + px(52.), bounds.origin.y + px(52.)),
+                move |_, center, window, _| {
+                    paint_context_ring_arc(center, 40., 8., 0., 1., track, window);
+                    for &(offset, share, color) in &arcs {
+                        paint_context_ring_arc(center, 40., 8., offset, share, color, window);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .child(
+            column()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .gap_0()
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(total))
+                .child(div().text_xs().child("estimated")),
+        )
+}
+
+fn paint_context_ring_arc(
     center: gpui::Point<gpui::Pixels>,
-    fraction: f64,
+    radius: f32,
+    stroke: f32,
+    start: f64,
+    share: f64,
     color: u32,
     window: &mut Window,
 ) {
-    let radius = px(9.);
-    let radii = gpui::point(radius, radius);
-    let top = gpui::point(center.x, center.y - radius);
-    let mut path = gpui::PathBuilder::stroke(px(2.));
-    path.move_to(top);
-    if fraction == 1. {
-        let bottom = gpui::point(center.x, center.y + radius);
-        path.arc_to(radii, px(0.), false, true, bottom);
-        path.arc_to(radii, px(0.), false, true, top);
+    let radii = gpui::point(px(radius), px(radius));
+    let position = |turn: f64| {
+        let angle = turn * std::f64::consts::TAU;
+        gpui::point(
+            center.x + px(radius * angle.sin() as f32),
+            center.y - px(radius * angle.cos() as f32),
+        )
+    };
+    let mut path = gpui::PathBuilder::stroke(px(stroke));
+    let start_point = position(start);
+    path.move_to(start_point);
+    if share == 1. {
+        path.arc_to(radii, px(0.), false, true, position(start + 0.5));
+        path.arc_to(radii, px(0.), false, true, start_point);
     } else {
-        let angle = fraction * std::f64::consts::TAU;
-        let end = gpui::point(
-            center.x + px(9. * angle.sin() as f32),
-            center.y - px(9. * angle.cos() as f32),
-        );
-        path.arc_to(radii, px(0.), fraction > 0.5, true, end);
+        path.arc_to(radii, px(0.), share > 0.5, true, position(start + share));
     }
     if let Ok(path) = path.build() {
         window.paint_path(path, rgb(color));
