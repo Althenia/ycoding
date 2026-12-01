@@ -37,7 +37,7 @@ pub(super) fn initialize(
     {
         return Err(Refusal::ConfinementUnavailable);
     }
-    launch(artifact, declaration.init).map_err(|_| Refusal::ConfinementUnavailable)
+    invoke(artifact, declaration.init, None).map(|_| ())
 }
 
 pub(super) fn initialize_file(
@@ -45,6 +45,10 @@ pub(super) fn initialize_file(
     approvals: &Approvals,
     path: &Path,
 ) -> Result<(), Refusal> {
+    initialize(declaration, approvals, &read_artifact(path)?)
+}
+
+pub(super) fn read_artifact(path: &Path) -> Result<Vec<u8>, Refusal> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -57,10 +61,23 @@ pub(super) fn initialize_file(
     file.take(MAX_ARTIFACT_BYTES as u64 + 1)
         .read_to_end(&mut artifact)
         .map_err(|_| Refusal::InvalidArtifact)?;
-    initialize(declaration, approvals, &artifact)
+    Ok(artifact)
 }
 
-fn launch(artifact: &[u8], export: &str) -> io::Result<()> {
+pub(super) fn invoke(
+    artifact: &[u8],
+    export: &str,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, Refusal> {
+    if artifact.len() > MAX_ARTIFACT_BYTES {
+        return Err(Refusal::InvalidArtifact);
+    }
+    launch(artifact, export, input).map_err(|_| Refusal::ConfinementUnavailable)
+}
+
+const MAX_MESSAGE: usize = 64 * 1024;
+
+fn launch(artifact: &[u8], export: &str, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
     let metadata = fs::metadata(Path::new(BUBBLEWRAP))?;
     if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o6022 != 0 {
         return Err(io::Error::other("untrusted bubblewrap installation"));
@@ -71,11 +88,23 @@ fn launch(artifact: &[u8], export: &str) -> io::Result<()> {
     let filter = syscall_filter()?;
     let filter_fd = filter.as_raw_fd();
     let binary_fd = binary.as_raw_fd();
+    let (stdin, stdout, mut response) = match input {
+        Some(input) if input.len() <= MAX_MESSAGE => {
+            let response = memory_file()?;
+            (
+                Stdio::from(sealed(input)?),
+                Stdio::from(response.try_clone()?),
+                Some(response),
+            )
+        }
+        Some(_) => return Err(io::Error::other("plugin request exceeds the size limit")),
+        None => (Stdio::null(), Stdio::null(), None),
+    };
     let mut command = Command::new(BUBBLEWRAP);
     command
         .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(stdin)
+        .stdout(stdout)
         .stderr(Stdio::null())
         .args([
             "--unshare-user",
@@ -129,6 +158,7 @@ fn launch(artifact: &[u8], export: &str) -> io::Result<()> {
                 (libc::RLIMIT_AS, 256 * 1024 * 1024),
                 (libc::RLIMIT_CPU, 2),
                 (libc::RLIMIT_CORE, 0),
+                (libc::RLIMIT_FSIZE, MAX_ARTIFACT_BYTES as libc::rlim_t),
             ] {
                 let bound = libc::rlimit {
                     rlim_cur: limit,
@@ -154,7 +184,19 @@ fn launch(artifact: &[u8], export: &str) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let result = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => {
+                let mut output = Vec::new();
+                if let Some(response) = &mut response {
+                    response.rewind()?;
+                    response
+                        .take(MAX_MESSAGE as u64 + 1)
+                        .read_to_end(&mut output)?;
+                    if output.len() > MAX_MESSAGE {
+                        return Err(io::Error::other("plugin response exceeds the size limit"));
+                    }
+                }
+                return Ok(output);
+            }
             Ok(Some(_)) => return Err(io::Error::other("confined plugin did not succeed")),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(None) => break Err(io::Error::other("confined plugin timed out")),
@@ -166,7 +208,7 @@ fn launch(artifact: &[u8], export: &str) -> io::Result<()> {
     result
 }
 
-fn sealed(bytes: &[u8]) -> io::Result<File> {
+fn memory_file() -> io::Result<File> {
     let fd = unsafe {
         libc::memfd_create(
             c"ycoding-plugin".as_ptr(),
@@ -176,7 +218,11 @@ fn sealed(bytes: &[u8]) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut binary = unsafe { File::from_raw_fd(fd) };
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn sealed(bytes: &[u8]) -> io::Result<File> {
+    let mut binary = memory_file()?;
     binary.write_all(bytes)?;
     binary.rewind()?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;

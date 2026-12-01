@@ -298,7 +298,7 @@ impl Registry {
         options: Options,
     ) -> Result<Registration, RegistrationError> {
         let direct = !options.codemode;
-        self.install(vec![(tools, options, direct)], Some(reservation))
+        self.install(vec![(tools, options, direct)], Some(reservation), false)
     }
     pub fn register_batch(
         &self,
@@ -313,11 +313,26 @@ impl Registry {
                 })
                 .collect(),
             None,
+            false,
         )
     }
     pub fn register_process_batch(
         &self,
         registrations: Vec<ProcessRegistration>,
+    ) -> Result<Registration, RegistrationError> {
+        self.install_process_batch(registrations, false)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_exclusive_process_batch(
+        &self,
+        registrations: Vec<ProcessRegistration>,
+    ) -> Result<Registration, RegistrationError> {
+        self.install_process_batch(registrations, true)
+    }
+    fn install_process_batch(
+        &self,
+        registrations: Vec<ProcessRegistration>,
+        exclusive: bool,
     ) -> Result<Registration, RegistrationError> {
         self.install(
             registrations
@@ -334,6 +349,7 @@ impl Registry {
                 })
                 .collect(),
             None,
+            exclusive,
         )
     }
     pub(crate) fn register_plugin_batch(
@@ -356,12 +372,14 @@ impl Registry {
                 })
                 .collect(),
             None,
+            false,
         )
     }
     fn install(
         &self,
         registrations: Vec<(ToolEntries, Options, bool)>,
         reservation: Option<Registration>,
+        exclusive: bool,
     ) -> Result<Registration, RegistrationError> {
         let mut planned = Vec::new();
         for (tools, options, direct) in registrations {
@@ -409,6 +427,17 @@ impl Registry {
                 name: String::new(),
                 message: "Registration is already finalized".into(),
             });
+        }
+        if exclusive {
+            let mut names = BTreeSet::new();
+            for (name, _) in &planned {
+                if local.1.contains_key(name) || !names.insert(name) {
+                    return Err(RegistrationError {
+                        name: name.clone(),
+                        message: "Tool name is already registered".into(),
+                    });
+                }
+            }
         }
         for (key, entry) in planned {
             let entries = local.1.entry(key).or_default();

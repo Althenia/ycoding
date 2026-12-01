@@ -2668,6 +2668,10 @@ impl Factory {
                         for extension in &extensions {
                             let _ = extension.publish_feed(item, &reference);
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Err(reason) = activation.publish_rust_event(item, &reference).await {
+                            tracing::warn!(?reason, "Rust plugin event dispatch refused");
+                        }
                     }
                 }
                 if *stopped.borrow() {

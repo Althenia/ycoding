@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub mod routing;
 
 pub const API_VERSION: u32 = 1;
 
@@ -49,6 +51,8 @@ pub struct Declaration<'identity> {
 pub enum Refusal {
     InvalidDeclaration,
     InvalidArtifact,
+    InvalidMessage,
+    UndeclaredExport,
     UnapprovedArtifact,
     ConfinementUnavailable,
 }
@@ -137,9 +141,9 @@ impl Declaration<'_> {
     }
 }
 
-pub fn load_order<'a>(
-    declarations: &'a [Declaration<'a>],
-) -> Result<Vec<&'a Declaration<'a>>, Refusal> {
+pub fn load_order<'a, 'identity>(
+    declarations: &'a [Declaration<'identity>],
+) -> Result<Vec<&'a Declaration<'identity>>, Refusal> {
     let mut identities = BTreeSet::new();
     for declaration in declarations {
         declaration.validate()?;
@@ -152,11 +156,11 @@ pub fn load_order<'a>(
     Ok(ordered)
 }
 
-pub fn event_order<'a>(
-    declarations: &'a [Declaration<'a>],
+pub fn event_order<'a, 'identity>(
+    declarations: &'a [Declaration<'identity>],
     family: CapabilityFamily,
     event: &str,
-) -> Result<Vec<(&'a Declaration<'a>, &'a Hook)>, Refusal> {
+) -> Result<Vec<(&'a Declaration<'identity>, &'a Hook)>, Refusal> {
     let mut ordered: Vec<_> = load_order(declarations)?
         .into_iter()
         .flat_map(|declaration| {
