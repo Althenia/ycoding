@@ -917,11 +917,11 @@ fn surface(
         .scene_probe("companion-tabs")
         .debug_selector(|| "companion-tabs".into())
         .flex()
-        .flex_wrap()
         .gap_1()
         .items_center()
         .flex_none()
-        .min_h(px(40.))
+        .h(px(40.))
+        .min_w_0()
         .px_2()
         .text_size(px(12.))
         .border_b_1()
@@ -930,16 +930,17 @@ fn surface(
         let action = action.clone();
         let id = format!("companion-tab-{}", tab.label());
         tabs = tabs.child(
-            gpui_view::action_button(
+            gpui_view::action_button_with_body(
                 id.clone(),
-                tab.label().into(),
+                div().min_w_0().truncate().child(tab.label()),
                 tab.label().into(),
                 Some(tab == selected),
                 Rc::new(move || action(Action::Tab(tab))),
             )
             .debug_selector(|| id)
             .flex()
-            .flex_none()
+            .flex_initial()
+            .min_w_0()
             .h(px(32.))
             .items_center()
             .px(px(6.))

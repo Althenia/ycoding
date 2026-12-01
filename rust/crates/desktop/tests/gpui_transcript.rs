@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 
-use gpui::{Context, TestAppContext, Window, point, prelude::*, px};
+use gpui::{Context, TestAppContext, Window, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 use ycoding_desktop::{
     gpui_view,
@@ -48,6 +48,7 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
         value: vec![ui::Message {
             id: "msg_example".into(),
             created: 1,
+            streaming: false,
             author: "Assistant".into(),
             text: "First line\nSecond line é".into(),
             from_user: false,
@@ -60,7 +61,8 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
             saved: Rc::default(),
             grouping: Grouping::Auto,
         });
-        cx.simulate_click(point(px(8.), px(36.)), Default::default());
+        let text = cx.debug_bounds("transcript-4-msg_example-0").unwrap();
+        cx.simulate_click(text.center(), Default::default());
         cx.simulate_keystrokes("cmd-a cmd-c");
     }
     assert_eq!(
@@ -97,6 +99,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
         value: vec![ui::Message {
             id: "msg_example".into(),
             created: 1,
+            streaming: false,
             author: "You".into(),
             text: "text".into(),
             from_user: true,
@@ -142,6 +145,7 @@ fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut
             value: vec![ui::Message {
                 id: "msg_tools".into(),
                 created: 1,
+                streaming: false,
                 author: "Assistant".into(),
                 text: String::new(),
                 from_user: false,

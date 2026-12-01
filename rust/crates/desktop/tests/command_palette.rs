@@ -39,6 +39,7 @@ fn untrusted_transcript_actions_are_plain_text_and_unsupported_commands_are_refu
     let message = ui::Message {
         id: "msg_fixture".into(),
         created: 1,
+        streaming: false,
         author: "assistant".into(),
         text: String::new(),
         from_user: false,

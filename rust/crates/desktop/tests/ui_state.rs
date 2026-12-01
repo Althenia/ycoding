@@ -472,6 +472,7 @@ fn transcript_find_filters_resident_turns_case_insensitively() {
     let row = |id: &str, text: &str| ui::Message {
         id: id.into(),
         created: 1,
+        streaming: false,
         text: text.into(),
         author: "Assistant".into(),
         from_user: false,
