@@ -235,7 +235,10 @@ pub(crate) fn picker_task(app: &App, id: &str) -> Option<Next> {
     if visible(app) != Some(Tab::Subagents) {
         return None;
     }
-    entries(app).iter().find(|entry| entry.id == id).map(|entry| Next::Switch(entry.id.to_owned()))
+    entries(app)
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| Next::Switch(entry.id.to_owned()))
 }
 
 pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
@@ -1138,7 +1141,10 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
             let (body, hints, task_rows) = subagents(app, inner, now, &answer);
             let offset = scroll_offset(body.0.len(), body.1, viewport, top);
             for (row, id) in task_rows {
-                if let Some(row) = (row + top).checked_sub(offset).filter(|row| *row < viewport) {
+                if let Some(row) = (row + top)
+                    .checked_sub(offset)
+                    .filter(|row| *row < viewport)
+                {
                     tasks.insert(rows.len() + row, id);
                 }
             }
@@ -1190,8 +1196,14 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
             line.extend(spans);
             let line = crate::chrome::line(line, width, PANEL);
             if let Some(id) = tasks.remove(&index) {
-                line.action(terminal::Hit::Toggle { target: "subagent-task".into(), message: id, part: String::new() })
-            } else { line }
+                line.action(terminal::Hit::Toggle {
+                    target: "subagent-task".into(),
+                    message: id,
+                    part: String::new(),
+                })
+            } else {
+                line
+            }
         })
         .collect()
 }
@@ -1210,7 +1222,9 @@ fn scrolled((body, focus): (Vec<Spans>, usize), viewport: usize, top: usize) -> 
 }
 
 fn scroll_offset(rows: usize, focus: usize, viewport: usize, top: usize) -> usize {
-    (top + focus).saturating_sub(viewport / 2).min((top + rows).saturating_sub(viewport))
+    (top + focus)
+        .saturating_sub(viewport / 2)
+        .min((top + rows).saturating_sub(viewport))
 }
 
 pub(crate) fn running(app: &App) -> usize {
@@ -2156,10 +2170,13 @@ mod tests {
             Some(Next::Switch("ses_d".into()))
         );
         app.react(Key::Down, SIZE);
-        assert_eq!(
-            app.react(Key::Char('r'), SIZE),
-            Some(Next::Switch("ses_c".into()))
-        );
+        assert_eq!(app.react(Key::Char('r'), SIZE), Some(Next::None));
+        assert!(app.inline_child_answer());
+        assert_eq!(app.id.as_deref(), Some("ses_palette_keyboard"));
+        assert_eq!(app.react(Key::Escape, SIZE), Some(Next::None));
+        assert!(!app.inline_child_answer());
+        app.react(Key::Down, SIZE);
+        app.react(Key::Down, SIZE);
         assert_eq!(
             app.react(Key::Char('p'), SIZE),
             Some(Next::Op(Op::Pin {

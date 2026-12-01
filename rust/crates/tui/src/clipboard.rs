@@ -491,12 +491,10 @@ mod tests {
 
     #[test]
     fn multiple_file_urls_become_ordered_attachments_and_text_is_preserved() {
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(format!(
-                "clipboard-files-{}",
-                crate::launch::random_hex().unwrap()
-            ));
+        let directory = std::env::temp_dir().join(format!(
+            "clipboard-files-{}",
+            crate::launch::random_hex().unwrap()
+        ));
         std::fs::create_dir_all(&directory).unwrap();
         let first = directory.join("one file.pdf");
         let second = directory.join("two file.png");
@@ -536,9 +534,7 @@ mod tests {
     fn macos_named_pasteboard_prefers_files_exact_png_converted_image_and_text() {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
         let name = crate::session::new_id("ycoding-clipboard-test").unwrap();
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(&name);
+        let directory = std::env::temp_dir().join(&name);
         std::fs::create_dir_all(&directory).unwrap();
         let first = directory.join("one file.pdf");
         let second = directory.join("two file.pdf");

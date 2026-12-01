@@ -414,13 +414,17 @@ fn catalog_rows(
                 } else {
                     Pick::Profile(model.clone(), profile.map(str::to_owned))
                 };
-                let mut row = OptionRow::new(model_title(provider, id, model), pick);
+                let title = model_title(provider, id, model);
+                let provider_name = provider_name(providers, provider);
+                let profile_label = profile.unwrap_or("provider default");
+                let (title, description) = if category == "Favorites" {
+                    (format!("{provider_name}/{title}"), profile_label.to_owned())
+                } else {
+                    (title, format!("{provider_name} · {profile_label}"))
+                };
+                let mut row = OptionRow::new(title, pick);
                 row.category = category.into();
-                row.description = Some(format!(
-                    "{} · {}",
-                    provider_name(providers, provider),
-                    profile.unwrap_or("provider default")
-                ));
+                row.description = Some(description);
                 rows.push(row);
             }
         }

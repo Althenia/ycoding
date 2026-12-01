@@ -1661,6 +1661,8 @@ A `SubagentSiblingSwitcher` renders at the top of a child session's content area
 
 The parent Session is an ↑-prefixed clickable item in the same strip. The active child uses info-colored text, and a blocked task uses warning-colored text. Arrow navigation lazily replaces the resident page when it crosses a page boundary and wraps only after reaching the corresponding family edge.
 
+In Ratatui, the Up key moves the caret in a nonempty editable composer. Up opens the parent Session from an empty composer or a managed worker whose ordinary draft is hidden.
+
 ### Child-session economics and durable state
 
 Managed subagent routes mount `SubagentFooter`. For an unblocked managed child Session, the route mounts `SubagentEconomicsSurface` below the composer. The economics surface renders the available detailed strip: context, reported or unreported cache telemetry, cost, and parent rollup. BTW side conversations use their own return-navigation and context footer.

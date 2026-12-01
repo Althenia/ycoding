@@ -1978,6 +1978,10 @@ impl App {
             && !crate::composer::worker(self)
             && !self.draft.text().is_empty()
         {
+            if key == Key::Up && commands.contains(&"session_parent") {
+                crate::composer::prompt_moves(&mut self.draft, &key);
+                return Action::None;
+            }
             let input = [
                 ("input_move_left", Key::Left),
                 ("input_move_right", Key::Right),
@@ -6057,22 +6061,25 @@ mod tests {
     #[test]
     fn decoded_up_preserves_draft_cursor_and_root_does_not_navigate_to_parent() {
         let size = (110, 30);
-        for agent in ["build", "btw"] {
+        for (id, parent, agent) in [
+            ("ses_root", None, "build"),
+            ("ses_child", Some("ses_parent"), "btw"),
+        ] {
             let mut app = App::new(
                 Location {
                     directory: "/synthetic".into(),
                     workspace_id: None,
                 },
-                Selection::Exact("ses_child".into()),
+                Selection::Exact(id.into()),
             );
-            app.transcript.info = json!({"id":"ses_child","parentID":"ses_parent","agent":agent});
+            app.transcript.info = json!({"id":id,"parentID":parent,"agent":agent});
             app.draft.insert("first\nsecond");
             let before = app.draft.cursor();
             for key in crate::terminal::decode_input(b"\x1b[A") {
                 assert!(matches!(app.edit(key, size), Action::None));
             }
             assert!(app.draft.cursor() < before);
-            assert_eq!(app.id.as_deref(), Some("ses_child"));
+            assert_eq!(app.id.as_deref(), Some(id));
         }
         let mut root = App::new(
             Location {
@@ -7147,9 +7154,7 @@ mod tests {
     async fn clipboard_file_and_image_reach_session_upload_and_prompt() {
         use std::{cell::RefCell, rc::Rc};
         use ycoding_client::Domain;
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(new_id("tui-clipboard").unwrap());
+        let directory = std::env::temp_dir().join(new_id("tui-clipboard").unwrap());
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("synthetic file.pdf");
         std::fs::write(&path, b"synthetic pdf").unwrap();
@@ -7508,9 +7513,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn clipboard_paths_prefer_literal_and_preserve_url_escapes() {
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(new_id("tui-clipboard").unwrap());
+        let directory = std::env::temp_dir().join(new_id("tui-clipboard").unwrap());
         std::fs::create_dir_all(&directory).unwrap();
         let literal = directory.join("literal\\ file.pdf");
         let unescaped = directory.join("literal file.pdf");
@@ -7542,9 +7545,7 @@ mod tests {
     #[test]
     fn terminal_paste_handles_escaped_file_and_preserves_text() {
         use std::io::Write;
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(new_id("tui-clipboard").unwrap());
+        let directory = std::env::temp_dir().join(new_id("tui-clipboard").unwrap());
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("synthetic image.png");
         std::fs::OpenOptions::new()
