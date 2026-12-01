@@ -131,7 +131,14 @@ fn project_board_is_requested_only_when_opened(cx: &mut TestAppContext) {
     assert!(actions.borrow().is_empty());
     let toggle = cx.debug_bounds("project-board-cgrp_example").unwrap();
     cx.simulate_click(toggle.center(), Default::default());
-    assert_eq!(actions.borrow().len(), 1);
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[Intent::ToggleProjectBoard(ui::ProjectBoardTarget {
+            revision: 5,
+            group_id: "cgrp_example".into(),
+            group_revision: 2,
+        })],
+    );
 }
 
 #[gpui::test]

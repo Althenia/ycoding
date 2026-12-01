@@ -86,15 +86,15 @@ fn shell_routes_navigation_and_pending_actions_to_the_same_controller(cx: &mut T
     });
     cx.simulate_keystrokes("tab enter");
     cx.simulate_keystrokes("tab shift-tab space");
-    for _ in 0..7 {
-        cx.simulate_keystrokes("tab");
+    for selector in ["new-chat", "Remove-msg_example"] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .expect("visible controller action");
+        cx.simulate_click(bounds.center(), Default::default());
     }
-    cx.simulate_keystrokes("enter");
-    for _ in 0..5 {
-        cx.simulate_keystrokes("tab");
-    }
-    cx.simulate_keystrokes("enter");
     assert!(
-        matches!(&actions.borrow()[..], [Intent::Show(ui::Page::Chat), Intent::Show(ui::Page::Chat), Intent::NewChat, Intent::ChangePendingInput { revision: 7, session_id, message_id, action: ui::PendingInputAction::Remove }] if session_id == "ses_example" && message_id == "msg_example")
+        matches!(&actions.borrow()[..], [Intent::Show(ui::Page::Chat), Intent::Show(ui::Page::Chat), Intent::NewChat, Intent::ChangePendingInput { revision: 7, session_id, message_id, action: ui::PendingInputAction::Remove }] if session_id == "ses_example" && message_id == "msg_example"),
+        "unexpected controller actions: {:?}",
+        actions.borrow(),
     );
 }

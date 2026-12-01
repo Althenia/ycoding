@@ -164,6 +164,7 @@ struct View {
     composer_request: u64,
     file_request: u64,
     system_request: u64,
+    project_board_request: u64,
     backend_settings_request: u64,
     remote_read: Option<(u64, u64)>,
     remote_epoch: u64,
@@ -342,6 +343,11 @@ enum Job {
         revision: u64,
         managed: bool,
         outcome: Result<ui::SystemView, WorkspaceError>,
+    },
+    ProjectBoard {
+        token: u64,
+        target: ui::ProjectBoardTarget,
+        outcome: Result<ui::ProjectBoard, WorkspaceError>,
     },
     Project {
         revision: u64,
@@ -558,6 +564,7 @@ async fn run(
                         view.cancel_refresh(&mut pending_reads);
                         update(&snapshot, |state| {
                             state.page = page;
+                            state.project_board = None;
                             state.workspace = ui::Read::Unavailable;
                             state.usage_clear_confirm = None;
                         });
@@ -855,6 +862,37 @@ async fn run(
                             let outcome = workspace.manage_system(revision, native_source(source.clone()), native).await.map(|result| system_view(source, result.value.snapshot, result.value.pairing));
                             Job::System { token, revision, managed: true, outcome }
                         });
+                    }
+                    Intent::ToggleProjectBoard(ref target) | Intent::RetryProjectBoard(ref target) => {
+                        if workspace.revision() != Some(target.revision) { continue; }
+                        let retry = matches!(intent, Intent::RetryProjectBoard(_));
+                        let mut load = false;
+                        update(&snapshot, |state| {
+                            if !target.matches(state) { return; }
+                            let existing = state.project_board.as_ref().filter(|board| board.target == *target);
+                            if retry && !existing.is_some_and(|board| matches!(board.read, ui::Read::Failed(_))) {
+                                return;
+                            }
+                            if !retry && existing.is_some() {
+                                state.project_board = None;
+                                return;
+                            }
+                            state.project_board = Some(ui::ProjectBoardRead {
+                                target: target.clone(),
+                                read: ui::Read::Loading,
+                            });
+                            load = true;
+                        });
+                        if load {
+                            view.project_board_request = view.project_board_request.wrapping_add(1);
+                            let token = view.project_board_request;
+                            let target = target.clone();
+                            let workspace = workspace.clone();
+                            jobs.spawn(async move {
+                                let outcome = workspace.project_board(&target).await;
+                                Job::ProjectBoard { token, target, outcome }
+                            });
+                        }
                     }
                     Intent::ChangeMember { revision, change } => {
                         if lock(&snapshot).project_busy || workspace.revision() != Some(revision) { continue; }
@@ -1299,6 +1337,21 @@ async fn run(
                                     state.system = ui::Read::Failed("Refresh system status before trying again.".into());
                                 },
                                 Err(error) => state.system = ui::Read::Failed(error.to_string()),
+                            }
+                        });
+                    }
+                    Some(Ok(Job::ProjectBoard { token, target, outcome }))
+                        if token == view.project_board_request => {
+                        publish(&workspace, &snapshot, target.revision, |state| {
+                            if target.matches(state)
+                                && let Some(board) = &mut state.project_board
+                                && board.target == target
+                                && matches!(board.read, ui::Read::Loading)
+                            {
+                                board.read = match outcome {
+                                    Ok(board) => ui::Read::Ready(board),
+                                    Err(error) => ui::Read::Failed(error.to_string()),
+                                };
                             }
                         });
                     }
@@ -2789,10 +2842,18 @@ async fn refresh_with_usage(
                             revision: read.revision,
                             value: groups.clone(),
                         });
+                        if state
+                            .project_board
+                            .as_ref()
+                            .is_some_and(|board| !board.target.matches(state))
+                        {
+                            state.project_board = None;
+                        }
                     }
                 }
                 Err(error) if request.page == ui::Page::Projects => {
-                    state.projects = ui::Read::Failed(error.to_string())
+                    state.projects = ui::Read::Failed(error.to_string());
+                    state.project_board = None;
                 }
                 Err(_) => {}
             }
@@ -4992,6 +5053,54 @@ mod workspace_page_tests {
                 workspace_support::json_domain(json!({"payload":{"enabled":false}}))
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn project_board_reads_only_the_selected_group_and_rejects_foreign_data() {
+        use workspace_support::{json_domain, operation, request_data, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "coordination.board");
+                let input = request_data(&request);
+                let local = input == json_domain(json!({"params":{"groupID":"cgrp_example"}}));
+                assert!(local || input == json_domain(json!({"params":{"groupID":"cgrp_other"}})));
+                Ok(success(
+                    request,
+                    json!({"data":{
+                        "groupID":"cgrp_example",
+                        "nodes":[{"sessionID":"ses_master","role":"master","title":"Lead","state":"running"}],
+                        "tasks":[{"taskID":"task_build","title":"Build","sessionID":"ses_member",
+                            "ownerSessionID":"ses_master","dependsOnTaskIDs":["task_prep"],"state":"blocked"}],
+                        "handoffs":[{"sessionID":"ses_member","fromSessionID":"ses_master","time":20}],
+                        "reviews":[{"sessionID":"ses_member","request":{
+                            "kind":"question","requestID":"req_example","fingerprint":"fixture","summary":"Confirm plan"
+                        }}]
+                    }}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let target = ui::ProjectBoardTarget {
+            revision: 2,
+            group_id: "cgrp_example".into(),
+            group_revision: 6,
+        };
+        let mut stale = target.clone();
+        stale.revision = 1;
+        assert!(workspace.project_board(&stale).await.is_err());
+        assert!(client.calls().is_empty());
+
+        let board = workspace.project_board(&target).await.unwrap();
+        assert_eq!(board.nodes, ["Lead · master · running"]);
+        assert!(board.tasks[0].contains("Depends on task_prep"));
+        assert!(board.handoffs[0].contains("ses_master → Unassigned"));
+        assert!(board.reviews[0].contains("Confirm plan"));
+
+        let mut other = target;
+        other.group_id = "cgrp_other".into();
+        assert!(workspace.project_board(&other).await.is_err());
+        assert_eq!(client.calls().len(), 2);
     }
 
     #[tokio::test]

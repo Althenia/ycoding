@@ -114,6 +114,7 @@ pub struct State {
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
+    pub project_board: Option<ProjectBoardRead>,
     pub system: Read<AtRevision<SystemView>>,
     pub system_busy: bool,
     pub service_attempt: Option<ServiceAttempt>,
@@ -156,6 +157,39 @@ pub struct ProjectGroup {
     pub active: bool,
     pub master: Participant,
     pub members: Vec<Participant>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectBoardTarget {
+    pub revision: u64,
+    pub group_id: String,
+    pub group_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectBoardRead {
+    pub target: ProjectBoardTarget,
+    pub read: Read<ProjectBoard>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectBoard {
+    pub nodes: Vec<String>,
+    pub tasks: Vec<String>,
+    pub handoffs: Vec<String>,
+    pub reviews: Vec<String>,
+}
+
+impl ProjectBoardTarget {
+    pub(crate) fn matches(&self, state: &State) -> bool {
+        state.page == Page::Projects
+            && state.connection.revision() == Some(self.revision)
+            && crate::view::visible(&state.projects, Some(self.revision)).is_some_and(|groups| {
+                groups
+                    .iter()
+                    .any(|group| group.id == self.group_id && group.revision == self.group_revision)
+            })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1062,6 +1096,8 @@ pub enum Intent {
         source: ModelSource,
         change: SystemChange,
     },
+    ToggleProjectBoard(ProjectBoardTarget),
+    RetryProjectBoard(ProjectBoardTarget),
     ChangeMember {
         revision: u64,
         change: MemberChange,

@@ -2528,52 +2528,79 @@ impl Desktop {
             )
             .into_any_element()
         };
+        let backend_status = view::connection_status(&state.connection);
         let header = div()
+            .id("main-header")
             .scene_probe("main-header")
             .flex()
+            .flex_none()
+            .h(px(40.))
             .items_center()
-            .gap_2()
-            .flex_wrap()
+            .gap_1()
             .child(
-                self.button(
-                    "toggle-rail",
-                    view::rail_toggle_label(self.layout.list_collapsed),
-                    None,
-                    Action::ToggleRail,
-                )
-                .aria_expanded(!self.layout.list_collapsed),
+                self.button("toggle-rail", "▤", None, Action::ToggleRail)
+                    .flex_none()
+                    .aria_label(view::rail_toggle_label(self.layout.list_collapsed))
+                    .aria_expanded(!self.layout.list_collapsed),
             )
-            .child(title(&view::safe_text(if state.page == Page::Chat {
-                state
-                    .chat
-                    .session
-                    .as_ref()
-                    .map_or("New chat", |session| session.title.as_str())
-            } else {
-                state.page.label()
-            })))
-            .child(view::connection_status(&state.connection))
+            .child(
+                title(&view::safe_text(if state.page == Page::Chat {
+                    state
+                        .chat
+                        .session
+                        .as_ref()
+                        .map_or("New chat", |session| session.title.as_str())
+                } else {
+                    state.page.label()
+                }))
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+            )
+            .child(
+                div()
+                    .id("header-backend-status")
+                    .role(Role::Status)
+                    .max_w(px(80.))
+                    .flex_none()
+                    .truncate()
+                    .aria_label(backend_status.clone())
+                    .child(backend_status),
+            )
             .when(
                 state.page == Page::Chat && !self.companion_full_changes(),
                 |header| {
                     header
-                        .child(self.context_control())
-                        .child(self.companion_toggle())
+                        .child(
+                            self.context_control()
+                                .max_w(px(100.))
+                                .flex_none()
+                                .truncate(),
+                        )
+                        .child(
+                            self.companion_toggle()
+                                .max_w(px(110.))
+                                .flex_none()
+                                .truncate(),
+                        )
                 },
             )
-            .child(self.button(
-                "commands",
-                "Commands",
-                Some(self.palette.is_open()),
-                Action::Palette,
-            ))
+            .child(
+                self.button(
+                    "commands",
+                    "⌘K",
+                    Some(self.palette.is_open()),
+                    Action::Palette,
+                )
+                .flex_none()
+                .aria_label("Commands"),
+            )
             .when(state.connection.revision().is_some(), |header| {
-                header.child(self.button(
-                    "refresh",
-                    "Refresh",
-                    None,
-                    Action::Intent(Intent::Refresh),
-                ))
+                header.child(
+                    self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
+                        .flex_none()
+                        .aria_label("Refresh"),
+                )
             });
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)

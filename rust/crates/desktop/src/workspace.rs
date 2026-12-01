@@ -1543,6 +1543,26 @@ impl Workspace {
         }
     }
 
+    pub(crate) async fn project_board(
+        &self,
+        target: &crate::ui::ProjectBoardTarget,
+    ) -> Result<crate::ui::ProjectBoard, WorkspaceError> {
+        let lease = self.lease(Some(target.revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "coordination.board",
+                machine(),
+                json!({"params":{"groupID":target.group_id}}),
+            )
+            .await?;
+        let board = field(&response, "data")?;
+        if text(board, "groupID")? != target.group_id {
+            return Err(INVALID_DATA);
+        }
+        parse_project_board(board)
+    }
+
     pub async fn projects(&self, input: PageInput) -> Result<AtRevision<Projects>, WorkspaceError> {
         let query = page_query(&input, 50)?;
         let lease = self.lease(input.cursor.as_ref().map(|(rev, _)| *rev), false)?;
@@ -1915,6 +1935,63 @@ impl Workspace {
                 .ok_or(WorkspaceError::Read("Choose a directory first.")),
         }
     }
+}
+
+fn parse_project_board(board: &Value) -> Result<crate::ui::ProjectBoard, WorkspaceError> {
+    let rows = |key,
+                render: fn(&Value) -> Result<String, WorkspaceError>|
+     -> Result<Vec<String>, WorkspaceError> {
+        array(field(board, key)?)?.iter().map(render).collect()
+    };
+    Ok(crate::ui::ProjectBoard {
+        nodes: rows("nodes", |node| {
+            let mut row = format!(
+                "{} · {} · {}",
+                text(node, "title")?,
+                text(node, "role")?,
+                text(node, "state")?
+            );
+            if let Some(parent) = node["parentSessionID"].as_str() {
+                row.push_str(&format!(" · Parent {parent}"));
+            }
+            Ok(row)
+        })?,
+        tasks: rows("tasks", |task| {
+            let mut row = format!(
+                "{} · {} · Owner {}",
+                text(task, "title")?,
+                text(task, "state")?,
+                text(task, "ownerSessionID")?
+            );
+            let dependencies = array(field(task, "dependsOnTaskIDs")?)?;
+            if !dependencies.is_empty() {
+                let dependencies = dependencies
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                row.push_str(&format!(" · Depends on {dependencies}"));
+            }
+            if let Some(summary) = task["result"]["summary"].as_str() {
+                row.push_str(&format!(" · {summary}"));
+            }
+            Ok(row)
+        })?,
+        handoffs: rows("handoffs", |handoff| {
+            let from = handoff["fromSessionID"].as_str().unwrap_or("Unassigned");
+            let to = handoff["toSessionID"].as_str().unwrap_or("Unassigned");
+            Ok(format!("{} · {from} → {to}", text(handoff, "sessionID")?))
+        })?,
+        reviews: rows("reviews", |review| {
+            let request = field(review, "request")?;
+            Ok(format!(
+                "{} · {} · {}",
+                text(review, "sessionID")?,
+                text(request, "kind")?,
+                text(request, "summary")?
+            ))
+        })?,
+    })
 }
 
 fn project_group(detail: &Value) -> Result<Value, WorkspaceError> {

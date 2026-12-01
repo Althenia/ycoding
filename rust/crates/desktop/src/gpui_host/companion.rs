@@ -915,31 +915,54 @@ fn surface(
 ) -> gpui::Stateful<Div> {
     let mut tabs = div()
         .scene_probe("companion-tabs")
+        .debug_selector(|| "companion-tabs".into())
         .flex()
         .flex_wrap()
         .gap_1()
         .items_center()
         .flex_none()
-        .p_2()
+        .min_h(px(40.))
+        .px_2()
+        .text_size(px(12.))
         .border_b_1()
         .border_color(rgb(edge));
     for tab in Tab::tabs(running) {
         let action = action.clone();
-        tabs = tabs.child(gpui_view::action_button(
-            format!("companion-tab-{}", tab.label()),
-            tab.label().into(),
-            tab.label().into(),
-            Some(tab == selected),
-            Rc::new(move || action(Action::Tab(tab))),
-        ));
+        let id = format!("companion-tab-{}", tab.label());
+        tabs = tabs.child(
+            gpui_view::action_button(
+                id.clone(),
+                tab.label().into(),
+                tab.label().into(),
+                Some(tab == selected),
+                Rc::new(move || action(Action::Tab(tab))),
+            )
+            .debug_selector(|| id)
+            .flex()
+            .flex_none()
+            .h(px(32.))
+            .items_center()
+            .px(px(6.))
+            .py_0(),
+        );
     }
-    tabs = tabs.child(gpui_view::action_button(
-        "companion-close".into(),
-        "Close".into(),
-        "Close companion".into(),
-        None,
-        Rc::new(move || action(Action::Close)),
-    ));
+    tabs = tabs.child(
+        gpui_view::action_button(
+            "companion-close".into(),
+            "×".into(),
+            "Close companion".into(),
+            None,
+            Rc::new(move || action(Action::Close)),
+        )
+        .debug_selector(|| "companion-close".into())
+        .flex()
+        .flex_none()
+        .size(size(px(32.), px(32.)))
+        .items_center()
+        .justify_center()
+        .p_0()
+        .text_size(px(16.)),
+    );
     column()
         .id("session-companion")
         .scene_probe("companion")
@@ -1011,21 +1034,24 @@ mod tests {
                 div()
                     .size_full()
                     .child(div().id("opener").track_focus(&self.panel.toggle))
-                    .child(surface(
-                        &self.panel.focus,
-                        Tab::Context,
-                        self.running,
-                        0xf9fafb,
-                        0xc9d0d7,
-                        column(),
-                        Rc::new(move |action| {
-                            seen.borrow_mut().push(match action {
-                                Action::Tab(tab) => Some(tab),
-                                Action::Close => None,
-                                _ => panic!("unexpected Companion action"),
-                            });
-                        }),
-                    ))
+                    .child(
+                        surface(
+                            &self.panel.focus,
+                            Tab::Context,
+                            self.running,
+                            0xf9fafb,
+                            0xc9d0d7,
+                            column(),
+                            Rc::new(move |action| {
+                                seen.borrow_mut().push(match action {
+                                    Action::Tab(tab) => Some(tab),
+                                    Action::Close => None,
+                                    _ => panic!("unexpected Companion action"),
+                                });
+                            }),
+                        )
+                        .w(px(320.)),
+                    )
             }
         }
         let seen = Rc::new(RefCell::new(Vec::new()));
@@ -1065,6 +1091,21 @@ mod tests {
                     cx.notify();
                 })
             });
+            let header = cx.debug_bounds("companion-tabs").unwrap();
+            assert_eq!(header.size.height, px(40.));
+            let close = cx.debug_bounds("companion-close").unwrap();
+            for tab in Tab::tabs(running) {
+                let selector = match tab {
+                    Tab::Activity => "companion-tab-Activity",
+                    Tab::Running => "companion-tab-Running",
+                    Tab::Changes => "companion-tab-Changes",
+                    Tab::Context => "companion-tab-Context",
+                };
+                let bounds = cx.debug_bounds(selector).unwrap();
+                assert_eq!(bounds.top(), close.top());
+                assert_eq!(bounds.bottom(), close.bottom());
+                assert!(bounds.right() <= close.left());
+            }
             for _ in &expected {
                 cx.update(|window, cx| window.focus_next(cx));
                 cx.simulate_keystrokes("enter");

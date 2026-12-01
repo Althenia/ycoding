@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+mod project_page;
 mod team_page;
 mod transcript_notice;
 mod usage_page;
@@ -64,6 +65,7 @@ fn action_button_with_context(
     let keyboard = activate.clone();
     div()
         .scene_probe(&id)
+        .debug_selector(|| id.clone())
         .id(id)
         .role(Role::Button)
         .aria_label(label)
@@ -328,6 +330,20 @@ pub fn workspace_rows(
         Read::Ready(rows) if state.connection.revision() == Some(rows.revision) => rows,
         Read::Ready(_) => return panel.child("Workspace unavailable.").into_any_element(),
     };
+    if state.page == ui::Page::Projects
+        && let Some(projects) = crate::view::visible(&state.projects, Some(rows.revision))
+        && !projects.is_empty()
+    {
+        panel = panel.child(project_page::boards(
+            state,
+            projects,
+            rows.revision,
+            &submit,
+        ));
+        if rows.value.is_empty() {
+            return panel.into_any_element();
+        }
+    }
     if rows.value.is_empty() {
         return panel
             .child("Nothing was reported for this view.")
@@ -703,7 +719,9 @@ pub fn transcript(
                     .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
             );
         }
+        let selector = format!("transcript-{}-{}", messages.revision, message.id);
         let mut row = div()
+            .debug_selector(|| selector)
             .flex()
             .flex_col()
             .gap_1()
