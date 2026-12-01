@@ -1262,7 +1262,9 @@ impl Desktop {
                         return;
                     }
                     self.read_composer();
-                    match image.and_then(|image| self.draft.paste_image(image, self.caret, self.selection)) {
+                    match image
+                        .and_then(|image| self.draft.paste_image(image, self.caret, self.selection))
+                    {
                         Ok(caret) => {
                             self.notice = None;
                             self.draft_sync = true;
@@ -1605,7 +1607,9 @@ impl Desktop {
         if !self.draft.locked() && self.draft.text().trim().is_empty() {
             return;
         }
-        if !self.draft.locked() && let Some(error) = self.draft.image_prompt_error() {
+        if !self.draft.locked()
+            && let Some(error) = self.draft.image_prompt_error()
+        {
             self.notice = Some(error.into());
             return;
         }
@@ -1725,7 +1729,10 @@ impl Desktop {
                 return;
             }
         };
-        if matches!(change, ui::SessionManage::Background | ui::SessionManage::Defer) {
+        if matches!(
+            change,
+            ui::SessionManage::Background | ui::SessionManage::Defer
+        ) {
             if self.write(intent) && from_draft {
                 self.draft.await_command(&self.state);
             }

@@ -23,9 +23,7 @@ mod ui;
 #[path = "../src/view.rs"]
 #[allow(dead_code)]
 mod view;
-use ycoding_desktop::{
-    companion, inspector, interaction, preferences, session_tools, workspace,
-};
+use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
 
 use palette::{
     Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,

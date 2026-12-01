@@ -8594,22 +8594,44 @@ mod tests {
         assert_eq!(frame.lines[5].text.trim(), "switch");
         for title in ["Switch agent", "Switch model", "Switch theme"] {
             assert!(
-                frame.lines.iter().any(|line| line.text.trim().starts_with(title)),
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.trim().starts_with(title)),
                 "{title} should match the palette filter"
             );
         }
-        let heading = frame.lines.iter().position(|line| line.text.trim() == "Session").unwrap();
-        let target = frame.lines.iter()
-            .position(|line| line.text.trim().starts_with("Switch session")).unwrap();
+        let heading = frame
+            .lines
+            .iter()
+            .position(|line| line.text.trim() == "Session")
+            .unwrap();
+        let target = frame
+            .lines
+            .iter()
+            .position(|line| line.text.trim().starts_with("Switch session"))
+            .unwrap();
         assert!(frame.lines[target].text.trim().ends_with("⌃x l"));
         assert_eq!(frame.cursor, Some((12, 5)));
         assert!(matches!(
-            app.edit(Key::Click { row: heading, col: 8 }, size),
+            app.edit(
+                Key::Click {
+                    row: heading,
+                    col: 8
+                },
+                size
+            ),
             Action::None
         ));
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(matches!(
-            app.edit(Key::Click { row: target, col: 8 }, size),
+            app.edit(
+                Key::Click {
+                    row: target,
+                    col: 8
+                },
+                size
+            ),
             Action::List
         ));
         assert!(matches!(app.modal, Modal::Sessions(_)));
