@@ -28,9 +28,83 @@ pub struct Applied {
     displaced: PathBuf,
     before: Vec<u8>,
     after: Vec<u8>,
+    lineage: File,
+    transaction: String,
 }
 
 pub fn apply(roots: &Roots, proposal: Proposal<'_>) -> Result<Applied, Error> {
+    apply_with_lineage(roots, proposal, None)
+}
+
+pub fn rollback_committed(
+    roots: &Roots,
+    repository: &str,
+    transaction: &str,
+    original: &[u8],
+    installed: &[u8],
+) -> Result<(), Error> {
+    use memory::format::sha256;
+    let valid_identifier = |value: &str| value.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    if !repository
+        .strip_prefix("repo_")
+        .is_some_and(|value| value.len() == 64 && valid_identifier(value))
+        || !transaction
+            .strip_prefix("harness-edit-")
+            .is_some_and(|value| !value.is_empty() && value.len() <= 80 && valid_identifier(value))
+    {
+        return Err(Error::Invalid("invalid rollback identity".into()));
+    }
+    let mut directory = open_directory(&roots.data)?;
+    for name in ["repositories", repository, "harness", "adoptions"] {
+        directory = open_directory(&anchored(&directory).join(name))?;
+    }
+    let bytes = read(&anchored(&directory).join(format!("{transaction}.jsonl")))?;
+    let contents = std::str::from_utf8(&bytes).map_err(unavailable)?;
+    let rows = contents
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(unavailable)?;
+    let prepared = rows
+        .first()
+        .ok_or_else(|| Error::Invalid("empty adoption journal".into()))?;
+    if prepared["outcome"] != "prepared"
+        || prepared["repositoryId"] != repository
+        || prepared["beforeSha256"] != sha256(original)
+        || prepared["afterSha256"] != sha256(installed)
+        || !rows.last().is_some_and(|row| row["outcome"] == "committed")
+    {
+        return Err(Error::Conflict(
+            "rollback does not match a committed adoption".into(),
+        ));
+    }
+    let scope = match prepared["scope"].as_str() {
+        Some("user") => Scope::User,
+        Some("repository") => Scope::Repository,
+        _ => return Err(Error::Invalid("invalid recorded resource scope".into())),
+    };
+    let path = prepared["path"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("missing recorded resource path".into()))?;
+    apply_with_lineage(
+        roots,
+        Proposal {
+            repository,
+            scope,
+            path,
+            before: installed,
+            after: original,
+        },
+        Some(transaction),
+    )?
+    .commit()
+}
+
+fn apply_with_lineage(
+    roots: &Roots,
+    proposal: Proposal<'_>,
+    rollback_of: Option<&str>,
+) -> Result<Applied, Error> {
     if proposal.scope == Scope::Repository
         && !proposal
             .path
@@ -80,6 +154,8 @@ pub fn apply(roots: &Roots, proposal: Proposal<'_>) -> Result<Applied, Error> {
         return Err(Error::Denied("untrusted canonical resource lease".into()));
     }
     lock.lock().map_err(unavailable)?;
+    let token = crate::platform::identifier("harness-edit-").map_err(unavailable)?;
+    let mut lineage = open_lineage(roots, &proposal, &token, rollback_of)?;
     let mut directory = open_directory(&roots.config)?;
     if proposal.scope == Scope::Repository {
         for name in ["repos", proposal.repository] {
@@ -98,11 +174,11 @@ pub fn apply(roots: &Roots, proposal: Proposal<'_>) -> Result<Applied, Error> {
             .ok_or_else(|| Error::Invalid("missing resource name".into()))?,
     );
     if read(&target)? != proposal.before {
+        record(&mut lineage, "conflict-before-exchange")?;
         return Err(Error::Conflict(
             "canonical resource changed before adoption".into(),
         ));
     }
-    let token = crate::platform::identifier("harness-edit-").map_err(unavailable)?;
     let displaced = dir.join(format!(".{token}.tmp"));
     let mut staged = OpenOptions::new()
         .write(true)
@@ -123,55 +199,80 @@ pub fn apply(roots: &Roots, proposal: Proposal<'_>) -> Result<Applied, Error> {
     })();
     if let Err(error) = prepared {
         fs::remove_file(&displaced).map_err(unavailable)?;
+        if matches!(error, Error::Conflict(_)) {
+            record(&mut lineage, "conflict-before-exchange")?;
+        }
         return Err(error);
     }
     if let Err(error) = memory::cutover::exchange(&target, &displaced) {
         fs::remove_file(&displaced).map_err(unavailable)?;
         return Err(unavailable(error));
     }
-    let applied = Applied {
+    let mut applied = Applied {
         _lock: lock,
         directory,
         target,
         displaced,
         before: proposal.before.to_vec(),
         after: proposal.after.to_vec(),
+        lineage,
+        transaction: token,
     };
     if read(&applied.displaced).is_ok_and(|bytes| bytes == applied.before) {
+        if let Err(error) = applied
+            .directory
+            .sync_all()
+            .map_err(unavailable)
+            .and_then(|()| record(&mut applied.lineage, "applied"))
+        {
+            applied.rollback()?;
+            return Err(error);
+        }
         return Ok(applied);
     }
     if read(&applied.target).is_ok_and(|bytes| bytes == applied.after)
         && memory::cutover::exchange(&applied.target, &applied.displaced).is_ok()
     {
         fs::remove_file(&applied.displaced).map_err(unavailable)?;
+        record(&mut applied.lineage, "conflict-restored")?;
         return Err(Error::Conflict(
             "canonical resource changed during exchange".into(),
         ));
     }
+    record(&mut applied.lineage, "conflict-recovery-required")?;
     Err(applied.recovery_required())
 }
 
 impl Applied {
-    pub fn commit(self) -> Result<(), Error> {
+    pub fn transaction_id(&self) -> &str {
+        &self.transaction
+    }
+
+    pub fn commit(mut self) -> Result<(), Error> {
         if read(&self.target)? != self.after {
+            record(&mut self.lineage, "conflict-recovery-required")?;
             return Err(self.recovery_required());
         }
+        record(&mut self.lineage, "committed")?;
         fs::remove_file(&self.displaced).map_err(unavailable)?;
         self.directory.sync_all().map_err(unavailable)
     }
 
-    pub fn rollback(self) -> Result<(), Error> {
+    pub fn rollback(mut self) -> Result<(), Error> {
         if read(&self.target)? != self.after || read(&self.displaced)? != self.before {
+            record(&mut self.lineage, "conflict-recovery-required")?;
             return Err(self.recovery_required());
         }
         memory::cutover::exchange(&self.target, &self.displaced).map_err(unavailable)?;
         if read(&self.displaced).is_ok_and(|bytes| bytes == self.after) {
             fs::remove_file(&self.displaced).map_err(unavailable)?;
-            return self.directory.sync_all().map_err(unavailable);
+            self.directory.sync_all().map_err(unavailable)?;
+            return record(&mut self.lineage, "rolled-back");
         }
         if read(&self.target).is_ok_and(|bytes| bytes == self.before) {
             let _ = memory::cutover::exchange(&self.target, &self.displaced);
         }
+        record(&mut self.lineage, "conflict-recovery-required")?;
         Err(self.recovery_required())
     }
 
@@ -184,6 +285,54 @@ impl Applied {
             displaced.display()
         ))
     }
+}
+
+fn open_lineage(
+    roots: &Roots,
+    proposal: &Proposal<'_>,
+    token: &str,
+    rollback_of: Option<&str>,
+) -> Result<File, Error> {
+    use memory::format::sha256;
+    let mut directory = open_directory(&roots.data)?;
+    for name in ["repositories", proposal.repository, "harness", "adoptions"] {
+        let path = anchored(&directory).join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => directory.sync_all().map_err(unavailable)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(unavailable(error)),
+        }
+        directory = open_directory(&path)?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(anchored(&directory).join(format!("{token}.jsonl")))
+        .map_err(unavailable)?;
+    let scope = match proposal.scope {
+        Scope::User => "user",
+        Scope::Repository => "repository",
+    };
+    writeln!(
+        file,
+        "{}",
+        serde_json::json!({
+            "outcome": "prepared", "repositoryId": proposal.repository,
+            "scope": scope, "path": proposal.path, "beforeSha256": sha256(proposal.before),
+            "rollbackOf": rollback_of,
+            "afterSha256": sha256(proposal.after),
+        })
+    )
+    .map_err(unavailable)?;
+    file.sync_all().map_err(unavailable)?;
+    directory.sync_all().map_err(unavailable)?;
+    Ok(file)
+}
+
+fn record(file: &mut File, outcome: &str) -> Result<(), Error> {
+    writeln!(file, "{}", serde_json::json!({"outcome": outcome})).map_err(unavailable)?;
+    file.sync_all().map_err(unavailable)
 }
 
 fn anchored(directory: &File) -> PathBuf {
@@ -334,6 +483,38 @@ mod tests {
                         && fs::read(entry.path()).is_ok_and(|content| content == b"original")
                 })
         );
+        let lineage = roots
+            .data
+            .join("repositories")
+            .join(&repo)
+            .join("harness/adoptions");
+        let mut outcomes = Vec::new();
+        for entry in fs::read_dir(lineage).unwrap() {
+            let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+            let rows = text
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(rows[0]["outcome"], "prepared");
+            assert_eq!(rows[0]["repositoryId"], repo);
+            assert!(rows[0]["beforeSha256"].as_str().is_some());
+            outcomes.extend(
+                rows.iter()
+                    .skip(1)
+                    .map(|row| row["outcome"].as_str().unwrap().to_owned()),
+            );
+        }
+        for expected in [
+            "committed",
+            "rolled-back",
+            "conflict-before-exchange",
+            "conflict-recovery-required",
+        ] {
+            assert!(
+                outcomes.iter().any(|outcome| outcome == expected),
+                "{expected}"
+            );
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 }
