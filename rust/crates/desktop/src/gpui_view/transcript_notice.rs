@@ -244,7 +244,7 @@ mod tests {
                 .size_full()
                 .child(super::super::transcript(
                     &self.0,
-                    false,
+                    crate::presentation::Presentation::default(),
                     Rc::new(|_| {}),
                     Rc::new(|_, _, _, _| {}),
                     None,

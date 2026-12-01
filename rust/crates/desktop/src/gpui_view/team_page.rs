@@ -425,6 +425,12 @@ fn button(
     pressed: Option<bool>,
     activate: impl Fn(&mut App) + 'static,
 ) -> Stateful<Div> {
-    super::action_button_with_context(id.clone(), text.into(), label, pressed, Rc::new(activate))
-        .debug_selector(|| id)
+    super::action_button_with_context(
+        id.clone(),
+        text.to_owned(),
+        label,
+        pressed,
+        Rc::new(activate),
+    )
+    .debug_selector(|| id)
 }

@@ -89,11 +89,16 @@ fn editor(
         },
     );
     let input = match input.read(cx) {
-        Ok(input) => div().w_full().h(px(29.)).child(input.view()),
+        Ok(input) => div()
+            .w_full()
+            .h(px(29.))
+            .child(input.view())
+            .into_any_element(),
         Err(error) => div()
             .id(format!("usage-input-error-{label}"))
             .role(Role::Alert)
-            .child(safe_text(error)),
+            .child(safe_text(error))
+            .into_any_element(),
     };
     div()
         .flex()

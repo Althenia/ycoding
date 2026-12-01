@@ -51,6 +51,16 @@ pub(crate) fn action_button_with_body(
     pressed: Option<bool>,
     activate: Rc<dyn Fn()>,
 ) -> Stateful<Div> {
+    action_button_with_context(id, body, label, pressed, Rc::new(move |_| activate()))
+}
+
+fn action_button_with_context(
+    id: String,
+    body: impl IntoElement,
+    label: String,
+    pressed: Option<bool>,
+    activate: Rc<dyn Fn(&mut App)>,
+) -> Stateful<Div> {
     let keyboard = activate.clone();
     div()
         .scene_probe(&id)
@@ -77,11 +87,11 @@ pub(crate) fn action_button_with_body(
         .child(body)
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                keyboard();
+                keyboard(cx);
                 cx.stop_propagation();
             }
         })
-        .on_click(move |_, _, _| activate())
+        .on_click(move |_, _, cx| activate(cx))
 }
 
 pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> Stateful<Div> {
