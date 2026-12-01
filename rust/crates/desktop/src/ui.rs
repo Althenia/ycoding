@@ -1189,6 +1189,7 @@ pub enum Intent {
         revision: u64,
         source: ModelSource,
         service: Service,
+        refresh: bool,
     },
     ChangeService {
         revision: u64,

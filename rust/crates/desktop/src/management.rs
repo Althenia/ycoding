@@ -127,6 +127,7 @@ impl Tab {
                 revision,
                 source,
                 service,
+                refresh: false,
             }
         } else {
             Intent::ReadSystem { revision, source }
@@ -1021,6 +1022,7 @@ mod tests {
                     revision: 7,
                     source: source.clone(),
                     service,
+                    refresh: false,
                 }
             );
         }

@@ -1778,6 +1778,17 @@ impl Desktop {
                     if let Some(revision) = self.state.connection.revision() {
                         self.refresh_remote_pairing(revision);
                     }
+                } else if tab == management::Tab::Providers {
+                    if !self.state.system_busy
+                        && let Some(revision) = self.state.connection.revision()
+                    {
+                        self.write(Intent::ReadService {
+                            revision,
+                            source: self.system_source(),
+                            service: ui::Service::Providers,
+                            refresh: true,
+                        });
+                    }
                 } else {
                     self.open_system(tab);
                 }

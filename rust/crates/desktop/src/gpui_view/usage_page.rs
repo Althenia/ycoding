@@ -10,7 +10,7 @@ use crate::{
     ui::{Intent, Read, State},
     usage::{
         ActivityDay, Control, FILTER_LABELS, IncidentDetail, QuotaSeverity, QuotaWindow, View,
-        incident_bound_label, incident_bounds,
+        incident_bounds, utc_iso_timestamp,
     },
     view::safe_text,
 };
@@ -151,7 +151,7 @@ fn incident_report_fields(
         state.connection.revision()
     );
     let initial = [query.incident_bounds.0, query.incident_bounds.1]
-        .map(|value| value.map(incident_bound_label).unwrap_or_default());
+        .map(|value| value.map(utc_iso_timestamp).unwrap_or_default());
     let fields = window.use_keyed_state(SharedString::from(key.clone()), cx, |_, _| {
         initial.map(|value| Rc::new(RefCell::new(value)))
     });

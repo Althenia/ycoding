@@ -1,0 +1,20 @@
+{
+  "now": 300000,
+  "asOf": 600000,
+  "quota": [
+    {"input":{"state":"estimated","evidence":"medium","exhaustionAt":900000},"summary":"Estimated exhaustion 1970-01-01T00:15:00.000Z · medium evidence"},
+    {"input":{"state":"estimated","evidence":"medium","exhaustionAt":599999},"summary":"Estimated exhaustion now · medium evidence"},
+    {"input":{"state":"estimated","evidence":"low","ratePerHour":12.34},"summary":"Quota burn 12.3 percentage points/hour · low evidence"},
+    {"input":{"state":"estimated","evidence":"medium","projectedUsedAtReset":80},"summary":"Projected at reset 80 percentage points · medium evidence"},
+    {"input":{"state":"estimated","evidence":"medium","ratePerHour":0},"summary":"No increase observed"},
+    {"input":{"state":"exhausted","evidence":"low"},"summary":"Exhausted"},
+    {"input":{"state":"unlimited","evidence":"low"},"summary":"Unlimited"},
+    {"input":{"state":"insufficient","evidence":"insufficient","reason":"Observation stale after 2h"},"summary":"Forecast stale"},
+    {"input":{"state":"insufficient","evidence":"insufficient","reason":"Quota window expired"},"summary":"Forecast expired"},
+    {"input":{"state":"insufficient","evidence":"insufficient"},"summary":"Forecast unavailable"}
+  ],
+  "rates": [
+    {"input":{"providerID":"openai","profile":"Work","modelID":"gpt-5","observedFrom":0,"observedTo":60000,"tokensPerMinute":1234.567,"estimatedUSDPerHour":0.4,"coverage":{"pricedRequests":3,"unpricedRequests":1}},"identity":"openai · Work · gpt-5","tokens":"1,235 tok/min","cost":"~$0.40/hour","partial":true},
+    {"input":{"providerID":"openai","observedFrom":0,"observedTo":60000,"tokensPerMinute":0.02,"estimatedUSDPerHour":0.002,"coverage":{"pricedRequests":1,"unpricedRequests":0}},"identity":"openai · provider default","tokens":"<0.1 tok/min","cost":"<$0.01/hour","partial":false}
+  ]
+}

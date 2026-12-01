@@ -171,7 +171,7 @@ pub(crate) fn incident_bounds(
     Ok((from, through))
 }
 
-pub(crate) fn incident_bound_label(timestamp: u64) -> String {
+pub(crate) fn utc_iso_timestamp(timestamp: u64) -> String {
     let day = date_key(timestamp);
     let seconds = timestamp / 1000 % 86400;
     format!(
@@ -1411,6 +1411,105 @@ fn pricing_metrics(value: &Value, detailed: bool) -> Vec<String> {
     lines
 }
 
+fn forecast_exhaustion(at: u64, now: u64, as_of: u64) -> String {
+    if at <= now.max(as_of) {
+        "now".into()
+    } else {
+        utc_iso_timestamp(at)
+    }
+}
+
+fn forecast_summary(estimate: &Value, now: u64, as_of: u64) -> Option<String> {
+    let amount = |value: f64| {
+        let unit = match text(estimate, "unit") {
+            Some("percent") => "percentage points",
+            Some("usd") => "USD",
+            unit => unit.unwrap_or_default(),
+        };
+        let value = (value * 10.).round() / 10.;
+        format!(
+            "{} {unit}",
+            grouped_decimal(value, usize::from(value.fract() != 0.))
+        )
+        .trim_end()
+        .to_owned()
+    };
+    let evidence =
+        text(estimate, "evidence").map_or_else(String::new, |level| format!(" · {level} evidence"));
+    let label = match text(estimate, "state")? {
+        "exhausted" => "Exhausted".into(),
+        "unlimited" => "Unlimited".into(),
+        "insufficient" => {
+            let reason = text(estimate, "reason").unwrap_or_default();
+            let normalized = reason.to_ascii_lowercase();
+            if reason.starts_with("No increase observed") {
+                "No increase observed".into()
+            } else if normalized.contains("expired") {
+                "Forecast expired".into()
+            } else if normalized.contains("stale") {
+                "Forecast stale".into()
+            } else {
+                "Forecast unavailable".into()
+            }
+        }
+        "estimated" => {
+            if let Some(at) = estimate["exhaustionAt"].as_u64() {
+                format!(
+                    "Estimated exhaustion {}{evidence}",
+                    forecast_exhaustion(at, now, as_of)
+                )
+            } else if let Some(rate) = estimate["ratePerHour"].as_f64() {
+                if rate == 0. {
+                    "No increase observed".into()
+                } else {
+                    format!("Quota burn {}/hour{evidence}", amount(rate))
+                }
+            } else if let Some(projected) = estimate["projectedUsedAtReset"].as_f64() {
+                format!("Projected at reset {}{evidence}", amount(projected))
+            } else {
+                format!("Estimated forecast{evidence}")
+            }
+        }
+        _ => return None,
+    };
+    Some(label)
+}
+
+fn recorded_rate_row(rate: &Value) -> Option<Row> {
+    let provider = text(rate, "providerID")?;
+    let profile = text(rate, "profile").unwrap_or("provider default");
+    let model = text(rate, "modelID").map_or_else(String::new, |model| format!(" · {model}"));
+    let tokens = rate["tokensPerMinute"].as_f64()?;
+    let tokens = if tokens > 0. && tokens < 0.1 {
+        "<0.1".into()
+    } else {
+        let scale = if tokens < 100. { 10. } else { 1. };
+        let tokens = (tokens * scale).round() / scale;
+        grouped_decimal(tokens, usize::from(tokens.fract() != 0.))
+    };
+    let mut lines = vec![format!("{tokens} tok/min")];
+    if let Some(cost) = rate["estimatedUSDPerHour"].as_f64() {
+        let value = if cost > 0. && cost < 0.01 {
+            "<$0.01/hour".into()
+        } else {
+            format!("~{}/hour", usd(cost, 2))
+        };
+        let partial = if rate["coverage"]["unpricedRequests"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        {
+            " · partial"
+        } else {
+            ""
+        };
+        lines.push(format!("{value}{partial}"));
+    }
+    Some(row(
+        format!("Recorded usage · {provider} · {profile}{model}"),
+        lines,
+    ))
+}
+
 fn quota_window(window: &Value, now: u64) -> Option<QuotaWindow> {
     let label = text(window, "label")?.into();
     let group = text(window, "group").map(str::to_owned);
@@ -1845,25 +1944,10 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 report.rows.push(provider_row);
             }
             let forecast = &quota["forecast"];
-            for rate in entries(&forecast["localRates"]) {
-                let Some(provider) = text(rate, "providerID") else {
-                    continue;
-                };
-                let Some(model) = text(rate, "modelID") else {
-                    continue;
-                };
-                report.rows.push(row(
-                    format!("Recorded usage · {provider}/{model}"),
-                    record(
-                        rate,
-                        &[
-                            ("profile", "Profile"),
-                            ("tokensPerMinute", "tok/min"),
-                            ("estimatedUSDPerHour", "Estimated USD/hour"),
-                        ],
-                    ),
-                ));
-            }
+            report
+                .rows
+                .extend(entries(&forecast["localRates"]).filter_map(recorded_rate_row));
+            let as_of = forecast["asOf"].as_u64().unwrap_or(now);
             for estimate in entries(&forecast["quotas"]) {
                 let Some(provider) = text(estimate, "providerID") else {
                     continue;
@@ -1871,16 +1955,18 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 let Some(window) = text(estimate, "windowID") else {
                     continue;
                 };
-                let mut lines = record(
-                    estimate,
-                    &[
-                        ("profile", "Profile"),
-                        ("state", "Forecast"),
-                        ("ratePerHour", "Rate/hour"),
-                        ("reason", "Reason"),
-                    ],
-                );
-                lines.extend(record(&estimate["pace"], &[("verdict", "Pace")]));
+                let mut lines = record(estimate, &[("profile", "Profile")]);
+                lines.extend(forecast_summary(estimate, now, as_of));
+                let pace = &estimate["pace"];
+                match text(pace, "verdict") {
+                    Some("ahead") => lines.push("Ahead".into()),
+                    Some("cutting-it-close") => lines.push("Cutting it close".into()),
+                    Some("will-run-out") => lines.push(pace["exhaustionAt"].as_u64().map_or_else(
+                        || "Will run out".into(),
+                        |at| format!("Will run out {}", forecast_exhaustion(at, now, as_of)),
+                    )),
+                    _ => {}
+                }
                 report
                     .rows
                     .push(row(format!("{provider} · {window}"), lines));
@@ -2060,6 +2146,72 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_forecast_and_recorded_rates_match_pinned_bun_common_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/usage-forecast-presentation.json"
+        ))
+        .unwrap();
+        let now = fixture["now"].as_u64().unwrap();
+        let quotas: Vec<_> = entries(&fixture["quota"])
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut item = entry["input"].clone();
+                item["providerID"] = json!("openai");
+                item["windowID"] = json!(format!("window-{index}"));
+                item["unit"] = json!("percent");
+                item
+            })
+            .collect();
+        let local_rates: Vec<_> = entries(&fixture["rates"])
+            .map(|entry| entry["input"].clone())
+            .collect();
+        let report = present(
+            &Query {
+                view: View::Usage,
+                ..Default::default()
+            },
+            &json!({
+                "status":"ready","quota":{"status":"ready","forecast":{
+                    "asOf":fixture["asOf"],"quotas":quotas,"localRates":local_rates
+                }}
+            }),
+            now,
+        );
+        for (row, expected) in report
+            .rows
+            .iter()
+            .take(local_rates.len())
+            .zip(entries(&fixture["rates"]))
+        {
+            assert_eq!(
+                row.label,
+                format!(
+                    "Recorded usage · {}",
+                    expected["identity"].as_str().unwrap()
+                )
+            );
+            assert_eq!(row.lines[0], expected["tokens"].as_str().unwrap());
+            let suffix = if expected["partial"] == true {
+                " · partial"
+            } else {
+                ""
+            };
+            assert_eq!(
+                row.lines[1],
+                format!("{}{suffix}", expected["cost"].as_str().unwrap())
+            );
+        }
+        for (row, expected) in report
+            .rows
+            .iter()
+            .skip(local_rates.len())
+            .zip(entries(&fixture["quota"]))
+        {
+            assert_eq!(row.lines, [expected["summary"].as_str().unwrap()]);
+        }
+    }
 
     #[test]
     fn usage_matches_bun_quota_and_accounting_labels_from_common_fixture() {
@@ -2861,7 +3013,7 @@ mod tests {
             Some("Incidents could not be read. Refresh to retry.")
         );
 
-        assert_eq!(incident_bound_label(86_400_125), "1970-01-02T00:00:00.125Z");
+        assert_eq!(utc_iso_timestamp(86_400_125), "1970-01-02T00:00:00.125Z");
         assert_eq!(
             incident_bounds("1970-01-02T00:00:00.1Z", "1970-01-02T00:00:00.2Z"),
             Ok((Some(86_400_100), Some(86_400_200)))

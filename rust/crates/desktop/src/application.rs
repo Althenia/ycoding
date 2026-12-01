@@ -826,18 +826,12 @@ async fn run(
                             Job::ServiceChanged { token, revision, service, outcome }
                         });
                     }
-                    Intent::ReadService { revision, source, service } => {
+                    Intent::ReadService { revision, source, service, refresh } => {
                         if workspace.revision() != Some(revision) || lock(&snapshot).system_busy || view.remote_write.is_some() { continue; }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
                         update(&snapshot, |state| {
-                            let previous = crate::view::visible(&state.system, Some(revision));
-                            if service != ui::Service::Providers || previous.is_none_or(|system| system.source != source) {
-                                state.service_attempt = None;
-                            }
-                            state.service_review_required = false;
-                            state.service_notice = None;
-                            state.system = ui::Read::Loading;
+                            begin_service_read(&mut view, state, revision, &source, service, refresh);
                         });
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
@@ -2046,12 +2040,14 @@ fn invalidate_provider_models(
     outcome: &Result<ServiceResult, WorkspaceError>,
 ) {
     if service == ui::Service::Providers && matches!(outcome, Ok(ServiceResult::Applied(_))) {
-        view.model_request = view.model_request.wrapping_add(1);
-        update(snapshot, |state| {
-            state.model_catalog_epoch = state.model_catalog_epoch.wrapping_add(1);
-            state.models = ui::Read::Unavailable;
-        });
+        update(snapshot, |state| invalidate_model_catalog(view, state));
     }
+}
+
+fn invalidate_model_catalog(view: &mut View, state: &mut ui::State) {
+    view.model_request = view.model_request.wrapping_add(1);
+    state.model_catalog_epoch = state.model_catalog_epoch.wrapping_add(1);
+    state.models = ui::Read::Unavailable;
 }
 
 async fn change_service(
@@ -2313,6 +2309,26 @@ enum SystemJobKind {
 }
 
 const DOTS_REFRESH_REQUIRED: &str = "Refresh Dots status before trying again.";
+
+fn begin_service_read(
+    view: &mut View,
+    state: &mut ui::State,
+    revision: u64,
+    source: &ui::ModelSource,
+    service: ui::Service,
+    refresh: bool,
+) {
+    if refresh && service == ui::Service::Providers {
+        invalidate_model_catalog(view, state);
+    }
+    let previous = crate::view::visible(&state.system, Some(revision));
+    if service != ui::Service::Providers || previous.is_none_or(|system| &system.source != source) {
+        state.service_attempt = None;
+    }
+    state.service_review_required = false;
+    state.service_notice = None;
+    state.system = ui::Read::Loading;
+}
 
 fn begin_system_read(state: &mut ui::State) {
     if matches!(&state.system, ui::Read::Failed(message) if message == DOTS_REFRESH_REQUIRED) {
@@ -5247,6 +5263,44 @@ mod workspace_page_tests {
         assert_eq!(view.model_request, 8);
         assert_eq!(lock(&snapshot).model_catalog_epoch, 1);
         assert!(matches!(lock(&snapshot).models, ui::Read::Unavailable));
+    }
+
+    #[test]
+    fn explicit_provider_refresh_resets_review_and_invalidates_models() {
+        let mut state = ui::State {
+            service_review_required: true,
+            service_notice: Some("Review the provider change".into()),
+            models: ui::Read::Loading,
+            ..ui::State::default()
+        };
+        let mut view = View::default();
+        let source = ui::ModelSource::Directory(Some("/fixture".into()));
+        begin_service_read(
+            &mut view,
+            &mut state,
+            7,
+            &source,
+            ui::Service::Providers,
+            false,
+        );
+        assert_eq!(view.model_request, 0);
+        assert!(matches!(state.models, ui::Read::Loading));
+        state.service_review_required = true;
+        state.service_notice = Some("Review the provider change".into());
+        begin_service_read(
+            &mut view,
+            &mut state,
+            7,
+            &source,
+            ui::Service::Providers,
+            true,
+        );
+        assert!(!state.service_review_required);
+        assert!(state.service_notice.is_none());
+        assert!(matches!(state.system, ui::Read::Loading));
+        assert_eq!(view.model_request, 1);
+        assert_eq!(state.model_catalog_epoch, 1);
+        assert!(matches!(state.models, ui::Read::Unavailable));
     }
 
     #[tokio::test]

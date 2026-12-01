@@ -445,15 +445,23 @@ impl Desktop {
                 window,
                 cx,
             ));
-        let header = div().flex().items_end().gap_3().child(search).child(
+        let refresh = if self.state.system_busy {
+            disabled("Refresh providers").into_any_element()
+        } else {
             self.button(
                 "refresh-providers",
                 "Refresh providers",
                 None,
-                Action::System(management::Tab::Providers),
+                Action::RefreshSystem(management::Tab::Providers),
             )
-            .flex_none(),
-        );
+            .into_any_element()
+        };
+        let header = div()
+            .flex()
+            .items_end()
+            .gap_3()
+            .child(search)
+            .child(div().flex_none().child(refresh));
         let result = column().child(header);
         let Some(system) = system else { return result };
         let mut panel = column().min_w_0();
