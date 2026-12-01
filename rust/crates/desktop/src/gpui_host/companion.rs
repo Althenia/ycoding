@@ -436,8 +436,7 @@ impl Desktop {
             &self.companion.focus,
             tab,
             self.companion_running(),
-            palette.chrome,
-            palette.divider,
+            palette,
             content,
             Rc::new(move |action| {
                 let _ = sender.send(super::Action::Companion(action));
@@ -1191,8 +1190,7 @@ fn surface(
     focus: &FocusHandle,
     selected: Tab,
     running: bool,
-    background: u32,
-    edge: u32,
+    palette: presentation::ShellPalette,
     content: Div,
     action: Rc<dyn Fn(Action)>,
 ) -> gpui::Stateful<Div> {
@@ -1208,7 +1206,7 @@ fn surface(
         .px_2()
         .text_size(px(12.))
         .border_b_1()
-        .border_color(rgb(edge));
+        .border_color(rgb(palette.subtle));
     for tab in Tab::tabs(running) {
         let action = action.clone();
         let id = format!("companion-tab-{}", tab.label());
@@ -1255,9 +1253,9 @@ fn surface(
         .track_focus(focus)
         .occlude()
         .min_h_0()
-        .bg(rgb(background))
+        .bg(rgb(palette.chrome))
         .border_l_1()
-        .border_color(rgb(edge))
+        .border_color(rgb(palette.divider))
         .child(tabs)
         .child(scroll_panel(
             "companion-tab-content",
@@ -1464,8 +1462,7 @@ mod tests {
                             &self.panel.focus,
                             Tab::Context,
                             self.running,
-                            0xf9fafb,
-                            0xc9d0d7,
+                            presentation::shell_palette("system", false),
                             column(),
                             Rc::new(move |action| {
                                 seen.borrow_mut().push(match action {
