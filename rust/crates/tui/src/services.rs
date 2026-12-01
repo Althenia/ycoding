@@ -2,6 +2,7 @@ use crate::{
     actions::{Variant, toast},
     chrome::{ERROR, WARNING},
     dialog::{self, PANEL, Panel, SUBDUED, TEXT, row, style},
+    keymap::DIALOG_PROMPT_SUBMIT,
     listing::{Glyph, Item, List, Outcome, Spec, item},
     palette::Command,
     session::{App, Modal},
@@ -313,6 +314,7 @@ pub(crate) enum BrowserStatus {
     StartPrompt {
         input: Editor,
         invalid: bool,
+        leader: Option<Instant>,
     },
     Starting,
     CancelStarting(Instant),
@@ -451,7 +453,7 @@ impl IsolatedBrowser {
     }
 
     fn panel(&self, app: &App, size: (usize, usize)) -> Panel {
-        if let BrowserStatus::StartPrompt { input, invalid } = &self.status
+        if let BrowserStatus::StartPrompt { input, invalid, .. } = &self.status
             && self.origin.current(app)
         {
             return isolated_browser_start_panel(app, input, *invalid, size);
@@ -623,7 +625,10 @@ fn isolated_browser_start_panel(
             false,
         ));
     }
-    let submit = app.keymap.dialog_prompt_hint();
+    let submit = app
+        .keymap
+        .display(DIALOG_PROMPT_SUBMIT)
+        .replace("enter", "Enter");
     let hint = if submit.is_empty() {
         "esc close".into()
     } else {
@@ -1511,11 +1516,29 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
             if !browser.origin.current(app) {
                 return (true, Next::None);
             }
-            let BrowserStatus::StartPrompt { input, invalid } = &mut browser.status else {
+            let BrowserStatus::StartPrompt {
+                input,
+                invalid,
+                leader,
+            } = &mut browser.status
+            else {
                 unreachable!("matched start prompt")
             };
-            if !app.keymap.dialog_prompt_submit(&key) {
-                input.edit(key);
+            if app.keymap.uses_leader(DIALOG_PROMPT_SUBMIT) && app.keymap.leader(&key) {
+                *leader = Some(Instant::now());
+                return (true, Next::None);
+            }
+            let prefixed = leader
+                .take()
+                .is_some_and(|started| started.elapsed() <= app.settings.leader_timeout());
+            if !app
+                .keymap
+                .commands(prefixed, &key)
+                .contains(&DIALOG_PROMPT_SUBMIT)
+            {
+                if !prefixed {
+                    input.edit(key);
+                }
                 return (true, Next::None);
             }
             let Some(url) = validated_isolated_browser_url(&input.text()) else {
@@ -1563,6 +1586,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                 browser.status = BrowserStatus::StartPrompt {
                     input: Editor::default(),
                     invalid: false,
+                    leader: None,
                 };
                 browser.notice = None;
                 (true, Next::None)
@@ -3052,6 +3076,42 @@ mod tests {
             .is_none()
         );
         assert!(render(&app, size).contains("Status unknown"));
+    }
+
+    #[test]
+    fn isolated_browser_start_prompt_accepts_its_configured_leader_submit() {
+        let mut app = app();
+        let size = (56, 20);
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "dialog.prompt.submit": "<leader>s"
+        }})));
+        let read = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+        settle(
+            &mut app,
+            browser_read_result(
+                read,
+                json!({"data": {"mode": "isolated", "state": "stopped"}}),
+            ),
+        );
+        assert!(matches!(key(&mut app, Key::Char('s'), size), Next::None));
+        assert!(render(&app, size).contains("⌃x s confirm"));
+        let url = "https://example.test";
+        assert!(matches!(
+            key(&mut app, Key::Paste(url.into()), size),
+            Next::None
+        ));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        for stroke in [Key::Ctrl('x'), Key::Char('p'), Key::Ctrl('x')] {
+            assert!(matches!(key(&mut app, stroke, size), Next::None));
+        }
+        let Next::Requests(requests) = key(&mut app, Key::Char('s'), size) else {
+            panic!("expected one Start from the scoped leader chord");
+        };
+        assert!(
+            matches!(requests.as_slice(), [Request::IsolatedBrowserStart(_, target)] if target == url)
+        );
+        assert!(matches!(key(&mut app, Key::Ctrl('x'), size), Next::None));
+        assert!(matches!(key(&mut app, Key::Char('s'), size), Next::None));
     }
 
     #[test]
