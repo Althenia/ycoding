@@ -15,6 +15,7 @@ pub(super) struct Page {
     pub(super) state: ui::State,
     pub(super) submit: Rc<dyn Fn(Intent)>,
     pub(super) width: gpui::Pixels,
+    pub(super) open_request: Option<Rc<dyn Fn(RequestKey)>>,
 }
 
 impl RenderOnce for Page {
@@ -312,6 +313,23 @@ impl RenderOnce for Page {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
                         .child(safe_text(&value)),
                 );
+            }
+            if let Some(open) = self.open_request
+                && !crate::view::child_answer_blocked(&self.state)
+                && let Some(question) = crate::view::visible(&self.state.chat.requests, Some(revision))
+                    .and_then(|items| items.iter().find(|item| {
+                        item.owner_session_id == child.session_id &&
+                        matches!(&item.kind, ui::RequestKind::ChildQuestion { parent_id } if parent_id == &data.session_id)
+                    }))
+            {
+                let key = RequestKey::new(revision, question);
+                inspector = inspector.child(action_button(
+                    format!("team-answer-{}", child.session_id),
+                    "Answer".into(),
+                    format!("Answer {}", safe_text(&child.title)),
+                    None,
+                    Rc::new(move || open(key.clone())),
+                ));
             }
             inspector = inspector.child(open_child(
                 "team-open-selected",

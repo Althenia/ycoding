@@ -147,7 +147,9 @@ enum Action {
     PinMode,
     Presentation(PresentationChange),
     Attention(preferences::Attention),
-    Model(Option<ui::ModelIdentity>),
+    Model(ui::ModelChoice),
+    ModelKey(InputCommand),
+    CloseModels,
     Profile(Option<String>),
     Variant(Option<String>),
     ApplyModel,
@@ -202,11 +204,19 @@ struct Desktop {
     session_filter: usize,
     pin_mode: bool,
     model: Option<ui::ModelIdentity>,
+    model_cursor: Option<crate::model_picker::Key>,
+    model_scroll: ScrollHandle,
+    model_return_focus: Option<FocusHandle>,
     profile: Option<String>,
     variant: Option<String>,
     system: Option<management::Tab>,
+    remote_poll: std::time::Instant,
     request: Option<requests::RequestEditor>,
     sent_requests: Vec<RequestKey>,
+    sent_child_answers: Vec<RequestKey>,
+    prompted_child_answer: Option<RequestKey>,
+    suspended_answer: Option<requests::RequestEditor>,
+    suspended_answer_field: Option<Input>,
     find: bool,
     scroll: ScrollHandle,
     retained_transcript: Option<Arc<State>>,
@@ -285,7 +295,7 @@ impl Desktop {
         let completion_keys = Rc::new(RefCell::new(CompletionKeys::default()));
         let dispatch = sender.clone();
         let keys = completion_keys.clone();
-        let composer = Input::new(
+        let composer = Input::composer(
             window,
             cx,
             "Message draft. Enter sends. Shift-Enter inserts a line break.",
@@ -374,11 +384,12 @@ impl Desktop {
                     .await;
                 if root
                     .update_in(cx, |root, window, cx| {
-                        if let Some(root) = &mut root.0
-                            && root.refresh(window, cx)
-                        {
-                            root.update_inputs();
-                            cx.notify();
+                        if let Some(root) = &mut root.0 {
+                            if root.refresh(window, cx) {
+                                root.update_inputs();
+                                cx.notify();
+                            }
+                            root.poll_remote();
                         }
                     })
                     .is_err()
@@ -437,11 +448,19 @@ impl Desktop {
             session_filter: 0,
             pin_mode: false,
             model: None,
+            model_cursor: None,
+            model_scroll: ScrollHandle::new(),
+            model_return_focus: None,
             profile: None,
             variant: None,
             system: None,
+            remote_poll: std::time::Instant::now(),
             request: None,
             sent_requests: Vec::new(),
+            sent_child_answers: Vec::new(),
+            prompted_child_answer: None,
+            suspended_answer: None,
+            suspended_answer_field: None,
             find: false,
             scroll: ScrollHandle::new(),
             retained_transcript: None,
@@ -569,6 +588,7 @@ impl Desktop {
         let prior_page = self.state.page;
         if self.state.connection.revision() != revision {
             self.sent_requests.clear();
+            self.sent_child_answers.clear();
             self.close_request();
             self.draft.model = None;
             self.draft.autonomy = None;
@@ -577,6 +597,7 @@ impl Desktop {
             self.opening_session = None;
             self.chosen_folder = None;
             self.model = None;
+            self.model_cursor = None;
             self.profile = None;
             self.variant = None;
         }
@@ -584,6 +605,9 @@ impl Desktop {
             || self.state.chat.session.as_ref().map(|row| &row.id)
                 != snapshot.chat.session.as_ref().map(|row| &row.id);
         if scope_changed {
+            self.prompted_child_answer = None;
+            self.suspended_answer = None;
+            self.suspended_answer_field = None;
             self.scroll.scroll_to_bottom();
             self.close_request();
             self.find = false;
@@ -601,7 +625,14 @@ impl Desktop {
                 self.scroll.scroll_to_bottom();
             }
         }
+        let child_result = (self.state.chat.child_answer_result
+            != snapshot.chat.child_answer_result)
+            .then(|| snapshot.chat.child_answer_result.clone())
+            .flatten();
         self.state = snapshot;
+        if let Some(result) = child_result {
+            self.settle_child_answer(result, window, cx);
+        }
         self.sync_companion(window, cx);
         self.sync_interaction(window, cx);
         self.read_composer();
@@ -642,6 +673,7 @@ impl Desktop {
             self.chosen_folder = None;
         }
         if matches!(self.state.chat.requests, Read::Ready(_))
+            && !self.inline_child_answer_open()
             && self
                 .request
                 .as_ref()
@@ -660,6 +692,7 @@ impl Desktop {
                 window.focus(&self.focus, cx);
             }
         }
+        self.focus_worker_answer(window, cx);
         self.refresh_tools(window, cx);
         true
     }
@@ -683,6 +716,7 @@ impl Desktop {
 
     fn update_inputs(&mut self) {
         let editable = !self.draft.locked()
+            && !self.inline_child_answer_open()
             && self.state.chat.selected_session.as_ref()
                 == self.state.chat.session.as_ref().map(|row| &row.id);
         let composing = self.composer.is_composing();
@@ -737,6 +771,7 @@ impl Desktop {
             {
                 self.requested_models = Some((revision, source.clone()));
                 self.model = None;
+                self.model_cursor = None;
                 self.profile = None;
                 self.variant = None;
             }
@@ -944,15 +979,20 @@ impl Desktop {
                 window,
                 cx,
                 label,
-                false,
+                id == "request-field-child",
                 Rc::new(move |event| match event {
                     InputEvent::Changed(_) => sender.send(Action::Changed(field.clone())).is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Enter,
-                        ..
+                        shift,
                     } => {
+                        if field == "request-field-child" && shift {
+                            return false;
+                        }
                         if field == "palette" {
                             let _ = sender.send(Action::PaletteKey(InputCommand::Enter));
+                        } else if field == "model-search" {
+                            let _ = sender.send(Action::ModelKey(InputCommand::Enter));
                         }
                         if let Some(action) = enter.as_ref() {
                             let _ = sender.send(action.clone());
@@ -993,6 +1033,20 @@ impl Desktop {
                             | InputCommand::Home
                             | InputCommand::End,
                         ..
+                    } if field == "model-search" => {
+                        if let InputEvent::Command { command, .. } = event {
+                            let _ = sender.send(Action::ModelKey(command));
+                        }
+                        true
+                    }
+                    InputEvent::Command {
+                        command:
+                            InputCommand::Escape
+                            | InputCommand::Up
+                            | InputCommand::Down
+                            | InputCommand::Home
+                            | InputCommand::End,
+                        ..
                     } if field == "palette" => {
                         if let InputEvent::Command { command, .. } = event {
                             let _ = sender.send(Action::PaletteKey(command));
@@ -1019,7 +1073,11 @@ impl Desktop {
         div()
             .flex_none()
             .w_full()
-            .h(px(29.))
+            .h(px(if id == "request-field-child" {
+                44.
+            } else {
+                29.
+            }))
             .child(self.inputs[id].view())
             .into_any_element()
     }
@@ -1038,6 +1096,7 @@ impl Desktop {
                 ),
                 "find" => ("Find in conversation", String::new(), None),
                 "palette" => ("Search commands", String::new(), None),
+                "model-search" => ("Search models", String::new(), None),
                 _ => return,
             };
             self.field(id, label, &initial, enter, window, cx);
@@ -1096,6 +1155,12 @@ impl Desktop {
                 }
             }
             Action::Pane(pane) => {
+                if pane == Pane::Models && self.pane != Pane::Models {
+                    self.model_return_focus = window.focused(cx);
+                    self.focus_field("model-search", window, cx);
+                } else if pane != Pane::Models {
+                    self.model_return_focus = None;
+                }
                 self.pane = pane;
                 self.close_request();
                 self.find = false;
@@ -1160,7 +1225,11 @@ impl Desktop {
                 self.draft.autonomy = mode
             }
             Action::Directory(_) | Action::Autonomy(_) => (),
-            Action::Compose if !composer_on_page(&self.state) => (),
+            Action::Compose
+                if !composer_on_page(&self.state) || self.inline_child_answer_open() =>
+            {
+                ()
+            }
             Action::Compose if self.has_tool_command() => self.send(window, cx),
             Action::Compose => match self.draft.action(&self.state) {
                 ComposerAction::Stop => {
@@ -1183,6 +1252,26 @@ impl Desktop {
                 InputEvent::Changed(_) | InputEvent::SelectionChanged { .. } => {
                     self.read_composer()
                 }
+                InputEvent::ImagePasted(image) => {
+                    if self.draft_sync
+                        || !composer_on_page(&self.state)
+                        || self.opening_session.is_some()
+                        || self.state.chat.selected_session.as_ref()
+                            != self.state.chat.session.as_ref().map(|row| &row.id)
+                    {
+                        return;
+                    }
+                    self.read_composer();
+                    match image.and_then(|image| self.draft.paste_image(image, self.caret, self.selection)) {
+                        Ok(caret) => {
+                            self.notice = None;
+                            self.draft_sync = true;
+                            self.caret = caret;
+                            self.selection = 0;
+                        }
+                        Err(error) => self.notice = Some(error.into()),
+                    }
+                }
                 InputEvent::Command { command, shift } => {
                     self.read_composer();
                     if self.composer.is_composing() || (command == InputCommand::Enter && shift) {
@@ -1195,8 +1284,10 @@ impl Desktop {
                     } else if !self.select_completion(command, window, cx) {
                         match command {
                             InputCommand::Enter
-                                if self.draft.action(&self.state) == ComposerAction::Send
-                                    || self.has_tool_command() =>
+                                if matches!(
+                                    self.draft.action(&self.state),
+                                    ComposerAction::Send | ComposerAction::Retry,
+                                ) || self.has_tool_command() =>
                             {
                                 self.send(window, cx)
                             }
@@ -1227,6 +1318,10 @@ impl Desktop {
                 match field.as_str() {
                     "endpoint" => self.edit_endpoint(),
                     "palette" => self.palette.set_query(self.field_text(&field)),
+                    "model-search" => {
+                        self.model_cursor = None;
+                        self.model_scroll.scroll_to_top_of_item(0);
+                    }
                     "interaction-url" => self.clear_chrome_error(),
                     _ => (),
                 }
@@ -1366,10 +1461,24 @@ impl Desktop {
                     );
                 }
             }
-            Action::Model(model) => {
-                self.model = model;
-                self.profile = None;
-                self.variant = None;
+            Action::Model(choice) => {
+                self.model_cursor = None;
+                self.select_model(choice);
+            }
+            Action::ModelKey(InputCommand::Escape) | Action::CloseModels => {
+                if self.pane == Pane::Models {
+                    self.pane = Pane::Transcript;
+                    let focus = self
+                        .model_return_focus
+                        .take()
+                        .unwrap_or_else(|| self.composer.focus_handle(cx));
+                    window.focus(&focus, cx);
+                }
+            }
+            Action::ModelKey(command) => {
+                if self.pane == Pane::Models {
+                    self.model_key(command);
+                }
             }
             Action::Profile(profile) => {
                 self.profile = profile;
@@ -1379,6 +1488,9 @@ impl Desktop {
             Action::ApplyModel => self.apply_model(),
             Action::DefaultModel => {
                 self.draft.model = None;
+                self.model = None;
+                self.profile = None;
+                self.variant = None;
             }
             Action::System(tab) => self.open_system(tab),
             Action::CloseSystem => {
@@ -1482,6 +1594,7 @@ impl Desktop {
         if self.dialog
             || self.opening_session.is_some()
             || !composer_on_page(&self.state)
+            || self.inline_child_answer_open()
             || self.composer.is_composing()
             || self.state.chat.selected_session.as_ref()
                 != self.state.chat.session.as_ref().map(|row| &row.id)
@@ -1490,6 +1603,10 @@ impl Desktop {
         }
         self.read_composer();
         if !self.draft.locked() && self.draft.text().trim().is_empty() {
+            return;
+        }
+        if !self.draft.locked() && let Some(error) = self.draft.image_prompt_error() {
+            self.notice = Some(error.into());
             return;
         }
         if !self.draft.locked()
@@ -1608,6 +1725,12 @@ impl Desktop {
                 return;
             }
         };
+        if matches!(change, ui::SessionManage::Background | ui::SessionManage::Defer) {
+            if self.write(intent) && from_draft {
+                self.draft.await_command(&self.state);
+            }
+            return;
+        }
         let text = self.draft.text().to_owned();
         self.prompt(
             "Confirm Session action",
@@ -1789,7 +1912,7 @@ impl Desktop {
             .map(|entry| keyboard::shortcut_label(&entry.binding, true))
             .collect::<Vec<_>>()
             .join(", ");
-        palette::native_actions(
+        let mut actions = palette::native_actions(
             palette::actions(&palette::Context {
                 page: self.state.page,
                 selected_session: scope.session.map(|s| s.id.as_str()),
@@ -1801,7 +1924,15 @@ impl Desktop {
                 new_shortcut: (!new_chords.is_empty()).then_some(new_chords),
             }),
             &scope,
-        )
+        );
+        if composer_on_page(&self.state)
+            && !self.inline_child_answer_open()
+            && !self.draft.locked()
+            && !self.draft.text().trim().is_empty()
+        {
+            actions.extend(palette::steer_draft(&scope));
+        }
+        actions
     }
 
     fn palette_key(&mut self, command: InputCommand, window: &mut Window, cx: &mut Context<Root>) {
@@ -1856,6 +1987,8 @@ impl Desktop {
                 window,
                 cx,
             ),
+            palette::Effect::SteerDraft if !self.draft.locked() => self.send(window, cx),
+            palette::Effect::SteerDraft => (),
             palette::Effect::ToggleAnimations => self.handle(
                 Action::Presentation(PresentationChange::Animations(!self.appearance.animations)),
                 window,
@@ -1889,7 +2022,7 @@ impl Desktop {
             palette::Effect::Interaction(run) => self.interaction_palette(run, window, cx),
             palette::Effect::Models => {
                 if self.state.page == Page::Chat {
-                    self.pane = Pane::Models;
+                    self.handle(Action::Pane(Pane::Models), window, cx);
                 }
             }
             palette::Effect::ToggleRail => self.handle(Action::ToggleRail, window, cx),
@@ -1915,6 +2048,12 @@ impl Desktop {
             return;
         }
         self.read_composer();
+        if self.draft.has_images() {
+            self.notice = Some(
+                "Send the pasted images or remove their markers before stashing this draft.".into(),
+            );
+            return;
+        }
         let file = self.layout_path.with_file_name("settings.json");
         let entries = settings::load_stashes(&file);
         let directory = self
@@ -1958,9 +2097,25 @@ impl Desktop {
         window.focus(&self.composer.focus_handle(cx), cx);
     }
 
+    fn poll_remote(&mut self) {
+        let now = std::time::Instant::now();
+        if self.system == Some(management::Tab::RemotePairing)
+            && now >= self.remote_poll
+            && let Some(revision) = self.state.connection.revision()
+            && self.system_current(revision, &self.system_source())
+        {
+            self.remote_poll = now + Duration::from_secs(2);
+            let _ = self.application.submit(Intent::RefreshRemote {
+                revision,
+                source: self.system_source(),
+            });
+        }
+    }
+
     fn open_system(&mut self, tab: management::Tab) {
         if let Some(revision) = self.state.connection.revision() {
             self.system = Some(tab);
+            self.remote_poll = std::time::Instant::now() + Duration::from_secs(2);
             self.write(Intent::ReadSystem {
                 revision,
                 source: self.system_source(),
@@ -2004,7 +2159,13 @@ impl Desktop {
             window,
             cx,
             move |root, _, _| {
-                if root.system_current(revision, &source) {
+                if root.system_current(revision, &source)
+                    && (!matches!(change, ui::SystemChange::RemoteSet(_))
+                        || view::visible(&root.state.system, Some(revision))
+                            .and_then(management::remote_change)
+                            .as_ref()
+                            == Some(&change))
+                {
                     root.write(Intent::ManageSystem {
                         revision,
                         source,
@@ -2231,10 +2392,21 @@ impl Desktop {
                             column()
                                 .flex_none()
                                 .child(gpui_view::pending_inputs(&state, submit.clone()))
+                                .children(self.inline_child_answer(window, cx))
                                 .child(self.composer(edge))
                                 .into_any_element()
                         });
-                    gpui_view::workspace_rows(&state, submit.clone(), workspace_width, composer)
+                    let tx = self.sender.clone();
+                    let open_request: Rc<dyn Fn(RequestKey)> = Rc::new(move |key| {
+                        let _ = tx.send(Action::OpenRequest(key));
+                    });
+                    gpui_view::workspace_rows(
+                        &state,
+                        submit.clone(),
+                        workspace_width,
+                        composer,
+                        Some(open_request),
+                    )
                 }
             }
         };
@@ -2291,6 +2463,8 @@ impl Desktop {
             && (self.companion.focus.contains_focused(window, cx) || !self.companion.docked)
         {
             Some(Action::Companion(companion::Action::Close))
+        } else if state.page == Page::Chat && self.pane == Pane::Models {
+            Some(Action::CloseModels)
         } else {
             None
         };
@@ -2434,7 +2608,8 @@ impl Desktop {
             let _ = tx.send(Action::OpenRequest(key));
         });
         let composer = self.composer(edge);
-        if self.request.is_some() && self.pane == Pane::Requests {
+        if self.request.is_some() && self.pane == Pane::Requests && !self.inline_child_answer_open()
+        {
             return body
                 .child(scroll_panel(
                     "request-detail",
@@ -2443,6 +2618,10 @@ impl Desktop {
                 .child(composer)
                 .into_any_element();
         }
+        let composer = column()
+            .flex_none()
+            .children(self.inline_child_answer(window, cx))
+            .child(composer);
         let pane = match self.pane {
             Pane::Transcript if self.opening_session.is_some() => {
                 div().flex_1().child("Opening Session…").into_any_element()
@@ -2578,7 +2757,7 @@ impl Desktop {
                     Action::FocusComposer,
                 ))
                 .child(self.button("stash-draft", "Stash draft", None, Action::Stash))
-                .child(if enabled {
+                .child(if enabled && !self.inline_child_answer_open() {
                     self.button("compose", label, None, Action::Compose)
                         .into_any_element()
                 } else {

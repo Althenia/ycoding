@@ -4,6 +4,7 @@ mod slash;
 #[path = "../src/stash.rs"]
 #[allow(dead_code)]
 mod stash;
+use ycoding_desktop::usage;
 #[path = "../src/ui.rs"]
 #[allow(dead_code)]
 mod ui;
@@ -403,9 +404,11 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_tur
             identity: identity.clone(),
             name: "Model X".into(),
             enabled: false,
+            context_limit: 128_000,
             variants: vec!["low".into()],
             profiles: vec![ui::ModelProfile {
                 name: "Work".into(),
+                active: false,
                 variants: vec!["high".into()],
             }],
         }],
@@ -897,4 +900,63 @@ fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result(
         completion_status(&trigger, none.len(), CatalogRead::Ready(catalog), failed),
         Some("No matches")
     );
+}
+
+#[test]
+fn child_answer_action_preserves_literal_text_and_yields_to_live_review() {
+    let mut state = connected(7);
+    let request = PendingRequest {
+        id: "qst_exact".into(),
+        owner_session_id: "ses_child".into(),
+        title: "general awaiting input".into(),
+        details: DisplayValue::Text("Continue?".into()),
+        kind: RequestKind::ChildQuestion {
+            parent_id: "ses_parent".into(),
+        },
+    };
+    let key = RequestKey::new(7, &request);
+    let decision = Decision::ChildQuestion {
+        parent_id: "ses_parent".into(),
+        text: "/goal literal\ncontinue".into(),
+    };
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![request.clone()],
+    });
+    assert_eq!(
+        decide(&state, &key, decision.clone()),
+        Some(Intent::Answer(Answer {
+            revision: 7,
+            owner_session_id: request.owner_session_id.clone(),
+            request_id: request.id.clone(),
+            decision: decision.clone(),
+        }))
+    );
+    assert!(
+        decide(
+            &state,
+            &key,
+            Decision::ChildQuestion {
+                parent_id: "ses_other".into(),
+                text: "wrong parent".into()
+            },
+        )
+        .is_none()
+    );
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![
+            request,
+            PendingRequest {
+                id: "grq_first".into(),
+                owner_session_id: "ses_parent".into(),
+                title: "Approve?".into(),
+                details: DisplayValue::Empty,
+                kind: RequestKind::Guardrail {
+                    allow_always: false,
+                },
+            },
+        ],
+    });
+    assert!(decide(&state, &key, decision).is_none());
 }

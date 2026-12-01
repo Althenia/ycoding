@@ -19,6 +19,7 @@ pub mod interaction;
 pub mod keyboard;
 pub mod management;
 pub mod members;
+mod model_picker;
 pub mod palette;
 pub mod pending;
 pub mod preferences;
@@ -31,6 +32,7 @@ pub mod slash;
 pub mod stash;
 pub mod team;
 pub mod ui;
+pub mod usage;
 mod view;
 pub mod workspace;
 

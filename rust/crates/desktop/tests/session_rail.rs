@@ -1,6 +1,7 @@
 #[path = "../src/slash.rs"]
 #[allow(dead_code)]
 mod slash;
+use ycoding_desktop::usage;
 #[path = "../src/ui.rs"]
 #[allow(dead_code)]
 mod ui;

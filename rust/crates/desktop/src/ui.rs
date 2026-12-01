@@ -92,7 +92,13 @@ pub struct State {
     pub sessions: Read<AtRevision<SessionPage>>,
     pub chat: Chat,
     pub workspace: Read<AtRevision<Vec<DisplayRow>>>,
+    pub usage_query: crate::usage::Query,
+    pub usage_error: Option<String>,
+    pub usage_clear_confirm: Option<crate::usage::IncidentTarget>,
+    pub usage_clear_pending: bool,
+    pub usage: Read<AtRevision<crate::usage::Report>>,
     pub models: Read<AtRevision<ModelCatalog>>,
+    pub recent_models: Option<AtRevision<Vec<(u64, ModelChoice)>>>,
     pub opened_directory: Option<AtRevision<Directory>>,
     pub send: Option<SendResult>,
     pub notice: Option<String>,
@@ -242,6 +248,7 @@ pub enum SessionManage {
     Archive,
     Unarchive,
     Background,
+    Defer,
     Delete,
     Compact,
     Redo,
@@ -264,6 +271,7 @@ impl SessionManage {
             "archive" => Some(Self::Archive),
             "unarchive" => Some(Self::Unarchive),
             "background" => Some(Self::Background),
+            "defer" => Some(Self::Defer),
             "delete" => Some(Self::Delete),
             _ => None,
         }
@@ -292,6 +300,7 @@ impl SessionManage {
             Self::Archive => "archive",
             Self::Unarchive => "unarchive",
             Self::Background => "background",
+            Self::Defer => "defer",
             Self::Delete => "delete",
             Self::Compact => "compact",
             Self::Redo | Self::RedoAt(_) => "redo",
@@ -363,6 +372,7 @@ pub struct Chat {
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
     pub transcript_history: Option<TranscriptHistory>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
+    pub child_answer_result: Option<ChildAnswerResult>,
     pub pending_inputs: Read<AtRevision<Vec<PendingInput>>>,
     pub pending_input_busy: bool,
     pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
@@ -423,6 +433,7 @@ pub struct ModelIdentity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelProfile {
     pub name: String,
+    pub active: bool,
     pub variants: Vec<String>,
 }
 
@@ -431,6 +442,7 @@ pub struct ModelItem {
     pub identity: ModelIdentity,
     pub name: String,
     pub enabled: bool,
+    pub context_limit: u64,
     pub variants: Vec<String>,
     pub profiles: Vec<ModelProfile>,
 }
@@ -439,8 +451,8 @@ pub struct ModelItem {
 pub struct ModelCatalog {
     pub source: ModelSource,
     pub items: Vec<ModelItem>,
-    pub current: Option<ModelIdentity>,
-    pub default: Option<ModelIdentity>,
+    pub current: Option<ModelChoice>,
+    pub default: Option<ModelChoice>,
     pub running: bool,
 }
 
@@ -512,6 +524,7 @@ pub enum RequestKind {
     Guardrail { allow_always: bool },
     Form(Vec<FormField>),
     Question(Vec<Question>),
+    ChildQuestion { parent_id: String },
     Review(ReviewKind),
 }
 
@@ -599,6 +612,10 @@ pub enum Decision {
     CancelForm,
     Question(Vec<Vec<String>>),
     RejectQuestion,
+    ChildQuestion {
+        parent_id: String,
+        text: String,
+    },
     Review(ReviewDecision),
 }
 
@@ -621,6 +638,16 @@ pub struct Answer {
     pub owner_session_id: String,
     pub request_id: String,
     pub decision: Decision,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChildAnswerResult {
+    pub attempt: u64,
+    pub revision: u64,
+    pub selected_session_id: String,
+    pub owner_session_id: String,
+    pub request_id: String,
+    pub outcome: Result<(), crate::workspace::WorkspaceError>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -669,6 +696,26 @@ pub enum DraftTarget {
     Existing,
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub struct DraftImage {
+    pub(crate) marker: String,
+    pub(crate) png: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for DraftImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DraftImage")
+            .field("marker", &self.marker)
+            .field("bytes", &self.png.len())
+            .finish()
+    }
+}
+
+impl DraftImage {
+    pub(crate) const MAX_BYTES: usize = 20 * 1024 * 1024;
+    pub(crate) const MAX_TOTAL_BYTES: usize = Self::MAX_BYTES;
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Draft {
     pub revision: u64,
@@ -677,6 +724,7 @@ pub struct Draft {
     pub target: DraftTarget,
     pub text: String,
     pub picks: Vec<crate::slash::MentionPick>,
+    pub images: std::sync::Arc<[DraftImage]>,
     pub restored: Option<std::sync::Arc<crate::session_tools::UndoDraft>>,
     pub revert: Option<String>,
 }
@@ -717,6 +765,7 @@ pub enum Intent {
     RetryConnection,
     Disconnect,
     Show(Page),
+    Usage(crate::usage::Control),
     FindSessions(String),
     MoreSessions {
         revision: u64,
@@ -795,6 +844,10 @@ pub enum Intent {
         forward: bool,
     },
     ReadSystem {
+        revision: u64,
+        source: ModelSource,
+    },
+    RefreshRemote {
         revision: u64,
         source: ModelSource,
     },

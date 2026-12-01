@@ -16,6 +16,59 @@ use ycoding_desktop::{
 mod session_tools;
 
 #[tokio::test]
+async fn defer_reads_effective_state_before_toggling_only_deferral() {
+    use ycoding_desktop::application::SessionChange;
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    for deferred in [false, true] {
+        let client = Script::new(move |request| {
+            Box::pin(async move {
+                let body = request_data(&request);
+                assert_eq!(
+                    get(&body, "params"),
+                    &json_domain(json!({"sessionID": SESSION}))
+                );
+                let next = match operation(&request).diagnostic_name.as_str() {
+                    "session.autonomy.get" => deferred,
+                    "session.autonomy.set" => {
+                        assert_eq!(
+                            get(&body, "payload"),
+                            &json_domain(json!({"defer": !deferred}))
+                        );
+                        !deferred
+                    }
+                    name => panic!("unexpected {name}"),
+                };
+                Ok(success(
+                    request,
+                    json!({"data":{
+                        "mode":"normal",
+                        "permissions":"manual",
+                        "guardrails":"manual",
+                        "answers":"manual",
+                        "effective":{"permissions":"manual","guardrails":"manual","answers":"manual",
+                            "inherited":{},"deferred":next,"guardrailsEnabled":true}
+                    }}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        workspace
+            .manage_session(1, SESSION, SessionChange::Defer)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .calls()
+                .iter()
+                .map(|call| operation(call).diagnostic_name.as_str())
+                .collect::<Vec<_>>(),
+            ["session.autonomy.get", "session.autonomy.set"],
+        );
+    }
+}
+
+#[tokio::test]
 async fn redo_checks_the_staged_revert_before_clearing_it() {
     use ycoding_desktop::application::SessionChange;
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -1156,4 +1209,175 @@ async fn compact_and_rename_send_their_session_operations() {
         get(get(&rename, "payload"), "title"),
         &json_domain(json!("New title"))
     );
+}
+
+#[tokio::test]
+async fn live_subagent_answer_sends_only_literal_text_to_the_exact_current_question() {
+    use ycoding_desktop::{pending::PendingAnswer, ui::Decision};
+    const PARENT: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const CHILD: &str = "ses_22345678-1234-4abc-8def-123456789abc";
+    const QUESTION: &str = "qst_exact";
+    const TEXT: &str = "/goal is literal\nsecond line";
+
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let review = blocked.clone();
+    let client = Script::new(move |request| {
+        let review = review.clone();
+        Box::pin(async move {
+            let task = json!({
+                "sessionID":CHILD,"parentID":PARENT,"description":"Task","agent":"general",
+                "model":{"providerID":"openai","id":"gpt-5.6"},"background":true,
+                "state":"waiting","revision":1,"time":{"created":1,"updated":1},
+                "question":{"id":QUESTION,"text":"Continue?","time":1}
+            });
+            let value = request_data(&request);
+            let data = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    let child =
+                        get(get(&value, "params"), "sessionID") == &json_domain(json!(CHILD));
+                    let mut session = json!({
+                        "id":if child { CHILD } else { PARENT },
+                        "projectID":"prj_example","scope":"bound","cost":0,
+                        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                        "time":{"created":1,"updated":1},"title":"Session","location":{"directory":"/synthetic"}
+                    });
+                    if child {
+                        session["parentID"] = json!(PARENT);
+                    }
+                    json!({"data":session})
+                }
+                "session.subagent.list" => {
+                    let parent =
+                        get(get(&value, "params"), "parentID") == &json_domain(json!(PARENT));
+                    let count = usize::from(parent);
+                    let tasks = if parent { vec![task] } else { vec![] };
+                    json!({"data":{"data":tasks,"summary":{"total":count,"active":count,"running":0,"waiting":count},"cursor":{}}})
+                }
+                "session.guardrail.request.list" if review.load(Ordering::SeqCst) => {
+                    json!({"data":[{
+                        "id":"grq_test","rootSessionID":PARENT,"sessionID":CHILD,
+                        "action":"shell","resources":[],"ruleIDs":[],"reason":"Needs review",
+                        "standard":false,"hardReview":true
+                    }]})
+                }
+                "session.guardrail.request.list"
+                | "session.permission.list"
+                | "session.form.list"
+                | "session.question.list"
+                | "session.review.list" => json!({"data":[]}),
+                "session.subagent.answer" => {
+                    let params = get(&value, "params");
+                    assert_eq!(get(params, "parentID"), &json_domain(json!(PARENT)));
+                    assert_eq!(get(params, "childID"), &json_domain(json!(CHILD)));
+                    assert_eq!(get(params, "questionID"), &json_domain(json!(QUESTION)));
+                    assert_eq!(get(&value, "payload"), &json_domain(json!({"text":TEXT})));
+                    json!({"data":task})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, data))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    for selected in [PARENT, CHILD] {
+        let pending = workspace.pending(selected).await.unwrap();
+        assert_eq!(pending.value.data.child_questions[0].id, QUESTION);
+        for (question, passes) in [("qst_stale", false), (QUESTION, true)] {
+            let result = workspace
+                .answer(PendingAnswer {
+                    revision: 1,
+                    selected_session_id: selected.into(),
+                    owner_session_id: CHILD.into(),
+                    request_id: question.into(),
+                    decision: Decision::ChildQuestion {
+                        parent_id: PARENT.into(),
+                        text: TEXT.into(),
+                    },
+                })
+                .await;
+            assert_eq!(result.is_ok(), passes, "{result:?}");
+        }
+    }
+    blocked.store(true, Ordering::SeqCst);
+    let pending = workspace.pending(PARENT).await.unwrap();
+    let guards = pending.value.data.guardrails.unwrap();
+    assert_eq!(guards[0].owner_session_id, CHILD);
+    let result = workspace
+        .answer(PendingAnswer {
+            revision: 1,
+            selected_session_id: PARENT.into(),
+            owner_session_id: CHILD.into(),
+            request_id: QUESTION.into(),
+            decision: Decision::ChildQuestion {
+                parent_id: PARENT.into(),
+                text: TEXT.into(),
+            },
+        })
+        .await;
+    assert_eq!(
+        result,
+        Err(WorkspaceError::NotSent(
+            "Resolve the pending review before answering."
+        ))
+    );
+    assert_eq!(
+        client
+            .calls()
+            .iter()
+            .filter(|call| operation(call).diagnostic_name == "session.subagent.answer")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn picker_catalog_preserves_reported_context_and_selected_profile() {
+    use ycoding_desktop::workspace::Source;
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let selection =
+                json!({"providerID":"fixture","id":"code","variant":"high","profile":"Work"});
+            let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+            let model = json!({
+                "id":"code","modelID":"api-code","providerID":"fixture","name":"Code",
+                "capabilities":{"tools":true,"input":["text"],"output":["text"]},
+                "variants":[{"id":"low"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,
+                "limit":{"context":128512,"output":96},
+                "profiles":[{"name":"Work","active":false,"variants":["high"]},{"name":"Home","active":true,"variants":["low"]}]
+            });
+            let result = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Draft","location":{"directory":"/synthetic"},"model":selection}})
+                }
+                "session.active" => json!({"data":{}}),
+                "model.list" => json!({"location":location,"data":[model]}),
+                "model.default" => {
+                    let mut model = model;
+                    model["selection"] =
+                        json!({"providerID":"fixture","id":"code","profile":"Home"});
+                    json!({"location":location,"data":model})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, result))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client).unwrap();
+
+    let catalog = workspace
+        .models(Source::Session(SESSION.into()))
+        .await
+        .unwrap()
+        .value;
+    let current = catalog.current.unwrap();
+    assert_eq!(current.profile.as_deref(), Some("Work"));
+    assert_eq!(current.variant.as_deref(), Some("high"));
+    assert_eq!(catalog.default.unwrap().profile.as_deref(), Some("Home"));
+    assert_eq!(catalog.items[0].context_limit, 128_512);
+    assert!(!catalog.items[0].profiles[0].active);
+    assert_eq!(catalog.items[0].profiles[1].name, "Home");
+    assert!(catalog.items[0].profiles[1].active);
 }

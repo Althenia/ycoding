@@ -8,6 +8,7 @@ use gpui::{
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
 mod team_page;
 mod transcript_notice;
+mod usage_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
 
@@ -20,15 +21,15 @@ pub(crate) fn action_button(
     pressed: Option<bool>,
     activate: Rc<dyn Fn()>,
 ) -> Stateful<Div> {
-    action_button_with_context(id, text, label, pressed, Rc::new(move |_| activate()))
+    action_button_with_body(id, text, label, pressed, activate)
 }
 
-fn action_button_with_context(
+pub(crate) fn action_button_with_body(
     id: String,
-    text: String,
+    body: impl IntoElement,
     label: String,
     pressed: Option<bool>,
-    activate: Rc<dyn Fn(&mut App)>,
+    activate: Rc<dyn Fn()>,
 ) -> Stateful<Div> {
     let keyboard = activate.clone();
     div()
@@ -52,14 +53,14 @@ fn action_button_with_context(
         .rounded_sm()
         .cursor_pointer()
         .focus_visible(|style| style.underline())
-        .child(text)
+        .child(body)
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                keyboard(cx);
+                keyboard();
                 cx.stop_propagation();
             }
         })
-        .on_click(move |_, _, cx| activate(cx))
+        .on_click(move |_, _, _| activate())
 }
 
 pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
@@ -198,7 +199,15 @@ pub fn workspace_rows(
     submit: Rc<dyn Fn(Intent)>,
     width: gpui::Pixels,
     composer: Option<AnyElement>,
+    open_request: Option<Rc<dyn Fn(RequestKey)>>,
 ) -> AnyElement {
+    if state.page == ui::Page::Usage {
+        return usage_page::Page {
+            state: state.clone(),
+            submit,
+        }
+        .into_any_element();
+    }
     if state.page == ui::Page::Team {
         return div()
             .flex()
@@ -209,6 +218,7 @@ pub fn workspace_rows(
                 state: state.clone(),
                 submit,
                 width,
+                open_request,
             })
             .children(composer)
             .into_any_element();
@@ -270,6 +280,7 @@ pub(crate) fn request_label(request: &ui::PendingRequest) -> String {
         ui::RequestKind::Guardrail { .. } => "Guardrail review",
         ui::RequestKind::Form(_) => "Form",
         ui::RequestKind::Question(_) => "Question",
+        ui::RequestKind::ChildQuestion { .. } => "Subagent question",
         ui::RequestKind::Review(_) => "Deferred review",
     };
     format!(
@@ -278,6 +289,40 @@ pub(crate) fn request_label(request: &ui::PendingRequest) -> String {
         crate::view::safe_text(&request.owner_session_id),
         crate::view::safe_text(&request.id)
     )
+}
+
+#[derive(IntoElement)]
+pub(crate) struct ChildQuestion {
+    pub(crate) row: ui::PendingRequest,
+    pub(crate) editing: bool,
+}
+
+impl RenderOnce for ChildQuestion {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let amber = match window.appearance() {
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => 0xfed7a3,
+            _ => 0x543600,
+        };
+        div()
+            .id(format!("child-question-{}-{}", self.row.id, self.editing))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_color(rgb(amber))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(crate::view::safe_text(&self.row.title)),
+            )
+            .child(
+                div()
+                    .id("child-question-content")
+                    .min_w_0()
+                    .max_h(gpui::px(82.))
+                    .overflow_y_scroll()
+                    .child(crate::view::display(&self.row.details)),
+            )
+    }
 }
 
 pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoElement {
@@ -301,15 +346,35 @@ pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoEle
         return panel.child("No pending requests for this Session.");
     }
     for item in &requests.value {
+        let child = matches!(item.kind, ui::RequestKind::ChildQuestion { .. });
+        if child {
+            panel = panel.child(ChildQuestion {
+                row: item.clone(),
+                editing: false,
+            });
+            if crate::view::child_answer_blocked(state) {
+                continue;
+            }
+        }
         let title = request_label(item);
         let key = RequestKey::new(requests.revision, item);
         let action = open.clone();
         panel = panel
-            .child(crate::view::display(&item.details))
+            .when(!child, |panel| {
+                panel.child(crate::view::display(&item.details))
+            })
             .child(action_button(
                 format!("request-{}-{}", item.owner_session_id, item.id),
-                title.clone(),
-                format!("Open request: {title}"),
+                if child {
+                    "Answer".into()
+                } else {
+                    title.clone()
+                },
+                if child {
+                    format!("Answer {title}")
+                } else {
+                    format!("Open request: {title}")
+                },
                 None,
                 Rc::new(move || action(key.clone())),
             ));

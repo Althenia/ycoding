@@ -119,6 +119,7 @@ pub enum ComposerAction {
 pub struct DraftEditor {
     text: String,
     picks: Vec<MentionPick>,
+    images: Vec<crate::ui::DraftImage>,
     draft: Option<Draft>,
     failure: Option<String>,
     pub directory: Option<String>,
@@ -139,8 +140,67 @@ impl DraftEditor {
                 self.awaiting = None;
             }
             self.picks.retain(|pick| text.contains(pick.display()));
+            self.images.retain(|image| text.contains(&image.marker));
             self.text = text;
         }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn paste_image(
+        &mut self,
+        png: std::sync::Arc<[u8]>,
+        caret: usize,
+        selection: usize,
+    ) -> Result<usize, &'static str> {
+        use crate::ui::DraftImage;
+        if self.locked() {
+            return Err("Wait for the current send to settle before pasting an image.");
+        }
+        if png.is_empty() || png.len() > DraftImage::MAX_BYTES {
+            return Err("Clipboard images must be between 1 byte and 20 MiB.");
+        }
+        let start = crate::slash::byte_offset(&self.text, caret);
+        let end = crate::slash::byte_offset(&self.text, caret.saturating_add(selection));
+        let mut text = self.text.clone();
+        text.replace_range(start..end, "");
+        let retained = self
+            .images
+            .iter()
+            .filter(|image| text.contains(&image.marker));
+        if retained.clone().count() >= 20
+            || retained.map(|image| image.png.len()).sum::<usize>() + png.len()
+                > DraftImage::MAX_TOTAL_BYTES
+        {
+            return Err("A draft can hold at most 20 images and 20 MiB of image data.");
+        }
+        let marker = (1..)
+            .map(|index| format!("[Image {index}]"))
+            .find(|marker| !text.contains(marker))
+            .expect("finite draft text");
+        text.insert_str(start, &format!("{marker} "));
+        let caret = crate::slash::utf16_offset(&text, start) + marker.len() + 1;
+        // Drop files whose marker was in the selection before the new marker is added.
+        self.images
+            .retain(|image| text.contains(&image.marker) && image.marker != marker);
+        self.edit(text);
+        self.images.push(DraftImage { marker, png });
+        Ok(caret)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn image_prompt_error(&self) -> Option<&'static str> {
+        if self.has_images() && self.text.starts_with('/') {
+            return Some("Send clipboard images in a message so their text markers are preserved.");
+        }
+        self.images
+            .iter()
+            .any(|image| self.text.matches(&image.marker).count() != 1)
+            .then_some("Keep one occurrence of each pasted image marker before sending.")
     }
 
     pub fn picks(&self) -> &[MentionPick] {
@@ -175,6 +235,7 @@ impl DraftEditor {
         if !self.locked() {
             self.text.clear();
             self.picks.clear();
+            self.images.clear();
             self.awaiting = None;
             self.restored = None;
         }
@@ -198,6 +259,7 @@ impl DraftEditor {
             if *text == self.text {
                 self.text.clear();
                 self.picks.clear();
+                self.images.clear();
                 self.restored = None;
             }
             self.awaiting = None;
@@ -219,6 +281,7 @@ impl DraftEditor {
                 self.failure = None;
                 self.text.clear();
                 self.picks.clear();
+                self.images.clear();
                 self.restored = None;
                 self.model = None;
                 self.autonomy = None;
@@ -319,6 +382,7 @@ impl DraftEditor {
                     target,
                     text: self.text.clone(),
                     picks: self.picks.clone(),
+                    images: self.images.clone().into(),
                     restored,
                     revert,
                 }
@@ -477,6 +541,19 @@ impl RequestKey {
     }
 }
 
+pub fn child_answer_blocked(state: &State) -> bool {
+    visible(&state.chat.requests, state.connection.revision()).is_none_or(|items| {
+        items.iter().any(|item| {
+            matches!(
+                item.kind,
+                RequestKind::Guardrail { .. }
+                    | RequestKind::Permission { .. }
+                    | RequestKind::Form(_)
+            )
+        })
+    })
+}
+
 pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Intent> {
     let kind = &key.current(state)?.kind;
     let mut decision = decision;
@@ -505,6 +582,18 @@ pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Int
                                 || question.choices.iter().any(|item| item.value == *choice)
                         })
                 })
+        }
+        (
+            RequestKind::ChildQuestion { parent_id },
+            D::ChildQuestion {
+                parent_id: expected,
+                text,
+            },
+        ) => {
+            parent_id == expected
+                && !child_answer_blocked(state)
+                && !text.trim().is_empty()
+                && text.encode_utf16().count() <= 65_536
         }
         (RequestKind::Review(K::SubagentQuestion), D::Review(R::SubagentQuestion(text))) => {
             !text.trim().is_empty()
@@ -1301,4 +1390,21 @@ pub fn pairing<'a>(
     visible(&state.system, Some(revision))
         .filter(|system| &system.source == source)
         .and_then(|system| system.pairing.as_ref())
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_paste_stages_unique_editable_markers_at_utf16_caret() {
+        let mut editor = DraftEditor::default();
+        editor.edit("🌱 next [Image 1]".into());
+        let image = std::sync::Arc::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        assert_eq!(editor.paste_image(image, 3, 5), Ok(13));
+        assert_eq!(editor.text(), "🌱 [Image 2] [Image 1]");
+        assert_eq!(editor.images[0].marker, "[Image 2]");
+        editor.edit("🌱 next [Image 1]".into());
+        assert!(editor.images.is_empty());
+    }
 }

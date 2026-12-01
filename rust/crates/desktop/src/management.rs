@@ -178,25 +178,35 @@ fn controls(view: &SystemView, tab: Tab, session: bool, busy: bool) -> Vec<Contr
             ),
         ],
         Tab::RemotePairing => {
-            let read = !busy && !view.sections.is_empty();
-            vec![
-                control("Pair browser", SystemChange::BrowserStart, session),
-                control("Enable remote access", SystemChange::RemoteSet(true), read),
-                control(
-                    "Disable remote access",
-                    SystemChange::RemoteSet(false),
-                    read,
-                ),
-            ]
+            let mut controls = vec![control("Pair browser", SystemChange::BrowserStart, session)];
+            if let Some(change) = remote_change(view) {
+                controls.push(control("Remote connection", change, !busy));
+            }
+            controls
         }
         _ => Vec::new(),
+    }
+}
+
+pub fn remote_change(view: &SystemView) -> Option<SystemChange> {
+    let Some(DisplayValue::Fields(fields)) = view.sections.get("Remote") else {
+        return None;
+    };
+    match fields.get("state") {
+        Some(DisplayValue::Text(state)) if state == "off" => Some(SystemChange::RemoteSet(true)),
+        Some(DisplayValue::Text(state))
+            if matches!(state.as_str(), "connecting" | "on" | "error") =>
+        {
+            Some(SystemChange::RemoteSet(false))
+        }
+        _ => None,
     }
 }
 
 pub fn prompt(change: &SystemChange) -> String {
     match change {
         SystemChange::RemoteSet(true) => {
-            "Enable remote access to every Session on this backend?".into()
+            "Enable remote access? Connecting grants the machine owner access to every existing and future Session on this backend.".into()
         }
         SystemChange::RemoteSet(false) => "Disable remote access?".into(),
         SystemChange::BrowserStart => "Start browser pairing for this Session?".into(),
@@ -221,7 +231,7 @@ mod tests {
             "Remote".into(),
             DisplayValue::Fields(BTreeMap::from([(
                 "state".into(),
-                DisplayValue::Text("disabled".into()),
+                DisplayValue::Text("off".into()),
             )])),
         );
         sections.insert("Plugins".into(), DisplayValue::List(Vec::new()));
@@ -307,11 +317,7 @@ mod tests {
                 .iter()
                 .map(|control| (control.label.as_str(), control.enabled))
                 .collect::<Vec<_>>(),
-            vec![
-                ("Pair browser", false),
-                ("Enable remote access", true),
-                ("Disable remote access", true)
-            ]
+            vec![("Pair browser", false), ("Remote connection", true)]
         );
         assert_eq!(remote.controls[1].change, SystemChange::RemoteSet(true));
         assert_eq!(
@@ -320,11 +326,21 @@ mod tests {
         );
         assert_eq!(
             prompt(&remote.controls[1].change),
-            "Enable remote access to every Session on this backend?"
+            "Enable remote access? Connecting grants the machine owner access to every existing and future Session on this backend."
         );
         assert_eq!(
             prompt(&SystemChange::RemoteSet(false)),
             "Disable remote access?"
+        );
+        if let Some(DisplayValue::Fields(fields)) = view.sections.get_mut("Remote") {
+            fields.insert("state".into(), DisplayValue::Text("connecting".into()));
+        }
+        let active = body(&view, Tab::RemotePairing, None, false);
+        assert_eq!(active.controls[1].change, SystemChange::RemoteSet(false));
+        view.sections.remove("Remote");
+        assert_eq!(
+            body(&view, Tab::RemotePairing, None, false).controls.len(),
+            1
         );
         view.pairing = Some(Pairing {
             secret: "secret".into(),

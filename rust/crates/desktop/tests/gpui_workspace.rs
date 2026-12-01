@@ -30,6 +30,7 @@ impl Render for Workspace {
                 Rc::new(move |intent| actions.borrow_mut().push(intent)),
                 window.viewport_size().width,
                 master_draft,
+                None,
             ))
     }
 }

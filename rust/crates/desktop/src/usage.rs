@@ -1,0 +1,1405 @@
+//! Requests and presentation for the native Desktop Usage route.
+
+use serde_json::{Value, json};
+
+use crate::{
+    ui::AtRevision,
+    workspace::{Source, Workspace, WorkspaceError, field, location_scope, machine},
+};
+
+const DAY: u64 = 86_400_000;
+const SORTS: [&str; 9] = [
+    "key",
+    "steps",
+    "input",
+    "output",
+    "reasoning",
+    "cacheRead",
+    "cacheWrite",
+    "tokens",
+    "cost",
+];
+const GROUPS: [&str; 11] = [
+    "model",
+    "provider",
+    "provider-profile-model",
+    "provider-model",
+    "model-id",
+    "profile",
+    "session",
+    "project",
+    "agent",
+    "prompt",
+    "task",
+];
+const FILTER_KEYS: [&str; 4] = ["providerID", "profile", "modelID", "selectedEffort"];
+pub const FILTER_LABELS: [&str; 4] = [
+    "Provider",
+    "Recorded profile",
+    "Model ID",
+    "Selected effort",
+];
+
+fn cycle(values: &[&'static str], current: &str) -> &'static str {
+    values[values
+        .iter()
+        .position(|value| *value == current)
+        .map_or(0, |index| (index + 1) % values.len())]
+}
+
+fn utc_date(label: &str) -> Option<u64> {
+    let (year, rest) = label.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    if year.len() != 4
+        || month.len() != 2
+        || day.len() != 2
+        || ![year, month, day]
+            .iter()
+            .all(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
+    let month = month.parse::<i64>().ok()?;
+    let day = day.parse::<i64>().ok()?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    u64::try_from(era * 146_097 + day_of_era - 719_468)
+        .ok()
+        .map(|days| days * DAY)
+}
+
+fn date_key(timestamp: u64) -> String {
+    let day = (timestamp / DAY) as i64 + 719_468;
+    let era = day / 146_097;
+    let day_of_era = day - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_of_year = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_of_year + 2) / 5 + 1;
+    let month = month_of_year + if month_of_year < 10 { 3 } else { -9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn utc_timestamp(timestamp: u64) -> String {
+    let day = date_key(timestamp);
+    let seconds = timestamp / 1000 % 86400;
+    format!(
+        "{day} {:02}:{:02}:{:02} UTC",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn parse_range(value: &str) -> Option<(u64, u64)> {
+    let (from, to) = value.split_once("..")?;
+    let (from, to) = (utc_date(from.trim())?, utc_date(to.trim())?);
+    (from < to).then_some((from, to))
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum View {
+    #[default]
+    Overview,
+    Usage,
+    Models,
+    Daily,
+    Hourly,
+    Monthly,
+    Sessions,
+    Projects,
+    Stats,
+    Agents,
+    Prompts,
+    Tasks,
+    Incidents,
+}
+
+impl View {
+    pub const ALL: [Self; 13] = [
+        Self::Overview,
+        Self::Usage,
+        Self::Models,
+        Self::Daily,
+        Self::Hourly,
+        Self::Monthly,
+        Self::Sessions,
+        Self::Projects,
+        Self::Stats,
+        Self::Agents,
+        Self::Prompts,
+        Self::Tasks,
+        Self::Incidents,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Usage => "Usage",
+            Self::Models => "Models",
+            Self::Daily => "Daily",
+            Self::Hourly => "Hourly",
+            Self::Monthly => "Monthly",
+            Self::Sessions => "Sessions",
+            Self::Projects => "Projects",
+            Self::Stats => "Stats",
+            Self::Agents => "Agents",
+            Self::Prompts => "Prompts",
+            Self::Tasks => "Tasks",
+            Self::Incidents => "Incidents",
+        }
+    }
+
+    fn group(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Models => "model",
+            Self::Daily | Self::Stats => "day",
+            Self::Hourly => "hour",
+            Self::Monthly => "month",
+            Self::Sessions => "session",
+            Self::Projects => "project",
+            Self::Agents => "agent",
+            Self::Prompts => "prompt",
+            Self::Tasks => "task",
+            Self::Overview | Self::Usage | Self::Incidents => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Query {
+    pub view: View,
+    pub offset: u64,
+    pub days: Option<u64>,
+    pub ascending: Option<bool>,
+    pub group_incidents_by_agent: bool,
+    pub incident: Option<IncidentTarget>,
+    pub custom: Option<(u64, u64)>,
+    pub group: Option<&'static str>,
+    pub sort: Option<&'static str>,
+    pub filters: [Option<String>; 4],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Control {
+    Select(View),
+    Refresh,
+    Previous,
+    Next,
+    CycleRange,
+    ToggleOrder,
+    CycleSort,
+    CycleGroup,
+    CustomRange(String),
+    Filter(usize, String),
+    ToggleIncidentGroup,
+    SelectIncident(IncidentTarget),
+    AskClear(IncidentTarget),
+    ConfirmClear(IncidentTarget),
+    CancelClear,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub label: String,
+    pub lines: Vec<String>,
+    pub incident: Option<IncidentTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IncidentTarget {
+    pub provider: String,
+    pub model: String,
+    pub agent: Option<String>,
+}
+
+impl IncidentTarget {
+    pub fn label(&self) -> String {
+        let base = format!("{}/{}", self.provider, self.model);
+        self.agent
+            .as_ref()
+            .map_or_else(|| base.clone(), |agent| format!("{base} · {agent}"))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    pub rows: Vec<Row>,
+    pub next: Option<u64>,
+    pub status: Option<String>,
+    pub preparing: bool,
+    pub activity: Vec<ActivityDay>,
+    pub incident_details: Vec<Row>,
+    pub guidance_clear: Option<IncidentTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityDay {
+    pub date: String,
+    pub tokens: u64,
+    pub level: u8,
+}
+
+impl Query {
+    pub fn report_controls(&self) -> bool {
+        self.view.group().is_some() && self.view != View::Stats
+    }
+
+    pub fn sort_controls(&self) -> bool {
+        self.view == View::Overview || self.report_controls()
+    }
+
+    pub fn scope_filters(&self) -> bool {
+        self.view.group().is_some()
+    }
+
+    pub fn controls(&self) -> bool {
+        self.view.group().is_some() && self.view != View::Stats || self.view == View::Incidents
+    }
+
+    pub fn change(&mut self, control: Control, next: Option<u64>) -> Result<(), &'static str> {
+        let keep_incident = matches!(
+            &control,
+            Control::Refresh | Control::Select(View::Incidents)
+        );
+        match control {
+            Control::Select(view) if self.view != view => {
+                let retain = self.scope_filters() && view.group().is_some();
+                *self = Self {
+                    view,
+                    days: retain.then_some(self.days).flatten(),
+                    custom: retain.then_some(self.custom).flatten(),
+                    filters: if retain {
+                        self.filters.clone()
+                    } else {
+                        Default::default()
+                    },
+                    ..Self::default()
+                }
+            }
+            Control::Select(_) | Control::Refresh => {}
+            Control::Previous => self.offset = self.offset.saturating_sub(100),
+            Control::Next => self.offset = next.unwrap_or(self.offset),
+            Control::CycleRange => {
+                if self.custom.take().is_some() {
+                    self.days = None;
+                    self.offset = 0;
+                    self.incident = None;
+                    return Ok(());
+                }
+                self.days = match self.days {
+                    None => Some(7),
+                    Some(7) => Some(30),
+                    _ => None,
+                };
+                self.offset = 0;
+            }
+            Control::ToggleOrder if self.sort_controls() => {
+                self.ascending = Some(!self.ascending());
+                self.offset = 0;
+            }
+            Control::CycleSort if self.sort_controls() => {
+                let current = self.sort_key();
+                self.sort = Some(cycle(&SORTS, current));
+                self.ascending = None;
+                self.offset = 0;
+            }
+            Control::CycleGroup if self.report_controls() => {
+                let current = self.group_key().unwrap_or("model");
+                self.group = Some(cycle(&GROUPS, current));
+                self.offset = 0;
+            }
+            Control::CustomRange(value) => {
+                if value.trim().is_empty() {
+                    self.custom = None;
+                    self.days = None;
+                } else {
+                    self.custom = Some(
+                        parse_range(&value)
+                            .ok_or("Enter From..To UTC dates (YYYY-MM-DD..YYYY-MM-DD).")?,
+                    );
+                    self.days = None;
+                }
+                self.offset = 0;
+            }
+            Control::Filter(index, value) => {
+                let value = value.trim();
+                let field = self.filters.get_mut(index).ok_or("Unknown Usage filter.")?;
+                if value.len() > 256 || value.chars().any(char::is_control) {
+                    return Err("Enter a single Usage filter value of at most 256 bytes.");
+                }
+                *field = (!value.is_empty()).then(|| value.to_owned());
+                self.offset = 0;
+            }
+            Control::ToggleIncidentGroup if self.view == View::Incidents => {
+                self.group_incidents_by_agent = !self.group_incidents_by_agent;
+                self.offset = 0;
+            }
+            Control::SelectIncident(target) if self.view == View::Incidents => {
+                self.incident = Some(target);
+                return Ok(());
+            }
+            _ => {}
+        }
+        if !keep_incident {
+            self.incident = None;
+        }
+        Ok(())
+    }
+
+    fn ascending(&self) -> bool {
+        self.ascending.unwrap_or(self.sort_key() == "key")
+    }
+
+    pub fn sort_key(&self) -> &'static str {
+        self.sort.unwrap_or(match self.view {
+            View::Daily | View::Hourly | View::Monthly | View::Stats => "key",
+            View::Overview => "cost",
+            _ => "tokens",
+        })
+    }
+
+    pub fn group_key(&self) -> Option<&'static str> {
+        self.group.or_else(|| self.view.group())
+    }
+
+    fn range(&self, query: &mut Value, now: u64) {
+        let today = now / DAY;
+        let tomorrow = (today + 1) * DAY;
+        let (from, to) = if self.view == View::Stats {
+            (
+                (today.saturating_sub((today + 4) % 7 + 51 * 7)) * DAY,
+                tomorrow,
+            )
+        } else if let Some(bounds) = self.custom {
+            bounds
+        } else if let Some(days) = self.days {
+            (tomorrow.saturating_sub(days * DAY), tomorrow)
+        } else {
+            return;
+        };
+        query["from"] = json!(from);
+        query["to"] = json!(to);
+    }
+
+    fn operation(&self, refresh: bool, now: u64) -> (&'static str, Value) {
+        if self.view == View::Incidents {
+            let mut query = json!({
+                "group": if self.group_incidents_by_agent { "agent" } else { "model" },
+                "offset": self.offset,
+                "limit": 100,
+            });
+            self.range(&mut query, now);
+            return ("incident.report", json!({"query": query}));
+        }
+
+        let mut payload = json!({});
+        if refresh {
+            payload["refresh"] = json!(true);
+        }
+        if let Some(group) = self.group_key() {
+            let mut query = json!({
+                "group": group,
+                "offset": self.offset,
+                "limit": if self.view == View::Stats { 200 } else { 100 },
+                "sort": self.sort_key(),
+                "order": if self.ascending() { "asc" } else { "desc" },
+            });
+            self.range(&mut query, now);
+            for (key, value) in FILTER_KEYS.into_iter().zip(&self.filters) {
+                if let Some(value) = value {
+                    query[key] = json!(value);
+                }
+            }
+            if self.view == View::Stats {
+                let mut model = query.clone();
+                model["group"] = json!("model");
+                model["sort"] = json!("tokens");
+                model["order"] = json!("desc");
+                model["limit"] = json!(1);
+                let mut sessions = query.clone();
+                sessions["group"] = json!("session");
+                sessions["limit"] = json!(1);
+                payload["daily"] = query;
+                payload["monthly"] = model;
+                payload["breakdown"] = sessions;
+            } else {
+                payload["breakdown"] = query;
+            }
+        }
+        ("usage.dashboard", json!({"payload": payload}))
+    }
+}
+
+pub(crate) fn invalidated(value: Option<&Value>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let event = value
+        .get("event")
+        .filter(|event| event.is_object())
+        .unwrap_or(value);
+    matches!(
+        event
+            .get("type")
+            .or_else(|| event.get("typeName"))
+            .and_then(Value::as_str),
+        Some(
+            "server.connected"
+                | "session.usage.updated"
+                | "session.execution.started"
+                | "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted"
+        )
+    )
+}
+
+pub(crate) async fn read(
+    workspace: &Workspace,
+    revision: u64,
+    selected: Option<&str>,
+    query: &Query,
+    refresh: bool,
+) -> Result<AtRevision<Report>, WorkspaceError> {
+    let lease = workspace.lease(Some(revision), false)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let (operation, input) = query.operation(refresh, now);
+    let result = workspace
+        .read(&lease, operation, machine(), input.clone())
+        .await?;
+    let mut value = field(&result, "data")?.clone();
+    // Stats spans a year and may require two bounded daily pages. Keep the
+    // original summary and discard mixed revisions if new usage arrives.
+    if query.view == View::Stats && value["status"] == "ready" {
+        let mut offset = value["daily"]["nextOffset"].as_u64();
+        while let Some(next) = offset.filter(|next| *next <= 366) {
+            let mut daily = input["payload"]["daily"].clone();
+            daily["offset"] = json!(next);
+            let response = workspace
+                .read(
+                    &lease,
+                    operation,
+                    machine(),
+                    json!({"payload":{"daily":daily}}),
+                )
+                .await?;
+            let response = field(&response, "data")?;
+            if response["status"] != "ready" || response["revision"] != value["revision"] {
+                value = json!({"status":"preparing"});
+                break;
+            }
+            let following = &response["daily"];
+            if let (Some(rows), Some(extra)) = (
+                value["daily"]["rows"].as_array_mut(),
+                following["rows"].as_array(),
+            ) {
+                rows.extend(extra.iter().cloned());
+            }
+            offset = following["nextOffset"]
+                .as_u64()
+                .filter(|offset| *offset > next);
+        }
+    }
+    let mut report = present(query, &value, now);
+    if query.view == View::Incidents {
+        let target = query
+            .incident
+            .as_ref()
+            .filter(|target| {
+                report
+                    .rows
+                    .iter()
+                    .any(|row| row.incident.as_ref() == Some(*target))
+            })
+            .or_else(|| report.rows.first().and_then(|row| row.incident.as_ref()));
+        if let Some(target) = target {
+            let model = json!({"provider":target.provider,"model":target.model});
+            let mut recent = model.clone();
+            recent["limit"] = json!(20);
+            if let Some(agent) = &target.agent {
+                recent["agent"] = json!(agent);
+            }
+            let recent = workspace.read(
+                &lease,
+                "incident.recent",
+                machine(),
+                json!({"query":recent}),
+            );
+            let guidance = async {
+                let source =
+                    selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
+                let Ok((directory, None)) = workspace.source_at(&lease, &source).await else {
+                    return (
+                        row(
+                            "Guidance",
+                            vec!["Model guidance requires an active Location.".into()],
+                        ),
+                        false,
+                    );
+                };
+                let result = workspace
+                    .read(
+                        &lease,
+                        "incident.guidance.get",
+                        location_scope(&directory),
+                        json!({"query":model}),
+                    )
+                    .await;
+                let Ok(result) = result else {
+                    return (
+                        row(
+                            "Guidance",
+                            vec!["Guidance could not be loaded. Refresh to retry.".into()],
+                        ),
+                        false,
+                    );
+                };
+                let guidance = &result["data"];
+                let value = text(guidance, "text");
+                let mut lines = vec![value.unwrap_or("No guidance for this model").into()];
+                if guidance["enabled"] == false {
+                    lines.push("Guidance disabled for this Location".into());
+                }
+                if let Some(at) = guidance["clearedAt"].as_u64() {
+                    lines.push(format!("Cleared {}", utc_timestamp(at)));
+                }
+                (row("Guidance", lines), value.is_some())
+            };
+            let (recent, (guidance, can_clear)) = tokio::join!(recent, guidance);
+            report.guidance_clear = can_clear.then(|| target.clone());
+            let mut lines = match recent {
+                Ok(result) => entries(&result["data"]["items"])
+                    .map(incident_summary)
+                    .collect(),
+                Err(_) => vec!["Recent incidents could not be loaded. Refresh to retry.".into()],
+            };
+            if lines.is_empty() {
+                lines.push("No recent incidents.".into());
+            }
+            report.incident_details = vec![
+                row(target.label(), Vec::new()),
+                guidance,
+                row("Recent incidents", lines),
+            ];
+        }
+    }
+    Ok(AtRevision {
+        revision,
+        value: report,
+    })
+}
+
+pub(crate) async fn clear_guidance(
+    workspace: &Workspace,
+    revision: u64,
+    selected: Option<&str>,
+    target: &IncidentTarget,
+) -> Result<(), WorkspaceError> {
+    let lease = workspace.lease(Some(revision), true)?;
+    let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
+    let (directory, workspace_id) = workspace.source_at(&lease, &source).await?;
+    if workspace_id.is_some() {
+        return Err(WorkspaceError::NotSent(
+            "Model guidance needs an unambiguous Location.",
+        ));
+    }
+    workspace
+        .mutate(
+            &lease,
+            "incident.guidance.clear",
+            location_scope(&directory),
+            json!({"query":{"provider":target.provider,"model":target.model}}),
+        )
+        .await?;
+    Ok(())
+}
+
+fn incident_summary(item: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(at) = item["time"].as_u64() {
+        parts.push(utc_timestamp(at));
+    }
+    parts.extend(record(item, &[("kind", "Kind"), ("category", "Category")]));
+    let rules = entries(&item["ruleIDs"])
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !rules.is_empty() {
+        parts.push(rules.join(", "));
+    }
+    if let Some(model) = identity(&item["target"]) {
+        parts.push(format!("Fallback to {model}"));
+    }
+    parts.join(" · ")
+}
+
+fn entries(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key].as_str().filter(|value| !value.is_empty())
+}
+
+fn value_label(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(value) => Some(value.to_string()),
+        Value::String(value) if !value.is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn record(value: &Value, fields: &[(&str, &str)]) -> Vec<String> {
+    fields
+        .iter()
+        .filter_map(|(key, label)| Some(format!("{label} {}", value_label(&value[*key])?)))
+        .collect()
+}
+
+fn row(label: impl Into<String>, lines: Vec<String>) -> Row {
+    Row {
+        label: label.into(),
+        lines,
+        incident: None,
+    }
+}
+
+fn identity(value: &Value) -> Option<String> {
+    let mut label = format!("{}/{}", text(value, "providerID")?, text(value, "id")?);
+    if let Some(variant) = text(value, "variant") {
+        label.push_str(&format!(" · {variant}"));
+    }
+    if let Some(profile) = text(value, "profile") {
+        label.push_str(&format!(" · profile {profile}"));
+    }
+    Some(label)
+}
+
+fn token_count(value: &Value) -> u64 {
+    let tokens = &value["tokens"];
+    [
+        &tokens["input"],
+        &tokens["output"],
+        &tokens["reasoning"],
+        &tokens["cache"]["read"],
+        &tokens["cache"]["write"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_u64)
+    .fold(0, u64::saturating_add)
+}
+
+fn activity(daily: &Value, now: u64) -> Vec<ActivityDay> {
+    let today = now / DAY;
+    let first = today.saturating_sub((today + 4) % 7 + 51 * 7);
+    let by_date = entries(&daily["rows"])
+        .filter_map(|row| Some((text(row, "key")?.get(..10)?, token_count(row))))
+        .collect::<std::collections::HashMap<_, _>>();
+    let maximum = by_date.values().copied().max().unwrap_or(0).max(1);
+    (first..=today)
+        .map(|day| {
+            let date = date_key(day * DAY);
+            let tokens = by_date.get(date.as_str()).copied().unwrap_or(0);
+            let level = if tokens == 0 {
+                0
+            } else {
+                (1 + ((tokens as u128 * 4) / maximum as u128).min(3)) as u8
+            };
+            ActivityDay {
+                date,
+                tokens,
+                level,
+            }
+        })
+        .collect()
+}
+
+fn streaks(activity: &[ActivityDay]) -> (usize, usize) {
+    let mut longest = 0;
+    let mut current = 0;
+    for (index, day) in activity.iter().enumerate() {
+        if day.tokens > 0 {
+            current += 1;
+            longest = longest.max(current);
+        } else if index + 1 < activity.len() {
+            current = 0;
+        }
+    }
+    (current, longest)
+}
+
+fn metrics(value: &Value) -> Vec<String> {
+    let mut lines = record(
+        value,
+        &[
+            ("logical", "Steps"),
+            ("requests", "Steps"),
+            ("physical", "Physical calls"),
+            ("helpers", "Helpers"),
+            ("continued", "Continued"),
+            ("fallback", "Fallback"),
+        ],
+    );
+    let tokens = &value["tokens"];
+    lines.extend(record(
+        tokens,
+        &[
+            ("input", "Input"),
+            ("output", "Output"),
+            ("reasoning", "Reasoning"),
+        ],
+    ));
+    lines.extend(record(&tokens["cache"], &[("write", "Cache write")]));
+    if let Some(read) = value_label(&tokens["cache"]["read"]) {
+        match value["cacheReadReported"].as_bool() {
+            Some(true) => lines.push(format!("Cache read {read}")),
+            Some(false)
+                if tokens["cache"]["read"]
+                    .as_f64()
+                    .is_some_and(|value| value > 0.0) =>
+            {
+                lines.push(format!("Cache read ≥{read}"));
+            }
+            _ => {}
+        }
+    }
+    let known_tokens = [
+        &tokens["input"],
+        &tokens["output"],
+        &tokens["reasoning"],
+        &tokens["cache"]["read"],
+        &tokens["cache"]["write"],
+    ];
+    if known_tokens.iter().any(|value| value.is_number()) {
+        let total = token_count(value);
+        let lower_bound = if value["cacheReadReported"] == true {
+            ""
+        } else {
+            "≥"
+        };
+        lines.push(format!("Total tokens {lower_bound}{total}"));
+    }
+    lines.extend(record(
+        &value["outcomes"],
+        &[
+            ("completed", "Completed"),
+            ("failed", "Failed"),
+            ("cancelled", "Cancelled"),
+        ],
+    ));
+    let speed = &value["speed"];
+    lines.extend(record(
+        speed,
+        &[
+            ("generationP50TokensPerSecond", "Measured median tok/s"),
+            ("generationP90TokensPerSecond", "Measured p90 tok/s"),
+            ("generationSamples", "Measured requests"),
+            ("providerTimedSamples", "Provider-timed"),
+            ("observedSamples", "Observed"),
+            ("outputTokensPerSecond", "Aggregate throughput tok/s"),
+            ("meanTokensPerSecond", "Mean per request tok/s"),
+            ("firstOutputP50Ms", "First output p50 ms"),
+            ("firstOutputP95Ms", "First output p95 ms"),
+            ("samples", "First-output latency samples"),
+        ],
+    ));
+    let coverage = &value["costCoverage"];
+    if let Some(cost) = value["cost"].as_f64() {
+        let partial = coverage["unpricedRequests"].as_u64().unwrap_or(0) > 0;
+        lines.push(format!(
+            "Cost ${cost:.4}{}",
+            if partial { " partial" } else { "" }
+        ));
+    }
+    lines.extend(record(
+        coverage,
+        &[
+            ("pricedRequests", "Priced"),
+            ("unpricedRequests", "Unpriced"),
+        ],
+    ));
+    lines
+}
+
+fn quota_snapshots(quota: &Value) -> Vec<&Value> {
+    let mut retained = std::collections::BTreeMap::new();
+    for snapshot in entries(&quota["providers"]).filter(|snapshot| {
+        snapshot["status"] != "unsupported"
+            || snapshot["source"] == "response_stream"
+                && snapshot["stability"] == "observed"
+                && text(snapshot, "message").is_some_and(|message| !message.trim().is_empty())
+    }) {
+        let Some(provider) = text(snapshot, "providerID") else {
+            continue;
+        };
+        let identity = (provider, text(snapshot, "profile"));
+        let prior: &mut &Value = retained.entry(identity).or_insert(snapshot);
+        if snapshot["updatedAt"].as_u64() >= prior["updatedAt"].as_u64() {
+            *prior = snapshot;
+        }
+    }
+    let mut snapshots = retained.into_values().collect::<Vec<_>>();
+    snapshots.sort_by_key(|snapshot| {
+        (
+            snapshot["source"] == "local_session",
+            text(snapshot, "label").unwrap_or_default().to_lowercase(),
+            text(snapshot, "providerID").unwrap_or_default(),
+            text(snapshot, "profile").unwrap_or_default(),
+        )
+    });
+    snapshots
+}
+
+fn speed_trend(history: &Value) -> Option<String> {
+    let rates = entries(history)
+        .map(|point| point["outputTokensPerSecond"].as_f64())
+        .collect::<Vec<_>>();
+    let maximum = rates.iter().copied().flatten().fold(0.0, f64::max);
+    if maximum <= 0.0 {
+        return None;
+    }
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    Some(
+        rates
+            .into_iter()
+            .map(|rate| {
+                rate.map_or(' ', |rate| {
+                    LEVELS[((rate / maximum * 7.0).round() as usize).min(7)]
+                })
+            })
+            .collect(),
+    )
+}
+
+fn present(query: &Query, value: &Value, now: u64) -> Report {
+    let mut report = Report::default();
+    if query.view == View::Incidents {
+        report.rows = entries(&value["rows"])
+            .filter_map(|incident| {
+                let target = IncidentTarget {
+                    provider: text(incident, "providerID")?.into(),
+                    model: text(incident, "modelID")?.into(),
+                    agent: text(incident, "agent").map(str::to_owned),
+                };
+                let mut lines = record(
+                    incident,
+                    &[
+                        ("fallbacks", "Fallbacks"),
+                        ("escalated", "Escalated"),
+                        ("rejected", "Rejected"),
+                    ],
+                );
+                if let Some(last) = incident["last"].as_u64() {
+                    lines.push(format!("Last {}", utc_timestamp(last)));
+                }
+                let mut entry = row(target.label(), lines);
+                entry.incident = Some(target);
+                Some(entry)
+            })
+            .collect();
+        report.next = value["groups"]
+            .as_u64()
+            .and_then(|groups| (query.offset + 100 < groups).then_some(query.offset + 100));
+        if report.rows.is_empty() {
+            report.status = Some("No incidents recorded in this range.".into());
+        }
+        return report;
+    }
+    match text(value, "status") {
+        Some("ready") => {}
+        Some("preparing") => {
+            report.preparing = true;
+            report.status = Some("Preparing usage…".into());
+            return report;
+        }
+        _ => {
+            report.status = Some("Usage could not be loaded. Refresh to retry.".into());
+            return report;
+        }
+    }
+    match query.view {
+        View::Overview => {
+            let summary = &value["summary"];
+            let live = &value["live"];
+            let mut live_metrics = record(
+                live,
+                &[
+                    ("active", "Active"),
+                    ("streaming", "Streaming"),
+                    ("outputTokensPerSecond", "Output tok/s"),
+                ],
+            );
+            if let Some(trend) = speed_trend(&live["history"]) {
+                live_metrics.push(format!("Rate trend {trend}"));
+            }
+            report.rows.push(row("Live generation", live_metrics));
+            report
+                .rows
+                .extend(entries(&live["models"]).filter_map(|entry| {
+                    Some(row(
+                        identity(&entry["model"])?,
+                        record(
+                            entry,
+                            &[
+                                ("active", "Active"),
+                                ("streaming", "Streaming"),
+                                ("outputTokensPerSecond", "Output tok/s"),
+                            ],
+                        ),
+                    ))
+                }));
+            report.rows.push(row("Total", metrics(summary)));
+            let mut models = entries(&summary["models"])
+                .filter_map(|entry| Some((identity(&entry["model"])?, entry)))
+                .collect::<Vec<_>>();
+            let metric = |model: &Value| {
+                let tokens = &model["tokens"];
+                match query.sort_key() {
+                    "steps" => model["requests"].as_f64(),
+                    "cacheRead" => tokens["cache"]["read"].as_f64(),
+                    "cacheWrite" => tokens["cache"]["write"].as_f64(),
+                    "tokens" => Some(token_count(model) as f64),
+                    "cost" => model["cost"].as_f64(),
+                    key => tokens[key].as_f64(),
+                }
+            };
+            models.sort_by(|(left, a), (right, b)| {
+                let order = if query.sort_key() == "key" {
+                    left.cmp(right)
+                } else {
+                    metric(a)
+                        .partial_cmp(&metric(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                };
+                let order = if query.ascending() {
+                    order
+                } else {
+                    order.reverse()
+                };
+                order.then_with(|| left.cmp(right))
+            });
+            report.rows.extend(
+                models
+                    .into_iter()
+                    .map(|(label, entry)| row(label, metrics(entry))),
+            );
+        }
+        View::Usage => {
+            let quota = &value["quota"];
+            for provider in quota_snapshots(quota) {
+                let Some(label) = text(provider, "label").or_else(|| text(provider, "providerID"))
+                else {
+                    continue;
+                };
+                let mut lines = record(
+                    provider,
+                    &[
+                        ("profile", "Profile"),
+                        ("status", "Status"),
+                        ("source", "Source"),
+                        ("stability", "Stability"),
+                        ("message", "Status detail"),
+                    ],
+                );
+                for window in entries(&provider["windows"]) {
+                    if let Some(label) = text(window, "label") {
+                        lines.push(label.into());
+                    }
+                    lines.extend(record(
+                        window,
+                        &[
+                            ("used", "Used"),
+                            ("limit", "Limit"),
+                            ("remaining", "Remaining"),
+                            ("unit", "Unit"),
+                        ],
+                    ));
+                    if let Some(reset) = window["resetAt"].as_u64() {
+                        lines.push(format!("Reset {}", utc_timestamp(reset)));
+                    }
+                    if let Some(reset) = window["nextRefillAt"].as_u64() {
+                        lines.push(format!("Next refill {}", utc_timestamp(reset)));
+                    }
+                    if window["unlimited"] == true {
+                        lines.push("Unlimited".into());
+                    }
+                }
+                report.rows.push(row(label, lines));
+            }
+            let forecast = &quota["forecast"];
+            for rate in entries(&forecast["localRates"]) {
+                let Some(provider) = text(rate, "providerID") else {
+                    continue;
+                };
+                let Some(model) = text(rate, "modelID") else {
+                    continue;
+                };
+                report.rows.push(row(
+                    format!("Recorded usage · {provider}/{model}"),
+                    record(
+                        rate,
+                        &[
+                            ("profile", "Profile"),
+                            ("tokensPerMinute", "tok/min"),
+                            ("estimatedUSDPerHour", "Estimated USD/hour"),
+                        ],
+                    ),
+                ));
+            }
+            for estimate in entries(&forecast["quotas"]) {
+                let Some(provider) = text(estimate, "providerID") else {
+                    continue;
+                };
+                let Some(window) = text(estimate, "windowID") else {
+                    continue;
+                };
+                let mut lines = record(
+                    estimate,
+                    &[
+                        ("profile", "Profile"),
+                        ("state", "Forecast"),
+                        ("ratePerHour", "Rate/hour"),
+                        ("reason", "Reason"),
+                    ],
+                );
+                lines.extend(record(&estimate["pace"], &[("verdict", "Pace")]));
+                report
+                    .rows
+                    .push(row(format!("{provider} · {window}"), lines));
+            }
+            report.status = match text(quota, "status") {
+                Some("preparing") => {
+                    report.preparing = true;
+                    Some("Provider quotas are preparing…".into())
+                }
+                Some("ready") if !report.rows.is_empty() => None,
+                Some("ready") => Some("No provider usage reported.".into()),
+                _ => Some("Provider quotas could not be loaded. Refresh to retry.".into()),
+            };
+        }
+        View::Stats => {
+            let daily = &value["daily"];
+            if !daily.is_object() {
+                report.status = Some("Activity graph could not be loaded.".into());
+                return report;
+            }
+            report.activity = activity(daily, now);
+            let (current, longest) = streaks(&report.activity);
+            let active = report.activity.iter().filter(|day| day.tokens > 0).count();
+            let busiest = report
+                .activity
+                .iter()
+                .filter(|day| day.tokens > 0)
+                .max_by_key(|day| day.tokens);
+            report.rows.push(row("Total", metrics(&daily["total"])));
+            report.rows.push(row(
+                "Activity",
+                vec![
+                    format!("{active} active days"),
+                    format!("Current streak {current} days"),
+                    format!("Longest streak {longest} days"),
+                    busiest.map_or("No usage yet".into(), |day| {
+                        format!("Busiest day {} · {} tokens", day.date, day.tokens)
+                    }),
+                ],
+            ));
+            let favorite = entries(&value["monthly"]["rows"])
+                .next()
+                .and_then(|model| {
+                    identity(&model["model"]).or_else(|| text(model, "label").map(str::to_owned))
+                })
+                .unwrap_or_else(|| "No usage yet".into());
+            report.rows.push(row("Favorite model", vec![favorite]));
+            if let Some(sessions) = value_label(&value["breakdown"]["rowCount"]) {
+                report.rows.push(row("Sessions", vec![sessions]));
+            }
+        }
+        _ => {
+            let breakdown = &value["breakdown"];
+            report.next = breakdown["nextOffset"]
+                .as_u64()
+                .filter(|next| *next > query.offset);
+            if breakdown.is_object() {
+                if entries(&breakdown["rows"]).next().is_none() {
+                    report.status = Some("No usage recorded in this range.".into());
+                }
+                let inclusive = if query.group_key() == Some("task") {
+                    " (inclusive)"
+                } else {
+                    ""
+                };
+                report.rows.push(row(
+                    format!("Total{inclusive}"),
+                    metrics(&breakdown["total"]),
+                ));
+                report
+                    .rows
+                    .extend(entries(&breakdown["rows"]).filter_map(|entry| {
+                        let name = identity(&entry["model"])
+                            .or_else(|| text(entry, "label").map(str::to_owned))?;
+                        let mut lines = metrics(entry);
+                        for (key, label) in [
+                            ("main", "Main"),
+                            ("children", "Children"),
+                            ("helpers", "Helpers"),
+                        ] {
+                            let contribution = metrics(&entry[key]);
+                            if !contribution.is_empty() {
+                                lines.push(format!(
+                                    "{label}{} · {}",
+                                    if query.view == View::Tasks {
+                                        " (inclusive)"
+                                    } else {
+                                        ""
+                                    },
+                                    contribution.join(" · ")
+                                ));
+                            }
+                        }
+                        Some(row(format!("{name}{inclusive}"), lines))
+                    }));
+            }
+        }
+    }
+    if report.rows.is_empty() && report.status.is_none() {
+        report.status = Some("Nothing was reported for this view.".into());
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_routes_request_exactly_the_report_slots_each_view_consumes() {
+        let expected = [
+            ("Overview", None),
+            ("Usage", None),
+            ("Models", Some("model")),
+            ("Daily", Some("day")),
+            ("Hourly", Some("hour")),
+            ("Monthly", Some("month")),
+            ("Sessions", Some("session")),
+            ("Projects", Some("project")),
+            ("Stats", Some("session")),
+            ("Agents", Some("agent")),
+            ("Prompts", Some("prompt")),
+            ("Tasks", Some("task")),
+            ("Incidents", None),
+        ];
+        for (view, (label, group)) in View::ALL.into_iter().zip(expected) {
+            assert_eq!(view.label(), label);
+            let query = Query {
+                view,
+                ..Query::default()
+            };
+            let (operation, input) = query.operation(false, 1_800_000_000_000);
+            if view == View::Incidents {
+                assert_eq!(operation, "incident.report");
+                assert_eq!(
+                    input,
+                    json!({"query":{"group":"model","offset":0,"limit":100}})
+                );
+                continue;
+            }
+            let payload = &input["payload"];
+            assert_eq!(operation, "usage.dashboard");
+            assert!(payload.get("refresh").is_none());
+            assert_eq!(payload["breakdown"]["group"].as_str(), group);
+            assert_eq!(
+                payload.as_object().unwrap().len(),
+                match view {
+                    View::Overview | View::Usage => 0,
+                    View::Stats => 3,
+                    _ => 1,
+                }
+            );
+            if view == View::Stats {
+                assert_eq!(payload["daily"]["limit"], 200);
+                assert_eq!(payload["monthly"]["group"], "model");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_filters_keep_provider_profile_identity_and_validate_utc_dates() {
+        let mut query = Query {
+            view: View::Models,
+            offset: 100,
+            ..Query::default()
+        };
+        for (index, value) in ["openai", "work", "gpt-5.6", "high"]
+            .into_iter()
+            .enumerate()
+        {
+            query
+                .change(Control::Filter(index, value.into()), None)
+                .unwrap();
+        }
+        query.change(Control::CycleGroup, None).unwrap();
+        query.change(Control::CycleGroup, None).unwrap();
+        query
+            .change(Control::CustomRange("2024-02-29..2024-03-01".into()), None)
+            .unwrap();
+        assert!(
+            query
+                .change(Control::CustomRange("2023-02-29..2023-03-01".into()), None)
+                .is_err()
+        );
+        let (_, input) = query.operation(true, 1_800_000_000_000);
+        assert_eq!(input["payload"]["refresh"], true);
+        assert_eq!(
+            input["payload"]["breakdown"],
+            json!({
+                "providerID":"openai","profile":"work","modelID":"gpt-5.6","selectedEffort":"high",
+                "group":"provider-profile-model","offset":0,"limit":100,"sort":"tokens","order":"desc",
+                "from":1_709_164_800_000_u64,"to":1_709_251_200_000_u64
+            })
+        );
+        query.change(Control::Select(View::Daily), None).unwrap();
+        assert_eq!(query.filters[1].as_deref(), Some("work"));
+        query.change(Control::Select(View::Overview), None).unwrap();
+        assert!(query.filters.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn usage_preserves_absence_lower_bounds_and_measured_speed() {
+        let value = json!({
+            "status":"ready","breakdown":{
+                "total":{"logical":2},
+                "nextOffset":100,
+                "rows":[{
+                    "label":"display name","model":{"providerID":"openai","id":"model","profile":"work"},
+                    "tokens":{"input":2,"output":3,"reasoning":4,"cache":{"read":5,"write":6}},
+                    "cacheReadReported":false,
+                    "cost":0.5,"costCoverage":{"pricedRequests":1,"unpricedRequests":1},
+                    "speed":{"generationP50TokensPerSecond":12,"generationP90TokensPerSecond":20,
+                             "generationSamples":2,"providerTimedSamples":1,"observedSamples":1}
+                },{
+                    "label":"Unpriced"
+                }]
+            }
+        });
+        let query = Query {
+            view: View::Models,
+            ..Query::default()
+        };
+        let report = present(&query, &value, 1_800_000_000_000);
+        assert_eq!(report.next, Some(100));
+        assert_eq!(report.rows[1].label, "openai/model · profile work");
+        let lines = &report.rows[1].lines;
+        for line in [
+            "Cache read ≥5",
+            "Total tokens ≥20",
+            "Cost $0.5000 partial",
+            "Measured median tok/s 12",
+            "Measured p90 tok/s 20",
+        ] {
+            assert!(
+                lines.contains(&line.to_owned()),
+                "missing {line} in {lines:?}"
+            );
+        }
+        assert!(report.rows[2].lines.is_empty());
+        assert!(present(&query, &json!({"status":"preparing"}), 1_800_000_000_000).preparing);
+    }
+
+    #[test]
+    fn usage_stats_keep_utc_daily_activity_and_allow_an_idle_current_day() {
+        let now = utc_date("2026-12-01").unwrap() + 1;
+        let query = Query {
+            view: View::Stats,
+            ..Default::default()
+        };
+        let data = json!({
+            "status":"ready",
+            "daily": {
+                "total":{"logical":2},
+                "rows":[
+                    {"key":"2026-11-29","tokens":{"input":40}},
+                    {"key":"2026-11-30","tokens":{"input":10}}
+                ]
+            },
+            "monthly":{"rows": []},
+            "breakdown":{"rowCount":1}
+        });
+        let report = present(&query, &data, now);
+        assert_eq!(report.activity[0].date, "2025-12-07");
+        assert_eq!(report.activity.last().unwrap().date, "2026-12-01");
+        assert_eq!(streaks(&report.activity), (2, 2));
+        let active = report
+            .activity
+            .iter()
+            .filter(|day| day.tokens > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            active.iter().map(|day| day.level).collect::<Vec<_>>(),
+            [4, 2]
+        );
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|row| row.label == "Sessions" && row.lines == ["1"])
+        );
+    }
+
+    #[test]
+    fn usage_incident_rows_keep_exact_model_and_agent_for_detail_and_utc_last() {
+        let query = Query {
+            view: View::Incidents,
+            group_incidents_by_agent: true,
+            ..Default::default()
+        };
+        let data = json!({
+            "groups":101,
+            "rows":[{"providerID":"openai","modelID":"gpt-5.6","agent":"build","fallbacks":3,
+                "escalated":2,"rejected":7,"last": 86_401_000}]
+        });
+        let report = present(&query, &data, 86_401_000);
+        assert_eq!(report.next, Some(100));
+        assert_eq!(
+            report.rows[0].incident,
+            Some(IncidentTarget {
+                provider: "openai".into(),
+                model: "gpt-5.6".into(),
+                agent: Some("build".into())
+            })
+        );
+        assert_eq!(
+            report.rows[0].lines,
+            [
+                "Fallbacks 3",
+                "Escalated 2",
+                "Rejected 7",
+                "Last 1970-01-02 00:00:01 UTC"
+            ]
+        );
+    }
+}

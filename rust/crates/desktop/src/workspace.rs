@@ -123,6 +123,7 @@ pub struct Message {
 
 pub(crate) struct Transcript {
     pub messages: Vec<Message>,
+    pub model_usage: Vec<(u64, ModelChoice)>,
     pub context: Result<Option<crate::companion::ContextReport>, WorkspaceError>,
 }
 
@@ -198,18 +199,10 @@ pub struct Projects {
     pub repositories_next: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Usage {
-    pub summary: Value,
-    pub total: Value,
-    pub rows: Vec<Value>,
-    pub row_count: u64,
-    pub has_more_models: bool,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelProfile {
     pub name: String,
+    pub active: bool,
     pub variants: Vec<String>,
 }
 
@@ -229,8 +222,8 @@ pub struct ModelItem {
 pub struct Models {
     pub directory: String,
     pub items: Vec<ModelItem>,
-    pub current: Option<ModelIdentity>,
-    pub default: Option<ModelItem>,
+    pub current: Option<ModelChoice>,
+    pub default: Option<ModelChoice>,
     pub running: bool,
 }
 
@@ -265,12 +258,15 @@ pub struct DraftProgress {
     pub(crate) desktop: Option<DesktopDraft>,
     revert_attempted: bool,
     revert_committed: bool,
+    image_uploads: Vec<(std::time::Instant, Value)>,
+    image_admitted: Option<Value>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct DesktopDraft {
     pub(crate) revert: Option<String>,
     pub(crate) restored: Option<Arc<crate::session_tools::UndoDraft>>,
+    pub(crate) images: Arc<[crate::ui::DraftImage]>,
 }
 
 #[derive(Clone)]
@@ -310,6 +306,7 @@ pub struct Workspace {
 #[derive(Clone)]
 pub(crate) struct SessionRecord {
     pub(crate) item: SessionItem,
+    pub(crate) model_choice: Option<ModelChoice>,
     pub(crate) standalone: bool,
     pub(crate) workspace_id: Option<String>,
 }
@@ -477,6 +474,18 @@ impl Workspace {
         input: Value,
         mutation: bool,
     ) -> Result<Value, WorkspaceError> {
+        self.call_payload(lease, name, scope, to_domain(input), mutation)
+            .await
+    }
+
+    async fn call_payload(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Domain,
+        mutation: bool,
+    ) -> Result<Value, WorkspaceError> {
         let before = if mutation {
             WorkspaceError::NotSent
         } else {
@@ -508,7 +517,7 @@ impl Workspace {
             },
             payload: domain_json::encode(
                 &descriptor.request_type,
-                &to_domain(input),
+                &input,
                 ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
             )
             .map_err(|_| before("The request does not match the native operation."))?,
@@ -728,6 +737,7 @@ impl Workspace {
             )
             .await?;
         let mut messages = Vec::new();
+        let mut model_usage = Vec::new();
         let items = array(field(field(&value, "data")?, "data")?)?;
         let context = crate::companion::context_report(items);
         for message in items {
@@ -808,6 +818,14 @@ impl Workspace {
                             _ => {}
                         }
                     }
+                    if let Some(choice) = message
+                        .get("model")
+                        .and_then(|model| model_choice(model).ok())
+                        && let Ok(created) =
+                            field(message, "time").and_then(|time| integer(time, "created"))
+                    {
+                        model_usage.push((created, choice));
+                    }
                     if parts.is_empty() {
                         continue;
                     }
@@ -831,7 +849,11 @@ impl Workspace {
         }
         Ok(lease.at(SessionData {
             session_id: id.into(),
-            data: Transcript { messages, context },
+            data: Transcript {
+                messages,
+                model_usage,
+                context,
+            },
         }))
     }
 
@@ -1001,6 +1023,104 @@ impl Workspace {
         .map(drop)
     }
 
+    async fn upload_image(
+        &self,
+        lease: &Lease,
+        session: &str,
+        image: &crate::ui::DraftImage,
+    ) -> Result<Value, WorkspaceError> {
+        const CHUNK_BYTES: usize = 21_000;
+        let id = crate::application::new_id("")?;
+        let expected_uri = format!("ycoding-upload://{id}");
+        let object = |fields: Vec<(&str, Domain)>| {
+            Domain::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key.encode_utf16().collect(), value))
+                    .collect(),
+            )
+        };
+        for (index, bytes) in image.png.chunks(CHUNK_BYTES).enumerate() {
+            let offset = index * CHUNK_BYTES;
+            let end = offset + bytes.len();
+            let last = end == image.png.len();
+            let payload = object(vec![
+                ("uploadID", Domain::Text(id.encode_utf16().collect())),
+                ("index", Domain::Number(index as f64)),
+                ("offset", Domain::Number(offset as f64)),
+                ("last", Domain::Bool(last)),
+                ("data", Domain::Bytes(bytes.to_vec())),
+            ]);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.call_payload(
+                    lease,
+                    "session.attachment.upload",
+                    session_scope(session),
+                    object(vec![("payload", payload)]),
+                    true,
+                ),
+            )
+            .await
+            .map_err(|_| WorkspaceError::NotSent("Image upload timed out."))?
+            .map_err(|_| {
+                WorkspaceError::NotSent("Image upload failed. Retry send to upload it again.")
+            })?;
+            if if last {
+                result["uri"].as_str() != Some(expected_uri.as_str())
+            } else {
+                result["received"].as_u64() != Some(end as u64)
+            } {
+                return Err(WorkspaceError::NotSent(
+                    "Image upload acknowledgement did not match.",
+                ));
+            }
+        }
+        Ok(json!({"uri":expected_uri,"name":image_marker_name(&image.marker)}))
+    }
+
+    async fn wake_image_draft(
+        &self,
+        lease: &Lease,
+        draft: &Draft,
+        admitted: &Value,
+    ) -> Result<AtRevision<String>, WorkspaceError> {
+        let mut payload = admitted["data"].clone();
+        let files = admitted["data"]["files"]
+            .as_array()
+            .ok_or(not_confirmed(INVALID_DATA))?;
+        let mut managed = Vec::with_capacity(files.len());
+        for file in files {
+            let digest = text(&file["content"], "digest").map_err(not_confirmed)?;
+            let mut input = json!({"uri":format!("ycoding-attachment://sha256/{digest}")});
+            for key in ["name", "description", "mention"] {
+                if let Some(value) = file.get(key) {
+                    input[key] = value.clone();
+                }
+            }
+            managed.push(input);
+        }
+        payload["id"] = json!(draft.message_id);
+        payload["resume"] = json!(true);
+        payload["delivery"] = admitted["delivery"].clone();
+        payload["files"] = json!(managed);
+        let result = self
+            .mutate(
+                lease,
+                "session.prompt",
+                session_scope(&draft.session_id),
+                json!({"params":{"sessionID":draft.session_id},"payload":payload}),
+            )
+            .await?;
+        let receipt = field(&result, "data").map_err(not_confirmed)?;
+        if receipt != admitted {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend did not confirm resuming the admitted image draft.",
+            ));
+        }
+        Ok(lease.at(draft.session_id.clone()))
+    }
+
     pub async fn send(&self, draft: &Draft) -> Result<AtRevision<String>, WorkspaceError> {
         self.send_staged(draft, None, None, &mut DraftProgress::default())
             .await
@@ -1034,7 +1154,27 @@ impl Workspace {
         {
             restored.append_context(&draft.text, &mut files, &mut agents);
         }
-        if files.len() > 20 || agents.len() > 20 {
+        let images = progress
+            .desktop
+            .as_ref()
+            .map_or(&[][..], |desktop| &desktop.images[..]);
+        if images.iter().any(|image| {
+            image_mention(&draft.text, &image.marker).is_none()
+                || image.png.is_empty()
+                || image.png.len() > crate::ui::DraftImage::MAX_BYTES
+        }) || images.iter().map(|image| image.png.len()).sum::<usize>()
+            > crate::ui::DraftImage::MAX_TOTAL_BYTES
+        {
+            return Err(WorkspaceError::NotSent(
+                "The draft images or their text markers are invalid.",
+            ));
+        }
+        if draft.text.starts_with('/') && !images.is_empty() {
+            return Err(WorkspaceError::NotSent(
+                "Send clipboard images in a message so their text markers are preserved.",
+            ));
+        }
+        if files.len() + images.len() > 20 || agents.len() > 20 {
             return Err(WorkspaceError::NotSent(
                 "A draft can include at most 20 files and 20 agents.",
             ));
@@ -1049,6 +1189,9 @@ impl Workspace {
             progress.owner = Some((draft.clone(), model.cloned(), autonomy));
         }
         let lease = self.lease(Some(draft.revision), true)?;
+        if let Some(admitted) = &progress.image_admitted {
+            return self.wake_image_draft(&lease, draft, admitted).await;
+        }
         if let DraftTarget::New { directory } = &draft.target {
             if !client_id(&draft.session_id, "ses_") {
                 return Err(WorkspaceError::NotSent("Invalid new Session ID."));
@@ -1151,6 +1294,37 @@ impl Workspace {
                 json!({"id":draft.message_id,"text":draft.text}),
             ),
         };
+        // Keep acknowledged staging alive across an explicit retry. Re-uploading all
+        // bytes immediately could exhaust the same connection's staging budget.
+        if !images.is_empty() {
+            payload["resume"] = json!(false);
+            payload["delivery"] = json!("steer");
+        }
+        let mut reused_upload = false;
+        for (index, image) in images.iter().enumerate() {
+            let mut file = match progress.image_uploads.get(index) {
+                Some((started, value))
+                    if started.elapsed() < std::time::Duration::from_secs(600) =>
+                {
+                    reused_upload = true;
+                    value.clone()
+                }
+                _ => {
+                    let value = self.upload_image(&lease, &draft.session_id, image).await?;
+                    let entry = (std::time::Instant::now(), value.clone());
+                    if index == progress.image_uploads.len() {
+                        progress.image_uploads.push(entry);
+                    } else {
+                        progress.image_uploads[index] = entry;
+                    }
+                    value
+                }
+            };
+            file["mention"] = image_mention(&draft.text, &image.marker).ok_or(
+                WorkspaceError::NotSent("The draft image is missing its text marker."),
+            )?;
+            files.push(file);
+        }
         if !files.is_empty() {
             payload["files"] = Value::Array(files);
         }
@@ -1202,7 +1376,12 @@ impl Workspace {
                 session_scope(&draft.session_id),
                 json!({"params":{"sessionID":draft.session_id},"payload":payload}),
             )
-            .await?;
+            .await;
+        if reused_upload && result.is_err() {
+            // A lost connection can invalidate staging before its time limit.
+            progress.image_uploads.clear();
+        }
+        let result = result?;
         let data = field(&result, "data").map_err(not_confirmed)?;
         if text(data, "id").ok() != Some(draft.message_id.as_str())
             || text(data, "sessionID").ok() != Some(draft.session_id.as_str())
@@ -1211,7 +1390,17 @@ impl Workspace {
                 "The backend returned a different message or Session ID.",
             ));
         }
-        Ok(lease.at(draft.session_id.clone()))
+        if images.is_empty() {
+            return Ok(lease.at(draft.session_id.clone()));
+        }
+        if !image_receipt_matches(data, &draft.text, images) {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend did not confirm the draft text and managed image attachments.",
+            ));
+        }
+        progress.image_admitted = Some(data.clone());
+        progress.image_uploads.clear();
+        self.wake_image_draft(&lease, draft, data).await
     }
 
     pub(crate) async fn create_bound(
@@ -1518,32 +1707,6 @@ impl Workspace {
         Ok(activity)
     }
 
-    pub async fn usage(&self) -> Result<AtRevision<Usage>, WorkspaceError> {
-        let lease = self.lease(None, false)?;
-        let (summary, report) = tokio::try_join!(
-            self.read(&lease, "usage.get", machine(), json!({})),
-            self.read(
-                &lease,
-                "usage.report",
-                machine(),
-                json!({"query":{"group":"model","sort":"cost","order":"desc","limit":25}})
-            ),
-        )?;
-        let report = field(&report, "data")?;
-        let rows = array(field(report, "rows")?)?;
-        if rows.len() > 25 {
-            return Err(INVALID_DATA);
-        }
-        let data = Usage {
-            summary: sanitize(field(&summary, "data")?),
-            total: sanitize(field(report, "total")?),
-            rows: rows.iter().map(sanitize).collect(),
-            row_count: integer(report, "rowCount")?,
-            has_more_models: optional_integer(report, "nextOffset")?.is_some(),
-        };
-        Ok(lease.at(data))
-    }
-
     pub async fn models(&self, source: Source) -> Result<AtRevision<Models>, WorkspaceError> {
         let lease = self.lease(None, false)?;
         let model_list = self.models_at(&lease, &source).await?;
@@ -1572,7 +1735,7 @@ impl Workspace {
                 (
                     session.item.directory,
                     session.workspace_id,
-                    session.item.model,
+                    session.model_choice,
                     running,
                 )
             }
@@ -1610,7 +1773,9 @@ impl Workspace {
             directory,
             items,
             current,
-            default: model_item(default).ok(),
+            default: default
+                .get("selection")
+                .and_then(|selection| model_choice(selection).ok()),
             running,
         })
     }
@@ -1906,7 +2071,7 @@ fn page_query(input: &PageInput, limit: u64) -> Result<Value, WorkspaceError> {
     Ok(query)
 }
 
-fn next_cursor(data: &Value) -> Result<Option<String>, WorkspaceError> {
+pub(crate) fn next_cursor(data: &Value) -> Result<Option<String>, WorkspaceError> {
     let cursor = field(data, "cursor")?;
     if !cursor.is_object() {
         return Err(INVALID_DATA);
@@ -1932,7 +2097,8 @@ pub(crate) fn session_record(value: &Value) -> Result<SessionRecord, WorkspaceEr
         validate_directory(&directory).map_err(|_| INVALID_DATA)?;
     }
     let time = field(value, "time")?;
-    let model = value.get("model").map(model_identity).transpose()?;
+    let model_choice = value.get("model").map(model_choice).transpose()?;
+    let model = model_choice.as_ref().map(|choice| choice.identity.clone());
     let standalone = match text(value, "scope")? {
         "bound" => false,
         "standalone" => true,
@@ -1953,6 +2119,7 @@ pub(crate) fn session_record(value: &Value) -> Result<SessionRecord, WorkspaceEr
         return Err(INVALID_DATA);
     }
     Ok(SessionRecord {
+        model_choice,
         standalone,
         workspace_id: optional_text(location, "workspaceID")?,
         item: SessionItem {
@@ -2006,6 +2173,18 @@ fn model_identity(value: &Value) -> Result<ModelIdentity, WorkspaceError> {
     })
 }
 
+fn model_choice(value: &Value) -> Result<ModelChoice, WorkspaceError> {
+    Ok(ModelChoice {
+        identity: model_identity(value)?,
+        profile: optional_text(value, "profile")?
+            .map(|profile| bounded(&profile, 256))
+            .transpose()?,
+        variant: optional_text(value, "variant")?
+            .map(|variant| bounded(&variant, 1024))
+            .transpose()?,
+    })
+}
+
 fn model_item(value: &Value) -> Result<ModelItem, WorkspaceError> {
     fn profile_variants(value: &Value) -> Result<Vec<String>, WorkspaceError> {
         array(value)?
@@ -2020,9 +2199,9 @@ fn model_item(value: &Value) -> Result<ModelItem, WorkspaceError> {
             array(values)?
                 .iter()
                 .map(|profile| {
-                    let _ = boolean(profile, "active")?;
                     Ok(ModelProfile {
                         name: bounded(text(profile, "name")?, 256)?,
+                        active: boolean(profile, "active")?,
                         variants: profile
                             .get("variants")
                             .map(profile_variants)
@@ -2185,6 +2364,45 @@ pub(crate) fn sanitize(value: &Value) -> Value {
     }
 }
 
+fn image_marker_name(marker: &str) -> String {
+    format!("{}.png", marker.trim_matches(['[', ']']))
+}
+
+fn image_mention(text: &str, marker: &str) -> Option<Value> {
+    let mut matches = text.match_indices(marker);
+    let (position, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let start = crate::slash::utf16_offset(text, position);
+    Some(json!({"start":start,"end":start + marker.len(),"text":marker}))
+}
+
+fn image_receipt_matches(data: &Value, text: &str, images: &[crate::ui::DraftImage]) -> bool {
+    let receipt = &data["data"];
+    data["type"] == "user"
+        && data["delivery"] == "steer"
+        && receipt["text"].as_str() == Some(text)
+        && receipt["files"].as_array().is_some_and(|files| {
+            images.iter().all(|image| {
+                let name = image_marker_name(&image.marker);
+                files.iter().any(|file| {
+                    let content = &file["content"];
+                    file["name"].as_str() == Some(name.as_str())
+                        && file["mime"]
+                            .as_str()
+                            .is_some_and(|mime| mime.starts_with("image/"))
+                        && image_mention(text, &image.marker).as_ref() == file.get("mention")
+                        && content["type"] == "managed"
+                        && content["digest"]
+                            .as_str()
+                            .is_some_and(|digest| !digest.is_empty())
+                        && content["bytes"].as_u64().is_some_and(|bytes| bytes > 0)
+                })
+            })
+        })
+}
+
 fn to_domain(value: Value) -> Domain {
     match value {
         Value::Null => Domain::Null,
@@ -2221,5 +2439,209 @@ fn from_domain(value: Domain) -> Value {
                 })
                 .collect(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::client::{ClientError, ClientEvent, ClientFuture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MESSAGE: &str = "msg_12345678-1234-4abc-8def-123456789abc";
+    const TEXT: &str = "🌱 [Image 1] ";
+
+    #[derive(Default)]
+    struct ImageClient {
+        uploaded: Mutex<Vec<Vec<u8>>>,
+        prompts: AtomicUsize,
+    }
+
+    impl Client for ImageClient {
+        fn read_attachment<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Cancellation,
+        ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+            panic!("unexpected attachment read")
+        }
+
+        fn next_event(
+            &self,
+            _: Cancellation,
+        ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn request(
+            &self,
+            request: v5::Request,
+            _: Cancellation,
+        ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+            Box::pin(async move {
+                assert_eq!(request.scope.target, Some(session_scope(SESSION)));
+                let operation = OPERATIONS
+                    .iter()
+                    .find(|operation| operation.operation_id == request.operation_id)
+                    .unwrap();
+                let input = domain_json::decode(&operation.request_type, &request.payload).unwrap();
+                let value = from_domain(input.clone());
+                let result = match operation.diagnostic_name.as_str() {
+                    "session.attachment.upload" => {
+                        let Domain::Object(root) = input else {
+                            panic!("expected upload request")
+                        };
+                        let Domain::Object(payload) = &root[0].1 else {
+                            panic!("expected upload payload")
+                        };
+                        let bytes = payload
+                            .iter()
+                            .find_map(|(key, value)| match value {
+                                Domain::Bytes(bytes)
+                                    if key.iter().copied().eq("data".encode_utf16()) =>
+                                {
+                                    Some(bytes)
+                                }
+                                _ => None,
+                            })
+                            .unwrap();
+                        let payload = &value["payload"];
+                        assert_eq!(payload["index"], 0);
+                        assert_eq!(payload["offset"], 0);
+                        assert_eq!(payload["last"], true);
+                        self.uploaded.lock().unwrap().push(bytes.clone());
+                        json!({"uri":format!("ycoding-upload://{}", payload["uploadID"].as_str().unwrap())})
+                    }
+                    "session.get" => json!({"data":{
+                        "id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,
+                        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                        "time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}
+                    }}),
+                    "session.prompt" => {
+                        let payload = &value["payload"];
+                        let file = &payload["files"][0];
+                        assert_eq!(payload["id"], MESSAGE);
+                        assert_eq!(payload["text"], TEXT);
+                        let attempt = self.prompts.fetch_add(1, Ordering::Relaxed);
+                        if attempt < 2 {
+                            assert_eq!(payload["resume"], false);
+                            assert!(
+                                file["uri"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("ycoding-upload://")
+                            );
+                        } else {
+                            assert_eq!(payload["resume"], true);
+                            assert_eq!(
+                                file["uri"],
+                                format!("ycoding-attachment://sha256/{}", "a".repeat(64))
+                            );
+                            if attempt == 2 {
+                                return Err(ClientError::Unavailable);
+                            }
+                        }
+                        assert_eq!(file["name"], "Image 1.png");
+                        assert_eq!(
+                            file["mention"],
+                            json!({"start":3,"end":12,"text":"[Image 1]"})
+                        );
+                        let mut data = json!({"text":TEXT});
+                        if attempt != 0 {
+                            data["files"] = json!([{
+                                "name":"Image 1.png","mime":"image/png","mention":file["mention"],
+                                "content":{"type":"managed","digest":"a".repeat(64),"bytes":8,"path":"/synthetic/image"}
+                            }]);
+                        }
+                        json!({"data":{"id":MESSAGE,"sessionID":SESSION,"admittedSeq":1,
+                            "timeCreated":1,"type":"user","delivery":"steer","data":data}})
+                    }
+                    name => panic!("unexpected operation {name}"),
+                };
+                Ok(v5::Result {
+                    request_id: request.request_id,
+                    operation_id: operation.operation_id,
+                    settlement: operation.settlement,
+                    outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                        type_name: operation.result_type.clone(),
+                        payload: domain_json::encode(
+                            &operation.result_type,
+                            &to_domain(result),
+                            1024 * 1024,
+                        )
+                        .unwrap_or_else(|error| panic!("{}: {error:?}", operation.diagnostic_name)),
+                    })),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn image_first_send_and_explicit_retry_require_a_managed_receipt() {
+        let client = Arc::new(ImageClient::default());
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: TEXT.into(),
+            picks: vec![],
+        };
+        let png = b"\x89PNG\r\n\x1a\n";
+        let image = crate::ui::DraftImage {
+            marker: "[Image 1]".into(),
+            png: Arc::from(png.as_slice()),
+        };
+        let mut progress = DraftProgress {
+            desktop: Some(DesktopDraft {
+                images: Arc::from([image]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let without_marker = Draft {
+            text: "image".into(),
+            ..draft.clone()
+        };
+        assert!(matches!(
+            workspace
+                .send_staged(&without_marker, None, None, &mut progress)
+                .await,
+            Err(WorkspaceError::NotSent(_))
+        ));
+        assert!(client.uploaded.lock().unwrap().is_empty());
+
+        assert!(matches!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await,
+            Err(WorkspaceError::NotConfirmed(_))
+        ));
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await,
+            Err(WorkspaceError::NotConfirmed(_))
+        ));
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await
+                .unwrap()
+                .value,
+            SESSION
+        );
+        assert_eq!(*client.uploaded.lock().unwrap(), vec![png.to_vec()]);
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 4);
     }
 }
