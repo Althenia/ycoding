@@ -19,6 +19,7 @@ pub(super) enum Action {
     Turn(Option<String>),
     FullChanges,
     Disclosure(&'static str),
+    GuardrailDetails(usize),
 }
 
 pub(super) struct Panel {
@@ -36,6 +37,7 @@ pub(super) struct Panel {
     turn: Option<String>,
     full: bool,
     expanded: Vec<&'static str>,
+    guardrail_details: Vec<usize>,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
 }
 
@@ -61,6 +63,7 @@ impl Panel {
             turn: None,
             full: false,
             expanded: Vec::new(),
+            guardrail_details: Vec::new(),
             preview: None,
         }
     }
@@ -111,6 +114,9 @@ impl Desktop {
         if self.companion.state.open
             && let Some(owner) = &self.companion.owner
         {
+            if query == Query::Context {
+                self.companion.guardrail_details.clear();
+            }
             self.write(Intent::ReadCompanion(Request {
                 owner: owner.clone(),
                 query,
@@ -170,6 +176,7 @@ impl Desktop {
             self.companion.turn = None;
             self.companion.full = false;
             self.companion.expanded.clear();
+            self.companion.guardrail_details.clear();
             self.read_companion_tab(false);
         }
         if let Some(Snapshot {
@@ -285,6 +292,18 @@ impl Desktop {
                     self.companion.expanded.retain(|item| *item != label);
                 } else {
                     self.companion.expanded.push(label);
+                }
+                None
+            }
+            Action::GuardrailDetails(index) => {
+                if was_open && previous == Tab::Context {
+                    if self.companion.guardrail_details.contains(&index) {
+                        self.companion
+                            .guardrail_details
+                            .retain(|open| *open != index);
+                    } else {
+                        self.companion.guardrail_details.push(index);
+                    }
                 }
                 None
             }
@@ -964,6 +983,7 @@ impl Desktop {
         };
         match data.map(|data| &data.context) {
             Some(Read::Ready(context)) => {
+                body = body.child(self.companion_guardrail_history(&context.guardrails));
                 for section in &context.sections {
                     body = self.companion_section(
                         body,
@@ -1009,6 +1029,112 @@ impl Desktop {
         } else {
             body
         }
+    }
+
+    fn companion_guardrail_history(
+        &self,
+        history: &Result<crate::companion::GuardrailHistory, String>,
+    ) -> gpui::Stateful<Div> {
+        let mut body = column()
+            .id("companion-guardrail-history")
+            .role(Role::Region)
+            .aria_label("Guardrail decisions")
+            .child(title("Guardrail decisions"));
+        let history = match history {
+            Ok(history) => history,
+            Err(error) => return body.child(status(error, true)),
+        };
+        if let Some(root) = &history.root {
+            body = body.child(format!("Family root: {}", view::safe_text(root)));
+        }
+        match &history.decisions {
+            None => body = body.child(status("Decision history is not reported.", false)),
+            Some(rows) => {
+                body = body.child(format!("{} recorded events", rows.len()));
+                if rows.is_empty() {
+                    body = body.child("No recorded guardrail decisions.");
+                }
+                for (index, row) in rows.iter().enumerate() {
+                    let open = self.companion.guardrail_details.contains(&index);
+                    let mut card =
+                        column()
+                            .gap_1()
+                            .child(title(row.outcome))
+                            .child(row.created.map_or_else(
+                                || "Time unrecorded".into(),
+                                crate::usage::utc_timestamp,
+                            ))
+                            .child(
+                                row.action
+                                    .as_deref()
+                                    .map_or_else(|| "Action unrecorded".into(), view::safe_text),
+                            )
+                            .child(guardrail_field(
+                                "Rule",
+                                &row.rules.join(", "),
+                                "Rule unrecorded",
+                            ))
+                            .child(guardrail_field(
+                                "Scope",
+                                row.scope.as_deref().unwrap_or_default(),
+                                "Scope unrecorded",
+                            ))
+                            .child(guardrail_field(
+                                "Resources",
+                                &row.resources.join(", "),
+                                "Resources unrecorded",
+                            ))
+                            .child(self.companion_button(
+                                format!("companion-guardrail-details-{index}"),
+                                "Decision details",
+                                Some(open),
+                                Action::GuardrailDetails(index),
+                            ));
+                    if open {
+                        for (label, value) in [
+                            ("Session", &row.session),
+                            ("Request", &row.request),
+                            ("Authority", &row.authority),
+                            ("Source message", &row.source_message),
+                            ("Tool call", &row.tool_call),
+                        ] {
+                            card = card.child(guardrail_field(
+                                label,
+                                value.as_deref().unwrap_or_default(),
+                                "Unrecorded",
+                            ));
+                        }
+                        let confidence = row
+                            .confidence
+                            .map(|value| format!("{:.0}%", (value * 100.).round()));
+                        card = card.child(guardrail_field(
+                            "Confidence",
+                            confidence.as_deref().unwrap_or_default(),
+                            "Unrecorded",
+                        ));
+                        for (choice, evidence) in &row.grades {
+                            let choice = choice.as_deref().unwrap_or("Choice unrecorded");
+                            let evidence = evidence.as_deref().unwrap_or("Evidence unrecorded");
+                            card = card.child(format!(
+                                "{} · {}",
+                                view::safe_text(choice),
+                                view::safe_text(evidence)
+                            ));
+                        }
+                    }
+                    body = body.child(card);
+                }
+            }
+        }
+        body
+    }
+}
+
+fn guardrail_field(label: &str, value: &str, missing: &str) -> String {
+    if value.is_empty() {
+        format!("{label}: {missing}")
+    } else {
+        format!("{label}: {}", view::safe_text(value))
     }
 }
 

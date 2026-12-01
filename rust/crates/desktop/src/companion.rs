@@ -79,7 +79,85 @@ pub struct Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
+    pub guardrails: Result<GuardrailHistory, String>,
     pub sections: Vec<Section>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardrailHistory {
+    pub root: Option<String>,
+    pub decisions: Option<Vec<GuardrailDecision>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardrailDecision {
+    pub created: Option<u64>,
+    pub outcome: &'static str,
+    pub action: Option<String>,
+    pub rules: Vec<String>,
+    pub scope: Option<String>,
+    pub resources: Vec<String>,
+    pub session: Option<String>,
+    pub request: Option<String>,
+    pub authority: Option<String>,
+    pub confidence: Option<f64>,
+    pub source_message: Option<String>,
+    pub tool_call: Option<String>,
+    pub grades: Vec<(Option<String>, Option<String>)>,
+}
+
+impl GuardrailHistory {
+    fn reported(value: &serde_json::Value) -> Self {
+        use serde_json::Value;
+        fn recorded(value: &Value) -> Option<String> {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        }
+        fn recorded_list(value: &Value) -> Vec<String> {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(recorded)
+                .collect()
+        }
+        Self {
+            root: recorded(&value["rootSessionID"]),
+            decisions: value["decisions"].as_array().map(|rows| {
+                rows.iter()
+                    .map(|row| GuardrailDecision {
+                        outcome: match (row["reason"].as_str(), row["reply"].as_str()) {
+                            (Some("expired"), _) => "Expired · did not run",
+                            (Some("cancelled"), _) => "Cancelled · did not run",
+                            (_, Some("once")) => "Allowed once",
+                            (_, Some("always")) => "Always allowed",
+                            (_, Some("reject")) => "Rejected",
+                            _ => "Decision unrecorded",
+                        },
+                        created: row["created"].as_u64(),
+                        action: recorded(&row["action"]),
+                        rules: recorded_list(&row["ruleIDs"]),
+                        scope: recorded(&row["scope"]),
+                        resources: recorded_list(&row["resources"]),
+                        session: recorded(&row["sessionID"]),
+                        request: recorded(&row["requestID"]),
+                        authority: recorded(&row["authority"]),
+                        confidence: row["confidence"].as_f64(),
+                        source_message: recorded(&row["source"]["messageID"]),
+                        tool_call: recorded(&row["source"]["callID"]),
+                        grades: row["grades"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|grade| (recorded(&grade["choice"]), recorded(&grade["evidence"])))
+                            .collect(),
+                    })
+                    .collect()
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -287,6 +365,46 @@ pub(crate) fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn guardrail_history_keeps_unrecorded_fields_and_termination_reasons() {
+        use serde_json::{Value, json};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-guardrail-journey.json"
+        ))
+        .unwrap();
+        let history = GuardrailHistory::reported(&fixture);
+        assert_eq!(history.root.as_deref(), Some("ses_test"));
+        let decisions = history.decisions.unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].outcome, "Allowed once");
+        assert_eq!(decisions[0].rules, ["synthetic.exec"]);
+        assert_eq!(decisions[0].request.as_deref(), Some("grq_history"));
+        assert_eq!(decisions[0].source_message.as_deref(), Some("msg_response"));
+        assert_eq!(decisions[0].tool_call.as_deref(), Some("call_read"));
+        assert_eq!(decisions[0].action, None);
+        assert_eq!(decisions[0].scope, None);
+        assert!(decisions[0].resources.is_empty());
+        assert_eq!(decisions[0].confidence, None);
+        assert_eq!(decisions[1].outcome, "Rejected");
+        assert_eq!(decisions[1].confidence, Some(0.9));
+        assert_eq!(decisions[1].source_message, None);
+        assert_eq!(GuardrailHistory::reported(&json!({})).decisions, None);
+        assert_eq!(
+            GuardrailHistory::reported(&json!({"decisions":[]})).decisions,
+            Some(Vec::new())
+        );
+        let history = GuardrailHistory::reported(&json!({"decisions":[
+            {"reason":"expired","reply":"reject"},
+            {"reason":"cancelled","reply":"once"},
+            {}
+        ]}));
+        let rows = history.decisions.unwrap();
+        assert_eq!(rows[0].outcome, "Expired · did not run");
+        assert_eq!(rows[1].outcome, "Cancelled · did not run");
+        assert_eq!(rows[2].outcome, "Decision unrecorded");
+    }
 
     #[test]
     fn context_report_retry_requires_the_failed_current_session() {

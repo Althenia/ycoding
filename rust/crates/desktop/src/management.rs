@@ -400,6 +400,76 @@ pub fn now_ms() -> u64 {
         })
 }
 
+pub fn dots_status_rows(view: &SystemView) -> Vec<(&'static str, String)> {
+    let dots = view.sections.get("Dots");
+    let access = dots.and_then(|status| property(status, "access"));
+    let config = dots.and_then(|status| property(status, "configuration"));
+    let connection = dots.and_then(|status| property(status, "connection"));
+    let computer = view.sections.get(DOTS_COMPUTER_ATTACHMENT);
+    let flag = |item: Option<&DisplayValue>, key, yes: &'static str, no: &'static str| match item
+        .and_then(|item| property(item, key))
+    {
+        Some(DisplayValue::Flag(true)) => yes,
+        Some(DisplayValue::Flag(false)) => no,
+        _ => "Not reported",
+    };
+    let state = |item: Option<&DisplayValue>, key| {
+        item.and_then(|item| text(item, key)).map_or_else(
+            || "Not reported".to_owned(),
+            |state| {
+                let mut chars = state.chars();
+                chars
+                    .next()
+                    .into_iter()
+                    .flat_map(char::to_uppercase)
+                    .chain(chars)
+                    .collect()
+            },
+        )
+    };
+    let mut rows = vec![
+        (
+            "Access",
+            flag(access, "enabled", "Enabled", "Disabled").to_owned(),
+        ),
+        (
+            "Configuration",
+            flag(config, "ready", "Ready", "Not ready").to_owned(),
+        ),
+        ("Dots connection", state(connection, "state")),
+        ("Computer attachment", state(computer, "state")),
+        ("Computer readiness", state(computer, "readiness")),
+        (
+            "Task availability",
+            flag(
+                computer,
+                "usableForTasks",
+                "Can run tasks",
+                "Cannot run tasks",
+            )
+            .to_owned(),
+        ),
+    ];
+    for (label, item, key) in [
+        ("Connection detail", connection, "message"),
+        ("Computer", computer, "name"),
+        ("Attachment detail", computer, "message"),
+    ] {
+        if let Some(value) = item
+            .and_then(|item| text(item, key))
+            .filter(|value| !value.is_empty())
+        {
+            rows.push((label, value.to_owned()));
+        }
+    }
+    if let Some(DisplayValue::Number(revision)) =
+        access.and_then(|status| property(status, "revision"))
+    {
+        rows.push(("Access revision", revision.to_string()));
+    }
+    rows
+}
+
 pub(crate) fn dots_computer_allows(view: &SystemView, change: &SystemChange) -> bool {
     matches!(change, SystemChange::DotsComputer { receipt, replace_others }
         if view.dots_attachment.as_ref() == Some(receipt) && (!receipt.attached || !replace_others))
@@ -965,6 +1035,64 @@ mod tests {
         assert_eq!(provider.rows[0].title, "Providers");
         assert_eq!(mcp.rows.len(), 1);
         assert_eq!(mcp.rows[0].title, "MCP servers");
+    }
+
+    #[test]
+    fn dots_presentation_labels_reported_states_without_receipt_fields() {
+        let mut view = view();
+        let fields = |pairs: &[(&str, DisplayValue)]| {
+            DisplayValue::Fields(
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect(),
+            )
+        };
+        view.sections.insert(
+            "Dots".into(),
+            fields(&[
+                ("access", fields(&[("enabled", DisplayValue::Flag(false))])),
+                (
+                    "configuration",
+                    fields(&[("ready", DisplayValue::Flag(true))]),
+                ),
+                (
+                    "connection",
+                    fields(&[
+                        ("state", DisplayValue::Text("unavailable".into())),
+                        ("message", DisplayValue::Text("No Dots connection".into())),
+                    ]),
+                ),
+            ]),
+        );
+        view.sections.insert(
+            DOTS_COMPUTER_ATTACHMENT.into(),
+            fields(&[
+                ("state", DisplayValue::Text("attached".into())),
+                ("usableForTasks", DisplayValue::Flag(false)),
+                ("name", DisplayValue::Text("Fixture desk".into())),
+                (
+                    "message",
+                    DisplayValue::Text("Waiting for a connection".into()),
+                ),
+                ("target", DisplayValue::Text("do-not-display".into())),
+            ]),
+        );
+        assert_eq!(
+            dots_status_rows(&view),
+            [
+                ("Access", "Disabled"),
+                ("Configuration", "Ready"),
+                ("Dots connection", "Unavailable"),
+                ("Computer attachment", "Attached"),
+                ("Computer readiness", "Not reported"),
+                ("Task availability", "Cannot run tasks"),
+                ("Connection detail", "No Dots connection"),
+                ("Computer", "Fixture desk"),
+                ("Attachment detail", "Waiting for a connection"),
+            ]
+            .map(|(label, value)| (label, value.to_owned()))
+        );
     }
 
     #[test]

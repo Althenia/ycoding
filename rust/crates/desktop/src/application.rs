@@ -4409,11 +4409,16 @@ impl Workspace {
             let status = json!({
                 "access": pick(field(data, "access")?, &["enabled", "revision"]),
                 "configuration": pick(field(data, "configuration")?, &["ready"]),
-                "connection": pick(field(data, "connection")?, &["state"]),
+                "connection": pick(field(data, "connection")?, &["state", "message"]),
             });
             let attachment = data.get("computer").map_or_else(
                 || json!("Not reported"),
-                |computer| pick(computer, &["state", "readiness", "usableForTasks"]),
+                |computer| {
+                    pick(
+                        computer,
+                        &["state", "name", "readiness", "usableForTasks", "message"],
+                    )
+                },
             );
             snapshot
                 .sections
@@ -6364,6 +6369,8 @@ mod workspace_page_tests {
                 "state": "attached",
                 "readiness": "connected",
                 "usableForTasks": true,
+                "name": "Synthetic desk",
+                "message": "Synthetic attachment detail",
                 "target": {"dotID": "dot_synthetic", "threadID": "thread_synthetic",
                     "environmentID": "env_synthetic", "revision": "a".repeat(64)},
             })),
@@ -6404,7 +6411,10 @@ mod workspace_page_tests {
                 if value.is_null() {
                     json!("Not reported")
                 } else {
-                    pick(&value, &["state", "readiness", "usableForTasks"])
+                    pick(
+                        &value,
+                        &["state", "name", "readiness", "usableForTasks", "message"],
+                    )
                 }
             });
             assert_eq!(attachment, expected.as_ref());

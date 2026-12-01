@@ -1015,8 +1015,20 @@ impl Desktop {
                 _ => panel,
             };
         }
+        if tab == management::Tab::Dots {
+            for (label, value) in management::dots_status_rows(system) {
+                panel = panel.child(
+                    column()
+                        .gap_1()
+                        .child(title(label))
+                        .child(view::safe_text(&value)),
+                );
+            }
+        }
         for row in body.rows {
-            if matches!(row.title.as_str(), "Providers" | "MCP servers") {
+            if tab == management::Tab::Dots
+                || matches!(row.title.as_str(), "Providers" | "MCP servers")
+            {
                 continue;
             }
             panel = panel

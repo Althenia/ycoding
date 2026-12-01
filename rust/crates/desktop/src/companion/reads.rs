@@ -259,7 +259,6 @@ async fn context(
         load("session.guardrail.status")
     );
     let mut sections = vec![
-        section("Guardrail decisions", guardrails.and_then(|data| Ok(json!({"rootSessionID":text(&data,"rootSessionID")?,"decisions":data.get("decisions").cloned().unwrap_or_else(|| json!([]))})))),
         section("Session usage", usage),
         section("Session tasks", todos),
         section("Diagnostics", diagnostics),
@@ -268,7 +267,12 @@ async fn context(
         sections.push(section("Loaded child task costs", tasks));
     }
     sections.push(section("Compaction history", compact));
-    Ok(Context { sections })
+    Ok(Context {
+        guardrails: guardrails
+            .map(|data| GuardrailHistory::reported(&sanitize(&data)))
+            .map_err(|error| error.to_string()),
+        sections,
+    })
 }
 
 pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
