@@ -1,6 +1,6 @@
 use crate::{
     dialog::{FOCUSED, FOCUSED_TEXT, PANEL, Panel, Select, SelectOption},
-    keymap::{DIALOG_PROMPT_SUBMIT, Keymap},
+    keymap::{DIALOG_PROMPT_SUBMIT, Keymap, SelectAction},
     terminal::{Editor, Frame, Ink, Key, Line, cell_width},
     wire,
 };
@@ -1029,7 +1029,7 @@ impl Usage {
 
     fn click(&mut self, col: usize, row: usize, keymap: &Keymap) -> Option<Vec<Request>> {
         if let Some(panel) = self.dialog_panel(self.size.get(), keymap) {
-            return Some(self.dialog_click(panel, col, row, keymap));
+            return Some(self.dialog_click(panel, col, row));
         }
         let hit = self
             .hits
@@ -1056,13 +1056,7 @@ impl Usage {
         }
     }
 
-    fn dialog_click(
-        &mut self,
-        panel: Panel,
-        col: usize,
-        row: usize,
-        keymap: &Keymap,
-    ) -> Vec<Request> {
+    fn dialog_click(&mut self, panel: Panel, col: usize, row: usize) -> Vec<Request> {
         let inside = (panel.x..panel.x + panel.width).contains(&col)
             && (panel.y..panel.y + panel.lines.len()).contains(&row);
         if !inside {
@@ -1093,14 +1087,14 @@ impl Usage {
                     return Vec::new();
                 };
                 self.dialog = None;
-                return self.select_group(group);
+                self.select_group(group)
             }
-            Some(Dialog::Range(selected)) if (3..3 + RANGES.len()).contains(&at) => {
-                *selected = at - 3;
+            Some(Dialog::Range(_)) if (3..3 + RANGES.len()).contains(&at) => {
+                self.dialog = None;
+                self.select_range(at - 3)
             }
-            _ => return Vec::new(),
+            _ => Vec::new(),
         }
-        self.dialog_key(Key::Enter, keymap, false)
     }
 
     fn select_view(&mut self, view: usize) -> Vec<Request> {
@@ -1244,38 +1238,22 @@ impl Usage {
                     }
                 }
             }
-            Dialog::Range(selected) => match key {
-                Key::Escape => Vec::new(),
-                Key::Enter if selected == 3 => {
-                    self.dialog = Some(Dialog::Custom(Editor::default()));
-                    Vec::new()
+            Dialog::Range(selected) => {
+                if key == Key::Escape {
+                    return Vec::new();
                 }
-                Key::Enter => [Range::All, Range::Last(7), Range::Last(30)]
-                    .into_iter()
-                    .nth(selected)
-                    .map(|range| self.change_range(range))
-                    .unwrap_or_default(),
-                Key::Up | Key::Ctrl('p') => {
-                    self.dialog = Some(Dialog::Range((selected + RANGES.len() - 1) % RANGES.len()));
-                    Vec::new()
-                }
-                Key::Down | Key::Ctrl('n') => {
-                    self.dialog = Some(Dialog::Range((selected + 1) % RANGES.len()));
-                    Vec::new()
-                }
-                Key::Home => {
-                    self.dialog = Some(Dialog::Range(0));
-                    Vec::new()
-                }
-                Key::End => {
-                    self.dialog = Some(Dialog::Range(RANGES.len() - 1));
-                    Vec::new()
-                }
-                _ => {
-                    self.dialog = Some(Dialog::Range(selected));
-                    Vec::new()
-                }
-            },
+                let last = RANGES.len() - 1;
+                let selected = match keymap.select(&key) {
+                    Some(SelectAction::Submit) => return self.select_range(selected),
+                    Some(SelectAction::Previous) => selected.checked_sub(1).unwrap_or(last),
+                    Some(SelectAction::Next) => (selected + 1) % RANGES.len(),
+                    Some(SelectAction::Home | SelectAction::PageDown) => 0,
+                    Some(SelectAction::End | SelectAction::PageUp) => last,
+                    None => selected,
+                };
+                self.dialog = Some(Dialog::Range(selected));
+                Vec::new()
+            }
             Dialog::Filter(field, mut value) => match key {
                 Key::Escape => Vec::new(),
                 key if keymap
@@ -1336,6 +1314,18 @@ impl Usage {
                 Vec::new()
             }
         }
+    }
+
+    fn select_range(&mut self, selected: usize) -> Vec<Request> {
+        if selected == RANGES.len() - 1 {
+            self.dialog = Some(Dialog::Custom(Editor::default()));
+            return Vec::new();
+        }
+        [Range::All, Range::Last(7), Range::Last(30)]
+            .into_iter()
+            .nth(selected)
+            .map(|range| self.change_range(range))
+            .unwrap_or_default()
     }
 
     fn change_range(&mut self, range: Range) -> Vec<Request> {
@@ -5380,6 +5370,60 @@ mod tests {
         assert!(
             matches!(app.usage(Key::Click { col: 38, row }, size).unwrap().as_slice(),
             [Request::Report { query, .. }] if query["group"] == "model")
+        );
+    }
+
+    #[test]
+    fn usage_range_picker_honors_shared_selection_bindings_and_keeps_pointer_submit() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(json!({"keybinds":{
+            "dialog.select.next": "f8",
+            "dialog.select.submit": "f9",
+            "dialog.select.page_up": "f10",
+        }})));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+        crate::view::frame(&app, size);
+
+        app.usage(Key::Char('f'), size);
+        assert!(app.usage(Key::Down, size).unwrap().is_empty());
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(app.usage(Key::Function(8, false), size).unwrap().is_empty());
+        assert!(
+            matches!(app.usage(Key::Function(9, false), size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["from"].is_number())
+        );
+
+        app.usage(Key::Char('f'), size);
+        assert!(
+            app.usage(Key::Function(10, false), size)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(app.usage(Key::Function(9, false), size).unwrap().is_empty());
+        assert!(
+            crate::view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Date range (UTC)"))
+        );
+        app.usage(Key::Escape, size);
+
+        app.usage(Key::Char('f'), size);
+        let row = size.1 / 4 + 3;
+        assert!(
+            matches!(app.usage(Key::Click { col: 38, row }, size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["from"].is_null())
         );
     }
 
