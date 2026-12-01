@@ -990,6 +990,7 @@ mod tests {
                 )]),
                 notices: Vec::new(),
                 pairing: None,
+                dots_attachment: None,
             },
             search: String::new(),
             selected: None,

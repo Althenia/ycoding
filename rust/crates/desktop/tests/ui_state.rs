@@ -30,6 +30,7 @@ fn pairing_copy_requires_current_revision_and_session() {
             source: ui::ModelSource::Session("ses_one".into()),
             sections: Default::default(),
             notices: vec![],
+            dots_attachment: None,
             pairing: Some(ui::Pairing {
                 secret: "synthetic".into(),
                 expires_at: 10,

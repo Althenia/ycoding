@@ -886,6 +886,13 @@ async fn run(
                         {
                             continue;
                         }
+                        if matches!(change, ui::SystemChange::DotsComputer { .. })
+                            && !crate::view::visible(&lock(&snapshot).system, Some(revision))
+                                .filter(|system| system.source == source)
+                                .is_some_and(|system| crate::management::dots_computer_allows(system, &change))
+                        {
+                            continue;
+                        }
                         if let ui::SystemChange::IsolatedBrowserControl(control) = change {
                             let state = lock(&snapshot);
                             if !matches!(&source, ui::ModelSource::Session(id)
@@ -909,6 +916,7 @@ async fn run(
                                 ui::SystemChange::IsolatedBrowserStop => SystemChange::IsolatedBrowserStop,
                                 ui::SystemChange::IsolatedBrowserControl(control) => SystemChange::IsolatedBrowserControl(control),
                                 ui::SystemChange::DotsSet { enabled, expected_revision } => SystemChange::DotsSet { enabled, expected_revision },
+                                ui::SystemChange::DotsComputer { receipt, replace_others } => SystemChange::DotsComputer { receipt, replace_others },
                                 ui::SystemChange::RemoteSet(enabled) => SystemChange::RemoteSet(enabled),
                             };
                             let outcome = workspace.manage_system(revision, native_source(source.clone()), native).await.map(|result| system_view(source, result.value.snapshot, result.value.pairing));
@@ -1303,7 +1311,7 @@ async fn run(
                             {
                                 state.system = ui::Read::Ready(ui::AtRevision { revision, value: ui::SystemView {
                                     source,
-                                    sections: BTreeMap::new(), notices: Vec::new(), pairing: None,
+                                    sections: BTreeMap::new(), notices: Vec::new(), pairing: None, dots_attachment: None,
                                 }});
                             }
                             if let ui::Read::Ready(current) = &mut state.system {
@@ -2228,6 +2236,7 @@ async fn read_service(
         sections: BTreeMap::new(),
         notices: Vec::new(),
         pairing: None,
+        dots_attachment: None,
     };
     match service {
         ui::Service::Providers => {
@@ -2284,6 +2293,37 @@ async fn read_service(
     Ok(view)
 }
 
+fn dots_computer_receipt(status: &Value) -> Option<ui::DotsAttachment> {
+    use ycoding_schema::{DomainDecode, dots::ComputerTarget};
+    let access = &status["access"];
+    if access["enabled"].as_bool() != Some(true) {
+        return None;
+    }
+    let access_revision = workspace::integer(access, "revision").ok()?;
+    if access_revision > 9_007_199_254_740_991 {
+        return None;
+    }
+    let computer = &status["computer"];
+    let attached = match computer["state"].as_str()? {
+        "attached" => true,
+        "detached" => false,
+        _ => return None,
+    };
+    let target = match computer.get("target") {
+        Some(target) => {
+            let domain = ycoding_schema::parse_json(&target.to_string()).ok()?;
+            ComputerTarget::decode(&domain).ok()?;
+            Some(ui::DotsTarget(target.clone()))
+        }
+        None => None,
+    };
+    Some(ui::DotsAttachment {
+        attached,
+        access_revision,
+        target,
+    })
+}
+
 fn system_view(
     source: ui::ModelSource,
     snapshot: SystemSnapshot,
@@ -2297,6 +2337,7 @@ fn system_view(
             .map(|(name, value)| (name.to_owned(), display(value)))
             .collect(),
         notices: snapshot.notices.into_iter().map(str::to_owned).collect(),
+        dots_attachment: snapshot.dots_attachment,
         pairing: pairing.map(|pairing| ui::Pairing {
             secret: pairing.secret,
             expires_at: pairing.expires_at,
@@ -3376,6 +3417,10 @@ pub enum SystemChange {
         enabled: bool,
         expected_revision: u64,
     },
+    DotsComputer {
+        receipt: ui::DotsAttachment,
+        replace_others: bool,
+    },
     RemoteSet(bool),
     PluginActivate,
     PluginDeactivate,
@@ -3386,6 +3431,7 @@ pub enum SystemChange {
 pub struct SystemSnapshot {
     pub sections: BTreeMap<&'static str, Value>,
     pub notices: Vec<&'static str>,
+    dots_attachment: Option<ui::DotsAttachment>,
 }
 
 pub struct BrowserPairing {
@@ -4264,6 +4310,52 @@ impl Workspace {
         )
     }
 
+    async fn change_dots_computer(
+        &self,
+        lease: &workspace::Lease,
+        receipt: ui::DotsAttachment,
+        replace_others: bool,
+    ) -> Result<(), WorkspaceError> {
+        if receipt.attached && replace_others {
+            return Err(WorkspaceError::NotSent(
+                "Replacement is only available when attaching.",
+            ));
+        }
+        let current = self.read(lease, "dots.get", machine(), json!({})).await?;
+        if dots_computer_receipt(&current["data"]).as_ref() != Some(&receipt) {
+            return Err(WorkspaceError::NotSent(
+                "The Dots computer changed. Refresh status before trying again.",
+            ));
+        }
+        let mut payload = if receipt.attached {
+            json!({})
+        } else {
+            json!({"replaceOthers":replace_others})
+        };
+        if let Some(target) = receipt.target {
+            payload["expectedTarget"] = target.0;
+        }
+        let operation = if receipt.attached {
+            "dots.detach"
+        } else {
+            "dots.attach"
+        };
+        let expected = if receipt.attached {
+            "detached"
+        } else {
+            "attached"
+        };
+        let changed = self
+            .mutate(lease, operation, machine(), json!({"payload":payload}))
+            .await?;
+        if changed["data"]["computer"]["state"].as_str() != Some(expected) {
+            return Err(WorkspaceError::NotConfirmed(
+                "The Dots computer change could not be confirmed. Refresh status.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn system_at(
         &self,
         lease: &workspace::Lease,
@@ -4272,6 +4364,7 @@ impl Workspace {
         let mut snapshot = SystemSnapshot {
             sections: BTreeMap::new(),
             notices: Vec::new(),
+            dots_attachment: None,
         };
         let (remote, dots, server) = tokio::join!(
             self.read(lease, "remote.get", machine(), json!({})),
@@ -4281,6 +4374,7 @@ impl Workspace {
         snapshot.section("Remote", remote.and_then(remote_data));
         let dots = dots.and_then(|value| {
             let data = field(&value, "data")?;
+            snapshot.dots_attachment = dots_computer_receipt(data);
             let status = json!({
                 "access": pick(field(data, "access")?, &["enabled", "revision"]),
                 "configuration": pick(field(data, "configuration")?, &["ready"]),
@@ -4412,6 +4506,13 @@ impl Workspace {
                 expected_revision,
             } => {
                 self.set_dots_access(&lease, enabled, expected_revision)
+                    .await?;
+            }
+            SystemChange::DotsComputer {
+                receipt,
+                replace_others,
+            } => {
+                self.change_dots_computer(&lease, receipt, replace_others)
                     .await?;
             }
             SystemChange::RemoteSet(enabled) => {
@@ -5113,6 +5214,7 @@ mod workspace_page_tests {
                     sections: BTreeMap::from([("Remote".into(), display(remote()))]),
                     notices: Vec::new(),
                     pairing: None,
+                    dots_attachment: None,
                 },
             });
         });
@@ -5800,6 +5902,156 @@ mod workspace_page_tests {
                     .iter()
                     .all(|row| row.title != DOTS_COMPUTER_ATTACHMENT)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn dots_computer_changes_recheck_receipts_and_submit_once() {
+        let target = |revision: &str| {
+            json!({
+                "dotID":"dot_synthetic", "threadID":"thread_synthetic",
+                "environmentID":"env_synthetic", "revision":revision.repeat(64),
+            })
+        };
+        let status = |state: &str, access_revision: u64, target: Option<Value>| {
+            let mut computer = json!({"state":state});
+            if let Some(target) = target {
+                computer["target"] = target;
+            }
+            json!({"access":{"enabled":true,"revision":access_revision},
+                "configuration":{"ready":true},"connection":{"state":"connected"},
+                "computer":computer})
+        };
+        let first = status("detached", 1, Some(target("a")));
+        let attached = status("attached", 1, Some(target("a")));
+        let absent = status("detached", 1, None);
+        assert!(dots_computer_receipt(&status("detached", 1, Some(Value::Null))).is_none());
+        assert!(dots_computer_receipt(&status("detached", 1, Some(target("x")))).is_none());
+        for (shown, fresh, replace, reply, expected) in [
+            (first.clone(), first.clone(), false, "attached", Some(true)),
+            (first.clone(), first.clone(), true, "attached", Some(true)),
+            (
+                attached.clone(),
+                attached.clone(),
+                false,
+                "detached",
+                Some(true),
+            ),
+            (
+                absent.clone(),
+                absent.clone(),
+                false,
+                "attached",
+                Some(true),
+            ),
+            (absent, first.clone(), false, "attached", None),
+            (
+                first.clone(),
+                status("detached", 1, Some(target("b"))),
+                false,
+                "attached",
+                None,
+            ),
+            (
+                first.clone(),
+                status("detached", 2, Some(target("a"))),
+                false,
+                "attached",
+                None,
+            ),
+            (first.clone(), attached, false, "attached", None),
+            (first.clone(), first, false, "detached", Some(false)),
+        ] {
+            let receipt = dots_computer_receipt(&shown).unwrap();
+            let detach = receipt.attached;
+            let operation = if detach { "dots.detach" } else { "dots.attach" };
+            let expected_target = receipt.target.as_ref().map(|target| target.0.clone());
+            let settled = std::sync::atomic::AtomicBool::new(false);
+            let client = workspace_support::Script::new(move |request| {
+                let mut fresh = fresh.clone();
+                if settled.load(std::sync::atomic::Ordering::Relaxed) {
+                    fresh["computer"]["state"] = json!(reply);
+                }
+                if workspace_support::operation(&request).diagnostic_name == operation {
+                    settled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let expected_target = expected_target.clone();
+                Box::pin(async move {
+                    match workspace_support::operation(&request)
+                        .diagnostic_name
+                        .as_str()
+                    {
+                        "dots.get" => {
+                            assert_eq!(request.scope.target, Some(machine()));
+                            Ok(workspace_support::success(request, json!({"data":fresh})))
+                        }
+                        "dots.attach" | "dots.detach" => {
+                            assert_eq!(
+                                workspace_support::operation(&request).diagnostic_name,
+                                operation
+                            );
+                            assert_eq!(request.scope.target, Some(machine()));
+                            let value =
+                                ycoding_client::to_json(workspace_support::request_data(&request))
+                                    .unwrap();
+                            let input: Value =
+                                serde_json::from_str(&ycoding_schema::stringify_json(&value))
+                                    .unwrap();
+                            assert_eq!(
+                                input["payload"].get("expectedTarget"),
+                                expected_target.as_ref()
+                            );
+                            assert_eq!(
+                                input["payload"].get("replaceOthers"),
+                                (!detach).then(|| json!(replace)).as_ref()
+                            );
+                            let mut result = fresh;
+                            result["computer"]["state"] = json!(reply);
+                            Ok(workspace_support::success(request, json!({"data":result})))
+                        }
+                        _ => Err(crate::client::ClientError::Unavailable),
+                    }
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            assert!(!format!("{receipt:?}").contains("dot_synthetic"));
+            let result = workspace
+                .manage_system(
+                    1,
+                    Source::Directory(None),
+                    SystemChange::DotsComputer {
+                        receipt,
+                        replace_others: replace,
+                    },
+                )
+                .await;
+            assert_eq!(result.is_ok(), expected == Some(true));
+            let calls = client.calls();
+            let operations = calls
+                .iter()
+                .map(|request| {
+                    workspace_support::operation(request)
+                        .diagnostic_name
+                        .as_str()
+                })
+                .filter(|name| name.starts_with("dots."))
+                .collect::<Vec<_>>();
+            match expected {
+                Some(true) => {
+                    assert_eq!(operations, ["dots.get", operation, "dots.get"]);
+                    let status = result.unwrap().value.snapshot.dots_attachment.unwrap();
+                    assert_ne!(status.attached, detach);
+                }
+                Some(false) => {
+                    assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));
+                    assert_eq!(operations, ["dots.get", operation]);
+                }
+                None => {
+                    assert!(matches!(result, Err(WorkspaceError::NotSent(_))));
+                    assert_eq!(operations, ["dots.get"]);
+                }
+            }
         }
     }
 

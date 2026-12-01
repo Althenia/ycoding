@@ -458,6 +458,23 @@ pub struct SystemView {
     pub sections: BTreeMap<String, DisplayValue>,
     pub notices: Vec<String>,
     pub pairing: Option<Pairing>,
+    pub dots_attachment: Option<DotsAttachment>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DotsAttachment {
+    pub(crate) attached: bool,
+    pub(crate) access_revision: u64,
+    pub(crate) target: Option<DotsTarget>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct DotsTarget(pub(crate) serde_json::Value);
+
+impl std::fmt::Debug for DotsTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DotsTarget(<redacted>)")
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -508,6 +525,10 @@ pub enum SystemChange {
     DotsSet {
         enabled: bool,
         expected_revision: u64,
+    },
+    DotsComputer {
+        receipt: DotsAttachment,
+        replace_others: bool,
     },
 }
 

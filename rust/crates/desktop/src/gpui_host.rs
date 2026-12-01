@@ -2466,6 +2466,11 @@ impl Desktop {
                         root.system == Some(management::Tab::Dots)
                             && current.and_then(management::dots_change).as_ref() == Some(&change)
                     }
+                    ui::SystemChange::DotsComputer { .. } => {
+                        root.system == Some(management::Tab::Dots)
+                            && current
+                                .is_some_and(|view| management::dots_computer_allows(view, &change))
+                    }
                     ui::SystemChange::IsolatedBrowserControl(control) => {
                         root.system == Some(management::Tab::Browser)
                             && matches!(&source, ui::ModelSource::Session(id)

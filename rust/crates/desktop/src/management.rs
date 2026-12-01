@@ -279,16 +279,41 @@ fn controls(
             }
             controls
         }
-        Tab::Dots => dots_change(view)
-            .into_iter()
-            .map(|change| {
+        Tab::Dots => {
+            let mut controls = Vec::new();
+            if let Some(change) = dots_change(view) {
                 let label = match change {
                     SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access",
                     _ => "Disable Dots access",
                 };
-                control(label, change, !busy)
-            })
-            .collect(),
+                controls.push(control(label, change, !busy));
+            }
+            if let Some(receipt) = &view.dots_attachment {
+                controls.push(control(
+                    if receipt.attached {
+                        "Detach this computer"
+                    } else {
+                        "Attach this computer"
+                    },
+                    SystemChange::DotsComputer {
+                        receipt: receipt.clone(),
+                        replace_others: false,
+                    },
+                    !busy,
+                ));
+                if !receipt.attached {
+                    controls.push(control(
+                        "Attach and replace other computers",
+                        SystemChange::DotsComputer {
+                            receipt: receipt.clone(),
+                            replace_others: true,
+                        },
+                        !busy,
+                    ));
+                }
+            }
+            controls
+        }
         _ => Vec::new(),
     }
 }
@@ -305,6 +330,11 @@ pub fn now_ms() -> u64 {
         .map_or(u64::MAX, |duration| {
             duration.as_millis().try_into().unwrap_or(u64::MAX)
         })
+}
+
+pub(crate) fn dots_computer_allows(view: &SystemView, change: &SystemChange) -> bool {
+    matches!(change, SystemChange::DotsComputer { receipt, replace_others }
+        if view.dots_attachment.as_ref() == Some(receipt) && (!receipt.attached || !replace_others))
 }
 
 pub fn dots_change(view: &SystemView) -> Option<SystemChange> {
@@ -508,6 +538,15 @@ pub fn prompt(change: &SystemChange) -> String {
         }
         SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access for this backend?".into(),
         SystemChange::DotsSet { enabled: false, .. } => "Disable Dots access for this backend?".into(),
+        SystemChange::DotsComputer { receipt, replace_others } => {
+            if receipt.attached {
+                "Detach this computer from Dots?".into()
+            } else if *replace_others {
+                "Attach this computer to Dots and replace other computer attachments?".into()
+            } else {
+                "Attach this computer to Dots?".into()
+            }
+        }
         SystemChange::RemoteSet(false) => "Disable remote access?".into(),
         SystemChange::BrowserStart => "Start browser pairing for this Session?".into(),
         SystemChange::BrowserForget => "Forget the paired browser for this Session?".into(),
@@ -546,6 +585,7 @@ mod tests {
             sections,
             notices: vec!["Skills".into(), "Dots".into(), "Server URLs".into()],
             pairing: None,
+            dots_attachment: None,
         }
     }
 
