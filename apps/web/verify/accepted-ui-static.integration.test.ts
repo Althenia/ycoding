@@ -13,14 +13,16 @@ const summary = { id: "cgrp_1", name: "Atlas", revision: 1, active: true, master
 const detail = { ...summary, master: participant("ses_a"), members: [participant("ses_b")] }
 const catalog = { agents: [{ id: "god", name: "God", mode: "primary", hidden: false }, { id: "builder", name: "Builder", mode: "primary", hidden: false }, { id: "fail-helper", name: "Fail helper", mode: "subagent", hidden: false }], models: [{ providerID: "openai", id: "gpt-5", name: "GPT-5", variants: ["low", "high"] }], defaultModel: { providerID: "openai", id: "gpt-5" }, commands: [], skills: [], references: [], resources: [] }
 
-async function harness(width: number, height: number, project = false, surfaces = false) {
+async function harness(width: number, height: number, project = false, surfaces = false, holdPrompt = false) {
   let searches = 0
   let release: (() => void) | undefined
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a", "ses_b"],
     handler: async (request) => {
+      if (holdPrompt && request.operation === "session.prompt") return "silent"
+      if (request.operation === "session.interaction.status") return { ok: true, value: { data: { state: "unavailable" } } }
       if (request.operation === "session.catalog") return { ok: true, value: catalog }
-      if (surfaces && request.operation === "session.snapshot" && request.sessionID === "ses_a") {
+      if ((surfaces || holdPrompt) && request.operation === "session.snapshot" && request.sessionID === "ses_a") {
         const model = { providerID: "openai", id: "gpt-5" }
         return { ok: true, value: { sourceEpoch: "epoch_1", session: { id: "ses_a", title: "Session A", model, time: { created: 1, updated: 4 } }, messages: [
           { id: "msg_user", type: "user", text: "Update the file", time: { created: 1, consumed: 2 } },
@@ -82,6 +84,23 @@ async function harness(width: number, height: number, project = false, surfaces 
   }
   return { relay, browser, page, wait, waitRequest, input, release: () => release?.(), close: async () => { await page.close(); await browser.close(); await relay.stop() } }
 }
+
+test("the built chat keeps its transcript and never replays a prompt interrupted by reconnect", async () => {
+  const h = await harness(1440, 900, false, false, true)
+  try {
+    await h.wait("document.body.textContent.includes('Updated the file.')")
+    await h.input("This prompt has no reply")
+    await h.wait(`document.querySelector('.composer-resident:not([inert]) [aria-label="Send prompt"]:not([disabled])')`)
+    await h.page.evaluate(`document.querySelector('.composer-resident:not([inert]) [aria-label="Send prompt"]').click()`)
+    await h.waitRequest("session.prompt")
+    h.relay.dropConnections(1012, "restart")
+    await h.wait("document.body.textContent.includes('Outcome unknown')")
+    expect(await h.page.evaluate("document.body.textContent.includes('Updated the file.')")).toBe(true)
+    await h.wait("document.body.textContent.includes('Reconnected.')")
+    expect(await h.page.evaluate("document.body.textContent.includes('This prompt has no reply')")).toBe(true)
+    expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
+  } finally { await h.close() }
+}, 30000)
 
 for (const [width, height] of [[1440, 900], [390, 844]] as const) {
   test(`workspace search reports loading, empty, failure and retry at ${width}`, async () => {

@@ -432,9 +432,17 @@ where
         let health = match self.open(selection, attempt).await {
             Ok(health) => health,
             Err(End::Failure(error)) => {
-                return current(&mut self.commands, attempt)
+                let end = current(&mut self.commands, attempt)
                     .err()
                     .unwrap_or(End::Failure(error));
+                return match end {
+                    End::Failure(LifecycleError::Backend(BackendError::Stopped))
+                        if attempt.process.is_some() && attempt.private.is_none() =>
+                    {
+                        BackendError::Startup.into()
+                    }
+                    other => other,
+                };
             }
             Err(end) => return end,
         };
@@ -488,7 +496,7 @@ where
     async fn open(&mut self, selection: &Selection, attempt: &mut Attempt) -> Result<Health, End> {
         current(&mut self.commands, attempt)?;
         let lifetime = attempt.lifetime.clone();
-        let mut acquire_timeout = HEALTH;
+        let mut starting_managed = false;
         let mut recovery = None;
         let endpoint = match selection {
             Selection::Own => {
@@ -559,8 +567,8 @@ where
                         ),
                     )
                     .await?
-                    .map_err(|_| LifecycleError::Timeout)??;
-                    acquire_timeout = STARTUP;
+                    .map_err(|_| ClientError::ManagedStartup)??;
+                    starting_managed = true;
                 }
                 Arc::new(Endpoint::Managed {
                     registration: discovered.path,
@@ -569,6 +577,7 @@ where
             }
         };
         let Acquisition { health, client } = loop {
+            let acquire_timeout = if starting_managed { STARTUP } else { HEALTH };
             current(&mut self.commands, attempt)?;
             let factory = self.factory.clone();
             let acquire_lifetime = lifetime.clone();
@@ -582,13 +591,22 @@ where
                 tokio::time::timeout(acquire_timeout, acquisition),
             )
             .await?
-            .map_err(|_| LifecycleError::Timeout)?;
+            .map_err(|_| {
+                if starting_managed {
+                    LifecycleError::Client(ClientError::ManagedStartup)
+                } else {
+                    LifecycleError::Timeout
+                }
+            })?;
             attempt.acquiring = None;
             match acquired {
                 Ok(Ok(acquired)) => break acquired,
                 Ok(Err(ClientError::Close)) | Err(_) => {
                     attempt.native_uncertain = true;
                     return Err(LifecycleError::NativeRetirement.into());
+                }
+                Ok(Err(ClientError::Unavailable)) if starting_managed => {
+                    return Err(ClientError::ManagedStartup.into());
                 }
                 Ok(Err(error)) => {
                     let (
@@ -610,8 +628,8 @@ where
                         ),
                     )
                     .await?
-                    .map_err(|_| LifecycleError::Timeout)??;
-                    acquire_timeout = STARTUP;
+                    .map_err(|_| ClientError::ManagedStartup)??;
+                    starting_managed = true;
                 }
             }
         };

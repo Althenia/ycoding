@@ -470,11 +470,16 @@ pub fn transcript(
         .min_h_0()
         .when_some(scroll, |element, scroll| element.track_scroll(scroll))
         .overflow_y_scroll();
+    let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
     let messages = match &state.chat.transcript {
         Read::Unavailable => return panel.child("Transcript unavailable."),
         Read::Loading => return panel.child("Loading transcript…"),
         Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
-        Read::Ready(messages) if state.connection.revision() == Some(messages.revision) => messages,
+        Read::Ready(messages)
+            if reconnecting || state.connection.revision() == Some(messages.revision) =>
+        {
+            messages
+        }
         Read::Ready(_) => return panel.child("Transcript unavailable."),
     };
     let history = state.chat.transcript_history.as_ref().filter(|history| {
@@ -526,7 +531,8 @@ pub fn transcript(
             id: format!("transcript-{}-{}", messages.revision, message.id).into(),
             text: crate::view::transcript_body(message, thinking).into(),
         });
-        if message.from_user
+        if !reconnecting
+            && message.from_user
             && let Some(session) = &state.chat.session
         {
             for part in &message.parts {

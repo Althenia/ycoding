@@ -66,7 +66,7 @@ test("a silent OPEN socket recovers without awaiting close or replaying sent and
   } finally { f.transport.close() }
 })
 
-test("any received frame satisfies the liveness probe and repeated return signals coalesce", () => {
+test("an unrelated frame extends the liveness window without disarming a pending probe", () => {
   const f = transportFixture(probe)
   try {
     const first = f.sockets[0]!
@@ -83,6 +83,9 @@ test("any received frame satisfies the liveness probe and repeated return signal
     f.advance(1)
     expect(first.closes).toEqual([])
     expect(f.transport.status().kind).toBe("open")
+    f.advance(9)
+    expect(first.closes).toEqual([{ code: 4000, reason: "Relay heartbeat timed out" }])
+    expect(f.transport.status().kind).toBe("reconnecting")
   } finally { f.transport.close() }
 })
 

@@ -26,9 +26,13 @@ pub enum BackendError {
     #[error("Could not start the bundled backend. Reinstall Desktop or check its permissions.")]
     Spawn,
     #[error(
-        "The private backend did not produce a valid local endpoint. Start my own backend to try again."
+        "The private backend could not report a local endpoint. Check the local configuration and data store before retrying in Settings."
     )]
     Readiness,
+    #[error(
+        "The private backend stopped during startup. Check the local configuration and data store before retrying in Settings."
+    )]
+    Startup,
     #[error("The private backend stopped. Start my own backend to restart it.")]
     Stopped,
     #[error(

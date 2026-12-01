@@ -372,6 +372,45 @@ async fn lifecycle_unreachable_managed_registration_is_ensured_then_reacquired()
 }
 
 #[tokio::test]
+async fn lifecycle_reconnect_stops_when_the_replacement_managed_service_cannot_start() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .discovery
+        .lock()
+        .unwrap()
+        .extend([Some(49790), None]);
+    factory.health.lock().unwrap().extend([
+        (health(91, "managed-old"), "synthetic-registered"),
+        (health(92, "managed-replacement"), "synthetic-registered"),
+    ]);
+    let (client, events) = FakeClient::new(None);
+    send_event(&events, Some(first("managed-old")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client, None));
+    let (lifecycle, mut observe) = fixture(backend, factory.clone());
+    lifecycle.connect(Selection::default()).await.unwrap();
+    ready(&mut observe).await;
+
+    *factory.acquire_error.lock().unwrap() = Some(ClientError::Unavailable);
+    send_event(&events, None);
+    state(&mut observe, State::Reconnecting { mode: Mode::Shared }).await;
+    state(
+        &mut observe,
+        State::Failed {
+            mode: Mode::Shared,
+            error: ClientError::ManagedStartup.into(),
+        },
+    )
+    .await;
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 1);
+    lifecycle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn lifecycle_managed_ensure_then_rediscover_on_reconnect_without_owning_the_service() {
     let backend = Arc::new(FakeBackend::default());
     let factory = Arc::new(FakeFactory::default());
@@ -459,6 +498,43 @@ async fn lifecycle_disconnect_cancels_reconnect_without_discovery_or_stale_event
     assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
     assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
     assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_private_startup_exit_reports_a_terminal_local_error() {
+    let backend = Arc::new(FakeBackend::default());
+    let (waiting, entered_readiness) = oneshot::channel();
+    let (_release, blocked_readiness) = oneshot::channel();
+    let plan = ProcessPlan {
+        ready: Some((waiting, blocked_readiness)),
+        ..ProcessPlan::default()
+    };
+    let lost = plan.lost.clone();
+    backend.plans.lock().unwrap().push_back(plan);
+    let (lifecycle, mut observe) = fixture(backend, Arc::new(FakeFactory::default()));
+    let lifecycle = Arc::new(lifecycle);
+    let attempt = {
+        let lifecycle = lifecycle.clone();
+        tokio::spawn(async move { lifecycle.connect(Selection::Own).await })
+    };
+    entered_readiness.await.unwrap();
+    lost.cancel();
+    let error = BackendError::Startup.into();
+    assert_eq!(attempt.await.unwrap(), Err(error));
+    state(
+        &mut observe,
+        State::Failed {
+            mode: Mode::Own,
+            error,
+        },
+    )
+    .await;
+    Arc::try_unwrap(lifecycle)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

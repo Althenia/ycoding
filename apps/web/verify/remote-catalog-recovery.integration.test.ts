@@ -8,7 +8,7 @@ test("a timed-out catalog remains retryable and overlapping refreshes share one 
   const gate = Promise.withResolvers<void>()
   let catalogs = 0
   const relay = await startRelayDouble({ handler: async (request) => {
-    if (request.operation !== "session.catalog") return "default"
+    if (request.operation !== "catalog.get") return "default"
     if (++catalogs === 1) return "silent"
     await gate.promise
     return { ok: true, value: { agents: [], models: [], commands: [], skills: [], references: [], resources: [] } }
@@ -20,7 +20,7 @@ test("a timed-out catalog remains retryable and overlapping refreshes share one 
     await store.load()
     await waitFor(() => store.state().connection.kind === "connected" && store.state().transport.kind === "open")
     await store.loadCatalog({ sessionID: "ses_1" })
-    expect(store.state().catalogs["session:ses_1"]).toMatchObject({ status: "error", message: "Catalog: The request did not settle before the timeout" })
+    expect(store.state().catalogs["session:ses_1"]).toMatchObject({ status: "error", message: "Catalog: The request did not settle" })
     const retries = Array.from({ length: 3 }, () => store.loadCatalog({ sessionID: "ses_1" }, { refresh: true }))
     await waitFor(() => catalogs === 2)
     gate.resolve()
