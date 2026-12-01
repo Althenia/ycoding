@@ -159,6 +159,7 @@ enum Dialog {
         current: String,
         directories: Option<Vec<Value>>,
         error: Option<String>,
+        loading: bool,
     },
     Cost {
         parent: String,
@@ -456,6 +457,7 @@ fn open_move(app: &mut App) -> Next {
         current,
         directories: None,
         error: None,
+        loading: true,
     });
     Next::Op(Op::Directories {
         project,
@@ -649,12 +651,23 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             current,
             directories,
             error,
+            loading,
         } => {
+            let Some(list) = directories
+                .as_ref()
+                .filter(|_| !*loading && error.is_none())
+            else {
+                if key == Key::Escape {
+                    app.drafting.dialog = None;
+                }
+                return Next::None;
+            };
             if app
                 .keymap
                 .commands(false, &key)
                 .contains(&"dialog.move_session.refresh")
             {
+                *loading = true;
                 app.drafting.generation += 1;
                 return Next::Op(Op::Directories {
                     project: project.clone(),
@@ -662,12 +675,6 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     generation: app.drafting.generation,
                 });
             }
-            let Some(list) = directories.as_ref().filter(|_| error.is_none()) else {
-                if key == Key::Escape {
-                    app.drafting.dialog = None;
-                }
-                return Next::None;
-            };
             if app
                 .keymap
                 .commands(false, &key)
@@ -932,11 +939,13 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 project,
                 directories,
                 error,
+                loading,
                 ..
             }) = app.drafting.dialog.as_mut()
             else {
                 return;
             };
+            *loading = false;
             if resolved.is_some() {
                 *project = resolved;
             }
@@ -1125,9 +1134,11 @@ pub(crate) fn removal_response(
             }
             if let Some(Dialog::Move {
                 directories: Some(list),
+                loading,
                 ..
             }) = &mut app.drafting.dialog
             {
+                *loading = true;
                 list.retain(|item| field(item, "directory") != Some(&target.directory));
             }
             app.drafting.generation = app.drafting.generation.wrapping_add(1);
@@ -2254,7 +2265,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             current,
             directories,
             error,
-            ..
+            loading,
         } => match (directories, error) {
             (_, Some(error)) => message_panel(
                 "Move session",
@@ -2302,6 +2313,19 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                     size,
                     dialog::Layout::Dialog,
                 );
+                if *loading {
+                    panel.cursor = None;
+                    panel.lines.push(dialog::row(
+                        panel.width,
+                        vec![(
+                            6,
+                            "Refreshing directories…".into(),
+                            style(SUBDUED, PANEL, false),
+                        )],
+                    ));
+                    dialog::overlay(frame, panel);
+                    return;
+                }
                 let deletable = project.is_some()
                     && app.can_write()
                     && !app.has_send_recovery()
@@ -3233,6 +3257,9 @@ mod tests {
             Some(Op::Directories { .. })
         ));
         let generation = app.drafting.generation;
+        assert_eq!(app.drafting_key(Key::Ctrl('y'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Enter, SIZE), None);
+        assert_eq!(app.drafting.generation, generation);
         apply(
             &mut app,
             Outcome::Directories(
@@ -3247,9 +3274,58 @@ mod tests {
             app.drafting_key(Key::Ctrl('y'), SIZE),
             Some(Op::Directories { generation: next, .. }) if next == generation + 1
         ));
-        assert!(matches!(app.drafting.dialog, Some(Dialog::Move { .. })));
-        app.drafting_key(Key::Escape, SIZE);
+        assert!(matches!(
+            app.drafting.dialog,
+            Some(Dialog::Move {
+                loading: true,
+                directories: Some(_),
+                ..
+            })
+        ));
+        for key in [Key::Ctrl('y'), Key::Enter, Key::Ctrl('d'), Key::Down] {
+            assert_eq!(app.drafting_key(key, SIZE), None);
+        }
+        assert_eq!(app.drafting.generation, generation + 1);
+        assert!(app.drafting.removal.is_none());
+        apply(
+            &mut app,
+            Outcome::Directories(generation, None, Ok(Vec::new())),
+        );
+        assert_eq!(app.drafting_key(Key::Enter, SIZE), None);
+        assert!(matches!(
+            app.drafting.dialog,
+            Some(Dialog::Move { loading: true, .. })
+        ));
+        apply(
+            &mut app,
+            Outcome::Directories(generation + 1, None, Err("refresh failed".into())),
+        );
+        assert!(matches!(
+            app.drafting.dialog,
+            Some(Dialog::Move { loading: false, error: None, ref directories, .. })
+                if directories.as_ref().is_some_and(|rows| rows.len() == 1)
+        ));
+        assert!(matches!(
+            app.drafting_key(Key::Enter, SIZE),
+            Some(Op::Move { .. })
+        ));
         assert_eq!(app.drafting_key(Key::Ctrl('y'), SIZE), None);
+
+        typed(&mut app, "/move", SIZE);
+        assert!(matches!(
+            enter(&mut app, SIZE),
+            Some(Op::Directories { .. })
+        ));
+        let generation = app.drafting.generation;
+        apply(
+            &mut app,
+            Outcome::Directories(generation, None, Err("initial load failed".into())),
+        );
+        assert_eq!(app.drafting_key(Key::Ctrl('y'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Enter, SIZE), None);
+        assert_eq!(app.drafting.generation, generation);
+        app.drafting_key(Key::Escape, SIZE);
+        assert!(app.drafting.dialog.is_none());
     }
 
     fn copy_app() -> App {
