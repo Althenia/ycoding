@@ -6023,17 +6023,19 @@ mod workspace_page_tests {
     async fn plugins_refresh_projects_the_reported_location_inventory() {
         use crate::management::{PluginInventory, Tab};
         use workspace_support::{json_domain, operation, request_data, success};
-        let source = ui::ModelSource::Directory(Some("/synthetic/current".into()));
-        let (scope, query) = location_request("/synthetic/current", None);
         let stage = std::sync::atomic::AtomicUsize::new(0);
         let client = workspace_support::Script::new(move |request| {
-            let scope = scope.clone();
-            let query = query.clone();
             if operation(&request).diagnostic_name != "plugin.list" {
                 return Box::pin(async { Err(crate::client::ClientError::Unavailable) });
             }
             let stage = stage.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async move {
+                let directory = if stage >= 4 {
+                    "/synthetic/next"
+                } else {
+                    "/synthetic/current"
+                };
+                let (scope, query) = location_request(directory, None);
                 assert_eq!(request.scope.target, Some(scope));
                 assert_eq!(request_data(&request), json_domain(json!({"query":query})));
                 let (directory, items) = match stage {
@@ -6043,7 +6045,9 @@ mod workspace_page_tests {
                     ),
                     1 => ("/synthetic/current", json!([])),
                     2 => ("/synthetic/stale", json!([{"id":"foreign"}])),
-                    _ => return Err(crate::client::ClientError::Unavailable),
+                    3 => return Err(crate::client::ClientError::Unavailable),
+                    4 => ("/synthetic/current", json!([{"id":"stale-after-switch"}])),
+                    _ => ("/synthetic/next", json!([{"id":"recovered"}])),
                 };
                 Ok(success(
                     request,
@@ -6054,12 +6058,23 @@ mod workspace_page_tests {
         });
         let workspace = Workspace::default();
         workspace.connect(1, client).unwrap();
-        for expected in [
+        for (stage, expected) in [
             PluginInventory::Loaded(vec!["synthetic-z", "synthetic-a"]),
             PluginInventory::Empty,
             PluginInventory::Failed,
             PluginInventory::Failed,
-        ] {
+            PluginInventory::Failed,
+            PluginInventory::Loaded(vec!["recovered"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let directory = if stage >= 4 {
+                "/synthetic/next"
+            } else {
+                "/synthetic/current"
+            };
+            let source = ui::ModelSource::Directory(Some(directory.into()));
             let Intent::ReadSystem { revision, source } =
                 Tab::Plugins.read_intent(1, source.clone())
             else {
