@@ -23,12 +23,85 @@ const RIGHT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
+    Projects,
     Subagents,
     Shell,
     SideChats,
 }
 
-const TABS: [Tab; 3] = [Tab::Subagents, Tab::Shell, Tab::SideChats];
+const TABS: [Tab; 4] = [Tab::Projects, Tab::Subagents, Tab::Shell, Tab::SideChats];
+
+fn project_state(app: &App) -> Option<&crate::projects::Projects> {
+    let state = app.inline_projects.as_deref()?;
+    (!side_chat(app)
+        && state.current == app.id
+        && state.project_ref()?.role(app.id.as_deref()?).is_some())
+    .then_some(state)
+}
+
+fn tab_list(app: &App) -> &[Tab] {
+    if project_state(app).is_some() {
+        &TABS
+    } else {
+        &TABS[1..]
+    }
+}
+
+pub(crate) fn project_identity(app: &App) -> Option<(String, Option<String>)> {
+    let project = project_state(app)?.project_ref()?;
+    let identity = match project.role(app.id.as_deref()?)? {
+        crate::projects::ProjectRole::Master => format!("◇ Master of {}", project.name),
+        crate::projects::ProjectRole::Supervisor => format!("↑ Supervisor in {}", project.name),
+        crate::projects::ProjectRole::Member => format!("↑ Member of {}", project.name),
+    };
+    let target = (app.id.as_deref() != Some(project.master.session.as_str()))
+        .then(|| project.master.session.clone());
+    Some((terminal::safe(&identity), target))
+}
+
+pub(crate) fn project_member_step(app: &App, key: &Key) -> Option<String> {
+    let project = project_state(app)?.project_ref()?;
+    let current = app.id.as_deref()?;
+    if project.role(current)? != crate::projects::ProjectRole::Member {
+        return None;
+    }
+    if *key == Key::Up {
+        return Some(project.master.session.clone());
+    }
+    let index = project
+        .members
+        .iter()
+        .position(|member| member.session == current)?;
+    let count = project.members.len();
+    let step = match key {
+        Key::Left => count - 1,
+        Key::Right => 1,
+        _ => return None,
+    };
+    Some(project.members[(index + step) % count].session.clone())
+}
+
+pub(crate) fn toggle_projects(app: &mut App) -> Next {
+    if project_state(app).is_none() || blocked(app) {
+        return Next::None;
+    }
+    if app.composer.tab == Some(Tab::Projects) {
+        return close(app);
+    }
+    app.composer.tab = Some(Tab::Projects);
+    Next::None
+}
+
+pub(crate) fn project_confirmation(app: &App) -> Option<&crate::confirm::Confirm> {
+    (visible(app) == Some(Tab::Projects))
+        .then(|| {
+            project_state(app)?
+                .confirm
+                .as_ref()
+                .map(|(confirm, _)| confirm)
+        })
+        .flatten()
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -123,6 +196,8 @@ pub(crate) enum Next {
     Shells,
     Output(String),
     Answer(ChildTarget),
+    ProjectWrite(Box<crate::projects::Write>),
+    ProjectSettings,
 }
 
 pub(crate) fn rail_task_page(app: &mut App, older: bool) -> Option<Op> {
@@ -176,7 +251,7 @@ pub(crate) fn blocked(app: &App) -> bool {
 pub(crate) fn visible(app: &App) -> Option<Tab> {
     app.composer
         .tab
-        .filter(|_| app.id.is_some() && !blocked(app))
+        .filter(|tab| app.id.is_some() && !blocked(app) && tab_list(app).contains(tab))
 }
 
 fn parent(app: &App) -> Option<String> {
@@ -399,7 +474,7 @@ pub(crate) fn toggle(app: &mut App) -> Next {
     }
     if app.composer.tab.is_some()
         || blocked(app)
-        || field(&app.transcript.info, "parentID").is_some()
+        || (field(&app.transcript.info, "parentID").is_some() && project_state(app).is_none())
     {
         app.composer.tab = None;
         return Next::None;
@@ -483,14 +558,28 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
         return None;
     }
     let tab = visible(app)?;
+    if tab == Tab::Projects {
+        let editing = app.inline_projects.as_ref().is_some_and(|state| {
+            state.confirm.is_some()
+                || state.pane.as_ref().is_some_and(|pane| {
+                    pane.mode != crate::project_members::Mode::Members
+                        || pane.form.editing.is_some()
+                })
+        });
+        if editing || !matches!(key, Key::Left | Key::Right | Key::Escape) {
+            return Some(project_key(app, key));
+        }
+    }
     if matches!(key, Key::Up | Key::Down) && prompt_moves(&mut app.draft, key) {
         return Some(Next::None);
     }
     match key {
         Key::Escape => return Some(close(app)),
         Key::Left | Key::Right => {
-            let index = TABS.iter().position(|item| *item == tab).unwrap_or(0);
-            let next = TABS[(index + if *key == Key::Left { 2 } else { 1 }) % 3];
+            let tabs = tab_list(app);
+            let index = tabs.iter().position(|item| *item == tab).unwrap_or(0);
+            let step = if *key == Key::Left { tabs.len() - 1 } else { 1 };
+            let next = tabs[(index + step) % tabs.len()];
             app.composer.tab = Some(next);
             app.composer.selected = None;
             return Some(if next == Tab::Shell {
@@ -502,9 +591,34 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
         _ => {}
     }
     match tab {
+        Tab::Projects => Some(project_key(app, key)),
         Tab::Subagents => subagent_key(app, key),
         Tab::Shell => shell_key(app, key),
         Tab::SideChats => side_key(app, key),
+    }
+}
+
+fn project_key(app: &mut App, key: &Key) -> Next {
+    let Some(state) = &mut app.inline_projects else {
+        return Next::None;
+    };
+    if *key == Key::Char('s')
+        && state.confirm.is_none()
+        && state
+            .pane
+            .as_ref()
+            .is_some_and(|pane| pane.mode == crate::project_members::Mode::Members)
+    {
+        app.composer.tab = None;
+        return Next::ProjectSettings;
+    }
+    match state.key(key) {
+        crate::projects::Outcome::Open(id) => {
+            app.composer.tab = None;
+            Next::Switch(id)
+        }
+        crate::projects::Outcome::Write(write) => Next::ProjectWrite(Box::new(write)),
+        _ => Next::None,
     }
 }
 
@@ -1162,10 +1276,39 @@ fn fill(mut spans: Spans, width: usize, bg: Color) -> Spans {
     spans
 }
 
-pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Line> {
+pub(crate) fn panel(
+    app: &App,
+    width: usize,
+    height: usize,
+    now: u64,
+) -> (Vec<Line>, Option<(u16, u16)>) {
     let Some(tab) = visible(app) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
+    if tab == Tab::Projects {
+        let Some(state) = project_state(app) else {
+            return (Vec::new(), None);
+        };
+        let Some((project, pane)) = state.project_ref().zip(state.pane.as_ref()) else {
+            return (Vec::new(), None);
+        };
+        let view = crate::project_members::View {
+            project,
+            choices: &state.choices,
+            current: app.id.as_deref(),
+            busy: state.busy.is_some(),
+        };
+        let available = height.saturating_sub(15).clamp(3, 16);
+        let requested = if pane.mode == crate::project_members::Mode::Members {
+            project.members.len() + 3
+        } else {
+            available
+        };
+        let mut lines = vec![crate::chrome::line(tabs(app, tab), width, PANEL)];
+        let frame = pane.render_inline(&view, width, available.min(requested), state.at(now));
+        lines.extend(frame.lines);
+        return (lines, frame.cursor.map(|(column, row)| (column, row + 1)));
+    }
     let inner = width.saturating_sub(INSET + RIGHT);
     let viewport = height.saturating_sub(16).clamp(1, 16);
     let top = if height <= 24 { 1 } else { 2 };
@@ -1175,6 +1318,7 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
     rows.push(Vec::new());
     let answer = app.keymap.display(ANSWER);
     let hints = match tab {
+        Tab::Projects => unreachable!("project panel returned above"),
         Tab::Subagents => {
             let (body, hints, task_rows) = subagents(app, inner, now, &answer);
             let offset = scroll_offset(body.0.len(), body.1, viewport, top);
@@ -1227,7 +1371,8 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
         );
     }
     rows.push(Vec::new());
-    rows.into_iter()
+    let lines = rows
+        .into_iter()
         .enumerate()
         .map(|(index, spans)| {
             let mut line = vec![gap(INSET)];
@@ -1243,7 +1388,8 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
                 line
             }
         })
-        .collect()
+        .collect();
+    (lines, None)
 }
 
 fn scrolled((body, focus): (Vec<Spans>, usize), viewport: usize, top: usize) -> Vec<Spans> {
@@ -1274,11 +1420,12 @@ pub(crate) fn running(app: &App) -> usize {
 
 fn tabs(app: &App, tab: Tab) -> Spans {
     let mut spans = Vec::new();
-    for (index, item) in TABS.iter().enumerate() {
+    for (index, item) in tab_list(app).iter().enumerate() {
         if index > 0 {
             spans.push(gap(4));
         }
         let label = match item {
+            Tab::Projects => "Projects",
             Tab::Subagents => "Subagents",
             Tab::Shell => "Shell",
             Tab::SideChats => "Side chats",
@@ -1297,7 +1444,7 @@ fn tabs(app: &App, tab: Tab) -> Spans {
                 spans.push(gap(1));
                 spans.push(text(running(app).to_string(), INFO));
             }
-            Tab::SideChats => {}
+            Tab::Projects | Tab::SideChats => {}
         }
     }
     spans

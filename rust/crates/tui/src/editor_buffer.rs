@@ -1,6 +1,76 @@
 use tui_textarea::{AtomicRange, CursorMove, TextArea};
 use unicode_segmentation::UnicodeSegmentation;
 
+fn ascii_word(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn cjk_word(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11ff
+            | 0x3040..=0x30ff
+            | 0x3130..=0x318f
+            | 0x31f0..=0x31ff
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xa960..=0xa97f
+            | 0xac00..=0xd7af
+            | 0xd7b0..=0xd7ff
+            | 0xf900..=0xfaff
+            | 0xff66..=0xff9d
+            | 0x20000..=0x2a6df
+            | 0x2a700..=0x2ebef
+            | 0x2ebf0..=0x2ee5d
+            | 0x2f800..=0x2fa1f
+    )
+}
+
+fn word_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | '-'
+            | '/'
+            | '\\'
+            | '.'
+            | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+    ) || matches!(
+        ch as u32,
+        0x00a0 | 0x00ad | 0x1680 | 0x2000..=0x200b | 0x2010 | 0x202f | 0x205f
+            | 0x3000..=0x3002 | 0xff01 | 0xff0c | 0xff1a | 0xff1f
+    )
+}
+
+fn word_breaks(text: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+    let mut clusters = text.grapheme_indices(true).peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (start, cluster) = clusters.next()?;
+            let current = cluster.chars().next()?;
+            let next = clusters
+                .peek()
+                .and_then(|(_, cluster)| cluster.chars().next());
+            let transition = next.is_some_and(|next| {
+                (ascii_word(current) && cjk_word(next)) || (cjk_word(current) && ascii_word(next))
+            });
+            if transition || cluster.chars().any(word_separator) {
+                return Some((start, start + cluster.len(), transition));
+            }
+        }
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct Token {
     pub start: usize,
@@ -61,6 +131,54 @@ impl Buffer {
             result = result - (token.end - token.start) + token.payload.len();
         }
         result
+    }
+
+    pub fn word_boundary(&self, text: &str, cursor: usize, forward: bool) -> usize {
+        let line_start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |at| cursor + at);
+        if forward {
+            let token = self.tokens.iter().find(|token| token.start >= cursor);
+            if let Some(token) = token.filter(|token| token.start == cursor) {
+                return token.end;
+            }
+            let end = token.map_or(line_end, |token| token.start.min(line_end));
+            // OpenTUI skips a separator under the cursor. Script transitions
+            // may advance from the cluster under the cursor.
+            return word_breaks(&text[line_start..end])
+                .find(|&(start, _, transition)| {
+                    start + line_start > cursor || (transition && start + line_start == cursor)
+                })
+                .map_or_else(
+                    || {
+                        if end < line_end {
+                            end
+                        } else {
+                            (line_end + 1).min(text.len())
+                        }
+                    },
+                    |(_, end, _)| line_start + end,
+                );
+        }
+        let token = self.tokens.iter().rev().find(|token| token.end <= cursor);
+        if let Some(token) = token.filter(|token| token.end == cursor) {
+            return token.start;
+        }
+        let start = token.map_or(line_start, |token| token.end.max(line_start));
+        word_breaks(&text[start..cursor])
+            .filter(|&(_, end, _)| start + end < cursor)
+            .last()
+            .map_or_else(
+                || {
+                    if start > line_start {
+                        start
+                    } else {
+                        line_start.saturating_sub(1)
+                    }
+                },
+                |(_, end, _)| start + end,
+            )
     }
 
     pub fn place(&mut self, visible_offset: usize) {

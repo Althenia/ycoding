@@ -311,7 +311,7 @@ impl Projects {
         Outcome::Back
     }
 
-    fn open_members(&mut self, mode: Mode) {
+    pub(crate) fn open_members(&mut self, mode: Mode) {
         if self.selected_project().is_none() {
             return;
         }

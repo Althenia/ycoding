@@ -442,10 +442,11 @@ mod tests {
             ("Toggle subagent picker", "↓, ⌃x ↓"),
             ("Model cycle reverse", "shift+f2"),
             ("Variant cycle", "⌃t"),
-            ("Projects", "⌃x p"),
+            ("Projects", ""),
         ] {
             assert!(footers.contains(&expected), "{expected:?}");
         }
+        assert_eq!(app.keymap.display("project_members"), "⌃x p");
         app.modal = Modal::None;
         assert!(app.react(Key::Ctrl('c'), size).is_none());
     }

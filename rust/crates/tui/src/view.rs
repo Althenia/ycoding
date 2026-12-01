@@ -948,6 +948,11 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     crate::drafting::overlay(app, &mut frame, size);
     crate::navigate::overlay(app, &mut frame, size);
     crate::skills::overlay(app, &mut frame, size);
+    if matches!(app.modal, Modal::None)
+        && let Some(confirm) = crate::composer::project_confirmation(app)
+    {
+        confirm.overlay(&mut frame, size);
+    }
     match &app.modal {
         Modal::Commands(select) => {
             crate::dialog::overlay(&mut frame, commands_panel(app, select, size))
@@ -2011,6 +2016,7 @@ struct SessionGeometry {
     draft: Vec<String>,
     caret: (usize, usize),
     picker: Vec<Line>,
+    picker_caret: Option<(u16, u16)>,
     find: Option<(Vec<Line>, usize)>,
     rule: usize,
     footer_start: usize,
@@ -2034,7 +2040,8 @@ impl SessionGeometry {
             app.draft.view(text_width, DRAFT_ROWS)
         };
         let footer_start = height.saturating_sub(FOOTER_ROWS);
-        let mut picker = crate::composer::panel(app, main, height, app.presentation_time());
+        let (mut picker, picker_caret) =
+            crate::composer::panel(app, main, height, app.presentation_time());
         picker.extend(crate::composer::economics(app, text_width));
         let find = crate::find::bar(app, main);
         picker.extend(find.iter().flat_map(|(lines, _)| lines.iter().cloned()));
@@ -2060,6 +2067,7 @@ impl SessionGeometry {
             draft,
             caret,
             picker,
+            picker_caret,
             find,
             rule,
             footer_start,
@@ -2276,6 +2284,27 @@ fn btw_back_label(app: &App, width: usize) -> Option<String> {
     Some(terminal::trim_cells(&text, width.saturating_sub(3)))
 }
 
+fn project_identity_label(app: &App, width: usize) -> Option<String> {
+    let max = match width {
+        0..=59 => return None,
+        60..=99 => 12,
+        100..=139 => 24,
+        _ => 42,
+    };
+    crate::composer::project_identity(app).map(|(identity, _)| terminal::trim_cells(&identity, max))
+}
+
+pub(crate) fn project_identity_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> bool {
+    row == size.1.saturating_sub(2)
+        && project_identity_label(app, size.0)
+            .is_some_and(|label| (3..3 + terminal::cell_width(&label)).contains(&col))
+}
+
 pub(crate) fn btw_back_hit(app: &App, size: (usize, usize), row: usize, col: usize) -> bool {
     let Some(label) = btw_back_label(app, size.0) else {
         return false;
@@ -2311,6 +2340,7 @@ pub(crate) fn session_frame(
         draft,
         caret,
         picker,
+        picker_caret,
         find,
         rule,
         footer_start,
@@ -2325,11 +2355,27 @@ pub(crate) fn session_frame(
         ));
         lines.push(chrome::empty(main));
     }
-    let back = btw_back_label(app, width).or_else(|| {
-        (width >= 200)
-            .then(|| crate::composer::worker_speed(app))
-            .flatten()
-    });
+    let mut back = btw_back_label(app, width).or_else(|| project_identity_label(app, width));
+    if width >= 200
+        && let Some(speed) = crate::composer::worker_speed(app)
+    {
+        back = Some(match back {
+            Some(label) => format!("{label}  ·  {speed}"),
+            None => speed,
+        });
+    }
+    let project_shortcut = app.keymap.display("project_members");
+    let mut project_hints = hints.to_vec();
+    if width >= 80
+        && !project_shortcut.is_empty()
+        && crate::composer::project_identity(app).is_some()
+    {
+        let position = project_hints
+            .iter()
+            .position(|(_, label)| *label == "usage")
+            .map_or(0, |index| index + 1);
+        project_hints.insert(position, (&project_shortcut, "project"));
+    }
     let back_width = back
         .as_ref()
         .map_or(0, |label| terminal::cell_width(label) + 2);
@@ -2339,7 +2385,7 @@ pub(crate) fn session_frame(
             subagents: app.subagents,
             shells: crate::composer::running(app),
             autonomy: &app.autonomy,
-            hints,
+            hints: &project_hints,
         },
         width.saturating_sub(back_width),
     );
@@ -2398,6 +2444,11 @@ pub(crate) fn session_frame(
         );
     }
     let room = rule.saturating_sub(lines.len());
+    let picker_start = lines.len() + question_lines.len();
+    let project_caret = picker_caret.and_then(|(column, row)| {
+        let row = picker_start + usize::from(row);
+        (row < rule).then_some((column, row as u16))
+    });
     lines.extend(question_lines.into_iter().chain(picker).take(room));
     lines.push(chrome::rule(main, chrome::rule_color(&app.autonomy)));
     if app.clipboard_notice.is_some() {
@@ -2480,15 +2531,17 @@ pub(crate) fn session_frame(
     Frame {
         width,
         lines,
-        cursor: ((!crate::composer::worker(app) || answer.is_some())
-            && !app.child_answer_submitted()
-            && first + caret.1 < footer_start)
-            .then(|| {
-                (
-                    (3 + caret.0).min(width.saturating_sub(1)) as u16,
-                    (first + caret.1).min(height.saturating_sub(1)) as u16,
-                )
-            }),
+        cursor: project_caret.or_else(|| {
+            ((!crate::composer::worker(app) || answer.is_some())
+                && !app.child_answer_submitted()
+                && first + caret.1 < footer_start)
+                .then(|| {
+                    (
+                        (3 + caret.0).min(width.saturating_sub(1)) as u16,
+                        (first + caret.1).min(height.saturating_sub(1)) as u16,
+                    )
+                })
+        }),
     }
 }
 

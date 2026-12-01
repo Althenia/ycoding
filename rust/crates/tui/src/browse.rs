@@ -8,7 +8,6 @@ use crate::{
     wire::field,
 };
 use serde_json::Value;
-use ycoding_client::Client;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -198,24 +197,6 @@ fn current(app: &App) -> Option<&Owner> {
         .owner
         .as_ref()
         .filter(|owner| app.id.as_ref() == Some(&owner.session))
-}
-
-pub(crate) async fn owner(client: &Client, session: String) -> Option<Owner> {
-    let snapshot = crate::projects::load(client).await.ok()?;
-    snapshot
-        .projects
-        .iter()
-        .find(|project| {
-            project.master.session == session
-                || project
-                    .members
-                    .iter()
-                    .any(|member| member.session == session)
-        })
-        .map(|project| Owner {
-            session,
-            project: project.id.clone(),
-        })
 }
 
 pub(crate) fn settle_owner(app: &mut App, owner: Option<Owner>) {

@@ -11,6 +11,12 @@ pub(crate) struct Editor {
     pub pasted: bool,
 }
 
+pub(crate) enum WordAction {
+    Forward,
+    Backward,
+    DeleteForward,
+}
+
 impl Editor {
     pub fn text(&self) -> String {
         self.buffer.text()
@@ -236,6 +242,24 @@ impl Editor {
         *self = Self::default();
     }
 
+    pub fn edit_word(&mut self, action: WordAction) {
+        let text = self.buffer.visible();
+        let cursor = self.buffer.visible_cursor();
+        let target =
+            self.buffer
+                .word_boundary(&text, cursor, !matches!(action, WordAction::Backward));
+        if matches!(action, WordAction::DeleteForward) {
+            if target > cursor {
+                self.buffer.replace(cursor, target, "");
+                if self.buffer.visible().is_empty() {
+                    self.pasted = false;
+                }
+            }
+        } else {
+            self.buffer.place(target);
+        }
+    }
+
     pub fn edit(&mut self, input: Key) {
         let text = self.buffer.visible();
         let cursor = self.buffer.visible_cursor();
@@ -360,6 +384,51 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_boundaries_match_bun_delimiters_scripts_and_newline_steps() {
+        let mut editor = Editor::default();
+        editor.insert("abc---中文X\néclair café");
+        editor.buffer.place(0);
+        for prefix in [
+            "abc-",
+            "abc---",
+            "abc---中文",
+            "abc---中文X\n",
+            "abc---中文X\néclair ",
+            "abc---中文X\néclair café",
+        ] {
+            editor.edit_word(WordAction::Forward);
+            assert_eq!(editor.cursor(), prefix.len());
+        }
+        for prefix in [
+            "abc---中文X\néclair ",
+            "abc---中文X",
+            "abc---中文",
+            "abc---",
+        ] {
+            editor.edit_word(WordAction::Backward);
+            assert_eq!(editor.cursor(), prefix.len());
+        }
+    }
+
+    #[test]
+    fn forward_word_deletion_preserves_opaque_tokens_and_graphemes() {
+        let mut editor = Editor::default();
+        editor.insert("e\u{301}🇩🇪👩‍💻 ");
+        editor.paste("a\nb\nc".into(), true);
+        editor.insert(" next");
+        editor.buffer.place(0);
+        editor.edit_word(WordAction::DeleteForward);
+        assert_eq!(editor.cursor(), 0);
+        assert_eq!(editor.text(), "a\nb\nc next");
+        editor.edit_word(WordAction::Forward);
+        assert_eq!(editor.cursor(), "a\nb\nc".len());
+        editor.edit_word(WordAction::Backward);
+        assert_eq!(editor.cursor(), 0);
+        editor.edit_word(WordAction::DeleteForward);
+        assert_eq!(editor.text(), " next");
+    }
 
     #[test]
     fn word_delete_removes_compact_paste_as_one_unit() {

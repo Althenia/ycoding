@@ -122,6 +122,8 @@ pub(crate) struct App {
     pub find: crate::find::State,
     pub skills: crate::skills::State,
     pub browse: crate::browse::State,
+    pub(crate) inline_projects: Option<Box<crate::projects::Projects>>,
+    inline_project_epoch: u64,
     pub switcher: crate::switcher::State,
 }
 
@@ -502,10 +504,17 @@ enum Reply {
         io::Result<Value>,
     ),
     AttentionInitial,
-    AttentionProjects(Result<crate::projects::Snapshot, String>),
+    AttentionProjects(u64, Result<crate::projects::Snapshot, String>),
     AttentionSettled(String, String, u64, bool, io::Result<Value>),
     AttentionFailure(String, String, u64, Value, io::Result<Value>),
     ProjectWrite(crate::projects::Write, Result<Option<String>, String>),
+    InlineProjectWrite(
+        u64,
+        String,
+        String,
+        crate::projects::Write,
+        Result<Option<String>, String>,
+    ),
     Inventory(u64, bool, Result<InventoryPage, String>),
     Recent(u64, String, Result<Vec<String>, String>),
     Act(String, crate::actions::Op, Result<Value, String>),
@@ -526,7 +535,6 @@ enum Reply {
     Navigate(crate::navigate::Outcome),
     System(crate::system::Outcome),
     Skills(crate::skills::Outcome),
-    Owner(Option<crate::browse::Owner>),
     Switcher(crate::switcher::Outcome),
     Integrations(io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
@@ -640,6 +648,7 @@ enum Action {
     Projects,
     Board,
     ProjectWrite(crate::projects::Write),
+    InlineProjectWrite(crate::projects::Write),
     Workspaces(crate::workspaces::Load),
     WorkspaceWrite(crate::workspaces::Write, String, String),
     Home(String),
@@ -1188,6 +1197,8 @@ impl App {
             find: crate::find::State::default(),
             skills: crate::skills::State::default(),
             browse: crate::browse::State::default(),
+            inline_projects: None,
+            inline_project_epoch: 0,
             switcher: crate::switcher::State::default(),
         }
     }
@@ -1415,8 +1426,94 @@ impl App {
         self.selection = Selection::Home;
     }
 
+    fn apply_inline_projects(&mut self, snapshot: &crate::projects::Snapshot) {
+        let current = self.id.clone().and_then(|session| {
+            snapshot
+                .projects
+                .iter()
+                .find(|project| project.role(&session).is_some())
+                .map(|project| (session, project))
+        });
+        crate::browse::settle_owner(
+            self,
+            current
+                .as_ref()
+                .map(|(session, project)| crate::browse::Owner {
+                    session: session.clone(),
+                    project: project.id.clone(),
+                }),
+        );
+        let Some((owner, project)) = current else {
+            if self.inline_projects.take().is_some() {
+                self.inline_project_epoch = self.inline_project_epoch.wrapping_add(1);
+            }
+            if self.composer.tab == Some(crate::composer::Tab::Projects) {
+                self.composer.tab = Some(crate::composer::Tab::Subagents);
+            }
+            return;
+        };
+        let now = epoch_millis();
+        let same = self.inline_projects.as_ref().is_some_and(|old| {
+            old.current.as_deref() == Some(&owner)
+                && old.project_ref().is_some_and(|old| old.id == project.id)
+        });
+        if !same {
+            self.inline_project_epoch = self.inline_project_epoch.wrapping_add(1);
+            self.inline_projects = Some(Box::new(crate::projects::Projects::new(
+                Some(owner.clone()),
+                now,
+            )));
+        }
+        let Some(state) = &mut self.inline_projects else {
+            return;
+        };
+        let selected = state
+            .pane
+            .as_ref()
+            .zip(state.project_ref())
+            .and_then(|(pane, old)| {
+                old.roster()
+                    .nth(pane.index)
+                    .map(|(_, member)| member.session.clone())
+            });
+        if state.project_ref().is_some_and(|old| {
+            old.role(&owner) != project.role(&owner)
+                || old
+                    .roster()
+                    .map(|(_, member)| &member.session)
+                    .ne(project.roster().map(|(_, member)| &member.session))
+        }) {
+            state.confirm = None;
+        }
+        state.apply(
+            Ok(crate::projects::Snapshot {
+                projects: vec![project.clone()],
+                global: snapshot.global.clone(),
+                roots: snapshot.roots.clone(),
+            }),
+            now,
+        );
+        state.open_members(crate::project_members::Mode::Members);
+        if let Some(pane) = &mut state.pane {
+            pane.index = selected
+                .as_deref()
+                .and_then(|selected| {
+                    project
+                        .roster()
+                        .position(|(_, member)| member.session == selected)
+                })
+                .or_else(|| {
+                    project
+                        .roster()
+                        .position(|(_, member)| member.session == owner)
+                })
+                .unwrap_or(0);
+        }
+    }
+
     fn reset(&mut self) {
         self.rail_swarm = None;
+        self.inline_projects = None;
         self.autonomy = Value::Null;
         self.todos.clear();
         self.terminals.clear();
@@ -1718,6 +1815,14 @@ impl App {
             Key::Click { row, col } => {
                 if matches!(self.modal, Modal::None) {
                     use crate::terminal::Hit;
+                    if view::project_identity_hit(self, dimensions, row, col)
+                        && let Some((_, master)) = crate::composer::project_identity(self)
+                    {
+                        return master.map_or_else(
+                            || self.run(Command::Projects, dimensions.0),
+                            Action::Switch,
+                        );
+                    }
                     if view::btw_back_hit(self, dimensions, row, col)
                         && let Some(parent) = wire::field(&self.transcript.info, "parentID")
                     {
@@ -1749,6 +1854,14 @@ impl App {
                     self.recall_focus = None;
                     if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
                         match hit {
+                            Hit::Toggle {
+                                message, target, ..
+                            } if target == "project-member" => {
+                                if crate::composer::project_confirmation(self).is_none() {
+                                    self.composer.tab = None;
+                                    return Action::Switch(message);
+                                }
+                            }
                             Hit::Toggle {
                                 message, target, ..
                             } if target == "subagent-task" => {
@@ -1900,6 +2013,9 @@ impl App {
             if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
                 return action;
             }
+            if self.edit_prompt_word(&commands) {
+                return Action::None;
+            }
             if matches!(self.modal, Modal::None)
                 && self.slash.is_none()
                 && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit"))
@@ -1957,6 +2073,12 @@ impl App {
             return self.compose(next);
         }
         if matches!(self.modal, Modal::None)
+            && self.draft.text().is_empty()
+            && let Some(target) = crate::composer::project_member_step(self, &key)
+        {
+            return Action::Switch(target);
+        }
+        if matches!(self.modal, Modal::None)
             && !crate::composer::worker(self)
             && !self.draft.text().is_empty()
         {
@@ -1995,6 +2117,9 @@ impl App {
                     return Action::None;
                 }
             }
+        }
+        if self.edit_prompt_word(&commands) {
+            return Action::None;
         }
         if matches!(self.modal, Modal::None)
             && let Some(action) = self.bound(&commands, false, dimensions)
@@ -2756,6 +2881,11 @@ impl App {
             Next::Switch(id) => Action::Switch(id),
             Next::Op(op) => Action::Composer(op),
             Next::Draft(op) => Action::Drafting(op),
+            Next::ProjectWrite(write) => Action::InlineProjectWrite(*write),
+            Next::ProjectSettings => {
+                let next = crate::browse::run(self, Command::ProjectSettings);
+                self.browsed(next)
+            }
             Next::Shells => Action::Shells,
             Next::Output(id) => {
                 let Some(shell) = crate::composer::output(self, &id) else {
@@ -2773,6 +2903,28 @@ impl App {
                 Action::Output
             }
         }
+    }
+
+    fn edit_prompt_word(&mut self, commands: &[&str]) -> bool {
+        use crate::composer_editor::WordAction;
+        if !matches!(self.modal, Modal::None) || crate::composer::worker(self) {
+            return false;
+        }
+        let action = if commands.contains(&"input_word_forward") {
+            WordAction::Forward
+        } else if commands.contains(&"input_word_backward") {
+            WordAction::Backward
+        } else if commands.contains(&"input_delete_word_forward") {
+            WordAction::DeleteForward
+        } else {
+            return false;
+        };
+        let before = matches!(action, WordAction::DeleteForward).then(|| self.draft.text());
+        self.draft.edit_word(action);
+        if let Some(before) = before {
+            self.sync_slash(before != self.draft.text());
+        }
+        true
     }
 
     fn submit_prompt(&mut self, width: usize) -> Action {
@@ -3115,6 +3267,10 @@ impl App {
             }
             Command::SessionSkills => {
                 crate::skills::open(self).map_or(Action::None, Action::Skills)
+            }
+            Command::ProjectMembers if self.inline_projects.is_some() => {
+                let next = crate::composer::toggle_projects(self);
+                self.compose(next)
             }
             Command::CopyLast
             | Command::LoadOlder
@@ -4285,10 +4441,6 @@ async fn connected(
     }
     if let Some(id) = app.id.clone() {
         let client = client.clone();
-        jobs.spawn(async move { Reply::Owner(crate::browse::owner(&client, id).await) });
-    }
-    if let Some(id) = app.id.clone() {
-        let client = client.clone();
         jobs.spawn(async move {
             let recall = crate::recall::load(&client, &id).await;
             Reply::Recall(id, recall)
@@ -4305,13 +4457,18 @@ async fn connected(
         }
     }
     app.attention.reconnect();
+    app.inline_projects = None;
+    crate::browse::settle_owner(app, None);
     app.rail_blockers.connect(&app.epoch);
     app.rail_swarm = None;
     let mut swarm_read = 0u64;
     let mut attention_settings = app.settings.attention().clone();
+    let mut project_reads = 1u64;
     {
         let client = client.clone();
-        jobs.spawn(async move { Reply::AttentionProjects(crate::projects::load(&client).await) });
+        jobs.spawn(
+            async move { Reply::AttentionProjects(1, crate::projects::load(&client).await) },
+        );
     }
     loop {
         if let Some(swarm) = &mut app.rail_swarm
@@ -4702,7 +4859,9 @@ async fn connected(
                 }
                 if wire::field(&event,"type").is_some_and(|kind|kind.starts_with("coordination.") || kind=="server.connected") {
                     let client=client.clone();
-                    jobs.spawn(async move {Reply::AttentionProjects(crate::projects::load(&client).await)});
+                    project_reads=project_reads.wrapping_add(1);
+                    let read=project_reads;
+                    jobs.spawn(async move {Reply::AttentionProjects(read, crate::projects::load(&client).await)});
                 }
                 if app.id.is_none() { continue; }
                 if wire::field(&event["data"],"sessionID")==app.id.as_deref() {
@@ -4816,8 +4975,10 @@ async fn connected(
                             app.rail_blockers.restore(swarm);
                         }
                     }
-                    Reply::AttentionProjects(result)=>{
+                    Reply::AttentionProjects(read,result)=>{
+                        if read!=project_reads {continue;}
                         if let Ok(snapshot)=&result {
+                            app.apply_inline_projects(snapshot);
                             let current=app.id.as_deref().and_then(|owner| {
                                 snapshot.projects.iter().find(|project| {
                                     project.master.session==owner || project.members.iter().any(|member| member.session==owner)
@@ -4869,6 +5030,20 @@ async fn connected(
                             admit(app,&mut jobs,client,prompt)?;
                         }
                     },
+                    Reply::InlineProjectWrite(epoch,owner,project,write,result)=>{
+                        let open=app.inline_projects.as_mut().filter(|state| {
+                            app.inline_project_epoch==epoch && state.current.as_deref()==Some(owner.as_str())
+                                && state.project_ref().is_some_and(|state| state.id==project)
+                        }).and_then(|state| state.settle(&write,result));
+                        project_reads=project_reads.wrapping_add(1);
+                        let read=project_reads;
+                        let client=client.clone();
+                        jobs.spawn(async move {Reply::AttentionProjects(read,crate::projects::load(&client).await)});
+                        if let Some(id)=open {
+                            app.composer.tab=None;
+                            if app.id.as_ref()!=Some(&id) {return Ok(Flow::Switch(id));}
+                        }
+                    }
                     Reply::ProjectWrite(write,result)=>{
                         let open=if let Modal::Projects(state)=&mut app.modal {state.settle(&write,result)} else {None};
                         let client=client.clone();
@@ -5009,7 +5184,6 @@ async fn connected(
                     Reply::Navigate(outcome)=>if let Some(id)=crate::navigate::apply(app,outcome) {return Ok(Flow::Switch(id));},
                     Reply::System(outcome)=>needs_chrome|=crate::system::apply(app,outcome),
                     Reply::Skills(outcome)=>crate::skills::apply(app,outcome),
-                    Reply::Owner(owner)=>crate::browse::settle_owner(app,owner),
                     Reply::Switcher(outcome)=>if crate::switcher::apply(app,outcome) {
                         if !listing {
                             let client=client.clone(); let location=app.location.clone();
@@ -5278,6 +5452,17 @@ async fn connected(
                             let client=client.clone();
                             jobs.spawn(async move {let result=crate::board::load(&client,&id).await;Reply::Board(id,result)});
                         },
+                        Action::InlineProjectWrite(mut write)=>{
+                            if let Some((owner,project))=app.inline_projects.as_ref().and_then(|state| state.current.as_ref().zip(state.project_ref())) {
+                                let (owner,project)=(owner.clone(),project.id.clone());
+                                let epoch=app.inline_project_epoch;
+                                let client=client.clone();
+                                jobs.spawn(async move {
+                                    let result=crate::projects::execute(&client,&mut write).await;
+                                    Reply::InlineProjectWrite(epoch,owner,project,write,result)
+                                });
+                            }
+                        }
                         Action::ProjectWrite(write)=>{
                             let client=client.clone();
                             jobs.spawn(async move {
@@ -7256,6 +7441,45 @@ mod tests {
             (80, 24),
         );
         assert!(app.transcript.anchor.is_some());
+    }
+
+    #[test]
+    fn composer_word_bindings_use_decoded_keys_and_allow_remapping() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        let press = |app: &mut App, bytes: &[u8]| {
+            for key in crate::terminal::decode_input(bytes) {
+                app.edit(key, size);
+            }
+        };
+        app.draft.insert("one-two 世界abc");
+        press(&mut app, b"\x1bb");
+        assert_eq!(app.draft.cursor(), "one-two 世界".len());
+        press(&mut app, b"\x1b[1;5D");
+        assert_eq!(app.draft.cursor(), "one-two ".len());
+        press(&mut app, b"\x1bd");
+        assert_eq!(app.draft.text(), "one-two abc");
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_word_forward": "<leader>j",
+            "input_word_backward": "ctrl+h",
+            "input_delete_word_forward": "alt+x",
+        }})));
+        app.draft.replace("one two three");
+        press(&mut app, b"\x1bb");
+        assert_eq!(app.draft.cursor(), "one two three".len());
+        press(&mut app, b"\x1b[104;5u");
+        assert_eq!(app.draft.cursor(), "one two ".len());
+        press(&mut app, b"\x18j");
+        assert_eq!(app.draft.cursor(), "one two three".len());
+        press(&mut app, b"\x1b[104;5u\x1bx");
+        assert_eq!(app.draft.text(), "one two ");
     }
 
     #[test]
@@ -9738,6 +9962,108 @@ mod tests {
         ));
         app.edit(Key::Ctrl('b'), size);
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn inline_project_roster_uses_recorded_roles_and_preserves_ordinary_draft() {
+        let size = (80, 24);
+        let participant = |id: &str, title: &str, owner: Option<&str>| {
+            json!({
+                "sessionID":id,"title":title,"state":{"type":"idle"},
+                "location":{"directory":"/repo"},"lastActivity":0,
+                "owner":owner.map(|owner| json!({"sessionID":owner,"title":"Supervisor"})),
+            })
+        };
+        let snapshot = |owner| {
+            crate::projects::Snapshot { projects: vec![crate::projects::Project::parse(&json!({
+            "id":"project_alpha","name":"Alpha","active":true,
+            "master":participant("ses_master","Master chat",None),
+            "members":[participant("ses_one","First member",owner),participant("ses_two","Second member",None),
+                participant("ses_three","Third member",None),participant("ses_four","Fourth member",None)],
+            "settings":{"concurrency":2},"revision":1
+        })).unwrap()], ..Default::default() }
+        };
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_one".into()),
+        );
+        app.transcript.info = json!({"id":"ses_one","title":"First member"});
+        app.transcript.messages =
+            vec![json!({"id":"msg_open","type":"user","text":"Opening note","time":{"created":1}})];
+        app.apply_inline_projects(&snapshot(Some("ses_supervisor")));
+        assert!(matches!(app.edit(Key::Up, size), Action::Switch(id) if id == "ses_master"));
+        assert!(matches!(app.edit(Key::Right, size), Action::Switch(id) if id == "ses_two"));
+        app.draft.insert("Keep my Project draft");
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('p'), size);
+        assert_eq!(
+            crate::composer::visible(&app),
+            Some(crate::composer::Tab::Projects)
+        );
+        let lines = view::frame(&app, size).lines;
+        assert!(
+            lines
+                .iter()
+                .all(|line| crate::terminal::cell_width(&line.text) <= size.0)
+        );
+        for expected in [
+            "Projects",
+            "Master chat",
+            "First member",
+            "Second member",
+            "Fourth member",
+            "Keep my Project draft",
+            "Opening note",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.text.contains(expected)),
+                "missing {expected}"
+            );
+        }
+        app.edit(Key::Escape, size);
+        assert!(app.composer.tab.is_none());
+        assert_eq!(app.draft.text(), "Keep my Project draft");
+        app.run(Command::ProjectMembers, size.0);
+        app.edit(Key::Char('n'), size);
+        let frame = view::frame(&app, size);
+        let cursor_row = usize::from(frame.cursor.expect("Project form has an editing caret").1);
+        assert!(frame.lines[cursor_row].text.contains("Directory"));
+        app.edit(Key::Escape, size);
+        app.edit(Key::Escape, size);
+        let member_row = view::frame(&app, size)
+            .lines
+            .iter()
+            .position(|line| line.text.contains("Second member"))
+            .unwrap();
+        assert!(matches!(
+            app.edit(Key::Click { row: member_row, col: 8 }, size),
+            Action::Switch(id) if id == "ses_two"
+        ));
+        assert_eq!(app.draft.text(), "Keep my Project draft");
+        app.switch("ses_supervisor".into());
+        app.transcript.info =
+            json!({"id":"ses_supervisor","parentID":"ses_master","title":"Supervisor"});
+        app.apply_inline_projects(&snapshot(Some("ses_supervisor")));
+        app.run(Command::ProjectMembers, size.0);
+        assert_eq!(
+            crate::composer::visible(&app),
+            Some(crate::composer::Tab::Projects)
+        );
+        assert!(
+            crate::composer::project_identity(&app)
+                .unwrap()
+                .0
+                .contains("Supervisor in Alpha")
+        );
+        app.apply_inline_projects(&snapshot(None));
+        assert!(app.inline_projects.is_none());
+        assert_eq!(
+            crate::composer::visible(&app),
+            Some(crate::composer::Tab::Subagents)
+        );
     }
 
     #[test]
