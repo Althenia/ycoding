@@ -1507,12 +1507,24 @@ pub fn pairing<'a>(
     revision: u64,
     source: &ModelSource,
 ) -> Option<&'a crate::ui::Pairing> {
-    if state.connection.revision() != Some(revision) {
+    if state.connection.revision() != Some(revision)
+        || !matches!(source, ModelSource::Session(id) if state.chat.selected_session.as_ref() == Some(id))
+    {
         return None;
     }
     visible(&state.system, Some(revision))
         .filter(|system| &system.source == source)
         .and_then(|system| system.pairing.as_ref())
+}
+
+pub fn current_pairing<'a>(
+    state: &'a State,
+    revision: u64,
+    source: &ModelSource,
+    expected: &crate::ui::Pairing,
+    now: u64,
+) -> Option<&'a crate::ui::Pairing> {
+    pairing(state, revision, source).filter(|issued| *issued == expected && issued.active_at(now))
 }
 
 #[cfg(test)]

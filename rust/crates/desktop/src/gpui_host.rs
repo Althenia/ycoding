@@ -1770,11 +1770,13 @@ impl Desktop {
                 {
                     return;
                 }
-                let Some(pairing) =
-                    view::pairing(&self.state, revision, &source).filter(|pairing| {
-                        **pairing == expected && pairing.active_at(management::now_ms())
-                    })
-                else {
+                let Some(pairing) = view::current_pairing(
+                    &self.state,
+                    revision,
+                    &source,
+                    &expected,
+                    management::now_ms(),
+                ) else {
                     self.notice =
                         Some("Refresh pairing before revealing or copying its secret.".into());
                     return;
@@ -2475,6 +2477,10 @@ impl Desktop {
             move |root, _, _| {
                 let current = view::visible(&root.state.system, Some(revision));
                 let exact = match &change {
+                    ui::SystemChange::BrowserStart => {
+                        matches!(&source, ui::ModelSource::Session(id)
+                        if root.state.chat.selected_session.as_ref() == Some(id))
+                    }
                     ui::SystemChange::RemoteSet(_) => {
                         root.system == Some(management::Tab::RemotePairing)
                             && current

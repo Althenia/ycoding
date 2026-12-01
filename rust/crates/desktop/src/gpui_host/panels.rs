@@ -1069,9 +1069,7 @@ impl Desktop {
                     .child("Pair again to issue a new secret."),
             );
         }
-        if let Some(pairing) = system
-            .pairing
-            .as_ref()
+        if let Some(pairing) = view::pairing(&state, revision, &system.source)
             .filter(|pairing| pairing.active_at(management::now_ms()))
             && matches!(
                 tab,

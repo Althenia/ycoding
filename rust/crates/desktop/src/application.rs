@@ -865,6 +865,11 @@ async fn run(
                             continue;
                         }
                         if lock(&snapshot).system_busy || view.remote_write.is_some() || workspace.revision() != Some(revision) { continue; }
+                        if matches!(change, ui::SystemChange::BrowserStart)
+                            && !matches!(&source, ui::ModelSource::Session(id) if view.selected.as_ref() == Some(id))
+                        {
+                            continue;
+                        }
                         if matches!(change, ui::SystemChange::DotsSet { .. })
                             && !crate::view::visible(&lock(&snapshot).system, Some(revision))
                                 .filter(|system| system.source == source)
@@ -6474,6 +6479,23 @@ mod workspace_page_tests {
             )
             .await
             .unwrap();
+        assert!(result.value.snapshot.notices.contains(&"Paired browser"));
+        for (revision, source) in [
+            (1, Source::Directory(None)),
+            (2, Source::Session("ses_example".into())),
+        ] {
+            assert!(
+                workspace
+                    .manage_system(revision, source, SystemChange::BrowserStart)
+                    .await
+                    .is_err()
+            );
+        }
+        let read = workspace
+            .system_snapshot(Source::Session("ses_example".into()))
+            .await
+            .unwrap();
+        assert!(!format!("{:?}", read.value).contains(SECRET));
         let pairing = result.value.pairing.unwrap();
         assert_eq!(pairing.secret, SECRET);
         assert_eq!(pairing.expires_at, 42);

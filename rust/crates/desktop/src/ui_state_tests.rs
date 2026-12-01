@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 #[test]
 fn pairing_copy_requires_current_revision_and_session() {
     let mut state = connected(4);
+    state.chat.selected_session = Some("ses_one".into());
     state.system = Read::Ready(AtRevision {
         revision: 4,
         value: ui::SystemView {
@@ -21,7 +22,7 @@ fn pairing_copy_requires_current_revision_and_session() {
             dots_attachment: None,
             pairing: Some(ui::Pairing {
                 secret: "synthetic".into(),
-                expires_at: 10,
+                expires_at: 42,
             }),
         },
     });
@@ -38,6 +39,17 @@ fn pairing_copy_requires_current_revision_and_session() {
         view::pairing(&state, 4, &ui::ModelSource::Session("ses_two".into())),
         None
     );
+    let source = ui::ModelSource::Session("ses_one".into());
+    let issued = view::pairing(&state, 4, &source).unwrap().clone();
+    assert!(view::current_pairing(&state, 4, &source, &issued, 41).is_some());
+    assert!(view::current_pairing(&state, 4, &source, &issued, 42).is_none());
+    let replacement = ui::Pairing {
+        secret: "replacement".into(),
+        expires_at: 43,
+    };
+    assert!(view::current_pairing(&state, 4, &source, &replacement, 41).is_none());
+    state.chat.selected_session = Some("ses_two".into());
+    assert!(view::current_pairing(&state, 4, &source, &issued, 41).is_none());
     state.connection.phase = ConnectionPhase::Idle;
     assert_eq!(
         view::pairing(&state, 4, &ui::ModelSource::Session("ses_one".into())),
