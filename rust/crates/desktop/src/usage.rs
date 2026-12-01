@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use crate::{
     ui::AtRevision,
-    workspace::{Source, Workspace, WorkspaceError, field, location_scope, machine},
+    workspace::{
+        Lease, Source, Workspace, WorkspaceError, field, location_request, location_scope, machine,
+    },
 };
 
 const DAY: u64 = 86_400_000;
@@ -260,6 +262,7 @@ pub struct Query {
     pub ascending: Option<bool>,
     pub group_incidents_by_agent: bool,
     pub incident: Option<IncidentTarget>,
+    pub incident_detail: Option<IncidentDetail>,
     pub incident_bounds: (Option<u64>, Option<u64>),
     pub custom: Option<(u64, u64)>,
     pub group: Option<&'static str>,
@@ -282,6 +285,7 @@ pub enum Control {
     Filter(usize, String),
     ToggleIncidentGroup,
     SelectIncident(IncidentTarget),
+    ReadIncidentDetail(IncidentDetail, [String; 3]),
     AskClear(IncidentTarget),
     ConfirmClear(IncidentTarget),
     CancelClear,
@@ -337,6 +341,38 @@ impl QuotaWindow {
             QuotaSeverity::Danger => " · Danger",
         };
         Some(format!("{percent}% used{severity}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IncidentDetail {
+    Recent,
+    Guidance,
+}
+
+impl IncidentDetail {
+    pub(crate) fn target(self, fields: &[String; 3]) -> Result<IncidentTarget, &'static str> {
+        const INVALID: &str =
+            "Enter Provider and Model IDs and an optional Agent ID without spaces.";
+        let [provider, model, agent] = fields.each_ref().map(|value| value.trim());
+        let valid = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 256
+                && !value
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\u{feff}')
+        };
+        if !valid(provider)
+            || !valid(model)
+            || (self == Self::Recent && !agent.is_empty() && !valid(agent))
+        {
+            return Err(INVALID);
+        }
+        Ok(IncidentTarget {
+            provider: provider.into(),
+            model: model.into(),
+            agent: (self == Self::Recent && !agent.is_empty()).then(|| agent.into()),
+        })
     }
 }
 
@@ -482,12 +518,20 @@ impl Query {
             }
             Control::SelectIncident(target) if self.view == View::Incidents => {
                 self.incident = Some(target);
+                self.incident_detail = None;
+                return Ok(());
+            }
+            Control::ReadIncidentDetail(detail, fields) if self.view == View::Incidents => {
+                let target = detail.target(&fields)?;
+                self.incident = Some(target);
+                self.incident_detail = Some(detail);
                 return Ok(());
             }
             _ => {}
         }
         if !keep_incident {
             self.incident = None;
+            self.incident_detail = None;
         }
         Ok(())
     }
@@ -613,6 +657,24 @@ pub(crate) async fn read(
     refresh: bool,
 ) -> Result<AtRevision<Report>, WorkspaceError> {
     let lease = workspace.lease(Some(revision), false)?;
+    if query.view == View::Incidents
+        && let (Some(detail), Some(target)) = (query.incident_detail, &query.incident)
+    {
+        let (detail, can_clear) = match detail {
+            IncidentDetail::Recent => (incident_recent(workspace, &lease, target).await, false),
+            IncidentDetail::Guidance => {
+                incident_guidance(workspace, &lease, selected, target).await
+            }
+        };
+        return Ok(AtRevision {
+            revision,
+            value: Report {
+                incident_details: vec![row(target.label(), Vec::new()), detail],
+                guidance_clear: can_clear.then(|| target.clone()),
+                ..Report::default()
+            },
+        });
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -667,80 +729,110 @@ pub(crate) async fn read(
             })
             .or_else(|| report.rows.first().and_then(|row| row.incident.as_ref()));
         if let Some(target) = target {
-            let model = json!({"provider":target.provider,"model":target.model});
-            let mut recent = model.clone();
-            recent["limit"] = json!(20);
-            if let Some(agent) = &target.agent {
-                recent["agent"] = json!(agent);
-            }
-            let recent = workspace.read(
-                &lease,
-                "incident.recent",
-                machine(),
-                json!({"query":recent}),
+            let (recent, (guidance, can_clear)) = tokio::join!(
+                incident_recent(workspace, &lease, target),
+                incident_guidance(workspace, &lease, selected, target),
             );
-            let guidance = async {
-                let source =
-                    selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
-                let Ok((directory, None)) = workspace.source_at(&lease, &source).await else {
-                    return (
-                        row(
-                            "Guidance",
-                            vec!["Model guidance requires an active Location.".into()],
-                        ),
-                        false,
-                    );
-                };
-                let result = workspace
-                    .read(
-                        &lease,
-                        "incident.guidance.get",
-                        location_scope(&directory),
-                        json!({"query":model}),
-                    )
-                    .await;
-                let Ok(result) = result else {
-                    return (
-                        row(
-                            "Guidance",
-                            vec!["Guidance could not be loaded. Refresh to retry.".into()],
-                        ),
-                        false,
-                    );
-                };
-                let guidance = &result["data"];
-                let value = text(guidance, "text");
-                let mut lines = vec![value.unwrap_or("No guidance for this model").into()];
-                if guidance["enabled"] == false {
-                    lines.push("Guidance disabled for this Location".into());
-                }
-                if let Some(at) = guidance["clearedAt"].as_u64() {
-                    lines.push(format!("Cleared {}", utc_timestamp(at)));
-                }
-                (row("Guidance", lines), value.is_some())
-            };
-            let (recent, (guidance, can_clear)) = tokio::join!(recent, guidance);
             report.guidance_clear = can_clear.then(|| target.clone());
-            let mut lines = match recent {
-                Ok(result) => entries(&result["data"]["items"])
-                    .map(incident_summary)
-                    .collect(),
-                Err(_) => vec!["Recent incidents could not be loaded. Refresh to retry.".into()],
-            };
-            if lines.is_empty() {
-                lines.push("No recent incidents.".into());
-            }
-            report.incident_details = vec![
-                row(target.label(), Vec::new()),
-                guidance,
-                row("Recent incidents", lines),
-            ];
+            report.incident_details = vec![row(target.label(), Vec::new()), guidance, recent];
         }
     }
     Ok(AtRevision {
         revision,
         value: report,
     })
+}
+
+fn incident_detail_query(target: &IncidentTarget, detail: IncidentDetail) -> Value {
+    let mut query = json!({"provider":target.provider,"model":target.model});
+    if detail == IncidentDetail::Recent {
+        query["limit"] = json!(50);
+        if let Some(agent) = &target.agent {
+            query["agent"] = json!(agent);
+        }
+    }
+    json!({"query":query})
+}
+
+async fn incident_recent(workspace: &Workspace, lease: &Lease, target: &IncidentTarget) -> Row {
+    let result = workspace
+        .read(
+            lease,
+            "incident.recent",
+            machine(),
+            incident_detail_query(target, IncidentDetail::Recent),
+        )
+        .await;
+    let mut lines = match result
+        .as_ref()
+        .ok()
+        .and_then(|result| result["data"]["items"].as_array())
+    {
+        Some(items) => items.iter().map(incident_summary).collect(),
+        None => vec!["Recent incidents could not be loaded. Refresh to retry.".into()],
+    };
+    if lines.is_empty() {
+        lines.push("No recent incidents.".into());
+    }
+    row("Recent incidents", lines)
+}
+
+async fn incident_guidance(
+    workspace: &Workspace,
+    lease: &Lease,
+    selected: Option<&str>,
+    target: &IncidentTarget,
+) -> (Row, bool) {
+    let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
+    let Ok((directory, workspace_id)) = workspace.source_at(lease, &source).await else {
+        return (
+            row(
+                "Guidance",
+                vec!["Model guidance requires an active Location.".into()],
+            ),
+            false,
+        );
+    };
+    let (scope, location) = location_request(&directory, workspace_id.as_deref());
+    let mut input = incident_detail_query(target, IncidentDetail::Guidance);
+    input["query"]["location"] = location["location"].clone();
+    let result = workspace
+        .read(lease, "incident.guidance.get", scope, input)
+        .await;
+    let Ok(result) = result else {
+        return (
+            row(
+                "Guidance",
+                vec!["Guidance could not be loaded. Refresh to retry.".into()],
+            ),
+            false,
+        );
+    };
+    let guidance = &result["data"];
+    let Some(enabled) = guidance["enabled"].as_bool() else {
+        return (
+            row(
+                "Guidance",
+                vec!["Guidance could not be loaded. Refresh to retry.".into()],
+            ),
+            false,
+        );
+    };
+    let value = text(guidance, "text");
+    let mut lines = vec![value.unwrap_or("No guidance for this model").into()];
+    if !enabled {
+        lines.push("Guidance disabled for this Location".into());
+    }
+    if let Some(at) = guidance["clearedAt"].as_u64() {
+        lines.push(format!("Cleared {}", utc_timestamp(at)));
+    }
+    if workspace_id.is_some() && value.is_some() {
+        lines.push("Clearing guidance for this workspace is unavailable.".into());
+    }
+    (
+        row("Guidance", lines),
+        value.is_some() && workspace_id.is_none(),
+    )
 }
 
 pub(crate) async fn clear_guidance(
@@ -1915,6 +2007,72 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Sessions" && row.lines == ["1"])
         );
+    }
+
+    #[test]
+    fn usage_direct_incident_lookups_keep_exact_targets_and_report_scope() {
+        let mut query = Query {
+            view: View::Incidents,
+            incident_bounds: (Some(20), None),
+            ..Query::default()
+        };
+        let fields = || [" openai ".to_owned(), "gpt-5.6".into(), " build ".into()];
+        query
+            .change(
+                Control::ReadIncidentDetail(IncidentDetail::Recent, fields()),
+                None,
+            )
+            .unwrap();
+        assert_eq!(query.incident_detail, Some(IncidentDetail::Recent));
+        let recent = query.incident.as_ref().unwrap();
+        assert_eq!(
+            incident_detail_query(recent, IncidentDetail::Recent),
+            json!({"query":{"provider":"openai","model":"gpt-5.6","agent":"build","limit":50}})
+        );
+        assert_eq!(query.incident_bounds, (Some(20), None));
+        let prior = query.clone();
+        assert!(
+            query
+                .change(
+                    Control::ReadIncidentDetail(
+                        IncidentDetail::Recent,
+                        ["openai".into(), "gpt-5.6".into(), "two words".into()]
+                    ),
+                    None
+                )
+                .is_err()
+        );
+        assert!(
+            query
+                .change(
+                    Control::ReadIncidentDetail(
+                        IncidentDetail::Recent,
+                        ["é".repeat(129), "gpt-5.6".into(), "".into()]
+                    ),
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(query, prior);
+
+        query
+            .change(
+                Control::ReadIncidentDetail(IncidentDetail::Guidance, fields()),
+                None,
+            )
+            .unwrap();
+        let guidance = query.incident.as_ref().unwrap();
+        assert!(guidance.agent.is_none());
+        assert_eq!(
+            incident_detail_query(guidance, IncidentDetail::Guidance),
+            json!({"query":{"provider":"openai","model":"gpt-5.6"}})
+        );
+        query.change(Control::Refresh, None).unwrap();
+        assert_eq!(query.incident_detail, Some(IncidentDetail::Guidance));
+        query
+            .change(Control::ReadIncidentReport("".into(), "".into()), None)
+            .unwrap();
+        assert!(query.incident.is_none() && query.incident_detail.is_none());
     }
 
     #[test]

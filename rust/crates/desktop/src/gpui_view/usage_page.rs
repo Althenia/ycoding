@@ -9,7 +9,7 @@ use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
     ui::{Intent, Read, State},
     usage::{
-        ActivityDay, Control, FILTER_LABELS, QuotaSeverity, QuotaWindow, View,
+        ActivityDay, Control, FILTER_LABELS, IncidentDetail, QuotaSeverity, QuotaWindow, View,
         incident_bound_label, incident_bounds,
     },
     view::safe_text,
@@ -196,6 +196,107 @@ fn incident_report_fields(
         None,
         read,
     ))
+}
+
+type IncidentFields = [Rc<RefCell<String>>; 3];
+
+fn incident_detail_fields(
+    state: &State,
+    submit: &Rc<dyn Fn(Intent)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Div, IncidentFields) {
+    let key = format!(
+        "usage-incident-detail-{}-{:?}",
+        state.connection.generation,
+        state.connection.revision()
+    );
+    let fields = window.use_keyed_state(SharedString::from(key.clone()), cx, |_, _| {
+        std::array::from_fn(|_| Rc::new(RefCell::new(String::new())))
+    });
+    let fields: IncidentFields = fields.read(cx).clone();
+    let mut panel = div().flex().flex_wrap().items_end().gap_2();
+    for (index, label) in ["Provider ID", "Model ID", "Agent filter"]
+        .into_iter()
+        .enumerate()
+    {
+        panel = panel.child(field(
+            format!("{key}-{index}"),
+            label,
+            fields[index].clone(),
+            None,
+            window,
+            cx,
+        ));
+    }
+    for (detail, title, id) in [
+        (
+            IncidentDetail::Recent,
+            "Read recent incidents",
+            "usage-read-recent-incidents",
+        ),
+        (
+            IncidentDetail::Guidance,
+            "Read incident guidance",
+            "usage-read-incident-guidance",
+        ),
+    ] {
+        let values = fields.clone();
+        let submit = submit.clone();
+        let current = state.usage_query.incident.clone();
+        let current_detail = state.usage_query.incident_detail;
+        panel = panel.child(action_button(
+            id.into(),
+            title.into(),
+            title.into(),
+            None,
+            Rc::new(move || {
+                let input = values.each_ref().map(|value| value.borrow().clone());
+                let control = if current_detail == Some(detail)
+                    && detail
+                        .target(&input)
+                        .is_ok_and(|target| current.as_ref() == Some(&target))
+                {
+                    Control::Refresh
+                } else {
+                    Control::ReadIncidentDetail(detail, input)
+                };
+                submit(Intent::Usage(control));
+            }),
+        ));
+    }
+    (panel, fields)
+}
+
+fn clear_incident_button(
+    id: &str,
+    label: &str,
+    control: Control,
+    typed_fields: Option<&IncidentFields>,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> Stateful<Div> {
+    let typed_fields = typed_fields.cloned();
+    let submit = submit.clone();
+    action_button(
+        format!("usage-{id}"),
+        label.into(),
+        label.into(),
+        None,
+        Rc::new(move || {
+            let target = match &control {
+                Control::AskClear(target) | Control::ConfirmClear(target) => target,
+                _ => return,
+            };
+            if let Some(fields) = &typed_fields {
+                let input = fields.each_ref().map(|value| value.borrow().clone());
+                if IncidentDetail::Guidance.target(&input).as_ref() != Ok(target) {
+                    submit(Intent::Usage(Control::CancelClear));
+                    return;
+                }
+            }
+            submit(Intent::Usage(control.clone()));
+        }),
+    )
 }
 
 fn activity_grid(days: &[ActivityDay], window: &Window) -> impl IntoElement {
@@ -466,15 +567,18 @@ fn render(
                 &submit,
             ))
         })
-        .when(query.offset > 0, |controls| {
-            controls.child(button(
-                "previous",
-                "Previous page",
-                None,
-                Control::Previous,
-                &submit,
-            ))
-        })
+        .when(
+            query.offset > 0 && query.incident_detail.is_none(),
+            |controls| {
+                controls.child(button(
+                    "previous",
+                    "Previous page",
+                    None,
+                    Control::Previous,
+                    &submit,
+                ))
+            },
+        )
         .when(
             report.is_some_and(|report| report.next.is_some()),
             |controls| controls.child(button("next", "Next page", None, Control::Next, &submit)),
@@ -499,8 +603,19 @@ fn render(
             ));
         }
     }
+    let mut incident_fields = None;
     if query.view == View::Incidents {
-        filters = filters.child(incident_report_fields(state, &submit, window, cx));
+        let report_fields = incident_report_fields(state, &submit, window, cx);
+        let (detail_fields, fields) = incident_detail_fields(state, &submit, window, cx);
+        incident_fields = Some(fields);
+        filters = filters.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(report_fields)
+                .child(detail_fields),
+        );
     } else if query.controls() {
         filters = filters.child(editor(
             "UTC From..To",
@@ -571,6 +686,9 @@ fn render(
                     .child("Clearing guidance…"),
             );
         } else if let Some(target) = &report.guidance_clear {
+            let typed = (query.incident_detail == Some(IncidentDetail::Guidance))
+                .then_some(incident_fields.as_ref())
+                .flatten();
             if state.usage_clear_confirm.as_ref() == Some(target) {
                 body = body
                     .child(
@@ -586,11 +704,11 @@ fn render(
                         div()
                             .flex()
                             .gap_1()
-                            .child(button(
+                            .child(clear_incident_button(
                                 "confirm-clear",
                                 "Confirm clear",
-                                None,
                                 Control::ConfirmClear(target.clone()),
+                                typed,
                                 &submit,
                             ))
                             .child(button(
@@ -602,11 +720,11 @@ fn render(
                             )),
                     );
             } else {
-                body = body.child(button(
+                body = body.child(clear_incident_button(
                     "clear",
                     "Clear model guidance",
-                    None,
                     Control::AskClear(target.clone()),
+                    typed,
                     &submit,
                 ));
             }
