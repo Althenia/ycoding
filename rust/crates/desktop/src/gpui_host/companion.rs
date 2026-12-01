@@ -930,6 +930,10 @@ impl Desktop {
         data: Option<&Snapshot>,
         palette: presentation::ShellPalette,
     ) -> Div {
+        let transcript = view::visible(
+            &self.state.chat.context_transcript,
+            self.state.connection.revision(),
+        );
         let mut body = column()
             .gap_2()
             .child(title("Context"))
@@ -980,6 +984,9 @@ impl Desktop {
             }
             _ => body.child(status("Reading context usage…", false)),
         };
+        if let Some(cache) = transcript.and_then(|data| data.cache.as_ref()) {
+            body = body.child(step_cache_diagnostics(cache));
+        }
         match data.map(|data| &data.context) {
             Some(Read::Ready(context)) => {
                 body = body.child(self.companion_guardrail_history(&context.guardrails));
@@ -1006,10 +1013,7 @@ impl Desktop {
             None,
             super::Action::Intent(Intent::Show(Page::Usage)),
         ));
-        if let Some(rows) = view::visible(
-            &self.state.chat.retained_context,
-            self.state.connection.revision(),
-        ) {
+        if let Some(rows) = transcript.map(|data| &data.retained) {
             const LABEL: &str = "Retained transcript messages";
             let open = self.companion.expanded.contains(&LABEL);
             body = body.child(self.companion_button(
@@ -1160,6 +1164,28 @@ impl Desktop {
         }
         body
     }
+}
+
+fn step_cache_diagnostics(cache: &crate::companion::StepCache) -> impl IntoElement {
+    const LABEL: &str = "Step & prompt cache diagnostics";
+    let mut body = column()
+        .id("companion-step-cache")
+        .role(Role::Region)
+        .aria_label(LABEL)
+        .child(title(LABEL));
+    for (label, count) in [
+        ("Uncached input", cache.uncached_input),
+        ("Output", cache.output),
+        ("Reasoning", cache.reasoning),
+        ("Cache read", cache.cache_read),
+        ("Cache write", cache.cache_write),
+    ] {
+        body = body.child(format!("{label}: {}", crate::team::count(count)));
+    }
+    if let Some(tenths) = cache.hit_tenths {
+        body = body.child(format!("Hit ratio: {}.{}%", tenths / 10, tenths % 10));
+    }
+    body
 }
 
 fn guardrail_field(label: &str, value: &str, missing: &str) -> String {

@@ -3,7 +3,7 @@ use crate::ui::{Page, Read, State};
 use crate::workspace::{Activity, FileChange};
 
 mod reads;
-pub(crate) use reads::{Output, context_report, read};
+pub(crate) use reads::{Output, context_report, read, step_cache};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Owner {
@@ -176,6 +176,22 @@ pub struct RetainedMessage {
     pub id: String,
     pub role: String,
     pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextTranscript {
+    pub retained: Vec<RetainedMessage>,
+    pub cache: Option<StepCache>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StepCache {
+    pub uncached_input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub hit_tenths: Option<u16>,
 }
 
 pub(crate) fn retained_messages(items: &[serde_json::Value]) -> Vec<RetainedMessage> {
@@ -393,6 +409,50 @@ pub(crate) fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn step_cache_reports_only_the_latest_response_and_preserves_missing_ratios() {
+        use serde_json::{Value, json};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-window-journey.json"
+        ))
+        .unwrap();
+        let mut items = fixture["transcript"].as_array().unwrap().clone();
+        assert_eq!(
+            step_cache(&items),
+            Some(StepCache {
+                uncached_input: 4000,
+                output: 600,
+                reasoning: 200,
+                cache_read: 8000,
+                cache_write: 0,
+                hit_tenths: Some(667),
+            })
+        );
+        items.push(json!({"type": "compaction"}));
+        assert!(context_report(&items).unwrap().unwrap().stale.is_some());
+        assert_eq!(step_cache(&items).unwrap().hit_tenths, Some(667));
+
+        items.push(json!({"type":"assistant","tokens":{
+            "input":10,"output":200,"reasoning":100,"cache":{"read":0,"write":5}
+        }}));
+        let latest = items.last_mut().unwrap();
+        assert_eq!(
+            step_cache(std::slice::from_ref(latest)).unwrap().hit_tenths,
+            None
+        );
+        latest["diagnostics"] = json!({"providerCache":{"readReported":true}});
+        assert_eq!(
+            step_cache(std::slice::from_ref(latest)).unwrap().hit_tenths,
+            Some(0)
+        );
+        latest["tokens"]["cache"]["read"] = json!(7);
+        latest["diagnostics"]["providerCache"]["readReported"] = json!(false);
+        assert_eq!(step_cache(&items).unwrap().cache_read, 7);
+        assert_eq!(step_cache(&items).unwrap().hit_tenths, None);
+        assert!(step_cache(&[]).is_none());
+    }
 
     #[test]
     fn retained_context_preserves_wire_roles_order_and_bounded_summaries() {

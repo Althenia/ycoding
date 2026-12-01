@@ -843,13 +843,17 @@ async fn run(
                             Job::System { token, revision, kind: SystemJobKind::Read, outcome }
                         });
                     }
-                    Intent::RefreshRemote { revision, source } => {
-                        if workspace.revision() != Some(revision) || view.remote_read.is_some() || view.remote_write.is_some() { continue; }
+                    Intent::RefreshRemote { revision, source, discard_pairing } => {
+                        if workspace.revision() != Some(revision) || view.remote_write.is_some() { continue; }
                         let state = lock(&snapshot);
                         if state.system_busy { continue; }
                         let current = crate::view::visible(&state.system, Some(revision))
                             .is_some_and(|system| system.source == source);
                         drop(state);
+                        if discard_pairing && current {
+                            update(&snapshot, |state| discard_pairing_receipt(state, revision, &source));
+                        }
+                        if view.remote_read.is_some() { continue; }
                         if !current {
                             view.system_request = view.system_request.wrapping_add(1);
                             update(&snapshot, |state| state.system = ui::Read::Loading);
@@ -2328,6 +2332,16 @@ fn settle_system(
     }
 }
 
+fn discard_pairing_receipt(state: &mut ui::State, revision: u64, source: &ui::ModelSource) {
+    if state.connection.revision() == Some(revision)
+        && let ui::Read::Ready(current) = &mut state.system
+        && current.revision == revision
+        && &current.value.source == source
+    {
+        current.value.pairing = None;
+    }
+}
+
 fn dots_computer_receipt(status: &Value) -> Option<ui::DotsAttachment> {
     use ycoding_schema::{DomainDecode, dots::ComputerTarget};
     let access = &status["access"];
@@ -2748,8 +2762,8 @@ async fn refresh_with_usage(
             if !matches!(state.chat.context, ui::Read::Ready(_)) {
                 state.chat.context = ui::Read::Loading;
             }
-            if !matches!(state.chat.retained_context, ui::Read::Ready(_)) {
-                state.chat.retained_context = ui::Read::Loading;
+            if !matches!(state.chat.context_transcript, ui::Read::Ready(_)) {
+                state.chat.context_transcript = ui::Read::Loading;
             }
             state.chat.requests = ui::Read::Loading;
             state.chat.pending_inputs = ui::Read::Loading;
@@ -2844,9 +2858,9 @@ async fn refresh_with_usage(
                     }),
                     Err(error) => ui::Read::Failed(error.to_string()),
                 };
-                state.chat.retained_context = ui::Read::Ready(ui::AtRevision {
+                state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
                     revision: request.revision,
-                    value: transcript.data.retained,
+                    value: transcript.data.context_transcript,
                 });
                 transcript
                     .data
@@ -2865,7 +2879,7 @@ async fn refresh_with_usage(
             });
             if let ui::Read::Failed(error) = &state.chat.transcript {
                 state.chat.context = ui::Read::Failed(error.clone());
-                state.chat.retained_context = ui::Read::Failed(error.clone());
+                state.chat.context_transcript = ui::Read::Failed(error.clone());
             }
             state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
             state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
@@ -6834,6 +6848,52 @@ mod workspace_page_tests {
             assert!(matches!(result, Err(WorkspaceError::NotSent(_))));
         }
         assert!(client.calls().is_empty());
+    }
+
+    #[test]
+    fn explicit_remote_refresh_discards_only_the_matching_pairing_receipt() {
+        let source = ui::ModelSource::Session("ses_example".into());
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        state.system = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: ui::SystemView {
+                source: source.clone(),
+                sections: BTreeMap::from([("Remote".into(), display(json!({"state":"on"})))]),
+                notices: Vec::new(),
+                pairing: Some(ui::Pairing {
+                    secret: "synthetic".into(),
+                    expires_at: 42,
+                }),
+                dots_attachment: None,
+            },
+        });
+        assert!(matches!(
+            crate::management::Tab::RemotePairing.read_intent(1, source.clone()),
+            Intent::RefreshRemote {
+                discard_pairing: false,
+                ..
+            }
+        ));
+        discard_pairing_receipt(&mut state, 2, &source);
+        discard_pairing_receipt(&mut state, 1, &ui::ModelSource::Session("ses_other".into()));
+        assert!(
+            crate::view::visible(&state.system, Some(1))
+                .unwrap()
+                .pairing
+                .is_some()
+        );
+        discard_pairing_receipt(&mut state, 1, &source);
+        let snapshot = crate::view::visible(&state.system, Some(1)).unwrap();
+        assert!(snapshot.pairing.is_none());
+        assert_eq!(
+            snapshot.sections.get("Remote"),
+            Some(&display(json!({"state":"on"})))
+        );
     }
 
     #[tokio::test]

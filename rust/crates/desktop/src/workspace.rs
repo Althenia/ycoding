@@ -124,7 +124,7 @@ pub struct Message {
 
 pub(crate) struct Transcript {
     pub messages: Vec<Message>,
-    pub retained: Vec<crate::companion::RetainedMessage>,
+    pub context_transcript: crate::companion::ContextTranscript,
     pub model_usage: Vec<(u64, ModelChoice)>,
     pub context: Result<Option<crate::companion::ContextReport>, WorkspaceError>,
 }
@@ -856,7 +856,10 @@ impl Workspace {
             session_id: id.into(),
             data: Transcript {
                 messages,
-                retained: crate::companion::retained_messages(items),
+                context_transcript: crate::companion::ContextTranscript {
+                    retained: crate::companion::retained_messages(items),
+                    cache: crate::companion::step_cache(items),
+                },
                 model_usage,
                 context,
             },

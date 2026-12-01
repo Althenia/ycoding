@@ -117,7 +117,11 @@ impl Tab {
 
     pub fn read_intent(self, revision: u64, source: ModelSource) -> Intent {
         if self == Self::RemotePairing {
-            Intent::RefreshRemote { revision, source }
+            Intent::RefreshRemote {
+                revision,
+                source,
+                discard_pairing: false,
+            }
         } else if let Some(service) = self.service() {
             Intent::ReadService {
                 revision,

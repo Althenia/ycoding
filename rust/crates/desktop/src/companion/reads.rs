@@ -345,6 +345,31 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
     Ok(None)
 }
 
+pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {
+    let message = items
+        .iter()
+        .rev()
+        .find(|message| message["type"] == "assistant" && message["tokens"].is_object())?;
+    let tokens = &message["tokens"];
+    let cache = &tokens["cache"];
+    let uncached_input = tokens["input"].as_u64()?;
+    let cache_read = cache["read"].as_u64()?;
+    let cache_write = cache["write"].as_u64()?;
+    let eligible = u128::from(uncached_input) + u128::from(cache_read) + u128::from(cache_write);
+    let reported = message["diagnostics"]["providerCache"]["readReported"]
+        .as_bool()
+        .unwrap_or(cache_read > 0);
+    Some(StepCache {
+        uncached_input,
+        output: tokens["output"].as_u64()?,
+        reasoning: tokens["reasoning"].as_u64()?,
+        cache_read,
+        cache_write,
+        hit_tenths: (reported && eligible > 0)
+            .then(|| ((u128::from(cache_read) * 1000 + eligible / 2) / eligible) as u16),
+    })
+}
+
 fn captured(data: &Value) -> Result<Changes> {
     let mut turns = Vec::<Turn>::new();
     for entry in array(field(data, "data")?)? {

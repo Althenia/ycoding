@@ -15,7 +15,7 @@ use crate::{
     view::safe_text,
 };
 
-use super::action_button;
+use super::{action_button, action_button_with_context};
 
 fn button(
     id: &str,
@@ -541,6 +541,24 @@ fn render(
         }
         _ => None,
     };
+    let selected_detail = window.use_keyed_state(
+        SharedString::from(format!(
+            "usage-retained-detail-{:?}-{query:?}",
+            state.connection.revision()
+        )),
+        cx,
+        |_, _| None::<String>,
+    );
+    let current_detail = selected_detail.read(cx).clone();
+    let current_detail = current_detail.as_deref();
+    let shown_detail = report.and_then(|report| {
+        report.rows.iter().find_map(|row| {
+            row.detail
+                .as_ref()
+                .filter(|detail| current_detail == Some(detail.key.as_str()))
+                .map(|detail| (&row.label, detail))
+        })
+    });
     let controls = div()
         .flex()
         .flex_wrap()
@@ -684,6 +702,37 @@ fn render(
                     .child(safe_text(status)),
             );
         }
+        if let Some((label, detail)) = shown_detail {
+            let selection = selected_detail.clone();
+            body = body.child(
+                div()
+                    .id("usage-retained-details")
+                    .role(Role::Group)
+                    .aria_label("Usage details")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Usage details"),
+                    )
+                    .child(safe_text(label))
+                    .children(detail.lines.iter().map(|line| div().child(safe_text(line))))
+                    .child(action_button_with_context(
+                        "usage-close-retained-details".into(),
+                        "Close Usage details",
+                        "Close Usage details".into(),
+                        None,
+                        Rc::new(move |cx| {
+                            selection.update(cx, |selection, cx| {
+                                *selection = None;
+                                cx.notify();
+                            })
+                        }),
+                    )),
+            );
+        }
         if let Some(detail) = &report.accounting {
             body = body.child(
                 div()
@@ -815,6 +864,22 @@ fn render(
                             &submit,
                         )
                         .into_any_element()
+                    } else if let Some(detail) = &row.detail {
+                        let key = detail.key.clone();
+                        let selection = selected_detail.clone();
+                        action_button_with_context(
+                            format!("usage-retained-details-{index}"),
+                            safe_text(&row.label),
+                            format!("Usage details · {}", safe_text(&row.label)),
+                            Some(current_detail == Some(detail.key.as_str())),
+                            Rc::new(move |cx| {
+                                selection.update(cx, |selection, cx| {
+                                    *selection = Some(key.clone());
+                                    cx.notify();
+                                })
+                            }),
+                        )
+                        .into_any_element()
                     } else {
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -844,6 +909,7 @@ fn render(
         body = body.child(div().id("usage-status").role(Role::Status).child(label));
     }
 
+    let details_open = shown_detail.is_some();
     div()
         .id("usage-page")
         .role(Role::Group)
@@ -863,6 +929,17 @@ fn render(
                     .role(Role::Alert)
                     .child(safe_text(error)),
             )
+        })
+        .when(details_open, |page| {
+            page.on_key_down(move |event, _, cx| {
+                if event.keystroke.key == "escape" {
+                    selected_detail.update(cx, |selection, cx| {
+                        *selection = None;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            })
         })
         .child(body)
         .into_any_element()
@@ -889,6 +966,7 @@ mod tests {
                     lines: vec![],
                     incident: None,
                     accounting: None,
+                    detail: None,
                     quota: Some(crate::usage::QuotaProvider {
                         account: Some("Team".into()),
                         status: Some("available".into()),

@@ -169,6 +169,7 @@ enum Action {
     BackendSettingsRefresh,
     BackendSettingsChange(ui::BackendSettingsChange),
     System(management::Tab),
+    RefreshSystem(management::Tab),
     CloseSystem,
     SystemChange(u64, ui::ModelSource, ui::SystemChange),
     Pairing(u64, ui::ModelSource, ui::Pairing, bool),
@@ -228,6 +229,7 @@ struct Desktop {
     requested_backend_settings: Option<(u64, ui::ModelSource)>,
     system: Option<management::Tab>,
     revealed_pairing: Option<(u64, ui::ModelSource, ui::Pairing)>,
+    suppressed_pairing: Option<(u64, ui::ModelSource, ui::Pairing)>,
     pairing_copy: Option<((u64, ui::ModelSource, ui::Pairing), management::PairingCopy)>,
     services: services::Editor,
     system_opener: Option<FocusHandle>,
@@ -496,6 +498,7 @@ impl Desktop {
             requested_backend_settings: None,
             system: None,
             revealed_pairing: None,
+            suppressed_pairing: None,
             pairing_copy: None,
             services: Default::default(),
             system_opener: None,
@@ -664,6 +667,7 @@ impl Desktop {
             || self.state.chat.session.as_ref().map(|row| &row.id)
                 != snapshot.chat.session.as_ref().map(|row| &row.id);
         if scope_changed {
+            self.suppressed_pairing = None;
             self.reset_service_form();
             self.prompted_child_answer = None;
             self.suspended_answer = None;
@@ -690,6 +694,15 @@ impl Desktop {
             .then(|| snapshot.chat.child_answer_result.clone())
             .flatten();
         self.state = snapshot;
+        if self
+            .suppressed_pairing
+            .as_ref()
+            .is_some_and(|(revision, source, pairing)| {
+                view::pairing(&self.state, *revision, source) != Some(pairing)
+            })
+        {
+            self.suppressed_pairing = None;
+        }
         if self
             .pairing_identity()
             .is_some_and(|(revision, source, pairing)| {
@@ -1750,6 +1763,18 @@ impl Desktop {
                     window.focus(&self.system_close_focus, cx);
                 }
             }
+            Action::RefreshSystem(tab) => {
+                if self.system != Some(tab) {
+                    return;
+                }
+                if tab == management::Tab::RemotePairing {
+                    if let Some(revision) = self.state.connection.revision() {
+                        self.refresh_remote_pairing(revision);
+                    }
+                } else {
+                    self.open_system(tab);
+                }
+            }
             Action::CloseSystem => {
                 self.system = None;
                 self.clear_pairing_disclosure();
@@ -1778,7 +1803,8 @@ impl Desktop {
                     &source,
                     &expected,
                     management::now_ms(),
-                ) else {
+                )
+                .filter(|pairing| !self.pairing_suppressed(revision, &source, pairing)) else {
                     self.notice =
                         Some("Refresh pairing before revealing or copying its secret.".into());
                     return;
@@ -2390,6 +2416,7 @@ impl Desktop {
             let _ = self.application.submit(Intent::RefreshRemote {
                 revision,
                 source: self.system_source(),
+                discard_pairing: false,
             });
         }
     }
@@ -2400,12 +2427,46 @@ impl Desktop {
                 self.reset_service_form();
                 self.clear_pairing_disclosure();
             }
+            let opening = self.system.is_none();
             self.system = Some(tab);
             self.remote_poll = std::time::Instant::now() + Duration::from_secs(2);
-            self.write(tab.read_intent(revision, self.system_source()));
+            if opening && tab == management::Tab::RemotePairing {
+                self.refresh_remote_pairing(revision);
+            } else {
+                self.write(tab.read_intent(revision, self.system_source()));
+            }
         } else {
             self.notice = Some("Connect to a backend first.".into());
         }
+    }
+
+    fn refresh_remote_pairing(&mut self, revision: u64) {
+        if self.state.system_busy || self.state.remote_pending.is_some() {
+            return;
+        }
+        let source = self.system_source();
+        let pairing = view::pairing(&self.state, revision, &source).cloned();
+        if self.write(Intent::RefreshRemote {
+            revision,
+            source: source.clone(),
+            discard_pairing: true,
+        }) {
+            self.clear_pairing_disclosure();
+            if let Some(pairing) = pairing {
+                self.suppressed_pairing = Some((revision, source, pairing));
+            }
+        }
+    }
+
+    fn pairing_suppressed(
+        &self,
+        revision: u64,
+        source: &ui::ModelSource,
+        pairing: &ui::Pairing,
+    ) -> bool {
+        self.suppressed_pairing
+            .as_ref()
+            .is_some_and(|(r, s, issued)| *r == revision && s == source && issued == pairing)
     }
 
     fn clear_pairing_disclosure(&mut self) {

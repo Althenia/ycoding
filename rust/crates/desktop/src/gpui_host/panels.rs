@@ -936,12 +936,18 @@ impl Desktop {
                 )
             }));
         panel = panel.child(tabs).when(!providers, |panel| {
-            panel.child(self.button(
-                "refresh-system",
-                "Refresh status",
-                None,
-                Action::System(tab),
-            ))
+            if state.system_busy
+                || (tab == management::Tab::RemotePairing && state.remote_pending.is_some())
+            {
+                panel.child(disabled("Refresh status"))
+            } else {
+                panel.child(self.button(
+                    "refresh-system",
+                    "Refresh status",
+                    None,
+                    Action::RefreshSystem(tab),
+                ))
+            }
         });
         if tab.service().is_some() && state.chat.session.is_none() {
             panel = panel.child(self.button(
@@ -970,6 +976,8 @@ impl Desktop {
                 system,
             ))));
         }
+        let issued_pairing = view::pairing(&state, revision, &system.source)
+            .filter(|pairing| !self.pairing_suppressed(revision, &system.source, pairing));
         let body = management::body_with_remote(
             system,
             tab,
@@ -1031,9 +1039,13 @@ impl Desktop {
             {
                 continue;
             }
-            panel = panel
-                .child(title(&view::safe_text(&row.title)))
-                .child(view::display(&row.details));
+            panel = panel.child(title(&view::safe_text(&row.title))).child(
+                if row.title == "Pairing" && issued_pairing.is_none() {
+                    management::NO_PAIRING.into()
+                } else {
+                    view::display(&row.details)
+                },
+            );
         }
         for control in body.controls {
             if !control.enabled {
@@ -1068,10 +1080,7 @@ impl Desktop {
         if matches!(
             tab,
             management::Tab::Browser | management::Tab::RemotePairing
-        ) && system
-            .pairing
-            .as_ref()
-            .is_some_and(|pairing| !pairing.active_at(management::now_ms()))
+        ) && issued_pairing.is_some_and(|pairing| !pairing.active_at(management::now_ms()))
         {
             panel = panel.child(
                 div()
@@ -1080,8 +1089,8 @@ impl Desktop {
                     .child("Pair again to issue a new secret."),
             );
         }
-        if let Some(pairing) = view::pairing(&state, revision, &system.source)
-            .filter(|pairing| pairing.active_at(management::now_ms()))
+        if let Some(pairing) =
+            issued_pairing.filter(|pairing| pairing.active_at(management::now_ms()))
             && matches!(
                 tab,
                 management::Tab::Browser | management::Tab::RemotePairing

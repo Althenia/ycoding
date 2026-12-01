@@ -299,6 +299,13 @@ pub struct Row {
     pub incident: Option<IncidentTarget>,
     pub quota: Option<QuotaProvider>,
     pub accounting: Option<AccountingTarget>,
+    pub detail: Option<RowDetail>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowDetail {
+    pub key: String,
+    pub lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1103,6 +1110,7 @@ fn row(label: impl Into<String>, lines: Vec<String>) -> Row {
         incident: None,
         quota: None,
         accounting: None,
+        detail: None,
     }
 }
 
@@ -1937,8 +1945,15 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 report
                     .rows
                     .extend(entries(&breakdown["rows"]).filter_map(|entry| {
-                        let name = identity(&entry["model"])
-                            .or_else(|| text(entry, "label").map(str::to_owned))?;
+                        let retained_key = text(entry, "key").filter(|_| matches!(group, Some("session" | "project")));
+                        let rendered = entry["label"].as_str();
+                        let name = match (group, retained_key, rendered) {
+                            (Some("session"), Some(key), label) if label.is_none_or(|label| label.trim().is_empty() || label == key) =>
+                                format!("Session {key}"),
+                            (Some("project"), Some(key), label) if label.is_none_or(|label| label.trim().is_empty()) => key.into(),
+                            _ => identity(&entry["model"])
+                                .or_else(|| text(entry, "label").map(str::to_owned))?,
+                        };
                         let mut lines = report_metrics(entry);
                         let dimensions = &entry["dimensions"];
                         if request_accounting && text(dimensions, "group") == group {
@@ -1970,6 +1985,13 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                         let mut row = row(format!("{name}{inclusive}"), lines);
                         if request_accounting && text(dimensions, "group") == group {
                             row.accounting = AccountingTarget::from_dimensions(dimensions);
+                        }
+                        if let Some(key) = retained_key {
+                            let mut lines = accounting_metrics(entry);
+                            if entry["cacheReadReported"] != true && token_count(entry) > 0 {
+                                lines.push("≥ marks a lower bound: the provider did not report every cache read.".into());
+                            }
+                            row.detail = Some(RowDetail { key: key.into(), lines });
                         }
                         Some(row)
                     }));
@@ -2433,6 +2455,55 @@ mod tests {
         }
         assert!(report.rows[2].lines.is_empty());
         assert!(present(&query, &json!({"status":"preparing"}), 1_800_000_000_000).preparing);
+    }
+
+    #[test]
+    fn usage_session_and_project_details_keep_exact_retained_keys() {
+        for (view, key, label, expected) in [
+            (View::Sessions, "ses_deleted", "", "Session ses_deleted"),
+            (
+                View::Sessions,
+                "ses_titleless",
+                "ses_titleless",
+                "Session ses_titleless",
+            ),
+            (
+                View::Projects,
+                "prj_example",
+                "Measured project",
+                "Measured project",
+            ),
+        ] {
+            let query = Query {
+                view,
+                ..Default::default()
+            };
+            let data = json!({"status":"ready","breakdown":{"rows":[{
+                "key":key,"label":label,"logical":2,"physical":3,
+                "tokens":{"input":100,"output":10,"reasoning":2,"cache":{"read":20,"write":5}},
+                "cost":10,"costCoverage":{"pricedRequests":2,"unpricedRequests":1},
+                "costProvenance":"recorded","speed":{"generationSamples":4,"generationP50TokensPerSecond":30}
+            }]}});
+            let report = present(&query, &data, 0);
+            let row = &report.rows[1];
+            assert_eq!(row.label, expected);
+            let detail = row.detail.as_ref().unwrap();
+            assert_eq!(detail.key, key);
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line == "Cost $10.00 partial")
+            );
+            assert!(detail.lines.iter().any(|line| line == "Total tokens ≥137"));
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line.starts_with("≥ marks a lower bound"))
+            );
+            assert!(report.rows[0].detail.is_none());
+        }
     }
 
     #[test]
