@@ -44,6 +44,50 @@ pub(crate) struct State {
     destination: Option<String>,
     pub creating: bool,
     generation: u64,
+    copy: Option<CopyDialog>,
+    copy_blockers: std::collections::BTreeMap<String, (CopyOwner, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CopyOwner {
+    serial: u64,
+    epoch: String,
+    session: String,
+    project: String,
+    location: Location,
+}
+
+enum CopyDialog {
+    Name { input: Editor, project: String },
+    Busy { owner: CopyOwner, stage: CopyStage },
+    Notice(String),
+}
+
+enum CopyStage {
+    Preparing,
+    Creating,
+    Initializing(String),
+    Moving(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CopyRequest {
+    Prepare(CopyOwner, String),
+    Create(CopyOwner, String, String),
+    Initialize(CopyOwner, String),
+    Move(CopyOwner, String),
+}
+
+pub(crate) enum CopyResponse {
+    Prepared(CopyOwner, Result<(String, String), String>),
+    Created(CopyOwner, Result<String, CopyFailure>),
+    Initialized(CopyOwner, String, Result<(), String>),
+    Moved(CopyOwner, String, Result<(), String>),
+}
+
+pub(crate) enum CopyFailure {
+    Unsent(String),
+    Unconfirmed,
 }
 
 enum Dialog {
@@ -135,6 +179,7 @@ pub(crate) enum Op {
         location: Location,
         generation: u64,
     },
+    Copy(Box<CopyRequest>),
     TaskCosts {
         parent: String,
         ids: Vec<String>,
@@ -157,6 +202,7 @@ pub(crate) enum Outcome {
     Cd(Result<(), String>),
     Moved(Result<(), String>),
     Directories(u64, Option<String>, Result<Vec<Value>, String>),
+    Copy(Box<CopyResponse>),
     TaskCosts(String, Result<Vec<Value>, String>),
     Killed(Result<(), String>),
 }
@@ -175,14 +221,14 @@ pub(crate) fn side_chat(app: &App) -> bool {
 }
 
 pub(crate) fn dialog_open(app: &App) -> bool {
-    app.drafting.dialog.is_some()
+    app.drafting.copy.is_some() || app.drafting.dialog.is_some()
 }
 
 pub(crate) fn engaged(app: &mut App) -> bool {
     if !matches!(app.modal, Modal::Models { .. }) {
         app.drafting.btw = None;
     }
-    app.drafting.dialog.is_some()
+    dialog_open(app)
 }
 
 pub(crate) fn arguments(command: Command) -> bool {
@@ -405,6 +451,9 @@ pub(crate) fn new_side_chat(app: &mut App, parent: String) -> Option<Op> {
 }
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    if app.drafting.copy.is_some() {
+        return copy_key(app, key);
+    }
     let Some(dialog) = app.drafting.dialog.as_mut() else {
         return Next::None;
     };
@@ -555,6 +604,34 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 }
                 return Next::None;
             };
+            if app
+                .keymap
+                .commands(false, &key)
+                .contains(&"dialog.move_session.new")
+                && key != Key::Enter
+                && let (Some(session), Some(project)) = (&app.id, project)
+            {
+                let input = if let Some((_, message)) = app
+                    .drafting
+                    .copy_blockers
+                    .get(session)
+                    .filter(|(owner, _)| {
+                        owner.project == *project && owner.location == app.location
+                    }) {
+                    CopyDialog::Notice(message.clone())
+                } else {
+                    let mut input = Editor::default();
+                    if let Some(title) = field(&app.transcript.info, "title") {
+                        input.insert(&format!("{title} (copy)"));
+                    }
+                    CopyDialog::Name {
+                        input,
+                        project: project.clone(),
+                    }
+                };
+                app.drafting.copy = Some(input);
+                return Next::None;
+            }
             let roots = move_roots(list, current);
             let options = move_options(&roots, current);
             let view = dialog::View::new(&options, &select.filter.text(), &[]);
@@ -788,6 +865,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 Err(_) => {}
             }
         }
+        Outcome::Copy(_) => unreachable!("copy responses use guarded settlement"),
         Outcome::TaskCosts(owner, result) => {
             let Some(Dialog::Cost {
                 parent,
@@ -834,6 +912,404 @@ fn goal_text(text: &str) -> String {
         return trimmed.to_owned();
     }
     format!("/goal {trimmed}")
+}
+
+fn copy_key(app: &mut App, key: Key) -> Next {
+    let writable = app.can_write() && !app.has_send_recovery();
+    let Some(copy) = &mut app.drafting.copy else {
+        return Next::None;
+    };
+    match copy {
+        CopyDialog::Notice(_) if key == Key::Escape => app.drafting.copy = None,
+        CopyDialog::Name { .. } if key == Key::Escape => app.drafting.copy = None,
+        CopyDialog::Busy {
+            stage: CopyStage::Preparing,
+            ..
+        } if key == Key::Escape => {
+            app.drafting.copy = None;
+        }
+        CopyDialog::Name { input, project } => {
+            if key == Key::Enter
+                && writable
+                && let Some(session) = app.id.clone()
+            {
+                let Some(name) = copy_slug(&input.text()) else {
+                    return Next::None;
+                };
+                app.drafting.generation = app.drafting.generation.wrapping_add(1);
+                let project = project.clone();
+                let owner = CopyOwner {
+                    serial: app.drafting.generation,
+                    epoch: app.backend_epoch().into(),
+                    session,
+                    project,
+                    location: app.location.clone(),
+                };
+                app.drafting.copy = Some(CopyDialog::Busy {
+                    owner: owner.clone(),
+                    stage: CopyStage::Preparing,
+                });
+                return Next::Op(Op::Copy(Box::new(CopyRequest::Prepare(owner, name))));
+            }
+            if app
+                .keymap
+                .commands(false, &key)
+                .contains(&"dialog.project_copy.generate")
+            {
+                if let Some(name) = copy_slug("") {
+                    input.clear();
+                    input.insert(&name);
+                }
+            } else if !matches!(
+                key,
+                Key::Enter | Key::Newline | Key::Tab | Key::Click { .. } | Key::Wheel { .. }
+            ) {
+                input.edit(key);
+            }
+        }
+        _ => {}
+    }
+    Next::None
+}
+
+const COPY_ADJECTIVES: &[&str] = &[
+    "brave", "calm", "clever", "cosmic", "crisp", "curious", "eager", "gentle", "glowing", "happy",
+    "hidden", "jolly", "kind", "lucky", "mighty", "misty", "neon", "nimble", "playful", "proud",
+    "quick", "quiet", "shiny", "silent", "stellar", "sunny", "swift", "tidy", "witty",
+];
+const COPY_NOUNS: &[&str] = &[
+    "cabin", "cactus", "canyon", "circuit", "comet", "eagle", "engine", "falcon", "forest",
+    "garden", "harbor", "island", "knight", "lagoon", "meadow", "moon", "mountain", "nebula",
+    "orchid", "otter", "panda", "pixel", "planet", "river", "rocket", "sailor", "squid", "star",
+    "tiger", "wizard", "wolf",
+];
+
+fn copy_slug(input: &str) -> Option<String> {
+    let name = input
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    if !name.is_empty() {
+        return Some(name);
+    }
+    let random = crate::launch::random_hex().ok()?;
+    let mut chunks = random.as_bytes().as_chunks::<4>().0.iter();
+    let mut choose = |words: &[&'static str]| {
+        let range = usize::from(u16::MAX) + 1;
+        let limit = range - range % words.len();
+        chunks.find_map(|chunk| {
+            let value = u16::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+            let index = usize::from(value);
+            (index < limit).then(|| words[index % words.len()])
+        })
+    };
+    Some(format!(
+        "{}-{}",
+        choose(COPY_ADJECTIVES)?,
+        choose(COPY_NOUNS)?
+    ))
+}
+
+fn owns_copy(app: &App, owner: &CopyOwner) -> bool {
+    app.id.as_ref() == Some(&owner.session)
+        && app.backend_epoch() == owner.epoch
+        && app.location == owner.location
+        && matches!(&app.drafting.copy, Some(CopyDialog::Busy { owner: expected, .. }) if expected == owner)
+}
+
+pub(crate) fn cancel_copy(app: &mut App) {
+    app.drafting.copy = None;
+}
+
+pub(crate) fn copy_response(app: &mut App, response: CopyResponse) -> Option<Op> {
+    let (owner, result): (_, Result<(), String>) = match response {
+        CopyResponse::Prepared(owner, result) => {
+            if !owns_copy(app, &owner)
+                || !matches!(
+                    app.drafting.copy,
+                    Some(CopyDialog::Busy {
+                        stage: CopyStage::Preparing,
+                        ..
+                    })
+                )
+            {
+                return None;
+            }
+            match result {
+                Ok((parent, name)) if app.can_write() && !app.has_send_recovery() => {
+                    app.drafting.copy_blockers.insert(
+                        owner.session.clone(),
+                        (owner.clone(), "Copy creation is unconfirmed. Inspect Workspaces for the result. Creating another copy for this Session is blocked in this client.".into()),
+                    );
+                    app.drafting.copy = Some(CopyDialog::Busy {
+                        owner: owner.clone(),
+                        stage: CopyStage::Creating,
+                    });
+                    return Some(Op::Copy(Box::new(CopyRequest::Create(owner, parent, name))));
+                }
+                Ok(_) => (
+                    owner,
+                    Err("Session changed before creation. No copy was requested.".into()),
+                ),
+                Err(error) => (owner, Err(error)),
+            }
+        }
+        CopyResponse::Created(owner, result) => {
+            if !app
+                .drafting
+                .copy_blockers
+                .get(&owner.session)
+                .is_some_and(|(expected, _)| *expected == owner)
+            {
+                return None;
+            }
+            let notice = match result {
+                Ok(directory) => {
+                    let notice = format!(
+                        "Copy created at {directory}. Select this directory in Move Session to recover it."
+                    );
+                    app.drafting
+                        .copy_blockers
+                        .insert(owner.session.clone(), (owner.clone(), notice.clone()));
+                    if owns_copy(app, &owner)
+                        && matches!(
+                            app.drafting.copy,
+                            Some(CopyDialog::Busy {
+                                stage: CopyStage::Creating,
+                                ..
+                            })
+                        )
+                        && app.can_write()
+                        && !app.has_send_recovery()
+                    {
+                        app.drafting.copy = Some(CopyDialog::Busy {
+                            owner: owner.clone(),
+                            stage: CopyStage::Initializing(directory.clone()),
+                        });
+                        return Some(Op::Copy(Box::new(CopyRequest::Initialize(
+                            owner, directory,
+                        ))));
+                    }
+                    notice
+                }
+                Err(CopyFailure::Unsent(error)) => {
+                    app.drafting.copy_blockers.remove(&owner.session);
+                    error
+                }
+                Err(CopyFailure::Unconfirmed) => {
+                    app.drafting.copy_blockers[&owner.session].1.clone()
+                }
+            };
+            (owner, Err(notice))
+        }
+        CopyResponse::Initialized(owner, directory, result) => {
+            if !owns_copy(app, &owner)
+                || !matches!(&app.drafting.copy, Some(CopyDialog::Busy { stage: CopyStage::Initializing(expected), .. }) if expected == &directory)
+            {
+                return None;
+            }
+            if result.is_ok() && app.can_write() && !app.has_send_recovery() {
+                app.drafting.copy = Some(CopyDialog::Busy {
+                    owner: owner.clone(),
+                    stage: CopyStage::Moving(directory.clone()),
+                });
+                return Some(Op::Copy(Box::new(CopyRequest::Move(owner, directory))));
+            }
+            (
+                owner,
+                Err(format!(
+                    "Copy created at {directory}, but its Session was not moved. {}",
+                    result.err().unwrap_or_default()
+                )),
+            )
+        }
+        CopyResponse::Moved(owner, directory, result) => {
+            if !owns_copy(app, &owner)
+                || !matches!(&app.drafting.copy, Some(CopyDialog::Busy { stage: CopyStage::Moving(expected), .. }) if expected == &directory)
+            {
+                return None;
+            }
+            match result {
+                Ok(()) => {
+                    app.drafting.copy_blockers.remove(&owner.session);
+                    app.drafting.copy = None;
+                    app.drafting.dialog = None;
+                    app.location = Location {
+                        directory: directory.clone(),
+                        workspace_id: None,
+                    };
+                    actions::toast(
+                        app,
+                        Variant::Success,
+                        None,
+                        format!("Session moved to {directory}"),
+                        5000,
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    let notice = format!(
+                        "Copy created at {directory}. The move was not confirmed. Inspect the Session location before moving it again. {error}"
+                    );
+                    app.drafting
+                        .copy_blockers
+                        .insert(owner.session.clone(), (owner.clone(), notice.clone()));
+                    (owner, Err(notice))
+                }
+            }
+        }
+    };
+    if owns_copy(app, &owner)
+        && let Err(message) = result
+    {
+        app.drafting.copy = Some(CopyDialog::Notice(message));
+    }
+    None
+}
+
+async fn copy_location(client: &Client, location: &Location) -> Result<Value, String> {
+    let query = json!({"directory":location.directory,"workspace":location.workspace_id});
+    let mut query = query;
+    if location.workspace_id.is_none() {
+        query
+            .as_object_mut()
+            .expect("location object")
+            .remove("workspace");
+    }
+    let result = read(
+        client,
+        "location.get",
+        Scope::Location(location.clone()),
+        json!({"query":{"location":query}}),
+    )
+    .await?;
+    let data = &result["data"];
+    if field(data, "directory") != Some(location.directory.as_str())
+        || field(data, "workspaceID") != location.workspace_id.as_deref()
+    {
+        return Err("The backend returned a different Location.".into());
+    }
+    Ok(data.clone())
+}
+
+async fn perform_copy(client: &Client, request: CopyRequest) -> CopyResponse {
+    match request {
+        CopyRequest::Prepare(owner, name) => {
+            let result = async {
+                let response = read(client, "session.get", Scope::Session(owner.session.clone()),
+                    json!({"params":{"sessionID":owner.session}})).await?;
+                let session = &response["data"];
+                if field(session, "id") != Some(owner.session.as_str())
+                    || field(session, "scope") != Some("bound")
+                    || field(session, "projectID") != Some(owner.project.as_str())
+                    || field(&session["location"], "directory") != Some(owner.location.directory.as_str())
+                    || field(&session["location"], "workspaceID") != owner.location.workspace_id.as_deref()
+                {
+                    return Err("Only a bound Session in the selected Project Location can move into a new copy.".into());
+                }
+                let data = copy_location(client, &owner.location).await?;
+                if field(&data["project"], "id") != Some(owner.project.as_str()) {
+                    return Err("The Location is no longer in the selected Project.".into());
+                }
+                let worktree = field(&data["backendPaths"], "worktree")
+                    .filter(|path| std::path::Path::new(path).is_absolute())
+                    .ok_or_else(|| "Backend working-copy path is unavailable.".to_owned())?;
+                let prefix = owner
+                    .project
+                    .get(..owner.project.len().min(6))
+                    .filter(|prefix| {
+                        !prefix.is_empty() && prefix
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    })
+                    .ok_or_else(|| "Invalid Project identity.".to_owned())?;
+                let parent = std::path::Path::new(worktree)
+                    .join(prefix)
+                    .to_str()
+                    .ok_or_else(|| "Invalid backend working-copy path.".to_owned())?
+                    .to_owned();
+                Ok((parent, name))
+            }
+            .await;
+            CopyResponse::Prepared(owner, result)
+        }
+        CopyRequest::Create(owner, parent, name) => {
+            let mut query = json!({"directory":owner.location.directory});
+            if let Some(workspace) = &owner.location.workspace_id {
+                query["workspace"] = json!(workspace);
+            }
+            let payload = json!({"params":{"projectID":owner.project},"query":{"location":query},
+                "payload":{"strategy":"git_worktree","directory":parent,"name":name}});
+            let result = timeout(
+                Duration::from_secs(60),
+                client.call(
+                    "projectCopy.create",
+                    Scope::Location(owner.location.clone()),
+                    wire::encode(payload),
+                ),
+            )
+            .await;
+            let result = match result {
+                Ok(Ok(value)) => wire::decode(value)
+                    .ok()
+                    .and_then(|value| field(&value["data"], "directory").map(str::to_owned))
+                    .filter(|path| {
+                        std::path::Path::new(path).is_absolute()
+                            && path != &owner.location.directory
+                    })
+                    .ok_or(CopyFailure::Unconfirmed),
+                Ok(Err(
+                    error @ (ycoding_client::Error::Unsent
+                    | ycoding_client::Error::RequestRejected(_)
+                    | ycoding_client::Error::WrongMethod { .. }
+                    | ycoding_client::Error::Domain(_)
+                    | ycoding_client::Error::UnknownOperation(_)),
+                )) => Err(CopyFailure::Unsent(error.to_string())),
+                _ => Err(CopyFailure::Unconfirmed),
+            };
+            CopyResponse::Created(owner, result)
+        }
+        CopyRequest::Initialize(owner, directory) => {
+            let location = Location {
+                directory: directory.clone(),
+                workspace_id: None,
+            };
+            let result = copy_location(client, &location).await.and_then(|data| {
+                if field(&data["project"], "id") == Some(owner.project.as_str()) {
+                    Ok(())
+                } else {
+                    Err("The copy returned a different Project.".into())
+                }
+            });
+            CopyResponse::Initialized(owner, directory, result)
+        }
+        CopyRequest::Move(owner, directory) => {
+            let result = move_session(client, &owner.session, &directory).await;
+            CopyResponse::Moved(owner, directory, result)
+        }
+    }
+}
+
+async fn move_session(client: &Client, session: &str, directory: &str) -> Result<(), String> {
+    call(
+        client,
+        "session.move",
+        session,
+        json!({"directory":directory}),
+        10,
+    )
+    .await?;
+    let _ = call(
+        client,
+        "session.synthetic",
+        session,
+        json!({"text":reminder(directory),"resume":false}),
+        10,
+    )
+    .await;
+    Ok(())
 }
 
 pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
@@ -939,26 +1415,9 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
             .map(drop),
         ),
         Op::Move { session, directory } => {
-            let result = call(
-                client,
-                "session.move",
-                &session,
-                json!({"directory":directory}),
-                10,
-            )
-            .await;
-            if result.is_ok() {
-                let _ = call(
-                    client,
-                    "session.synthetic",
-                    &session,
-                    json!({"text":reminder(&directory),"resume":false}),
-                    10,
-                )
-                .await;
-            }
-            Outcome::Moved(result.map(drop))
+            Outcome::Moved(move_session(client, &session, &directory).await)
         }
+        Op::Copy(request) => Outcome::Copy(Box::new(perform_copy(client, *request).await)),
         Op::Directories {
             project,
             location,
@@ -1344,6 +1803,10 @@ fn cost_rows(height: usize) -> usize {
 }
 
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
+    if let Some(copy) = &app.drafting.copy {
+        dialog::overlay(frame, copy_panel(copy, &app.keymap, size));
+        return;
+    }
     let Some(dialog) = &app.drafting.dialog else {
         return;
     };
@@ -1480,19 +1943,28 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                 let key = |enabled: bool| if enabled { TEXT } else { SUBDUED };
                 let blank = dialog::row(panel.width, Vec::new());
                 panel.lines.push(blank.clone());
-                let mut hints = vec![
-                    (6, "ctrl+m".into(), style(TEXT, PANEL, false)),
-                    (13, "new".into(), style(SUBDUED, PANEL, false)),
-                    (18, "ctrl+d".into(), style(key(deletable), PANEL, false)),
-                    (25, "delete".into(), style(SUBDUED, PANEL, false)),
-                ];
+                let new = app
+                    .keymap
+                    .display("dialog.move_session.new")
+                    .replace('⌃', "ctrl+");
+                let mut hints = Vec::new();
+                let mut column = 6;
+                if !new.is_empty() {
+                    let label = column + terminal::cell_width(&new) + 1;
+                    hints.push((column, new, style(key(app.id.is_some()), PANEL, false)));
+                    hints.push((label, "new".into(), style(SUBDUED, PANEL, false)));
+                    column = label + 5;
+                }
+                hints.push((column, "ctrl+d".into(), style(key(deletable), PANEL, false)));
+                hints.push((column + 7, "delete".into(), style(SUBDUED, PANEL, false)));
+                column += 15;
                 let refresh = app
                     .keymap
                     .display("dialog.move_session.refresh")
                     .replace('⌃', "ctrl+");
                 if !refresh.is_empty() {
-                    let label = 34 + crate::terminal::cell_width(&refresh);
-                    hints.push((33, refresh, style(TEXT, PANEL, false)));
+                    let label = column + 1 + terminal::cell_width(&refresh);
+                    hints.push((column, refresh, style(TEXT, PANEL, false)));
                     hints.push((label, "refresh".into(), style(SUBDUED, PANEL, false)));
                 }
                 panel.lines.push(dialog::row(panel.width, hints));
@@ -1536,6 +2008,73 @@ fn heading(width: usize, title: &str) -> terminal::Line {
             ),
         ],
     )
+}
+
+fn copy_panel(copy: &CopyDialog, keys: &crate::keymap::Keymap, size: (usize, usize)) -> Panel {
+    match copy {
+        CopyDialog::Name { input, .. } => {
+            let (x, y, width) = origin(size);
+            let blank = || dialog::row(width, Vec::new());
+            let room = width.saturating_sub(9);
+            let value = input.text();
+            let (text, ink) = if value.is_empty() {
+                ("Project copy name".into(), SUBDUED)
+            } else {
+                (
+                    terminal::trim_cells(&terminal::safe(&value), room),
+                    FORMFIELD,
+                )
+            };
+            let shortcut = keys.display("dialog.project_copy.generate");
+            let footer = if shortcut.is_empty() {
+                "Enter create · Esc cancel".to_owned()
+            } else {
+                format!("Enter create · {shortcut} generate · Esc cancel")
+            };
+            Panel {
+                x,
+                y,
+                width,
+                lines: vec![
+                    blank(),
+                    blank(),
+                    heading(width, "Name the copy"),
+                    blank(),
+                    dialog::row(
+                        width,
+                        vec![(
+                            6,
+                            "Create a copy and move this Session into it".into(),
+                            style(SUBDUED, PANEL, false),
+                        )],
+                    ),
+                    dialog::row(width, vec![(6, text, style(ink, PANEL, false))]),
+                    blank(),
+                    dialog::row(width, vec![(6, footer, style(TEXT, PANEL, false))]),
+                    blank(),
+                ],
+                cursor: (width > 6).then(|| (x + 6 + input.cursor_cells().min(room), y + 5)),
+            }
+        }
+        CopyDialog::Busy { stage, .. } => {
+            let label = match stage {
+                CopyStage::Preparing => "Checking the Project location…".into(),
+                CopyStage::Creating => "Creating copy…".into(),
+                CopyStage::Initializing(path) => format!("Opening copy at {path}…"),
+                CopyStage::Moving(path) => format!("Moving Session to {path}…"),
+            };
+            message_panel(
+                "Move session",
+                vec![(terminal::safe(&label), style(TEXT, PANEL, false))],
+                size,
+            )
+        }
+        CopyDialog::Notice(message) => message_panel(
+            "Move session",
+            vec![(terminal::safe(message), style(ERROR, PANEL, false))],
+            size,
+        ),
+    }
 }
 
 fn message_panel(title: &str, lines: Vec<(String, ContentStyle)>, size: (usize, usize)) -> Panel {
@@ -2176,6 +2715,154 @@ mod tests {
         assert!(matches!(app.drafting.dialog, Some(Dialog::Move { .. })));
         app.drafting_key(Key::Escape, SIZE);
         assert_eq!(app.drafting_key(Key::Ctrl('y'), SIZE), None);
+    }
+
+    fn copy_app() -> App {
+        let mut app = app();
+        app.keymap = crate::keymap::Keymap::new(&json!({
+            "dialog.move_session.new":"f8",
+            "dialog.project_copy.generate":"f9",
+        }));
+        typed(&mut app, "/move", SIZE);
+        assert!(matches!(
+            enter(&mut app, SIZE),
+            Some(Op::Directories { .. })
+        ));
+        let generation = app.drafting.generation;
+        apply(
+            &mut app,
+            Outcome::Directories(
+                generation,
+                Some("proj_palette_keyboard".into()),
+                Ok(vec![json!({"directory":"/tmp/ycoding/palette-keyboard"})]),
+            ),
+        );
+        app
+    }
+
+    fn copy_owner(app: &mut App) -> CopyOwner {
+        assert_eq!(app.drafting_key(Key::Function(8, false), SIZE), None);
+        let Some(Op::Copy(request)) = enter(app, SIZE) else {
+            panic!("copy was not prepared")
+        };
+        let CopyRequest::Prepare(owner, name) = *request else {
+            panic!("copy skipped preflight")
+        };
+        assert_eq!(name, "palette-keyboard-copy");
+        assert_eq!(owner.project, "proj_palette_keyboard");
+        owner
+    }
+
+    #[test]
+    fn move_copy_keeps_confirmation_and_uses_only_the_acknowledged_path() {
+        let mut app = copy_app();
+        assert_eq!(app.drafting_key(Key::Function(8, false), SIZE), None);
+        let frame = crate::view::frame(&app, SIZE);
+        let visible = |text| frame.lines.iter().any(|line| line.text.contains(text));
+        assert!(visible("Name the copy"));
+        assert!(visible("Create a copy and move this Session into it"));
+        assert!(visible("f9 generate"));
+        assert_eq!(app.drafting_key(Key::Tab, SIZE), None);
+        assert!(
+            matches!(&app.drafting.copy, Some(CopyDialog::Name { input, .. }) if input.text() == "Palette keyboard (copy)")
+        );
+        assert_eq!(app.drafting_key(Key::Function(9, false), SIZE), None);
+        let Some(CopyDialog::Name { input, .. }) = &app.drafting.copy else {
+            panic!("copy name input closed while generating");
+        };
+        let generated = input.text();
+        let (adjective, noun) = generated.split_once('-').expect("adjective-noun");
+        assert!(COPY_ADJECTIVES.contains(&adjective));
+        assert!(COPY_NOUNS.contains(&noun));
+        assert_eq!(input.cursor(), generated.len());
+        app.drafting_key(Key::Escape, SIZE);
+        assert!(app.drafting.copy.is_none());
+        assert!(app.drafting.copy_blockers.is_empty());
+
+        let owner = copy_owner(&mut app);
+        let mut stale = owner.clone();
+        stale.serial += 1;
+        assert!(
+            copy_response(
+                &mut app,
+                CopyResponse::Prepared(stale, Ok(("/backend/copies".into(), "name".into())))
+            )
+            .is_none()
+        );
+        assert!(
+            matches!(copy_response(&mut app, CopyResponse::Prepared(owner.clone(), Ok(("/backend/copies".into(), "name".into())))),
+            Some(Op::Copy(request)) if matches!(&*request, CopyRequest::Create(current, parent, name) if current == &owner && parent == "/backend/copies" && name == "name"))
+        );
+        assert_eq!(enter(&mut app, SIZE), None);
+        let path = "/backend/copies/name-2";
+        assert!(
+            matches!(copy_response(&mut app, CopyResponse::Created(owner.clone(), Ok(path.into()))),
+            Some(Op::Copy(request)) if matches!(*request, CopyRequest::Initialize(_, ref path) if path == "/backend/copies/name-2"))
+        );
+        assert!(
+            copy_response(
+                &mut app,
+                CopyResponse::Initialized(owner.clone(), "/other".into(), Ok(()))
+            )
+            .is_none()
+        );
+        assert!(
+            matches!(copy_response(&mut app, CopyResponse::Initialized(owner.clone(), path.into(), Ok(()))),
+            Some(Op::Copy(request)) if matches!(*request, CopyRequest::Move(_, ref path) if path == "/backend/copies/name-2"))
+        );
+        app.draft.insert("Preserve my ordinary draft");
+        assert!(copy_response(&mut app, CopyResponse::Moved(owner, path.into(), Ok(()))).is_none());
+        assert_eq!(app.location.directory, path);
+        assert_eq!(app.draft.text(), "Preserve my ordinary draft");
+        assert!(app.drafting.copy_blockers.is_empty());
+        assert!(!dialog_open(&app));
+    }
+
+    #[test]
+    fn move_copy_stale_or_ambiguous_outcomes_cannot_start_another_write() {
+        let mut app = copy_app();
+        let owner = copy_owner(&mut app);
+        copy_response(
+            &mut app,
+            CopyResponse::Prepared(owner.clone(), Ok(("/backend/copies".into(), "name".into()))),
+        );
+        assert!(
+            copy_response(
+                &mut app,
+                CopyResponse::Created(owner.clone(), Err(CopyFailure::Unconfirmed))
+            )
+            .is_none()
+        );
+        assert!(
+            matches!(&app.drafting.copy, Some(CopyDialog::Notice(text)) if text.contains("blocked in this client"))
+        );
+        app.drafting_key(Key::Escape, SIZE);
+        app.drafting_key(Key::Function(8, false), SIZE);
+        assert_eq!(enter(&mut app, SIZE), None);
+
+        let mut app = copy_app();
+        let owner = copy_owner(&mut app);
+        copy_response(
+            &mut app,
+            CopyResponse::Prepared(owner.clone(), Ok(("/backend/copies".into(), "name".into()))),
+        );
+        cancel_copy(&mut app);
+        assert!(
+            copy_response(
+                &mut app,
+                CopyResponse::Created(owner.clone(), Ok("/backend/copies/name".into()))
+            )
+            .is_none()
+        );
+        assert!(
+            app.drafting.copy_blockers[&owner.session]
+                .1
+                .contains("/backend/copies/name")
+        );
+        assert_eq!(app.location, owner.location);
+        app.id = Some("ses_other".into());
+        app.drafting_key(Key::Function(8, false), SIZE);
+        assert!(matches!(&app.drafting.copy, Some(CopyDialog::Name { .. })));
     }
 
     #[test]

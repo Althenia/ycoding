@@ -1768,6 +1768,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        crate::drafting::cancel_copy(self);
         self.prediction.clear();
         self.prompt_history = None;
         self.rail_swarm = None;
@@ -1799,6 +1800,7 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        crate::drafting::cancel_copy(self);
         self.prediction.clear();
         self.autonomy_defaults = Value::Null;
         self.autonomy_defaults_revision = self.autonomy_defaults_revision.wrapping_add(1);
@@ -1836,7 +1838,7 @@ impl App {
         self.status(reason, true);
     }
 
-    fn can_write(&self) -> bool {
+    pub(crate) fn can_write(&self) -> bool {
         self.online && self.fresh && self.busy.is_none()
     }
 
@@ -5819,6 +5821,15 @@ async fn connected(
                         service_jobs(&mut jobs,client,&app.location,requests);
                     },
                     Reply::Composer(outcome)=>crate::composer::apply(app,outcome),
+                    Reply::Drafting(crate::drafting::Outcome::Copy(response))=>{
+                        let before=app.location.clone();
+                        if let Some(op)=crate::drafting::copy_response(app,*response) {
+                            let client=client.clone();
+                            jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
+                        } else if app.location!=before {
+                            return Ok(Flow::Resume);
+                        }
+                    }
                     Reply::Drafting(outcome)=>{
                         crate::drafting::apply(app,outcome);
                         if let Some(id)=crate::drafting::destination(app) {return Ok(Flow::Switch(id));}

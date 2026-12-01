@@ -158,6 +158,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("session_copy", "none"),
     ("session_move", "none"),
     ("dialog.move_session.refresh", "ctrl+r"),
+    ("dialog.move_session.new", "ctrl+m"),
+    ("dialog.project_copy.generate", "tab"),
     ("session_timeline", "<leader>g"),
     ("provider_connect", "none"),
     ("variant_list", "<leader>v"),
@@ -733,6 +735,7 @@ mod tests {
             [
                 "prompt.autocomplete.complete",
                 "agent_cycle",
+                "dialog.project_copy.generate",
                 "diff_switch_focus"
             ]
         );
@@ -860,7 +863,11 @@ mod tests {
         );
         assert_eq!(
             keys.commands(false, &Key::Tab),
-            ["prompt.autocomplete.complete", "diff_switch_focus"]
+            [
+                "prompt.autocomplete.complete",
+                "dialog.project_copy.generate",
+                "diff_switch_focus"
+            ]
         );
         assert!(keys.commands(false, &Key::Ctrl('t')).is_empty());
         assert_eq!(keys.display("command_list"), "⌃k, ⌃a shift+k");
