@@ -293,20 +293,28 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
-            let capture = window.update(cx, |root, window, _| {
+            let capture = window.update(cx, |root, window, cx| {
                 let desktop = root.0.as_ref()?;
                 let docked = (scene == Scene::Streaming).then_some(desktop.companion.docked);
                 let viewport = window.viewport_size();
                 let scale = window.scale_factor();
+                let display = window.display(cx).map(|display| {
+                    let bounds = display.bounds();
+                    let visible = display.visible_bounds();
+                    serde_json::json!({
+                        "size": [f32::from(bounds.size.width), f32::from(bounds.size.height)],
+                        "visibleSize": [f32::from(visible.size.width), f32::from(visible.size.height)],
+                    })
+                });
                 Some(
                     window
                         .render_to_image()
-                        .map(|image| (viewport, scale, docked, image)),
+                        .map(|image| (viewport, scale, docked, display, image)),
                 )
             });
             if let Ok(Some(capture)) = capture {
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
-                    |(viewport, scale, docked, image)| {
+                    |(viewport, scale, docked, display, image)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
                         let manifest = serde_json::json!({
                             "scene": scene_name,
@@ -314,6 +322,7 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                             "animations": false,
                             "viewport": [f32::from(viewport.width), f32::from(viewport.height)],
                             "requestedViewport": [width, height],
+                            "display": display,
                             "companionDocked": docked,
                             "geometry": geometry,
                             "backingScale": scale,
