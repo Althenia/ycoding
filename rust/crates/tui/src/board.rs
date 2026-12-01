@@ -13,12 +13,12 @@ pub(crate) struct Board {
     part: usize,
     feed: Vec<Value>,
     feed_selected: usize,
-    details_offset: usize,
+    detail_selected: usize,
     pub events: Option<Subscription>,
 }
 
 pub(crate) fn rows(board: &Value) -> Vec<String> {
-    let nodes = board["nodes"].as_array().cloned().unwrap_or_default();
+    let nodes = board["nodes"].as_array().map_or(&[][..], Vec::as_slice);
     nodes
         .iter()
         .map(|node| {
@@ -49,34 +49,30 @@ pub(crate) fn rows(board: &Value) -> Vec<String> {
 impl Board {
     pub(crate) fn key(&mut self, key: &Key) -> Option<String> {
         if self.part == 1 && matches!(key, Key::Up | Key::Down | Key::Char('j' | 'k')) {
-            self.details_offset = 0;
+            self.detail_selected = 0;
         }
-        let length = if self.part == 0 {
-            rows(&self.data).len()
-        } else {
-            self.feed.len()
+        let length = match self.part {
+            0 => self.data["nodes"].as_array().map_or(0, Vec::len),
+            1 => self.feed.len(),
+            _ => self.details().len(),
         };
         let selected = if self.part == 0 {
             &mut self.selected
         } else if self.part == 2 {
-            &mut self.details_offset
+            &mut self.detail_selected
         } else {
             &mut self.feed_selected
         };
         match key {
             Key::Up | Key::Char('k') => *selected = selected.saturating_sub(1),
             Key::Down | Key::Char('j') => {
-                *selected = selected.saturating_add(1).min(if self.part == 2 {
-                    3
-                } else {
-                    length.saturating_sub(1)
-                })
+                *selected = selected.saturating_add(1).min(length.saturating_sub(1));
             }
             Key::Tab => self.part = (self.part + 1) % 3,
             Key::BackTab => self.part = (self.part + 2) % 3,
             Key::Char('f') | Key::End => {
                 self.feed_selected = self.feed.len().saturating_sub(1);
-                self.details_offset = 0;
+                self.detail_selected = 0;
             }
             Key::Enter if self.part == 0 => {
                 if self.data["nodes"][self.selected]["state"] == "blocked" {
@@ -92,10 +88,7 @@ impl Board {
     }
 
     pub(crate) fn event(&mut self, event: &Value) {
-        let Some(id) = event["data"]["sessionID"]
-            .as_str()
-            .or_else(|| event["data"]["form"]["sessionID"].as_str())
-        else {
+        let Some(id) = event_session(event).as_str() else {
             return;
         };
         if !self.data["nodes"]
@@ -123,6 +116,9 @@ impl Board {
                 |message| format!("{reason} · {message}"),
             );
             nodes.insert(index,json!({"sessionID":event_id,"parentSessionID":id,"title":agent,"role":"subagent","state":"blocked","detail":detail}));
+            if index <= self.selected {
+                self.selected += 1;
+            }
         }
         let state = match kind {
             "session.execution.started" => Some("running"),
@@ -188,44 +184,68 @@ impl Board {
         }
         if following {
             self.feed_selected = self.feed.len().saturating_sub(1);
+            self.detail_selected = 0;
         }
     }
 
+    fn details(&self) -> Vec<(&'static str, &Value)> {
+        let Some(event) = self.feed.get(self.feed_selected) else {
+            return Vec::new();
+        };
+        let blocked = event["type"] == "coordination.subagent.request.blocked";
+        [
+            ("Event", &event["id"]),
+            ("Type", &event["type"]),
+            ("Session", event_session(event)),
+            ("Time", &event["created"]),
+            ("Reason", &event["data"]["reason"]),
+            ("Message", &event["data"]["message"]),
+        ]
+        .into_iter()
+        .take(if blocked { 6 } else { 4 })
+        .filter(|(_, value)| value.is_string() || value.is_number())
+        .collect()
+    }
+
     pub(crate) fn render(&self, size: (usize, usize)) -> Frame {
-        let nodes = self.data["nodes"].as_array().cloned().unwrap_or_default();
-        let active = nodes
-            .iter()
-            .filter(|n| {
-                matches!(
-                    n["state"].as_str(),
-                    Some("running" | "starting" | "supervising")
-                )
-            })
-            .count();
-        let waiting = nodes.iter().filter(|n| n["state"] == "waiting").count();
-        let blocked = nodes
-            .iter()
-            .filter(|node| node["state"] == "blocked")
-            .count();
-        let mut lines = vec![
-            Line::new("Swarm board", Ink::Primary),
-            Line::new(
-                format!("ROSTER  {active} active · {waiting} waiting · {blocked} blocked"),
-                Ink::Subdued,
-            ),
-        ];
+        let heading = |part, label: &str| {
+            if part == self.part {
+                Line::new(format!("▸ {label}"), Ink::Primary)
+            } else {
+                Line::new(format!("  {label}"), Ink::Subdued)
+            }
+        };
+        let mut lines = vec![Line::new("Swarm board", Ink::Primary)];
         if let Some(error) = &self.error {
+            lines.push(Line::new("Swarm unavailable", Ink::Warning));
             lines.push(Line::new(error, Ink::Warning));
-        } else if self.data.is_null() {
-            lines.push(Line::new("Loading…", Ink::Subdued));
-        } else {
+        } else if let Some(nodes) = self.data["nodes"].as_array() {
+            let active = nodes
+                .iter()
+                .filter(|n| {
+                    matches!(
+                        n["state"].as_str(),
+                        Some("running" | "starting" | "supervising")
+                    )
+                })
+                .count();
+            let waiting = nodes.iter().filter(|n| n["state"] == "waiting").count();
+            let blocked = nodes.iter().filter(|n| n["state"] == "blocked").count();
+            lines.push(heading(
+                0,
+                &format!("ROSTER  {active} active · {waiting} waiting · {blocked} blocked"),
+            ));
             let rows = rows(&self.data);
-            let limit = (size.1.saturating_sub(7) / 3).max(1);
-            let start = self
-                .selected
-                .saturating_sub(limit / 2)
-                .min(rows.len().saturating_sub(limit));
-            for (index, row) in rows.into_iter().enumerate().skip(start).take(limit) {
+            let available = size.1.saturating_sub(5);
+            let limit = (available / 3).max(1);
+            let roster_size = rows.len().clamp(1, limit);
+            let feed_size = self.feed.len().clamp(1, limit);
+            let details_size = available.saturating_sub(roster_size + feed_size);
+            if rows.is_empty() {
+                lines.push(Line::new("  No sessions reported", Ink::Subdued));
+            }
+            let start = window_start(rows.len(), self.selected, roster_size);
+            for (index, row) in rows.into_iter().enumerate().skip(start).take(roster_size) {
                 lines.push(Line::new(
                     format!(
                         "{} {row}",
@@ -238,63 +258,64 @@ impl Board {
                     Ink::Normal,
                 ));
             }
-        }
-        lines.push(Line::new("FEED", Ink::Subdued));
-        if self.feed.is_empty() {
-            lines.push(Line::new("  No execution events yet", Ink::Subdued));
-        }
-        let limit = (size.1.saturating_sub(7) / 3).max(1);
-        let start = self
-            .feed_selected
-            .saturating_sub(limit / 2)
-            .min(self.feed.len().saturating_sub(limit));
-        for (index, event) in self.feed.iter().enumerate().skip(start).take(limit) {
-            lines.push(Line::new(
-                format!(
-                    "{} {}  {}",
-                    if self.part == 1 && index == self.feed_selected {
-                        "›"
-                    } else {
-                        " "
-                    },
-                    event["type"].as_str().unwrap_or(""),
-                    event["data"]["sessionID"].as_str().unwrap_or("")
-                ),
-                Ink::Normal,
+            let following = self.feed_selected + 1 >= self.feed.len();
+            lines.push(heading(
+                1,
+                if following {
+                    "FEED  live"
+                } else {
+                    "FEED  paused · f follow"
+                },
             ));
-        }
-        lines.push(Line::new("DETAILS", Ink::Subdued));
-        if let Some(event) = self.feed.get(self.feed_selected) {
-            for (label, value) in [
-                ("Event", &event["id"]),
-                ("Type", &event["type"]),
-                ("Session", &event["data"]["sessionID"]),
-                ("Time", &event["created"]),
-            ]
-            .into_iter()
-            .skip(self.details_offset)
-            {
+            if self.feed.is_empty() {
+                lines.push(Line::new("  No execution events yet", Ink::Subdued));
+            }
+            let start = window_start(self.feed.len(), self.feed_selected, feed_size);
+            for (index, event) in self.feed.iter().enumerate().skip(start).take(feed_size) {
                 lines.push(Line::new(
                     format!(
-                        "  {label}: {}",
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| value.to_string())
+                        "{} {}  {}",
+                        if index == self.feed_selected {
+                            "›"
+                        } else {
+                            " "
+                        },
+                        event["type"].as_str().unwrap_or(""),
+                        event_session(event).as_str().unwrap_or("")
                     ),
-                    Ink::Subdued,
+                    Ink::Normal,
                 ));
             }
+            lines.push(heading(2, "DETAILS"));
+            let details = self.details();
+            if details.is_empty() && details_size > 0 {
+                lines.push(Line::new("  Select an event", Ink::Subdued));
+            }
+            let start = window_start(details.len(), self.detail_selected, details_size);
+            for (label, value) in details.into_iter().skip(start).take(details_size) {
+                let value = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                lines.push(Line::new(format!("  {label}: {value}"), Ink::Subdued));
+            }
         } else {
-            lines.push(Line::new("  Select an event", Ink::Subdued));
+            lines.push(Line::new("Loading swarm…", Ink::Subdued));
         }
-        lines.push(Line::new(
-            "tab part · ↑↓ move · f follow · enter open session · esc close",
-            Ink::Subdued,
-        ));
-        lines.truncate(size.1);
+        lines.truncate(size.1.saturating_sub(1));
+        if size.1 > 0 {
+            let hint = [
+                "tab part · ↑↓ move · f follow · enter open session · esc close",
+                "tab part · ↑↓ move · ↵ open · esc close",
+                "tab · ↑↓ · ↵ · esc close",
+                "esc close",
+            ]
+            .into_iter()
+            .find(|hint| terminal::cell_width(hint) <= size.0)
+            .unwrap_or("esc");
+            lines.push(Line::new(hint, Ink::Subdued));
+        }
         for line in &mut lines {
-            line.text = terminal::trim_cells(&line.text, size.0);
+            line.text = terminal::trim_cells(&terminal::safe(&line.text), size.0);
         }
         Frame {
             width: size.0,
@@ -302,6 +323,17 @@ impl Board {
             cursor: None,
         }
     }
+}
+
+fn event_session(event: &Value) -> &Value {
+    let data = &event["data"];
+    data.get("sessionID").unwrap_or(&data["form"]["sessionID"])
+}
+
+fn window_start(length: usize, selected: usize, viewport: usize) -> usize {
+    selected
+        .saturating_sub(viewport / 2)
+        .min(length.saturating_sub(viewport))
 }
 
 pub(crate) async fn load(client: &Client, session: &str) -> Result<(Value, Subscription), String> {
@@ -342,6 +374,49 @@ pub(crate) async fn load(client: &Client, session: &str) -> Result<(Value, Subsc
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn board_buffer_keeps_active_region_and_close_visible_without_color() {
+        let size = (40, 12);
+        let mut board = Board::default();
+        let mut display =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        let mut render = |board: &Board| {
+            let frame = board.render(size);
+            display
+                .draw(|target| terminal::render_screen(target, &frame, true))
+                .unwrap();
+            let buffer = display.backend().buffer();
+            (0..12)
+                .map(|y| {
+                    (0..40)
+                        .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let pending = render(&board);
+        assert!(pending.contains("Loading swarm…"), "{pending}");
+        assert!(!pending.contains("0 active"), "{pending}");
+        board.data = json!({"nodes":[{"sessionID":"root","title":"Root","role":"master","state":"running"}]});
+        board.event(&json!({"id":"evt_blocked","type":"coordination.subagent.request.blocked","created":12,"data":{"sessionID":"root","agent":"worker","reason":"limit","message":"No capacity"}}));
+        assert!(render(&board).contains("▸ ROSTER"));
+        board.key(&Key::Tab);
+        assert!(render(&board).contains("▸ FEED"));
+        board.key(&Key::Tab);
+        for _ in 0..4 {
+            board.key(&Key::Down);
+        }
+        let details = render(&board);
+        assert!(details.contains("▸ DETAILS"), "{details}");
+        assert!(details.contains("Reason: limit"), "{details}");
+        assert!(details.contains("esc close"), "{details}");
+        assert_eq!(board.key(&Key::Enter), None);
+        board.key(&Key::BackTab);
+        board.key(&Key::BackTab);
+        assert_eq!(board.key(&Key::Enter).as_deref(), Some("root"));
+    }
 
     #[test]
     fn board_roster_renders_session_titles_roles_and_states() {

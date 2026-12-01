@@ -110,7 +110,7 @@ struct CachedMessage {
     message: Value,
     closing: bool,
     time: Option<u64>,
-    receipt: Option<(String, Color)>,
+    receipt: Option<(String, Color, bool)>,
     active_part: Option<String>,
     markdown: crate::message::MarkdownCache,
     lines: Arc<[Line]>,
@@ -240,7 +240,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         .then_some(now);
         let receipt = (message["type"] == "user").then(|| {
             let receipt = crate::message::receipt(app, message);
-            (receipt.label, receipt.color)
+            (receipt.label, receipt.color, receipt.retry)
         });
         let cached = cache.messages.get(id).filter(|entry| {
             message["type"] != "compaction"
@@ -368,7 +368,16 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             let receipt = crate::message::receipt(app, pending);
             result.push(
                 id,
-                crate::message::user(text, &[], &receipt, root, width + 2).into(),
+                crate::message::user(
+                    text,
+                    pending["data"]["files"]
+                        .as_array()
+                        .map_or(&[], Vec::as_slice),
+                    &receipt,
+                    root,
+                    width + 2,
+                )
+                .into(),
                 Vec::new(),
             );
         }
@@ -379,7 +388,8 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             let label = crate::message::receipt(app, &message);
             result.push(
                 &receipt.id,
-                crate::message::user(receipt.text(), &[], &label, root, width + 2).into(),
+                crate::message::user(receipt.text(), &receipt.files(), &label, root, width + 2)
+                    .into(),
                 Vec::new(),
             );
         }
@@ -847,7 +857,7 @@ pub(crate) fn landing_frame(
     }
     lines.resize_with(rule, || Line::new("", Ink::Normal));
     lines.push(Line::new("─".repeat(width), Ink::Mint));
-    lines.push(Line::new("", Ink::Normal));
+    lines.push(clipboard_notice(app, width));
     for text in draft {
         let (value, ink) = if app.draft.text().is_empty() {
             ("Message YCoding…", Ink::Subdued)
@@ -876,6 +886,22 @@ pub(crate) fn landing_frame(
             (first + caret.1).min(height - 1) as u16,
         )),
     }
+}
+
+fn clipboard_notice(app: &App, width: usize) -> Line {
+    let Some((label, error)) = &app.clipboard_notice else {
+        return chrome::empty(width);
+    };
+    chrome::body(
+        &terminal::safe(label),
+        if *error {
+            chrome::ERROR
+        } else {
+            chrome::PLACEHOLDER
+        },
+        3,
+        width,
+    )
 }
 
 struct LandingDraft {
@@ -1268,24 +1294,35 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         }
         Modal::None => {
             let composer_rows = ((height.saturating_sub(3)) / 3).clamp(1, 5).min(body);
-            let question = crate::composer::worker_question(app);
+            let answer = app.answer_question();
+            let question = answer.clone().or_else(|| parent_question(app));
             let (draft, caret) = if question.is_some() {
-                app.child_answer
-                    .view(width.saturating_sub(2), composer_rows)
+                if answer.is_some() {
+                    app.child_answer
+                        .view(width.saturating_sub(2).max(1), composer_rows)
+                } else {
+                    app.draft
+                        .view(width.saturating_sub(2).max(1), composer_rows)
+                }
             } else if crate::composer::worker(app) {
                 (Vec::new(), (0, 0))
             } else {
                 app.draft.view(width.saturating_sub(2), composer_rows)
             };
-            let editor = app
-                .editor_selection
-                .as_ref()
-                .filter(|_| app.settings.editor_context() && !crate::composer::worker(app));
+            let editor = app.editor_selection.as_ref().filter(|_| {
+                app.settings.editor_context() && !crate::composer::worker(app) && answer.is_none()
+            });
             let chat = body.saturating_sub(draft.len() + usize::from(editor.is_some()));
             let all = transcript(app, width);
             let start = transcript_start(app, &all, chat);
-            if let Some((_, _, question)) = &question {
-                lines.push(Line::new(question, Ink::Normal));
+            if let Some(question) = &question {
+                lines.extend(child_question_lines(
+                    app,
+                    question,
+                    width,
+                    chat,
+                    answer.is_some(),
+                ));
             } else if all.len == 0 && app.id.is_none() {
                 landing(&mut lines, width, chat);
             } else if all.len == 0 && chat > 0 {
@@ -1321,7 +1358,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                         if index == 0 && app.child_answer_submitted() {
                             "> Answer accepted".into()
                         } else if index == 0
-                            && question.is_some()
+                            && answer.is_some()
                             && app.child_answer.text().is_empty()
                         {
                             "> Enter answer".into()
@@ -1333,7 +1370,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                         Ink::Composer,
                     ));
                 }
-                cursor = Some((
+                cursor = (!app.child_answer_submitted()).then_some((
                     (inset + 2 + caret.0).min(size.0 - 1) as u16,
                     (first + caret.1).min(height - 1) as u16,
                 ));
@@ -1983,8 +2020,10 @@ impl SessionGeometry {
             width
         };
         let text_width = main.saturating_sub(6).max(1);
-        let (draft, caret) = if crate::composer::worker_question(app).is_some() {
-            app.child_answer.view(text_width, DRAFT_ROWS)
+        let answering = app.answer_question().is_some();
+        let (draft, caret) = if answering {
+            app.child_answer
+                .view(text_width, height.saturating_sub(13).clamp(1, DRAFT_ROWS))
         } else {
             app.draft.view(text_width, DRAFT_ROWS)
         };
@@ -2000,7 +2039,9 @@ impl SessionGeometry {
             .min(footer_start.saturating_sub(1))
             .max(HEADER_ROWS);
         Self {
-            sibling_rows: if crate::composer::siblings(app, text_width).is_some() {
+            sibling_rows: if (!answering || height >= 19)
+                && crate::composer::siblings(app, text_width).is_some()
+            {
                 3
             } else {
                 0
@@ -2033,6 +2074,114 @@ impl SessionGeometry {
     }
 }
 
+fn parent_question(app: &App) -> Option<crate::composer::ChildQuestion> {
+    if app.child_answer_blocked()
+        || app.slash.is_some()
+        || crate::find::engaged(app)
+        || crate::composer::visible(app).is_some()
+    {
+        return None;
+    }
+    crate::composer::parent_question(app)
+        .filter(|question| !app.child_answer_done(&question.target))
+}
+
+fn child_question_text(question: &crate::composer::ChildQuestion, width: usize) -> Vec<String> {
+    question
+        .text
+        .lines()
+        .flat_map(|line| terminal::wrap(&terminal::safe(line), width.saturating_sub(6).max(1)))
+        .collect()
+}
+
+pub(crate) fn child_question_viewport(
+    app: &App,
+    size: (usize, usize),
+    question: &crate::composer::ChildQuestion,
+) -> (usize, usize) {
+    let (width, room) = if size.1 >= 14 {
+        let layout = SessionGeometry::new(app, size);
+        (layout.main, layout.chat_rows())
+    } else {
+        let (width, height, _) = dimensions(size);
+        let body = height.saturating_sub(3);
+        let composer = (height.saturating_sub(3) / 3).clamp(1, 5).min(body);
+        let (draft, _) = app
+            .child_answer
+            .view(width.saturating_sub(2).max(1), composer);
+        (width, body.saturating_sub(draft.len()))
+    };
+    (
+        room.saturating_sub(2).min(6),
+        child_question_text(question, width).len(),
+    )
+}
+
+fn child_question_lines(
+    app: &App,
+    question: &crate::composer::ChildQuestion,
+    width: usize,
+    room: usize,
+    answering: bool,
+) -> Vec<Line> {
+    if room == 0 {
+        return Vec::new();
+    }
+    let shortcut = app.keymap.display("session_child_first");
+    let label = if answering && app.child_answer_stale() {
+        "question changed or resolved"
+    } else {
+        "awaiting input"
+    };
+    let hint = if shortcut.is_empty() {
+        "Subagents".to_owned()
+    } else {
+        format!("{shortcut} Subagents")
+    };
+    let title = format!("? {} {label} · {hint}", terminal::safe(&question.agent));
+    let mut lines = vec![chrome::body(&title, chrome::WARNING, 3, width)];
+    let text = child_question_text(question, width);
+    let limit = room.saturating_sub(2).min(6);
+    let offset = if answering {
+        app.child_answer_offset
+            .min(text.len().saturating_sub(limit))
+    } else {
+        0
+    };
+    lines.extend(
+        text.iter()
+            .skip(offset)
+            .take(limit)
+            .map(|line| chrome::body(line, chrome::WARNING, 3, width)),
+    );
+    if lines.len() < room {
+        if answering {
+            let paging = text.len() > limit;
+            let notice = &app.child_answer_notice;
+            let hint = if paging {
+                "Esc cancel · PgUp/PgDn question"
+            } else {
+                "Esc cancel"
+            };
+            let text = if notice.is_empty() {
+                hint.to_owned()
+            } else {
+                format!("{hint} · {notice}")
+            };
+            lines.push(chrome::body(&text, chrome::SUBDUED, 3, width));
+        } else {
+            lines.push(
+                chrome::body("Answer", chrome::INFO, 3, width).action(Hit::Toggle {
+                    target: "child-answer".into(),
+                    message: question.target.child.clone(),
+                    part: question.target.question.clone(),
+                }),
+            );
+        }
+    }
+    lines
+}
+
 pub(crate) fn composer_hit(
     app: &App,
     size: (usize, usize),
@@ -2043,6 +2192,7 @@ pub(crate) fn composer_hit(
         || app.slash.is_some()
         || crate::find::engaged(app)
         || crate::composer::worker(app)
+        || app.inline_child_answer()
     {
         return None;
     }
@@ -2201,20 +2351,20 @@ pub(crate) fn session_frame(
         footer[0] = chrome::line(vec![], width, chrome::CHROME);
         footer[2] = chrome::line(vec![], width, chrome::CHROME);
     }
+    let answer = app.answer_question();
+    let question = answer.clone().or_else(|| parent_question(app));
+    let question_lines = question.as_ref().map_or_else(Vec::new, |question| {
+        child_question_lines(app, question, main, chat, answer.is_some())
+    });
+    let chat = if crate::composer::worker(app) && answer.is_some() {
+        0
+    } else {
+        chat.saturating_sub(question_lines.len())
+    };
     let all = transcript(app, content_width);
     let start = transcript_start(app, &all, chat);
     let total = all.len;
-    if let Some((_, _, question)) = crate::composer::worker_question(app) {
-        lines.push(chrome::body(&question, chrome::TEXT, 3, main));
-    }
-    for mut line in
-        all.visible(start, chat)
-            .take(if crate::composer::worker_question(app).is_some() {
-                0
-            } else {
-                chat
-            })
-    {
+    for mut line in all.visible(start, chat) {
         if line.spans.is_empty() {
             line.text = format!(
                 "   {}",
@@ -2223,7 +2373,7 @@ pub(crate) fn session_frame(
         }
         lines.push(line);
     }
-    while lines.len() + picker.len() < rule {
+    while lines.len() + picker.len() + question_lines.len() < rule {
         lines.push(chrome::empty(main));
     }
     if content_width < text_width {
@@ -2238,13 +2388,13 @@ pub(crate) fn session_frame(
         );
     }
     let room = rule.saturating_sub(lines.len());
-    lines.extend(picker.into_iter().take(room));
+    lines.extend(question_lines.into_iter().chain(picker).take(room));
     lines.push(chrome::rule(main, chrome::rule_color(&app.autonomy)));
-    if let Some(editor) = app
-        .editor_selection
-        .as_ref()
-        .filter(|_| app.settings.editor_context() && !crate::composer::worker(app))
-    {
+    if app.clipboard_notice.is_some() {
+        lines.push(clipboard_notice(app, main));
+    } else if let Some(editor) = app.editor_selection.as_ref().filter(|_| {
+        app.settings.editor_context() && !crate::composer::worker(app) && answer.is_none()
+    }) {
         lines.push(chrome::body(
             &format!(
                 "Editor: {} · {}",
@@ -2266,10 +2416,9 @@ pub(crate) fn session_frame(
             3,
             main,
         ));
-    } else if crate::composer::worker_question(app).is_some() && app.child_answer.text().is_empty()
-    {
+    } else if answer.is_some() && app.child_answer.text().is_empty() {
         lines.push(chrome::body("Enter answer", chrome::PLACEHOLDER, 3, main));
-    } else if crate::composer::worker_question(app).is_some() {
+    } else if answer.is_some() {
         for text in draft {
             lines.push(chrome::body(&text, chrome::DRAFT, 3, main));
         }
@@ -2321,8 +2470,7 @@ pub(crate) fn session_frame(
     Frame {
         width,
         lines,
-        cursor: ((!crate::composer::worker(app)
-            || crate::composer::worker_question(app).is_some())
+        cursor: ((!crate::composer::worker(app) || answer.is_some())
             && !app.child_answer_submitted()
             && first + caret.1 < footer_start)
             .then(|| {

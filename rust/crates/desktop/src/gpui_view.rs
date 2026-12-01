@@ -6,9 +6,12 @@ use gpui::{
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+mod team_page;
 mod transcript_notice;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
+
+pub(crate) const ACTIVITY_RAIL_WIDTH: f32 = 80.;
 
 pub(crate) fn action_button(
     id: String,
@@ -16,6 +19,16 @@ pub(crate) fn action_button(
     label: String,
     pressed: Option<bool>,
     activate: Rc<dyn Fn()>,
+) -> Stateful<Div> {
+    action_button_with_context(id, text, label, pressed, Rc::new(move |_| activate()))
+}
+
+fn action_button_with_context(
+    id: String,
+    text: String,
+    label: String,
+    pressed: Option<bool>,
+    activate: Rc<dyn Fn(&mut App)>,
 ) -> Stateful<Div> {
     let keyboard = activate.clone();
     div()
@@ -42,11 +55,11 @@ pub(crate) fn action_button(
         .child(text)
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                keyboard();
+                keyboard(cx);
                 cx.stop_propagation();
             }
         })
-        .on_click(move |_, _, _| activate())
+        .on_click(move |_, _, cx| activate(cx))
 }
 
 pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
@@ -57,9 +70,9 @@ pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoEle
         .flex()
         .flex_col()
         .flex_none()
-        .w(gpui::px(96.))
+        .w(gpui::px(ACTIVITY_RAIL_WIDTH))
         .gap_2();
-    for page in crate::view::PAGES {
+    for page in crate::view::ACTIVITY_DESTINATIONS {
         let name = crate::view::PageLabel::label(page);
         let navigate = submit.clone();
         if page == ui::Page::Settings {
@@ -180,7 +193,26 @@ pub fn chat(
         .child(composer)
 }
 
-pub fn workspace_rows(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+pub fn workspace_rows(
+    state: &ui::State,
+    submit: Rc<dyn Fn(Intent)>,
+    width: gpui::Pixels,
+    composer: Option<AnyElement>,
+) -> AnyElement {
+    if state.page == ui::Page::Team {
+        return div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .flex_1()
+            .child(team_page::Page {
+                state: state.clone(),
+                submit,
+                width,
+            })
+            .children(composer)
+            .into_any_element();
+    }
     let mut panel = div()
         .id("workspace-rows")
         .role(Role::Group)
@@ -191,14 +223,20 @@ pub fn workspace_rows(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl Int
         .gap_2()
         .overflow_y_scroll();
     let rows = match &state.workspace {
-        Read::Unavailable => return panel.child("Workspace unavailable."),
-        Read::Loading => return panel.child("Loading workspace…"),
-        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
+        Read::Unavailable => return panel.child("Workspace unavailable.").into_any_element(),
+        Read::Loading => return panel.child("Loading workspace…").into_any_element(),
+        Read::Failed(error) => {
+            return panel
+                .child(crate::view::safe_text(error))
+                .into_any_element();
+        }
         Read::Ready(rows) if state.connection.revision() == Some(rows.revision) => rows,
-        Read::Ready(_) => return panel.child("Workspace unavailable."),
+        Read::Ready(_) => return panel.child("Workspace unavailable.").into_any_element(),
     };
     if rows.value.is_empty() {
-        return panel.child("Nothing was reported for this view.");
+        return panel
+            .child("Nothing was reported for this view.")
+            .into_any_element();
     }
     for (index, row) in rows.value.iter().enumerate() {
         let title = crate::view::safe_text(&row.title);
@@ -223,7 +261,7 @@ pub fn workspace_rows(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl Int
             ));
         }
     }
-    panel
+    panel.into_any_element()
 }
 
 pub(crate) fn request_label(request: &ui::PendingRequest) -> String {

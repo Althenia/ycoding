@@ -122,6 +122,23 @@ pub(crate) enum Next {
     Draft(crate::drafting::Op),
     Shells,
     Output(String),
+    Answer(ChildTarget),
+}
+
+pub(crate) const ANSWER: &str = "composer.subagent.answer";
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ChildTarget {
+    pub parent: String,
+    pub child: String,
+    pub question: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChildQuestion {
+    pub target: ChildTarget,
+    pub agent: String,
+    pub text: String,
 }
 
 struct Entry<'a> {
@@ -157,29 +174,68 @@ pub(crate) fn worker(app: &App) -> bool {
     field(&app.transcript.info, "parentID").is_some() && !side_chat(app)
 }
 
-pub(crate) fn worker_question(app: &App) -> Option<(String, String, String)> {
+pub(crate) fn worker_question(app: &App) -> Option<ChildQuestion> {
     if !worker(app) {
         return None;
     }
-    let parent = field(&app.transcript.info, "parentID")?;
+    child_question(
+        app,
+        field(&app.transcript.info, "parentID")?,
+        app.id.as_deref()?,
+    )
+}
+
+pub(crate) fn child_question(app: &App, parent: &str, child: &str) -> Option<ChildQuestion> {
     let page = app
         .composer
         .page
         .as_ref()
         .filter(|page| page.parent == parent)?;
-    let task = page
-        .tasks
-        .iter()
-        .find(|task| field(task, "sessionID") == app.id.as_deref() && task["state"] == "waiting")?;
+    let task = page.tasks.iter().find(|task| {
+        field(task, "sessionID") == Some(child)
+            && field(task, "parentID") == Some(parent)
+            && task["state"] == "waiting"
+    })?;
     let question = &task["question"];
     if question["deferred"] == true {
         return None;
     }
-    Some((
-        parent.to_owned(),
-        field(question, "id")?.to_owned(),
-        field(question, "text")?.to_owned(),
-    ))
+    Some(ChildQuestion {
+        target: ChildTarget {
+            parent: parent.to_owned(),
+            child: child.to_owned(),
+            question: field(question, "id")?.to_owned(),
+        },
+        agent: field(task, "agent")?.to_owned(),
+        text: field(question, "text")?.to_owned(),
+    })
+}
+
+pub(crate) fn parent_question(app: &App) -> Option<ChildQuestion> {
+    let parent = app.id.as_deref()?;
+    let entries = entries(app);
+    std::iter::once(selected(app, &entries))
+        .flatten()
+        .chain(entries.iter())
+        .find_map(|entry| child_question(app, parent, entry.id))
+}
+
+pub(crate) fn picker_answer(app: &App) -> Option<Next> {
+    if visible(app) != Some(Tab::Subagents) || app.child_answer_blocked() {
+        return None;
+    }
+    let entries = entries(app);
+    let question = selected(app, &entries)
+        .and_then(|entry| child_question(app, app.id.as_deref()?, entry.id))
+        .filter(|question| !app.child_answer_done(&question.target));
+    Some(question.map_or(Next::None, |question| Next::Answer(question.target)))
+}
+
+pub(crate) fn picker_task(app: &App, id: &str) -> Option<Next> {
+    if visible(app) != Some(Tab::Subagents) {
+        return None;
+    }
+    entries(app).iter().find(|entry| entry.id == id).map(|entry| Next::Switch(entry.id.to_owned()))
 }
 
 pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
@@ -195,13 +251,6 @@ pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
         .tasks
         .iter()
         .position(|task| field(task, "sessionID") == Some(current))?;
-    let total = page.summary["total"]
-        .as_u64()
-        .unwrap_or(page.tasks.len() as u64);
-    let right = format!(
-        "{} of {total}  ·  ↑ parent  ← prev  → next",
-        page.offset + index + 1
-    );
     let labels = std::iter::once(&page.tasks[index])
         .chain(
             page.tasks
@@ -217,10 +266,25 @@ pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
             } else {
                 "◦"
             };
-            format!("{marker} {}", field(task, "agent").unwrap_or_default())
+            let label = field(task, "agent")
+                .or_else(|| field(task, "sessionID"))
+                .unwrap_or_default();
+            format!("{marker} {}", terminal::safe(label))
         })
-        .collect::<Vec<_>>()
-        .join("     ");
+        .collect::<Vec<_>>();
+    let position = page.offset + index + 1;
+    let count = page.summary["total"].as_u64().map_or_else(
+        || position.to_string(),
+        |total| format!("{position} of {total}"),
+    );
+    let label_width = terminal::cell_width(&labels[0]);
+    let wide = format!("{count}  ·  ↑ parent  ← prev  → next");
+    let compact = format!("{count} · ↑ ← →");
+    let right = [wide, compact, count]
+        .into_iter()
+        .find(|hint| terminal::cell_width(hint) + label_width.min(10) < width)
+        .unwrap_or_else(|| terminal::trim_cells("↑ ← →", width));
+    let labels = labels.join("     ");
     let available = width.saturating_sub(terminal::cell_width(&right));
     let labels = terminal::trim_cells(&labels, available.saturating_sub(1));
     Some(format!(
@@ -436,9 +500,6 @@ fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
             Next::None
         }
         Key::Enter => entry.map_or(Next::None, |entry| Next::Switch(entry.id.to_owned())),
-        Key::Char('r') => entry
-            .filter(|entry| entry.state == "waiting" && entry.question.is_some())
-            .map_or(Next::None, |entry| Next::Switch(entry.id.to_owned())),
         Key::Char('p') => entry.map_or(Next::None, |entry| {
             Next::Op(Op::Pin {
                 parent: parent.clone(),
@@ -1068,11 +1129,19 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
     let viewport = height.saturating_sub(16).clamp(1, 16);
     let top = if height <= 24 { 1 } else { 2 };
     let mut rows: Vec<Spans> = vec![Vec::new(); 3];
+    let mut tasks = BTreeMap::new();
     rows.push(tabs(app, tab));
     rows.push(Vec::new());
+    let answer = app.keymap.display(ANSWER);
     let hints = match tab {
         Tab::Subagents => {
-            let (body, hints) = subagents(app, inner, now);
+            let (body, hints, task_rows) = subagents(app, inner, now, &answer);
+            let offset = scroll_offset(body.0.len(), body.1, viewport, top);
+            for (row, id) in task_rows {
+                if let Some(row) = (row + top).checked_sub(offset).filter(|row| *row < viewport) {
+                    tasks.insert(rows.len() + row, id);
+                }
+            }
             rows.extend(scrolled(body, viewport, top));
             rows.push(Vec::new());
             rows.push(vec![text(
@@ -1115,19 +1184,22 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
     }
     rows.push(Vec::new());
     rows.into_iter()
-        .map(|spans| {
+        .enumerate()
+        .map(|(index, spans)| {
             let mut line = vec![gap(INSET)];
             line.extend(spans);
-            crate::chrome::line(line, width, PANEL)
+            let line = crate::chrome::line(line, width, PANEL);
+            if let Some(id) = tasks.remove(&index) {
+                line.action(terminal::Hit::Toggle { target: "subagent-task".into(), message: id, part: String::new() })
+            } else { line }
         })
         .collect()
 }
 
 fn scrolled((body, focus): (Vec<Spans>, usize), viewport: usize, top: usize) -> Vec<Spans> {
+    let offset = scroll_offset(body.len(), focus, viewport, top);
     let mut content = vec![Vec::new(); top];
     content.extend(body);
-    let last = content.len().saturating_sub(viewport);
-    let offset = (top + focus).saturating_sub(viewport / 2).min(last);
     let mut shown = content
         .into_iter()
         .skip(offset)
@@ -1135,6 +1207,10 @@ fn scrolled((body, focus): (Vec<Spans>, usize), viewport: usize, top: usize) -> 
         .collect::<Vec<_>>();
     shown.resize(viewport, Vec::new());
     shown
+}
+
+fn scroll_offset(rows: usize, focus: usize, viewport: usize, top: usize) -> usize {
+    (top + focus).saturating_sub(viewport / 2).min((top + rows).saturating_sub(viewport))
 }
 
 pub(crate) fn running(app: &App) -> usize {
@@ -1175,9 +1251,15 @@ fn tabs(app: &App, tab: Tab) -> Spans {
     spans
 }
 
-type Hints = Vec<(&'static str, &'static str, usize)>;
+type Hints<'a> = Vec<(&'a str, &'static str, usize)>;
+type TaskRows = Vec<(usize, String)>;
 
-fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) {
+fn subagents<'a>(
+    app: &App,
+    width: usize,
+    now: u64,
+    answer: &'a str,
+) -> ((Vec<Spans>, usize), Hints<'a>, TaskRows) {
     let entries = entries(app);
     let parent = parent(app);
     let page = app
@@ -1191,6 +1273,7 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
     let index = selected_index(app, &entries);
     let mut rows = Vec::new();
     let mut focus = 0;
+    let mut task_rows = Vec::new();
     if let Some((_, error)) = app
         .composer
         .error
@@ -1243,6 +1326,7 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
             if chosen {
                 focus = rows.len();
             }
+            task_rows.push((rows.len(), entry.id.to_owned()));
             rows.push(subagent_row(app, entry, chosen, width, now));
             if let Some(item) = entry.recovery {
                 let state = app.composer.recovery.get(item);
@@ -1302,7 +1386,7 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
         }
         rows.push(pager);
     }
-    let mut hints: Hints = Vec::new();
+    let mut hints = Vec::new();
     if let Some(entry) = entries.get(index) {
         hints.push(("Enter", "attach", 3));
         hints.push(("↑↓", "move", 3));
@@ -1310,8 +1394,8 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
             hints.push(("⌃x k", "cancel", 4));
         }
         hints.push(("p", if entry.pinned { "unpin" } else { "pin" }, 3));
-        if entry.state == "waiting" && entry.question.is_some() {
-            hints.push(("r", "answer", 3));
+        if !answer.is_empty() && matches!(picker_answer(app), Some(Next::Answer(_))) {
+            hints.insert(1, (answer, "answer", 3));
         }
         if entry.recovery.is_some() {
             hints.push(("⇧c", "continue", 3));
@@ -1326,7 +1410,7 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
     if !entries.is_empty() || older || newer {
         hints.push(("Esc", "close", 0));
     }
-    ((rows, focus), hints)
+    ((rows, focus), hints, task_rows)
 }
 
 fn clip(value: &str, width: usize) -> String {
@@ -1707,6 +1791,55 @@ mod tests {
     }
 
     #[test]
+    fn compact_worker_switcher_keeps_identity_and_navigation_visible() {
+        let mut app = app();
+        app.transcript.info =
+            json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker"});
+        apply(
+            &mut app,
+            Outcome::Tasks(
+                "ses_parent".into(),
+                true,
+                0,
+                Ok((
+                    json!({"data":[
+                    {"sessionID":"ses_palette_keyboard","agent":"worker","state":"running"},
+                    {"sessionID":"ses_other","agent":"review","state":"waiting","question":{"id":"q","text":"Need input"}}
+                ],"summary":{"total":2},"cursor":{}}),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
+        let size = (32, 24);
+        let frame = view::frame(&app, size);
+        let mut display =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 24)).unwrap();
+        display
+            .draw(|target| terminal::render_screen(target, &frame, true))
+            .unwrap();
+        let buffer = display.backend().buffer();
+        let switcher = (0..24)
+            .map(|y| {
+                (0..32)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .find(|row| row.contains("1 of 2"))
+            .unwrap();
+        assert!(switcher.contains("◦ worker"), "{switcher}");
+        for key in ['↑', '←', '→'] {
+            assert!(switcher.contains(key), "{switcher}");
+        }
+        app.draft.insert("parent draft");
+        assert!(matches!(
+            app.navigate_key(Key::Right, size),
+            Some(crate::navigate::Op::Sibling { parent, current, forward: true })
+                if parent == "ses_parent" && current == "ses_palette_keyboard"
+        ));
+        assert_eq!(app.draft.text(), "parent draft");
+    }
+
+    #[test]
     fn worker_view_displays_reported_economics() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
@@ -1734,6 +1867,36 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
+    }
+
+    #[test]
+    fn picker_answer_keeps_the_parent_route_and_draft() {
+        let mut app = app();
+        app.react(Key::Down, SIZE);
+        let mut waiting = task("ses_child", "waiting", 2);
+        waiting["question"] = json!({"id":"q_child","text":"Which file should I use?"});
+        settle(&mut app, json!([waiting]));
+        app.draft.insert("ordinary parent draft");
+        assert_eq!(
+            app.react(Key::Enter, SIZE),
+            Some(Next::Switch("ses_child".into()))
+        );
+        assert!(!matches!(
+            app.react(Key::Char('r'), SIZE),
+            Some(Next::Switch(_))
+        ));
+        let open = text(&app, SIZE).join("\n");
+        assert!(open.contains("Which file should I use?"));
+        assert!(open.contains("Enter answer"));
+        app.react(Key::Paste("/new literal answer".into()), SIZE);
+        assert!(text(&app, SIZE).join("\n").contains("/new literal answer"));
+        app.react(Key::Escape, SIZE);
+        assert!(
+            text(&app, SIZE)
+                .join("\n")
+                .contains("ordinary parent draft")
+        );
+        assert_eq!(app.draft.text(), "ordinary parent draft");
     }
 
     #[test]

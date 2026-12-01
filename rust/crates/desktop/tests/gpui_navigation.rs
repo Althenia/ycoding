@@ -28,7 +28,7 @@ fn keyboard_navigation_reaches_the_requested_page(cx: &mut TestAppContext) {
         state: ui::State::default(),
         actions: output,
     });
-    for _ in 0..4 {
+    for _ in 0..3 {
         cx.update(|window, cx| window.focus_next(cx));
     }
     cx.simulate_keystrokes("enter");

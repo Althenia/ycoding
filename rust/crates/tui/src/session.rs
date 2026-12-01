@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -72,6 +73,9 @@ pub(crate) struct App {
     pub shell_notice: String,
     pub shell_serial: u64,
     attachment_serial: u64,
+    clipboard_serial: u64,
+    clipboard_pending: bool,
+    pub(crate) clipboard_notice: Option<(String, bool)>,
     scroll_remainder: f64,
     terminal_focused: bool,
     attention_player: crate::attention::Player,
@@ -83,8 +87,11 @@ pub(crate) struct App {
     pub expanded_changes: BTreeSet<crate::terminal::Hit>,
     recall_focus: Option<crate::terminal::Hit>,
     pub child_answer: Editor,
-    child_answer_question: Option<(String, String)>,
-    child_answer_completed: Option<(String, String)>,
+    child_answer_owner: Option<ChildAnswerOwner>,
+    child_answer_completed: Option<(String, crate::composer::ChildTarget)>,
+    child_answer_revision: u64,
+    pub(crate) child_answer_offset: usize,
+    pub(crate) child_answer_notice: String,
     pub changes_status: String,
     pub pending_target: Option<String>,
     pub decisions: Vec<decision::Pending>,
@@ -92,6 +99,7 @@ pub(crate) struct App {
     pub decision_draft: Option<DecisionDraft>,
     pub receipt: Option<Submission>,
     receipt_refreshed: bool,
+    pub(crate) send_error: Option<String>,
     pub leader: Option<Instant>,
     pub settings: crate::settings::Settings,
     pub keymap: crate::keymap::Keymap,
@@ -169,7 +177,7 @@ pub(crate) struct DecisionDraft {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Identity {
     Decision(decision::Identity),
-    ChildAnswer(String, String, String),
+    ChildAnswer(crate::composer::ChildTarget),
     Pending(String, String),
     Create(String),
     Interrupt(String),
@@ -201,9 +209,10 @@ struct Prompt {
     delivery: Delivery,
     command: Option<(String, String)>,
     skill: Option<String>,
-    files: Vec<crate::clipboard::File>,
+    files: Arc<[crate::clipboard::File]>,
     mentions: Vec<Value>,
     uploaded: Vec<Value>,
+    stage_files: bool,
     editor_done: bool,
 }
 
@@ -219,7 +228,8 @@ impl Prompt {
         if text.is_empty() {
             return None;
         }
-        let command = (!draft.pasted && draft.attachments().is_empty())
+        let files = draft.attachments();
+        let command = (!draft.pasted && files.is_empty())
             .then(|| text.strip_prefix('/'))
             .flatten()
             .and_then(|rest| rest.split_once(char::is_whitespace).or(Some((rest, ""))))
@@ -230,7 +240,7 @@ impl Prompt {
                     .any(|command| wire::field(command, "name") == Some(*name))
             })
             .map(|(name, args)| (name.to_owned(), args.trim_start().to_owned()));
-        let skill = if command.is_none() && !draft.pasted && draft.attachments().is_empty() {
+        let skill = if command.is_none() && !draft.pasted && files.is_empty() {
             text.strip_prefix('/')
                 .and_then(|rest| rest.split_whitespace().next())
                 .filter(|name| {
@@ -242,15 +252,26 @@ impl Prompt {
         } else {
             None
         };
+        let mentions = draft.attachment_mentions();
+        let mut uploaded = draft.references();
+        let stage_files = !files.is_empty()
+            && match crate::attachment::inline(&draft_text, &uploaded, &files, &mentions) {
+                Some(inline) => {
+                    uploaded.extend(inline);
+                    false
+                }
+                None => true,
+            };
         Some(Self {
-            text: draft.text().clone(),
+            text: draft_text,
             editor: draft.clone(),
             delivery,
             command,
             skill,
-            files: draft.attachments(),
-            mentions: draft.attachment_mentions(),
-            uploaded: draft.references(),
+            files: files.into(),
+            mentions,
+            uploaded,
+            stage_files,
             editor_done: false,
         })
     }
@@ -266,6 +287,7 @@ pub(crate) struct Submission {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SendState {
+    Uploading,
     Admitting,
     NeedWake,
     Waking,
@@ -280,13 +302,51 @@ impl Submission {
     }
     pub fn label(&self) -> &'static str {
         match self.state {
+            SendState::Uploading => "Uploading attachments…",
             SendState::Admitting => "Sending",
             SendState::NeedWake | SendState::Waking => "Admitted · waking Session",
             SendState::Sent if self.prompt.delivery == Delivery::Queue => "✓ Queued",
             SendState::Sent => "✓ Admitted",
             SendState::Uncertain => "Send not confirmed · not retried",
-            SendState::Rejected => "Send refused · draft retained in receipt",
+            SendState::Rejected => "Send refused · draft retained",
         }
+    }
+
+    pub(crate) fn files(&self) -> Vec<Value> {
+        if let Some(files) = self
+            .admitted
+            .as_ref()
+            .and_then(|item| item["data"]["files"].as_array())
+        {
+            return files.clone();
+        }
+        self.prompt
+            .files
+            .iter()
+            .map(|file| json!({"name":file.name,"mime":file.mime}))
+            .collect()
+    }
+
+    fn matches_files(&self, data: &Value) -> bool {
+        if self.prompt.files.is_empty() {
+            return true;
+        }
+        if let Some(admitted) = &self.admitted {
+            return admitted["data"]["files"] == data["files"];
+        }
+        let references = self.prompt.editor.references().len();
+        data["files"].as_array().is_some_and(|files| {
+            files.len() == references + self.prompt.files.len()
+                && files[references..]
+                    .iter()
+                    .zip(self.prompt.files.iter().zip(&self.prompt.mentions))
+                    .all(|(actual, (expected, mention))| {
+                        actual["name"].as_str() == Some(expected.name.as_str())
+                            && actual["mention"] == *mention
+                            && actual["content"]["type"] == "managed"
+                            && actual["content"]["bytes"].as_u64().is_some()
+                    })
+        })
     }
 
     fn admission(&self, session: &str) -> Call {
@@ -329,6 +389,7 @@ impl Submission {
             || !item["data"]["text"].is_string()
             || (self.prompt.command.is_none()
                 && item["data"]["text"].as_str() != Some(self.prompt.text.as_str()))
+            || !self.matches_files(&item["data"])
             || item["data"]["files"].as_array().is_some_and(|files| {
                 files
                     .iter()
@@ -372,26 +433,36 @@ impl Submission {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ChildAnswerOwner {
+    epoch: String,
+    session: String,
+    question: crate::composer::ChildQuestion,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Mutation {
     Create(Identity),
     Admitted,
     Woken,
     Control(Identity, &'static str),
+    ChildAnswer {
+        owner: ChildAnswerOwner,
+        revision: u64,
+    },
 }
 
-#[derive(Clone, Copy)]
 enum Settlement {
     Unsent,
-    Rejected,
+    Rejected(String),
     Unknown,
 }
 
 impl Settlement {
-    fn description(self) -> &'static str {
+    fn description(&self) -> &str {
         match self {
             Self::Unsent => "was not sent",
-            Self::Rejected => "was refused",
+            Self::Rejected(_) => "was refused",
             Self::Unknown => "was not confirmed and will not be retried",
         }
     }
@@ -452,11 +523,12 @@ enum Reply {
     Integrations(io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
     Clipboard(
+        u64,
         String,
         Option<String>,
         io::Result<crate::clipboard::Content>,
     ),
-    Uploaded(String, String, Submission, io::Result<Vec<Value>>),
+    Uploaded(String, String, String, io::Result<Vec<Value>>),
 }
 
 type InventoryPage = (Vec<crate::workspaces::Entry>, Option<String>);
@@ -588,19 +660,213 @@ enum Action {
 
 impl App {
     pub(crate) fn child_answer_submitted(&self) -> bool {
-        crate::composer::worker_question(self).is_some_and(|(parent, id, _)| {
-            self.child_answer_completed.as_ref() == Some(&(parent, id))
-        })
+        self.answer_question()
+            .is_some_and(|question| self.child_answer_done(&question.target))
+    }
+
+    pub(crate) fn child_answer_done(&self, target: &crate::composer::ChildTarget) -> bool {
+        self.child_answer_completed
+            .as_ref()
+            .is_some_and(|(epoch, done)| *epoch == self.epoch && done == target)
     }
 
     pub(crate) fn refresh_child_answer(&mut self) {
-        let next = crate::composer::worker_question(self).map(|(parent, id, _)| (parent, id));
-        if self.child_answer_question != next {
-            self.child_answer.clear();
-            self.child_answer_question = next.clone();
-        }
-        if self.child_answer_completed != next {
+        if self.child_answer_completed.as_ref().is_some_and(|(epoch, target)| {
+            *epoch != self.epoch
+                || crate::composer::child_question(self, &target.parent, &target.child)
+                    .is_none_or(|question| question.target != *target)
+        }) {
             self.child_answer_completed = None;
+        }
+    }
+
+    pub(crate) fn child_answer_blocked(&self) -> bool {
+        self.decisions.iter().any(|item| item.blocks_prompt() || item.location.is_some())
+    }
+
+    pub(crate) fn answer_question(&self) -> Option<crate::composer::ChildQuestion> {
+        if self.child_answer_blocked() || crate::composer::visible(self).is_some() {
+            return None;
+        }
+        self.child_answer_owner
+            .as_ref()
+            .map(|owner| owner.question.clone())
+            .or_else(|| crate::composer::worker_question(self))
+    }
+
+    pub(crate) fn inline_child_answer(&self) -> bool {
+        self.child_answer_owner
+            .as_ref()
+            .is_some_and(|owner| owner.session == owner.question.target.parent)
+    }
+
+    pub(crate) fn child_answer_stale(&self) -> bool {
+        self.child_answer_owner
+            .as_ref()
+            .is_some_and(|owner| !self.current_child_answer(owner))
+    }
+
+    fn current_child_answer(&self, owner: &ChildAnswerOwner) -> bool {
+        let target = &owner.question.target;
+        self.id.as_ref() == Some(&owner.session)
+            && self.epoch == owner.epoch
+            && crate::composer::child_question(self, &target.parent, &target.child)
+                .is_some_and(|question| question.target == *target)
+    }
+
+    fn clear_child_answer(&mut self) {
+        self.child_answer_owner = None;
+        self.child_answer.clear();
+        self.child_answer_revision += 1;
+        self.child_answer_offset = 0;
+        self.child_answer_notice.clear();
+    }
+
+    fn activate_child_answer(&mut self, question: crate::composer::ChildQuestion) {
+        let Some(session) = self.id.clone() else {
+            return;
+        };
+        self.clear_child_answer();
+        self.child_answer_owner = Some(ChildAnswerOwner {
+            epoch: self.epoch.clone(),
+            session,
+            question,
+        });
+    }
+
+    fn open_child_answer(&mut self, target: &crate::composer::ChildTarget) -> Action {
+        if !self.child_answer_blocked()
+            && self.id.as_ref() == Some(&target.parent)
+            && let Some(question) =
+                crate::composer::child_question(self, &target.parent, &target.child)
+            && question.target == *target
+            && !self.child_answer_done(target)
+        {
+            self.activate_child_answer(question);
+            self.composer.tab = None;
+            self.slash = None;
+            self.recall_focus = None;
+            self.leader = None;
+        }
+        Action::None
+    }
+
+    fn edit_child_answer(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
+        if self.child_answer_blocked() && self.child_answer_owner.is_some() && *key == Key::Enter {
+            self.modal = Modal::Decisions(0);
+            return Some(Action::None);
+        }
+        let question = self.answer_question()?;
+        let closes = self.child_answer_owner.is_some() && *key == Key::Escape;
+        if closes {
+            self.clear_child_answer();
+            return Some(Action::None);
+        }
+        if matches!(key, Key::PageUp | Key::PageDown) {
+            let (rows, total) = view::child_question_viewport(self, size, &question);
+            let max = total.saturating_sub(rows);
+            self.child_answer_offset = if *key == Key::PageUp {
+                self.child_answer_offset.min(max).saturating_sub(rows)
+            } else {
+                self.child_answer_offset.saturating_add(rows).min(max)
+            };
+            return Some(Action::None);
+        }
+        if !matches!(
+            key,
+            Key::Enter
+                | Key::Char(_)
+                | Key::Paste(_)
+                | Key::Backspace
+                | Key::Delete
+                | Key::Newline
+                | Key::Left
+                | Key::Right
+                | Key::Home
+                | Key::End
+                | Key::Up
+                | Key::Down
+                | Key::Ctrl('a' | 'b' | 'e' | 'f' | 'k' | 'u' | 'w')
+        ) {
+            return (self.inline_child_answer() && !matches!(key, Key::Click { .. }))
+                .then_some(Action::None);
+        }
+        if self.child_answer_submitted() {
+            return Some(Action::None);
+        }
+        if self.child_answer_owner.is_none() {
+            self.activate_child_answer(question);
+        }
+        if *key != Key::Enter {
+            let before = self.child_answer.text();
+            self.child_answer.edit(key.clone());
+            if self.child_answer.text() != before {
+                self.child_answer_revision += 1;
+            }
+            return Some(Action::None);
+        }
+        let text = self.child_answer.text();
+        if text.trim().is_empty() || self.child_answer_stale() {
+            return Some(Action::None);
+        }
+        let target = self.child_answer_owner.as_ref()?.question.target.clone();
+        Some(Action::Control(
+            Identity::ChildAnswer(target.clone()),
+            Call {
+                operation: "session.subagent.answer",
+                scope: Scope::Session(target.parent.clone()),
+                request: json!({"params":{"parentID":target.parent,"childID":target.child,"questionID":target.question},"payload":{"text":text}}),
+            },
+            "Answer",
+        ))
+    }
+
+    fn settle_child_answer(
+        &mut self,
+        owner: &ChildAnswerOwner,
+        revision: u64,
+        result: Result<Value, Settlement>,
+    ) -> bool {
+        let mutation = Mutation::ChildAnswer {
+            owner: owner.clone(),
+            revision,
+        };
+        if self.busy.as_ref() != Some(&mutation)
+            || self.epoch != owner.epoch
+            || self.id.as_ref() != Some(&owner.session)
+        {
+            return false;
+        }
+        self.busy = None;
+        if matches!(result, Err(Settlement::Unknown)) {
+            self.uncertain
+                .insert(Identity::ChildAnswer(owner.question.target.clone()));
+        }
+        if result.is_ok() {
+            crate::composer::invalidate(self);
+        }
+        if self.child_answer_owner.as_ref() != Some(owner)
+            || self.child_answer_revision != revision
+            || !self.current_child_answer(owner)
+        {
+            return result.is_ok();
+        }
+        match result {
+            Ok(_) => {
+                self.clear_child_answer();
+                self.child_answer_completed =
+                    Some((owner.epoch.clone(), owner.question.target.clone()));
+                self.status("Answer accepted", false);
+                true
+            }
+            Err(error) => {
+                self.child_answer_notice = match &error {
+                    Settlement::Rejected(message) => terminal::safe(message),
+                    _ => format!("Answer {}", error.description()),
+                };
+                self.status(self.child_answer_notice.clone(), true);
+                true
+            }
         }
     }
 
@@ -624,45 +890,75 @@ impl App {
         if self.epoch != epoch || &self.id != id {
             return;
         }
+        self.clipboard_pending = false;
+        self.clipboard_notice = None;
         match result {
             Ok(content) => self.paste_content(content),
-            Err(error) => self.status(format!("Clipboard read failed: {error}"), true),
+            Err(error) => {
+                self.clipboard_notice = Some((format!("Clipboard read failed: {error}"), true))
+            }
         }
+    }
+
+    fn read_clipboard(&mut self) -> Action {
+        if self.clipboard_pending {
+            return Action::None;
+        }
+        self.clipboard_serial = self.clipboard_serial.wrapping_add(1);
+        self.clipboard_pending = true;
+        self.clipboard_notice = Some(("Reading clipboard… · Esc cancel".into(), false));
+        Action::Clipboard
+    }
+
+    fn begin_submission(&mut self, mut submission: Submission, release_draft: bool) {
+        self.receipt_refreshed = false;
+        self.send_error = None;
+        if release_draft
+            && self.draft.text() == submission.prompt.text
+            && self.draft.attachments() == *submission.prompt.files
+            && self.draft.references() == submission.prompt.editor.references()
+        {
+            self.draft.clear();
+        }
+        if submission.prompt.stage_files {
+            submission.state = SendState::Uploading;
+        }
+        self.receipt = Some(submission);
+        self.busy = Some(Mutation::Admitted);
     }
 
     fn upload_settled(
         &mut self,
         id: &str,
         epoch: &str,
-        mut submission: Submission,
+        submission_id: &str,
         result: io::Result<Vec<Value>>,
     ) -> Option<Call> {
         if self.id.as_deref() != Some(id) || self.epoch != epoch {
             return None;
         }
+        let submission = self.receipt.as_mut().filter(|receipt| {
+            receipt.id == submission_id && receipt.state == SendState::Uploading
+        })?;
         match result {
             Ok(mut files) => {
+                if files.len() != submission.prompt.files.len() {
+                    submission.state = SendState::Rejected;
+                    self.busy = None;
+                    self.send_error = Some("Attachment upload was not confirmed".into());
+                    return None;
+                }
                 for (file, mention) in files.iter_mut().zip(&submission.prompt.mentions) {
                     file["mention"] = mention.clone();
                 }
                 submission.prompt.uploaded.extend(files);
-                let call = submission.admission(id);
-                if self.draft.text() == submission.prompt.text
-                    && self.draft.attachments() == submission.prompt.files
-                {
-                    self.draft.clear();
-                }
-                self.receipt = Some(submission);
-                Some(call)
+                submission.state = SendState::Admitting;
+                Some(submission.admission(id))
             }
             Err(error) => {
                 self.busy = None;
                 submission.state = SendState::Rejected;
-                self.receipt = Some(submission);
-                self.status(
-                    format!("Attachment upload failed: {error} · draft retained"),
-                    true,
-                );
+                self.send_error = Some(format!("Attachment upload failed: {error}"));
                 None
             }
         }
@@ -710,6 +1006,18 @@ impl App {
             Action::Suspend => "suspend",
             Action::Projects => "projects",
             _ => "other",
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn navigate_key(
+        &mut self,
+        key: Key,
+        size: (usize, usize),
+    ) -> Option<crate::navigate::Op> {
+        match self.edit(key, size) {
+            Action::Navigate(op) => Some(op),
+            _ => None,
         }
     }
 
@@ -817,6 +1125,9 @@ impl App {
             shell_notice: String::new(),
             shell_serial: 0,
             attachment_serial: 0,
+            clipboard_serial: 0,
+            clipboard_pending: false,
+            clipboard_notice: None,
             scroll_remainder: 0.0,
             terminal_focused: false,
             attention_player: crate::attention::Player::default(),
@@ -828,8 +1139,11 @@ impl App {
             expanded_changes: BTreeSet::new(),
             recall_focus: None,
             child_answer: Editor::default(),
-            child_answer_question: None,
+            child_answer_owner: None,
             child_answer_completed: None,
+            child_answer_revision: 0,
+            child_answer_offset: 0,
+            child_answer_notice: String::new(),
             changes_status: String::new(),
             pending_target: None,
             decisions: Vec::new(),
@@ -837,6 +1151,7 @@ impl App {
             decision_draft: None,
             receipt: None,
             receipt_refreshed: false,
+            send_error: None,
             leader: None,
             settings: crate::settings::Settings::default(),
             keymap: crate::keymap::Keymap::default(),
@@ -1093,8 +1408,7 @@ impl App {
         self.changes.clear();
         self.expanded_changes.clear();
         self.recall_focus = None;
-        self.child_answer.clear();
-        self.child_answer_question = None;
+        self.clear_child_answer();
         self.child_answer_completed = None;
         self.changes_status.clear();
         self.transcript = Transcript::default();
@@ -1103,6 +1417,9 @@ impl App {
         self.decisions.clear();
         self.decision_draft = None;
         self.receipt = None;
+        self.send_error = None;
+        self.clipboard_pending = false;
+        self.clipboard_notice = None;
         self.paging = false;
         self.fresh = false;
         self.interrupt = None;
@@ -1116,15 +1433,28 @@ impl App {
         self.forms_fresh = false;
         self.paging = false;
         self.interrupt = None;
+        self.clipboard_pending = false;
+        self.clipboard_notice = None;
         let operation = self.busy.take();
-        if let Some(submission) = &mut self.receipt
-            && matches!(submission.state, SendState::Admitting | SendState::Waking)
-        {
-            submission.state = SendState::Uncertain;
+        if let Some(submission) = &mut self.receipt {
+            match submission.state {
+                SendState::Uploading => {
+                    submission.state = SendState::Rejected;
+                    self.send_error = Some(
+                        "Disconnected before the attachment upload finished; prompt was not sent"
+                            .into(),
+                    );
+                }
+                SendState::Admitting | SendState::Waking => submission.state = SendState::Uncertain,
+                _ => {}
+            }
         }
         if let Some(Mutation::Control(identity, _) | Mutation::Create(identity)) = operation {
             self.uncertain.insert(identity);
             self.auto_prompt = None;
+        } else if let Some(Mutation::ChildAnswer { owner, .. }) = operation {
+            self.uncertain
+                .insert(Identity::ChildAnswer(owner.question.target));
         }
         self.status(reason, true);
     }
@@ -1142,66 +1472,6 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
-        if matches!(self.modal, Modal::None)
-            && crate::composer::visible(self).is_none()
-            && let Some((parent, question, _)) = crate::composer::worker_question(self)
-        {
-            let owner = (parent.clone(), question.clone());
-            if self.child_answer_completed.as_ref() == Some(&owner)
-                && matches!(
-                    key,
-                    Key::Enter
-                        | Key::Char(_)
-                        | Key::Paste(_)
-                        | Key::Backspace
-                        | Key::Delete
-                        | Key::Newline
-                        | Key::Left
-                        | Key::Right
-                        | Key::Home
-                        | Key::End
-                )
-            {
-                return Action::None;
-            }
-            if self.child_answer_question.as_ref() != Some(&owner) {
-                self.child_answer.clear();
-                self.child_answer_question = Some(owner);
-            }
-            match key {
-                Key::Enter => {
-                    let text = self.child_answer.text();
-                    if text.trim().is_empty() {
-                        return Action::None;
-                    }
-                    let Some(child) = self.id.clone() else {
-                        return Action::None;
-                    };
-                    return Action::Control(
-                        Identity::ChildAnswer(parent.clone(), child.clone(), question.clone()),
-                        Call {
-                            operation: "session.subagent.answer",
-                            scope: Scope::Session(parent.clone()),
-                            request: json!({"params":{"parentID":parent,"childID":child,"questionID":question},"payload":{"text":text}}),
-                        },
-                        "Answer",
-                    );
-                }
-                Key::Char(_)
-                | Key::Paste(_)
-                | Key::Backspace
-                | Key::Delete
-                | Key::Newline
-                | Key::Left
-                | Key::Right
-                | Key::Home
-                | Key::End => {
-                    self.child_answer.edit(key);
-                    return Action::None;
-                }
-                _ => {}
-            }
-        }
         if matches!(self.modal, Modal::None) && self.recall_focus.is_some() {
             if matches!(key, Key::Enter | Key::Char(' ')) {
                 let hit = self.recall_focus.clone().unwrap();
@@ -1343,6 +1613,12 @@ impl App {
             }
             return crate::skills::key(self, key, dimensions).map_or(Action::None, Action::Skills);
         }
+        if matches!(self.modal, Modal::None)
+            && !crate::find::engaged(self)
+            && let Some(action) = self.edit_child_answer(&key, dimensions)
+        {
+            return action;
+        }
         // Only consume wheel and button events in the body of the active surface.
         let key = match key {
             Key::Wheel { up, row, col } if (2..dimensions.1.saturating_sub(1)).contains(&row) => {
@@ -1446,6 +1722,24 @@ impl App {
                     self.recall_focus = None;
                     if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
                         match hit {
+                            Hit::Toggle { message, target, .. } if target == "subagent-task" => {
+                                if let Some(next) = crate::composer::picker_task(self, &message) {
+                                    return self.compose(next);
+                                }
+                            }
+                            Hit::Toggle {
+                                message,
+                                part,
+                                target,
+                            } if target == "child-answer" => {
+                                if (3..9).contains(&col) && let Some(parent) = self.id.clone() {
+                                    return self.open_child_answer(&crate::composer::ChildTarget {
+                                        parent,
+                                        child: message,
+                                        question: part,
+                                    });
+                                }
+                            }
                             Hit::Change { .. } | Hit::Toggle { .. } => {
                                 self.recall_focus = match &hit {
                                     Hit::Toggle { target, .. } if target == "recall" => {
@@ -1561,6 +1855,12 @@ impl App {
         }
         if self.leader.take().is_some() {
             let commands = self.keymap.commands(true, &key);
+            if matches!(self.modal, Modal::None)
+                && commands.contains(&crate::composer::ANSWER)
+                && let Some(next) = crate::composer::picker_answer(self)
+            {
+                return self.compose(next);
+            }
             let child = commands.contains(&"session_child_first");
             if matches!(self.modal, Modal::None)
                 && (child || key != Key::Down)
@@ -1602,6 +1902,14 @@ impl App {
             };
         }
         let commands = self.keymap.commands(false, &key);
+        if matches!(self.modal, Modal::None)
+            && key != Key::Enter
+            && commands.contains(&crate::composer::ANSWER)
+            && let Some(next) = crate::composer::picker_answer(self)
+            && (key != Key::Char('r') || matches!(next, crate::composer::Next::Answer(_)))
+        {
+            return self.compose(next);
+        }
         if self.slash.is_some() && matches!(self.modal, Modal::None) {
             let entries = crate::slash::catalog(self);
             let shown = crate::slash::matches(
@@ -2230,39 +2538,17 @@ impl App {
                             self.open_pending();
                             return Action::None;
                         }
-                        "/retry-send" if self.busy.is_none() => {
-                            if self.can_write()
-                                && self.receipt.as_ref().is_some_and(|receipt| {
-                                    matches!(
-                                        receipt.state,
-                                        SendState::Rejected | SendState::Uncertain
-                                    ) && (receipt.state != SendState::Uncertain
-                                        || (receipt.prompt.skill.is_none()
-                                            && self.receipt_refreshed))
-                                })
-                            {
+                        "/retry-send" => {
+                            if self.can_retry_send() {
                                 self.draft.clear();
-                                return Action::RetrySend;
                             }
-                            self.status(
-                                "Send cannot be retried until its outcome is confirmed",
-                                true,
-                            );
-                            return Action::None;
+                            return self.run(Command::RetrySend, dimensions.0);
                         }
-                        "/discard-send" if self.busy.is_none() => {
-                            if let Some(receipt) = self.receipt.take()
-                                && self.draft.text().trim() == "/discard-send"
-                            {
-                                self.draft = receipt.prompt.editor;
-                            } else {
+                        "/discard-send" => {
+                            if self.has_send_recovery() {
                                 self.draft.clear();
                             }
-                            self.status(
-                                "Local send tracking cleared; backend work was not cancelled",
-                                false,
-                            );
-                            return Action::None;
+                            return self.run(Command::DiscardSend, dimensions.0);
                         }
                         _ => {}
                     }
@@ -2336,13 +2622,18 @@ impl App {
                 }
                 let before = self.draft.text().clone();
                 match key {
-                    Key::Paste(text) if text.is_empty() => return Action::Clipboard,
+                    Key::Escape if self.clipboard_pending => {
+                        self.clipboard_pending = false;
+                        self.clipboard_notice =
+                            Some(("Clipboard read cancelled · draft retained".into(), false));
+                    }
+                    Key::Paste(text) if text.is_empty() => return self.read_clipboard(),
                     Key::Paste(text) => self.paste_content(crate::clipboard::from_text(text)),
-                    Key::Ctrl('v') => return Action::Clipboard,
+                    Key::Ctrl('v') => return self.read_clipboard(),
                     Key::Chord(name, mods)
                         if cfg!(target_os = "macos") && name == "v" && mods.command =>
                     {
-                        return Action::Clipboard;
+                        return self.read_clipboard();
                     }
                     Key::Ctrl('d') => self.draft.edit(Key::Delete),
                     key => self.draft.edit(key),
@@ -2476,6 +2767,7 @@ impl App {
         use crate::composer::Next;
         match next {
             Next::None => Action::None,
+            Next::Answer(target) => self.open_child_answer(&target),
             Next::Switch(id) => Action::Switch(id),
             Next::Op(op) => Action::Composer(op),
             Next::Draft(op) => Action::Drafting(op),
@@ -2540,6 +2832,28 @@ impl App {
                 Action::None
             }
             Command::RetryChanges => Action::Changes,
+            Command::RetrySend => {
+                if self.can_retry_send() {
+                    Action::RetrySend
+                } else {
+                    self.status(
+                        "Refresh the Session before retrying an unconfirmed send",
+                        true,
+                    );
+                    Action::None
+                }
+            }
+            Command::DiscardSend => {
+                if self.has_send_recovery() {
+                    self.receipt = None;
+                    self.send_error = None;
+                    self.status(
+                        "Local send recovery discarded; admitted input is unchanged",
+                        false,
+                    );
+                }
+                Action::None
+            }
             Command::Approval => self.open_approval(),
             Command::ApprovalManual | Command::ApprovalAuto | Command::ApprovalYolo => {
                 let mode = match command {
@@ -3071,8 +3385,10 @@ impl App {
                                 .then_some(receipt.prompt.text.as_str())
                         })
                         .is_some_and(|expected| message["text"].as_str() == Some(expected))
+                    && receipt.matches_files(message)
             }) {
                 self.receipt = None;
+                self.send_error = None;
             } else if authoritative
                 && receipt.admitted.is_none()
                 && receipt.state == SendState::Uncertain
@@ -3081,6 +3397,7 @@ impl App {
                 && receipt.accept(id, json!({"data":pending}))
             {
                 receipt.epoch = self.epoch.clone();
+                self.send_error = None;
             } else if receipt.state == SendState::NeedWake && receipt.epoch != self.epoch {
                 receipt.state = SendState::Uncertain;
             }
@@ -3096,43 +3413,105 @@ impl App {
                             && pending["data"] == admitted["data"]
                     })
                 } else {
-                    true
+                    self.transcript.pending(&receipt.id).is_none()
+                        && self.transcript.find(&receipt.id).is_none()
                 };
             }
         }
     }
 
+    pub(crate) fn has_send_recovery(&self) -> bool {
+        self.busy.is_none()
+            && self.receipt.as_ref().is_some_and(|receipt| {
+                matches!(receipt.state, SendState::Rejected | SendState::Uncertain)
+            })
+    }
+
+    pub(crate) fn can_retry_send(&self) -> bool {
+        self.can_write() && self.retry_allowed()
+    }
+
+    fn retry_allowed(&self) -> bool {
+        self.receipt
+            .as_ref()
+            .is_some_and(|receipt| match receipt.state {
+                SendState::Rejected => true,
+                SendState::Uncertain
+                    if self.receipt_refreshed && receipt.prompt.skill.is_none() =>
+                {
+                    if let Some(admitted) = &receipt.admitted {
+                        self.transcript.pending(&receipt.id).is_some_and(|pending| {
+                            pending["sessionID"].as_str() == self.id.as_deref()
+                                && pending["type"] == "user"
+                                && pending["delivery"] == admitted["delivery"]
+                                && pending["data"] == admitted["data"]
+                        })
+                    } else {
+                        self.transcript.pending(&receipt.id).is_none()
+                            && self.transcript.find(&receipt.id).is_none()
+                    }
+                }
+                _ => false,
+            })
+    }
+
     fn retry_receipt(&mut self) -> Option<Submission> {
         self.reconcile_receipt(false);
-        let receipt = self.receipt.as_ref()?;
-        if !matches!(receipt.state, SendState::Rejected | SendState::Uncertain)
-            || (receipt.state == SendState::Uncertain && !self.receipt_refreshed)
-            || (receipt.state == SendState::Uncertain && receipt.prompt.skill.is_some())
-        {
-            return None;
-        }
-        if receipt.state == SendState::Uncertain
-            && let Some(admitted) = &receipt.admitted
-            && !self.transcript.pending(&receipt.id).is_some_and(|pending| {
-                pending["sessionID"].as_str() == self.id.as_deref()
-                    && pending["type"] == "user"
-                    && pending["delivery"] == admitted["delivery"]
-                    && pending["data"] == admitted["data"]
-            })
-        {
+        if !self.retry_allowed() {
             return None;
         }
         let mut receipt = self.receipt.take()?;
         receipt.epoch = self.epoch.clone();
+        self.send_error = None;
         if receipt.admitted.is_some() {
             receipt.state = SendState::NeedWake;
             self.receipt = Some(receipt);
             None
         } else {
-            receipt.prompt.uploaded = receipt.prompt.editor.references();
+            if receipt.prompt.stage_files {
+                receipt.prompt.uploaded = receipt.prompt.editor.references();
+            }
             receipt.state = SendState::Admitting;
             Some(receipt)
         }
+    }
+
+    fn settle_prompt(&mut self, waking: bool, result: Result<Value, Settlement>) -> bool {
+        let (Some(session), Some(receipt)) = (&self.id, &mut self.receipt) else {
+            return false;
+        };
+        match result {
+            Ok(result) if receipt.accept(session, result.clone()) => {
+                self.send_error = None;
+                if waking {
+                    receipt.state = SendState::Sent;
+                    self.reconcile_receipt(false);
+                } else if receipt.prompt.skill.is_some() {
+                    self.receipt = None;
+                    self.status("Skill loaded", false);
+                } else if let Some(admitted) = &receipt.admitted {
+                    self.transcript.record_pending(admitted.clone());
+                }
+                return waking;
+            }
+            Err(Settlement::Rejected(reason)) => {
+                receipt.state = SendState::Rejected;
+                self.send_error = Some(reason);
+                return false;
+            }
+            Err(Settlement::Unsent) => {
+                receipt.state = SendState::Rejected;
+                self.send_error = Some("Prompt was not sent".into());
+                return false;
+            }
+            Ok(_) | Err(Settlement::Unknown) => {
+                receipt.state = SendState::Uncertain;
+                self.send_error = None;
+            }
+        }
+        self.receipt_refreshed = false;
+        self.fresh = false;
+        true
     }
 }
 
@@ -3260,7 +3639,14 @@ async fn while_waiting<F: Future>(
                 let dimensions=terminal.size()?;
                 app.presentation_time.get_or_insert_with(epoch_millis);
                 for key in event.keys {
-                    if matches!(app.edit(key,dimensions),Action::Quit) {return Ok(None);}
+                    match app.edit(key,dimensions) {
+                        Action::Quit=>return Ok(None),
+                        Action::Clipboard=>{
+                            app.clipboard_pending=false;
+                            app.clipboard_notice=None;
+                        }
+                        _=>{}
+                    }
                 }
                 present(terminal,app,dimensions)?;
             }
@@ -3496,7 +3882,21 @@ fn write(jobs: &mut JoinSet<Reply>, client: &Client, mutation: Mutation, call: C
         .await
         {
             Ok(Ok(value)) => wire::decode(value).map_err(|_| Settlement::Unknown),
-            Ok(Err(Error::Server { .. })) => Err(Settlement::Rejected),
+            Ok(Err(Error::Server { type_name, payload })) => {
+                let value = wire::decode(payload).unwrap_or_default();
+                if matches!(mutation, Mutation::Admitted | Mutation::Woken)
+                    && (type_name == "ycoding.v5.ServiceUnavailableError"
+                        || value["kind"] == "unavailable")
+                {
+                    Err(Settlement::Unknown)
+                } else {
+                    Err(Settlement::Rejected(
+                        wire::field(&value, "message")
+                            .unwrap_or("Prompt was refused")
+                            .to_owned(),
+                    ))
+                }
+            }
             Ok(Err(
                 Error::Unsent
                 | Error::RequestRejected(_)
@@ -3590,7 +3990,7 @@ fn admit(
         epoch: app.epoch.clone(),
         admitted: None,
     };
-    launch_submission(app, jobs, client, session, submission);
+    launch_submission(app, jobs, client, session, submission, true);
     Ok(())
 }
 
@@ -3600,26 +4000,31 @@ fn launch_submission(
     client: &Client,
     session: String,
     submission: Submission,
+    release_draft: bool,
 ) {
-    app.receipt_refreshed = false;
-    if !submission.prompt.files.is_empty() {
+    let stage = submission.prompt.stage_files;
+    app.begin_submission(submission, release_draft);
+    let receipt = app
+        .receipt
+        .as_ref()
+        .expect("receipt installed before dispatch");
+    if stage {
         let client = client.clone();
-        let epoch = app.epoch.clone();
-        app.busy = Some(Mutation::Admitted);
+        let epoch = receipt.epoch.clone();
+        let id = receipt.id.clone();
+        let files = receipt.prompt.files.clone();
         jobs.spawn(async move {
-            let result =
-                crate::clipboard::upload(&client, &session, &submission.prompt.files).await;
-            Reply::Uploaded(session, epoch, submission, result)
+            let result = crate::clipboard::upload(&client, &session, &files).await;
+            Reply::Uploaded(session, epoch, id, result)
         });
         return;
     }
-    let call = submission.admission(&session);
-    if app.draft.text() == submission.prompt.text {
-        app.draft.clear();
-    }
-    app.receipt = Some(submission);
-    app.busy = Some(Mutation::Admitted);
-    write(jobs, client, Mutation::Admitted, call);
+    write(
+        jobs,
+        client,
+        Mutation::Admitted,
+        receipt.admission(&session),
+    );
 }
 
 fn editor_context_call(session: &str, id: String, text: String) -> Call {
@@ -4161,12 +4566,12 @@ async fn connected(
                 let Some(Ok(result))=result else {return Ok(Flow::Lost);};
                 match result {
                     Reply::Uploaded(id,epoch,submission,result)=>{
-                        if let Some(call)=app.upload_settled(&id,&epoch,submission,result) {
+                        if let Some(call)=app.upload_settled(&id,&epoch,&submission,result) {
                             write(&mut jobs,client,Mutation::Admitted,call);
                         }
                     }
-                    Reply::Clipboard(epoch,id,result)=>{
-                        app.clipboard_settled(&epoch,&id,result);
+                    Reply::Clipboard(serial,epoch,id,result)=>{
+                        if app.clipboard_pending && app.clipboard_serial == serial {app.clipboard_settled(&epoch,&id,result);}
                     }
                     Reply::Attachment(id,epoch,serial,result)=>{
                         if app.id.as_deref()==Some(&id) && app.epoch==epoch && matches!(app.modal,Modal::AttachmentLoading(current) if current==serial) {
@@ -4432,6 +4837,9 @@ async fn connected(
                         listing=false;
                         match result {Ok(items)=>crate::switcher::reload(app,items),Err(error)=>app.status(error.to_string(),true)}
                     }
+                    Reply::Write(Mutation::ChildAnswer { owner, revision }, result)=>{
+                        needs_sync |= app.settle_child_answer(&owner, revision, result);
+                    }
                     Reply::Write(mutation,result)=>{
                         app.busy=None;
                         if app.id.is_some() {needs_sync|=!matches!(mutation,Mutation::Admitted)&&result.is_ok();}
@@ -4457,37 +4865,11 @@ async fn connected(
                                 app.auto_prompt=None;
                                 app.status(format!("Session creation {}",error.description()),true);
                             }
-                            (Mutation::Admitted,Ok(result))=>{
-                                let mut skill_sent=false;
-                                if let (Some(id),Some(receipt))=(&app.id,&mut app.receipt)
-                                    && receipt.accept(id,result) {
-                                    skill_sent=receipt.prompt.skill.is_some();
-                                    if let Some(admitted)=&receipt.admitted {app.transcript.record_pending(admitted.clone());}
-                                }
-                                if skill_sent {app.receipt=None;app.status("Skill loaded",false);}
-                            }
-                            (Mutation::Woken,Ok(result))=>{
-                                if let (Some(id),Some(receipt))=(&app.id,&mut app.receipt) && receipt.accept(id,result) {
-                                    receipt.state=SendState::Sent;
-                                }
-                                app.reconcile_receipt(false);
-                            }
-                            (Mutation::Admitted|Mutation::Woken,Err(error))=>{
-                                if let Some(receipt)=&mut app.receipt {
-                                    receipt.state=if matches!(error,Settlement::Unknown){SendState::Uncertain}else{SendState::Rejected};
-                                }
-                                if matches!(error,Settlement::Unknown) {app.receipt_refreshed=false;app.fresh=false;needs_sync=true;}
-                                app.status(format!("Prompt {}",error.description()),true);
+                            (mutation @ (Mutation::Admitted|Mutation::Woken),result)=>{
+                                needs_sync |= app.settle_prompt(matches!(mutation,Mutation::Woken),result);
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
                                 if matches!(&identity,Identity::Autonomy(..)) {app.autonomy=result["data"].clone();}
-                                if let Identity::ChildAnswer(parent, _, question) = &identity
-                                    && app.child_answer_question.as_ref() == Some(&(parent.clone(), question.clone())) {
-                                    app.child_answer.clear();
-                                    app.child_answer_question = None;
-                                    app.child_answer_completed = Some((parent.clone(), question.clone()));
-                                    crate::composer::invalidate(app);
-                                }
                                 if matches!(identity,Identity::Decision(_)) {app.modal=Modal::Decisions(0);app.decision_draft=None;}
                                 if let Identity::Model(session,model)=&identity {settled_model(app,session,model);}
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
@@ -4499,6 +4881,7 @@ async fn connected(
                                 needs_sync|=app.id.is_some();
                                 app.status(format!("{label} {}",error.description()),true);
                             }
+                            (Mutation::ChildAnswer { .. }, _) => unreachable!(),
                         }
                     }
                 }
@@ -4609,11 +4992,11 @@ async fn connected(
                             Err(error)=>crate::actions::toast(app,crate::actions::Variant::Error,None,error.to_string(),5000),
                         },
                         Action::Clipboard=>{
-                            let epoch=app.epoch.clone();let id=app.id.clone();
+                            let serial=app.clipboard_serial;let epoch=app.epoch.clone();let id=app.id.clone();
                             jobs.spawn(async move {
                                 let result=tokio::task::spawn_blocking(||crate::clipboard::read_with(crate::clipboard::read))
                                     .await.map_err(io::Error::other).and_then(|result|result);
-                                Reply::Clipboard(epoch,id,result)
+                                Reply::Clipboard(serial,epoch,id,result)
                             });
                         }
                         Action::OpenUrl(url)=>if let Err(error)=crate::services::browse(&url) {app.status(format!("Could not open link: {error}"),true)},
@@ -4631,7 +5014,7 @@ async fn connected(
                         Action::Send(prompt) if app.can_write()=>admit(app,&mut jobs,client,prompt)?,
                         Action::RetrySend if app.can_write()=>{
                             if let Some(session)=app.id.clone() && let Some(receipt)=app.retry_receipt() {
-                                launch_submission(app,&mut jobs,client,session,receipt);
+                                launch_submission(app,&mut jobs,client,session,receipt,false);
                             }
                         },
                         Action::Create(prompt) if app.can_write()=>{
@@ -4654,7 +5037,11 @@ async fn connected(
                         Action::Control(identity,call,label)=>{
                             if !app.can_write() {app.status("Waiting for fresh state; nothing was sent",false);continue;}
                             if app.uncertain.contains(&identity) {app.status("Outcome is uncertain; this operation will not be repeated",true);continue;}
-                            let mutation=Mutation::Control(identity,label);app.busy=Some(mutation.clone());
+                            let mutation=if let Identity::ChildAnswer(target)=&identity {
+                                let Some(owner)=app.child_answer_owner.clone().filter(|owner|owner.question.target==*target && app.current_child_answer(owner) && !app.child_answer_blocked()) else {continue;};
+                                Mutation::ChildAnswer { owner, revision: app.child_answer_revision }
+                            } else {Mutation::Control(identity,label)};
+                            app.busy=Some(mutation.clone());
                             write(&mut jobs,client,mutation,call);
                         }
                         Action::Composer(op)=>{
@@ -4805,6 +5192,430 @@ mod oracle;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const IMAGE: &[u8] = include_bytes!("../../core/src/resources/image/small.png");
+
+    fn image_app(prefix: &str) -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "image-epoch".into();
+        app.draft.insert(prefix);
+        let epoch = app.epoch.clone();
+        let id = app.id.clone();
+        assert!(matches!(
+            app.edit(Key::Paste(String::new()), (110, 30)),
+            Action::Clipboard
+        ));
+        app.clipboard_settled(
+            &epoch,
+            &id,
+            Ok(crate::clipboard::Content::Files(vec![
+                crate::clipboard::File {
+                    name: "clipboard.png".into(),
+                    mime: "image/png",
+                    bytes: IMAGE.to_vec(),
+                },
+            ])),
+        );
+        app
+    }
+
+    fn image_frame(app: &App) -> String {
+        let size = (110, 30);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+        terminal
+            .draw(|target| crate::terminal::render_screen(target, &view::frame(app, size), false))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(size.0)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn image_wire(call: Call) -> Value {
+        use ycoding_protocol::{OPERATIONS, domain_json, limits};
+        let descriptor = OPERATIONS
+            .iter()
+            .find(|op| op.diagnostic_name == call.operation)
+            .unwrap();
+        let bytes = domain_json::encode(
+            &descriptor.request_type,
+            &wire::encode(call.request),
+            limits::INLINE_BODY_BYTES as usize,
+        )
+        .unwrap();
+        wire::decode(domain_json::decode(&descriptor.request_type, &bytes).unwrap()).unwrap()["payload"].clone()
+    }
+
+    fn image_admission(app: &App) -> Value {
+        let receipt = app.receipt.as_ref().unwrap();
+        let digest = "a".repeat(64);
+        let acknowledgement = json!({"data":{"id":receipt.id,"sessionID":"ses_test",
+            "type":"user","delivery":"steer","admittedSeq":1,"timeCreated":1,"data":{
+                "text":receipt.text(),"files":[{"name":"clipboard.png","mime":"image/png",
+                    "mention":receipt.prompt.mentions[0],"content":{"type":"managed","digest":digest,
+                    "bytes":IMAGE.len(),"path":format!("attachments/sha256/aa/{digest}")}}]}}});
+        let ty = "ycoding.v5.session_prompt_Result";
+        use ycoding_protocol::{domain_json, limits};
+        let bytes = domain_json::encode(
+            ty,
+            &wire::encode(acknowledgement),
+            limits::INLINE_BODY_BYTES as usize,
+        )
+        .unwrap();
+        wire::decode(domain_json::decode(ty, &bytes).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn image_ambiguous_admission_uses_late_ack_and_reload_retires_the_receipt() {
+        let mut app = image_app("");
+        let submission = Submission {
+            id: "msg_image".into(),
+            prompt: Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap(),
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        let admitted = image_admission(&app);
+        app.busy = None;
+        assert!(app.settle_prompt(false, Err(Settlement::Unknown)));
+        assert!(app.retry_receipt().is_none());
+        let mut unrelated = admitted["data"].clone();
+        unrelated["data"].as_object_mut().unwrap().remove("files");
+        app.transcript.record_pending(unrelated);
+        app.reconcile_receipt(true);
+        assert!(app.retry_receipt().is_none());
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Uncertain);
+        app.transcript.record_pending(admitted["data"].clone());
+        app.reconcile_receipt(true);
+        let wake = app
+            .receipt
+            .as_ref()
+            .unwrap()
+            .wake("ses_test", &app.epoch)
+            .unwrap();
+        let wake = image_wire(wake);
+        assert_eq!(wake["id"], "msg_image");
+        assert_eq!(wake["resume"], true);
+        assert_eq!(
+            wake["files"][0]["uri"],
+            format!("ycoding-attachment://sha256/{}", "a".repeat(64))
+        );
+        app.receipt.as_mut().unwrap().state = SendState::Waking;
+        assert_eq!(image_frame(&app).matches("[Image 1]").count(), 1);
+        assert!(app.settle_prompt(true, Err(Settlement::Unknown)));
+        assert!(app.retry_receipt().is_none());
+        app.draft.insert("unrelated new draft");
+        let snapshot = json!({"sourceEpoch":app.epoch,"session":{"id":"ses_test"},
+            "watermark":{"aggregateID":"ses_test","seq":3},"messages":[{"id":"msg_image",
+                "type":"user","text":"[Image 1] ","files":admitted["data"]["data"]["files"],
+                "time":{"created":1,"consumed":3}}]});
+        app.transcript
+            .latest("ses_test", &app.epoch, snapshot.clone())
+            .unwrap();
+        app.reconcile_receipt(true);
+        assert!(app.receipt.is_none());
+        assert!(app.retry_receipt().is_none());
+        let frame = image_frame(&app);
+        assert_eq!(frame.matches("[Image 1]").count(), 1);
+        assert!(frame.contains("clipboard.png"));
+        assert!(frame.contains("unrelated new draft"));
+        let mut reopened = App::new(app.location.clone(), Selection::Exact("ses_test".into()));
+        reopened
+            .transcript
+            .latest("ses_test", &app.epoch, snapshot)
+            .unwrap();
+        let frame = image_frame(&reopened);
+        assert_eq!(frame.matches("[Image 1]").count(), 1);
+        assert!(frame.contains("clipboard.png"));
+    }
+
+    #[test]
+    fn image_refused_admission_retains_the_exact_serialized_first_send_for_manual_retry() {
+        let mut app = image_app("Review ");
+        let submission = Submission {
+            id: "msg_image".into(),
+            prompt: Prompt::from_draft(&app.draft, Delivery::Queue, &[], &[]).unwrap(),
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        let first = image_wire(submission.admission("ses_test"));
+        app.begin_submission(submission, true);
+        app.busy = None;
+        assert!(!app.settle_prompt(
+            false,
+            Err(Settlement::Rejected("Image is unavailable".into()))
+        ));
+        app.reconcile_receipt(true);
+        assert!(
+            app.receipt
+                .as_ref()
+                .unwrap()
+                .wake("ses_test", &app.epoch)
+                .is_none()
+        );
+        app.draft.insert("new draft");
+        assert!(image_frame(&app).contains("Image is unavailable · Retry send"));
+        let retry = app.retry_receipt().unwrap();
+        assert_eq!(image_wire(retry.admission("ses_test")), first);
+        assert_eq!(retry.prompt.files[0].bytes, IMAGE);
+        app.begin_submission(retry, false);
+        assert_eq!(app.draft.text(), "new draft");
+        assert!(app.retry_receipt().is_none());
+    }
+
+    #[test]
+    fn image_first_send_keeps_the_rendered_marker_and_exact_bytes_on_the_wire() {
+        for prefix in ["", "Review 🖼 "] {
+            let app = image_app(prefix);
+            let text = format!("{prefix}[Image 1] ");
+            let frame = image_frame(&app);
+            assert_eq!(frame.matches(text.trim_end()).count(), 1);
+            assert!(!frame.contains("clipboard.png"));
+            let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+            let submission = Submission {
+                id: "msg_image".into(),
+                prompt,
+                state: SendState::Admitting,
+                epoch: app.epoch.clone(),
+                admitted: None,
+            };
+            let wire = image_wire(submission.admission("ses_test"));
+            assert_eq!(wire["text"], text);
+            assert_eq!(wire["resume"], false);
+            assert_eq!(
+                wire["files"],
+                json!([{
+                    "uri":format!("data:image/png;base64,{}", terminal::base64(IMAGE)),
+                    "name":"clipboard.png",
+                    "mention":{"start":prefix.encode_utf16().count(),"end":prefix.encode_utf16().count()+9,"text":"[Image 1]"}
+                }])
+            );
+        }
+    }
+
+    #[test]
+    fn image_acknowledgement_without_managed_bytes_does_not_wake() {
+        let app = image_app("Review ");
+        let mut receipt = Submission {
+            id: "msg_image".into(),
+            prompt: Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap(),
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        let reply = json!({"data":{"id":"msg_image","sessionID":"ses_test","type":"user","delivery":"steer","data":{"text":"Review [Image 1] "}}});
+        assert!(!receipt.accept("ses_test", reply));
+        assert!(receipt.wake("ses_test", &app.epoch).is_none());
+        assert_eq!(receipt.prompt.files[0].bytes, IMAGE);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn image_upload_failure_renders_the_receipt_and_retries_beside_a_new_draft() {
+        use ycoding_client::Domain;
+        use ycoding_protocol::{domain_json, limits};
+        let mut app = image_app("Review ");
+        let mut prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        let bytes = [IMAGE, &vec![0xA5; 28_000]].concat();
+        let mut files = prompt.files.to_vec();
+        files[0].bytes = bytes.clone();
+        app.draft.clear();
+        app.draft.insert("Review ");
+        app.paste_content(crate::clipboard::Content::Files(files));
+        prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        assert!(prompt.stage_files);
+        let submission = Submission {
+            id: "msg_image".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        let epoch = app.epoch.clone();
+        app.begin_submission(submission, true);
+        assert!(
+            app.upload_settled(
+                "ses_test",
+                &epoch,
+                "msg_image",
+                Err(io::Error::other("Upload limit exceeded"))
+            )
+            .is_none()
+        );
+        let failed = image_frame(&app);
+        assert_eq!(failed.matches("Review [Image 1]").count(), 1);
+        assert!(failed.contains("Upload limit exceeded"));
+        assert!(failed.contains("Retry send"));
+        assert!(
+            app.receipt
+                .as_ref()
+                .unwrap()
+                .wake("ses_test", &epoch)
+                .is_none()
+        );
+        app.draft.insert("new independent draft");
+        let (_, _, commands) = crate::palette::options(&app, 110);
+        assert!(commands.contains(&Command::RetrySend));
+        assert!(matches!(
+            app.run(Command::RetrySend, 110),
+            Action::RetrySend
+        ));
+        let receipt = app.retry_receipt().unwrap();
+        assert_eq!(receipt.id, "msg_image");
+        assert_eq!(receipt.text(), "Review [Image 1] ");
+        assert_eq!(receipt.prompt.files[0].bytes, bytes);
+        assert_eq!(app.draft.text(), "new independent draft");
+        assert!(app.retry_receipt().is_none());
+        let mut offset = 0;
+        let mut pieces = 0;
+        let uploaded = crate::clipboard::upload_with(&receipt.prompt.files, |request| {
+            let ty = "ycoding.v5.session_attachment_upload_Request";
+            let wire =
+                domain_json::encode(ty, &request, limits::INLINE_BODY_BYTES as usize).unwrap();
+            let Domain::Object(request) = domain_json::decode(ty, &wire).unwrap() else {
+                panic!("upload request")
+            };
+            let Domain::Object(payload) = &request[0].1 else {
+                panic!("upload payload")
+            };
+            let field = |name: &str| {
+                &payload
+                    .iter()
+                    .find(|(key, _)| String::from_utf16_lossy(key) == name)
+                    .unwrap()
+                    .1
+            };
+            let Domain::Bytes(part) = field("data") else {
+                panic!("upload bytes")
+            };
+            let Domain::Text(id) = field("uploadID") else {
+                panic!("upload identity")
+            };
+            assert_eq!(field("index"), &Domain::Number(pieces as f64));
+            assert_eq!(field("offset"), &Domain::Number(offset as f64));
+            assert_eq!(part, &bytes[offset..offset + part.len()]);
+            offset += part.len();
+            pieces += 1;
+            let last = offset == bytes.len();
+            assert_eq!(field("last"), &Domain::Bool(last));
+            let response = if last {
+                json!({"uri":format!("ycoding-upload://{}",String::from_utf16_lossy(id))})
+            } else {
+                json!({"received":offset})
+            };
+            let ty = "ycoding.v5.session_attachment_upload_Result";
+            let wire = domain_json::encode(
+                ty,
+                &wire::encode(response),
+                limits::INLINE_BODY_BYTES as usize,
+            )
+            .unwrap();
+            std::future::ready(Ok(domain_json::decode(ty, &wire).unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(offset, bytes.len());
+        assert_eq!(pieces, 2);
+        app.begin_submission(receipt, false);
+        let call = app
+            .upload_settled("ses_test", &epoch, "msg_image", Ok(uploaded))
+            .unwrap();
+        let payload = image_wire(call);
+        assert_eq!(payload["id"], "msg_image");
+        assert_eq!(payload["resume"], false);
+        assert!(
+            payload["files"][0]["uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("ycoding-upload://")
+        );
+        assert_eq!(app.draft.text(), "new independent draft");
+        assert!(
+            app.upload_settled("ses_test", &epoch, "msg_image", Ok(vec![]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn image_ratatui_crossterm_draw_reaches_a_pty() {
+        use std::{fs::File, io::Read, os::fd::FromRawFd};
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let reading = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Err(error) = master.read_to_end(&mut bytes) {
+                assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            }
+            bytes
+        });
+        let app = image_app("Review ");
+        let backend = ratatui_crossterm::CrosstermBackend::new(slave);
+        let mut terminal = ratatui::Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 110, 30)),
+            },
+        )
+        .unwrap();
+        terminal
+            .draw(|frame| {
+                crate::terminal::render_screen(frame, &view::frame(&app, (110, 30)), false)
+            })
+            .unwrap();
+        drop(terminal);
+        let output = reading.join().unwrap();
+        let mut emulator = vt100::Parser::new(30, 110, 0);
+        emulator.process(&output);
+        let screen = emulator.screen().contents();
+        assert_eq!(screen.matches("Review [Image 1]").count(), 1);
+        assert!(!screen.contains("clipboard.png"));
+    }
+
+    #[test]
+    fn image_clipboard_diagnostic_redraw_preserves_the_draft() {
+        let mut app = image_app("Review ");
+        let epoch = app.epoch.clone();
+        let id = app.id.clone();
+        assert!(matches!(
+            app.edit(Key::Paste(String::new()), (110, 30)),
+            Action::Clipboard
+        ));
+        assert!(image_frame(&app).contains("Reading clipboard…"));
+        app.clipboard_settled(&epoch, &id, Err(io::Error::other("Image decoding failed")));
+        let failed = image_frame(&app);
+        assert!(failed.contains("Image decoding failed"));
+        assert!(!failed.contains("Reading clipboard…"));
+        assert_eq!(failed.matches("Review [Image 1]").count(), 1);
+        assert_eq!(app.draft.attachments()[0].bytes, IMAGE);
+    }
 
     #[test]
     fn editor_context_precedes_prompt_only_when_enabled_and_present() {
@@ -6315,8 +7126,13 @@ mod tests {
             admitted: None,
         };
         let epoch = app.epoch.clone();
+        let mut mentions = submission.prompt.mentions.clone();
+        let mut submission = submission;
+        submission.prompt.stage_files = true;
+        submission.prompt.uploaded.clear();
+        app.begin_submission(submission, true);
         let call = app
-            .upload_settled("ses_test", &epoch, submission, Ok(uploaded))
+            .upload_settled("ses_test", &epoch, "msg_test", Ok(uploaded))
             .unwrap();
         assert_eq!(call.operation, "session.prompt");
         assert_eq!(
@@ -6326,8 +7142,8 @@ mod tests {
         let receipt = app.receipt.as_mut().unwrap();
         let mut payload = call.request["payload"].clone();
         payload["files"] = json!([
-            {"name":"synthetic file.pdf","mime":"application/pdf","content":{"digest":"pdfdigest","bytes":13}},
-            {"name":"clipboard.png","mime":"image/png","content":{"digest":"imagedigest","bytes":68}}
+            {"name":"synthetic file.pdf","mime":"application/pdf","mention":mentions.remove(0),"content":{"type":"managed","digest":"pdfdigest","bytes":13}},
+            {"name":"clipboard.png","mime":"image/png","mention":mentions.remove(0),"content":{"type":"managed","digest":"imagedigest","bytes":68}}
         ]);
         assert!(receipt.accept("ses_test", json!({"data":{"id":"msg_test","sessionID":"ses_test","type":"user","delivery":"steer","data":payload}})));
         let wake = receipt.wake("ses_test", &epoch).unwrap();
@@ -6537,23 +7353,29 @@ mod tests {
             bytes: vec![1, 2, 3],
         }]);
         let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
-        let submission = Submission {
+        let mut submission = Submission {
             id: "msg_original".into(),
             prompt,
             state: SendState::Admitting,
             epoch: "old".into(),
             admitted: None,
         };
+        submission.prompt.stage_files = true;
+        submission.prompt.uploaded.clear();
+        app.begin_submission(submission, true);
         assert!(
             app.upload_settled(
                 "ses_test",
                 "old",
-                submission,
+                "msg_original",
                 Err(io::Error::other("refused"))
             )
             .is_none()
         );
-        assert_eq!(app.draft.attachments()[0].bytes, vec![1, 2, 3]);
+        assert_eq!(
+            app.receipt.as_ref().unwrap().prompt.files[0].bytes,
+            vec![1, 2, 3]
+        );
         assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Rejected);
         app.receipt
             .as_mut()
@@ -7237,9 +8059,10 @@ mod tests {
                 delivery: Delivery::Queue,
                 command: Some(("summarize".into(), "now".into())),
                 skill: None,
-                files: Vec::new(),
+                files: Arc::new([]),
                 mentions: Vec::new(),
                 uploaded: Vec::new(),
+                stage_files: false,
                 editor_done: false,
             },
             state: SendState::Admitting,

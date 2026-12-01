@@ -365,6 +365,14 @@ impl Input {
             }
         }
     }
+    pub(crate) fn clear_undo(&self) {
+        unsafe {
+            let manager: *mut AnyObject = msg_send![&*self.editor, undoManager];
+            if !manager.is_null() {
+                let _: () = msg_send![manager, removeAllActionsWithTarget: &*self.editor];
+            }
+        }
+    }
     pub fn set_selection(&self, location: usize, length: usize) -> bool {
         let marked: Bool = unsafe { msg_send![&*self.editor, hasMarkedText] };
         if marked.as_bool() {

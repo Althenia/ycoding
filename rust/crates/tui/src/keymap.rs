@@ -18,6 +18,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("session_compact", "<leader>c"),
     ("session_queued_prompts", "<leader>q"),
     ("session_child_first", "down,<leader>down"),
+    (crate::composer::ANSWER, "r"),
     ("swarm_board", "<leader>w"),
     ("project_members", "<leader>p"),
     ("app_exit", "ctrl+c,ctrl+d,<leader>q"),

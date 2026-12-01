@@ -227,7 +227,7 @@ pub fn context_label(used: u64, limit: u64) -> String {
     )
 }
 
-fn compact(value: u64) -> String {
+pub(crate) fn compact(value: u64) -> String {
     let (scaled, suffix) = match value {
         0..1_000 => return value.to_string(),
         1_000..1_000_000 => (value as f64 / 1_000.0, "K"),

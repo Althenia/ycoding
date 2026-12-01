@@ -237,7 +237,12 @@ pub fn summary(event: &Value) -> Option<Summary> {
     let duration = if elapsed < 1000.0 {
         format!("{} ms", number(elapsed.round()))
     } else {
-        format!("{:.1} s", (elapsed / 100.0).round() / 10.0)
+        let seconds = elapsed / 1000.0;
+        if seconds.fract() == 0.25 {
+            format!("{:.0}.3 s", seconds.trunc())
+        } else {
+            format!("{seconds:.1} s")
+        }
     };
     let tokens = count(&data["injectedTokens"])?;
     Some(Summary {
@@ -482,6 +487,23 @@ mod tests {
         );
         event["cue"] = Value::Null;
         assert!(summary(&event).is_none());
+    }
+
+    #[test]
+    fn elapsed_time_rounding_matches_the_bun_client() {
+        let mut event = recorded("a", "first", 10);
+        for (elapsed, expected) in [
+            (999, "999 ms"),
+            (1150, "1.1 s"),
+            (1250, "1.3 s"),
+            (9950, "9.9 s"),
+        ] {
+            event["data"]["elapsedMs"] = json!(elapsed);
+            assert_eq!(
+                summary(&event).unwrap().meta,
+                format!("{expected} · ~1 token")
+            );
+        }
     }
 
     #[test]

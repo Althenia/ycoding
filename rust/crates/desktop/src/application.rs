@@ -230,6 +230,12 @@ enum Job {
         outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
     },
     Refresh(u64),
+    MoreTeam {
+        revision: u64,
+        master_id: String,
+        cursor: String,
+        outcome: Result<ui::Team, WorkspaceError>,
+    },
     Mutation {
         revision: u64,
         outcome: Result<(), WorkspaceError>,
@@ -526,6 +532,34 @@ async fn run(
                         if workspace.revision() != Some(revision) || !allowed { continue; }
                         cursor = Some((revision,next));
                         pending_reads.rail = true;
+                    }
+                    Intent::MoreTeam { revision, master_id, cursor } => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        let mut state = lock(&snapshot);
+                        let allowed = crate::team::current(&state).is_some_and(|(team, current)| {
+                            current == revision && team.session_id == master_id
+                                && team.next.as_deref() == Some(&cursor) && team.paging != ui::Read::Loading
+                        });
+                        if !allowed { continue; }
+                        if let ui::Read::Ready(team) = &mut Arc::make_mut(&mut state).team {
+                            team.value.paging = ui::Read::Loading;
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = read_team(&workspace, revision, &master_id, Some(&cursor)).await;
+                            Job::MoreTeam { revision, master_id, cursor, outcome }
+                        });
+                    }
+                    Intent::OpenTeamChild { revision, master_id, child_id } => {
+                        let state = lock(&snapshot);
+                        let allowed = crate::team::current(&state).is_some_and(|(team, current)| {
+                            current == revision && team.session_id == master_id
+                                && team.children.iter().any(|child| child.session_id == child_id)
+                        });
+                        drop(state);
+                        if workspace.revision() == Some(revision) && allowed {
+                            open_session(&mut view, &snapshot, &mut pending_reads, child_id);
+                        }
                     }
                     Intent::SelectSession { revision, session_id } => {
                         if workspace.revision() != Some(revision) || workspace::validate_session(&session_id).is_err() { continue; }
@@ -905,6 +939,20 @@ async fn run(
                             pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
                         }
                     }
+                    Some(Ok(Job::MoreTeam { revision, master_id, cursor, outcome })) => {
+                        publish(&workspace, &snapshot, revision, |state| {
+                            if !crate::team::current(state).is_some_and(|(team, current)| {
+                                current == revision && team.session_id == master_id
+                                    && team.next.as_deref() == Some(&cursor) && team.paging == ui::Read::Loading
+                            }) { return; }
+                            if let ui::Read::Ready(team) = &mut state.team {
+                                match outcome {
+                                    Ok(page) => crate::team::append(&mut team.value, page),
+                                    Err(error) => team.value.paging = ui::Read::Failed(error.to_string()),
+                                }
+                            }
+                        });
+                    }
                     Some(Ok(Job::Mutation { revision,outcome })) => {
                         if let Err(error) = outcome { update(&snapshot, |state| state.notice = Some(error.to_string())); }
                         if workspace.revision() == Some(revision) { pending_reads.union(Reads { rail:true,chat:true,..Reads::default() }); }
@@ -922,7 +970,10 @@ async fn run(
                         match outcome {
                             Ok(admission) if workspace.revision() == Some(admission.revision) => {
                                 set_send(&snapshot,&draft,ui::SendOutcome::Confirmed);
-                                if view.selected.is_none() && matches!(draft.target,ui::DraftTarget::New { .. }) { view.selected = Some(admission.value); }
+                                if view.selected.is_none() && matches!(draft.target,ui::DraftTarget::New { .. }) {
+                                    view.selected = Some(admission.value);
+                                    update(&snapshot, |state| state.chat.selected_session = view.selected.clone());
+                                }
                                 view.pending_draft = None;
                                 pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
                             }
@@ -1219,7 +1270,10 @@ fn connection_ready(
             version,
             pid,
         };
-        state.chat = ui::Chat::default();
+        state.chat = ui::Chat {
+            selected_session: view.selected.clone(),
+            ..Default::default()
+        };
         state.attachment = None;
     });
 }
@@ -1255,6 +1309,7 @@ fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, sessi
     view.selected = Some(session_id);
     update(snapshot, |state| {
         clear_chat(state);
+        state.chat.selected_session = view.selected.clone();
         state.attachment = None;
         clear_session_action(state);
         state.page = ui::Page::Chat;
@@ -1786,6 +1841,29 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
         {
             return;
         }
+        if request.page == ui::Page::Team {
+            let Some(master) = request.selected.as_deref() else {
+                return;
+            };
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if state.page == ui::Page::Team && crate::team::current(state).is_none() {
+                    state.team = ui::Read::Loading;
+                }
+            });
+            let result = read_team(&workspace, request.revision, master, None).await;
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if state.page == ui::Page::Team {
+                    state.team = match result {
+                        Ok(team) => ui::Read::Ready(ui::AtRevision {
+                            revision: request.revision,
+                            value: team,
+                        }),
+                        Err(error) => ui::Read::Failed(error.to_string()),
+                    };
+                }
+            });
+            return;
+        }
         update(&snapshot, |state| state.workspace = ui::Read::Loading);
         let result = workspace_rows(&workspace, request.page, request.selected.as_deref()).await;
         publish(&workspace, &snapshot, request.revision, |state| {
@@ -1794,24 +1872,12 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
             }
             match &result {
                 Ok(read) => {
-                    let at = |value| {
-                        ui::Read::Ready(ui::AtRevision {
-                            revision: read.revision,
-                            value,
-                        })
-                    };
-                    if let Some(team) = &read.value.team {
-                        state.team = at(team.clone());
-                    }
                     if let Some(groups) = &read.value.projects {
                         state.projects = ui::Read::Ready(ui::AtRevision {
                             revision: read.revision,
                             value: groups.clone(),
                         });
                     }
-                }
-                Err(error) if request.page == ui::Page::Team => {
-                    state.team = ui::Read::Failed(error.to_string())
                 }
                 Err(error) if request.page == ui::Page::Projects => {
                     state.projects = ui::Read::Failed(error.to_string())
@@ -1890,7 +1956,6 @@ fn row(title: String, details: Value, session_id: Option<String>) -> ui::Display
 #[derive(Clone)]
 struct PageRead {
     rows: Vec<ui::DisplayRow>,
-    team: Option<ui::Team>,
     projects: Option<Vec<ui::ProjectGroup>>,
 }
 
@@ -1925,42 +1990,7 @@ async fn workspace_rows(
                 revision: result.revision,
                 value: PageRead {
                     rows,
-                    team: None,
                     projects: Some(projects),
-                },
-            })
-        }
-        ui::Page::Team => {
-            let id = selected.ok_or(WorkspaceError::Read(
-                "Select a Session to see its direct subagents and shells.",
-            ))?;
-            let result = workspace.activity(id).await?;
-            let team = ui_team(result.value);
-            let mut rows = vec![row(
-                "Activity".into(),
-                json!({"total":team.total,"active":team.active,"unattributedShells":team.unattributed_shells,"moreChildren":team.more}),
-                None,
-            )];
-            rows.extend(team.children.iter().map(|child| {
-                row(
-                    child.title.clone(),
-                    json!({"status":child.status,"agent":child.agent,"model":crate::team::model(child),"effort":crate::team::effort(child),"progress":child.progress}),
-                    Some(child.session_id.clone()),
-                )
-            }));
-            rows.extend(team.shells.iter().map(|shell| {
-                row(
-                    shell.id.clone(),
-                    json!({"status":shell.status,"directory":shell.directory,"pid":shell.pid}),
-                    Some(shell.owner_session_id.clone()),
-                )
-            }));
-            Ok(workspace::AtRevision {
-                revision: result.revision,
-                value: PageRead {
-                    rows,
-                    team: Some(team),
-                    projects: None,
                 },
             })
         }
@@ -1970,20 +2000,25 @@ async fn workspace_rows(
                 revision: result.revision,
                 value: PageRead {
                     rows: result.value,
-                    team: None,
                     projects: None,
                 },
             }),
     }
 }
 
-fn ui_team(activity: workspace::SessionData<workspace::Activity>) -> ui::Team {
-    let data = activity.data;
-    ui::Team {
-        session_id: activity.session_id,
+async fn read_team(
+    workspace: &Workspace,
+    revision: u64,
+    master: &str,
+    cursor: Option<&str>,
+) -> Result<ui::Team, WorkspaceError> {
+    let lease = workspace.lease(Some(revision), false)?;
+    let data = workspace.activity_at(&lease, master, cursor).await?;
+    let mut team = ui::Team {
+        session_id: master.into(),
         total: data.total,
         active: data.active_total,
-        more: data.subagent_next.is_some(),
+        next: data.subagent_next,
         unattributed_shells: data.unattributed_shell_count,
         children: data
             .children
@@ -2001,6 +2036,7 @@ fn ui_team(activity: workspace::SessionData<workspace::Activity>) -> ui::Team {
                 updated: child.updated,
                 progress: child.progress,
                 question: child.question,
+                tokens: None,
                 background: child.background,
             })
             .collect(),
@@ -2015,7 +2051,32 @@ fn ui_team(activity: workspace::SessionData<workspace::Activity>) -> ui::Team {
                 pid: shell.pid,
             })
             .collect(),
+        ..Default::default()
+    };
+    if !team.children.is_empty() {
+        let ids = team
+            .children
+            .iter()
+            .map(|child| child.session_id.as_str())
+            .collect::<Vec<_>>();
+        let result = workspace
+            .read(
+                &lease,
+                "session.taskCosts",
+                session_scope(master),
+                json!({"params":{"sessionID":master},"query":{"sessionIDs":ids}}),
+            )
+            .await;
+        match result.and_then(|result| crate::team::costs(field(&result, "data")?, &ids)) {
+            Ok(costs) => {
+                for child in &mut team.children {
+                    child.tokens = costs.get(child.session_id.as_str()).copied();
+                }
+            }
+            Err(error) => team.costs_error = Some(error.to_string()),
+        }
     }
+    Ok(team)
 }
 
 async fn plain_rows(

@@ -599,6 +599,7 @@ impl Frame<'_> {
 pub(crate) struct Receipt {
     pub label: String,
     pub color: Color,
+    pub retry: bool,
 }
 
 pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
@@ -612,7 +613,7 @@ pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
         use crate::session::SendState;
         let label = match receipt.state {
             SendState::Sent => "✓",
-            _ => receipt.label(),
+            _ => app.send_error.as_deref().unwrap_or_else(|| receipt.label()),
         };
         let color = if matches!(receipt.state, SendState::Uncertain | SendState::Rejected) {
             ERROR
@@ -622,23 +623,27 @@ pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
         return Receipt {
             label: label.into(),
             color,
+            retry: app.can_retry_send(),
         };
     }
     if message["time"]["consumed"].is_number() {
         return Receipt {
             label: "✓✓".into(),
             color: INFO,
+            retry: false,
         };
     }
     if message["delivery"] == "queue" {
         return Receipt {
             label: "✓ Queued".into(),
             color: SUBDUED,
+            retry: false,
         };
     }
     Receipt {
         label: "✓".into(),
         color: SUBDUED,
+        retry: false,
     }
 }
 
@@ -770,13 +775,18 @@ pub(crate) fn user(
     bottom.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
     frame.lines.push(bottom.line());
     let mut status = frame.canvas();
-    let label = terminal::cell_width(&receipt.label);
+    let action = if receipt.retry { " · Retry send" } else { "" };
+    let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
+    let label = terminal::trim_cells(&terminal::safe(&receipt.label), action_start);
     status.put(
-        (right + 1).saturating_sub(label),
-        &receipt.label,
+        action_start.saturating_sub(terminal::cell_width(&label)),
+        &label,
         receipt.color,
         false,
     );
+    if receipt.retry {
+        status.put(action_start, action, INFO, false);
+    }
     frame.lines.push(status.line());
     if root {
         frame.blank();

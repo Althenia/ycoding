@@ -24,9 +24,8 @@ pub trait PageLabel {
     fn label(self) -> &'static str;
 }
 
-pub const PAGES: [Page; 7] = [
+pub const ACTIVITY_DESTINATIONS: [Page; 6] = [
     Page::Chat,
-    Page::Sessions,
     Page::Team,
     Page::Projects,
     Page::Workspaces,

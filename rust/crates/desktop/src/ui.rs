@@ -148,7 +148,9 @@ pub struct Team {
     pub session_id: String,
     pub total: u64,
     pub active: u64,
-    pub more: bool,
+    pub next: Option<String>,
+    pub paging: Read<()>,
+    pub costs_error: Option<String>,
     pub unattributed_shells: usize,
     pub children: Vec<TeamChild>,
     pub shells: Vec<TeamShell>,
@@ -168,6 +170,7 @@ pub struct TeamChild {
     pub updated: Option<u64>,
     pub progress: Option<String>,
     pub question: Option<String>,
+    pub tokens: Option<u64>,
     pub background: bool,
 }
 
@@ -352,6 +355,7 @@ pub struct SessionRow {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
+    pub selected_session: Option<String>,
     pub session: Option<SessionRow>,
     pub tool_session: Option<crate::session_tools::Session>,
     pub revert: Read<AtRevision<Option<String>>>,
@@ -717,6 +721,16 @@ pub enum Intent {
     MoreSessions {
         revision: u64,
         cursor: String,
+    },
+    MoreTeam {
+        revision: u64,
+        master_id: String,
+        cursor: String,
+    },
+    OpenTeamChild {
+        revision: u64,
+        master_id: String,
+        child_id: String,
     },
     SelectSession {
         revision: u64,

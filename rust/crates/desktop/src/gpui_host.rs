@@ -182,6 +182,8 @@ struct Desktop {
     keyboard: Rc<RefCell<KeyboardState>>,
     completion_keys: Rc<RefCell<CompletionKeys>>,
     draft: DraftEditor,
+    drafts: DraftSlots,
+    reset_composer_undo: bool,
     caret: usize,
     selection: usize,
     composing: bool,
@@ -233,6 +235,42 @@ struct CompletionKeys {
     open: bool,
     has_items: bool,
     dismissible: bool,
+}
+
+#[derive(Default)]
+struct DraftSlots {
+    owner: Option<String>,
+    parked: HashMap<Option<String>, DraftEditor>,
+}
+
+impl DraftSlots {
+    fn sync(&mut self, draft: &mut DraftEditor, state: &State) -> bool {
+        draft.sync(state);
+        self.parked.retain(|_, draft| {
+            draft.sync(state);
+            !draft.text().is_empty()
+                || draft.locked()
+                || draft.directory.is_some()
+                || draft.model.is_some()
+                || draft.autonomy.is_some()
+        });
+        let owner = &state.chat.selected_session;
+        if state.connection.revision().is_none() || self.owner == *owner {
+            return false;
+        }
+        let next = self.parked.remove(owner).unwrap_or_default();
+        let prior = std::mem::replace(draft, next);
+        if !prior.text().is_empty()
+            || prior.locked()
+            || prior.directory.is_some()
+            || prior.model.is_some()
+            || prior.autonomy.is_some()
+        {
+            self.parked.insert(self.owner.clone(), prior);
+        }
+        self.owner.clone_from(owner);
+        true
+    }
 }
 
 impl Desktop {
@@ -361,6 +399,10 @@ impl Desktop {
         let settings_path = layout_path.with_file_name("settings.json");
         let appearance = settings::load_presentation(&settings_path);
         let companion = companion::Panel::new(&appearance, window, cx);
+        let drafts = DraftSlots {
+            owner: state.chat.selected_session.clone(),
+            ..Default::default()
+        };
         let mut root = Self {
             _window_services: window_services,
             _events: events,
@@ -375,6 +417,8 @@ impl Desktop {
             completion_keys,
             inputs: HashMap::new(),
             draft: DraftEditor::default(),
+            drafts,
+            reset_composer_undo: false,
             caret: 0,
             selection: 0,
             composing: false,
@@ -436,13 +480,32 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, intent: Intent) {
+        if let Intent::OpenTeamChild {
+            revision,
+            master_id,
+            child_id,
+        } = &intent
+            && !crate::team::current(&self.state).is_some_and(|(team, current)| {
+                current == *revision
+                    && team.session_id == *master_id
+                    && team
+                        .children
+                        .iter()
+                        .any(|child| child.session_id == *child_id)
+            })
+        {
+            return;
+        }
         if !matches!(
             intent,
             Intent::ReadSystem { .. } | Intent::ManageSystem { .. }
         ) {
             self.system = None;
         }
-        if matches!(intent, Intent::SelectSession { .. } | Intent::NewChat) {
+        if matches!(
+            intent,
+            Intent::SelectSession { .. } | Intent::OpenTeamChild { .. } | Intent::NewChat
+        ) {
             self.pane = Pane::Transcript;
             self.close_request();
             self.find = false;
@@ -459,6 +522,9 @@ impl Desktop {
                 revision,
                 session_id,
             } => Some((*revision, session_id.clone())),
+            Intent::OpenTeamChild {
+                revision, child_id, ..
+            } => Some((*revision, child_id.clone())),
             _ => None,
         };
         let navigating = opening.is_some() || intent == Intent::NewChat;
@@ -540,10 +606,15 @@ impl Desktop {
         self.sync_interaction(window, cx);
         self.read_composer();
         let prior_draft = self.draft.text().to_owned();
-        self.draft.sync(&self.state);
-        if self.draft.text() != prior_draft {
+        let changed_owner = self.drafts.sync(&mut self.draft, &self.state);
+        if changed_owner || self.draft.text() != prior_draft {
             self.draft_sync = true;
-            self.caret = 0;
+            self.reset_composer_undo |= changed_owner;
+            self.caret = if changed_owner {
+                self.draft.text().encode_utf16().count()
+            } else {
+                0
+            };
             self.selection = 0;
         }
         if self.opening_session.as_ref().is_some_and(|(revision, id)| {
@@ -611,13 +682,18 @@ impl Desktop {
     }
 
     fn update_inputs(&mut self) {
-        let editable = !self.draft.locked();
+        let editable = !self.draft.locked()
+            && self.state.chat.selected_session.as_ref()
+                == self.state.chat.session.as_ref().map(|row| &row.id);
         let composing = self.composer.is_composing();
         self.composing = composing;
         if self.draft_sync && self.composer.set_text(self.draft.text()) {
             self.caret = self.caret.min(self.draft.text().encode_utf16().count());
             self.selection = 0;
             self.composer.set_selection(self.caret, 0);
+            if std::mem::take(&mut self.reset_composer_undo) {
+                self.composer.clear_undo();
+            }
             self.draft_sync = false;
         }
         self.composer.set_editable(editable);
@@ -640,7 +716,7 @@ impl Desktop {
         {
             endpoint.set_text(&self.connection.endpoint);
         }
-        if self.state.page == Page::Chat
+        if composer_on_page(&self.state)
             && let Some(revision) = self.state.connection.revision()
         {
             let source = self.model_source();
@@ -734,7 +810,7 @@ impl Desktop {
     }
 
     fn completion_items(&self) -> (Option<slash::Trigger>, Vec<slash::Suggestion>) {
-        if self.state.page != Page::Chat
+        if !composer_on_page(&self.state)
             || self.draft.locked()
             || self.selection != 0
             || self.composer.is_composing()
@@ -1003,7 +1079,10 @@ impl Desktop {
                 let new_chat = intent == Intent::NewChat;
                 if matches!(
                     intent,
-                    Intent::NewChat | Intent::SelectSession { .. } | Intent::Show(Page::Team)
+                    Intent::NewChat
+                        | Intent::SelectSession { .. }
+                        | Intent::OpenTeamChild { .. }
+                        | Intent::Show(Page::Team)
                 ) || matches!(intent, Intent::Show(page) if page != Page::Chat)
                 {
                     self.hide_companion_preview();
@@ -1081,6 +1160,7 @@ impl Desktop {
                 self.draft.autonomy = mode
             }
             Action::Directory(_) | Action::Autonomy(_) => (),
+            Action::Compose if !composer_on_page(&self.state) => (),
             Action::Compose if self.has_tool_command() => self.send(window, cx),
             Action::Compose => match self.draft.action(&self.state) {
                 ComposerAction::Stop => {
@@ -1401,8 +1481,10 @@ impl Desktop {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Root>) {
         if self.dialog
             || self.opening_session.is_some()
-            || self.state.page != Page::Chat
+            || !composer_on_page(&self.state)
             || self.composer.is_composing()
+            || self.state.chat.selected_session.as_ref()
+                != self.state.chat.session.as_ref().map(|row| &row.id)
         {
             return;
         }
@@ -2135,7 +2217,25 @@ impl Desktop {
                     .into_any_element(),
                 Page::Sessions => scroll_panel("sessions-overview", self.sessions_panel(&state))
                     .into_any_element(),
-                _ => gpui_view::workspace_rows(&state, submit.clone()).into_any_element(),
+                _ => {
+                    let workspace_width = (window.viewport_size().width
+                        - px(gpui_view::ACTIVITY_RAIL_WIDTH + 32.)
+                        - px(if self.layout.list_collapsed {
+                            0.
+                        } else {
+                            f32::from(width)
+                        }))
+                    .min(px(992.));
+                    let composer =
+                        (state.page == Page::Team && composer_on_page(&state)).then(|| {
+                            column()
+                                .flex_none()
+                                .child(gpui_view::pending_inputs(&state, submit.clone()))
+                                .child(self.composer(edge))
+                                .into_any_element()
+                        });
+                    gpui_view::workspace_rows(&state, submit.clone(), workspace_width, composer)
+                }
             }
         };
         let content = column()
@@ -2333,108 +2433,7 @@ impl Desktop {
         let open = Rc::new(move |key| {
             let _ = tx.send(Action::OpenRequest(key));
         });
-        let mut composer = column()
-            .flex_none()
-            .border_t_1()
-            .border_color(rgb(edge))
-            .pt_2();
-        if state.chat.session.is_none() && revision.is_some() && !self.draft.locked() {
-            let selected = self
-                .draft
-                .directory
-                .as_deref()
-                .map_or("Server default workspace".into(), view::safe_text);
-            let mut options = div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(format!("Workspace: {selected}"));
-            for (mode, label) in [
-                (None, "Backend autonomy"),
-                (Some(ui::Autonomy::Manual), "Manual"),
-                (Some(ui::Autonomy::Auto), "Auto"),
-                (Some(ui::Autonomy::Yolo), "YOLO"),
-            ] {
-                options = options.child(self.button(
-                    format!("autonomy-{label}"),
-                    label,
-                    Some(self.draft.autonomy == mode),
-                    Action::Autonomy(mode),
-                ));
-            }
-            composer = composer.child(options);
-        }
-        let (trigger, suggestions) = self.completion_items();
-        if self.completion.is_open(trigger.as_ref()) && !self.composer.is_composing() {
-            let mut menu = div()
-                .id("composer-completion")
-                .role(Role::Group)
-                .aria_label("Composer suggestions")
-                .max_h(px(110.))
-                .overflow_y_scroll();
-            if suggestions.is_empty() {
-                menu = menu.child("No matching suggestions.");
-            }
-            for (index, suggestion) in suggestions.iter().enumerate() {
-                menu = menu.child(self.button(
-                    format!("suggestion-{index}"),
-                    view::safe_text(&suggestion.label),
-                    Some(index == self.completion.active),
-                    Action::Suggest(index),
-                ));
-            }
-            composer = composer.child(menu);
-        }
-        composer = composer.child(
-            div()
-                .h(px(96.))
-                .flex_none()
-                .border_1()
-                .border_color(rgb(edge))
-                .child(self.composer.view()),
-        );
-        let directory_invalid = self.draft.directory.as_ref().is_some_and(|path| {
-            state.chat.session.is_none()
-                && !view::visible(&state.chat.directories, revision)
-                    .is_some_and(|dirs| dirs.iter().any(|dir| &dir.path == path))
-        });
-        let (label, enabled) = if self.has_tool_command() {
-            ("Open Session tool", self.opening_session.is_none())
-        } else {
-            match self.draft.action(&state) {
-                ComposerAction::Send => (
-                    "Send",
-                    revision.is_some()
-                        && !self.draft.text().trim().is_empty()
-                        && self.opening_session.is_none()
-                        && !directory_invalid,
-                ),
-                ComposerAction::Stop => ("Stop", true),
-                ComposerAction::Retry => ("Retry send", true),
-                ComposerAction::Sending => ("Sending…", false),
-                ComposerAction::Held => ("Draft kept", false),
-            }
-        };
-        composer = composer.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_1()
-                .child(self.button(
-                    "focus-composer",
-                    "Message draft",
-                    None,
-                    Action::FocusComposer,
-                ))
-                .child(self.button("stash-draft", "Stash draft", None, Action::Stash))
-                .child(if enabled {
-                    self.button("compose", label, None, Action::Compose)
-                        .into_any_element()
-                } else {
-                    disabled(label).into_any_element()
-                }),
-        );
+        let composer = self.composer(edge);
         if self.request.is_some() && self.pane == Pane::Requests {
             return body
                 .child(scroll_panel(
@@ -2487,6 +2486,120 @@ impl Desktop {
             .child(composer)
             .into_any_element()
     }
+
+    fn composer(&self, edge: u32) -> Div {
+        let state = &self.state;
+        let revision = state.connection.revision();
+        let mut composer = column()
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(edge))
+            .pt_2();
+        if state.chat.session.is_none() && revision.is_some() && !self.draft.locked() {
+            let selected = self
+                .draft
+                .directory
+                .as_deref()
+                .map_or("Server default workspace".into(), view::safe_text);
+            let mut options = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(format!("Workspace: {selected}"));
+            for (mode, label) in [
+                (None, "Backend autonomy"),
+                (Some(ui::Autonomy::Manual), "Manual"),
+                (Some(ui::Autonomy::Auto), "Auto"),
+                (Some(ui::Autonomy::Yolo), "YOLO"),
+            ] {
+                options = options.child(self.button(
+                    format!("autonomy-{label}"),
+                    label,
+                    Some(self.draft.autonomy == mode),
+                    Action::Autonomy(mode),
+                ));
+            }
+            composer = composer.child(options);
+        }
+        let (trigger, suggestions) = self.completion_items();
+        if self.completion.is_open(trigger.as_ref()) && !self.composer.is_composing() {
+            let mut menu = div()
+                .id("composer-completion")
+                .role(Role::Group)
+                .aria_label("Composer suggestions")
+                .max_h(px(110.))
+                .overflow_y_scroll();
+            if suggestions.is_empty() {
+                menu = menu.child("No matching suggestions.");
+            }
+            for (index, suggestion) in suggestions.iter().enumerate() {
+                menu = menu.child(self.button(
+                    format!("suggestion-{index}"),
+                    view::safe_text(&suggestion.label),
+                    Some(index == self.completion.active),
+                    Action::Suggest(index),
+                ));
+            }
+            composer = composer.child(menu);
+        }
+        composer = composer.child(composer_frame(self.composer.view(), edge));
+        let directory_invalid = self.draft.directory.as_ref().is_some_and(|path| {
+            state.chat.session.is_none()
+                && !view::visible(&state.chat.directories, revision)
+                    .is_some_and(|dirs| dirs.iter().any(|dir| &dir.path == path))
+        });
+        let (label, enabled) = if self.has_tool_command() {
+            ("Open Session tool", self.opening_session.is_none())
+        } else {
+            match self.draft.action(state) {
+                ComposerAction::Send => (
+                    "Send",
+                    revision.is_some()
+                        && !self.draft.text().trim().is_empty()
+                        && self.opening_session.is_none()
+                        && !directory_invalid,
+                ),
+                ComposerAction::Stop => ("Stop", true),
+                ComposerAction::Retry => ("Retry send", true),
+                ComposerAction::Sending => ("Sending…", false),
+                ComposerAction::Held => ("Draft kept", false),
+            }
+        };
+        composer.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(self.button(
+                    "focus-composer",
+                    "Message draft",
+                    None,
+                    Action::FocusComposer,
+                ))
+                .child(self.button("stash-draft", "Stash draft", None, Action::Stash))
+                .child(if enabled {
+                    self.button("compose", label, None, Action::Compose)
+                        .into_any_element()
+                } else {
+                    disabled(label).into_any_element()
+                }),
+        )
+    }
+}
+
+fn composer_on_page(state: &State) -> bool {
+    state.page == Page::Chat || state.page == Page::Team && state.chat.session.is_some()
+}
+
+fn composer_frame(input: impl IntoElement, edge: u32) -> impl IntoElement {
+    div()
+        .debug_selector(|| "composer input".into())
+        .h(px(44.))
+        .flex_none()
+        .border_1()
+        .border_color(rgb(edge))
+        .child(input)
 }
 
 fn disabled(label: &str) -> impl IntoElement {
@@ -2503,6 +2616,58 @@ fn disabled(label: &str) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_conversation_keeps_its_draft_separate_from_the_master() {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        let mut drafts = DraftSlots::default();
+        let mut draft = DraftEditor::default();
+        state.chat.selected_session = Some("ses_master".into());
+        assert!(drafts.sync(&mut draft, &state));
+        draft.edit("Unsent master draft".into());
+        state.page = Page::Team;
+        assert!(!drafts.sync(&mut draft, &state));
+        assert_eq!(draft.text(), "Unsent master draft");
+
+        state.page = Page::Chat;
+        state.chat.selected_session = Some("ses_child".into());
+        assert!(drafts.sync(&mut draft, &state));
+        assert!(draft.text().is_empty());
+        draft.edit("Unsent child draft".into());
+
+        state.chat.selected_session = Some("ses_master".into());
+        assert!(drafts.sync(&mut draft, &state));
+        assert_eq!(draft.text(), "Unsent master draft");
+        state.chat.selected_session = Some("ses_child".into());
+        assert!(drafts.sync(&mut draft, &state));
+        assert_eq!(draft.text(), "Unsent child draft");
+    }
+
+    #[gpui::test]
+    fn composer_field_stays_at_44_points_across_desktop_widths(cx: &mut gpui::TestAppContext) {
+        struct Conversation;
+
+        impl Render for Conversation {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                column()
+                    .size_full()
+                    .child(composer_frame(div().child("A scheduled update"), 0x818e7b))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Conversation);
+        for viewport in [size(px(1000.), px(600.)), size(px(1440.), px(900.))] {
+            cx.simulate_resize(viewport);
+            let field = cx.debug_bounds("composer input").unwrap();
+            assert_eq!(field.size.height, px(44.));
+            assert_eq!(field.size.width, viewport.width);
+        }
+    }
 
     #[gpui::test]
     fn session_list_resizes_from_its_shared_edge_and_keyboard(cx: &mut gpui::TestAppContext) {

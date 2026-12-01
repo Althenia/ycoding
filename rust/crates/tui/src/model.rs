@@ -317,6 +317,73 @@ pub(crate) fn options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{session::{App, Modal}, terminal::{Editor, Key}};
+
+    fn routed_picker() -> App {
+        let mut app = App::new(
+            ycoding_client::Location { directory: "/synthetic".into(), workspace_id: None },
+            crate::launch::Selection::Exact("ses_model".into()),
+        );
+        app.models = vec![
+            json!({"providerID":"acme","id":"canonical","name":"Canonical","enabled":true,"limit":{"context":123456,"output":8192},"profiles":[{"name":"team-east","active":true},{"name":"team-west","active":false}]}),
+            json!({"providerID":"other","id":"fallback","name":"Fallback","enabled":true,"limit":{"output":4096}}),
+        ];
+        app.providers = vec![json!({"id":"acme","name":"Acme"}), json!({"id":"other","name":"Other"})];
+        app.actions.models = Some(crate::cycle::decode(&json!({"recent":[
+            {"providerID":"acme","modelID":"canonical","profile":"team-west"},
+            {"providerID":"acme","modelID":"canonical","profile":"team-east"},
+        ]}), None));
+        app.modal = Modal::Models { selected: 0, filter: Editor::default(), stage: Stage::List };
+        app
+    }
+
+    fn rendered_picker(app: &App, size: (usize, usize)) -> Vec<String> {
+        let frame = crate::view::frame(app, size);
+        let (width, height) = (size.0 as u16, size.1 as u16);
+        let mut display = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        display.draw(|target| crate::terminal::render_screen(target, &frame, false)).unwrap();
+        let buffer = display.backend().buffer();
+        (0..height).map(|row| (0..width).map(|col| buffer.cell((col, row)).unwrap().symbol()).collect()).collect()
+    }
+
+    #[test]
+    fn recent_model_rows_preserve_account_identity_and_also_appear_in_all_models() {
+        let size = (120, 48);
+        let mut app = routed_picker();
+        let rows = rendered_picker(&app, size);
+        let recent = rows.iter().position(|row| row.trim() == "Recent").unwrap();
+        let all = rows.iter().position(|row| row.trim() == "All Models").unwrap();
+        let west = rows.iter().position(|row| row.contains("Canonical") && row.contains("team-west")).unwrap();
+        let east = rows.iter().position(|row| row.contains("Canonical") && row.contains("team-east")).unwrap();
+        assert!(recent < west && west < east && east < all, "{rows:?}");
+        assert!(rows[west].contains("Acme") && rows[east].contains("Acme"));
+        assert!(rows[all + 1..].iter().any(|row| row.contains("Canonical")));
+        app.press(Key::Paste("team-east".into()), size);
+        app.press(Key::Enter, size);
+        let selected = app.preferred_models.get(&app.id).unwrap();
+        assert_eq!(selected, &json!({"providerID":"acme","id":"canonical","profile":"team-east"}));
+
+        let mut app = routed_picker();
+        app.press(Key::Down, size);
+        app.press(Key::Enter, size);
+        assert_eq!(app.preferred_models[&app.id]["profile"], "team-east");
+    }
+
+    #[test]
+    fn model_details_show_account_capacity_at_wide_and_narrow_widths() {
+        let mut app = routed_picker();
+        let wide = rendered_picker(&app, (120, 42));
+        let detail = wide.iter().find(|row| row.contains("Context window:")).unwrap();
+        assert!(detail.find("Context window:").unwrap() > 55 && detail.contains("Unavailable"), "{detail}");
+        let narrow = (36, 12);
+        let text = rendered_picker(&app, narrow).join("\n");
+        assert!(text.contains("Context window:") && text.contains("Unavailable") && text.contains("Account profile: team-west"), "{text}");
+        app.press(Key::Down, narrow);
+        let text = rendered_picker(&app, narrow).join("\n");
+        assert!(text.contains("123,456") && text.contains("Account profile: team-east"), "{text}");
+        app.press(Key::Ctrl('f'), narrow);
+        assert_eq!(app.actions.models.as_ref().unwrap().favorite[0]["modelID"], "canonical");
+    }
 
     #[test]
     fn model_picker_keeps_the_session_visible_around_a_scrolled_dialog() {

@@ -23,6 +23,8 @@ pub(crate) enum Command {
     Approval,
     Reviews,
     Pending,
+    RetrySend,
+    DiscardSend,
     Changes,
     RetryChanges,
     Shells,
@@ -122,6 +124,8 @@ enum Scope {
     Stashed,
     Older,
     HistoryError,
+    SendRetry,
+    SendRecovery,
     Project,
     ProjectComposer,
     Home,
@@ -162,6 +166,22 @@ const fn described(mut entry: Entry, description: &'static str) -> Entry {
 }
 
 const ENTRIES: &[Entry] = &[
+    entry(
+        Command::RetrySend,
+        "Retry send",
+        "Session",
+        &[],
+        "",
+        Scope::SendRetry,
+    ),
+    entry(
+        Command::DiscardSend,
+        "Discard previous submission recovery",
+        "Session",
+        &[],
+        "",
+        Scope::SendRecovery,
+    ),
     entry(
         Command::Sessions,
         "Switch session",
@@ -1004,11 +1024,15 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let stashed = crate::navigate::stashed(app);
     let older = session && app.transcript.before.is_some();
     let failed = session && crate::browse::failed(app);
+    let retry = session && app.can_retry_send();
+    let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
         Scope::Always => true,
         Scope::Older => older,
         Scope::HistoryError => failed,
+        Scope::SendRetry => retry,
+        Scope::SendRecovery => recover,
         Scope::Project => project,
         Scope::ProjectComposer => project && !side,
         Scope::Session | Scope::SessionPalette => session,
@@ -1041,6 +1065,8 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
         | Scope::Stashed
         | Scope::Older
         | Scope::HistoryError
+        | Scope::SendRetry
+        | Scope::SendRecovery
         | Scope::ProjectComposer => false,
     })
 }

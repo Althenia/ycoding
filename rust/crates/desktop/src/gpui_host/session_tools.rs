@@ -180,6 +180,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.state.page == Page::Team {
+            self.notice = Some("Open Chat to use Session tools.".into());
+            return;
+        }
         if self.tools.is_some()
             || self.state.page != Page::Chat
             || self.opening_session.is_some()

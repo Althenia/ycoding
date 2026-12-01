@@ -394,10 +394,13 @@ fn option_row(width: usize, content: usize, option: &SelectOption, active: bool)
     } else {
         title_fg
     };
-    let title = truncate(&option.title, 61);
-    let footer_width = terminal::cell_width(&option.footer);
     let right = content.saturating_sub(INSET_RIGHT);
-    let footer_at = right.saturating_sub(footer_width);
+    let footer = terminal::trim_cells(&terminal::safe(&option.footer), right.saturating_sub(8));
+    let footer_at = right.saturating_sub(terminal::cell_width(&footer));
+    let title = terminal::trim_cells(
+        &truncate(&terminal::safe(&option.title), 61),
+        footer_at.saturating_sub(6 + usize::from(!footer.is_empty())),
+    );
     let mut cells = vec![(6, title.clone(), style(title_fg, bg, active))];
     if option.current {
         cells.insert(0, (3, "●".into(), style(title_fg, bg, false)));
@@ -405,12 +408,12 @@ fn option_row(width: usize, content: usize, option: &SelectOption, active: bool)
     if let Some(description) = &option.description {
         let start = 6 + terminal::cell_width(&title);
         let room = footer_at.saturating_sub(start);
-        let text = clip(&format!(" {description}"), room);
+        let text = clip(&format!(" {}", terminal::safe(description)), room);
         cells.push((start, text, style(detail_fg, bg, active)));
     }
-    if !option.footer.is_empty() {
+    if !footer.is_empty() {
         let fg = if option.status { SUBDUED } else { detail_fg };
-        cells.push((footer_at, option.footer.clone(), style(fg, bg, false)));
+        cells.push((footer_at, footer, style(fg, bg, false)));
     }
     let mut line = row(width, cells);
     if active {
@@ -613,6 +616,52 @@ mod tests {
     use super::*;
     use crate::terminal::{Frame, Ink};
     use crate::testing::{encode, fixture};
+
+    #[test]
+    fn narrow_select_keeps_the_shortcut_and_keyboard_selection() {
+        let options = vec![SelectOption {
+            title: "Open the selected Session's full context breakdown".into(),
+            description: Some("Inspect usage and model metadata".into()),
+            category: "Session".into(),
+            keywords: String::new(),
+            footer: "⌃x c".into(),
+            status: false,
+            current: false,
+        }];
+        let select = Select::default();
+        let view = View::new(&options, "", &[]);
+        let size = (32, 24);
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        let frame = Frame {
+            width: size.0,
+            lines: panel.lines,
+            cursor: None,
+        };
+        let mut display =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 24)).unwrap();
+        display
+            .draw(|target| terminal::render_screen(target, &frame, true))
+            .unwrap();
+        let buffer = display.backend().buffer();
+        let row = (0..32)
+            .map(|x| buffer.cell((x, 10)).unwrap().symbol())
+            .collect::<String>();
+        assert!(row.contains("Open the selecte…"), "{row}");
+        assert!(row.ends_with("⌃x c    "), "{row}");
+        assert!(
+            buffer
+                .cell((6, 10))
+                .unwrap()
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        assert_eq!(select.hit(&view, 10, palette_viewport(size.1)), Some(0));
+        let mut select = select;
+        assert!(matches!(
+            select.key(Key::Enter, &view, palette_viewport(size.1)),
+            Outcome::Submit(0)
+        ));
+    }
 
     fn catalog(source: &str, width: usize) -> (Vec<SelectOption>, Vec<usize>) {
         let options = source
