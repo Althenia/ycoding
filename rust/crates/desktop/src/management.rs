@@ -5,6 +5,51 @@ use crate::ui::{
 
 pub const TITLE: &str = "System and Session tools";
 pub const PLUGINS_NOTE: &str = "Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.";
+const PLUGINS_READ_FAILED: &str = "Plugins could not be read. Refresh to retry.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PluginInventory<'a> {
+    Missing,
+    Empty,
+    Failed,
+    Loaded(Vec<&'a str>),
+}
+
+impl<'a> PluginInventory<'a> {
+    pub fn from_view(view: Option<&'a SystemView>) -> Self {
+        let Some(view) = view else {
+            return Self::Missing;
+        };
+        if view.notices.iter().any(|notice| notice == "Plugins") {
+            return Self::Failed;
+        }
+        match view.sections.get("Plugins") {
+            Some(DisplayValue::List(entries)) if entries.is_empty() => Self::Empty,
+            Some(DisplayValue::List(entries)) => {
+                let ids: Vec<_> = entries
+                    .iter()
+                    .filter_map(|entry| text(entry, "id").filter(|id| !id.is_empty()))
+                    .collect();
+                if ids.is_empty() {
+                    Self::Missing
+                } else {
+                    Self::Loaded(ids)
+                }
+            }
+            _ => Self::Missing,
+        }
+    }
+
+    pub fn message(&self) -> Option<&'static str> {
+        match self {
+            Self::Missing => Some("Not reported"),
+            Self::Empty => Some("No entries reported."),
+            Self::Failed => Some(PLUGINS_READ_FAILED),
+            Self::Loaded(_) => None,
+        }
+    }
+}
+
 pub(crate) const DOTS_COMPUTER_ATTACHMENT: &str = "Computer attachment";
 pub const DOTS_NOTE: &str =
     "Dots access and computer attachment are separate from the remote Session relay.";
@@ -701,6 +746,50 @@ mod tests {
                 "MCP"
             ]
         );
+    }
+
+    #[test]
+    fn plugin_inventory_keeps_order_and_distinguishes_empty_missing_and_failed() {
+        let mut state = view();
+        assert_eq!(
+            PluginInventory::from_view(None).message(),
+            Some("Not reported")
+        );
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)).message(),
+            Some("No entries reported.")
+        );
+        state.sections.remove("Plugins");
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)),
+            PluginInventory::Missing
+        );
+
+        let plugin = |id: &str| {
+            DisplayValue::Fields(BTreeMap::from([
+                ("id".into(), DisplayValue::Text(id.into())),
+                ("private".into(), DisplayValue::Text("not displayed".into())),
+            ]))
+        };
+        state.sections.insert(
+            "Plugins".into(),
+            DisplayValue::List(vec![plugin("z"), plugin("a")]),
+        );
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)),
+            PluginInventory::Loaded(vec!["z", "a"])
+        );
+        state.notices.push("Plugins".into());
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)).message(),
+            Some(PLUGINS_READ_FAILED)
+        );
+        assert!(body(&state, Tab::Plugins, None, false).controls.is_empty());
+        let source = ModelSource::Directory(Some("/fixture/worktree".into()));
+        assert!(matches!(
+            Tab::Plugins.read_intent(7, source.clone()),
+            Intent::ReadSystem { revision: 7, source: target } if target == source
+        ));
     }
 
     #[test]

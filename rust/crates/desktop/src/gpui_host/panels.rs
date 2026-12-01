@@ -960,8 +960,17 @@ impl Desktop {
             if providers {
                 panel = panel.child(self.provider_forms(None, window, cx));
             }
-            return panel.child(view::unavailable(&state.system, heading));
+            panel = panel.child(view::unavailable(&state.system, heading));
+            if tab == management::Tab::Plugins {
+                panel = panel.child(plugins_panel(management::PluginInventory::Missing));
+            }
+            return panel;
         };
+        if tab == management::Tab::Plugins {
+            return panel.child(plugins_panel(management::PluginInventory::from_view(Some(
+                system,
+            ))));
+        }
         let body = management::body_with_remote(
             system,
             tab,
@@ -1545,6 +1554,83 @@ fn color_scheme_choices(
             .role(Role::Group)
             .aria_label("Desktop theme"),
     )
+}
+
+fn plugins_panel(inventory: management::PluginInventory<'_>) -> Div {
+    let mut panel = column().p_3().child(title("Plugins"));
+    if let Some(message) = inventory.message() {
+        let role = if inventory == management::PluginInventory::Failed {
+            Role::Alert
+        } else {
+            Role::Status
+        };
+        panel = panel.child(
+            div()
+                .id("plugin-inventory-status")
+                .debug_selector(|| "plugin-inventory-status".into())
+                .role(role)
+                .child(message),
+        );
+    } else if let management::PluginInventory::Loaded(ids) = inventory {
+        for (index, id) in ids.into_iter().enumerate() {
+            panel = panel.child(
+                column()
+                    .gap_1()
+                    .p_2()
+                    .debug_selector(move || format!("plugin-inventory-row-{index}"))
+                    .child(title("Id"))
+                    .child(view::safe_text(id)),
+            );
+        }
+    }
+    panel.child(
+        div()
+            .id("plugin-inventory-note")
+            .child(management::PLUGINS_NOTE),
+    )
+}
+
+#[cfg(test)]
+mod plugins_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn plugin_panel_draws_ordered_rows_and_replaces_them_with_status(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture(management::PluginInventory<'static>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use management::PluginInventory::{Empty, Failed, Loaded, Missing};
+                plugins_panel(match &self.0 {
+                    Loaded(ids) => Loaded(ids.clone()),
+                    Empty => Empty,
+                    Missing => Missing,
+                    Failed => Failed,
+                })
+            }
+        }
+        let (fixture, cx) = cx.add_window_view(|_, _| {
+            Fixture(management::PluginInventory::Loaded(vec![
+                "synthetic-z",
+                "synthetic-a",
+            ]))
+        });
+        cx.simulate_resize(size(px(360.), px(420.)));
+        let first = cx.debug_bounds("plugin-inventory-row-0").unwrap();
+        let second = cx.debug_bounds("plugin-inventory-row-1").unwrap();
+        assert!(first.bottom() <= second.top());
+        assert!(cx.debug_bounds("plugin-inventory-status").is_none());
+
+        cx.update(|_, cx| {
+            fixture.update(cx, |panel, cx| {
+                panel.0 = management::PluginInventory::Empty;
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("plugin-inventory-row-0").is_none());
+        assert!(cx.debug_bounds("plugin-inventory-status").is_some());
+    }
 }
 
 #[cfg(test)]
