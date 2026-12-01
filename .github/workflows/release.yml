@@ -9,11 +9,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version without leading v (for example 0.7.0). Defaults to the newest docs/releases/v<version>.md file.
+        description: Release version without leading v (for example 0.7.0). Defaults to the newest shared release note. For prepare, an explicit version may also use a Desktop release note.
         required: false
         default: ""
       target:
-        description: Release target. full checks the CLI, Desktop and Web; desktop checks Desktop only; web checks Web only; prepare warms the Apple Silicon release caches on the default branch. Manual runs never publish or deploy.
+        description: Release target. full checks the CLI, Desktop and Web; desktop checks Desktop only; web checks Web only; prepare caches the unsigned Apple Silicon executables on the default branch. Manual runs never publish or deploy.
         required: false
         type: choice
         options:
@@ -358,9 +358,6 @@ jobs:
     if: ${{ needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop' || needs.release-target.outputs.target == 'prepare' }}
     runs-on: macos-26
     timeout-minutes: 60
-    env:
-      SCCACHE_CACHE_SIZE: 3G
-      RUSTC_WRAPPER: sccache
     defaults:
       run:
         shell: bash
@@ -394,38 +391,64 @@ jobs:
           '
 
       - name: Setup Rust
-        id: desktop-rust
         uses: ./.github/actions/setup-rust
         with:
-          release-cache: writer
-          sccache: "true"
+          cache-profile: ""
 
-      - name: Restore release compiler cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/sccache-store
-          key: ${{ runner.os }}-${{ runner.arch }}-sccache-0.19.0-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-sccache-0.19.0-
-
-      - name: Compile Apple Silicon release runtime
-        shell: bash
-        env:
-          SAVES_RELEASE_CACHES: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Resolve unsigned Apple Silicon build identity
+        id: native-key
+        continue-on-error: true
         run: |
           set -euo pipefail
+          source="$(git rev-parse HEAD)"
+          test "$source" = "$GITHUB_SHA"
+          git diff --quiet HEAD --
+          test "$YCODING_VERSION" = "$RELEASE_VERSION"
+          toolchain="$(RECEIPT_PROFILE=release bash script/runtime-receipt.sh identity)"
+          bun_revision="$(bun --revision)"
+          digest=$(printf '%s\0' "$source" "$RELEASE_VERSION" "$YCODING_CHANNEL" "$toolchain" "$bun_revision" \
+            "${MACOSX_DEPLOYMENT_TARGET:-}" "${SDKROOT:-}" | shasum -a 256 | cut -d' ' -f1)
+          printf 'key=macos-arm64-unsigned-release-v1-%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Restore prepared Apple Silicon executables
+        id: native-cache
+        if: steps.native-key.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/ycoding-runtime
+            ${{ runner.temp }}/launchers/ycoding-desktop
+            ${{ runner.temp }}/launchers/ycoding-tui
+          key: ${{ steps.native-key.outputs.key }}
+
+      - name: Check prepared Apple Silicon executables
+        id: prepared
+        if: steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          for name in ycoding-runtime launchers/ycoding-desktop launchers/ycoding-tui; do
+            file="$RUNNER_TEMP/$name"
+            if [[ ! -s "$file" || ! -f "$file" || -L "$file" || ! -x "$file" ]] || [[ $(lipo -archs "$file") != arm64 ]]; then
+              echo "::warning::The exact unsigned cache has an invalid $name; compiling instead."
+              exit 0
+            fi
+          done
+          echo "Exact unsigned cache hit: reusing the native executables. No Cargo timings for this run."
+          echo 'usable=true' >> "$GITHUB_OUTPUT"
+
+      - name: Compile Apple Silicon release runtime
+        id: compile-runtime
+        if: steps.prepared.outputs.usable != 'true'
+        env:
+          MODELS_DEV_API_JSON: ""
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/ycoding-runtime" "$RUNNER_TEMP/launchers/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-tui"
           bun packages/cli/script/runtime.ts compile-release "$RUNNER_TEMP/ycoding-runtime"
-          sccache --show-stats
-          if [ "$SAVES_RELEASE_CACHES" = true ]; then
-            sccache --stop-server >/dev/null
-            release=rust/target/release
-            rm -f "$release/ycoding-runtime" "$release/ycoding-runtime.d"
-            find "$release/deps" -maxdepth 1 -name 'ycoding_runtime-*' -exec rm -rf {} +
-            find "$release/.fingerprint" -mindepth 2 -maxdepth 2 -name 'bin-ycoding-runtime*' -exec dirname {} \; | sort -u | while IFS= read -r unit; do rm -rf "$unit"; done
-          fi
 
       - name: Upload release build timings
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: steps.compile-runtime.outcome == 'success' && (needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-runtime-timings-${{ github.run_attempt }}
@@ -433,49 +456,53 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Save Apple Silicon release dependencies
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.desktop-rust.outputs.release-cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            rust/target/release
-          key: ${{ steps.desktop-rust.outputs.release-cache-key }}
-
-      - name: Save release compiler cache
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/sccache-store
-          key: ${{ runner.os }}-${{ runner.arch }}-sccache-0.19.0-${{ github.run_id }}-${{ github.run_attempt }}
-
       - name: Compile native release launchers
-        id: launchers
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: steps.prepared.outputs.usable != 'true'
         env:
           RELEASE_TARGET: ${{ needs.release-target.outputs.target }}
         run: |
           set -euo pipefail
           release=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path rust/Cargo.toml | jq -er .target_directory)/release
           packages=(-p ycoding-desktop --bin ycoding-desktop)
-          if [[ "$RELEASE_TARGET" == full ]]; then
+          if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
             packages+=(-p ycoding-tui --bin ycoding-tui)
           fi
           cargo build --locked --release --manifest-path rust/Cargo.toml "${packages[@]}"
-          mkdir "$RUNNER_TEMP/launchers"
+          mkdir -p "$RUNNER_TEMP/launchers"
+          install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
+          if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
+            install -m 755 "$release/ycoding-tui" "$RUNNER_TEMP/launchers/ycoding-tui"
+          fi
+
+      - name: Verify unsigned Apple Silicon executables
+        id: launchers
+        env:
+          RELEASE_TARGET: ${{ needs.release-target.outputs.target }}
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/ycoding-runtime"
+          test "$(lipo -archs "$runtime")" = arm64
+          test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
           desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
-          install -m 755 "$release/ycoding-desktop" "$desktop"
           test "$(lipo -archs "$desktop")" = arm64
           digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
           printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          if [[ "$RELEASE_TARGET" == full ]]; then
+          if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
             tui="$RUNNER_TEMP/launchers/ycoding-tui"
-            install -m 755 "$release/ycoding-tui" "$tui"
             test "$(lipo -archs "$tui")" = arm64
             test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"
           fi
+
+      - name: Save prepared Apple Silicon executables
+        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && (needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'prepare')
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/ycoding-runtime
+            ${{ runner.temp }}/launchers/ycoding-desktop
+            ${{ runner.temp }}/launchers/ycoding-tui
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
       - name: Verify standalone TUI build boundary
         if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'

@@ -70,5 +70,9 @@ if [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} != "refs/tags/$prefix$ve
   exit 1
 fi
 notes="$notes_dir/v$version.md"
+if [[ $target == prepare && -n ${REQUESTED_RELEASE_VERSION:-} ]]; then
+  desktop_notes="docs/releases/desktop/v$version.md"
+  if [[ -f $desktop_notes && -s $desktop_notes ]]; then notes=$desktop_notes; fi
+fi
 [[ -f $notes && -s $notes ]] || { printf 'Missing or empty release notes: %s\n' "$notes" >&2; exit 1; }
 printf 'RELEASE_VERSION=%s\nYCODING_VERSION=%s\n' "$version" "$version" >> "$GITHUB_ENV"
