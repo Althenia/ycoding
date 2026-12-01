@@ -174,7 +174,7 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
     ["build", "native", ["bun run script/build.ts --single", "bun run script/build-node.ts --single --skip-install --outdir=dist/node"]],
     ["native-windows", "native", ['bun run build:tui --target=win32-x64 --runtime-receipt="$RUNNER_TEMP/windows-runtime"']],
     ["native-clients", "clients", ["./script/tui-oracle-fixtures.sh"]],
-    ["native-desktop-macos", "appkit", ["cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop"]],
+    ["native-desktop-macos", "appkit", ["cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast"]],
   ] as const) {
     const check = jobs[job]!
     expect(check.needs).toBe("build-inputs")
@@ -200,6 +200,11 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
   }
   const source = jobs.source!.steps
   for (const step of source.filter((step) => typeof step.run === "string" && /bun test|check:generated/.test(step.run))) expect(step.if).toBeUndefined()
+  const mac = jobs["native-desktop-macos"]!.steps
+  expect(mac.find((step) => step.name === "Test native TUI clipboard and PTY redraw")?.run)
+    .toContain("macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft")
+  expect(mac.find((step) => step.name === "Exercise the main-thread AppKit GPUI window")?.run)
+    .toBe("cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke")
 })
 
 test("standalone Web tags verify an artifact and only opted-in full releases can deploy", () => {

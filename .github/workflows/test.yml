@@ -416,7 +416,17 @@ jobs:
 
       - name: Test native Desktop
         if: needs.build-inputs.outputs.appkit != 'false'
-        run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast
+
+      - name: Test native TUI clipboard and PTY redraw
+        if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
+
+      - name: Exercise the main-thread AppKit GPUI window
+        if: ${{ !cancelled() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success' }}
+        timeout-minutes: 5
+        run: cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke
 
       - name: Save Rust dependencies
         if: always() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success'
