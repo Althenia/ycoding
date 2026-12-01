@@ -3824,6 +3824,9 @@ impl App {
     }
 
     fn run(&mut self, command: Command, width: usize) -> Action {
+        if !crate::palette::route_enabled(self, command) {
+            return Action::None;
+        }
         match command {
             Command::Sessions => {
                 crate::switcher::open(self);
@@ -8096,6 +8099,82 @@ mod tests {
                 && !app.expanded_changes.contains(&hit("second"))
         );
         assert_eq!(app.draft.text(), "draft");
+    }
+
+    #[test]
+    fn bundled_diff_and_sidebar_slots_resolve_independently() {
+        use crate::rail::{Section, Target};
+
+        let size = (150, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_host".into()),
+        );
+        app.transcript.info = json!({"id":"ses_host","title":"Host fixture"});
+        app.todos = vec![json!({"content":"Review fixture","status":"pending"})];
+        app.mcp = vec![json!({"name":"fixture","status":"connected"})];
+        let mut swarm = crate::board::RailSwarm::new(
+            "proj_fixture".into(),
+            "ses_host".into(),
+            "ses_host".into(),
+        );
+        swarm.dirty = false;
+        swarm.settle(Ok(json!({"groupID":"proj_fixture","nodes":[
+            {"sessionID":"ses_host","title":"Host","role":"master","state":"idle"},
+            {"sessionID":"ses_worker","parentSessionID":"ses_host","title":"Worker","role":"member","state":"waiting"},
+        ]})));
+        app.rail_swarm = Some(swarm);
+
+        let sections = |app: &App| {
+            let mut rendered = crate::rail::render(app, 52, 52.0, size.1)
+                .targets
+                .into_iter()
+                .filter_map(|(_, target)| match target {
+                    Target::Section(section) => Some(section),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            rendered.dedup();
+            rendered
+        };
+        assert_eq!(
+            sections(&app),
+            [
+                Section::Session,
+                Section::Context,
+                Section::Todo,
+                Section::Subagents,
+                Section::Mcp
+            ]
+        );
+
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "plugins": [
+                "-*", {"package": "internal:sidebar-todo"}, "not-a-native-extension"
+            ],
+            "keybinds": {"diff_open": "f4"}
+        })));
+        assert_eq!(sections(&app), [Section::Session, Section::Todo]);
+        assert_eq!(crate::palette::slash(&app, "diff"), None);
+        let (_, _, commands) = crate::palette::options(&app, size.0);
+        assert!(!commands.contains(&Command::Diff));
+        assert!(commands.contains(&Command::Mcp));
+        app.edit(Key::Function(4, false), size);
+        assert!(!crate::history::engaged(&app));
+
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "plugins": ["-diff-viewer", "*", "-ycoding.scrap"],
+            "keybinds": {"diff_open": "f4"}
+        })));
+        assert_eq!(crate::palette::slash(&app, "diff"), Some(Command::Diff));
+        assert!(matches!(
+            app.edit(Key::Function(4, false), size),
+            Action::History(_)
+        ));
+        assert!(crate::history::engaged(&app));
     }
 
     #[test]

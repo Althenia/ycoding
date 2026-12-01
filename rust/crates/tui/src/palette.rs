@@ -1079,6 +1079,14 @@ const ENTRIES: &[Entry] = &[
 
 const PROMOTED: &[Command] = &[Command::Sessions, Command::Models, Command::Settings];
 
+pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
+    match command {
+        Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
+        Command::Diff => app.settings.builtin_enabled("diff-viewer"),
+        _ => true,
+    }
+}
+
 fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let session = app.id.is_some();
     let reverted = session && crate::actions::reverted(app);
@@ -1093,10 +1101,8 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let retry = session && app.can_retry_send();
     let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
-    let scrap = app.settings.scrap_enabled();
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always if entry.command == Command::Scrap => scrap,
-        Scope::Always => true,
+        Scope::Always => route_enabled(app, entry.command),
         Scope::Older => older,
         Scope::HistoryError => failed,
         Scope::SendRetry => retry,
@@ -1123,7 +1129,7 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
     let side = session && crate::drafting::side_chat(app);
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always | Scope::SessionPalette => true,
+        Scope::Always | Scope::SessionPalette => route_enabled(app, entry.command),
         Scope::Project => project,
         Scope::Session | Scope::SessionSlash => session,
         Scope::Reverted => reverted,

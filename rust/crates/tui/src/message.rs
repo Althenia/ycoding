@@ -485,6 +485,7 @@ struct Frame<'a> {
     shells: &'a [crate::shell::Shell],
     fill: Option<Color>,
     clipped: bool,
+    diff_preference: Option<bool>,
 }
 
 impl Frame<'_> {
@@ -666,6 +667,7 @@ pub(crate) fn user(
         shells: &[],
         fill: None,
         clipped: false,
+        diff_preference: None,
     };
     if text.trim().is_empty() && files.is_empty() {
         return frame.lines;
@@ -1562,7 +1564,20 @@ fn file_changes(frame: &mut Frame, patches: Vec<Patch>, base: &str, part: &str) 
         let hit = frame.hit(part, &target);
         frame.push(row, Some(hit));
         if open {
-            inline_diff(frame, &file.lines);
+            if uses_inline_split(frame.width, frame.diff_preference) {
+                frame.blank();
+                frame.blank();
+                frame.lines.extend(split_patch_lines(
+                    &file.lines,
+                    &file.path,
+                    frame.width,
+                    !frame.clipped,
+                ));
+                frame.blank();
+                frame.blank();
+            } else {
+                inline_diff(frame, &file.lines);
+            }
         }
     }
 }
@@ -1856,6 +1871,10 @@ fn captured_split_syntax(
     Some(lines)
 }
 
+fn uses_inline_split(width: usize, preference: Option<bool>) -> bool {
+    width.saturating_sub(17) >= 100 && preference != Some(false)
+}
+
 pub(crate) fn captured_diff(
     text: &str,
     path: &str,
@@ -1869,25 +1888,28 @@ pub(crate) fn captured_diff(
     if width.saturating_sub(17) < 11 {
         return Vec::new();
     }
-    let split = width.saturating_sub(17) >= 100 && preference != Some(false);
-    let mut output = Vec::new();
-    if !split {
-        for line in &patch.lines {
-            let number = if line.kind == '-' { line.old } else { line.new };
-            paint_captured_row(
-                &mut output,
-                width,
-                Some((line, number)),
-                None,
-                false,
-                word_wrap,
-            );
-        }
-        return output;
+    if uses_inline_split(width, preference) {
+        return split_patch_lines(&patch.lines, path, width, word_wrap);
     }
+    let mut output = Vec::new();
+    for line in &patch.lines {
+        let number = if line.kind == '-' { line.old } else { line.new };
+        paint_captured_row(
+            &mut output,
+            width,
+            Some((line, number)),
+            None,
+            false,
+            word_wrap,
+        );
+    }
+    output
+}
 
-    let old_syntax = captured_split_syntax(path, &patch.lines, true);
-    let new_syntax = captured_split_syntax(path, &patch.lines, false);
+fn split_patch_lines(patch: &[PatchLine], path: &str, width: usize, word_wrap: bool) -> Vec<Line> {
+    let mut output = Vec::new();
+    let old_syntax = captured_split_syntax(path, patch, true);
+    let new_syntax = captured_split_syntax(path, patch, false);
     let mut previous = old_syntax.as_ref().into_iter().flatten().map(Vec::as_slice);
     let mut next = new_syntax.as_ref().into_iter().flatten().map(Vec::as_slice);
     let mut old = Vec::new();
@@ -1901,7 +1923,7 @@ pub(crate) fn captured_diff(
                 paint_split_row(output, width, old.next(), new.next(), word_wrap);
             }
         };
-    for line in &patch.lines {
+    for line in patch {
         if line.starts_hunk || line.kind == ' ' {
             flush(&mut output, &mut old, &mut new);
         }
@@ -2730,6 +2752,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         shells: &context.app.shells,
         fill: None,
         clipped: !context.app.settings.diff_wrap(),
+        diff_preference: context.app.settings.diff_viewer().2,
     };
     let mut rows: Vec<Row> = Vec::new();
     let mut texts = 0;
@@ -3067,6 +3090,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
         shells: &context.app.shells,
         fill: None,
         clipped: !context.app.settings.diff_wrap(),
+        diff_preference: context.app.settings.diff_viewer().2,
     };
     let kind = field(message, "type").unwrap_or_default();
     if matches!(kind, "system" | "synthetic") && internal(message) {
@@ -3888,6 +3912,53 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn completed_tool_diff_uses_split_and_refreshes_when_the_preference_changes() {
+        let mut messages = expanding();
+        messages[1]["content"][0]["name"] = json!("fixture_diff");
+        let mut app = snapshot(messages);
+        let wide = (180, 40);
+        let narrow = (115, 40);
+        let settings = |preference: &str| {
+            crate::settings::Settings::with(
+                json!({"session":{"sidebar":"hide"},"diffs":{"view":preference}}),
+            )
+        };
+        app.apply_settings(settings("auto"));
+        let row = view::frame(&app, wide)
+            .lines
+            .iter()
+            .position(|line| line.text.contains("+ src/usage.ts"))
+            .expect("completed tool file stays independently expandable");
+        app.press(Key::Click { row, col: 12 }, wide);
+
+        let paired = |app: &App, size| {
+            let frame = view::frame(app, size);
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("const fresh"))
+            );
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("const stale") && line.text.contains("const fresh"))
+        };
+        assert!(paired(&app, wide));
+        app.apply_settings(settings("unified"));
+        assert!(!paired(&app, wide));
+        app.apply_settings(settings("split"));
+        assert!(paired(&app, wide));
+        assert!(!paired(&app, narrow));
+        assert!(
+            view::frame(&app, wide)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("- src/usage.ts"))
+        );
     }
 
     #[test]

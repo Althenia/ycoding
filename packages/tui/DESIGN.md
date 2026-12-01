@@ -81,6 +81,10 @@ components:
 
 The command palette exposes **Open scrap screen** in **Debug**. Scrap occupies the terminal canvas and ends with a one-cell elevated footer using subdued text. At standard widths the footer displays `~/code/ycoding` on the left and `esc home` on the right, each inset one cell. At narrow widths keep the return hint visible first. Escape returns to Home. The palette hides Scrap when the last matching built-in directive in `cli.json` disables `ycoding.scrap`.
 
+## Built-in routes and sidebar content
+
+The last matching directive in `cli.json` controls the bundled `diff-viewer` route from the palette, slash completion, and configured shortcut. Independent built-in selectors control the Context, Todo, Subagents, and MCP sidebar sections. The Session and review rows remain available when those sections are hidden.
+
 ## Overview
 
 YCoding is a terminal application. Every screen is a fixed-width monospace character grid (typically 80-200 columns by 24-60 rows) drawn with text, background colours, bold/dim attributes and Unicode glyphs. Designs must be directly implementable with a terminal renderer: one font, one size, whole-cell layout, no pixels in between.
@@ -357,7 +361,7 @@ Retain external peer messages with escaped info-colored attribution and ordinary
 - **Workspaces actions**: show the effective configured open, delete, forget, refresh and back shortcuts in the existing footer and retry prompts. Use the selected workspace for actions and keep mutation confirmations intact.
 - **Spinner**: a 1-cell animated braille/dot glyph next to a title while loading.
 - **Inline empty/error state**: 2–3 lines of text inside the list area (bold coloured heading + subdued explanation + recovery hint). Never a separate illustration.
-- **Captured transcript diffs**: render validated hunk lines in each expanded file. Respect word wrap or single-row truncation and use split columns when the content width minus 17 reaches 100 cells unless unified view is selected. Keep old and new line numbers aligned with their respective sides. Preserve the last captured rows if a refresh fails.
+- **Captured and completed-tool transcript diffs**: render validated hunk lines in each expanded file. Respect word wrap or single-row truncation and use split columns when the content width minus 17 reaches 100 cells unless unified view is selected. Keep old and new line numbers aligned with their respective sides. Preserve the last captured rows if a refresh fails.
 - **Terminal Inspector controls**: offer Take control and Resume agent only for an eligible synchronized terminal. Show Return control and Fit terminal to pane for the user-controlled terminal. Close view stays available and returning from a user-controlled terminal pauses control before closing. Keep pointer targets on the corresponding visible labels. Select only visible PTY output cells and offer explicit Copy selection while a nonempty selection is present. Copy uses the local clipboard.
 - **Move Session copy removal**: arm the selected copy row and display the configured second-press shortcut. A force-required response opens the existing working-copy review and confirms the named target with Cancel selected initially. Show progress while removal is pending and return to the project checkout after a confirmed removal of the current copy.
 - **Command palette**: centred dialog listing commands grouped by category with shortcut footers; screens are opened from here. The search matches title, category, and slash names. Configured commands appear under `Commands`.

@@ -321,10 +321,18 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     if reviews > 0 {
         builder.row_between("Review", &format!("{reviews} waiting"), WARNING, 1, cols);
     }
-    context(&mut builder, app, expanded(Section::Context));
-    todo(&mut builder, &app.todos, expanded(Section::Todo));
-    subagents(&mut builder, app, expanded(Section::Subagents));
-    mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
+    if app.settings.builtin_enabled("internal:sidebar-context") {
+        context(&mut builder, app, expanded(Section::Context));
+    }
+    if app.settings.builtin_enabled("internal:sidebar-todo") {
+        todo(&mut builder, &app.todos, expanded(Section::Todo));
+    }
+    if app.settings.builtin_enabled("internal:sidebar-subagents") {
+        subagents(&mut builder, app, expanded(Section::Subagents));
+    }
+    if app.settings.builtin_enabled("internal:sidebar-mcp") {
+        mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
+    }
     let viewport = rows.saturating_sub(1);
     let max_scroll = builder.rows.len().saturating_sub(viewport);
     let offset = app.rail.scroll.min(max_scroll);

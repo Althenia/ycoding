@@ -58,8 +58,7 @@ impl Settings {
         )
     }
 
-    pub(crate) fn scrap_enabled(&self) -> bool {
-        const ID: &str = "ycoding.scrap";
+    pub(crate) fn builtin_enabled(&self, id: &str) -> bool {
         self.value["plugins"]
             .as_array()
             .into_iter()
@@ -70,10 +69,10 @@ impl Settings {
                 let disabled = target.strip_prefix('-');
                 let selector = disabled.unwrap_or(target);
                 let matches = selector == "*"
-                    || selector == ID
+                    || selector == id
                     || selector
                         .strip_suffix('*')
-                        .is_some_and(|prefix| prefix.ends_with('.') && ID.starts_with(prefix));
+                        .is_some_and(|prefix| prefix.ends_with('.') && id.starts_with(prefix));
                 matches.then_some(disabled.is_none())
             })
             .unwrap_or(true)

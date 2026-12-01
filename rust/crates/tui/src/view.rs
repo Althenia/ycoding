@@ -102,6 +102,7 @@ struct LayoutContext {
     thinking: bool,
     grouping: bool,
     diff_wrap: bool,
+    diff_preference: Option<bool>,
     still: bool,
     zone: Option<i64>,
 }
@@ -212,6 +213,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         thinking: app.settings.thinking_hidden(),
         grouping: app.settings.grouping(),
         diff_wrap: app.settings.diff_wrap(),
+        diff_preference: app.settings.diff_viewer().2,
         still: app.transcript.still || !app.settings.animations(),
         zone: app.transcript.zone,
     };
