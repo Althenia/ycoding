@@ -17,7 +17,10 @@ impl Render for Shell {
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| actions.borrow_mut().push(intent));
         let content = gpui_view::chat(
             &self.state,
-            true,
+            ycoding_desktop::presentation::Presentation {
+                thinking: true,
+                ..Default::default()
+            },
             submit.clone(),
             Rc::new(|_, _, _, _| {}),
             Rc::new(|_| {}),

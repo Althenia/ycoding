@@ -2684,7 +2684,7 @@ impl Desktop {
                 });
                 let content = gpui_view::chat(
                     visible.as_ref().unwrap_or(&state),
-                    self.appearance.thinking,
+                    self.appearance,
                     submit,
                     save,
                     open,

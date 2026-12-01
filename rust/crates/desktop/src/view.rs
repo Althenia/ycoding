@@ -816,45 +816,138 @@ pub fn display(value: &DisplayValue) -> String {
     result
 }
 
-pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
+fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<String> {
     use crate::ui::MessagePart;
-    let mut rows = Vec::new();
-    for part in &message.parts {
-        let text = match part {
-            MessagePart::Text(text) => text.clone(),
-            MessagePart::Reasoning(text) if thinking => format!("Thinking:\n{text}"),
-            MessagePart::Reasoning(_) => continue,
-            MessagePart::Tool {
-                id: _,
-                name,
-                status,
-                input,
-                content,
-            } => {
-                let mut text = format!("{name} ({status})");
-                if !input.is_empty() && input != "{}" {
-                    text.push('\n');
-                    text.push_str(input);
-                }
-                for item in content {
-                    text.push('\n');
-                    text.push_str(item);
-                }
-                text
+    Some(match part {
+        MessagePart::Text(text) => text.clone(),
+        MessagePart::Reasoning(text) if thinking => format!("Thinking:\n{text}"),
+        MessagePart::Reasoning(_) => return None,
+        MessagePart::Tool {
+            name,
+            status,
+            input,
+            content,
+            ..
+        } => {
+            let mut text = format!("{name} ({status})");
+            if !input.is_empty() && input != "{}" {
+                text.push('\n');
+                text.push_str(input);
             }
-            MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
-        };
-        rows.push(text);
-    }
-    let text = if message.parts.is_empty() {
-        message.text.clone()
-    } else {
-        rows.join("\n\n")
-    };
+            for item in content {
+                text.push('\n');
+                text.push_str(item);
+            }
+            text
+        }
+        MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
+    })
+}
+
+fn bounded_transcript_text(text: &str) -> String {
     safe_text(&text.chars().take(16_384).collect::<String>())
         .chars()
         .take(16_384)
         .collect()
+}
+
+#[cfg(test)]
+pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
+    let text = if message.parts.is_empty() {
+        message.text.clone()
+    } else {
+        message
+            .parts
+            .iter()
+            .filter_map(|part| transcript_part(part, thinking))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    bounded_transcript_text(&text)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum TranscriptBlock {
+    Text {
+        index: usize,
+        text: String,
+    },
+    Tools {
+        index: usize,
+        summary: String,
+        evidence: Vec<String>,
+    },
+}
+
+pub(crate) fn transcript_blocks(
+    message: &crate::ui::Message,
+    presentation: crate::presentation::Presentation,
+) -> Vec<TranscriptBlock> {
+    use crate::ui::MessagePart;
+    if message.parts.is_empty() {
+        return vec![TranscriptBlock::Text {
+            index: 0,
+            text: bounded_transcript_text(&message.text),
+        }];
+    }
+
+    let is_tool = |part: &MessagePart| matches!(part, MessagePart::Tool { .. });
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    for run in message
+        .parts
+        .chunk_by(|left, right| is_tool(left) == is_tool(right))
+    {
+        if is_tool(&run[0]) {
+            let parts = run.iter().collect::<Vec<_>>();
+            let mut index = start;
+            for group in crate::presentation::tool_disclosures(&parts, presentation.grouping) {
+                let tools = group
+                    .iter()
+                    .filter_map(|part| match part {
+                        MessagePart::Tool { name, status, .. } => Some((name, status)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut summary = if let [(name, status)] = tools.as_slice() {
+                    format!("{name} ({status})")
+                } else {
+                    format!("{} tools", tools.len())
+                };
+                let failed = tools
+                    .iter()
+                    .filter(|(_, status)| matches!(status.as_str(), "error" | "failed"))
+                    .count();
+                if tools.len() > 1 && failed > 0 {
+                    summary.push_str(&format!(" · {failed} failed"));
+                }
+                blocks.push(TranscriptBlock::Tools {
+                    index,
+                    summary: safe_text(&summary),
+                    evidence: group
+                        .iter()
+                        .filter_map(|part| transcript_part(part, false))
+                        .map(|text| bounded_transcript_text(&text))
+                        .collect(),
+                });
+                index += group.len();
+            }
+        } else {
+            let text = run
+                .iter()
+                .filter_map(|part| transcript_part(part, presentation.thinking))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !text.is_empty() {
+                blocks.push(TranscriptBlock::Text {
+                    index: start,
+                    text: bounded_transcript_text(&text),
+                });
+            }
+        }
+        start += run.len();
+    }
+    blocks
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -1406,5 +1499,70 @@ mod image_tests {
         assert_eq!(editor.images[0].marker, "[Image 2]");
         editor.edit("🌱 next [Image 1]".into());
         assert!(editor.images.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod transcript_projection_tests {
+    use super::*;
+    use crate::{
+        presentation::{Grouping, Presentation},
+        ui::{Message, MessagePart},
+    };
+
+    fn tool(name: &str, status: &str, evidence: &str) -> MessagePart {
+        MessagePart::Tool {
+            id: format!("call_{name}"),
+            name: name.into(),
+            status: status.into(),
+            input: "{}".into(),
+            content: vec![evidence.into()],
+        }
+    }
+
+    #[test]
+    fn transcript_projection_groups_adjacent_tools_and_preserves_evidence_and_boundaries() {
+        let message = Message {
+            id: "msg_test".into(),
+            created: 1,
+            author: "Build".into(),
+            text: String::new(),
+            from_user: false,
+            parts: vec![
+                tool("first", "completed", "first output"),
+                tool("second", "error", "password=forbidden second output"),
+                MessagePart::Text("Prose separates runs.".into()),
+                tool("third", "running", "third output"),
+                MessagePart::Reasoning("Hidden thought".into()),
+                tool("fourth", "completed", "fourth output"),
+            ],
+        };
+        let auto = transcript_blocks(&message, Presentation::default());
+        assert!(matches!(&auto[..], [
+            TranscriptBlock::Tools { index: 0, summary, evidence },
+            TranscriptBlock::Text { index: 2, text },
+            TranscriptBlock::Tools { index: 3, .. },
+            TranscriptBlock::Tools { index: 5, .. },
+        ] if summary == "2 tools · 1 failed"
+            && evidence[0].contains("first output")
+            && evidence[1].contains("second output")
+            && !evidence[1].contains("forbidden")
+            && text == "Prose separates runs."));
+        let separate = transcript_blocks(
+            &message,
+            Presentation {
+                grouping: Grouping::Separate,
+                thinking: true,
+                ..Presentation::default()
+            },
+        );
+        assert!(matches!(&separate[..], [
+            TranscriptBlock::Tools { index: 0, summary: first, .. },
+            TranscriptBlock::Tools { index: 1, summary: second, .. },
+            TranscriptBlock::Text { index: 2, .. },
+            TranscriptBlock::Tools { index: 3, .. },
+            TranscriptBlock::Text { index: 4, text },
+            TranscriptBlock::Tools { index: 5, .. },
+        ] if first == "first (completed)" && second == "second (error)" && text.contains("Hidden thought")));
     }
 }

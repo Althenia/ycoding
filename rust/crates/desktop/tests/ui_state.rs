@@ -4,7 +4,7 @@ mod slash;
 #[path = "../src/stash.rs"]
 #[allow(dead_code)]
 mod stash;
-use ycoding_desktop::usage;
+use ycoding_desktop::{presentation, usage};
 #[path = "../src/ui.rs"]
 #[allow(dead_code)]
 mod ui;

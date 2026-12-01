@@ -169,7 +169,7 @@ pub fn workspace_shell(
 
 pub fn chat(
     state: &ui::State,
-    thinking: bool,
+    presentation: crate::presentation::Presentation,
     submit: Rc<dyn Fn(Intent)>,
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     open_request: Rc<dyn Fn(RequestKey)>,
@@ -183,7 +183,7 @@ pub fn chat(
         .min_h_0()
         .child(transcript(
             state,
-            thinking,
+            presentation,
             submit.clone(),
             save_attachment,
             scroll,
@@ -558,7 +558,7 @@ pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl Int
 
 pub fn transcript(
     state: &ui::State,
-    thinking: bool,
+    presentation: crate::presentation::Presentation,
     submit: Rc<dyn Fn(Intent)>,
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     scroll: Option<&ScrollHandle>,
@@ -626,10 +626,29 @@ pub fn transcript(
         if !message.from_user {
             row = row.child(crate::view::safe_text(&message.author));
         }
-        row = row.child(TranscriptText {
-            id: format!("transcript-{}-{}", messages.revision, message.id).into(),
-            text: crate::view::transcript_body(message, thinking).into(),
-        });
+        for block in crate::view::transcript_blocks(message, presentation) {
+            use crate::view::TranscriptBlock;
+            match block {
+                TranscriptBlock::Text { index, text } => {
+                    row = row.child(TranscriptText {
+                        id: format!("transcript-{}-{}-{index}", messages.revision, message.id)
+                            .into(),
+                        text: text.into(),
+                    });
+                }
+                TranscriptBlock::Tools {
+                    index,
+                    summary,
+                    evidence,
+                } => {
+                    row = row.child(ToolDisclosure {
+                        id: format!("tools-{}-{}-{index}", messages.revision, message.id).into(),
+                        summary,
+                        evidence,
+                    });
+                }
+            }
+        }
         if message.from_user
             && let Some(session) = &state.chat.session
         {
@@ -696,6 +715,78 @@ pub fn transcript(
         panel = panel.child(crate::view::safe_text(error));
     }
     panel
+}
+
+#[derive(IntoElement)]
+struct ToolDisclosure {
+    id: SharedString,
+    summary: String,
+    evidence: Vec<String>,
+}
+
+impl RenderOnce for ToolDisclosure {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let open = *state.read(cx);
+        let keyboard = state.clone();
+        let pointer = state.clone();
+        let summary_id = format!("{}-summary", self.id);
+        let evidence_id = format!("{}-evidence", self.id);
+        let mut row = div()
+            .id(self.id.clone())
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div()
+                    .id("tool-summary")
+                    .debug_selector(|| summary_id)
+                    .role(Role::Button)
+                    .aria_label(self.summary.clone())
+                    .aria_expanded(open)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .focus_visible(|style| style.underline())
+                    .child(format!("{} {}", if open { "▾" } else { "▸" }, self.summary))
+                    .on_key_down(move |event, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            keyboard.update(cx, |open, cx| {
+                                *open = !*open;
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_click(move |_, _, cx| {
+                        pointer.update(cx, |open, cx| {
+                            *open = !*open;
+                            cx.notify();
+                        });
+                    }),
+            );
+        if open {
+            row = row.child(
+                div()
+                    .debug_selector(|| evidence_id)
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_2()
+                    .px_2()
+                    .children(self.evidence.into_iter().enumerate().map(|(index, text)| {
+                        TranscriptText {
+                            id: format!("{}-evidence-{index}", self.id).into(),
+                            text: text.into(),
+                        }
+                    })),
+            );
+        }
+        row
+    }
 }
 
 #[derive(IntoElement)]
