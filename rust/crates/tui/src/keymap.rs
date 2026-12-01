@@ -317,6 +317,19 @@ pub(crate) enum WorkspaceAction {
     Refresh,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MovePickerAction {
+    New,
+    Delete,
+    Refresh,
+}
+
+const MOVE_PICKER_ACTIONS: [(&str, MovePickerAction); 3] = [
+    ("dialog.move_session.refresh", MovePickerAction::Refresh),
+    ("dialog.move_session.new", MovePickerAction::New),
+    ("dialog.move_session.delete", MovePickerAction::Delete),
+];
+
 #[derive(Clone, Debug)]
 pub(crate) struct Keymap {
     leader: Option<Stroke>,
@@ -366,6 +379,19 @@ impl Keymap {
             .filter(|(_, sequences)| sequences.contains(&sequence))
             .map(|(name, _)| *name)
             .collect()
+    }
+
+    pub(crate) fn move_picker_uses_leader(&self) -> bool {
+        MOVE_PICKER_ACTIONS
+            .iter()
+            .any(|(name, _)| self.sequences(name).iter().any(|sequence| sequence.leader))
+    }
+
+    pub(crate) fn move_picker(&self, leader: bool, key: &Key) -> Option<MovePickerAction> {
+        let commands = self.commands(leader, key);
+        MOVE_PICKER_ACTIONS
+            .into_iter()
+            .find_map(|(name, action)| commands.contains(&name).then_some(action))
     }
 
     pub(crate) fn child_answer_uses_leader(&self) -> bool {

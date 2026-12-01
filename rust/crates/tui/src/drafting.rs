@@ -2,6 +2,7 @@ use crate::{
     actions::{self, Variant},
     chrome::ERROR,
     dialog::{self, FOCUSED, FOCUSED_TEXT, PANEL, Panel, SUBDUED, TEXT, style},
+    keymap::MovePickerAction,
     palette::Command,
     session::{App, Modal},
     shell::Shell,
@@ -10,7 +11,7 @@ use crate::{
 };
 use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use ycoding_client::{Client, Location, Scope};
 
@@ -160,6 +161,7 @@ enum Dialog {
         directories: Option<Vec<Value>>,
         error: Option<String>,
         loading: bool,
+        leader: Option<Instant>,
     },
     Cost {
         parent: String,
@@ -458,6 +460,7 @@ fn open_move(app: &mut App) -> Next {
         directories: None,
         error: None,
         loading: true,
+        leader: None,
     });
     Next::Op(Op::Directories {
         project,
@@ -511,19 +514,13 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     ) {
         return removal_key(app, &key);
     }
-    let deleting = app
-        .keymap
-        .commands(false, &key)
-        .contains(&"dialog.move_session.delete");
-    if !deleting {
-        app.drafting.removal = None;
-    }
     let writable = app.can_write() && !app.has_send_recovery();
     let epoch = app.backend_epoch().to_owned();
     let Some(dialog) = app.drafting.dialog.as_mut() else {
         return Next::None;
     };
     if matches!(key, Key::Wheel { .. } | Key::Click { .. }) {
+        app.drafting.removal = None;
         return Next::None;
     }
     match dialog {
@@ -652,6 +649,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             directories,
             error,
             loading,
+            leader,
         } => {
             let Some(list) = directories
                 .as_ref()
@@ -662,11 +660,21 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 }
                 return Next::None;
             };
-            if app
-                .keymap
-                .commands(false, &key)
-                .contains(&"dialog.move_session.refresh")
+            if key != Key::Escape && app.keymap.move_picker_uses_leader() && app.keymap.leader(&key)
             {
+                *leader = Some(Instant::now());
+                return Next::None;
+            }
+            let prefixed = leader
+                .take()
+                .is_some_and(|started| started.elapsed() <= app.settings.leader_timeout());
+            let action = app.keymap.move_picker(prefixed, &key);
+            let deleting =
+                action == Some(MovePickerAction::Delete) && (prefixed || key != Key::Enter);
+            if !deleting {
+                app.drafting.removal = None;
+            }
+            if action == Some(MovePickerAction::Refresh) {
                 *loading = true;
                 app.drafting.generation += 1;
                 return Next::Op(Op::Directories {
@@ -675,11 +683,8 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     generation: app.drafting.generation,
                 });
             }
-            if app
-                .keymap
-                .commands(false, &key)
-                .contains(&"dialog.move_session.new")
-                && key != Key::Enter
+            if action == Some(MovePickerAction::New)
+                && (prefixed || key != Key::Enter)
                 && let Some(project) = project
             {
                 let input = if let Some((_, message)) =
@@ -706,7 +711,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let roots = move_roots(list, current);
             let options = move_options(&roots, current);
             let view = dialog::View::new(&options, &select.filter.text(), &[]);
-            if deleting && key != Key::Enter {
+            if deleting {
                 let target = writable
                     .then(|| {
                         let project = project.as_deref()?;
@@ -725,6 +730,9 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     })
                     .flatten();
                 return arm_removal(app, target);
+            }
+            if prefixed && key != Key::Escape {
+                return Next::None;
             }
             let viewport = dialog::viewport(dialog::Layout::Dialog, size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
@@ -2266,6 +2274,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             directories,
             error,
             loading,
+            ..
         } => match (directories, error) {
             (_, Some(error)) => message_panel(
                 "Move session",
@@ -3326,6 +3335,63 @@ mod tests {
         assert_eq!(app.drafting.generation, generation);
         app.drafting_key(Key::Escape, SIZE);
         assert!(app.drafting.dialog.is_none());
+    }
+
+    #[test]
+    fn move_picker_leader_remaps_stay_scoped_and_keep_delete_confirmation() {
+        let mut app = app();
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "dialog.move_session.new": "<leader>n",
+            "dialog.move_session.delete": "<leader>d",
+            "dialog.move_session.refresh": "<leader>r",
+        }})));
+        let chord = |app: &mut App, suffix| {
+            assert_eq!(app.drafting_key(Key::Ctrl('x'), SIZE), None);
+            app.drafting_key(Key::Char(suffix), SIZE)
+        };
+        typed(&mut app, "/move", SIZE);
+        assert!(matches!(
+            enter(&mut app, SIZE),
+            Some(Op::Directories { .. })
+        ));
+        let generation = app.drafting.generation;
+        assert_eq!(chord(&mut app, 'r'), None);
+        assert_eq!(app.drafting.generation, generation);
+
+        let directory = "/tmp/ycoding/copies/leader-copy";
+        let rows = || {
+            vec![
+                json!({"directory": "/tmp/ycoding/palette-keyboard"}),
+                json!({"directory": directory, "strategy": "git_worktree"}),
+            ]
+        };
+        apply(&mut app, Outcome::Directories(generation, None, Ok(rows())));
+        assert_eq!(chord(&mut app, 'n'), None);
+        assert!(matches!(app.drafting.copy, Some(CopyDialog::Name { .. })));
+        assert_eq!(chord(&mut app, 'r'), None);
+        assert_eq!(app.drafting.generation, generation);
+        assert_eq!(app.drafting_key(Key::Escape, SIZE), None);
+        assert!(app.drafting.copy.is_none());
+
+        assert!(matches!(
+            chord(&mut app, 'r'),
+            Some(Op::Directories { generation: current, .. }) if current == generation + 1
+        ));
+        assert_eq!(chord(&mut app, 'n'), None);
+        assert!(app.drafting.copy.is_none());
+        apply(
+            &mut app,
+            Outcome::Directories(generation + 1, None, Ok(rows())),
+        );
+
+        assert_eq!(app.drafting_key(Key::Down, SIZE), None);
+        assert_eq!(chord(&mut app, 'd'), None);
+        assert!(matches!(app.drafting.removal, Some(Removal::Armed(_))));
+        let Some(Op::RemoveCopy(target, false)) = chord(&mut app, 'd') else {
+            panic!("expected a second leader delete to start exactly one removal");
+        };
+        assert_eq!(target.directory, directory);
+        assert_eq!(chord(&mut app, 'd'), None);
     }
 
     fn copy_app() -> App {
