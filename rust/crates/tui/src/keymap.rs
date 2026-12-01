@@ -23,6 +23,13 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("project_members", "<leader>p"),
     ("app_exit", "ctrl+c,ctrl+d,<leader>q"),
     ("input_clear", "ctrl+c"),
+    ("prompt.autocomplete.prev", "up,ctrl+p"),
+    ("prompt.autocomplete.next", "down,ctrl+n"),
+    ("prompt.autocomplete.hide", "escape"),
+    ("prompt.autocomplete.select", "return"),
+    ("prompt.autocomplete.complete", "tab"),
+    ("prompt_submit", "none"),
+    ("input_submit", "return"),
     ("input_move_up", "up"),
     ("input_move_down", "down"),
     ("input_backspace", "backspace,shift+backspace"),
@@ -659,11 +666,19 @@ mod tests {
         assert!(keys.leader(&Key::Ctrl('x')));
         assert_eq!(
             keys.commands(false, &Key::Ctrl('p')),
-            ["command_list", "dialog.select.prev"]
+            [
+                "command_list",
+                "prompt.autocomplete.prev",
+                "dialog.select.prev"
+            ]
         );
         assert_eq!(
             keys.commands(false, &Key::Tab),
-            ["agent_cycle", "diff_switch_focus"]
+            [
+                "prompt.autocomplete.complete",
+                "agent_cycle",
+                "diff_switch_focus"
+            ]
         );
         assert_eq!(
             keys.commands(false, &Key::Function(2, true)),
@@ -678,6 +693,7 @@ mod tests {
             keys.commands(false, &Key::Down),
             [
                 "session_child_first",
+                "prompt.autocomplete.next",
                 "input_move_down",
                 "dialog.select.next"
             ]
@@ -755,7 +771,7 @@ mod tests {
         assert!(!keys.leader(&Key::Ctrl('x')));
         assert_eq!(
             keys.commands(false, &Key::Ctrl('p')),
-            ["dialog.select.prev"]
+            ["prompt.autocomplete.prev", "dialog.select.prev"]
         );
         assert_eq!(
             keys.commands(false, &Key::Ctrl('k')),
@@ -779,12 +795,16 @@ mod tests {
             [
                 "session_list",
                 "session_interrupt",
+                "prompt.autocomplete.hide",
                 "shell_output_back",
                 "workspaces.back",
                 "diff_close"
             ]
         );
-        assert_eq!(keys.commands(false, &Key::Tab), ["diff_switch_focus"]);
+        assert_eq!(
+            keys.commands(false, &Key::Tab),
+            ["prompt.autocomplete.complete", "diff_switch_focus"]
+        );
         assert!(keys.commands(false, &Key::Ctrl('t')).is_empty());
         assert_eq!(keys.display("command_list"), "⌃k, ⌃a shift+k");
         assert_eq!(keys.display("session_list"), "escape");
@@ -807,7 +827,11 @@ mod tests {
         assert!(keys.leader(&Key::Ctrl('x')));
         assert_eq!(
             keys.commands(false, &Key::Ctrl('p')),
-            ["command_list", "dialog.select.prev"]
+            [
+                "command_list",
+                "prompt.autocomplete.prev",
+                "dialog.select.prev"
+            ]
         );
         assert_eq!(keys.commands(true, &Key::Char('l')), ["session_list"]);
         assert_eq!(keys.commands(true, &Key::Char('m')), ["model_list"]);

@@ -1897,6 +1897,15 @@ impl App {
                 return self.workspace_key(&key, Some(action), dimensions.0);
             }
             let commands = self.keymap.commands(true, &key);
+            if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
+                return action;
+            }
+            if matches!(self.modal, Modal::None)
+                && self.slash.is_none()
+                && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit"))
+            {
+                return self.submit_prompt(dimensions.0);
+            }
             if matches!(self.modal, Modal::None)
                 && commands.contains(&crate::composer::ANSWER)
                 && let Some(next) = crate::composer::picker_answer(self)
@@ -1931,6 +1940,9 @@ impl App {
             };
         }
         let commands = self.keymap.commands(false, &key);
+        if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
+            return action;
+        }
         if matches!(self.modal, Modal::None)
             && key != Key::Enter
             && commands.contains(&crate::composer::ANSWER)
@@ -1938,55 +1950,6 @@ impl App {
             && (key != Key::Char('r') || matches!(next, crate::composer::Next::Answer(_)))
         {
             return self.compose(next);
-        }
-        if self.slash.is_some() && matches!(self.modal, Modal::None) {
-            let entries = crate::slash::catalog(self);
-            let shown = crate::slash::matches(
-                &entries,
-                crate::slash::search(&self.draft.text(), self.draft.cursor()),
-            );
-            let selected = self.slash.unwrap_or_default();
-            match key {
-                Key::Up | Key::Ctrl('p') => {
-                    if !shown.is_empty() {
-                        self.slash = Some(selected.checked_sub(1).unwrap_or(shown.len() - 1));
-                    }
-                    return Action::None;
-                }
-                Key::Down | Key::Ctrl('n') => {
-                    if !shown.is_empty() {
-                        self.slash = Some((selected + 1) % shown.len());
-                    }
-                    return Action::None;
-                }
-                Key::Escape => {
-                    self.hide_slash();
-                    return Action::None;
-                }
-                Key::Enter | Key::Tab => {
-                    let Some(entry) = shown
-                        .get(selected.min(shown.len().saturating_sub(1)))
-                        .map(|index| entries[*index].clone())
-                    else {
-                        return Action::None;
-                    };
-                    self.hide_slash();
-                    return match entry.command {
-                        Some(command)
-                            if !crate::drafting::arguments(command)
-                                && !crate::history::arguments(command) =>
-                        {
-                            self.run(command, dimensions.0)
-                        }
-                        _ => {
-                            self.draft.clear();
-                            self.draft.insert(&format!("/{} ", entry.name));
-                            Action::None
-                        }
-                    };
-                }
-                _ => {}
-            }
         }
         if matches!(self.modal, Modal::None)
             && let Some(next) = crate::composer::key(self, &key)
@@ -2578,61 +2541,10 @@ impl App {
             Key::Ctrl('d') if self.draft.text().is_empty() && commands.contains(&"app_exit") => {
                 Action::Quit
             }
-            Key::Enter => {
-                if crate::composer::worker(self) {
-                    return Action::None;
-                }
-                if !self.draft.pasted {
-                    if let Some(next) = crate::actions::submit(self) {
-                        return self.act(next);
-                    }
-                    if let Some(next) = crate::drafting::submit(self) {
-                        return self.drafted(next);
-                    }
-                    if let Some(next) = crate::history::submit(self) {
-                        return self.history(next);
-                    }
-                    if let Some(command) = self
-                        .draft
-                        .text()
-                        .trim()
-                        .strip_prefix('/')
-                        .and_then(|name| crate::palette::slash(self, name))
-                    {
-                        self.draft.clear();
-                        return self.run(command, dimensions.0);
-                    }
-                    match self.draft.text().trim() {
-                        "/autonomous" => {
-                            self.draft.clear();
-                            return self.open_approval();
-                        }
-                        "/review" => {
-                            self.draft.clear();
-                            self.modal = Modal::Decisions(0);
-                            return Action::None;
-                        }
-                        "/pending" => {
-                            self.draft.clear();
-                            self.open_pending();
-                            return Action::None;
-                        }
-                        "/retry-send" => {
-                            if self.can_retry_send() {
-                                self.draft.clear();
-                            }
-                            return self.run(Command::RetrySend, dimensions.0);
-                        }
-                        "/discard-send" => {
-                            if self.has_send_recovery() {
-                                self.draft.clear();
-                            }
-                            return self.run(Command::DiscardSend, dimensions.0);
-                        }
-                        _ => {}
-                    }
-                }
-                self.send(Delivery::Steer)
+            _ if self.slash.is_none()
+                && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit")) =>
+            {
+                self.submit_prompt(dimensions.0)
             }
             Key::Ctrl('q') if crate::composer::worker(self) => Action::None,
             Key::Ctrl('q') => self.send(Delivery::Queue),
@@ -2861,6 +2773,110 @@ impl App {
                 Action::Output
             }
         }
+    }
+
+    fn submit_prompt(&mut self, width: usize) -> Action {
+        if crate::composer::worker(self) {
+            return Action::None;
+        }
+        if !self.draft.pasted {
+            if let Some(next) = crate::actions::submit(self) {
+                return self.act(next);
+            }
+            if let Some(next) = crate::drafting::submit(self) {
+                return self.drafted(next);
+            }
+            if let Some(next) = crate::history::submit(self) {
+                return self.history(next);
+            }
+            if let Some(command) = self
+                .draft
+                .text()
+                .trim()
+                .strip_prefix('/')
+                .and_then(|name| crate::palette::slash(self, name))
+            {
+                self.draft.clear();
+                return self.run(command, width);
+            }
+            match self.draft.text().trim() {
+                "/autonomous" => {
+                    self.draft.clear();
+                    return self.open_approval();
+                }
+                "/review" => {
+                    self.draft.clear();
+                    self.modal = Modal::Decisions(0);
+                    return Action::None;
+                }
+                "/pending" => {
+                    self.draft.clear();
+                    self.open_pending();
+                    return Action::None;
+                }
+                "/retry-send" => {
+                    if self.can_retry_send() {
+                        self.draft.clear();
+                    }
+                    return self.run(Command::RetrySend, width);
+                }
+                "/discard-send" => {
+                    if self.has_send_recovery() {
+                        self.draft.clear();
+                    }
+                    return self.run(Command::DiscardSend, width);
+                }
+                _ => {}
+            }
+        }
+        self.send(Delivery::Steer)
+    }
+
+    fn autocomplete_key(&mut self, commands: &[&str], width: usize) -> Option<Action> {
+        let selected = self.slash.filter(|_| matches!(self.modal, Modal::None))?;
+        if commands.contains(&"prompt.autocomplete.hide") {
+            self.hide_slash();
+            return Some(Action::None);
+        }
+        let command = commands.iter().find(|name| {
+            matches!(
+                **name,
+                "prompt.autocomplete.prev"
+                    | "prompt.autocomplete.next"
+                    | "prompt.autocomplete.select"
+                    | "prompt.autocomplete.complete"
+            )
+        })?;
+        let entries = crate::slash::catalog(self);
+        let shown = crate::slash::matches(
+            &entries,
+            crate::slash::search(&self.draft.text(), self.draft.cursor()),
+        );
+        if shown.is_empty() {
+            return Some(Action::None);
+        }
+        if *command == "prompt.autocomplete.prev" {
+            self.slash = Some(selected.checked_sub(1).unwrap_or(shown.len() - 1));
+            return Some(Action::None);
+        }
+        if *command == "prompt.autocomplete.next" {
+            self.slash = Some((selected + 1) % shown.len());
+            return Some(Action::None);
+        }
+        let entry = &entries[shown[selected.min(shown.len() - 1)]];
+        self.hide_slash();
+        Some(match entry.command {
+            Some(command)
+                if !crate::drafting::arguments(command) && !crate::history::arguments(command) =>
+            {
+                self.run(command, width)
+            }
+            _ => {
+                self.draft.clear();
+                self.draft.insert(&format!("/{} ", entry.name));
+                Action::None
+            }
+        })
     }
 
     fn hide_slash(&mut self) {
@@ -8833,6 +8849,67 @@ mod tests {
             ));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn configured_autocomplete_owns_its_keys_only_while_the_popup_is_open() {
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "prompt.autocomplete.prev": "ctrl+y",
+            "prompt.autocomplete.next": "ctrl+n",
+            "prompt.autocomplete.hide": "ctrl+g",
+            "prompt.autocomplete.select": "ctrl+s",
+            "prompt.autocomplete.complete": "<leader>f",
+            "input_submit": "ctrl+o",
+            "prompt_submit": "<leader>s",
+        }})));
+        let size = (110, 50);
+        let open = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.edit(Key::Char(c), size);
+            }
+        };
+        open(&mut app, "/mo");
+        app.edit(Key::Down, size);
+        assert_eq!(app.slash, Some(0));
+        app.edit(Key::Ctrl('n'), size);
+        assert_eq!(app.slash, Some(1));
+        app.edit(Key::Ctrl('y'), size);
+        assert_eq!(app.slash, Some(0));
+        app.edit(Key::Enter, size);
+        assert_eq!(app.slash, Some(0));
+        app.edit(Key::Ctrl('g'), size);
+        assert_eq!(app.slash, None);
+
+        open(&mut app, "/mo");
+        assert!(matches!(app.edit(Key::Ctrl('s'), size), Action::Models));
+        assert_eq!(app.slash, None);
+        app.modal = Modal::None;
+        open(&mut app, "/suggest");
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('f'), size);
+        assert_eq!(app.draft.text(), "/suggest ");
+        assert_eq!(app.slash, None);
+
+        app.draft.replace("/models");
+        app.edit(Key::Enter, size);
+        assert_eq!(app.draft.text(), "/models");
+        app.edit(Key::Ctrl('x'), size);
+        assert!(matches!(app.edit(Key::Char('s'), size), Action::Models));
+        app.modal = Modal::None;
+        app.draft.replace("/models");
+        assert!(matches!(app.edit(Key::Ctrl('o'), size), Action::Models));
+
+        app.modal = Modal::None;
+        app.edit(Key::Ctrl('p'), size);
+        app.edit(Key::Ctrl('s'), size);
+        assert!(matches!(app.modal, Modal::Commands(_)));
     }
 
     #[test]
