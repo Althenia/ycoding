@@ -1907,6 +1907,18 @@ impl App {
                     self.recall_focus = None;
                     if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
                         match hit {
+                            Hit::Toggle { target, .. } if target == "project-member-actions" => {
+                                if crate::composer::project_confirmation(self).is_none()
+                                    && let Some(key) = crate::project_members::inline_action_key(
+                                        &frame.lines[row].text,
+                                        col,
+                                    )
+                                    && let Some(next) = crate::composer::key(self, &key)
+                                {
+                                    return self.compose(next);
+                                }
+                                return Action::None;
+                            }
                             Hit::Toggle {
                                 message, target, ..
                             } if target == "project-member" => {
@@ -2066,7 +2078,9 @@ impl App {
             if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
                 return action;
             }
-            if self.edit_prompt_history(&commands) || self.edit_prompt_binding(&commands) {
+            if self.edit_prompt_history(&commands)
+                || self.edit_prompt_binding(&commands, dimensions)
+            {
                 return Action::None;
             }
             if matches!(self.modal, Modal::None)
@@ -2174,7 +2188,7 @@ impl App {
                 }
             }
         }
-        if self.edit_prompt_binding(&commands) {
+        if self.edit_prompt_binding(&commands, dimensions) {
             return Action::None;
         }
         if matches!(self.modal, Modal::None)
@@ -3048,10 +3062,19 @@ impl App {
         true
     }
 
-    fn edit_prompt_binding(&mut self, commands: &[&str]) -> bool {
+    fn edit_prompt_binding(&mut self, commands: &[&str], size: (usize, usize)) -> bool {
         use crate::composer_editor::DraftEdit;
         if !matches!(self.modal, Modal::None) || crate::composer::worker(self) {
             return false;
+        }
+        let visual_end = commands.contains(&"input_visual_line_end");
+        if visual_end || commands.contains(&"input_visual_line_home") {
+            if self.draft.text().is_empty() {
+                return false;
+            }
+            self.draft
+                .move_visual_edge(view::composer_width(self, size), visual_end);
+            return true;
         }
         let action = if commands.contains(&"input_word_forward") {
             DraftEdit::Forward
@@ -7673,6 +7696,39 @@ mod tests {
     }
 
     #[test]
+    fn composer_visual_edge_bindings_follow_the_current_input_width() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (14, 24);
+        app.draft.insert("abcdefghijklmnopq");
+        app.edit(Key::Home, size);
+        for key in crate::terminal::decode_input(b"\x1be") {
+            app.edit(key, size);
+        }
+        assert_eq!(app.draft.cursor(), 8);
+        app.edit(Key::Right, size);
+        for key in crate::terminal::decode_input(b"\x1ba") {
+            app.edit(key, size);
+        }
+        assert_eq!(app.draft.cursor(), 8);
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_visual_line_home": "ctrl+y",
+            "input_visual_line_end": "<leader>j",
+        }})));
+        app.edit(Key::Right, size);
+        app.edit(Key::Ctrl('y'), size);
+        assert_eq!(app.draft.cursor(), 8);
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('j'), size);
+        assert_eq!(app.draft.cursor(), 16);
+    }
+
+    #[test]
     fn composer_buffer_bindings_preserve_other_key_owners_and_allow_remapping() {
         let mut app = App::new(
             Location {
@@ -10357,7 +10413,37 @@ mod tests {
         assert!(app.composer.tab.is_none());
         assert_eq!(app.draft.text(), "Keep my Project draft");
         app.run(Command::ProjectMembers, size.0);
-        app.edit(Key::Char('n'), size);
+        let click_action = |app: &mut App, label| {
+            let frame = view::frame(app, size);
+            let (row, col) = frame
+                .lines
+                .iter()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    let offset = line.text.find(label)?;
+                    Some((row, crate::terminal::cell_width(&line.text[..offset])))
+                })
+                .unwrap();
+            app.edit(Key::Click { row, col }, size)
+        };
+        assert!(matches!(click_action(&mut app, "[a] Add"), Action::None));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("ADD SESSION"))
+        );
+        app.edit(Key::Escape, size);
+        assert!(matches!(click_action(&mut app, "[x] Remove"), Action::None));
+        assert!(crate::composer::project_confirmation(&app).is_some());
+        app.edit(Key::Escape, size);
+        app.edit(Key::Up, size);
+        assert!(matches!(click_action(&mut app, "(D) Delete"), Action::None));
+        assert!(crate::composer::project_confirmation(&app).is_none());
+        assert!(matches!(
+            click_action(&mut app, "[n] New session"),
+            Action::None
+        ));
         let frame = view::frame(&app, size);
         let cursor_row = usize::from(frame.cursor.expect("Project form has an editing caret").1);
         assert!(frame.lines[cursor_row].text.contains("Directory"));

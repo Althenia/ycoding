@@ -2049,11 +2049,7 @@ impl SessionGeometry {
     fn new(app: &App, (width, height): (usize, usize)) -> Self {
         let placement = crate::rail::placement(app, width);
         let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
-        let main = if placement == Some(crate::rail::Placement::Docked) {
-            width - rail_cols
-        } else {
-            width
-        };
+        let main = session_main_width(width, placement, rail_cols);
         let text_width = main.saturating_sub(6).max(1);
         let answering = app.answer_question().is_some();
         let (draft, caret) = if answering {
@@ -2217,6 +2213,35 @@ fn child_question_lines(
         }
     }
     lines
+}
+
+pub(crate) fn composer_width(app: &App, size: (usize, usize)) -> usize {
+    let (width, height, _) = dimensions(size);
+    if app.id.is_none() && app.receipt.is_none() && height >= 10 {
+        size.0
+            .saturating_sub(if size.0 >= 8 { 6 } else { 0 })
+            .max(1)
+    } else if height >= 14 {
+        let placement = crate::rail::placement(app, size.0);
+        let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, size.0));
+        session_main_width(size.0, placement, rail_cols)
+            .saturating_sub(6)
+            .max(1)
+    } else {
+        width.saturating_sub(2).max(1)
+    }
+}
+
+fn session_main_width(
+    width: usize,
+    placement: Option<crate::rail::Placement>,
+    rail_cols: usize,
+) -> usize {
+    if placement == Some(crate::rail::Placement::Docked) {
+        width.saturating_sub(rail_cols)
+    } else {
+        width
+    }
 }
 
 pub(crate) fn composer_hit(

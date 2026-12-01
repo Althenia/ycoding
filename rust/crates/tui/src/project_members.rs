@@ -45,6 +45,24 @@ pub(crate) struct View<'a> {
     pub busy: bool,
 }
 
+const INLINE_ACTIONS: [(char, &str); 5] = [
+    ('a', "[a] Add"),
+    ('n', "[n] New session"),
+    ('x', "[x] Remove"),
+    ('D', "[D] Delete"),
+    ('s', "[s] Settings"),
+];
+
+pub(crate) fn inline_action_key(row: &str, column: usize) -> Option<Key> {
+    INLINE_ACTIONS.iter().find_map(|(key, label)| {
+        let offset = row.find(label)?;
+        let start = crate::terminal::cell_width(&row[..offset]);
+        (start..start + label.len())
+            .contains(&column)
+            .then_some(Key::Char(*key))
+    })
+}
+
 impl Pane {
     pub fn new(project: &Project, current: Option<&str>, mode: Mode) -> Self {
         let index = project
@@ -356,19 +374,24 @@ impl Pane {
                 false,
             );
         }
-        let remove = if self.can_remove(view.project) {
-            "[x] Remove  [D] Delete"
-        } else {
-            "(x) Remove  (D) Delete"
-        };
+        let action_row = height.saturating_sub(1);
+        let interactive = !view.busy && self.failure.is_none();
         let actions = if view.busy {
             "Saving…".into()
         } else if let Some(error) = &self.failure {
             crate::terminal::safe(error)
         } else {
-            format!("[a] Add  [n] New session  {remove}  [s] Settings")
+            INLINE_ACTIONS
+                .iter()
+                .map(|(key, label)| match (*key, self.can_remove(view.project)) {
+                    ('x', false) => "(x) Remove",
+                    ('D', false) => "(D) Delete",
+                    _ => label,
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
         };
-        canvas.text(1, height.saturating_sub(1), width, &actions, QUIET, false);
+        canvas.text(1, action_row, width, &actions, QUIET, false);
         let mut frame = canvas.frame(None);
         for (line, member) in frame
             .lines
@@ -380,6 +403,13 @@ impl Pane {
             line.hit = Some(crate::terminal::Hit::Toggle {
                 target: "project-member".into(),
                 message: member.session.clone(),
+                part: String::new(),
+            });
+        }
+        if interactive && let Some(line) = frame.lines.get_mut(action_row) {
+            line.hit = Some(crate::terminal::Hit::Toggle {
+                target: "project-member-actions".into(),
+                message: String::new(),
                 part: String::new(),
             });
         }

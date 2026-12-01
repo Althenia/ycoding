@@ -30,6 +30,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("prompt.autocomplete.complete", "tab"),
     ("prompt_submit", "none"),
     ("input_submit", "return"),
+    ("input_visual_line_home", "alt+a"),
+    ("input_visual_line_end", "alt+e"),
     ("input_buffer_home", "home"),
     ("input_buffer_end", "end"),
     ("input_delete_line", "ctrl+shift+d"),

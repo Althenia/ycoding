@@ -250,6 +250,72 @@ impl Editor {
         *self = Self::default();
     }
 
+    pub fn move_visual_edge(&mut self, width: usize, end: bool) {
+        let width = width.max(1);
+        let text = self.buffer.visible();
+        let cursor = self.buffer.visible_cursor();
+        let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+        let finish = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |at| cursor + at);
+        let before = terminal::wrap(&text[start..cursor], width);
+        let mut row = before.len().saturating_sub(1);
+        if before
+            .last()
+            .is_some_and(|line| terminal::cell_width(line) >= width)
+        {
+            row += 1;
+        }
+        let mut row_start = start;
+        let mut cells = 0;
+        let mut target = None;
+        for (offset, grapheme) in text[start..finish].grapheme_indices(true) {
+            let at = start + offset;
+            let length = terminal::cell_width(&terminal::safe_multiline(grapheme));
+            if length > width {
+                if at > row_start {
+                    if row == 0 {
+                        target = Some((row_start, at));
+                        break;
+                    }
+                    row -= 1;
+                }
+                let next = at + grapheme.len();
+                if row == 0 {
+                    target = Some((at, next));
+                    break;
+                }
+                row -= 1;
+                row_start = next;
+                cells = 0;
+            } else {
+                if cells + length > width {
+                    if row == 0 {
+                        target = Some((row_start, at));
+                        break;
+                    }
+                    row -= 1;
+                    row_start = at;
+                    cells = 0;
+                }
+                cells += length;
+            }
+        }
+        let (first, last) = target.unwrap_or(if row == 0 {
+            (row_start, finish)
+        } else {
+            (finish, finish)
+        });
+        let target = if end { last } else { first };
+        let target = self
+            .buffer
+            .tokens
+            .iter()
+            .find(|token| token.start < target && target < token.end)
+            .map_or(target, |token| if end { token.start } else { token.end });
+        self.buffer.place(target);
+    }
+
     pub fn edit_bound(&mut self, action: DraftEdit) {
         let text = self.buffer.visible();
         match action {
@@ -415,6 +481,34 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_edges_use_wrapped_logical_rows_and_never_split_a_token() {
+        let mut editor = Editor::default();
+        editor.insert("ab雪cd\ne\u{301}f");
+        editor.buffer.place("ab".len());
+        editor.move_visual_edge(5, true);
+        assert_eq!(editor.cursor(), "ab雪c".len());
+        editor.buffer.place("ab雪cd".len());
+        editor.move_visual_edge(5, false);
+        assert_eq!(editor.cursor(), "ab雪c".len());
+        editor.edit_bound(DraftEdit::BufferEnd);
+        editor.move_visual_edge(5, false);
+        assert_eq!(editor.cursor(), "ab雪cd\n".len());
+
+        editor.clear();
+        editor.insert("hi ");
+        editor.attach(vec![clipboard::File {
+            name: "staged.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        editor.insert("tail");
+        editor.move_to_start();
+        editor.move_visual_edge(6, true);
+        assert_eq!(editor.cursor(), 3);
+        assert_eq!(editor.attachments().len(), 1);
+    }
 
     #[test]
     fn bound_line_deletion_keeps_complete_graphemes_and_attachment_ranges() {
