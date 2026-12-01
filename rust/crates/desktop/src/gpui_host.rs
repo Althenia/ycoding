@@ -153,6 +153,8 @@ enum Action {
     SessionFilter(usize),
     PinMode,
     Presentation(PresentationChange),
+    OpenAppearance,
+    CloseAppearance,
     Attention(preferences::Attention),
     Model(ui::ModelChoice),
     ModelKey(InputCommand),
@@ -243,6 +245,8 @@ struct Desktop {
     layout: Layout,
     layout_path: PathBuf,
     appearance: presentation::Presentation,
+    appearance_dialog: Option<panels::AppearanceDialog>,
+    settings_appearance_focus: FocusHandle,
     companion: companion::Panel,
     attention: attention::Attention,
     attention_output: AttentionOutput,
@@ -504,6 +508,8 @@ impl Desktop {
             layout,
             layout_path,
             appearance,
+            appearance_dialog: None,
+            settings_appearance_focus: cx.focus_handle(),
             companion,
             attention_output: AttentionOutput::new(attention),
             attention: Default::default(),
@@ -968,7 +974,7 @@ impl Desktop {
             shortcuts: self.shortcuts.overrides().clone(),
             palette: self.palette.is_open(),
             recording: self.shortcuts.recording() && self.state.page == Page::Settings,
-            tools: self.tools.is_some(),
+            tools: self.tools.is_some() || self.appearance_dialog.is_some(),
         };
         let (announcement, error) = view::connection_announcement(
             &self.state.connection,
@@ -1276,6 +1282,14 @@ impl Desktop {
 
 impl Desktop {
     fn handle(&mut self, action: Action, window: &mut Window, cx: &mut Context<Root>) {
+        if self.appearance_dialog.is_some()
+            && !matches!(
+                action,
+                Action::Presentation(_) | Action::CloseAppearance | Action::Traverse(_)
+            )
+        {
+            return;
+        }
         if self.tools.is_some() && !matches!(action, Action::Tool(_) | Action::Traverse(_)) {
             return;
         }
@@ -1668,6 +1682,10 @@ impl Desktop {
                     cx.open_url(&release.release_url);
                 }
             }
+            Action::OpenAppearance => {
+                self.open_appearance(Some(self.settings_appearance_focus.clone()), window, cx);
+            }
+            Action::CloseAppearance => self.close_appearance(window, cx),
             Action::BackendSettingsRefresh => self.sync_backend_settings(true),
             Action::BackendSettingsChange(change) => {
                 self.confirm_backend_settings(change, window, cx)
@@ -1834,7 +1852,12 @@ impl Desktop {
                 self.draft_sync = true;
                 self.caret = 0;
             }
-            self.effect(effect, window, cx);
+            if matches!(effect, palette::Effect::Appearance) {
+                let opener = self.composer.focus_handle(cx);
+                self.open_appearance(Some(opener), window, cx);
+            } else {
+                self.effect(effect, window, cx);
+            }
             return;
         }
         if self.state.chat.session.is_some() && !self.draft.locked() {
@@ -2209,7 +2232,7 @@ impl Desktop {
                 window,
                 cx,
             ),
-            palette::Effect::Appearance => self.dispatch(Intent::Show(Page::Settings)),
+            palette::Effect::Appearance => self.open_appearance(window.focused(cx), window, cx),
             palette::Effect::Note(text) => self.notice = Some(text),
             palette::Effect::Panel(tab) => self.open_system(tab),
             palette::Effect::Processes => self.dispatch(Intent::Show(Page::Team)),
@@ -2515,6 +2538,17 @@ impl Desktop {
             divider: edge,
             ..
         } = palette;
+        if let Some(dialog) = &self.appearance_dialog {
+            // AppKit inputs are separate native views. The modal owns the rendered surface.
+            return panels::appearance_panel(
+                dialog,
+                self.appearance,
+                palette,
+                self.notice(),
+                self.sender.clone(),
+            )
+            .into_any_element();
+        }
         if self.tools.is_some() {
             return div()
                 .size_full()

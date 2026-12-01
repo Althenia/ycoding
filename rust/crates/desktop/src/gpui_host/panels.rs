@@ -76,10 +76,15 @@ impl Desktop {
         panel = panel.child(self.desktop_update_panel(&state));
         panel = panel.child(title("Appearance"));
         panel = panel
-            .child(color_scheme_choices(
-                self.appearance.theme,
-                self.sender.clone(),
-            ))
+            .child(
+                self.button(
+                    "open-appearance",
+                    "Open Appearance",
+                    None,
+                    Action::OpenAppearance,
+                )
+                .track_focus(&self.settings_appearance_focus),
+            )
             .child(self.button(
                 "animations",
                 "Motion",
@@ -1188,9 +1193,150 @@ impl Desktop {
     }
 }
 
-fn color_scheme_choices(selected: &str, sender: mpsc::UnboundedSender<Action>) -> Div {
+pub(super) struct AppearanceDialog {
+    opener: Option<FocusHandle>,
+    themes: [FocusHandle; palette::THEMES.len()],
+}
+
+impl Desktop {
+    pub(super) fn open_appearance(
+        &mut self,
+        opener: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let dialog = AppearanceDialog {
+            opener,
+            themes: std::array::from_fn(|_| cx.focus_handle()),
+        };
+        let selected = palette::THEMES
+            .iter()
+            .position(|(id, _, _)| *id == self.appearance.theme)
+            .unwrap_or(0);
+        window.focus(&dialog.themes[selected], cx);
+        self.appearance_dialog = Some(dialog);
+    }
+
+    pub(super) fn close_appearance(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(dialog) = self.appearance_dialog.take() {
+            let focus = dialog.opener.unwrap_or_else(|| self.focus.clone());
+            window.focus(&focus, cx);
+        }
+    }
+}
+
+pub(super) fn appearance_panel(
+    dialog: &AppearanceDialog,
+    appearance: presentation::Presentation,
+    colors: presentation::ShellPalette,
+    notice: Option<&str>,
+    sender: mpsc::UnboundedSender<Action>,
+) -> Div {
+    let keyboard = sender.clone();
+    let selected = gpui_view::action_button(
+        "appearance-animations".into(),
+        if appearance.animations {
+            "Animations on"
+        } else {
+            "Animations off"
+        }
+        .into(),
+        "Animations".into(),
+        Some(appearance.animations),
+        Rc::new({
+            let sender = sender.clone();
+            move || {
+                let _ = sender.send(Action::Presentation(PresentationChange::Animations(
+                    !appearance.animations,
+                )));
+            }
+        }),
+    )
+    .debug_selector(|| "appearance-animations".into());
+    let close = gpui_view::action_button(
+        "appearance-close".into(),
+        "Close".into(),
+        "Close Appearance".into(),
+        None,
+        Rc::new({
+            let sender = sender.clone();
+            move || {
+                let _ = sender.send(Action::CloseAppearance);
+            }
+        }),
+    )
+    .debug_selector(|| "appearance-close".into());
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(rgb(colors.canvas))
+        .text_color(rgb(colors.ink))
+        .child(
+            column()
+                .id("appearance-dialog")
+                .debug_selector(|| "appearance-dialog".into())
+                .role(Role::Dialog)
+                .aria_label("Appearance")
+                .w(px(560.))
+                .max_w_full()
+                .max_h_full()
+                .min_h_0()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(colors.subtle))
+                .bg(rgb(colors.chrome))
+                .on_key_down(move |event, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "escape" => {
+                            let _ = keyboard.send(Action::CloseAppearance);
+                        }
+                        "tab" => {
+                            if event.keystroke.modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
+                            }
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .child(title("Appearance"))
+                        .child(close),
+                )
+                .child(scroll_panel(
+                    "appearance-themes",
+                    color_scheme_choices(appearance.theme, sender, &dialog.themes),
+                ))
+                .when_some(notice, |dialog, notice| {
+                    dialog.child(
+                        div()
+                            .id("appearance-notice")
+                            .role(Role::Alert)
+                            .child(view::safe_text(notice)),
+                    )
+                })
+                .child(div().flex_none().child(selected)),
+        )
+}
+
+fn color_scheme_choices(
+    selected: &str,
+    sender: mpsc::UnboundedSender<Action>,
+    focus: &[FocusHandle; palette::THEMES.len()],
+) -> Div {
     let mut choices = div().flex().flex_wrap().gap_2();
-    for (theme, name, description) in palette::THEMES {
+    for ((theme, name, description), focus) in palette::THEMES.into_iter().zip(focus) {
         let mut preview = div().flex().gap_1();
         for &system_dark in if theme == "system" {
             &[false, true][..]
@@ -1243,16 +1389,18 @@ fn color_scheme_choices(selected: &str, sender: mpsc::UnboundedSender<Action>) -
                     let _ = sender.send(Action::Presentation(PresentationChange::Theme(theme)));
                 }),
             )
+            .debug_selector(|| format!("color-scheme-{theme}"))
+            .track_focus(focus)
             .w(px(220.))
             .max_w_full(),
         );
     }
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child("Color scheme")
-        .child(choices)
+    div().flex().flex_col().gap_1().child("Color scheme").child(
+        choices
+            .id("appearance-schemes")
+            .role(Role::Group)
+            .aria_label("Desktop theme"),
+    )
 }
 
 #[cfg(test)]
@@ -1263,16 +1411,22 @@ mod appearance_tests {
     fn settings_color_scheme_choices_activate_from_keyboard_and_pointer(
         cx: &mut gpui::TestAppContext,
     ) {
-        struct Appearance(mpsc::UnboundedSender<Action>);
+        struct Appearance {
+            sender: mpsc::UnboundedSender<Action>,
+            focus: [FocusHandle; palette::THEMES.len()],
+        }
 
         impl Render for Appearance {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                color_scheme_choices("system", self.0.clone())
+                color_scheme_choices("system", self.sender.clone(), &self.focus)
             }
         }
 
         let (sender, mut actions) = mpsc::unbounded_channel();
-        let (_, cx) = cx.add_window_view(move |_, _| Appearance(sender));
+        let (_, cx) = cx.add_window_view(move |_, cx| Appearance {
+            sender,
+            focus: std::array::from_fn(|_| cx.focus_handle()),
+        });
         cx.simulate_resize(gpui::size(px(420.), px(600.)));
         let system = cx.debug_bounds("color-scheme-system").unwrap();
         let light = cx.debug_bounds("color-scheme-light").unwrap();
@@ -1291,5 +1445,68 @@ mod appearance_tests {
             Ok(Action::Presentation(PresentationChange::Theme("light")))
         ));
         assert!(actions.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn appearance_dialog_bounds_and_keyboard_commands(cx: &mut gpui::TestAppContext) {
+        struct Fixture {
+            dialog: AppearanceDialog,
+            appearance: presentation::Presentation,
+            actions: mpsc::UnboundedSender<Action>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                appearance_panel(
+                    &self.dialog,
+                    self.appearance,
+                    presentation::shell_palette(self.appearance.theme, false),
+                    None,
+                    self.actions.clone(),
+                )
+            }
+        }
+
+        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
+            dialog: AppearanceDialog {
+                opener: None,
+                themes: std::array::from_fn(|_| cx.focus_handle()),
+            },
+            appearance: presentation::Presentation {
+                theme: "light",
+                ..Default::default()
+            },
+            actions,
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(600.)));
+        assert_eq!(
+            cx.debug_bounds("appearance-dialog").unwrap().size.width,
+            px(560.)
+        );
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                window.focus(&fixture.dialog.themes[1], cx)
+            });
+        });
+        cx.simulate_keystrokes("right alt-right ctrl-right shift-right cmd-right");
+        assert!(sent.try_recv().is_err());
+        cx.simulate_keystrokes("tab enter");
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Theme("dark")))
+        ));
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        let motion = cx.debug_bounds("appearance-animations").unwrap();
+        cx.simulate_click(motion.center(), Default::default());
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Animations(false)))
+        ));
+        let close = cx.debug_bounds("appearance-close").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        assert!(sent.try_recv().is_err());
     }
 }
