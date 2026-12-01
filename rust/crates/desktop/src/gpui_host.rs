@@ -648,6 +648,13 @@ impl Desktop {
             return attention_changed || composition_ended;
         }
         let prior_page = self.state.page;
+        if self.state.model_catalog_epoch != snapshot.model_catalog_epoch {
+            self.requested_models = None;
+            self.model = None;
+            self.model_cursor = None;
+            self.profile = None;
+            self.variant = None;
+        }
         if self.state.connection.revision() != revision {
             self.sent_requests.clear();
             self.sent_child_answers.clear();
@@ -2837,7 +2844,7 @@ impl Desktop {
                     .min_w_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.settings_scroll)
-                    .child(self.settings_panel(window, cx))
+                    .child(self.settings_panel(window, cx, palette))
                     .into_any_element(),
                 Page::Sessions => scroll_panel("sessions-overview", self.sessions_panel(&state))
                     .into_any_element(),

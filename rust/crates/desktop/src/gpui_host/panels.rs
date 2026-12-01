@@ -1,14 +1,19 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn settings_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
+    pub(super) fn settings_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        palette: presentation::ShellPalette,
+    ) -> Div {
         let state = self.state.clone();
-        let mut panel = column().child(title("Backend"));
+        let mut machine = column().child(title("Machine"));
         for (mode, label) in [
             (Mode::Shared, "Use a shared backend"),
             (Mode::Own, "Start my own backend"),
         ] {
-            panel = panel.child(
+            machine = machine.child(
                 self.button(
                     label,
                     label,
@@ -22,7 +27,7 @@ impl Desktop {
         }
         if view::shared_endpoint_visible(state.page, self.connection.mode) {
             let endpoint = self.connection.endpoint.clone();
-            panel = panel
+            machine = machine
                 .child("Shared endpoint (leave blank for managed discovery)")
                 .child(self.field(
                     "endpoint",
@@ -48,7 +53,7 @@ impl Desktop {
         } else {
             "Connect"
         };
-        panel = panel.child(
+        machine = machine.child(
             if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed) {
                 self.button("connect", connect, None, Action::Connect)
                     .into_any_element()
@@ -60,7 +65,7 @@ impl Desktop {
             phase,
             ui::ConnectionPhase::Idle | ui::ConnectionPhase::Disconnecting
         ) {
-            panel = panel.child(self.button(
+            machine = machine.child(self.button(
                 "disconnect",
                 "Disconnect",
                 None,
@@ -68,19 +73,37 @@ impl Desktop {
             ));
         }
         let mode = state.connection.mode.unwrap_or(state.settings.mode);
-        panel = panel.child(match mode {
+        machine = machine.child(match mode {
             Mode::Own => "Closing Desktop stops its private backend.",
             Mode::Shared => "Closing Desktop leaves its shared backend running.",
         });
-        panel = panel.child(self.backend_settings_panel(&state));
-        panel = panel.child(
+        machine = machine.child(self.backend_settings_panel(&state));
+        let wide = window.viewport_size().width >= px(1280.);
+        let machine = settings_primary_card(
+            "settings-machine",
+            "Machine & Backend",
+            machine,
+            palette,
+            wide,
+        );
+        let updates = settings_primary_card(
+            "settings-updates",
+            "Updates",
             desktop_update_panel(
                 &state.desktop_update,
                 &self.updates_focus,
                 self.sender.clone(),
-            )
-            .id("settings-updates")
-            .anchor_scroll(Some(self.updates_anchor.clone())),
+            ),
+            palette,
+            wide,
+        )
+        .anchor_scroll(Some(self.updates_anchor.clone()));
+        let mut panel = column().child(
+            column()
+                .gap_4()
+                .when(wide, |row| row.flex_row().items_start())
+                .child(machine)
+                .child(updates),
         );
         panel = panel.child(title("Appearance"));
         panel = panel
@@ -1174,6 +1197,29 @@ impl Desktop {
         panel = panel.child(scroll_panel("command-list", list));
         panel
     }
+}
+
+fn settings_primary_card(
+    id: &'static str,
+    label: &'static str,
+    body: Div,
+    palette: presentation::ShellPalette,
+    wide: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .scene_probe(id)
+        .role(Role::Group)
+        .aria_label(label)
+        .min_w_0()
+        .when(wide, |card| card.flex_1())
+        .when(!wide, |card| card.w_full())
+        .p_5()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(palette.subtle))
+        .bg(rgb(palette.raised))
+        .child(body)
 }
 
 fn desktop_update_panel(

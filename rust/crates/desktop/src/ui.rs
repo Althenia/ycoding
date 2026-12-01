@@ -103,6 +103,7 @@ pub struct State {
     pub usage_clear_pending: bool,
     pub usage: Read<AtRevision<crate::usage::Report>>,
     pub models: Read<AtRevision<ModelCatalog>>,
+    pub model_catalog_epoch: u64,
     pub recent_models: Option<AtRevision<Vec<(u64, ModelChoice)>>>,
     pub opened_directory: Option<AtRevision<Directory>>,
     pub send: Option<SendResult>,

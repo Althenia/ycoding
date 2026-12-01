@@ -236,6 +236,24 @@ pub struct Changes {
     pub partial: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn captured_diff_scope<'a>(
+    files: &'a [FileChange],
+    selected: Option<&str>,
+    single: bool,
+) -> (Option<&'a str>, &'a [FileChange]) {
+    let selection = files
+        .iter()
+        .find(|file| Some(file.path.as_str()) == selected)
+        .or(files.first());
+    let patches: &[FileChange] = if single {
+        selection.map_or(&[], std::slice::from_ref)
+    } else {
+        files
+    };
+    (selection.map(|file| file.path.as_str()), patches)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     pub id: String,
@@ -409,6 +427,27 @@ pub(crate) fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn full_changes_keeps_file_selection_and_applies_selected_only() {
+        let files: Vec<FileChange> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-captured-files.json"
+        ))
+        .unwrap();
+        let (selected, patches) = captured_diff_scope(&files, None, false);
+        assert_eq!(selected, Some("a.ts"));
+        assert_eq!(patches, files);
+        let (selected, patches) = captured_diff_scope(&files, Some("b.ts"), false);
+        assert_eq!(selected, Some("b.ts"));
+        assert_eq!(patches, files);
+        let (selected, patches) = captured_diff_scope(&files, selected, true);
+        assert_eq!(selected, Some("b.ts"));
+        assert_eq!(patches, &files[1..]);
+        let (selected, patches) = captured_diff_scope(&files[..1], selected, true);
+        assert_eq!(selected, Some("a.ts"));
+        assert_eq!(patches, &files[..1]);
+        assert_eq!(captured_diff_scope(&[], selected, true), (None, &[][..]));
+    }
 
     #[test]
     fn step_cache_reports_only_the_latest_response_and_preserves_missing_ratios() {

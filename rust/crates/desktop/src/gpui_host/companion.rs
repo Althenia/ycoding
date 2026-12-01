@@ -845,6 +845,11 @@ impl Desktop {
             if files.is_empty() {
                 body = body.child(empty);
             }
+            let (selected, patches) = crate::companion::captured_diff_scope(
+                files,
+                self.companion.path.as_deref(),
+                prefs.single,
+            );
             if full && prefs.tree {
                 let indexed = files
                     .iter()
@@ -857,11 +862,23 @@ impl Desktop {
                 body = body.child(self.change_tree(
                     &presentation::diff_file_tree(&paths),
                     &indexed,
-                    prefs.wrap,
+                    selected,
                 ));
             } else {
                 for file in files {
-                    body = self.change_row(body, file, &file.path, !full || prefs.wrap);
+                    let selected = if full {
+                        selected
+                    } else {
+                        self.companion.path.as_deref()
+                    };
+                    body = self.change_row(body, file, &file.path, selected, !full);
+                }
+            }
+            if full {
+                for file in patches {
+                    body = body
+                        .child(title(&view::safe_text(&file.path)))
+                        .child(captured_patch(&file.path, &file.patch, prefs.wrap));
                 }
             }
         }
@@ -872,20 +889,20 @@ impl Desktop {
         &self,
         nodes: &[presentation::DiffFileNode],
         files: &HashMap<&str, &crate::workspace::FileChange>,
-        wrap: bool,
+        selected: Option<&str>,
     ) -> Div {
         let mut rows = column();
         for node in nodes {
             if let Some(path) = node.path.as_deref()
                 && let Some(file) = files.get(path)
             {
-                rows = self.change_row(rows, file, &node.name, wrap);
+                rows = self.change_row(rows, file, &node.name, selected, false);
             }
             if !node.children.is_empty() {
                 if node.path.is_none() {
                     rows = rows.child(format!("{}/", view::safe_text(&node.name)));
                 }
-                rows = rows.child(self.change_tree(&node.children, files, wrap).pl_3());
+                rows = rows.child(self.change_tree(&node.children, files, selected).pl_3());
             }
         }
         rows
@@ -896,10 +913,11 @@ impl Desktop {
         body: Div,
         file: &crate::workspace::FileChange,
         label: &str,
-        wrap: bool,
+        selected: Option<&str>,
+        compact: bool,
     ) -> Div {
         let path = &file.path;
-        let selected = self.companion.path.as_deref() == Some(path.as_str());
+        let selected = selected == Some(path.as_str());
         let label = format!(
             "{} · +{} −{}",
             view::safe_text(label),
@@ -911,7 +929,7 @@ impl Desktop {
                 format!("companion-file-{path}"),
                 label,
                 Some(selected),
-                Action::File((!selected).then(|| path.clone())),
+                Action::File((!selected || !compact).then(|| path.clone())),
             )
             .aria_label(format!(
                 "{} · +{} −{}",
@@ -920,8 +938,8 @@ impl Desktop {
                 file.deletions
             )),
         )
-        .when(selected, |body| {
-            body.child(captured_patch(path, &file.patch, wrap))
+        .when(compact && selected, |body| {
+            body.child(captured_patch(path, &file.patch, true))
         })
     }
 
@@ -1481,6 +1499,15 @@ fn changes_display_controls(
                 ..prefs
             },
         ),
+        (
+            "captured-diff-single",
+            "Show selected file only",
+            prefs.single,
+            presentation::DiffPreferences {
+                single: !prefs.single,
+                ..prefs
+            },
+        ),
     ] {
         let submit = submit.clone();
         controls = controls.child(gpui_view::action_button(
@@ -1584,6 +1611,8 @@ mod tests {
         cx.simulate_keystrokes("enter");
         let tree = cx.debug_bounds("captured-diff-tree").unwrap();
         cx.simulate_click(tree.center(), Default::default());
+        let single = cx.debug_bounds("captured-diff-single").unwrap();
+        cx.simulate_click(single.center(), Default::default());
         assert_eq!(
             &*changes.borrow(),
             &[
@@ -1593,6 +1622,10 @@ mod tests {
                 }),
                 PresentationChange::Diff(presentation::DiffPreferences {
                     tree: false,
+                    ..prefs
+                }),
+                PresentationChange::Diff(presentation::DiffPreferences {
+                    single: true,
                     ..prefs
                 }),
             ]

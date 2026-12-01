@@ -337,6 +337,7 @@ enum Job {
     ServiceChanged {
         token: u64,
         revision: u64,
+        service: ui::Service,
         outcome: Result<ServiceResult, WorkspaceError>,
     },
     RemoteChanged(RemoteWrite, Result<Value, WorkspaceError>),
@@ -820,8 +821,9 @@ async fn run(
                         });
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
+                            let service = change.service();
                             let outcome = change_service(&workspace, revision, source, change, active).await;
-                            Job::ServiceChanged { token, revision, outcome }
+                            Job::ServiceChanged { token, revision, service, outcome }
                         });
                     }
                     Intent::ReadService { revision, source, service } => {
@@ -1369,8 +1371,10 @@ async fn run(
                             }
                         });
                     }
-                    Some(Ok(Job::ServiceChanged { token, revision, outcome })) => {
-                        if token != view.system_request || workspace.revision() != Some(revision) { continue; }
+                    Some(Ok(Job::ServiceChanged { token, revision, service, outcome })) => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        invalidate_provider_models(&mut view, &snapshot, service, &outcome);
+                        if token != view.system_request { continue; }
                         update(&snapshot, |state| {
                             state.system_busy = false;
                             match outcome {
@@ -2033,6 +2037,21 @@ fn remote_data(value: Value) -> Result<Value, WorkspaceError> {
 enum ServiceResult {
     Applied(Result<ui::SystemView, WorkspaceError>),
     Attempt(ui::ServiceAttempt),
+}
+
+fn invalidate_provider_models(
+    view: &mut View,
+    snapshot: &Snapshot,
+    service: ui::Service,
+    outcome: &Result<ServiceResult, WorkspaceError>,
+) {
+    if service == ui::Service::Providers && matches!(outcome, Ok(ServiceResult::Applied(_))) {
+        view.model_request = view.model_request.wrapping_add(1);
+        update(snapshot, |state| {
+            state.model_catalog_epoch = state.model_catalog_epoch.wrapping_add(1);
+            state.models = ui::Read::Unavailable;
+        });
+    }
 }
 
 async fn change_service(
@@ -5197,6 +5216,37 @@ mod workspace_page_tests {
         assert_eq!(updated.samples, ui::Read::Ready(Vec::new()));
         assert_eq!(updated.saved_permissions, ui::Read::Ready(Vec::new()));
         assert_eq!(client.calls().len(), 10);
+    }
+
+    #[test]
+    fn provider_changes_invalidate_pending_and_cached_model_inventory() {
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            model_request: 7,
+            ..View::default()
+        };
+        update(&snapshot, |state| state.models = ui::Read::Loading);
+        let pending = Ok(ServiceResult::Attempt(ui::ServiceAttempt {
+            integration: "fixture_provider".into(),
+            id: "con_fixture".into(),
+            oauth: true,
+            details: ui::DisplayValue::Empty,
+        }));
+        let rejected = Err(WorkspaceError::NotSent("fixture rejected"));
+        let applied = Ok(ServiceResult::Applied(Err(WorkspaceError::Read(
+            "provider inventory unavailable",
+        ))));
+        invalidate_provider_models(&mut view, &snapshot, ui::Service::Providers, &pending);
+        invalidate_provider_models(&mut view, &snapshot, ui::Service::Providers, &rejected);
+        invalidate_provider_models(&mut view, &snapshot, ui::Service::Mcp, &applied);
+        assert_eq!(view.model_request, 7);
+        assert_eq!(lock(&snapshot).model_catalog_epoch, 0);
+        assert!(matches!(lock(&snapshot).models, ui::Read::Loading));
+
+        invalidate_provider_models(&mut view, &snapshot, ui::Service::Providers, &applied);
+        assert_eq!(view.model_request, 8);
+        assert_eq!(lock(&snapshot).model_catalog_epoch, 1);
+        assert!(matches!(lock(&snapshot).models, ui::Read::Unavailable));
     }
 
     #[tokio::test]

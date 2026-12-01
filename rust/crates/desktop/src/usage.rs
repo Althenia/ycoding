@@ -1196,6 +1196,10 @@ fn stats_tokens(metrics: &Value) -> Option<String> {
 }
 
 fn metrics(value: &Value) -> Vec<String> {
+    report_metrics(value, false)
+}
+
+fn report_metrics(value: &Value, detailed: bool) -> Vec<String> {
     let mut lines = record(
         value,
         &[
@@ -1255,21 +1259,58 @@ fn metrics(value: &Value) -> Vec<String> {
         ],
     ));
     let speed = &value["speed"];
-    lines.extend(record(
-        speed,
-        &[
-            ("generationP50TokensPerSecond", "Measured median tok/s"),
-            ("generationP90TokensPerSecond", "Measured p90 tok/s"),
-            ("generationSamples", "Measured requests"),
-            ("providerTimedSamples", "Provider-timed"),
-            ("observedSamples", "Observed"),
-            ("outputTokensPerSecond", "Aggregate throughput tok/s"),
-            ("meanTokensPerSecond", "Mean per request tok/s"),
-            ("firstOutputP50Ms", "First output p50 ms"),
-            ("firstOutputP95Ms", "First output p95 ms"),
-            ("samples", "First-output latency samples"),
-        ],
-    ));
+    if detailed {
+        let generation: Vec<_> = [
+            ("generationP50TokensPerSecond", "median"),
+            ("generationP90TokensPerSecond", "p90"),
+            ("generationP95TokensPerSecond", "p95"),
+        ]
+        .into_iter()
+        .filter_map(|(field, label)| Some(format!("{label} {:.1} tok/s", speed[field].as_f64()?)))
+        .collect();
+        if !generation.is_empty() {
+            lines.push(format!("Measured generation {}", generation.join(" · ")));
+        }
+        let population: Vec<_> = [
+            ("generationSamples", "measured requests"),
+            ("providerTimedSamples", "provider-timed"),
+            ("observedSamples", "observed"),
+            ("samples", "first-output latency samples"),
+        ]
+        .into_iter()
+        .filter_map(|(field, label)| Some(format!("{} {label}", speed[field].as_u64()?)))
+        .collect();
+        if !population.is_empty() {
+            lines.push(population.join(" · "));
+        }
+        lines.extend(record(
+            speed,
+            &[
+                ("firstOutputP50Ms", "First output p50 ms"),
+                ("firstOutputP95Ms", "First output p95 ms"),
+                ("totalP50Ms", "Total p50 ms"),
+                ("totalP95Ms", "Total p95 ms"),
+                ("outputTokensPerSecond", "Aggregate throughput tok/s"),
+                ("meanTokensPerSecond", "Mean per request tok/s"),
+            ],
+        ));
+    } else {
+        lines.extend(record(
+            speed,
+            &[
+                ("generationP50TokensPerSecond", "Measured median tok/s"),
+                ("generationP90TokensPerSecond", "Measured p90 tok/s"),
+                ("generationSamples", "Measured requests"),
+                ("providerTimedSamples", "Provider-timed"),
+                ("observedSamples", "Observed"),
+                ("outputTokensPerSecond", "Aggregate throughput tok/s"),
+                ("meanTokensPerSecond", "Mean per request tok/s"),
+                ("firstOutputP50Ms", "First output p50 ms"),
+                ("firstOutputP95Ms", "First output p95 ms"),
+                ("samples", "First-output latency samples"),
+            ],
+        ));
+    }
     let coverage = &value["costCoverage"];
     if let Some(cost) = value["cost"].as_f64() {
         let partial = coverage["unpricedRequests"].as_u64().unwrap_or(0) > 0;
@@ -1333,7 +1374,11 @@ fn compact_count(value: f64) -> String {
 }
 
 fn accounting_metrics(value: &Value) -> Vec<String> {
-    let mut lines = metrics(value);
+    pricing_metrics(value, false)
+}
+
+fn pricing_metrics(value: &Value, detailed: bool) -> Vec<String> {
+    let mut lines = report_metrics(value, detailed);
     if let Some(cost) = value["cost"].as_f64() {
         if let Some(line) = lines.iter_mut().find(|line| line.starts_with("Cost $")) {
             let decimals = if value["costCoverage"].is_object() && cost > 0. && cost < 0.01 {
@@ -1945,7 +1990,7 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 report
                     .rows
                     .extend(entries(&breakdown["rows"]).filter_map(|entry| {
-                        let retained_key = text(entry, "key").filter(|_| matches!(group, Some("session" | "project")));
+                        let retained_key = text(entry, "key").filter(|_| !request_accounting);
                         let rendered = entry["label"].as_str();
                         let name = match (group, retained_key, rendered) {
                             (Some("session"), Some(key), label) if label.is_none_or(|label| label.trim().is_empty() || label == key) =>
@@ -1987,7 +2032,15 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                             row.accounting = AccountingTarget::from_dimensions(dimensions);
                         }
                         if let Some(key) = retained_key {
-                            let mut lines = accounting_metrics(entry);
+                            let mut lines = pricing_metrics(entry, true);
+                            if let Some(variant) = text(&entry["model"], "variant") {
+                                lines.push(format!("Selected effort {variant}"));
+                            }
+                            match text(dimensions, "profileState") {
+                                Some("provider-default") => lines.push("Provider default at request time".into()),
+                                Some("recorded") => lines.push("Recorded profile".into()),
+                                _ => {}
+                            }
                             if entry["cacheReadReported"] != true && token_count(entry) > 0 {
                                 lines.push("≥ marks a lower bound: the provider did not report every cache read.".into());
                             }
@@ -2455,6 +2508,67 @@ mod tests {
         }
         assert!(report.rows[2].lines.is_empty());
         assert!(present(&query, &json!({"status":"preparing"}), 1_800_000_000_000).preparing);
+    }
+
+    #[test]
+    fn usage_report_details_preserve_pinned_bun_measured_and_historical_profile_fields() {
+        for view in [
+            View::Models,
+            View::Daily,
+            View::Hourly,
+            View::Monthly,
+            View::Agents,
+        ] {
+            let mut query = Query {
+                view,
+                ..Default::default()
+            };
+            if view == View::Models {
+                query.group = Some("provider-profile-model");
+            }
+            let mut data = json!({
+                "status":"ready","breakdown":{"rows":[{
+                    "key":"typed-group","label":"Measured model","logical":2,"physical":3,
+                    "tokens":{"input":100,"output":10,"reasoning":2,"cache":{"read":20,"write":5}},
+                    "cost":10,"costProvenance":"recorded","costCoverage":{"pricedRequests":2,"unpricedRequests":1},
+                    "speed":{"generationSamples":4,"generationP50TokensPerSecond":30,
+                        "generationP90TokensPerSecond":60,"providerTimedSamples":1,"observedSamples":3,"samples":2}
+                }]}
+            });
+            if view == View::Models {
+                data["breakdown"]["rows"][0]["dimensions"] = json!({
+                    "group":"provider-profile-model","providerID":"openai","modelID":"shared","profileState":"provider-default"
+                });
+            }
+            let report = present(&query, &data, 0);
+            let detail = report.rows[1].detail.as_ref().unwrap();
+            assert_eq!(detail.key, "typed-group");
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("median 30.0 tok/s"))
+            );
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("4 measured requests"))
+            );
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line == "Cost $10.00 partial")
+            );
+            assert_eq!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line == "Provider default at request time"),
+                view == View::Models,
+            );
+        }
     }
 
     #[test]
