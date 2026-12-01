@@ -800,6 +800,7 @@ fn transcript_rows(
                             .into(),
                         text: text.into(),
                         markdown: Vec::new(),
+                        links: Vec::new(),
                     });
                 }
                 TranscriptBlock::Reasoning {
@@ -989,6 +990,7 @@ impl RenderOnce for TranscriptDisclosure {
                                 id: id.into(),
                                 text: text.into(),
                                 markdown: Vec::new(),
+                                links: Vec::new(),
                             }
                             .into_any_element()
                         }
@@ -1041,10 +1043,11 @@ fn reasoning_evidence(id: &str, source: &str) -> Div {
     {
         let id = format!("{id}-{index}");
         body = body.child(match block {
-            Block::Text { text, spans } => TranscriptText {
+            Block::Text { text, spans, links } => TranscriptText {
                 id: id.into(),
                 text: text.into(),
                 markdown: spans,
+                links,
             }
             .into_any_element(),
             Block::Code { language, text } => ReasoningCode {
@@ -1137,7 +1140,7 @@ impl RenderOnce for ReasoningCode {
                         div().font_family("JetBrains Mono")
                             .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
                             .when(wrapped, |text| text.flex_1().min_w_0().whitespace_normal())
-                            .child(TranscriptText { id: self.id, text: self.text, markdown: Vec::new() }),
+                            .child(TranscriptText { id: self.id, text: self.text, markdown: Vec::new(), links: Vec::new() }),
                     ),
             )
     }
@@ -1148,6 +1151,7 @@ struct TranscriptText {
     id: SharedString,
     text: SharedString,
     markdown: Vec<(Range<usize>, crate::reasoning_markdown::Style)>,
+    links: Vec<crate::reasoning_markdown::Link>,
 }
 
 struct TextSelection {
@@ -1193,6 +1197,10 @@ impl RenderOnce for TranscriptText {
                 let base = HighlightStyle {
                     font_weight: style.strong.then_some(gpui::FontWeight::SEMIBOLD),
                     font_style: style.italic.then_some(gpui::FontStyle::Italic),
+                    underline: style.link.then_some(gpui::UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
                     strikethrough: style.struck.then_some(gpui::StrikethroughStyle {
                         thickness: px(1.),
                         ..Default::default()
@@ -1238,6 +1246,35 @@ impl RenderOnce for TranscriptText {
             .track_focus(&focus)
             .cursor_text()
             .child(text)
+            .when(!self.links.is_empty(), |element| {
+                let layout = layout.clone();
+                let selection = selection.clone();
+                let text = self.text.clone();
+                let links = self.links;
+                element.on_click(move |event, _, cx| {
+                    let gpui::ClickEvent::Mouse(click) = event else {
+                        return;
+                    };
+                    if event.modifiers() != gpui::Modifiers::default()
+                        || !selection.read(cx).range(&text).is_empty()
+                    {
+                        return;
+                    }
+                    let (Ok(start), Ok(end)) = (
+                        layout.index_for_position(click.down.position),
+                        layout.index_for_position(click.up.position),
+                    ) else {
+                        return;
+                    };
+                    if let Some(link) = links
+                        .iter()
+                        .find(|link| link.range.contains(&start) && link.range.contains(&end))
+                    {
+                        cx.open_url(link.target.as_str());
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .on_mouse_down(MouseButton::Left, {
                 let selection = selection.clone();
                 let layout = layout.clone();

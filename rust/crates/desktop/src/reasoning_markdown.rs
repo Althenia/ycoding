@@ -8,6 +8,7 @@ pub(crate) struct Style {
     pub italic: bool,
     pub struck: bool,
     pub monospace: bool,
+    pub link: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -15,6 +16,7 @@ pub(crate) enum Block {
     Text {
         text: String,
         spans: Vec<(Range<usize>, Style)>,
+        links: Vec<Link>,
     },
     Code {
         language: String,
@@ -35,10 +37,22 @@ pub(crate) fn language_label(language: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Link {
+    pub range: Range<usize>,
+    pub target: url::Url,
+}
+
+fn allowed_target(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    matches!(url.scheme(), "http" | "https" | "mailto").then_some(url)
+}
+
 #[derive(Default)]
 struct Text {
     value: String,
     spans: Vec<(Range<usize>, Style)>,
+    links: Vec<Link>,
 }
 
 impl Text {
@@ -62,10 +76,12 @@ impl Text {
             blocks.push(Block::Text {
                 text: std::mem::take(&mut self.value),
                 spans: std::mem::take(&mut self.spans),
+                links: std::mem::take(&mut self.links),
             });
         } else {
             self.value.clear();
             self.spans.clear();
+            self.links.clear();
         }
     }
 }
@@ -75,6 +91,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
     let mut paragraph = Text::default();
     let mut code: Option<(String, String)> = None;
     let mut lists = Vec::<Option<u64>>::new();
+    let mut active_link = None;
     let (mut strong, mut italic, mut struck) = (0usize, 0usize, 0usize);
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(input, options) {
@@ -97,6 +114,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             italic: italic > 0,
             struck: struck > 0,
             monospace: false,
+            link: active_link.is_some(),
         };
         match event {
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -106,6 +124,20 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                     CodeBlockKind::Indented => "text",
                 };
                 code = Some((language.to_owned(), String::new()));
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                active_link =
+                    allowed_target(&dest_url).map(|target| (paragraph.value.len(), target));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((start, target)) = active_link.take()
+                    && start < paragraph.value.len()
+                {
+                    paragraph.links.push(Link {
+                        range: start..paragraph.value.len(),
+                        target,
+                    });
+                }
             }
             Event::Start(Tag::Strong | Tag::Heading { .. }) => strong += 1,
             Event::End(TagEnd::Strong) => strong = strong.saturating_sub(1),
@@ -184,6 +216,24 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_links_keep_selectable_labels_and_allow_only_web_and_mail_targets() {
+        let blocks = parse(
+            "[**🧪 docs**](https://example.test/a) [mail](mailto:user@example.test) [blocked](javascript:alert) [local](file:///etc/hosts)",
+        );
+        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+            panic!("unexpected blocks {blocks:?}");
+        };
+        assert_eq!(text, "🧪 docs mail blocked local");
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text[links[0].range.clone()], "🧪 docs");
+        assert_eq!(links[0].target.as_str(), "https://example.test/a");
+        assert_eq!(links[1].target.as_str(), "mailto:user@example.test");
+        assert!(spans.iter().any(|(range, style)| {
+            style.link && style.strong && &text[range.clone()] == "🧪 docs"
+        }));
+    }
+
+    #[test]
     fn reasoning_markdown_keeps_selectable_text_and_exact_fenced_code() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/reasoning-markdown-journey.json"
@@ -194,8 +244,9 @@ mod tests {
             Block::Text {
                 text: heading,
                 spans: heading_spans,
+                ..
             },
-            Block::Text { text, spans },
+            Block::Text { text, spans, .. },
             Block::Text { text: first, .. },
             Block::Text { text: second, .. },
             Block::Code {

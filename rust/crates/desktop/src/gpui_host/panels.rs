@@ -1525,6 +1525,7 @@ pub(super) fn appearance_panel(
     .track_focus(&dialog.close);
     let modal = column()
         .id("appearance-dialog")
+        .gap_0()
         .relative()
         .occlude()
         .debug_selector(|| "appearance-dialog".into())
@@ -1534,8 +1535,8 @@ pub(super) fn appearance_panel(
         .max_w_full()
         .max_h_full()
         .min_h_0()
-        .p_3()
-        .rounded_md()
+        .rounded_lg()
+        .overflow_hidden()
         .border_1()
         .border_color(rgb(colors.subtle))
         .bg(rgb(colors.raised))
@@ -1566,8 +1567,14 @@ pub(super) fn appearance_panel(
         })
         .child(
             div()
+                .scene_probe("appearance-heading")
+                .debug_selector(|| "appearance-heading".into())
                 .flex_none()
                 .flex()
+                .h(px(40.))
+                .px_4()
+                .border_b_1()
+                .border_color(rgb(colors.divider))
                 .justify_between()
                 .items_center()
                 .child(title("Appearance"))
@@ -1575,22 +1582,30 @@ pub(super) fn appearance_panel(
         )
         .child(scroll_panel(
             "appearance-themes",
-            color_scheme_choices(appearance.theme, sender, &dialog.themes),
-        ))
-        .when_some(notice, |dialog, notice| {
-            dialog.child(
-                div()
-                    .id("appearance-notice")
-                    .role(Role::Alert)
-                    .child(view::safe_text(notice)),
-            )
-        })
-        .child(div().flex_none().child(selected));
+            column()
+                .p_4()
+                .gap_3()
+                .child(color_scheme_choices(
+                    appearance.theme,
+                    sender,
+                    &dialog.themes,
+                ))
+                .when_some(notice, |body, notice| {
+                    body.child(
+                        div()
+                            .id("appearance-notice")
+                            .role(Role::Alert)
+                            .child(view::safe_text(notice)),
+                    )
+                })
+                .child(selected),
+        ));
     let modal = if dialog.closing {
         modal
             .with_animation(
                 "appearance-exit",
-                gpui::Animation::new(APPEARANCE_EXIT),
+                gpui::Animation::new(APPEARANCE_EXIT)
+                    .with_easing(|time| presentation::appearance_easing(time, true)),
                 |modal, progress| modal.top(px(8. * progress)).opacity(1. - progress),
             )
             .into_any_element()
@@ -1599,7 +1614,7 @@ pub(super) fn appearance_panel(
             .with_animation(
                 "appearance-enter",
                 gpui::Animation::new(Duration::from_millis(220))
-                    .with_easing(gpui::ease_out_quint()),
+                    .with_easing(|time| presentation::appearance_easing(time, false)),
                 |modal, progress| modal.top(px(8. * (1. - progress))),
             )
             .into_any_element()
@@ -1620,7 +1635,8 @@ pub(super) fn appearance_panel(
         backdrop
             .with_animation(
                 "appearance-backdrop-exit",
-                gpui::Animation::new(APPEARANCE_EXIT),
+                gpui::Animation::new(APPEARANCE_EXIT)
+                    .with_easing(|time| presentation::appearance_easing(time, true)),
                 |backdrop, progress| backdrop.opacity(1. - progress),
             )
             .into_any_element()
@@ -2074,6 +2090,10 @@ mod appearance_tests {
         assert_eq!(
             cx.debug_bounds("appearance-dialog").unwrap().size.width,
             px(560.)
+        );
+        assert_eq!(
+            cx.debug_bounds("appearance-heading").unwrap().size.height,
+            px(40.)
         );
         cx.update(|window, cx| {
             fixture.update(cx, |fixture, cx| {

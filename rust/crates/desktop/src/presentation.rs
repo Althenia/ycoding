@@ -4,6 +4,28 @@ use serde_json::{Value, json};
 pub const COMPANION_DOCK_MIN_WIDTH: f64 = 1181.0;
 pub const THEME_UNLISTED: &str = "Choose a listed theme from Appearance.";
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn appearance_easing(time: f32, exiting: bool) -> f32 {
+    if time <= 0. || time >= 1. {
+        return time.clamp(0., 1.);
+    }
+    // Match the Bun entrance and exit cubic-bezier tokens. Both have y controls 0 and 1.
+    let (x1, x2) = if exiting { (0.4, 1.) } else { (0., 0.2) };
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..20 {
+        let t = (low + high) * 0.5;
+        let u = 1. - t;
+        let x = t * (3. * u * (u * x1 + t * x2) + t * t);
+        if x < time {
+            low = t;
+        } else {
+            high = t;
+        }
+    }
+    let t = (low + high) * 0.5;
+    t * t * (3. - 2. * t)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Grouping {
     Auto,
@@ -329,6 +351,20 @@ fn build_tree(entries: &[(&str, Vec<&str>)]) -> Vec<DiffFileNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_motion_matches_desktop_cubic_bezier_tokens() {
+        assert_eq!(appearance_easing(0., false), 0.);
+        assert_eq!(appearance_easing(1., true), 1.);
+        for (time, entrance, exit) in [
+            (0.25, 0.577_573, 0.098_627),
+            (0.5, 0.839_245, 0.324_815),
+            (0.75, 0.964_216, 0.630_085),
+        ] {
+            assert!((appearance_easing(time, false) - entrance).abs() < 0.000_01);
+            assert!((appearance_easing(time, true) - exit).abs() < 0.000_01);
+        }
+    }
 
     #[test]
     fn parsing_keeps_valid_fields_and_defaults_the_rest() {
