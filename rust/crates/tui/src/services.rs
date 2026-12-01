@@ -11,7 +11,10 @@ use crate::{
 use crossterm::style::ContentStyle;
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
 use serde_json::{Value, json};
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 use tokio::time::timeout;
 use ycoding_client::{Client, Location, Scope};
 use ycoding_schema::{
@@ -297,6 +300,12 @@ impl BrowserControl {
     }
 }
 
+pub(crate) enum BrowserRegistration {
+    Pending,
+    Registered,
+    Rejected,
+}
+
 pub(crate) enum BrowserStatus {
     Loading,
     Controlling(BrowserControl),
@@ -306,6 +315,7 @@ pub(crate) enum BrowserStatus {
         invalid: bool,
     },
     Starting,
+    CancelStarting(Instant),
     Reported {
         state: isolated_browser::State,
         control: Option<BrowserControl>,
@@ -393,7 +403,10 @@ impl IsolatedBrowser {
     fn pending(&self) -> bool {
         matches!(
             self.status,
-            BrowserStatus::Controlling(_) | BrowserStatus::Stopping | BrowserStatus::Starting
+            BrowserStatus::Controlling(_)
+                | BrowserStatus::Stopping
+                | BrowserStatus::Starting
+                | BrowserStatus::CancelStarting(_)
         )
     }
 
@@ -430,6 +443,9 @@ impl IsolatedBrowser {
                 BrowserStatus::Controlling(action) => (action.pending_label(), None, None),
                 BrowserStatus::Stopping => ("Stopping", None, None),
                 BrowserStatus::Starting => ("Starting isolated browser…", None, None),
+                BrowserStatus::CancelStarting(_) => {
+                    ("Waiting to stop browser startup…", None, None)
+                }
                 BrowserStatus::StartPrompt { .. } => unreachable!("current prompt rendered above"),
                 BrowserStatus::Failed(message) => ("Status unknown", Some(message.as_str()), None),
                 BrowserStatus::Reported {
@@ -479,7 +495,9 @@ impl IsolatedBrowser {
             Some(BrowserControl::Resume) => shortcuts.push("p resume"),
             None => {}
         }
-        if self.can_stop(app) {
+        if self.can_stop(app)
+            || (self.origin.current(app) && matches!(self.status, BrowserStatus::Starting))
+        {
             shortcuts.push("x stop");
         }
         if !self.pending() {
@@ -615,6 +633,7 @@ pub(crate) enum Request {
     IsolatedBrowserControl(BrowserOrigin, BrowserControl),
     IsolatedBrowserStop(BrowserOrigin),
     IsolatedBrowserStart(BrowserOrigin, String),
+    IsolatedBrowserCancelCheck(BrowserOrigin, bool),
     KeepAwakeSet(bool),
     Remote(u64, Option<bool>),
     Telemetry,
@@ -633,6 +652,7 @@ pub(crate) enum Response {
     IsolatedBrowserControl(BrowserOrigin, Result<BrowserStatus, String>),
     IsolatedBrowserStop(BrowserOrigin, Result<(), String>),
     IsolatedBrowserStart(BrowserOrigin, Result<(), String>),
+    IsolatedBrowserCancelCheck(BrowserOrigin, BrowserRegistration, BrowserStatus),
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
@@ -1488,6 +1508,20 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                 browser.notice = None;
                 (true, Next::None)
             }
+            Key::Char('x')
+                if browser.origin.current(app)
+                    && matches!(browser.status, BrowserStatus::Starting) =>
+            {
+                browser.status =
+                    BrowserStatus::CancelStarting(Instant::now() + BROWSER_START_TIMEOUT);
+                (
+                    true,
+                    Next::Requests(vec![Request::IsolatedBrowserCancelCheck(
+                        browser.origin.clone(),
+                        false,
+                    )]),
+                )
+            }
             Key::Char('x') if browser.can_stop(app) => {
                 let Some(origin) = BrowserOrigin::capture(app) else {
                     return (true, Next::None);
@@ -2002,6 +2036,13 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             .and_then(|reply| reply.map(|_| ()).map_err(crate::actions::failure));
             Response::IsolatedBrowserStart(origin, result)
         }
+        Request::IsolatedBrowserCancelCheck(origin, delayed) => {
+            if delayed {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let result = isolated_browser_status(client, &origin.session).await;
+            isolated_browser_cancel_result(origin, result)
+        }
         Request::KeepAwakeGet => {
             Response::KeepAwake(None, data(machine("keepAwake.get", json!({})).await))
         }
@@ -2102,6 +2143,29 @@ async fn isolated_browser_status(
     .map_err(|_| "Reading isolated browser status timed out.".to_owned())?
     .map_err(crate::actions::failure)?;
     decode_isolated_browser_status(result)
+}
+
+fn isolated_browser_cancel_result(
+    origin: BrowserOrigin,
+    result: Result<isolated_browser::Status, String>,
+) -> Response {
+    let registration = match &result {
+        Ok(status)
+            if status.tab.as_ref().is_some_and(|tab| {
+                tab.session_id.as_lossless() != &LosslessString::from(origin.session.as_str())
+            }) =>
+        {
+            BrowserRegistration::Rejected
+        }
+        Ok(status)
+            if status.instance_id.is_some() && status.state != isolated_browser::State::Stopped =>
+        {
+            BrowserRegistration::Registered
+        }
+        _ => BrowserRegistration::Pending,
+    };
+    let status = BrowserStatus::read(&origin.session, result);
+    Response::IsolatedBrowserCancelCheck(origin, registration, status)
 }
 
 fn isolated_browser_start_payload(session: &str, url: &str) -> Value {
@@ -2213,6 +2277,26 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
                     .is_err()
                     .then_some("Start result was uncertain. Checking current status.");
                 return Some(Request::IsolatedBrowser(origin));
+            }
+        }
+        Response::IsolatedBrowserCancelCheck(origin, registration, status) => {
+            if origin.current(app)
+                && let Modal::Service(dialog) = &mut app.modal
+                && let Dialog::IsolatedBrowser(browser) = dialog.as_mut()
+                && browser.origin == origin
+                && let BrowserStatus::CancelStarting(deadline) = browser.status
+            {
+                if matches!(registration, BrowserRegistration::Registered) {
+                    browser.status = BrowserStatus::Stopping;
+                    return Some(Request::IsolatedBrowserStop(origin));
+                }
+                if matches!(registration, BrowserRegistration::Pending) && Instant::now() < deadline
+                {
+                    return Some(Request::IsolatedBrowserCancelCheck(origin, true));
+                }
+                browser.status = status;
+                browser.notice =
+                    Some("Could not confirm startup cancellation. Refresh browser status.");
             }
         }
         Response::KeepAwake(None, result) => {
@@ -2866,8 +2950,8 @@ mod tests {
             json!({"params": {"sessionID": session}, "payload": {"url": text}})
         );
         assert!(render(&app, size).contains("Starting isolated browser"));
-        assert!(!render(&app, size).contains("x stop"));
-        for stroke in [Key::Enter, Key::Char('s'), Key::Char('x'), Key::Char('r')] {
+        assert!(render(&app, size).contains("x stop"));
+        for stroke in [Key::Enter, Key::Char('s'), Key::Char('r')] {
             assert!(matches!(key(&mut app, stroke, size), Next::None));
         }
         let lost = || Response::IsolatedBrowserStart(origin.clone(), Err("lost reply".into()));
@@ -2909,6 +2993,74 @@ mod tests {
             .is_none()
         );
         assert!(render(&app, size).contains("Status unknown"));
+    }
+
+    #[test]
+    fn isolated_browser_cancel_waits_for_delayed_registration() {
+        use super::isolated_browser_cancel_result;
+
+        let mut app = app();
+        let size = (50, 20);
+        let read = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+        let stopped = json!({"data": {"mode": "isolated", "state": "stopped"}});
+        settle(&mut app, browser_read_result(read, stopped.clone()));
+        assert!(matches!(key(&mut app, Key::Char('s'), size), Next::None));
+        assert!(matches!(
+            key(&mut app, Key::Paste("https://example.test".into()), size),
+            Next::None
+        ));
+        let Next::Requests(start) = key(&mut app, Key::Enter, size) else {
+            panic!("expected Start");
+        };
+        let [Request::IsolatedBrowserStart(origin, _)] = start.as_slice() else {
+            panic!("expected only Start");
+        };
+        let Next::Requests(check) = key(&mut app, Key::Char('x'), size) else {
+            panic!("expected status check");
+        };
+        assert!(matches!(
+            check.as_slice(),
+            [Request::IsolatedBrowserCancelCheck(actual, false)] if actual == origin
+        ));
+        assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+
+        let observed = |body| {
+            isolated_browser_cancel_result(
+                origin.clone(),
+                decode_isolated_browser_status(wire::encode(body)),
+            )
+        };
+        assert!(matches!(
+            settle(&mut app, observed(stopped.clone())),
+            Some(Request::IsolatedBrowserCancelCheck(actual, true)) if actual == *origin
+        ));
+        assert!(
+            settle(
+                &mut app,
+                Response::IsolatedBrowserStart(origin.clone(), Ok(()))
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            settle(&mut app, isolated_browser_cancel_result(origin.clone(), Err("status timeout".into()))),
+            Some(Request::IsolatedBrowserCancelCheck(actual, true)) if actual == *origin
+        ));
+        let registered = || {
+            observed(json!({
+                "data": { "mode": "isolated", "state": "starting", "instanceID": "ibrowser_fixture" }
+            }))
+        };
+        assert!(matches!(
+            settle(&mut app, registered()),
+            Some(Request::IsolatedBrowserStop(actual)) if actual == *origin
+        ));
+        assert!(settle(&mut app, registered()).is_none());
+        assert!(matches!(
+            settle(&mut app, Response::IsolatedBrowserStop(origin.clone(), Ok(()))),
+            Some(Request::IsolatedBrowser(actual)) if actual == *origin
+        ));
+        settle(&mut app, browser_read_result(origin.clone(), stopped));
+        assert!(render(&app, size).contains("Stopped"));
     }
 
     fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {
