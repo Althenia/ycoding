@@ -286,7 +286,14 @@ impl Pane {
     ) -> crate::terminal::Frame {
         let mut canvas = Canvas::filled((width, height), crate::dialog::PANEL);
         if self.mode != Mode::Members {
-            let caret = self.render(&mut canvas, (0, 0, width, height), view, clock, None, "", 0);
+            let caret = self.render(
+                &mut canvas,
+                (0, 0, width, height),
+                view,
+                (clock, None),
+                "",
+                0,
+            );
             return canvas.frame(caret);
         }
         let members = Self::members(view.project);
@@ -384,12 +391,12 @@ impl Pane {
         canvas: &mut Canvas,
         area: (usize, usize, usize, usize),
         view: &View,
-        clock: u64,
-        loaded_at: Option<u64>,
+        timing: (u64, Option<u64>),
         home: &str,
         tick: usize,
     ) -> Option<(u16, u16)> {
         let (x, y, w, h) = area;
+        let (clock, loaded_at) = timing;
         let project = view.project;
         let left = x + 1;
         let right = x + w.saturating_sub(1);

@@ -1032,7 +1032,7 @@ impl Projects {
                 current: self.current.as_deref(),
                 busy: self.busy == Some(Origin::Pane),
             };
-            return pane.render(canvas, inner, &view, clock, self.loaded_at, home, tick);
+            return pane.render(canvas, inner, &view, (clock, self.loaded_at), home, tick);
         }
         let rows = self.rows();
         let detail = if self.view == View::New && !self.draft.fresh {
