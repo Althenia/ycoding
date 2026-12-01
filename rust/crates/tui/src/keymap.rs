@@ -381,10 +381,14 @@ impl Keymap {
             .collect()
     }
 
+    pub(crate) fn uses_leader(&self, name: &str) -> bool {
+        self.sequences(name).iter().any(|sequence| sequence.leader)
+    }
+
     pub(crate) fn move_picker_uses_leader(&self) -> bool {
         MOVE_PICKER_ACTIONS
             .iter()
-            .any(|(name, _)| self.sequences(name).iter().any(|sequence| sequence.leader))
+            .any(|(name, _)| self.uses_leader(name))
     }
 
     pub(crate) fn move_picker(&self, leader: bool, key: &Key) -> Option<MovePickerAction> {
@@ -406,7 +410,7 @@ impl Keymap {
             "input_delete_word_forward",
         ]
         .into_iter()
-        .any(|name| self.sequences(name).iter().any(|sequence| sequence.leader))
+        .any(|name| self.uses_leader(name))
     }
 
     pub(crate) fn prediction_hint(&self, hide_right: bool) -> String {

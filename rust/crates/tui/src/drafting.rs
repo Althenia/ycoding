@@ -102,8 +102,15 @@ impl CopyOwner {
 }
 
 enum CopyDialog {
-    Name { input: Editor, project: String },
-    Busy { owner: CopyOwner, stage: CopyStage },
+    Name {
+        input: Editor,
+        project: String,
+        leader: Option<Instant>,
+    },
+    Busy {
+        owner: CopyOwner,
+        stage: CopyStage,
+    },
     Notice(String),
 }
 
@@ -703,6 +710,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     CopyDialog::Name {
                         input,
                         project: project.clone(),
+                        leader: None,
                     }
                 };
                 app.drafting.copy = Some(input);
@@ -1190,8 +1198,20 @@ fn copy_key(app: &mut App, key: Key) -> Next {
         } if key == Key::Escape => {
             app.drafting.copy = None;
         }
-        CopyDialog::Name { input, project } => {
-            if key == Key::Enter && writable {
+        CopyDialog::Name {
+            input,
+            project,
+            leader,
+        } => {
+            const GENERATE: &str = "dialog.project_copy.generate";
+            if app.keymap.uses_leader(GENERATE) && app.keymap.leader(&key) {
+                *leader = Some(Instant::now());
+                return Next::None;
+            }
+            let prefixed = leader
+                .take()
+                .is_some_and(|started| started.elapsed() <= app.settings.leader_timeout());
+            if !prefixed && key == Key::Enter && writable {
                 let Some(name) = copy_slug(&input.text()) else {
                     return Next::None;
                 };
@@ -1216,19 +1236,17 @@ fn copy_key(app: &mut App, key: Key) -> Next {
                 });
                 return Next::Op(Op::Copy(Box::new(CopyRequest::Prepare(owner, name))));
             }
-            if app
-                .keymap
-                .commands(false, &key)
-                .contains(&"dialog.project_copy.generate")
-            {
+            if app.keymap.commands(prefixed, &key).contains(&GENERATE) {
                 if let Some(name) = copy_slug("") {
                     input.clear();
                     input.insert(&name);
                 }
-            } else if !matches!(
-                key,
-                Key::Enter | Key::Newline | Key::Tab | Key::Click { .. } | Key::Wheel { .. }
-            ) {
+            } else if !prefixed
+                && !matches!(
+                    key,
+                    Key::Enter | Key::Newline | Key::Tab | Key::Click { .. } | Key::Wheel { .. }
+                )
+            {
                 input.edit(key);
             }
         }
@@ -3428,6 +3446,44 @@ mod tests {
         assert_eq!(name, "palette-keyboard-copy");
         assert_eq!(owner.project, "proj_palette_keyboard");
         owner
+    }
+
+    #[test]
+    fn move_copy_name_generation_accepts_its_own_leader_sequence() {
+        let mut app = copy_app();
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "dialog.move_session.new": "f8",
+            "dialog.move_session.refresh": "<leader>r",
+            "dialog.project_copy.generate": "<leader>g",
+        }})));
+        let generation = app.drafting.generation;
+        assert_eq!(app.drafting_key(Key::Function(8, false), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Tab, SIZE), None);
+        assert_eq!(app.drafting_key(Key::Ctrl('x'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Char('r'), SIZE), None);
+        assert_eq!(app.drafting.generation, generation);
+        assert!(matches!(
+            &app.drafting.copy,
+            Some(CopyDialog::Name { input, .. }) if input.text() == "Palette keyboard (copy)"
+        ));
+
+        assert_eq!(app.drafting_key(Key::Ctrl('x'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Enter, SIZE), None);
+        assert_eq!(app.drafting_key(Key::Ctrl('x'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Char('g'), SIZE), None);
+        let Some(CopyDialog::Name { input, .. }) = &app.drafting.copy else {
+            panic!("Generate should keep the name editor open");
+        };
+        let name = input.text();
+        let (adjective, noun) = name.split_once('-').expect("adjective-noun");
+        assert!(COPY_ADJECTIVES.contains(&adjective));
+        assert!(COPY_NOUNS.contains(&noun));
+        assert_eq!(input.cursor(), name.len());
+        assert_eq!(app.drafting.generation, generation);
+        let Some(Op::Copy(request)) = app.drafting_key(Key::Enter, SIZE) else {
+            panic!("Enter should explicitly confirm the generated name");
+        };
+        assert!(matches!(*request, CopyRequest::Prepare(_, actual) if actual == name));
     }
 
     #[test]
