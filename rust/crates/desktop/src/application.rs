@@ -4213,10 +4213,23 @@ impl Workspace {
             self.read(lease, "server.get", machine(), json!({}))
         );
         snapshot.section("Remote", remote.and_then(remote_data));
-        snapshot.section("Dots",dots.and_then(|value| {
-            let data = field(&value,"data")?;
-            Ok(json!({"access":pick(field(data,"access")?,&["enabled","revision"]),"configuration":pick(field(data,"configuration")?,&["ready"]),"connection":pick(field(data,"connection")?,&["state"])}))
-        }));
+        let dots = dots.and_then(|value| {
+            let data = field(&value, "data")?;
+            let status = json!({
+                "access": pick(field(data, "access")?, &["enabled", "revision"]),
+                "configuration": pick(field(data, "configuration")?, &["ready"]),
+                "connection": pick(field(data, "connection")?, &["state"]),
+            });
+            let attachment = data.get("computer").map_or_else(
+                || json!("Not reported"),
+                |computer| pick(computer, &["state", "readiness", "usableForTasks"]),
+            );
+            snapshot
+                .sections
+                .insert(crate::management::DOTS_COMPUTER_ATTACHMENT, attachment);
+            Ok(status)
+        });
+        snapshot.section("Dots", dots);
         snapshot.section(
             "Server URLs",
             server.and_then(|value| {
@@ -5533,6 +5546,84 @@ mod workspace_page_tests {
         );
         assert_eq!(fields["available"], ui::DisplayValue::Flag(true));
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dots_attachment_is_reported_separately_without_target_identifiers() {
+        use crate::management::{DOTS_COMPUTER_ATTACHMENT, Tab, body};
+        for response in [
+            Some(json!({
+                "state": "attached",
+                "readiness": "connected",
+                "usableForTasks": true,
+                "target": {"dotID": "dot_synthetic", "threadID": "thread_synthetic",
+                    "environmentID": "env_synthetic", "revision": "a".repeat(64)},
+            })),
+            Some(json!({"state": "detached"})),
+            Some(Value::Null),
+            None,
+        ] {
+            let reported = response.clone();
+            let client = workspace_support::Script::new(move |request| {
+                let response = response.clone();
+                Box::pin(async move {
+                    if workspace_support::operation(&request).diagnostic_name != "dots.get" {
+                        return Err(crate::client::ClientError::Unavailable);
+                    }
+                    assert_eq!(request.scope.target, Some(machine()));
+                    let Some(response) = response else {
+                        return Err(crate::client::ClientError::Unavailable);
+                    };
+                    let mut data = json!({
+                        "access": {"enabled": true, "revision": 1},
+                        "configuration": {"ready": true},
+                        "connection": {"state": "connected"},
+                    });
+                    if !response.is_null() {
+                        data["computer"] = response;
+                    }
+                    Ok(workspace_support::success(request, json!({"data": data})))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let snapshot = workspace
+                .system_snapshot(Source::Directory(None))
+                .await
+                .unwrap();
+            let attachment = snapshot.value.sections.get(DOTS_COMPUTER_ATTACHMENT);
+            let expected = reported.map(|value| {
+                if value.is_null() {
+                    json!("Not reported")
+                } else {
+                    pick(&value, &["state", "readiness", "usableForTasks"])
+                }
+            });
+            assert_eq!(attachment, expected.as_ref());
+            if let Some(attachment) = attachment {
+                assert!(attachment.get("target").is_none());
+            }
+            let system = system_view(ui::ModelSource::Directory(None), snapshot.value, None);
+            let dots = body(&system, Tab::Dots, None, false);
+            assert_eq!(
+                dots.rows
+                    .iter()
+                    .any(|row| row.title == DOTS_COMPUTER_ATTACHMENT),
+                expected.is_some()
+            );
+            assert_eq!(
+                dots.notices
+                    .iter()
+                    .any(|notice| notice.starts_with("Dots could not")),
+                expected.is_none()
+            );
+            assert!(
+                body(&system, Tab::RemotePairing, None, false)
+                    .rows
+                    .iter()
+                    .all(|row| row.title != DOTS_COMPUTER_ATTACHMENT)
+            );
+        }
     }
 
     #[tokio::test]

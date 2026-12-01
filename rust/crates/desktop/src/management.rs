@@ -5,6 +5,7 @@ use crate::ui::{
 
 pub const TITLE: &str = "System and Session tools";
 pub const PLUGINS_NOTE: &str = "Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.";
+pub(crate) const DOTS_COMPUTER_ATTACHMENT: &str = "Computer attachment";
 pub const DOTS_NOTE: &str =
     "Dots access and computer attachment are separate from the remote Session relay.";
 pub const NO_PAIRING: &str = "No pairing secret has been issued in this dialog.";
@@ -108,7 +109,7 @@ impl Tab {
             ],
             Self::RemotePairing => &["Remote"],
             Self::Plugins => &["Plugins"],
-            Self::Dots => &["Dots"],
+            Self::Dots => &["Dots", DOTS_COMPUTER_ATTACHMENT],
             Self::Providers => &["Providers"],
             Self::Mcp => &["MCP servers", "MCP resources", "MCP templates"],
         }
