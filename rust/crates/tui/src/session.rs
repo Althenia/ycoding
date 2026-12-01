@@ -172,6 +172,7 @@ pub(crate) enum Modal {
     #[default]
     None,
     Commands(crate::dialog::Select),
+    Scrap,
     Agents(crate::dialog::Select),
     Mcp(crate::mcp::Dialog),
     Approval(usize),
@@ -1642,6 +1643,11 @@ impl App {
                                 && item["placementMessageID"] == old["placementMessageID"]
                         })
                     });
+                    if let (Some(old), Some(index), Some(offset)) = (old, index, detail.as_mut())
+                        && old["files"] != groups[index]["files"]
+                    {
+                        *offset = 0;
+                    }
                     *selected = index.unwrap_or(0);
                     if index.is_none() {
                         *detail = None;
@@ -2056,6 +2062,14 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        if matches!(self.modal, Modal::Scrap) {
+            return if key == Key::Escape {
+                self.modal = Modal::None;
+                Action::Landing
+            } else {
+                Action::None
+            };
+        }
         let key = if key.is_newline_stroke()
             && (!matches!(self.modal, Modal::None)
                 || self.recall_focus.is_some()
@@ -3081,7 +3095,36 @@ impl App {
                 return Action::None;
             }
             Modal::Changes { selected, detail } => {
-                let step = dimensions.1.saturating_sub(4).max(1);
+                let room = dimensions.1.saturating_sub(4);
+                let step = room.max(1);
+                if let Some(offset) = detail
+                    && matches!(
+                        key,
+                        Key::Down | Key::PageDown | Key::Up | Key::PageUp | Key::Home | Key::End
+                    )
+                {
+                    let limit = self.changes.get(*selected).map_or(0, |group| {
+                        view::captured_picker_rows(
+                            group,
+                            dimensions,
+                            self.settings.diff_viewer().2,
+                            self.settings.diff_wrap(),
+                        )
+                        .len()
+                        .saturating_sub(room)
+                    });
+                    let shown = (*offset).min(limit);
+                    *offset = match key {
+                        Key::Home => 0,
+                        Key::End => limit,
+                        Key::Down => shown.saturating_add(1).min(limit),
+                        Key::PageDown => shown.saturating_add(step).min(limit),
+                        Key::Up => shown.saturating_sub(1),
+                        Key::PageUp => shown.saturating_sub(step),
+                        _ => unreachable!(),
+                    };
+                    return Action::None;
+                }
                 match key {
                     Key::Escape if detail.is_some() => *detail = None,
                     Key::Escape => self.modal = Modal::None,
@@ -3091,21 +3134,13 @@ impl App {
                     }
                     Key::Down | Key::PageDown => {
                         let n = if key == Key::PageDown { step } else { 1 };
-                        if let Some(offset) = detail {
-                            *offset = offset.saturating_add(n);
-                        } else {
-                            *selected = selected
-                                .saturating_add(n)
-                                .min(self.changes.len().saturating_sub(1));
-                        }
+                        *selected = selected
+                            .saturating_add(n)
+                            .min(self.changes.len().saturating_sub(1));
                     }
                     Key::Up | Key::PageUp => {
                         let n = if key == Key::PageUp { step } else { 1 };
-                        if let Some(offset) = detail {
-                            *offset = offset.saturating_sub(n);
-                        } else {
-                            *selected = selected.saturating_sub(n);
-                        }
+                        *selected = selected.saturating_sub(n);
                     }
                     _ => {}
                 }
@@ -3243,6 +3278,7 @@ impl App {
                 }
                 return Action::None;
             }
+            Modal::Scrap => return Action::None,
             Modal::None => {}
         }
         match key {
@@ -3896,6 +3932,10 @@ impl App {
             }
             Command::Chrome => {
                 self.modal = Modal::Chrome(0);
+                Action::None
+            }
+            Command::Scrap => {
+                self.modal = Modal::Scrap;
                 Action::None
             }
             Command::Exit => Action::Quit,
@@ -8059,6 +8099,47 @@ mod tests {
     }
 
     #[test]
+    fn bundled_scrap_opens_from_palette_and_returns_home() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_current".into()),
+        );
+        let size = (80, 24);
+        app.edit(Key::Ctrl('p'), size);
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        for character in "Open scrap screen".chars() {
+            app.edit(Key::Char(character), size);
+        }
+        app.edit(Key::Enter, size);
+        assert!(matches!(app.modal, Modal::Scrap));
+
+        let frame = crate::view::frame(&app, size);
+        assert!(frame.cursor.is_none());
+        assert_eq!(frame.lines.len(), 24);
+        assert!(
+            frame.lines[..23]
+                .iter()
+                .all(|line| line.text.trim().is_empty())
+        );
+        assert_eq!(frame.lines[23].text.len(), 80);
+        assert!(frame.lines[23].text.starts_with(" ~/code/ycoding"));
+        assert!(frame.lines[23].text.ends_with("esc home "));
+        assert_eq!(
+            crate::view::frame(&app, (10, 1)).lines[0].text,
+            " esc home "
+        );
+        assert!(matches!(app.edit(Key::Char('x'), size), Action::None));
+        assert!(matches!(app.modal, Modal::Scrap));
+        assert!(matches!(app.edit(Key::Escape, size), Action::Landing));
+        app.landing();
+        assert!(app.id.is_none());
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
     fn new_session_returns_to_home_without_creating_a_session() {
         let mut app = App::new(
             Location {
@@ -11736,13 +11817,107 @@ mod tests {
             view::frame(&app, size)
                 .lines
                 .iter()
-                .any(|line| line.text.trim() == "+new")
+                .any(|line| line.text.contains("+ new"))
         );
         app.edit(Key::Escape, size);
         assert!(matches!(
             app.modal,
             Modal::Changes {
                 selected: 0,
+                detail: None
+            }
+        ));
+    }
+
+    #[test]
+    fn captured_file_picker_keeps_exact_evidence_and_reverses_at_the_scroll_boundary() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_root".into()),
+        );
+        let size = (123, 24);
+        let first = json!({"path":"a.txt","placementMessageID":"msg_a","files":[
+            {"path":"a.txt","diff":"@@ -1 +1 @@\n-before\n+first"}
+        ]});
+        let patch = format!(
+            "@@ -0,0 +1,32 @@\n{}",
+            (0..32)
+                .map(|index| format!("+target {index}\n"))
+                .collect::<String>()
+        );
+        let second = json!({"path":"b.txt","placementMessageID":"msg_b","files":[
+            {"path":"b.txt","diff":patch},
+            {"path":"foreign.txt","diff":"@@ -0,0 +1 @@\n+unrelated"}
+        ]});
+        app.changes = vec![first.clone(), second.clone()];
+        app.modal = Modal::Changes {
+            selected: 0,
+            detail: None,
+        };
+        app.edit(Key::Down, size);
+        app.edit(Key::Enter, size);
+        let opened = view::frame(&app, size);
+        assert!(
+            opened
+                .lines
+                .iter()
+                .any(|line| line.text.contains("+ target 0"))
+        );
+        assert!(
+            !opened
+                .lines
+                .iter()
+                .any(|line| line.text.contains("@@") || line.text.contains("unrelated"))
+        );
+        for _ in 0..5 {
+            app.edit(Key::PageDown, size);
+        }
+        let Modal::Changes {
+            detail: Some(bottom),
+            ..
+        } = app.modal
+        else {
+            panic!("detail retained")
+        };
+        assert!(bottom > 0);
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("target 31"))
+        );
+        app.edit(Key::Up, size);
+        assert!(
+            matches!(app.modal, Modal::Changes { detail: Some(offset), .. } if offset + 1 == bottom)
+        );
+        app.changes_result(Ok(vec![second.clone(), first.clone()]));
+        assert!(
+            matches!(app.modal, Modal::Changes { selected: 0, detail: Some(offset) } if offset + 1 == bottom)
+        );
+        let mut unavailable = second;
+        unavailable["files"] = json!([{"path":"b.txt","diff":"","unavailable":true}]);
+        app.changes_result(Ok(vec![first, unavailable]));
+        assert!(matches!(
+            app.modal,
+            Modal::Changes {
+                selected: 1,
+                detail: Some(0)
+            }
+        ));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Diff unavailable"))
+        );
+        app.edit(Key::Escape, size);
+        assert!(matches!(
+            app.modal,
+            Modal::Changes {
+                selected: 1,
                 detail: None
             }
         ));

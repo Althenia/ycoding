@@ -121,6 +121,37 @@ fn dimensions((width, height): (usize, usize)) -> (usize, usize, usize) {
     (width.saturating_sub(inset * 2).max(1), height, inset)
 }
 
+pub(crate) fn captured_picker_rows(
+    group: &Value,
+    size: (usize, usize),
+    split: Option<bool>,
+    wrap: bool,
+) -> Vec<Line> {
+    let (width, _, _) = dimensions(size);
+    let Some(path) = field(group, "path") else {
+        return vec![Line::new("Diff unavailable", Ink::Subdued)];
+    };
+    let mut rows = Vec::new();
+    for file in group["files"].as_array().into_iter().flatten() {
+        if field(file, "path") != Some(path) {
+            continue;
+        }
+        let patch = field(file, "diff")
+            .filter(|_| file["unavailable"] != true)
+            .map(|text| crate::message::captured_diff(text, path, width, split, wrap))
+            .unwrap_or_default();
+        if patch.is_empty() {
+            rows.push(Line::new("Diff unavailable", Ink::Subdued));
+        } else {
+            rows.extend(patch);
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Line::new("Diff unavailable", Ink::Subdued));
+    }
+    rows
+}
+
 fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let mut messages = app.transcript.messages.iter().collect::<Vec<_>>();
     for entry in &app.recall.entries {
@@ -336,6 +367,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                             if let Some(text) = field(file, "diff") {
                                 changes.extend(crate::message::captured_diff(
                                     text,
+                                    path,
                                     width,
                                     app.settings.diff_viewer().2,
                                     app.settings.diff_wrap(),
@@ -969,7 +1001,54 @@ fn landing_draft(app: &App, (width, height): (usize, usize)) -> LandingDraft {
     }
 }
 
+fn scrap_frame((width, height): (usize, usize)) -> Frame {
+    let mut lines = vec![Line::new("", Ink::Normal); height.saturating_sub(1)];
+    if width > 0 && height > 0 {
+        let path = "~/code/ycoding";
+        let hint = "esc home";
+        let footer = if width >= path.len() + hint.len() + 3 {
+            let gap = width - path.len() - hint.len() - 2;
+            format!(" {path}{:gap$}{hint} ", "")
+        } else if width >= hint.len() + 2 {
+            format!("{:>right$} ", hint, right = width - 1)
+        } else {
+            terminal::trim_cells(hint, width)
+        };
+        lines.push(Line::new(footer, Ink::ElevatedSubdued));
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
 pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
+    let scrap = matches!(app.modal, Modal::Scrap);
+    let mut frame = if scrap {
+        scrap_frame(size)
+    } else {
+        workspace_frame(app, size)
+    };
+    let reconnect = app.reconnect_overlay_age(std::time::Instant::now());
+    if let Some(age) = reconnect {
+        frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
+    }
+    if crate::system::mode(app) == "light" {
+        crate::theme::apply_light(&mut frame, crate::history::theme(app));
+    } else {
+        crate::theme::apply(&mut frame, crate::history::theme(app));
+    }
+    if !scrap
+        && reconnect.is_none()
+        && let Some(selection) = &app.text_selection
+    {
+        selection.highlight(&mut frame);
+    }
+    frame
+}
+
+fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
     let palette = matches!(
         app.modal,
         Modal::Commands(_)
@@ -1023,20 +1102,6 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             confirm.overlay(&mut frame, size)
         }
         _ => {}
-    }
-    let reconnect = app.reconnect_overlay_age(std::time::Instant::now());
-    if let Some(age) = reconnect {
-        frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
-    }
-    if crate::system::mode(app) == "light" {
-        crate::theme::apply_light(&mut frame, crate::history::theme(app));
-    } else {
-        crate::theme::apply(&mut frame, crate::history::theme(app));
-    }
-    if reconnect.is_none()
-        && let Some(selection) = &app.text_selection
-    {
-        selection.highlight(&mut frame);
     }
     frame
 }
@@ -1216,6 +1281,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     }
     let body = height.saturating_sub(lines.len() + 1);
     match modal {
+        Modal::Scrap => return scrap_frame(size),
         Modal::Usage(usage) => return usage.frame(size, now as f64, &app.keymap),
         Modal::Context(scroll) => {
             let diagnostics = app.diagnostics.as_ref().unwrap_or(&Value::Null);
@@ -1620,23 +1686,19 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 detail.and_then(|offset| app.changes.get(*selected).map(|group| (group, offset)))
             {
                 let (group, offset) = group;
-                let mut diff = Vec::new();
-                for file in group["files"].as_array().into_iter().flatten() {
-                    let text = field(file, "diff").unwrap_or("Diff unavailable");
-                    diff.extend(terminal::wrap(text, width));
-                }
+                let diff = captured_picker_rows(
+                    group,
+                    size,
+                    app.settings.diff_viewer().2,
+                    app.settings.diff_wrap(),
+                );
                 lines.push(Line::new(
                     field(group, "path").unwrap_or("Captured changes"),
                     Ink::Primary,
                 ));
                 let room = body.saturating_sub(1);
                 let first = offset.min(diff.len().saturating_sub(room));
-                lines.extend(
-                    diff.into_iter()
-                        .skip(first)
-                        .take(room)
-                        .map(|row| Line::new(row, Ink::Normal)),
-                );
+                lines.extend(diff.into_iter().skip(first).take(room));
             } else {
                 let rows = app
                     .changes
@@ -1910,6 +1972,9 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 "↑↓ scroll · Ctrl+X k kill · r retry · Esc back"
             }
             Modal::ShellOutput { .. } => "↑↓ scroll · PgUp/PgDn page · r retry · Esc back",
+            Modal::Changes {
+                detail: Some(_), ..
+            } => "↑↓ scroll · Home/End jump · Ctrl+R retry · Esc back",
             Modal::Changes { .. } => "↑↓ navigate · Enter view diff · Ctrl+R retry · Esc back",
             Modal::Commands(_)
             | Modal::Agents(_)
@@ -1920,6 +1985,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Board(_)
             | Modal::Workspaces(_)
             | Modal::Usage(_)
+            | Modal::Scrap
             | Modal::Sessions(_)
             | Modal::ConfirmYolo(..)
             | Modal::ConfirmDefaultYolo(..) => "",

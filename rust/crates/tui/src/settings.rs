@@ -58,6 +58,27 @@ impl Settings {
         )
     }
 
+    pub(crate) fn scrap_enabled(&self) -> bool {
+        const ID: &str = "ycoding.scrap";
+        self.value["plugins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(|entry| entry.as_str().or_else(|| entry["package"].as_str()))
+            .find_map(|target| {
+                let disabled = target.strip_prefix('-');
+                let selector = disabled.unwrap_or(target);
+                let matches = selector == "*"
+                    || selector == ID
+                    || selector
+                        .strip_suffix('*')
+                        .is_some_and(|prefix| prefix.ends_with('.') && ID.starts_with(prefix));
+                matches.then_some(disabled.is_none())
+            })
+            .unwrap_or(true)
+    }
+
     pub(crate) fn sidebar_hidden(&self) -> bool {
         self.value["session"]["sidebar"] == "hide"
     }
@@ -238,6 +259,46 @@ mod tests {
         app.transcript.info = json!({"id": "ses_settings", "title": "Settings", "agent": "build"});
         app.apply_settings(settings);
         app
+    }
+
+    #[test]
+    fn scrap_palette_honors_ordered_bundled_selectors_from_cli_config() {
+        let size = (80, 24);
+        for (name, plugins, visible) in [
+            ("default", json!([]), true),
+            ("unrelated", json!(["-scrap", "./extension.tsx"]), true),
+            (
+                "disabled",
+                json!(["startup-fixture", "-diff-viewer", "*", "-ycoding.scrap"]),
+                false,
+            ),
+            (
+                "enabled",
+                json!(["-ycoding.*", {"package": "ycoding.scrap"}]),
+                true,
+            ),
+            ("wildcard", json!(["ycoding.scrap", "-*"]), false),
+        ] {
+            let raw = json!({"plugins": plugins}).to_string();
+            let fixture = Fixture::new(name, Some(&raw));
+            let mut app = session(Settings::read(Some(fixture.file())));
+            let (options, _, _) = crate::palette::options(&app, size.0);
+            assert_eq!(
+                options.iter().any(|row| row.title == "Open scrap screen"),
+                visible,
+                "{name}"
+            );
+            app.probe(Key::Ctrl('p'), size);
+            for ch in "Open scrap screen".chars() {
+                app.probe(Key::Char(ch), size);
+            }
+            app.probe(Key::Enter, size);
+            assert_eq!(
+                matches!(app.modal, crate::session::Modal::Scrap),
+                visible,
+                "{name}"
+            );
+        }
     }
 
     #[test]

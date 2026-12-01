@@ -77,6 +77,10 @@ components:
 
 # YCoding TUI design system
 
+## Scrap debug screen
+
+The command palette exposes **Open scrap screen** in **Debug**. Scrap occupies the terminal canvas and ends with a one-cell elevated footer using subdued text. At standard widths the footer displays `~/code/ycoding` on the left and `esc home` on the right, each inset one cell. At narrow widths keep the return hint visible first. Escape returns to Home. The palette hides Scrap when the last matching built-in directive in `cli.json` disables `ycoding.scrap`.
+
 ## Overview
 
 YCoding is a terminal application. Every screen is a fixed-width monospace character grid (typically 80-200 columns by 24-60 rows) drawn with text, background colours, bold/dim attributes and Unicode glyphs. Designs must be directly implementable with a terminal renderer: one font, one size, whole-cell layout, no pixels in between.

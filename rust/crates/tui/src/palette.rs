@@ -59,6 +59,7 @@ pub(crate) enum Command {
     Status,
     Pair,
     Debug,
+    Scrap,
     Dots,
     KeepAwake,
     RemoteToggle,
@@ -1011,6 +1012,14 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
+        Command::Scrap,
+        "Open scrap screen",
+        "Debug",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
         Command::Dots,
         "Dots connection",
         "Services",
@@ -1084,7 +1093,9 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let retry = session && app.can_retry_send();
     let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
+    let scrap = app.settings.scrap_enabled();
     ENTRIES.iter().filter(move |entry| match entry.scope {
+        Scope::Always if entry.command == Command::Scrap => scrap,
         Scope::Always => true,
         Scope::Older => older,
         Scope::HistoryError => failed,

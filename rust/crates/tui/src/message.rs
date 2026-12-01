@@ -1702,8 +1702,163 @@ fn paint_captured_row(
     }
 }
 
+type StyledCells = Vec<(crossterm::style::ContentStyle, String)>;
+type SplitSide<'a> = (&'a PatchLine, usize, Option<&'a [crate::highlight::Run]>);
+
+fn split_side(
+    (line, number, syntax): SplitSide<'_>,
+    width: usize,
+    word_wrap: bool,
+) -> Vec<StyledCells> {
+    let (fill, gutter, sign) = match line.kind {
+        '+' => (ADDED_ROW, ADDED_GUTTER, rgb(184, 219, 135)),
+        '-' => (REMOVED_ROW, REMOVED_GUTTER, rgb(226, 106, 117)),
+        _ => (BACKGROUND, BACKGROUND, HINT),
+    };
+    let source = terminal::safe(&line.text);
+    let number = number.to_string();
+    let body_width = width.saturating_sub(number.len() + 4);
+    let rows = if word_wrap {
+        wrap(&glyphs(&source, TEXT, false), body_width)
+            .into_iter()
+            .map(|row| row.into_iter().map(|(text, _, _)| text).collect::<String>())
+            .collect()
+    } else {
+        vec![terminal::trim_cells(&source, body_width)]
+    };
+    let mut offset = 0;
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let mut cells = if index == 0 {
+                vec![
+                    (style(WHITE, gutter, false), " ".into()),
+                    (style(HINT, gutter, false), number.clone()),
+                    (style(sign, gutter, false), format!(" {}", line.kind)),
+                    (style(WHITE, gutter, false), " ".into()),
+                ]
+            } else {
+                vec![(style(WHITE, gutter, false), " ".repeat(number.len() + 4))]
+            };
+            let clipped = !word_wrap && terminal::cell_width(&source) > body_width;
+            let content = if clipped {
+                row.strip_suffix('…').unwrap_or(&row)
+            } else {
+                &row
+            };
+            if let Some(runs) = syntax
+                && let Some(at) = source[offset..].find(content).map(|at| at + offset)
+            {
+                let end = at + content.len();
+                let mut start = 0;
+                for (text, ink) in runs {
+                    let next = start + text.len();
+                    let first = start.max(at);
+                    let last = next.min(end);
+                    if first < last
+                        && let Some(piece) = source.get(first..last)
+                    {
+                        let mut style = crate::theme::semantic_style(style(
+                            ink.fg,
+                            ink.bg.unwrap_or(fill),
+                            ink.bold,
+                        ));
+                        if ink.italic {
+                            style.attributes.set(crossterm::style::Attribute::Italic);
+                        }
+                        if ink.underline {
+                            style
+                                .attributes
+                                .set(crossterm::style::Attribute::Underlined);
+                        }
+                        cells.push((style, piece.to_owned()));
+                    }
+                    start = next;
+                    if start >= end {
+                        break;
+                    }
+                }
+                if clipped {
+                    cells.push((style(TEXT, fill, false), "…".into()));
+                }
+                offset = end;
+            } else {
+                cells.push((style(TEXT, fill, false), row.clone()));
+            }
+            let used = number.len() + 4 + terminal::cell_width(&row);
+            cells.push((
+                style(WHITE, fill, false),
+                " ".repeat(width.saturating_sub(used)),
+            ));
+            cells
+        })
+        .collect()
+}
+
+fn paint_split_row(
+    output: &mut Vec<Line>,
+    width: usize,
+    left: Option<SplitSide<'_>>,
+    right: Option<SplitSide<'_>>,
+    word_wrap: bool,
+) {
+    let inner = width - 17;
+    // The transcript split widget has a five-cell inset before the patch panes.
+    let start = 6;
+    let left_width = inner / 2;
+    let right_width = inner - left_width;
+    let mut left = left
+        .map_or_else(Vec::new, |side| split_side(side, left_width, word_wrap))
+        .into_iter();
+    let mut right = right
+        .map_or_else(Vec::new, |side| split_side(side, right_width, word_wrap))
+        .into_iter();
+    let rows = left.len().max(right.len());
+    let blank = |width| (style(WHITE, BACKGROUND, false), " ".repeat(width));
+    for _ in 0..rows {
+        let mut spans = vec![blank(start)];
+        spans.extend(left.next().unwrap_or_else(|| vec![blank(left_width)]));
+        spans.extend(right.next().unwrap_or_else(|| vec![blank(right_width)]));
+        spans.push(blank(width - start - inner));
+        let mut line = Line::new(
+            spans
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<String>(),
+            Ink::Normal,
+        );
+        line.spans = spans;
+        output.push(line);
+    }
+}
+
+fn captured_split_syntax(
+    path: &str,
+    patch: &[PatchLine],
+    old: bool,
+) -> Option<crate::highlight::Lines> {
+    let filetype = crate::highlight::path(path)?;
+    let source = patch
+        .iter()
+        .filter(|line| line.kind != if old { '+' } else { '-' })
+        .map(|line| terminal::safe(&line.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut lines = crate::highlight::lines(filetype, &source, "ycoding")?;
+    if filetype == "typescript" {
+        // OpenTUI's TypeScript query uses the declaration capture for this storage keyword.
+        for (text, ink) in lines.iter_mut().flatten() {
+            if text == "const" && ink.fg == crate::theme::semantic(1) {
+                ink.italic = true;
+            }
+        }
+    }
+    Some(lines)
+}
+
 pub(crate) fn captured_diff(
     text: &str,
+    path: &str,
     width: usize,
     preference: Option<bool>,
     word_wrap: bool,
@@ -1731,31 +1886,33 @@ pub(crate) fn captured_diff(
         return output;
     }
 
+    let old_syntax = captured_split_syntax(path, &patch.lines, true);
+    let new_syntax = captured_split_syntax(path, &patch.lines, false);
+    let mut previous = old_syntax.as_ref().into_iter().flatten().map(Vec::as_slice);
+    let mut next = new_syntax.as_ref().into_iter().flatten().map(Vec::as_slice);
     let mut old = Vec::new();
     let mut new = Vec::new();
-    let flush = |output: &mut Vec<Line>,
-                 old: &mut Vec<CapturedSide<'_>>,
-                 new: &mut Vec<CapturedSide<'_>>| {
-        let count = old.len().max(new.len());
-        let mut old = old.drain(..);
-        let mut new = new.drain(..);
-        for _ in 0..count {
-            paint_captured_row(output, width, old.next(), new.next(), true, word_wrap);
-        }
-    };
+    let flush =
+        |output: &mut Vec<Line>, old: &mut Vec<SplitSide<'_>>, new: &mut Vec<SplitSide<'_>>| {
+            let count = old.len().max(new.len());
+            let mut old = old.drain(..);
+            let mut new = new.drain(..);
+            for _ in 0..count {
+                paint_split_row(output, width, old.next(), new.next(), word_wrap);
+            }
+        };
     for line in &patch.lines {
         if line.starts_hunk || line.kind == ' ' {
             flush(&mut output, &mut old, &mut new);
         }
         match line.kind {
-            '-' => old.push((line, line.old)),
-            '+' => new.push((line, line.new)),
-            _ => paint_captured_row(
+            '-' => old.push((line, line.old, previous.next())),
+            '+' => new.push((line, line.new, next.next())),
+            _ => paint_split_row(
                 &mut output,
                 width,
-                Some((line, line.old)),
-                Some((line, line.new)),
-                true,
+                Some((line, line.old, previous.next())),
+                Some((line, line.new, next.next())),
                 word_wrap,
             ),
         }
@@ -3193,6 +3350,60 @@ mod tests {
         assert!(text.iter().any(|row| row == "- parent"));
         assert!(text.iter().any(|row| row == "  - child"));
         assert!(text.iter().any(|row| row == "unfinished"));
+    }
+
+    #[test]
+    fn captured_split_cells_match_the_bun_typescript_receipt() {
+        use crossterm::style::Attribute;
+        let lines = super::captured_diff(
+            "--- a/src/parent.ts\n+++ b/src/parent.ts\n@@ -1 +1 @@\n-export const value = 'old'\n+export const value = 'new'",
+            "src/parent.ts",
+            144,
+            Some(true),
+            false,
+        );
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        let cells = crate::terminal::cells(line, 144);
+        let assert_cell = |text: &str, foreground, background, italic| {
+            assert!(
+                line.text.match_indices(text).any(|(at, _)| {
+                    let start = crate::terminal::cell_width(&line.text[..at]);
+                    let end = start + crate::terminal::cell_width(text);
+                    cells[start..end].iter().all(|(style, _)| {
+                        style.foreground_color == Some(foreground)
+                            && style.background_color == Some(background)
+                            && style.attributes.has(Attribute::Italic) == italic
+                    })
+                }),
+                "missing pinned Bun cells for {text:?}"
+            );
+        };
+        let palette = super::rgb;
+        for (sign, sign_ink, gutter, body, string) in [
+            (
+                " -",
+                palette(226, 106, 117),
+                palette(45, 31, 38),
+                palette(43, 34, 40),
+                "'old'",
+            ),
+            (
+                " +",
+                palette(184, 219, 135),
+                palette(27, 43, 52),
+                palette(29, 43, 43),
+                "'new'",
+            ),
+        ] {
+            assert_cell("1", palette(93, 102, 115), gutter, false);
+            assert_cell(sign, sign_ink, gutter, false);
+            assert_cell("export", palette(157, 124, 216), body, false);
+            assert_cell("const", palette(157, 124, 216), body, true);
+            assert_cell("value", palette(245, 167, 66), body, false);
+            assert_cell("=", palette(86, 182, 194), body, false);
+            assert_cell(string, palette(127, 216, 143), body, false);
+        }
     }
 
     #[test]
