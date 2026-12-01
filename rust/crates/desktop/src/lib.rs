@@ -4,6 +4,8 @@ pub mod application;
 pub mod attention;
 pub mod backend;
 pub mod client;
+#[cfg(test)]
+mod command_palette_tests;
 pub mod commands;
 pub mod companion;
 pub mod connection;
@@ -26,6 +28,8 @@ pub mod pending;
 pub mod preferences;
 pub mod presentation;
 pub mod resources;
+#[cfg(test)]
+mod session_rail_tests;
 pub mod session_tools;
 pub mod settings;
 pub mod shortcuts;
@@ -33,6 +37,8 @@ pub mod slash;
 pub mod stash;
 pub mod team;
 pub mod ui;
+#[cfg(test)]
+mod ui_state_tests;
 mod updates;
 pub mod usage;
 mod view;

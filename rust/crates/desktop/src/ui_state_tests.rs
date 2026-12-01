@@ -1,25 +1,13 @@
-#[path = "../src/slash.rs"]
-#[allow(dead_code)]
-mod slash;
-#[path = "../src/stash.rs"]
-#[allow(dead_code)]
-mod stash;
-use ycoding_desktop::{presentation, usage};
-#[path = "../src/ui.rs"]
-#[allow(dead_code)]
-mod ui;
-#[path = "../src/view.rs"]
-#[allow(dead_code)]
-mod view;
-
-use std::collections::BTreeMap;
-use ui::{
+use crate::ui::{
     Allow, Answer, AnswerValue, AtRevision, ConnectionPhase, Decision, DisplayValue, DraftIds,
     FieldKind, FormField, Intent, Mode, PendingRequest, Read, RequestKind, Selection, SendOutcome,
     SendResult, State,
 };
-use view::{ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible};
-use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
+use crate::view::{
+    ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible,
+};
+use crate::{slash, stash, ui, view};
+use std::collections::BTreeMap;
 
 #[test]
 fn pairing_copy_requires_current_revision_and_session() {

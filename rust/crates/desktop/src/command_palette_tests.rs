@@ -1,29 +1,4 @@
-#[path = "../src/commands.rs"]
-#[allow(dead_code)]
-mod commands;
-#[path = "../src/keyboard.rs"]
-#[allow(dead_code)]
-mod keyboard;
-#[path = "../src/management.rs"]
-#[allow(dead_code)]
-mod management;
-#[path = "../src/palette.rs"]
-#[allow(dead_code)]
-mod palette;
-#[path = "../src/presentation.rs"]
-#[allow(dead_code)]
-mod presentation;
-#[path = "../src/slash.rs"]
-#[allow(dead_code)]
-mod slash;
-use ycoding_desktop::usage;
-#[path = "../src/ui.rs"]
-#[allow(dead_code)]
-mod ui;
-#[path = "../src/view.rs"]
-#[allow(dead_code)]
-mod view;
-use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
+use crate::{commands, management, palette, slash, ui, view};
 
 use palette::{
     Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,

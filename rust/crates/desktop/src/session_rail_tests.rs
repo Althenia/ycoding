@@ -1,14 +1,4 @@
-#[path = "../src/slash.rs"]
-#[allow(dead_code)]
-mod slash;
-use ycoding_desktop::{presentation, usage};
-#[path = "../src/ui.rs"]
-#[allow(dead_code)]
-mod ui;
-#[path = "../src/view.rs"]
-#[allow(dead_code)]
-mod view;
-use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
+use crate::{ui, view};
 
 use ui::SessionRow;
 use view::{
