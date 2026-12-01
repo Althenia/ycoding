@@ -712,6 +712,56 @@ async fn keeps_exempt_families() {
 }
 
 #[tokio::test]
+async fn idle_retention_seals_backup_only_for_an_eligible_family() {
+    use ycoding_store::backup;
+
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "session-idle-retention-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&path).unwrap();
+    let directory = Directory(path);
+    let path = directory.0.join("core.redb");
+    let store = Store::initialize(&path, Options::core(), CATALOG, Metadata::new([9; 16], 1))
+        .unwrap();
+    let root = "ses_idle_backup";
+    let child = "ses_idle_backup_child";
+    seed(
+        &store,
+        Seed {
+            id: root,
+            updated: OLD,
+            ..Seed::default()
+        },
+    );
+    seed(
+        &store,
+        Seed {
+            id: child,
+            parent: Some(root),
+            updated: OLD,
+            pinned: true,
+            ..Seed::default()
+        },
+    );
+    let sessions = Service::new(store.client());
+    let artifacts = || (backup::path(&path).is_file(), backup::marker(&path).is_file());
+    assert_eq!(sessions.idle_roots(CUTOFF).unwrap(), vec![id(root)]);
+    let set = Active::default();
+    assert_eq!(cleanup(&store, 7, &set).await, 0);
+    kept(&store, root);
+    kept(&store, child);
+    assert_eq!(artifacts(), (false, false), "pinned descendant");
+
+    update(&store, child, |row| row.time_pinned = None);
+    assert_eq!(cleanup(&store, 7, &set).await, 2);
+    removed(&store, root);
+    removed(&store, child);
+    assert_eq!(artifacts(), (true, true));
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn rechecks_a_selected_family_inside_its_deletion_transaction() {
     let store = store();
     let sessions = Service::new(store.client());

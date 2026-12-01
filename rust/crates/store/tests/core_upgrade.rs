@@ -887,6 +887,76 @@ fn a_sealed_current_pruning_backup_allows_startup_without_any_write_or_copy() {
     assert_eq!(bytes(&path), before);
 }
 
+fn interrupted_first_prune_backup(path: &Path) -> Store {
+    let store = Store::initialize(path, Options::core(), target(), identity()).unwrap();
+    store
+        .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_root", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let marker = backup::marker(path);
+    assert!(matches!(
+        store
+            .prepare_pruning(NOW, |_| {
+                std::fs::create_dir(&marker)?;
+                Ok(u64::MAX)
+            })
+            .unwrap(),
+        backup::Status::Blocked { .. }
+    ));
+    assert!(backup::path(path).is_file());
+    std::fs::remove_dir(marker).unwrap();
+    store
+}
+
+#[test]
+fn startup_completes_an_interrupted_first_pruning_backup_without_replacing_either_database() {
+    let directory = Directory::new();
+    let path = directory.database();
+    interrupted_first_prune_backup(&path).shutdown().unwrap();
+    let mut expected = bytes(&path);
+    assert!(expected[0].is_some() && expected[1].is_some());
+    assert_eq!(expected[2..], [None, None, None]);
+
+    assert_eq!(
+        upgrade::core(&path, Options::core(), |_| panic!("no new backup needed")).unwrap(),
+        Outcome::Current
+    );
+    expected[2] = Some(std::fs::read(backup::marker(&path)).unwrap());
+    assert_eq!(bytes(&path), expected);
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert_eq!(bytes(&path), expected);
+}
+
+#[test]
+fn startup_refuses_to_seal_a_first_pruning_backup_after_the_canonical_snapshot_has_changed() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = interrupted_first_prune_backup(&path);
+    store
+        .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_later", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+    let before = bytes(&path);
+
+    assert!(run(&path).is_err());
+    assert_eq!(bytes(&path), before);
+}
+
+#[test]
+fn startup_preserves_a_foreign_first_pruning_marker_even_when_both_databases_match() {
+    let directory = Directory::new();
+    let path = directory.database();
+    interrupted_first_prune_backup(&path).shutdown().unwrap();
+    std::fs::write(backup::marker(&path), b"foreign completion").unwrap();
+    let before = bytes(&path);
+
+    assert!(run(&path).is_err());
+    assert_eq!(bytes(&path), before);
+}
+
 #[test]
 fn three_starts_preserve_the_first_pruning_backup_and_marker() {
     let directory = Directory::new();
