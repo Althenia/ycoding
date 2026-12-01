@@ -447,6 +447,14 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke
 
+      - name: Build the native visual acceptance harness
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.gpui-rust.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
+
       - name: Capture synthetic AppKit Desktop scenes
         id: desktop-visual
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.gpui-rust.outcome == 'success' }}
@@ -454,7 +462,6 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
           fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
           outcome=0
           for scene in streaming settings new-chat; do
