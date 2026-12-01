@@ -471,6 +471,7 @@ jobs:
           for viewport in 1180x645 1181x645; do
             "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
           done
+          "$fixture" --editor-focus 1000x600 || outcome=1
           exit "$outcome"
 
       - name: Upload synthetic Desktop scene captures

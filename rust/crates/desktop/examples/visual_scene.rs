@@ -2,8 +2,18 @@
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
-        "usage: visual_scene <streaming|settings|new-chat> <output-directory> [WIDTHxHEIGHT]",
+        "usage: visual_scene <streaming|settings|new-chat> <output-directory> [WIDTHxHEIGHT] or --editor-focus [WIDTHxHEIGHT]",
     )?;
+    if scene == "--editor-focus" {
+        let viewport = args
+            .next()
+            .map(|value| value.into_string().map_err(|_| "invalid viewport"))
+            .transpose()?;
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::editor_focus(viewport.as_deref());
+    }
     let output = args.next().ok_or("missing output directory")?;
     let viewport = args
         .next()

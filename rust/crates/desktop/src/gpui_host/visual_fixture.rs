@@ -344,3 +344,257 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
     });
     outcome.replace(Ok(()))
 }
+
+/// Opt-in AppKit acceptance fixture for the production composer IDE toggle.
+pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    use objc2::{
+        class, msg_send,
+        runtime::{AnyObject, Bool},
+    };
+
+    struct EditorFixture {
+        state: RefCell<Arc<State>>,
+        toggles: RefCell<Vec<crate::editor_context::Owner>>,
+    }
+    impl Application for EditorFixture {
+        fn submit(&self, intent: Intent) -> Result<(), &'static str> {
+            if let Intent::ToggleEditor(owner) = intent {
+                let mut snapshot = self.state.borrow_mut();
+                let state = Arc::make_mut(&mut *snapshot);
+                if !owner.matches(state) {
+                    return Err("fixture rejected a stale editor toggle");
+                }
+                let report = state
+                    .editor_context
+                    .as_mut()
+                    .ok_or("missing fixture selection")?;
+                if report.owner != owner {
+                    return Err("fixture rejected a mismatched editor toggle");
+                }
+                report.toggle();
+                self.toggles.borrow_mut().push(owner);
+            }
+            Ok(())
+        }
+
+        fn snapshot(&self) -> Arc<State> {
+            self.state.borrow().clone()
+        }
+        fn drain_attention(&self) -> (ui::Connection, Vec<serde_json::Value>) {
+            (self.state.borrow().connection.clone(), Vec::new())
+        }
+        fn shutdown(&self) {}
+    }
+
+    fn composer_has_native_focus(input: &Input) -> bool {
+        let native = input.native_window().cast::<AnyObject>();
+        if native.is_null() {
+            return false;
+        }
+        unsafe {
+            let responder: *mut AnyObject = msg_send![native, firstResponder];
+            if responder.is_null() {
+                return false;
+            }
+            let is_text: Bool = msg_send![responder, isKindOfClass: class!(NSTextView)];
+            is_text.as_bool()
+        }
+    }
+
+    let (width, height) = viewport
+        .map(parse_viewport)
+        .transpose()?
+        .unwrap_or(REFERENCE);
+    let window_size = size(px(f32::from(width)), px(f32::from(height)));
+    let mut state = Scene::Streaming.state();
+    if let Some(session) = &mut state.chat.session {
+        session.running = false;
+    }
+    state.chat.tool_session = Some(crate::session_tools::Session {
+        id: SESSION_ID.into(),
+        directory: DIRECTORY.into(),
+        workspace_id: None,
+        parent_id: None,
+        btw: false,
+        standalone: false,
+    });
+    let owner =
+        crate::editor_context::Owner::current(&state, None).ok_or("missing fixture owner")?;
+    let mut selection = crate::editor_context::Report::new(owner.clone(), 1);
+    selection.update("IDE connected", Some(serde_json::json!({
+        "filePath":format!("{DIRECTORY}/example.rs"),
+        "ranges":[{"text":"example","selection":{"start":{"line":1,"character":0},"end":{"line":1,"character":7}}}]
+    })));
+    state.editor_context = Some(selection);
+    let fixture = Rc::new(EditorFixture {
+        state: RefCell::new(Arc::new(state)),
+        toggles: RefCell::new(Vec::new()),
+    });
+    let outcome = Rc::new(RefCell::new(Err("IDE focus fixture exited early".into())));
+    let result = outcome.clone();
+    gpui_platform::application().run(move |cx| {
+        GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
+        cx.set_quit_mode(QuitMode::Explicit);
+        let backend: Rc<dyn Application> = fixture.clone();
+        let bounds = Bounds::centered(None, window_size, cx);
+        let layout = std::env::temp_dir()
+            .join(format!("ycoding-editor-focus-{}", std::process::id()))
+            .join("layout.json");
+        let init = result.clone();
+        let window = match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                    Ok(mut desktop) => {
+                        desktop.companion.state.open = false;
+                        desktop.draft.edit(DRAFT.into());
+                        desktop.draft_sync = true;
+                        desktop.update_inputs();
+                        Root(Some(desktop))
+                    }
+                    Err(error) => {
+                        *init.borrow_mut() = Err(error);
+                        Root(None)
+                    }
+                })
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                *result.borrow_mut() = Err(format!("open IDE focus fixture: {error}"));
+                cx.quit();
+                return;
+            }
+        };
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let mut phase = 0;
+            for _ in 0..60 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let step = window.update(cx, |root, window, cx| {
+                    let Some(desktop) = root.0.as_mut() else {
+                        return Some(Err("IDE focus fixture desktop did not initialize".into()));
+                    };
+                    if !window.is_window_active() {
+                        return None;
+                    }
+                    let chip = GEOMETRY.with(|geometry| {
+                        geometry
+                            .borrow()
+                            .as_ref()
+                            .and_then(|items| items.get("composer-editor-context").copied())
+                    });
+                    match phase {
+                        0 => {
+                            let [left, top, width, height] = chip?;
+                            if !desktop.composer.set_selection(5, 7) {
+                                return Some(Err(
+                                    "could not seed the native composer selection".into()
+                                ));
+                            }
+                            window.blur(cx);
+                            if desktop.composer.focus_handle(cx).is_focused(window) {
+                                return Some(Err(
+                                    "composer did not blur before the IDE click".into()
+                                ));
+                            }
+                            let position =
+                                gpui::point(px(left + width / 2.), px(top + height / 2.));
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            phase = 1;
+                            None
+                        }
+                        1 => {
+                            let toggles = fixture.toggles.borrow();
+                            if toggles.is_empty() {
+                                return None;
+                            }
+                            if toggles.as_slice() != [owner.clone()] {
+                                return Some(Err("IDE chip submitted an unexpected owner".into()));
+                            }
+                            if !desktop
+                                .state
+                                .editor_context
+                                .as_ref()
+                                .is_some_and(|report| report.excluded())
+                                || !desktop.composer.focus_handle(cx).is_focused(window)
+                                || !composer_has_native_focus(&desktop.composer)
+                            {
+                                return None;
+                            }
+                            if desktop.composer.text() != DRAFT
+                                || desktop.composer.selection() != (5, 7)
+                            {
+                                return Some(Err(
+                                    "IDE click changed the native draft or selection".into(),
+                                ));
+                            }
+                            let mut state = fixture.state.borrow_mut();
+                            Arc::make_mut(&mut *state).chat.selected_session =
+                                Some("ses_changed".into());
+                            phase = 2;
+                            None
+                        }
+                        _ if desktop.state.chat.selected_session.as_deref()
+                            == Some("ses_changed")
+                            && chip.is_none() =>
+                        {
+                            Some(if fixture.toggles.borrow().len() == 1 {
+                                Ok(())
+                            } else {
+                                Err("a stale IDE chip submitted another toggle".into())
+                            })
+                        }
+                        _ => None,
+                    }
+                });
+                match step {
+                    Ok(Some(checked)) => {
+                        *result.borrow_mut() = checked;
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        *result.borrow_mut() = Err(format!("update IDE focus fixture: {error}"));
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                }
+            }
+            *result.borrow_mut() = Err(format!("IDE focus fixture did not finish phase {phase}"));
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    let checked = outcome.replace(Ok(()));
+    if checked.is_ok() {
+        println!(
+            "IDE chip toggled the exact owner, restored native composer focus, and retained the draft."
+        );
+    }
+    checked
+}
