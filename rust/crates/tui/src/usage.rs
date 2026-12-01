@@ -248,20 +248,38 @@ pub(crate) struct Response {
     result: io::Result<Value>,
 }
 
-pub(crate) async fn read(client: &Client, location: &Location, request: Request) -> Response {
-    let (operation, scope) = match &request {
+fn operation_scope(request: &Request, location: &Location) -> (&'static str, Scope) {
+    match request {
         Request::Incidents { .. } => ("incident.report", Scope::Machine),
         Request::Recent { .. } => ("incident.recent", Scope::Machine),
-        Request::Guidance { clear: true, .. } => {
-            ("incident.guidance.clear", Scope::Location(location.clone()))
+        Request::Guidance { clear, .. } => {
+            let operation = if *clear {
+                "incident.guidance.clear"
+            } else {
+                "incident.guidance.get"
+            };
+            let directory_scope = Location {
+                directory: location.directory.clone(),
+                workspace_id: None,
+            };
+            (operation, Scope::Location(directory_scope))
         }
-        Request::Guidance { .. } => ("incident.guidance.get", Scope::Location(location.clone())),
-        _ => ("usage.dashboard", Scope::Location(location.clone())),
-    };
+        _ => ("usage.dashboard", Scope::Machine),
+    }
+}
+
+pub(crate) async fn read(client: &Client, location: &Location, request: Request) -> Response {
+    let (operation, scope) = operation_scope(&request, location);
     let body = if operation == "usage.dashboard" {
         json!({ "payload": request.payload() })
     } else {
-        json!({ "query": request.payload() })
+        let mut query = request.payload();
+        if matches!(&request, Request::Guidance { .. })
+            && let Some(workspace) = &location.workspace_id
+        {
+            query["location"] = json!({"directory": location.directory, "workspace": workspace});
+        }
+        json!({ "query": query })
     };
     let result = wire::read(client, operation, scope, body)
         .await
@@ -5008,6 +5026,41 @@ mod tests {
         }
         let actual = encode(&usage.frame((width, height), now), (0, 0, width, height));
         compare(name, &fixture(&format!("{name}.panel")), &actual)
+    }
+
+    #[test]
+    fn usage_dashboard_reads_the_native_machine_scope() {
+        let location = Location {
+            directory: "/checkout".into(),
+            workspace_id: None,
+        };
+        for request in [
+            Request::Dashboard {
+                token: 1,
+                refresh: false,
+            },
+            Request::Report {
+                token: 1,
+                query: json!({}),
+            },
+            Request::Stats {
+                token: 1,
+                query: json!({}),
+                offset: None,
+            },
+        ] {
+            let (name, scope) = operation_scope(&request, &location);
+            assert_eq!(name, "usage.dashboard");
+            assert!(matches!(scope, Scope::Machine));
+            let descriptor = ycoding_protocol::OPERATIONS
+                .iter()
+                .find(|operation| operation.diagnostic_name == name)
+                .unwrap();
+            assert_eq!(
+                descriptor.scope,
+                ycoding_protocol::v5::ScopeKind::Machine as i32
+            );
+        }
     }
 
     #[test]
