@@ -2,7 +2,7 @@ use crate::{
     actions::{self, Variant},
     chrome::ERROR,
     dialog::{self, FOCUSED, FOCUSED_TEXT, PANEL, Panel, SUBDUED, TEXT, style},
-    keymap::MovePickerAction,
+    keymap::{DIALOG_PROMPT_SUBMIT, MovePickerAction},
     palette::Command,
     session::{App, Modal},
     shell::Shell,
@@ -159,6 +159,7 @@ enum Dialog {
         source_title: String,
         input: Editor,
         busy: bool,
+        leader: Option<Instant>,
         retained: Option<(String, String)>,
     },
     Move {
@@ -601,14 +602,29 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             input,
             busy,
             retained,
+            leader,
             ..
         } => {
             if *busy {
                 return Next::None;
             }
+            if key != Key::Escape
+                && app.keymap.uses_leader(DIALOG_PROMPT_SUBMIT)
+                && app.keymap.leader(&key)
+            {
+                *leader = Some(Instant::now());
+                return Next::None;
+            }
+            let prefixed = leader
+                .take()
+                .is_some_and(|started| started.elapsed() <= app.settings.leader_timeout());
             match key {
                 Key::Escape => app.drafting.dialog = None,
-                key if app.keymap.dialog_prompt_submit(&key) => {
+                key if app
+                    .keymap
+                    .commands(prefixed, &key)
+                    .contains(&DIALOG_PROMPT_SUBMIT) =>
+                {
                     let value = input.text().clone();
                     if value.trim().is_empty() {
                         actions::toast(app, Variant::Error, None, "Export text is required", 5000);
@@ -644,6 +660,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         text,
                     });
                 }
+                _ if prefixed => {}
                 Key::Enter | Key::Newline | Key::Tab => {}
                 key => input.edit(key),
             }
@@ -895,6 +912,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                     source_title: source,
                     input,
                     busy: false,
+                    leader: None,
                     retained: None,
                 });
             }
@@ -2282,7 +2300,9 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             source_title,
             input,
             *busy,
-            app.keymap.dialog_prompt_hint(),
+            app.keymap
+                .display(DIALOG_PROMPT_SUBMIT)
+                .replace("enter", "Enter"),
             size,
         ),
         Dialog::Move {
@@ -3798,6 +3818,38 @@ mod tests {
             matches!(app.drafting_key(submit.clone(), SIZE), Some(Op::Export { text, .. }) if text == "ship it")
         );
         assert_eq!(app.drafting_key(submit, SIZE), None);
+    }
+
+    #[test]
+    fn export_dialog_uses_its_leader_submit_without_changing_the_retained_export() {
+        let mut app = btw_app();
+        typed(&mut app, "/btw-send ship it", SIZE);
+        enter(&mut app, SIZE);
+        apply(
+            &mut app,
+            Outcome::Parent(
+                "Side question".into(),
+                "ship it".into(),
+                Ok(json!({"id": "ses_parent_main", "title": "Main work"})),
+            ),
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit": "<leader>e"}));
+        assert!(
+            crate::view::frame(&app, SIZE)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("⌃x e confirm"))
+        );
+        assert_eq!(enter(&mut app, SIZE), None);
+        assert_eq!(app.drafting_key(Key::Ctrl('x'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Char('p'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Ctrl('x'), SIZE), None);
+        assert!(matches!(
+            app.drafting_key(Key::Char('e'), SIZE),
+            Some(Op::Export { parent, text, .. }) if parent == "ses_parent_main" && text == "ship it"
+        ));
+        assert_eq!(app.drafting_key(Key::Ctrl('x'), SIZE), None);
+        assert_eq!(app.drafting_key(Key::Char('e'), SIZE), None);
     }
 
     #[test]
