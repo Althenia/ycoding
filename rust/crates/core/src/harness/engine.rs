@@ -1,8 +1,8 @@
 use super::{
-    Basis, Budget, Candidate, Ceiling, Completion, Composition, Controller, Detail, Edit, Error,
-    Event, Events, Execution, Experience, Experiences, Mode, Observation, Outcome, Pending,
-    Prepared, PriorEvidence, Prober, Proposer, Reflection, Replay, Settings, Stage, Strategy, Task,
-    Version, VersionId, Versions, rules, service::effective,
+    Basis, Budget, Candidate, Ceiling, Completion, Component, Composition, Controller, Detail,
+    Edit, Error, Event, Events, Execution, Experience, Experiences, Mode, Observation, Outcome,
+    Pending, Prepared, PriorEvidence, Prober, Proposer, Reflection, Replay, Settings, Stage,
+    Strategy, Task, Version, VersionId, Versions, rules, service::effective,
 };
 use crate::resources::memory::format::sha256;
 use std::{
@@ -130,8 +130,19 @@ impl Engine {
         if self.settings.mode == Mode::Disabled {
             return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", head, &[]));
         }
-        // The repository head is lineage, while each task starts on the configured baseline.
-        let origin = rules::genesis();
+        // Carry forward additive safety guidance without inheriting prior task edits.
+        let mut origin = rules::genesis();
+        if let Some(guardrails) = head.harness.items.get(&Component::Guardrails) {
+            if head.harness.items.len() == 1 {
+                origin = head.clone();
+            } else {
+                origin
+                    .harness
+                    .items
+                    .insert(Component::Guardrails, guardrails.clone());
+                origin.id = rules::identify(None, &origin.harness);
+            }
+        }
         let budget = effective(&self.settings);
         if exhausted(&budget) {
             return Err(Error::Budget("no tokens or latency are allowed".into()));

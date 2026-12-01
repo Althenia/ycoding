@@ -2238,7 +2238,7 @@ impl Factory {
                 None => runner,
             };
             if let Some(harness) = harness
-                && let Some(versions) = harness_versions(roots, repository.as_ref())?
+                && let Some((harness_directory, versions)) = harness_versions(roots, repository.as_ref())?
             {
                 let store = Service::new(self.client.clone());
                 let dependencies = ycoding_core::session::helper_generation::Dependencies {
@@ -2250,7 +2250,7 @@ impl Factory {
                     feed: self.events.clone(),
                     location: reference.clone(),
                 };
-                let experience_path = roots.state.join("harness/experience");
+                let experience_path = harness_directory.join("experience");
                 let experience_limits = memory::Limits {
                     path: Some(experience_path
                         .to_str()
@@ -2542,20 +2542,22 @@ impl Factory {
 fn harness_versions(
     roots: &config::Roots,
     repository: Option<&git::Repository>,
-) -> Result<Option<ycoding_core::harness::FileVersions>, Failure> {
-    let Some(repository) = repository else {
-        return Ok(None);
-    };
-    let key = ycoding_core::platform::worktree::repository_key(
-        repository,
-        "harness",
-        &repository.worktree,
-    )
-    .map_err(|_| unavailable("harness repository key"))?;
-    Ok(Some(
-        ycoding_core::harness::FileVersions::new(roots.state.join("harness").join(&key))
-            .with_previous_directory(roots.data.join("harness").join(key)),
-    ))
+) -> Result<Option<(std::path::PathBuf, ycoding_core::harness::FileVersions)>, Failure> {
+    repository
+        .map(|repository| {
+            let key = ycoding_core::platform::worktree::repository_key(
+                repository,
+                "harness",
+                &repository.worktree,
+            )
+            .map_err(|_| unavailable("harness repository key"))?;
+            let directory = roots.data.join("repositories").join(&key).join("harness");
+            let versions = ycoding_core::harness::FileVersions::new(directory.clone())
+                .with_previous_directory(roots.state.join("harness").join(&key))
+                .with_previous_directory(roots.data.join("harness").join(key));
+            Ok((directory, versions))
+        })
+        .transpose()
 }
 
 fn repository_resource_path(

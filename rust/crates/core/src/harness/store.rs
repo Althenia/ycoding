@@ -14,7 +14,7 @@ const VERSIONS: &str = "versions";
 
 pub struct FileVersions {
     directory: PathBuf,
-    previous_directory: Option<PathBuf>,
+    previous_directories: Vec<PathBuf>,
     guard: Mutex<()>,
 }
 
@@ -22,13 +22,13 @@ impl FileVersions {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
-            previous_directory: None,
+            previous_directories: Vec::new(),
             guard: Mutex::new(()),
         }
     }
 
     pub fn with_previous_directory(mut self, directory: PathBuf) -> Self {
-        self.previous_directory = Some(directory);
+        self.previous_directories.push(directory);
         self
     }
 
@@ -39,7 +39,7 @@ impl FileVersions {
     }
 
     fn read(&self, path: &Path) -> Result<Option<String>, Error> {
-        for directory in std::iter::once(&self.directory).chain(self.previous_directory.iter()) {
+        for directory in std::iter::once(&self.directory).chain(&self.previous_directories) {
             match fs::read_to_string(directory.join(path)) {
                 Ok(text) => return Ok(Some(text)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}

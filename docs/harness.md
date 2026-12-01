@@ -6,7 +6,7 @@ The harness module (`rust/crates/core/src/harness`) lets a session adapt its own
 
 A `Harness` maps each `Component` to a list of `Item`s (a key and its content). A `Version` is an immutable snapshot with a content-addressed id (`hv_` plus 32 hex characters of the SHA-256 of the parent id and the canonical harness), its parent, the edits that produced it, a creation time and the session that adopted it. The empty harness is the root version and always exists.
 
-The runtime writes versions under `<YCoding state directory>/harness/<repo_id>`. The repository ID is `repo_` followed by the lowercase hexadecimal SHA-256 of the canonical Git common-directory path. Linked worktrees share the same ID and version store. For revisions created in the data directory, the runtime reads a missing pointer or version from `<YCoding data directory>/harness/<repo_id>`. It ignores unscoped harness state.
+The runtime writes versions under `<YCoding data directory>/repositories/<repo_id>/harness/`. The repository ID is `repo_` followed by the lowercase hexadecimal SHA-256 of the canonical Git common-directory path. Linked worktrees share the same ID and version store. For existing revisions, the runtime can read a missing pointer or version from `<YCoding state directory>/harness/<repo_id>/` and then `<YCoding data directory>/harness/<repo_id>/`. It ignores unscoped harness state.
 
 `FileVersions` stores one JSON file per version plus a `current` pointer. Both a direct version read and a read through `current` reject a stored version if its embedded ID differs from the requested ID or if its parent and harness do not reproduce that ID. A store without a `current` pointer starts at the empty root version; a pointer to a missing version is an error.
 
@@ -25,7 +25,7 @@ The runtime writes versions under `<YCoding state directory>/harness/<repo_id>`.
 
 ## Round
 
-Task adaptation and reflection are separate loops. Every task starts with the ordinary runtime resources and an empty set of generated edits. A prior published version is used for lineage and conflict detection. The task can reuse evidence-backed lessons through the proposal and composition inputs.
+Task adaptation and reflection are separate loops. Every task starts with the ordinary runtime resources and any additive harness guardrail guidance. Prior execution edits are available through evidence and lineage; the task does not inherit them. The task can reuse evidence-backed lessons through the proposal and composition inputs.
 
 1. **Baseline.** `Prober::baseline` runs the task on the base harness and returns an `Execution` (outcome, tokens, latency, signal counts) plus a `Replay` the probes reuse.
 2. **Propose.** The proposer receives the task, the base version, the current baseline, recalled lessons with evidence and recent earlier probe results. It can propose separate invariant and domain edits within `steps`. The scope describes where an edit applies. The same authorization ceiling applies to both. The engine drops candidates beyond the limit, candidates for another base, duplicates and empty edits, then recomputes each candidate's harness from its edits.
@@ -57,7 +57,7 @@ The reflection input carries these references as an `evidence` array of `{id, ki
 
 `Engine::reflect` checks each cited string exactly against the observation's references and keeps only matches, in citation order and without duplicates. An experience with at least one match is `Observed` and stores only the matching references. An experience with no match, including one whose citations are all unknown or invented, or one recorded for an observation without evidence, is `Assumed`: its evidence is empty and its confidence is capped at 0.5. The full reference set is never substituted for a citation.
 
-The native runtime writes experiences under `<YCoding state directory>/harness/experience/repository/<repo_id>/`. Recall prefers those records and can fill its remaining slots with matching experiences from the prior workspace memory, ignoring IDs already found in the state store.
+The native runtime writes experiences under `<YCoding data directory>/repositories/<repo_id>/harness/experience/repository/<repo_id>/`. Recall prefers those records and can fill its remaining slots with matching experiences from the prior workspace memory, ignoring IDs already found in the state store.
 
 Recall returns an experience as `Observed` only when it is not tagged `assumed` and has at least one stored evidence reference. Guidance includes only recalled experiences that are `Observed` with evidence, so an assumed experience never reaches a later Session's guidance. Experiences are stored with `verified: []`; reflection never records verification.
 

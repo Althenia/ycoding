@@ -111,10 +111,23 @@ async fn harness_versions_use_the_xdg_repository_path() {
     let destination = worktree::managed_destination(&roots.data, &primary, "probe").unwrap();
     let key = destination.parent().unwrap().file_name().unwrap();
     let legacy = FileVersions::new(harness_root.join(key));
-    let previous = child("previous");
-    legacy.publish(previous.clone(), &genesis.id).await.unwrap();
+    let previous_data = child("previous-data");
+    legacy
+        .publish(previous_data.clone(), &genesis.id)
+        .await
+        .unwrap();
+    let previous = child("previous-state");
+    let state_store = FileVersions::new(state_root.join(key));
+    state_store
+        .publish(previous.clone(), &genesis.id)
+        .await
+        .unwrap();
 
-    let store = harness_versions(&roots, Some(&primary)).unwrap().unwrap();
+    let (current_directory, store) = harness_versions(&roots, Some(&primary)).unwrap().unwrap();
+    assert_eq!(
+        current_directory,
+        data.join("ycoding/repositories").join(key).join("harness")
+    );
     assert_eq!(store.current().await.unwrap(), previous);
     assert!(store.get(&unscoped_version.id).await.unwrap().is_none());
     let mut scoped_version = child("scoped");
@@ -125,22 +138,26 @@ async fn harness_versions_use_the_xdg_repository_path() {
         .await
         .unwrap();
 
-    let linked_store = harness_versions(&roots, Some(&linked)).unwrap().unwrap();
+    let (linked_directory, linked_store) =
+        harness_versions(&roots, Some(&linked)).unwrap().unwrap();
+    assert_eq!(linked_directory, current_directory);
     assert_eq!(linked_store.current().await.unwrap(), scoped_version);
-    let other_store = harness_versions(&roots, Some(&other)).unwrap().unwrap();
+    let (other_directory, other_store) = harness_versions(&roots, Some(&other)).unwrap().unwrap();
+    assert_ne!(other_directory, current_directory);
     assert_eq!(other_store.current().await.unwrap(), genesis);
     assert!(other_store.get(&scoped_version.id).await.unwrap().is_none());
     assert!(harness_versions(&roots, None).unwrap().is_none());
 
     assert_eq!(
-        fs::read_to_string(state_root.join(key).join("current")).unwrap(),
+        fs::read_to_string(current_directory.join("current")).unwrap(),
         scoped_version.id.0
     );
     assert_eq!(
         linked_store.get(&previous.id).await.unwrap(),
         Some(previous.clone())
     );
-    assert_eq!(legacy.current().await.unwrap(), previous);
+    assert_eq!(legacy.current().await.unwrap(), previous_data);
+    assert_eq!(state_store.current().await.unwrap(), previous);
     assert_eq!(unscoped.current().await.unwrap(), unscoped_version);
 }
 
