@@ -532,7 +532,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
         fn shutdown(&self) {}
     }
 
-    fn press(key: &str, window: &mut Window, cx: &mut App) {
+    fn press(key: &'static str, window: &mut Window, cx: &mut App) {
         let keystroke = Keystroke::parse(key).expect("known fixture key");
         window.dispatch_event(
             PlatformInput::KeyDown(KeyDownEvent {
