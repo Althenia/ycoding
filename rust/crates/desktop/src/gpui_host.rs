@@ -168,7 +168,7 @@ enum Action {
     System(management::Tab),
     CloseSystem,
     SystemChange(u64, ui::ModelSource, ui::SystemChange),
-    Pairing(u64, ui::ModelSource, bool),
+    Pairing(u64, ui::ModelSource, ui::Pairing, bool),
     Stash,
     Tool(session_tools::Event),
 }
@@ -222,6 +222,7 @@ struct Desktop {
     variant: Option<String>,
     requested_backend_settings: Option<(u64, ui::ModelSource)>,
     system: Option<management::Tab>,
+    revealed_pairing: Option<(u64, ui::ModelSource, ui::Pairing)>,
     services: services::Editor,
     system_opener: Option<FocusHandle>,
     system_close_focus: FocusHandle,
@@ -407,6 +408,16 @@ impl Desktop {
                             }
                             root.poll_remote();
                             root.service_tick();
+                            if root
+                                .revealed_pairing
+                                .as_ref()
+                                .is_some_and(|(_, _, pairing)| {
+                                    !pairing.active_at(management::now_ms())
+                                })
+                            {
+                                root.revealed_pairing = None;
+                                cx.notify();
+                            }
                         }
                     })
                     .is_err()
@@ -472,6 +483,7 @@ impl Desktop {
             variant: None,
             requested_backend_settings: None,
             system: None,
+            revealed_pairing: None,
             services: Default::default(),
             system_opener: None,
             system_close_focus: cx.focus_handle(),
@@ -545,6 +557,7 @@ impl Desktop {
                 self.reset_service_form();
             }
             self.system = None;
+            self.revealed_pairing = None;
             self.system_opener = None;
         }
         if matches!(
@@ -657,6 +670,17 @@ impl Desktop {
             .then(|| snapshot.chat.child_answer_result.clone())
             .flatten();
         self.state = snapshot;
+        if self
+            .revealed_pairing
+            .as_ref()
+            .is_some_and(|(revision, source, pairing)| {
+                &self.system_source() != source
+                    || view::pairing(&self.state, *revision, source) != Some(pairing)
+                    || !pairing.active_at(management::now_ms())
+            })
+        {
+            self.revealed_pairing = None;
+        }
         if let Some(result) = child_result {
             self.settle_child_answer(result, window, cx);
         }
@@ -1669,6 +1693,7 @@ impl Desktop {
             }
             Action::CloseSystem => {
                 self.system = None;
+                self.revealed_pairing = None;
                 self.inputs.remove("browser-url");
                 self.reset_service_form();
                 let focus = self
@@ -1680,12 +1705,18 @@ impl Desktop {
             Action::SystemChange(revision, source, change) => {
                 self.change_system(revision, source, change, window, cx)
             }
-            Action::Pairing(revision, source, copy) => {
-                if source != self.system_source() {
+            Action::Pairing(revision, source, expected, copy) => {
+                if !matches!(
+                    self.system,
+                    Some(management::Tab::Browser | management::Tab::RemotePairing)
+                ) || source != self.system_source()
+                {
                     return;
                 }
-                let Some(pairing) = view::pairing(&self.state, revision, &source)
-                    .filter(|pairing| pairing.active_at(management::now_ms()))
+                let Some(pairing) =
+                    view::pairing(&self.state, revision, &source).filter(|pairing| {
+                        **pairing == expected && pairing.active_at(management::now_ms())
+                    })
                 else {
                     self.notice =
                         Some("Refresh pairing before revealing or copying its secret.".into());
@@ -1694,16 +1725,9 @@ impl Desktop {
                 if copy {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(pairing.secret.clone()));
                     self.notice = Some("Pairing secret copied.".into());
-                } else if !self.dialog {
-                    let detail = format!("{}\nExpires {}", pairing.secret, pairing.expires_at);
-                    self.prompt(
-                        "Browser pairing secret",
-                        &detail,
-                        &["Close"],
-                        window,
-                        cx,
-                        |_, _, _| {},
-                    );
+                } else {
+                    let reveal = !self.pairing_revealed(revision, &source, pairing);
+                    self.revealed_pairing = reveal.then(|| (revision, source, pairing.clone()));
                 }
             }
             Action::Stash => self.stash(window, cx),
@@ -2302,6 +2326,7 @@ impl Desktop {
         if let Some(revision) = self.state.connection.revision() {
             if self.system != Some(tab) {
                 self.reset_service_form();
+                self.revealed_pairing = None;
             }
             self.system = Some(tab);
             self.remote_poll = std::time::Instant::now() + Duration::from_secs(2);
@@ -2309,6 +2334,19 @@ impl Desktop {
         } else {
             self.notice = Some("Connect to a backend first.".into());
         }
+    }
+
+    fn pairing_revealed(
+        &self,
+        revision: u64,
+        source: &ui::ModelSource,
+        pairing: &ui::Pairing,
+    ) -> bool {
+        self.revealed_pairing.as_ref().is_some_and(
+            |(shown_revision, shown_source, shown_pairing)| {
+                *shown_revision == revision && shown_source == source && shown_pairing == pairing
+            },
+        )
     }
 
     fn system_current(&self, revision: u64, source: &ui::ModelSource) -> bool {
@@ -2363,6 +2401,9 @@ impl Desktop {
                     _ => true,
                 };
                 if root.system_current(revision, &source) && exact {
+                    if change == ui::SystemChange::BrowserStart {
+                        root.revealed_pairing = None;
+                    }
                     root.write(Intent::ManageSystem {
                         revision,
                         source,

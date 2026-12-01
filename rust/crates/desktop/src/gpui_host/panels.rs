@@ -75,17 +75,11 @@ impl Desktop {
         panel = panel.child(self.backend_settings_panel(&state));
         panel = panel.child(self.desktop_update_panel(&state));
         panel = panel.child(title("Appearance"));
-        let mut themes = div().flex().flex_wrap().gap_1();
-        for (theme, name, _) in palette::THEMES {
-            themes = themes.child(self.button(
-                theme,
-                name,
-                Some(self.appearance.theme == theme),
-                Action::Presentation(PresentationChange::Theme(theme)),
-            ));
-        }
         panel = panel
-            .child(themes)
+            .child(color_scheme_choices(
+                self.appearance.theme,
+                self.sender.clone(),
+            ))
             .child(self.button(
                 "animations",
                 "Motion",
@@ -1118,27 +1112,41 @@ impl Desktop {
                     .child("Pair again to issue a new secret."),
             );
         }
-        if system
+        if let Some(pairing) = system
             .pairing
             .as_ref()
-            .is_some_and(|pairing| pairing.active_at(management::now_ms()))
+            .filter(|pairing| pairing.active_at(management::now_ms()))
             && matches!(
                 tab,
                 management::Tab::Browser | management::Tab::RemotePairing
             )
         {
+            let revealed = self.pairing_revealed(revision, &system.source, pairing);
             panel = panel
+                .child(if revealed {
+                    view::safe_text(&pairing.secret)
+                } else {
+                    "••••••••••••••••".into()
+                })
+                .child(format!(
+                    "Expires {}",
+                    crate::usage::utc_timestamp(pairing.expires_at)
+                ))
                 .child(self.button(
                     "show-pairing",
-                    "Reveal pairing secret",
-                    None,
-                    Action::Pairing(revision, system.source.clone(), false),
+                    if revealed {
+                        "Hide pairing secret"
+                    } else {
+                        "Reveal pairing secret"
+                    },
+                    Some(revealed),
+                    Action::Pairing(revision, system.source.clone(), pairing.clone(), false),
                 ))
                 .child(self.button(
                     "copy-pairing",
                     "Copy pairing secret",
                     None,
-                    Action::Pairing(revision, system.source.clone(), true),
+                    Action::Pairing(revision, system.source.clone(), pairing.clone(), true),
                 ));
         }
         panel
@@ -1177,5 +1185,111 @@ impl Desktop {
         }
         panel = panel.child(scroll_panel("command-list", list));
         panel
+    }
+}
+
+fn color_scheme_choices(selected: &str, sender: mpsc::UnboundedSender<Action>) -> Div {
+    let mut choices = div().flex().flex_wrap().gap_2();
+    for (theme, name, description) in palette::THEMES {
+        let mut preview = div().flex().gap_1();
+        for &system_dark in if theme == "system" {
+            &[false, true][..]
+        } else {
+            &[false][..]
+        } {
+            let colors = presentation::shell_palette(theme, system_dark);
+            preview = preview.child(
+                div()
+                    .flex()
+                    .w(px(84.))
+                    .h(px(24.))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(gpui::rgb(colors.subtle))
+                    .bg(gpui::rgb(colors.canvas))
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .border_r_1()
+                            .border_color(gpui::rgb(colors.subtle))
+                            .bg(gpui::rgb(colors.chrome)),
+                    )
+                    .child(
+                        div()
+                            .self_center()
+                            .ml_2()
+                            .w(px(32.))
+                            .h(px(2.))
+                            .bg(gpui::rgb(colors.ink)),
+                    ),
+            );
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(preview)
+            .child(name)
+            .child(div().text_sm().child(description));
+        let sender = sender.clone();
+        choices = choices.child(
+            gpui_view::action_button_with_body(
+                format!("color-scheme-{theme}"),
+                body,
+                format!("{name}. {description}"),
+                Some(selected == theme),
+                Rc::new(move || {
+                    let _ = sender.send(Action::Presentation(PresentationChange::Theme(theme)));
+                }),
+            )
+            .w(px(220.))
+            .max_w_full(),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child("Color scheme")
+        .child(choices)
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn settings_color_scheme_choices_activate_from_keyboard_and_pointer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Appearance(mpsc::UnboundedSender<Action>);
+
+        impl Render for Appearance {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                color_scheme_choices("system", self.0.clone())
+            }
+        }
+
+        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (_, cx) = cx.add_window_view(move |_, _| Appearance(sender));
+        cx.simulate_resize(gpui::size(px(420.), px(600.)));
+        let system = cx.debug_bounds("color-scheme-system").unwrap();
+        let light = cx.debug_bounds("color-scheme-light").unwrap();
+        assert!(light.top() >= system.bottom());
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Theme("system")))
+        ));
+
+        cx.simulate_click(light.center(), Default::default());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Theme("light")))
+        ));
+        assert!(actions.try_recv().is_err());
     }
 }

@@ -253,6 +253,22 @@ pub fn workspace_shell(
         )
 }
 
+pub(crate) const SHELL_INLINE_INSET: f32 = 16.;
+const CONVERSATION_INLINE_GUTTER: f32 = 48.;
+const CONVERSATION_SCROLL_CLEARANCE: f32 = 6.;
+pub(crate) const CONVERSATION_OUTER_MAX: f32 =
+    1024. + 2. * CONVERSATION_INLINE_GUTTER + CONVERSATION_SCROLL_CLEARANCE;
+
+fn conversation_inset() -> Div {
+    let inset = CONVERSATION_INLINE_GUTTER - SHELL_INLINE_INSET;
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .pl(gpui::px(inset))
+        .pr(gpui::px(inset + CONVERSATION_SCROLL_CLEARANCE))
+}
+
 pub fn chat(
     state: &ui::State,
     presentation: crate::presentation::Presentation,
@@ -278,7 +294,7 @@ pub fn chat(
             panel.child(requests(state, open_request))
         })
         .child(pending_inputs(state, submit))
-        .child(composer)
+        .child(conversation_inset().child(composer))
 }
 
 pub fn workspace_rows(
@@ -663,18 +679,39 @@ pub fn transcript(
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     scroll: Option<&ScrollHandle>,
 ) -> impl IntoElement {
-    let mut panel = div()
+    div()
         .id("transcript")
         .scene_probe("transcript-scroll")
         .role(Role::Group)
         .aria_label("Transcript")
         .flex()
         .flex_col()
-        .gap_2()
         .flex_1()
         .min_h_0()
         .when_some(scroll, |element, scroll| element.track_scroll(scroll))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .child(conversation_inset().child(transcript_rows(
+            state,
+            presentation,
+            submit,
+            save_attachment,
+        )))
+}
+
+fn transcript_rows(
+    state: &ui::State,
+    presentation: crate::presentation::Presentation,
+    submit: Rc<dyn Fn(Intent)>,
+    save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+) -> Div {
+    let mut panel = div()
+        .scene_probe("conversation-track")
+        .debug_selector(|| "conversation-track".into())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .min_w_0();
     let messages = match &state.chat.transcript {
         Read::Unavailable => return panel.child("Transcript unavailable."),
         Read::Loading => return panel.child("Loading transcript…"),
@@ -1006,5 +1043,44 @@ impl RenderOnce for TranscriptText {
                 }
                 cx.stop_propagation();
             })
+    }
+}
+
+#[cfg(test)]
+mod conversation_layout_tests {
+    use super::*;
+    use gpui::{Context, TestAppContext, px, size};
+
+    #[gpui::test]
+    fn composer_and_transcript_share_the_conversation_gutters(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                chat(
+                    &ui::State::default(),
+                    Default::default(),
+                    Rc::new(|_| {}),
+                    Rc::new(|_, _, _, _| {}),
+                    Rc::new(|_| {}),
+                    div()
+                        .debug_selector(|| "fixture-composer".into())
+                        .w_full()
+                        .h(px(44.))
+                        .into_any_element(),
+                    None,
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        for (viewport, expected) in [(632., 562.), (812., 742.), (469., 399.), (1094., 1024.)] {
+            cx.simulate_resize(size(px(viewport), px(500.)));
+            let reading = cx.debug_bounds("conversation-track").unwrap();
+            let composer = cx.debug_bounds("fixture-composer").unwrap();
+            assert_eq!(reading.left(), px(32.));
+            assert_eq!(reading.size.width, px(expected));
+            assert_eq!(reading.left(), composer.left());
+            assert_eq!(reading.right(), composer.right());
+        }
     }
 }

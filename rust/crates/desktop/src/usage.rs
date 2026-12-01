@@ -102,7 +102,7 @@ fn date_key(timestamp: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn utc_timestamp(timestamp: u64) -> String {
+pub(crate) fn utc_timestamp(timestamp: u64) -> String {
     let day = date_key(timestamp);
     let seconds = timestamp / 1000 % 86400;
     format!(
