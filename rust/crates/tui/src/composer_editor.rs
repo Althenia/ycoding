@@ -70,6 +70,14 @@ pub(crate) enum DraftEdit {
     Redo,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SelectionEdge {
+    LineStart,
+    LineEnd,
+    BufferStart,
+    BufferEnd,
+}
+
 impl Editor {
     pub fn tracked() -> Self {
         Self {
@@ -156,7 +164,32 @@ impl Editor {
     pub fn select_horizontal(&mut self, right: bool) {
         let cursor = self.buffer.visible_cursor();
         let text = self.buffer.visible();
-        let target = self.buffer.step(&text, cursor, right);
+        self.extend_selection(cursor, self.buffer.step(&text, cursor, right));
+    }
+
+    pub fn select_edge(&mut self, edge: SelectionEdge) {
+        let cursor = self.buffer.visible_cursor();
+        let text = self.buffer.visible();
+        let target = match edge {
+            SelectionEdge::LineStart => {
+                let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+                if start == cursor {
+                    start.saturating_sub(1)
+                } else {
+                    start
+                }
+            }
+            SelectionEdge::LineEnd => text[cursor..].find('\n').map_or(text.len(), |at| {
+                // At logical end, Bun extends through the line break next.
+                cursor + at.max(1)
+            }),
+            SelectionEdge::BufferStart => 0,
+            SelectionEdge::BufferEnd => text.len(),
+        };
+        self.extend_selection(cursor, target);
+    }
+
+    fn extend_selection(&mut self, cursor: usize, target: usize) {
         let anchor = self.selection_anchor.unwrap_or(cursor);
         self.selection_anchor = (target != anchor).then_some(anchor);
         self.buffer.place(target);
@@ -747,6 +780,27 @@ fn visual_position(text: &str, cursor: usize, width: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_and_buffer_selection_edges_match_bun_across_newlines() {
+        let text = "abc\n雪xy\nend";
+        let cases = [
+            (4, SelectionEdge::LineStart, 3, "\n雪"),
+            (7, SelectionEdge::LineStart, 4, "雪x"),
+            (4, SelectionEdge::LineEnd, 9, "雪xy"),
+            (9, SelectionEdge::LineEnd, 10, "\ne"),
+            (4, SelectionEdge::BufferStart, 0, "abc\n雪"),
+            (4, SelectionEdge::BufferEnd, 13, "雪xy\nend"),
+        ];
+        let mut editor = Editor::tracked();
+        for (start, action, target, selected) in cases {
+            editor.replace(text);
+            editor.buffer.place(start);
+            editor.select_edge(action);
+            assert_eq!(editor.cursor(), target);
+            assert_eq!(&text[editor.selected_range().unwrap()], selected);
+        }
+    }
 
     #[test]
     fn selecting_an_attachment_deletes_and_restores_the_whole_atom() {

@@ -3457,7 +3457,7 @@ impl App {
     }
 
     fn edit_prompt_binding(&mut self, commands: &[&str], size: (usize, usize)) -> bool {
-        use crate::composer_editor::DraftEdit;
+        use crate::composer_editor::{DraftEdit, SelectionEdge};
         if !matches!(self.modal, Modal::None) || crate::composer::worker(self) {
             return false;
         }
@@ -3472,6 +3472,18 @@ impl App {
             let right = commands.contains(&"input_select_right");
             if right || commands.contains(&"input_select_left") {
                 self.draft.select_horizontal(right);
+                return true;
+            }
+            if let Some(edge) = [
+                ("input_select_line_home", SelectionEdge::LineStart),
+                ("input_select_line_end", SelectionEdge::LineEnd),
+                ("input_select_buffer_home", SelectionEdge::BufferStart),
+                ("input_select_buffer_end", SelectionEdge::BufferEnd),
+            ]
+            .into_iter()
+            .find_map(|(name, edge)| commands.contains(&name).then_some(edge))
+            {
+                self.draft.select_edge(edge);
                 return true;
             }
         }
@@ -8706,6 +8718,57 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn composer_line_and_buffer_selection_use_decoded_defaults_and_remaps() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        let press = |app: &mut App, bytes: &[u8]| {
+            for key in crate::terminal::decode_input(bytes) {
+                app.edit(key, size);
+            }
+        };
+        let value = "abc\n雪xy\nend";
+        app.draft.replace(value);
+        press(&mut app, b"\x1b[H\x1b[101;6u");
+        assert_eq!(app.draft.cursor(), 3);
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(0..3));
+        press(&mut app, b"\x1b[101;6u");
+        assert_eq!(app.draft.cursor(), 4);
+        app.edit(Key::Escape, size);
+        press(&mut app, b"\x1b[97;6u");
+        assert_eq!(app.draft.cursor(), 3);
+        assert_eq!(app.draft.selected_columns(1, 74, 5), Some(0..2));
+
+        app.edit(Key::Escape, size);
+        press(&mut app, b"\x1b[1;2F");
+        assert_eq!(app.draft.cursor(), value.len());
+        press(&mut app, b"\x7f");
+        assert_eq!(app.draft.text(), "abc");
+        press(&mut app, b"\x1b[45;5u");
+        assert_eq!(app.draft.text(), value);
+        press(&mut app, b"\x1b[1;2H");
+        assert_eq!(app.draft.cursor(), 0);
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_select_buffer_end": "<leader>j"
+        }})));
+        app.edit(Key::Escape, size);
+        press(&mut app, b"\x1b[1;2F");
+        assert_eq!(app.draft.cursor(), 0);
+        press(&mut app, b"\x18j");
+        assert_eq!(app.draft.cursor(), value.len());
+        press(&mut app, b"\x10");
+        press(&mut app, b"\x1b[1;2H");
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert_eq!(app.draft.cursor(), value.len());
     }
 
     #[test]
