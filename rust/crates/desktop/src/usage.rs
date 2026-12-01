@@ -119,6 +119,70 @@ fn parse_range(value: &str) -> Option<(u64, u64)> {
     (from < to).then_some((from, to))
 }
 
+const INCIDENT_PAGE_SIZE: u64 = 50;
+const INCIDENT_RANGE_ERROR: &str = "Enter valid UTC timestamps with From before Through.";
+
+pub(crate) fn incident_bounds(
+    from: &str,
+    through: &str,
+) -> Result<(Option<u64>, Option<u64>), &'static str> {
+    fn bound(value: &str) -> Result<Option<u64>, &'static str> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let parse = || {
+            let (day, time) = value.split_once('T')?;
+            let time = time.strip_suffix('Z')?;
+            let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+            let parts: Vec<_> = clock.split(':').collect();
+            if !(2..=3).contains(&parts.len())
+                || parts
+                    .iter()
+                    .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_digit()))
+                || fraction.len() > 3
+                || (time.contains('.') && (parts.len() != 3 || fraction.is_empty()))
+                || !fraction.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let hours = parts[0].parse::<u64>().ok()?;
+            let minutes = parts[1].parse::<u64>().ok()?;
+            let seconds = parts
+                .get(2)
+                .map_or(Some(0), |part| part.parse::<u64>().ok())?;
+            if hours > 23 || minutes > 59 || seconds > 59 {
+                return None;
+            }
+            let millis = if fraction.is_empty() {
+                0
+            } else {
+                fraction.parse::<u64>().ok()? * 10_u64.pow((3 - fraction.len()) as u32)
+            };
+            Some(utc_date(day)? + hours * 3_600_000 + minutes * 60_000 + seconds * 1_000 + millis)
+        };
+        parse().map(Some).ok_or(INCIDENT_RANGE_ERROR)
+    }
+    let from = bound(from)?;
+    let through = bound(through)?;
+    if matches!((from, through), (Some(from), Some(through)) if from >= through) {
+        return Err(INCIDENT_RANGE_ERROR);
+    }
+    Ok((from, through))
+}
+
+pub(crate) fn incident_bound_label(timestamp: u64) -> String {
+    let day = date_key(timestamp);
+    let seconds = timestamp / 1000 % 86400;
+    format!(
+        "{day}T{:02}:{:02}:{:02}.{:03}Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        timestamp % 1000
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum View {
     #[default]
@@ -196,6 +260,7 @@ pub struct Query {
     pub ascending: Option<bool>,
     pub group_incidents_by_agent: bool,
     pub incident: Option<IncidentTarget>,
+    pub incident_bounds: (Option<u64>, Option<u64>),
     pub custom: Option<(u64, u64)>,
     pub group: Option<&'static str>,
     pub sort: Option<&'static str>,
@@ -213,6 +278,7 @@ pub enum Control {
     CycleSort,
     CycleGroup,
     CustomRange(String),
+    ReadIncidentReport(String, String),
     Filter(usize, String),
     ToggleIncidentGroup,
     SelectIncident(IncidentTarget),
@@ -322,7 +388,7 @@ impl Query {
     }
 
     pub fn controls(&self) -> bool {
-        self.view.group().is_some() && self.view != View::Stats || self.view == View::Incidents
+        self.view.group().is_some() && self.view != View::Stats
     }
 
     pub fn change(&mut self, control: Control, next: Option<u64>) -> Result<(), &'static str> {
@@ -346,7 +412,14 @@ impl Query {
                 }
             }
             Control::Select(_) | Control::Refresh => {}
-            Control::Previous => self.offset = self.offset.saturating_sub(100),
+            Control::Previous => {
+                let size = if self.view == View::Incidents {
+                    INCIDENT_PAGE_SIZE
+                } else {
+                    100
+                };
+                self.offset = self.offset.saturating_sub(size);
+            }
             Control::Next => self.offset = next.unwrap_or(self.offset),
             Control::CycleRange => {
                 if self.custom.take().is_some() {
@@ -375,6 +448,10 @@ impl Query {
             Control::CycleGroup if self.report_controls() => {
                 let current = self.group_key().unwrap_or("model");
                 self.group = Some(cycle(&GROUPS, current));
+                self.offset = 0;
+            }
+            Control::ReadIncidentReport(from, through) if self.view == View::Incidents => {
+                self.incident_bounds = incident_bounds(&from, &through)?;
                 self.offset = 0;
             }
             Control::CustomRange(value) => {
@@ -455,9 +532,14 @@ impl Query {
             let mut query = json!({
                 "group": if self.group_incidents_by_agent { "agent" } else { "model" },
                 "offset": self.offset,
-                "limit": 100,
+                "limit": INCIDENT_PAGE_SIZE,
             });
-            self.range(&mut query, now);
+            if let Some(from) = self.incident_bounds.0 {
+                query["from"] = json!(from);
+            }
+            if let Some(through) = self.incident_bounds.1 {
+                query["to"] = json!(through);
+            }
             return ("incident.report", json!({"query": query}));
         }
 
@@ -1136,6 +1218,10 @@ fn speed_trend(history: &Value) -> Option<String> {
 fn present(query: &Query, value: &Value, now: u64) -> Report {
     let mut report = Report::default();
     if query.view == View::Incidents {
+        if !value["rows"].is_array() || !value["groups"].is_u64() {
+            report.status = Some("Incidents could not be read. Refresh to retry.".into());
+            return report;
+        }
         report.rows = entries(&value["rows"])
             .filter_map(|incident| {
                 let target = IncidentTarget {
@@ -1159,11 +1245,13 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 Some(entry)
             })
             .collect();
+        let next = query.offset.saturating_add(INCIDENT_PAGE_SIZE);
         report.next = value["groups"]
             .as_u64()
-            .and_then(|groups| (query.offset + 100 < groups).then_some(query.offset + 100));
+            .filter(|groups| next < *groups)
+            .map(|_| next);
         if report.rows.is_empty() {
-            report.status = Some("No incidents recorded in this range.".into());
+            report.status = Some("No incidents reported for this range.".into());
         }
         return report;
     }
@@ -1683,7 +1771,7 @@ mod tests {
                 assert_eq!(operation, "incident.report");
                 assert_eq!(
                     input,
-                    json!({"query":{"group":"model","offset":0,"limit":100}})
+                    json!({"query":{"group":"model","offset":0,"limit":50}})
                 );
                 continue;
             }
@@ -1830,6 +1918,73 @@ mod tests {
     }
 
     #[test]
+    fn usage_incident_report_keeps_exact_optional_utc_bounds_and_fifty_row_pages() {
+        let mut query = Query {
+            view: View::Incidents,
+            offset: 100,
+            group_incidents_by_agent: true,
+            ..Query::default()
+        };
+        let read =
+            |from: &str, through: &str| Control::ReadIncidentReport(from.into(), through.into());
+        query
+            .change(read("1970-01-02T00:00:00.125Z", ""), None)
+            .unwrap();
+        assert_eq!(
+            query.operation(false, 0),
+            (
+                "incident.report",
+                json!({"query":{"group":"agent","offset":0,"limit":50,"from":86_400_125}})
+            )
+        );
+        query.change(Control::Next, Some(50)).unwrap();
+        assert_eq!(query.operation(false, 0).1["query"]["offset"], 50);
+        query.change(Control::Previous, None).unwrap();
+        assert_eq!(query.offset, 0);
+        query.change(read("", "1970-01-02T00:01Z"), None).unwrap();
+        assert_eq!(
+            query.operation(true, 0).1,
+            json!({"query":{"group":"agent","offset":0,"limit":50,"to":86_460_000}})
+        );
+
+        let previous = query.clone();
+        for (from, through) in [
+            ("1970-01-02T00:01Z", "1970-01-02T00:01Z"),
+            ("1970-01-02T00:02Z", "1970-01-02T00:01Z"),
+            ("2023-02-29T00:00Z", ""),
+            ("2026-12-01T10:00:00", ""),
+        ] {
+            assert_eq!(
+                query.change(read(from, through), None),
+                Err(INCIDENT_RANGE_ERROR)
+            );
+            assert_eq!(query, previous);
+        }
+        query.change(read("", ""), None).unwrap();
+        assert_eq!(
+            query.operation(false, 0).1,
+            json!({"query":{"group":"agent","offset":0,"limit":50}})
+        );
+        let blank = present(&query, &json!({"groups":0,"rows":[]}), 0);
+        assert_eq!(
+            blank.status.as_deref(),
+            Some("No incidents reported for this range.")
+        );
+        assert!(blank.next.is_none());
+        let malformed = present(&query, &json!({"groups":0}), 0);
+        assert_eq!(
+            malformed.status.as_deref(),
+            Some("Incidents could not be read. Refresh to retry.")
+        );
+
+        assert_eq!(incident_bound_label(86_400_125), "1970-01-02T00:00:00.125Z");
+        assert_eq!(
+            incident_bounds("1970-01-02T00:00:00.1Z", "1970-01-02T00:00:00.2Z"),
+            Ok((Some(86_400_100), Some(86_400_200)))
+        );
+    }
+
+    #[test]
     fn usage_incident_rows_keep_exact_model_and_agent_for_detail_and_utc_last() {
         let query = Query {
             view: View::Incidents,
@@ -1842,7 +1997,7 @@ mod tests {
                 "escalated":2,"rejected":7,"last": 86_401_000}]
         });
         let report = present(&query, &data, 86_401_000);
-        assert_eq!(report.next, Some(100));
+        assert_eq!(report.next, Some(50));
         assert_eq!(
             report.rows[0].incident,
             Some(IncidentTarget {

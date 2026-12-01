@@ -250,6 +250,10 @@ struct Desktop {
     appearance_dialog: Option<panels::AppearanceDialog>,
     presentation_notice: Option<&'static str>,
     settings_appearance_focus: FocusHandle,
+    settings_scroll: ScrollHandle,
+    updates_anchor: gpui::ScrollAnchor,
+    updates_focus: FocusHandle,
+    focus_updates_on_settings_entry: bool,
     companion: companion::Panel,
     attention: attention::Attention,
     attention_output: AttentionOutput,
@@ -375,7 +379,8 @@ impl Desktop {
             }),
         )?;
         let focus = cx.focus_handle();
-        let mode_focus = cx.focus_handle();
+        let mode_focus = cx.focus_handle().tab_stop(true);
+        let settings_scroll = ScrollHandle::new();
         let initial_focus = match state.page {
             Page::Chat => composer.focus_handle(cx),
             Page::Settings => mode_focus.clone(),
@@ -515,6 +520,10 @@ impl Desktop {
             appearance_dialog: None,
             presentation_notice,
             settings_appearance_focus: cx.focus_handle().tab_stop(true),
+            updates_anchor: gpui::ScrollAnchor::for_handle(settings_scroll.clone()),
+            settings_scroll,
+            updates_focus: cx.focus_handle().tab_stop(true),
+            focus_updates_on_settings_entry: false,
             companion,
             attention_output: AttentionOutput::new(attention),
             attention: Default::default(),
@@ -749,7 +758,10 @@ impl Desktop {
             self.notice = Some("The request changed. Open it again before answering.".into());
         }
         if self.state.page != prior_page {
-            if view::focus_connection_mode(Some(prior_page), self.state.page) {
+            if self.state.page == Page::Settings && self.focus_updates_on_settings_entry {
+                self.focus_updates_on_settings_entry = false;
+                self.focus_updates(window, cx);
+            } else if view::focus_connection_mode(Some(prior_page), self.state.page) {
                 window.focus(&self.mode_focus, cx);
             } else if self.state.page == Page::Chat && !self.palette.is_open() {
                 window.focus(&self.composer.focus_handle(cx), cx);
@@ -1328,6 +1340,13 @@ impl Desktop {
             Action::Companion(action) => self.handle_companion(action, window, cx),
             Action::Interaction(action) => self.handle_interaction(action, window, cx),
             Action::Intent(intent) => {
+                if intent == Intent::CheckForUpdates {
+                    if self.state.page == Page::Settings {
+                        self.focus_updates(window, cx);
+                    } else {
+                        self.focus_updates_on_settings_entry = true;
+                    }
+                }
                 let new_chat = intent == Intent::NewChat;
                 if matches!(
                     intent,
@@ -1697,7 +1716,7 @@ impl Desktop {
             }
             Action::OpenDesktopRelease => {
                 if self.state.page == Page::Settings
-                    && let Read::Ready(release) = &self.state.desktop_update
+                    && let Some(release) = &self.state.desktop_update.latest
                 {
                     cx.open_url(&release.release_url);
                 }
@@ -2720,8 +2739,16 @@ impl Desktop {
             scroll_panel("system-panel", self.system_panel(tab, window, cx)).into_any_element()
         } else {
             match state.page {
-                Page::Chat => self.chat(window, cx, submit.clone(), edge),
-                Page::Settings => scroll_panel("settings-body", self.settings_panel(window, cx))
+                Page::Chat => self.chat(window, cx, submit.clone(), palette),
+                Page::Settings => div()
+                    .id("settings-body")
+                    .scene_probe("settings-body")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
+                    .child(self.settings_panel(window, cx))
                     .into_any_element(),
                 Page::Sessions => scroll_panel("sessions-overview", self.sessions_panel(&state))
                     .into_any_element(),
@@ -2740,7 +2767,7 @@ impl Desktop {
                                 .flex_none()
                                 .child(gpui_view::pending_inputs(&state, submit.clone()))
                                 .children(self.inline_child_answer(window, cx))
-                                .child(self.composer(edge))
+                                .child(self.composer(palette))
                                 .into_any_element()
                         });
                     let tx = self.sender.clone();
@@ -2890,7 +2917,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
         submit: Rc<dyn Fn(Intent)>,
-        edge: u32,
+        palette: presentation::ShellPalette,
     ) -> AnyElement {
         let state = self.state.clone();
         let mut body = column().flex_1().min_h_0();
@@ -2992,7 +3019,7 @@ impl Desktop {
         let open = Rc::new(move |key| {
             let _ = tx.send(Action::OpenRequest(key));
         });
-        let composer = self.composer(edge);
+        let composer = self.composer(palette);
         if self.request.is_some() && self.pane == Pane::Requests && !self.inline_child_answer_open()
         {
             return body
@@ -3051,14 +3078,15 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn composer(&self, edge: u32) -> Div {
+    fn composer(&self, palette: presentation::ShellPalette) -> Div {
         let state = &self.state;
         let revision = state.connection.revision();
         let mut composer = column()
             .scene_probe("composer-dock")
             .flex_none()
+            .bg(rgb(palette.raised))
             .border_t_1()
-            .border_color(rgb(edge))
+            .border_color(rgb(palette.divider))
             .pt_2();
         if state.chat.session.is_none() && revision.is_some() && !self.draft.locked() {
             let selected = self
@@ -3144,7 +3172,7 @@ impl Desktop {
             }
             composer = composer.child(menu);
         }
-        composer = composer.child(composer_frame(self.composer.view(), edge));
+        composer = composer.child(composer_frame(self.composer.view(), palette.divider));
         let directory_invalid = self.draft.directory.as_ref().is_some_and(|path| {
             state.chat.session.is_none()
                 && !view::visible(&state.chat.directories, revision)

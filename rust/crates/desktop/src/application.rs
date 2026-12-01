@@ -744,20 +744,16 @@ async fn run(
                         jobs.spawn(async move { Job::Sibling { revision, session_id, forward, outcome: workspace.subagent_ids(&parent).await } });
                     }
                     Intent::CheckForUpdates => {
-                        let state = lock(&snapshot);
-                        let checking = state.desktop_update == ui::Read::Loading;
-                        let switching = state.page != ui::Page::Settings;
-                        drop(state);
+                        let switching = lock(&snapshot).page != ui::Page::Settings;
                         if switching {
                             view.cancel_refresh(&mut pending_reads);
                         }
+                        let mut started = false;
                         update(&snapshot, |state| {
                             state.page = ui::Page::Settings;
-                            if !checking {
-                                state.desktop_update = ui::Read::Loading;
-                            }
+                            started = state.desktop_update.start();
                         });
-                        if !checking {
+                        if started {
                             jobs.spawn(async { Job::UpdateChecked(crate::updates::check(APP_VERSION).await) });
                         }
                     }
@@ -1326,9 +1322,8 @@ async fn run(
                         });
                     }
                     Some(Ok(Job::UpdateChecked(outcome))) => {
-                        update(&snapshot, |state| state.desktop_update = match outcome {
-                            Ok(info) => ui::Read::Ready(info),
-                            Err(error) => ui::Read::Failed(error.to_string()),
+                        update(&snapshot, |state| {
+                            state.desktop_update.finish(outcome.map_err(|error| error.to_string()));
                         });
                     }
                     Some(Ok(Job::BackendSettingsRead { token, revision, outcome })) => {

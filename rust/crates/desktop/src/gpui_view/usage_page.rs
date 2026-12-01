@@ -8,7 +8,10 @@ use gpui::{
 use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
     ui::{Intent, Read, State},
-    usage::{ActivityDay, Control, FILTER_LABELS, QuotaSeverity, QuotaWindow, View},
+    usage::{
+        ActivityDay, Control, FILTER_LABELS, QuotaSeverity, QuotaWindow, View,
+        incident_bound_label, incident_bounds,
+    },
     view::safe_text,
 };
 
@@ -64,39 +67,56 @@ fn editor(
     cx: &mut App,
 ) -> AnyElement {
     let submit = submit.clone();
-    let text = Rc::new(RefCell::new(initial.to_owned()));
-    let input = window.use_keyed_state(
-        SharedString::from(format!("usage-input-{label}")),
+    field(
+        format!("usage-input-{label}"),
+        label,
+        Rc::new(RefCell::new(initial.to_owned())),
+        Some(Rc::new(move |value| submit(Intent::Usage(control(value))))),
+        window,
         cx,
-        move |window, cx| {
-            let value = text.clone();
-            let input = Input::attach(
-                window,
-                cx,
-                label,
-                false,
-                Rc::new(move |event| match event {
-                    InputEvent::Changed(text) => {
-                        *value.borrow_mut() = text;
+    )
+}
+
+fn field(
+    id: String,
+    label: &'static str,
+    text: Rc<RefCell<String>>,
+    enter: Option<Rc<dyn Fn(String)>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let input = window.use_keyed_state(SharedString::from(id), cx, move |window, cx| {
+        let value = text.clone();
+        let input = Input::attach(
+            window,
+            cx,
+            label,
+            false,
+            Rc::new(move |event| match event {
+                InputEvent::Changed(text) => {
+                    *value.borrow_mut() = text;
+                    true
+                }
+                InputEvent::Command {
+                    command: InputCommand::Enter,
+                    ..
+                } => {
+                    if let Some(enter) = &enter {
+                        enter(value.borrow().clone());
                         true
+                    } else {
+                        false
                     }
-                    InputEvent::Command {
-                        command: InputCommand::Enter,
-                        ..
-                    } => {
-                        submit(Intent::Usage(control(value.borrow().clone())));
-                        true
-                    }
-                    _ => false,
-                }),
-            );
-            if let Ok(input) = &input {
-                let initial = text.borrow().clone();
-                input.set_text(&initial);
-            }
-            input
-        },
-    );
+                }
+                _ => false,
+            }),
+        );
+        if let Ok(input) = &input {
+            let initial = text.borrow().clone();
+            input.set_text(&initial);
+        }
+        input
+    });
     let input = match input.read(cx) {
         Ok(input) => div()
             .w_full()
@@ -116,6 +136,66 @@ fn editor(
         .child(label)
         .child(input)
         .into_any_element()
+}
+
+fn incident_report_fields(
+    state: &State,
+    submit: &Rc<dyn Fn(Intent)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let query = &state.usage_query;
+    let key = format!(
+        "usage-incident-{}-{:?}",
+        state.connection.generation,
+        state.connection.revision()
+    );
+    let initial = [query.incident_bounds.0, query.incident_bounds.1]
+        .map(|value| value.map(incident_bound_label).unwrap_or_default());
+    let fields = window.use_keyed_state(SharedString::from(key.clone()), cx, |_, _| {
+        initial.map(|value| Rc::new(RefCell::new(value)))
+    });
+    let fields = fields.read(cx).clone();
+    let inputs = fields.clone();
+    let submit = submit.clone();
+    let current = query.incident_bounds;
+    let on_first_page = query.offset == 0;
+    let has_selection = query.incident.is_some();
+    let read = Rc::new(move || {
+        let [from, through] = inputs.each_ref().map(|value| value.borrow().clone());
+        let control = if on_first_page
+            && !has_selection
+            && incident_bounds(&from, &through).is_ok_and(|bounds| bounds == current)
+        {
+            Control::Refresh
+        } else {
+            Control::ReadIncidentReport(from, through)
+        };
+        submit(Intent::Usage(control));
+    });
+
+    let mut panel = div().flex().flex_wrap().items_end().gap_2();
+    for (index, (label, value)) in ["From (UTC timestamp)", "Through (UTC timestamp)"]
+        .into_iter()
+        .zip(fields)
+        .enumerate()
+    {
+        panel = panel.child(field(
+            format!("{key}-{index}"),
+            label,
+            value,
+            None,
+            window,
+            cx,
+        ));
+    }
+    panel.child(action_button(
+        "usage-read-incident-report".into(),
+        "Read incident report".into(),
+        "Read incident report".into(),
+        None,
+        read,
+    ))
 }
 
 fn activity_grid(days: &[ActivityDay], window: &Window) -> impl IntoElement {
@@ -338,7 +418,11 @@ fn render(
         .gap_1()
         .child(button(
             "refresh",
-            "Refresh",
+            if query.view == View::Incidents {
+                "Refresh incidents"
+            } else {
+                "Refresh"
+            },
             None,
             Control::Refresh,
             &submit,
@@ -415,7 +499,9 @@ fn render(
             ));
         }
     }
-    if query.controls() {
+    if query.view == View::Incidents {
+        filters = filters.child(incident_report_fields(state, &submit, window, cx));
+    } else if query.controls() {
         filters = filters.child(editor(
             "UTC From..To",
             "",

@@ -73,7 +73,15 @@ impl Desktop {
             Mode::Shared => "Closing Desktop leaves its shared backend running.",
         });
         panel = panel.child(self.backend_settings_panel(&state));
-        panel = panel.child(self.desktop_update_panel(&state));
+        panel = panel.child(
+            desktop_update_panel(
+                &state.desktop_update,
+                &self.updates_focus,
+                self.sender.clone(),
+            )
+            .id("settings-updates")
+            .anchor_scroll(Some(self.updates_anchor.clone())),
+        );
         panel = panel.child(title("Appearance"));
         panel = panel
             .child(
@@ -243,64 +251,11 @@ impl Desktop {
             )
     }
 
-    fn desktop_update_panel(&self, state: &State) -> Div {
-        let panel = column().gap_1().child(title("Updates")).child(format!(
-            "Current Desktop version {}",
-            crate::application::APP_VERSION
-        ));
-        if state.desktop_update == Read::Loading {
-            return panel.child(
-                div()
-                    .id("desktop-update-checking")
-                    .role(Role::Status)
-                    .child("Checking for updates…"),
-            );
+    pub(super) fn focus_updates(&self, window: &mut Window, cx: &mut App) {
+        if !self.updates_focus.is_focused(window) {
+            window.focus(&self.updates_focus, cx);
+            self.updates_anchor.scroll_to(window, cx);
         }
-        let mut panel = panel.child(self.button(
-            "check-for-desktop-updates",
-            "Check for updates",
-            None,
-            Action::Intent(Intent::CheckForUpdates),
-        ));
-        panel = match &state.desktop_update {
-            Read::Ready(release) => {
-                let status = if release.available {
-                    format!("Update available · v{}", release.version)
-                } else {
-                    format!(
-                        "No newer Desktop release reported · v{} is latest",
-                        release.version
-                    )
-                };
-                let mut report = column().gap_1().child(
-                    div()
-                        .id("desktop-update-result")
-                        .role(Role::Status)
-                        .child(status),
-                );
-                if release.available && !release.desktop_artifacts_listed {
-                    report = report.child("This release does not list both the Desktop archive and its checksum manifest.");
-                }
-                if !release.notes.is_empty() {
-                    report = report.child(view::safe_text(&release.notes));
-                }
-                report = report.child(self.button(
-                    "desktop-release-page",
-                    "Open release page",
-                    None,
-                    Action::OpenDesktopRelease,
-                ));
-                panel.child(report)
-            }
-            Read::Failed(error) => panel.child(
-                div()
-                    .id("desktop-update-error")
-                    .role(Role::Alert)
-                    .child(view::safe_text(error)),
-            ),
-            _ => panel.child("Not checked yet"),
-        };
-        panel
     }
 
     fn backend_settings_panel(&self, state: &State) -> Div {
@@ -1181,6 +1136,95 @@ impl Desktop {
     }
 }
 
+fn desktop_update_panel(
+    updates: &ui::DesktopUpdates,
+    focus: &FocusHandle,
+    sender: mpsc::UnboundedSender<Action>,
+) -> Div {
+    let checking = updates.checking;
+    let check = sender.clone();
+    let mut panel = column()
+        .gap_1()
+        .child(title("Updates"))
+        .child(format!(
+            "Current Desktop version {}",
+            crate::application::APP_VERSION
+        ))
+        .child(
+            gpui_view::action_button(
+                "check-for-desktop-updates".into(),
+                "Check for updates".into(),
+                "Check for updates".into(),
+                None,
+                Rc::new(move || {
+                    if !checking {
+                        let _ = check.send(Action::Intent(Intent::CheckForUpdates));
+                    }
+                }),
+            )
+            .track_focus(focus)
+            .when(checking, |button| {
+                button
+                    .opacity(0.6)
+                    .aria_description("Unavailable while checking")
+            }),
+        );
+    if let Some(release) = &updates.latest {
+        let status = if release.available {
+            format!("Update available · v{}", release.version)
+        } else {
+            format!(
+                "No newer Desktop release reported · v{} is latest",
+                release.version
+            )
+        };
+        panel = panel.child(
+            div()
+                .id("desktop-update-result")
+                .debug_selector(|| "desktop-update-result".into())
+                .role(Role::Status)
+                .child(status),
+        );
+        if release.available && !release.desktop_artifacts_listed {
+            panel = panel.child(
+                "This release does not list both the Desktop archive and its checksum manifest.",
+            );
+        }
+        if !release.notes.is_empty() {
+            panel = panel.child(view::safe_text(&release.notes));
+        }
+        panel = panel.child(gpui_view::action_button(
+            "desktop-release-page".into(),
+            "Open release page".into(),
+            "Open release page".into(),
+            None,
+            Rc::new(move || {
+                let _ = sender.send(Action::OpenDesktopRelease);
+            }),
+        ));
+    } else if !checking && updates.error.is_none() {
+        panel = panel.child("Not checked yet");
+    }
+    if checking {
+        panel = panel.child(
+            div()
+                .id("desktop-update-checking")
+                .role(Role::Status)
+                .child("Checking for updates…"),
+        );
+    }
+    if let Some(error) = &updates.error {
+        panel = panel.child(
+            div()
+                .id("desktop-update-error")
+                .debug_selector(|| "desktop-update-error".into())
+                .role(Role::Alert)
+                .child(view::safe_text(error)),
+        );
+    }
+    panel
+}
+
 fn session_display_choices(
     appearance: presentation::Presentation,
     sender: mpsc::UnboundedSender<Action>,
@@ -1493,6 +1537,75 @@ fn color_scheme_choices(
 #[cfg(test)]
 mod appearance_tests {
     use super::*;
+
+    #[gpui::test]
+    fn desktop_update_control_keeps_focus_and_prior_result_through_failure_and_retry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture {
+            updates: ui::DesktopUpdates,
+            focus: FocusHandle,
+            actions: mpsc::UnboundedSender<Action>,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                desktop_update_panel(&self.updates, &self.focus, self.actions.clone())
+            }
+        }
+
+        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
+            updates: ui::DesktopUpdates {
+                latest: Some(ui::DesktopUpdate {
+                    version: "8.0.0".into(),
+                    available: true,
+                    release_url: "https://example.test/release".into(),
+                    notes: "Synthetic release notes".into(),
+                    desktop_artifacts_listed: true,
+                }),
+                ..Default::default()
+            },
+            focus: cx.focus_handle().tab_stop(true),
+            actions,
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Intent(Intent::CheckForUpdates))
+        ));
+        let busy = cx.debug_bounds("check-for-desktop-updates").unwrap();
+
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                assert!(fixture.focus.is_focused(window));
+                assert!(fixture.updates.start());
+                cx.notify();
+            })
+        });
+        assert_eq!(cx.debug_bounds("check-for-desktop-updates").unwrap(), busy);
+        assert!(cx.debug_bounds("desktop-update-result").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.simulate_click(busy.center(), Default::default());
+        assert!(sent.try_recv().is_err());
+
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                assert!(fixture.focus.is_focused(window));
+                fixture
+                    .updates
+                    .finish(Err("Synthetic check failure".into()));
+                cx.notify();
+            })
+        });
+        assert!(cx.debug_bounds("desktop-update-error").is_some());
+        assert!(cx.debug_bounds("desktop-update-result").is_some());
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Intent(Intent::CheckForUpdates))
+        ));
+    }
 
     #[gpui::test]
     fn session_display_choices_emit_explicit_keyboard_and_pointer_values(

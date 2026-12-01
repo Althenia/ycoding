@@ -88,7 +88,7 @@ pub struct AtRevision<T> {
 pub struct State {
     pub connection: Connection,
     pub settings: Settings,
-    pub desktop_update: Read<DesktopUpdate>,
+    pub desktop_update: DesktopUpdates,
     pub backend_settings: Read<AtRevision<BackendSettings>>,
     pub backend_settings_busy: bool,
     pub backend_settings_review: bool,
@@ -349,6 +349,70 @@ pub struct DesktopUpdate {
     pub release_url: String,
     pub notes: String,
     pub desktop_artifacts_listed: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DesktopUpdates {
+    pub latest: Option<DesktopUpdate>,
+    pub checking: bool,
+    pub error: Option<String>,
+}
+
+impl DesktopUpdates {
+    pub(crate) fn start(&mut self) -> bool {
+        if self.checking {
+            return false;
+        }
+        self.checking = true;
+        self.error = None;
+        true
+    }
+
+    pub(crate) fn finish(&mut self, result: Result<DesktopUpdate, String>) {
+        self.checking = false;
+        match result {
+            Ok(info) => self.latest = Some(info),
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod desktop_update_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_update_keeps_last_success_until_a_new_check_succeeds() {
+        let result = DesktopUpdate {
+            version: "8.0.0".into(),
+            available: true,
+            release_url: "https://example.test/release".into(),
+            notes: "Synthetic release notes".into(),
+            desktop_artifacts_listed: true,
+        };
+        let mut updates = DesktopUpdates::default();
+        assert!(updates.start());
+        updates.finish(Ok(result.clone()));
+        assert!(updates.start());
+        assert!(!updates.start());
+        assert_eq!(updates.latest.as_ref(), Some(&result));
+
+        updates.finish(Err("Synthetic check failed".into()));
+        assert!(!updates.checking);
+        assert_eq!(updates.error.as_deref(), Some("Synthetic check failed"));
+        assert_eq!(updates.latest.as_ref(), Some(&result));
+
+        assert!(updates.start());
+        assert!(updates.error.is_none());
+        let next = DesktopUpdate {
+            version: "8.1.0".into(),
+            ..result
+        };
+        updates.finish(Ok(next.clone()));
+        assert!(!updates.checking);
+        assert!(updates.error.is_none());
+        assert_eq!(updates.latest, Some(next));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
