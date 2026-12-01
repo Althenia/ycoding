@@ -194,14 +194,50 @@ fn screen_line(screen: &vt100::Screen, row: u16, width: u16) -> Line {
     line
 }
 
-fn draw(
-    term: &mut Terminal,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InspectorAction {
+    Take,
+    Return,
+    Resume,
+    Fit,
+    Close,
+}
+
+fn actions(owner: Owner, ready: bool) -> Vec<(InspectorAction, &'static str)> {
+    use InspectorAction::*;
+    let mut actions = match (owner, ready) {
+        (Owner::User, true) => vec![(Return, "Return control"), (Fit, "Fit terminal to pane")],
+        (Owner::Agent, true) => vec![(Take, "Take control")],
+        (Owner::Paused, true) => vec![(Take, "Take control"), (Resume, "Resume agent")],
+        (_, false) => Vec::new(),
+    };
+    actions.push((Close, "Close view"));
+    actions
+}
+
+fn action_at(owner: Owner, ready: bool, column: usize) -> Option<InspectorAction> {
+    let mut start = 0;
+    for (action, label) in actions(owner, ready) {
+        let end = start + label.len();
+        if (start..end).contains(&column) {
+            return Some(action);
+        }
+        start = end + 3;
+    }
+    None
+}
+
+fn frame(
+    size: (usize, usize),
     screen: &vt100::Screen,
     info: &Value,
     status: &str,
-    control: bool,
-) -> io::Result<()> {
-    let (width, height) = term.size()?;
+    owner_state: Owner,
+    ready: bool,
+    ended: bool,
+) -> Frame {
+    let (width, height) = size;
+    let control = ready && owner_state == Owner::User;
     let owner = field(&info["control"], "owner").unwrap_or("unknown");
     let mut lines = vec![
         Line::new(
@@ -226,12 +262,22 @@ fn draw(
     );
     lines.resize_with(height.saturating_sub(2), || Line::new("", Ink::Normal));
     let footer = if control {
-        "Ctrl+] return control · click Fit to resize"
-    } else {
+        "Ctrl+] return control"
+    } else if ready && owner_state == Owner::Paused {
         "t take control · a resume agent · r reconnect · Esc close"
+    } else if ready {
+        "t take control · r reconnect · Esc close"
+    } else if ended {
+        "Esc close"
+    } else {
+        "r reconnect · Esc close"
     };
     lines.push(Line::new(
-        if control { "Fit terminal to pane" } else { "" },
+        actions(owner_state, ready)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>()
+            .join(" · "),
         Ink::Primary,
     ));
     lines.push(Line::new(footer, Ink::Subdued));
@@ -240,11 +286,11 @@ fn draw(
     let cursor =
         (control && !screen.hide_cursor() && usize::from(row) < body && usize::from(col) < width)
             .then_some((col, row + 2));
-    term.draw(Frame {
+    Frame {
         width,
         lines,
         cursor,
-    })
+    }
 }
 
 pub(crate) async fn run(
@@ -270,10 +316,21 @@ pub(crate) async fn run(
     let mut socket = Some(attach.connect(binding, 0).await?);
     let mut status = "Connecting".to_owned();
     let mut reconnect_at = None;
+    let mut painted_controls = None;
     loop {
-        let control = socket.is_some() && replay.synchronized() && binding.owner == Owner::User;
         if term.paint_due() {
-            draw(term, emulator.screen(), &info, &status, control)?;
+            let size = term.size()?;
+            let ready = socket.is_some() && replay.synchronized();
+            term.draw(frame(
+                size,
+                emulator.screen(),
+                &info,
+                &status,
+                binding.owner,
+                ready,
+                replay.ended(),
+            ))?;
+            painted_controls = Some((size, binding, ready));
         }
         tokio::select! {
             event=async {socket.as_mut().unwrap().next().await}, if socket.is_some()=>{
@@ -294,8 +351,29 @@ pub(crate) async fn run(
                     if socket.is_none() && !replay.ended() {keys.push(Key::Char('r'));}
                 }
                 for key in keys {
-                    let control=socket.is_some() && replay.synchronized() && binding.owner == Owner::User;
-                    let fit=matches!(key,Key::Click{row,col} if row+2==size.1 && col<20);
+                    let ready = socket.is_some() && replay.synchronized();
+                    let control = ready && binding.owner == Owner::User;
+                    let action = match key {
+                        Key::Click { row, col }
+                            if row + 2 == size.1 && painted_controls == Some((size, binding, ready)) =>
+                            action_at(binding.owner, ready, col),
+                        _ => None,
+                    };
+                    if action == Some(InspectorAction::Close) || (!control && key == Key::Escape) {
+                        if binding.owner == Owner::User && !replay.ended()
+                            && let Err(error)=attach.control(binding,Control::Pause).await {
+                            status = error.to_string();
+                            continue;
+                        }
+                        return Ok(());
+                    }
+                    let key = match action {
+                        Some(InspectorAction::Take) => Key::Char('t'),
+                        Some(InspectorAction::Return) => Key::Ctrl(']'),
+                        Some(InspectorAction::Resume) => Key::Char('a'),
+                        _ => key,
+                    };
+                    let fit = action == Some(InspectorAction::Fit);
                     if control && fit {
                         match attach.fit(binding,size).await {
                             Ok((next, next_binding)) if next_binding == binding=>{let (rows,cols)=dimensions(&next)?;emulator.screen_mut().set_size(rows,cols);info=next;}
@@ -308,9 +386,6 @@ pub(crate) async fn run(
                             status="Terminal input delivery was not confirmed".into(); socket=None;
                             reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));
                         }
-                    } else if key==Key::Escape {
-                        if binding.owner == Owner::User && !replay.ended() && let Err(error)=attach.control(binding,Control::Pause).await {status=error.to_string();continue;}
-                        return Ok(());
                     } else if matches!(key,Key::Char('r'|'t'|'a')|Key::Ctrl(']')) {
                         let action=match key {
                             Key::Char('t') if replay.synchronized() && socket.is_some()=>Some(Control::Take),
@@ -390,6 +465,39 @@ mod tests {
                 ),)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn inspector_footer_matches_control_ownership_and_click_targets() {
+        use InspectorAction::*;
+        let emulator = vt100::Parser::new(4, 20, 5);
+        let info = json!({"title": "Terminal", "control": {"owner": "paused"}});
+        let frame = |owner, ready| {
+            super::frame(
+                (80, 12),
+                emulator.screen(),
+                &info,
+                "Synchronized",
+                owner,
+                ready,
+                false,
+            )
+        };
+        let paused = frame(Owner::Paused, true);
+        let line = &paused.lines[10].text;
+        assert_eq!(line, "Take control · Resume agent · Close view");
+        assert_eq!(action_at(Owner::Paused, true, 0), Some(Take));
+        assert_eq!(action_at(Owner::Paused, true, 12), None);
+        assert_eq!(action_at(Owner::Paused, true, 15), Some(Resume));
+        assert_eq!(action_at(Owner::Paused, true, 30), Some(Close));
+        assert_eq!(
+            frame(Owner::User, true).lines[10].text,
+            "Return control · Fit terminal to pane · Close view"
+        );
+        assert_eq!(action_at(Owner::User, true, 0), Some(Return));
+        assert_eq!(action_at(Owner::User, true, 17), Some(Fit));
+        assert_eq!(frame(Owner::Agent, false).lines[10].text, "Close view");
+        assert_eq!(action_at(Owner::Agent, false, 15), None);
     }
 
     #[test]
