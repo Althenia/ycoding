@@ -2820,7 +2820,7 @@ impl Desktop {
                 }
             }
         };
-        let (chat_header, inner_header) = if state.page == Page::Chat {
+        let (outer_header, inner_header) = if matches!(state.page, Page::Chat | Page::Settings) {
             (
                 Some(
                     header.relative().w_full().px_6().child(
@@ -2873,7 +2873,7 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .children(chat_header)
+            .children(outer_header)
             .child(inner);
         let show_companion = state.page == Page::Chat
             && self.companion.state.open

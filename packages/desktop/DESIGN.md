@@ -748,7 +748,7 @@ Geist labels the interface and transcript. JetBrains Mono renders code, paths an
 
 The fixed 80px activity bar and 232–360px resizable Session list lead the workspace. Center the transcript and composer on one track that fills the space between symmetric gutters up to 1024px. Keep the native title bar, the bounded conversation header and its named controls. Draw the conversation header’s 1px bottom rule with `line-subtle`. Command-V or the Edit menu pastes image data into the native composer as editable `[Image N]` text at the insertion point or in place of the selection. Deleting the marker detaches its image. Attachment and send errors use the existing composer notice and Retry send control. The composer has one 44px text line, a flat field boundary, and one Send or Stop slot. Reflow actions without moving their ownership; no status strip below the dock.
 
-Use pane-specific toolbar and inspector tokens. Workspaces, Projects, Sessions and Team retain their separate list and detail tracks. Project coordination docks its concurrency and delegated-decision footer below the roster's own scrolling region. Settings keeps named sections, live values and keyboard editing. Modals use an owned header, close control and bounded body.
+Use pane-specific toolbar and inspector tokens. Workspaces, Projects, Sessions and Team retain their separate list and detail tracks. Project coordination docks its concurrency and delegated-decision footer below the roster's own scrolling region. Settings keeps named sections, live values and keyboard editing below a full-width 40-point header with 24-point control insets and a 1px `line-subtle` bottom rule. Modals use an owned header, close control and bounded body.
 
 ## Responsive
 
