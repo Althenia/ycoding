@@ -65,11 +65,14 @@ export function catalogKey(target: CatalogTarget): string {
   return "sessionID" in target ? `session:${target.sessionID}` : `workspace:${target.workspaceID}`
 }
 
-export function modelDisplayLabel(model: ModelRefView, models: readonly ModelOption[] = []): string {
-  const option = models.find((item) => item.providerID === model.providerID && item.id === model.id)
+export function modelDisplayLabel(model: ModelRefView, catalog?: CatalogView): string {
+  const models = catalog?.status === "ready" ? catalog.models : undefined
+  const option = models?.find((item) => item.providerID === model.providerID && item.id === model.id)
   const name = option?.name ?? model.id.replaceAll("-", " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
-  const profile = model.profile === undefined ? "" : ` · profile ${option?.profiles?.some((item) => item.name === model.profile) ? model.profile : `unavailable: ${model.profile}`}`
-  return `${model.providerID}/${name}${profile}`
+  const label = `${model.providerID}/${name}`
+  if (model.profile === undefined) return label
+  const unavailable = models !== undefined && !option?.profiles?.some((item) => item.name === model.profile)
+  return `${label} · profile ${unavailable ? `unavailable: ${model.profile}` : model.profile}`
 }
 
 export function readCatalog(value: unknown): CatalogView | undefined {
