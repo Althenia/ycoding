@@ -1802,7 +1802,7 @@ impl Factory {
                 .map_err(|_| unavailable("compaction configuration"))?;
             let harness = ycoding_core::session::harness_config::resolve(prepared.disk.values("harness"))
                 .map_err(|_| unavailable("harness configuration"))?
-                .filter(|harness| harness.settings.mode != ycoding_core::harness::Mode::Disabled);
+                .filter(ycoding_core::session::harness_config::Resolved::active);
             let repository_resources = repository_resource_path(roots, repository.as_ref())?;
             let attachments = Arc::new(
                 attachment_store::Store::new(roots.data.clone())
@@ -3763,9 +3763,18 @@ struct ConfigurationStage {
 }
 
 impl ConfigurationStage {
+    fn resource_entries(&self) -> Vec<config::Entry> {
+        self.repository_resources
+            .iter()
+            .cloned()
+            .map(config::Entry::Directory)
+            .chain(self.disk.entries.iter().cloned())
+            .collect()
+    }
+
     fn agents(&self, transformed: &agent::Service) -> Result<agent::Service, Failure> {
         let mut configured = agent::Service::from_entries(
-            &self.disk.entries,
+            &self.resource_entries(),
             &self.home,
             transformed.list().into_iter().cloned().collect(),
             &mut vec![],
@@ -3789,13 +3798,8 @@ impl ConfigurationStage {
     fn skills(&self, transformed: &skill::Service) -> Result<skill::Service, Failure> {
         let mut configured = transformed.clone();
         configured.event_source = Default::default();
-        if let Some(root) = &self.repository_resources {
-            configured
-                .directory_source(&root.join("skills"))
-                .map_err(|_| unavailable("repository skill configuration"))?;
-        }
         configured
-            .configure(&self.disk.entries, &self.directory, &self.home)
+            .configure(&self.resource_entries(), &self.directory, &self.home)
             .map_err(|_| unavailable("skill configuration"))?;
         Ok(configured)
     }

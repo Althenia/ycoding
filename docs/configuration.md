@@ -545,7 +545,7 @@ The MCP shape where server names appear directly under `mcp` is also rejected. U
 | `plugins`               | array                                 | Ordered plugin additions, options, and removals.                                                      |
 | `providers`             | record                                | Provider and model overrides.                                                                         |
 | `memory`                | object                                | On-demand workspace knowledge enablement, base path, and concept/bundle limits.                       |
-| `harness`               | object                                | Recursive harness adaptation: `mode`, probe budgets and the authorization ceiling. Absent or `"mode": "disabled"` runs no harness work. See [harness.md](./harness.md#configuration). |
+| `harness`               | object                                | Recursive harness adaptation: `enabled`, `mode`, probe budgets and the authorization ceiling. Omit the object, set `"enabled": false`, or select `"mode": "disabled"` to turn adaptation off. See [harness.md](./harness.md#configuration). |
 | `efficiency`            | object                                | Helper-model, prompt-cache, and provider-continuation policy.                                         |
 | `image_analyzer`        | object                                | Image analysis fallback for text-only models.                                                         |
 | `experimental`          | object                                | Subagent depth and resource policies.                                                                 |

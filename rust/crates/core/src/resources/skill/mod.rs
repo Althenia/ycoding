@@ -168,12 +168,6 @@ impl Service {
             }
         }
     }
-    pub fn directory_source(&mut self, path: &Path) -> Result<(), Error> {
-        self.source(Source::Directory(DirectorySource {
-            path: absolute_path(path)?,
-        }));
-        Ok(())
-    }
     pub fn sources(&self) -> &[Source] {
         &self.sources
     }

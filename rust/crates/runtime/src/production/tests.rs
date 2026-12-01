@@ -145,7 +145,7 @@ async fn harness_versions_use_the_xdg_repository_path() {
 }
 
 #[tokio::test]
-async fn repository_skill_layers_keep_configured_and_noncolliding_skills() {
+async fn repository_resource_layers_keep_configured_and_noncolliding_resources() {
     let fixture = fixture("{}", "{}");
     let roots = &fixture.factory.options.roots;
     let directory = roots.home.join("project");
@@ -163,12 +163,18 @@ async fn repository_skill_layers_keep_configured_and_noncolliding_skills() {
         (&repository_resources, ["shared", "repo-only"]),
         (&roots.config, ["shared", "config-only"]),
     ] {
+        std::fs::create_dir_all(root.join("agents")).unwrap();
         for name in names {
             let skill = root.join("skills").join(name);
             std::fs::create_dir_all(&skill).unwrap();
             std::fs::write(
                 skill.join("SKILL.md"),
                 format!("---\nname: {name}\ndescription: {name}\n---\n{name}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("agents").join(format!("{name}.md")),
+                format!("Resource from {}", root.display()),
             )
             .unwrap();
         }
@@ -196,6 +202,17 @@ async fn repository_skill_layers_keep_configured_and_noncolliding_skills() {
         .await
         .unwrap();
     assert_eq!(skills.len(), 3);
+    let agents = stage
+        .agents(&agent::Service::new(
+            fixture.factory.builtin_agents().unwrap(),
+        ))
+        .unwrap();
+    for name in ["god", "occam"] {
+        assert!(
+            agents.get(&name.into()).is_some(),
+            "missing built-in {name}"
+        );
+    }
     for (name, root) in [
         ("shared", &roots.config),
         ("repo-only", &repository_resources),
@@ -206,7 +223,17 @@ async fn repository_skill_layers_keep_configured_and_noncolliding_skills() {
             winner.location.as_lossless().as_str(),
             root.join("skills").join(name).join("SKILL.md").to_str()
         );
+        let winner = agents.get(&name.into()).unwrap();
+        assert!(
+            winner
+                .system
+                .as_ref()
+                .and_then(|system| system.as_str())
+                .unwrap()
+                .contains(&format!("Resource from {}", root.display()))
+        );
     }
+    assert!(!roots.state.join("harness").exists());
 }
 
 #[test]
