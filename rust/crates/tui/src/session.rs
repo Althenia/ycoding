@@ -908,7 +908,7 @@ impl App {
             return (self.inline_child_answer() && !matches!(key, Key::Click { .. }))
                 .then_some(Action::None);
         }
-        if self.child_answer_submitted() {
+        if self.child_answer_submitted() && (submit || self.child_answer_owner.is_none()) {
             return Some(Action::None);
         }
         if self.child_answer_owner.is_none() {
@@ -965,23 +965,29 @@ impl App {
             self.uncertain
                 .insert(Identity::ChildAnswer(owner.question.target.clone()));
         }
+        let current = self.current_child_answer(owner);
         if result.is_ok() {
             crate::composer::invalidate(self);
-        }
-        if self.child_answer_owner.as_ref() != Some(owner)
-            || self.child_answer_revision != revision
-            || !self.current_child_answer(owner)
-        {
-            return result.is_ok();
-        }
-        match result {
-            Ok(_) => {
-                self.clear_child_answer();
+            if current {
                 self.child_answer_completed =
                     Some((owner.epoch.clone(), owner.question.target.clone()));
+            }
+        }
+        if self.child_answer_owner.as_ref() != Some(owner) || !current {
+            return result.is_ok();
+        }
+        let edited = self.child_answer_revision != revision;
+        match result {
+            Ok(_) => {
+                if edited {
+                    self.child_answer_notice = "Answer accepted · later edits retained".into();
+                } else {
+                    self.clear_child_answer();
+                }
                 self.status("Answer accepted", false);
                 true
             }
+            Err(_) if edited => false,
             Err(error) => {
                 self.child_answer_notice = match &error {
                     Settlement::Rejected(message) => terminal::safe(message),
@@ -7593,6 +7599,31 @@ mod tests {
         assert_eq!(call.operation, "session.subagent.answer");
         assert_eq!(call.request["params"]["questionID"], target.question);
         assert_eq!(call.request["payload"]["text"], "first\nb\nc");
+        assert_eq!(app.draft.text(), "keep my draft");
+
+        let owner = app.child_answer_owner.clone().expect("inline answer owner");
+        let revision = app.child_answer_revision;
+        app.busy = Some(Mutation::ChildAnswer {
+            owner: owner.clone(),
+            revision,
+        });
+        assert!(matches!(
+            app.edit(Key::Paste(" revised".into()), size),
+            Action::None
+        ));
+        assert!(app.settle_child_answer(&owner, revision, Ok(json!({}))));
+        assert!(app.child_answer_submitted());
+        assert_eq!(app.child_answer.text(), "first\nb\nc revised");
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("c revised"))
+        );
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('s'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('!'), size), Action::None));
+        assert_eq!(app.child_answer.text(), "first\nb\nc revised!");
         assert_eq!(app.draft.text(), "keep my draft");
     }
 

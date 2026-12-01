@@ -1424,7 +1424,10 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 let first = lines.len();
                 for (index, text) in draft.into_iter().enumerate() {
                     let mut line = Line::new(
-                        if index == 0 && app.child_answer_submitted() {
+                        if index == 0
+                            && app.child_answer_submitted()
+                            && app.child_answer.text().is_empty()
+                        {
                             "> Answer accepted".into()
                         } else if index == 0
                             && answer.is_some()
@@ -1457,10 +1460,11 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     }
                     lines.push(line);
                 }
-                cursor = (!app.child_answer_submitted()).then_some((
-                    (inset + 2 + caret.0).min(size.0 - 1) as u16,
-                    (first + caret.1).min(height - 1) as u16,
-                ));
+                cursor = (!app.child_answer_submitted() || !app.child_answer.text().is_empty())
+                    .then_some((
+                        (inset + 2 + caret.0).min(size.0 - 1) as u16,
+                        (first + caret.1).min(height - 1) as u16,
+                    ));
             }
         }
         Modal::Approval(selected) => {
@@ -2604,7 +2608,7 @@ pub(crate) fn session_frame(
         lines.push(chrome::empty(main));
     }
     lines.push(chrome::empty(main));
-    if app.child_answer_submitted() {
+    if app.child_answer_submitted() && app.child_answer.text().is_empty() {
         lines.push(chrome::body(
             "Answer accepted",
             chrome::PLACEHOLDER,
@@ -2679,7 +2683,7 @@ pub(crate) fn session_frame(
         lines,
         cursor: project_caret.or_else(|| {
             ((!crate::composer::worker(app) || answer.is_some())
-                && !app.child_answer_submitted()
+                && (!app.child_answer_submitted() || !app.child_answer.text().is_empty())
                 && first + caret.1 < footer_start)
                 .then(|| {
                     (
