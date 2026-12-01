@@ -396,8 +396,11 @@ impl Diff {
                                 Some(runs) => runs
                                     .iter()
                                     .map(|(text, ink)| {
-                                        let mut cell =
-                                            style(ink.fg, ink.bg.unwrap_or(fill), ink.bold);
+                                        let mut cell = crate::theme::semantic_style(style(
+                                            ink.fg,
+                                            ink.bg.unwrap_or(fill),
+                                            ink.bold,
+                                        ));
                                         if ink.italic {
                                             cell.attributes.set(Attribute::Italic);
                                         }
@@ -787,6 +790,38 @@ mod tests {
         ));
         assert_eq!(diff.mode, "branch");
         assert!(matches!(diff.key(&Key::Escape, (110, 50)), Outcome::Close));
+    }
+
+    #[test]
+    fn github_diff_keyword_uses_selected_mode() {
+        let mut diff = Diff::new();
+        diff.loaded(Ok(json!({"data": [{
+            "file": "src/main.js",
+            "patch": "--- a/src/main.js\n+++ b/src/main.js\n@@ -1 +1 @@\n-const old = 1\n+const fresh = 2\n",
+            "additions": 1, "deletions": 1, "status": "modified"
+        }]})));
+        for (light, expected) in [(false, (255, 123, 114)), (true, (207, 34, 46))] {
+            let mut frame = diff.render((110, 30), "github");
+            if light {
+                crate::theme::apply_light(&mut frame, "github");
+            } else {
+                crate::theme::apply(&mut frame, "github");
+            }
+            let line = frame
+                .lines
+                .iter()
+                .find(|line| line.text.contains("const fresh"))
+                .unwrap();
+            let cell = &terminal::cells(line, frame.width)[line.text.find("const").unwrap()];
+            assert_eq!(
+                cell.0.foreground_color,
+                Some(Color::Rgb {
+                    r: expected.0,
+                    g: expected.1,
+                    b: expected.2
+                })
+            );
+        }
     }
 
     #[test]

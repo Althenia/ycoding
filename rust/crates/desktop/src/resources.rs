@@ -33,8 +33,13 @@ pub struct VerifiedRuntime {
 impl VerifiedRuntime {
     #[cfg(test)]
     pub(crate) fn fixture(version: &str, channel: &str) -> Self {
+        Self::fixture_at(PathBuf::from("/unused/ycoding-runtime"), version, channel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_at(executable: PathBuf, version: &str, channel: &str) -> Self {
         Self {
-            executable: PathBuf::from("/unused/ycoding-runtime"),
+            executable,
             version: version.into(),
             channel: channel.into(),
         }
@@ -256,10 +261,10 @@ impl Bundle {
                         .finish()
                         .as_ref()
                         .iter()
-                        .zip(expected.as_bytes().chunks_exact(2))
+                        .zip(expected.as_bytes().as_chunks::<2>().0.iter())
                         .all(|(&byte, pair)| {
                             const HEX: &[u8] = b"0123456789abcdef";
-                            pair == [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]
+                            *pair == [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]
                         })
                     {
                         return Err(ResourceError::Inventory);

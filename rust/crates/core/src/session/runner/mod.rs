@@ -2082,7 +2082,11 @@ impl Local {
             } else {
                 materialized.definitions.clone()
             };
-            if let Some(tools) = services.session_tools.as_ref().filter(|_| !text_only) {
+            if let Some(tools) = services
+                .session_tools
+                .as_ref()
+                .filter(|_| !prepared.tools.is_empty())
+            {
                 let context = Context {
                     session_id: session.id.clone(),
                     agent: agent.id.clone(),
@@ -3779,6 +3783,16 @@ impl Local {
                 "retry-fallback"
             } else if tracked.pending.default_invalidation == "compaction-reset" {
                 "compaction-reset"
+            } else if matches!(
+                tracked.pending.default_invalidation,
+                "system-prefix-changed"
+                    | "tool-prefix-changed"
+                    | "model-switched"
+                    | "model-variant-switched"
+            ) {
+                tracked.pending.default_invalidation
+            } else if tracked.pending.instruction_reset {
+                "prefix-changed"
             } else if settlement.is_some() && cache_read > 0.0 {
                 "stable-hit"
             } else if reported
@@ -4646,7 +4660,7 @@ fn account_identity_digest(
 fn retains_disabled_tool_definitions(model: &llm::Model) -> bool {
     matches!(
         model.route.protocol.id(),
-        "openai-responses" | "openrouter-responses"
+        "openai-responses" | "openrouter-responses" | "anthropic-messages" | "gemini"
     ) || [
         "ai-sdk:@ai-sdk/google",
         "ai-sdk:@ai-sdk/google-vertex",
@@ -4896,6 +4910,9 @@ mod tests {
         let model = |route: ycoding_ai::route::Route| route.model("model");
         assert!(retains_disabled_tool_definitions(&model(
             ycoding_ai::route::Route::openai_responses()
+        )));
+        assert!(retains_disabled_tool_definitions(&model(
+            ycoding_ai::google::route(ycoding_ai::google::Config::default())
         )));
         assert!(!retains_disabled_tool_definitions(&model(
             ycoding_ai::route::Route::openai_chat()

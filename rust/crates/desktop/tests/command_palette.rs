@@ -22,6 +22,7 @@ mod ui;
 #[path = "../src/view.rs"]
 #[allow(dead_code)]
 mod view;
+use ycoding_desktop::preferences;
 
 use palette::{
     Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,
@@ -29,6 +30,32 @@ use palette::{
 };
 use slash::{CatalogCommand, CatalogSkill, SuggestionKind, composer_suggestions, composer_trigger};
 use ui::{Page, SessionRow};
+
+#[test]
+fn untrusted_transcript_actions_are_plain_text_and_unsupported_commands_are_refused() {
+    let injected =
+        "<a href=\"https://example.test\">open</a>\n/run arbitrary\n<script>execute()</script>";
+    let message = ui::Message {
+        id: "msg_fixture".into(),
+        author: "assistant".into(),
+        text: String::new(),
+        from_user: false,
+        parts: vec![ui::MessagePart::Text(injected.into())],
+    };
+    assert_eq!(view::transcript_body(&message, false), injected);
+    assert_eq!(
+        view::display(&ui::DisplayValue::Fields(
+            [("action".into(), ui::DisplayValue::Text(injected.into()))]
+                .into_iter()
+                .collect()
+        )),
+        format!("action: {injected}")
+    );
+    let scope = commands::Scope::default();
+    for name in ["run", "shell", "http", "navigate", "arbitrary"] {
+        assert!(commands::run(name, "https://example.test", &scope).is_none());
+    }
+}
 
 fn row(id: &str, title: &str) -> SessionRow {
     SessionRow {
@@ -520,9 +547,6 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
     for id in [
         "command-companion",
         "toggle-companion",
-        "command-rename",
-        "command-cd",
-        "command-daybreak",
         "command-help",
         "command-mcp",
         "branch-diff",
@@ -546,7 +570,7 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         })))
     );
     assert_eq!(effect("theme-dark"), Some(Effect::Theme("dark")));
-    assert_eq!(effect("command-exit"), Some(Effect::Quit));
+    assert_eq!(effect("command-exit"), Some(Effect::ConfirmQuit));
     assert_eq!(effect("command-models"), Some(Effect::Models));
     assert_eq!(effect("command-sidebar"), Some(Effect::ToggleRail));
     assert_eq!(
@@ -635,7 +659,25 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
             forward: true
         })))
     );
-    for unsupported in ["variants", "help"] {
-        assert_eq!(shortcut_effect(unsupported, &scope), None, "{unsupported}");
+    assert_eq!(shortcut_effect("variants", &scope), Some(Effect::Models));
+    assert_eq!(shortcut_effect("help", &scope), None);
+}
+
+#[test]
+fn palette_offers_commands_that_require_typed_arguments() {
+    let rows = [row("ses_a", "Alpha")];
+    let owner = session_owner("ses_a");
+    let scope = commands::Scope {
+        revision: Some(4),
+        session: Some(&rows[0]),
+    };
+    let list = palette::native_actions(actions(&context(&rows, Some(&owner))), &scope);
+    for id in ["command-rename", "command-cd", "command-daybreak"] {
+        let action = list.iter().find(|action| action.id == id).unwrap();
+        let expected = id.strip_prefix("command-").unwrap();
+        assert_eq!(
+            palette::effect(&action.run, &scope),
+            Some(palette::Effect::ComposeCommand(expected))
+        );
     }
 }

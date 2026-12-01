@@ -15,7 +15,9 @@ YCoding reduces provider usage without changing the logical agent result by:
 
 Adaptive Anthropic TTL is chosen from the request source alone and needs no runtime or durable state. Stored Responses continuation and opaque stateless replay state are durable but are never authoritative Session transcript content.
 
-Recovery for answerless and unfinished endings is a bounded correctness path, not an efficiency retry. A valid settled silent response, or an unsettled response without a completed local tool call, may create one additional text-only logical `step` request per promoted input. That request omits trailing assistant messages that carry no tool call and either failed or have no non-whitespace text, so partial output is not resent as an assistant turn, and an ending that stays answerless after it adds no further request. A text-only recovery request sends canonical durable history as a full request with tools disabled and no stored Responses continuation; it can therefore receive an existing tool-prefix or provider-cache invalidation label. It never counts as a physical retry or `fallback`.
+For requests on the same model and instruction epoch, the runner preserves the ordered logical input prefix across tool results, promoted input, instruction updates, and text-only recovery. Stateless Responses sends the full input. Stored Responses continuation sends only the delta tied to the previous response ID; the logical input includes the prior request and response. Anthropic cache breakpoints roll across content blocks, so compare message content without `cache_control` metadata. Native Anthropic text-only requests retain tool definitions and set `tool_choice` to `none`; changing that choice causes the provider to re-process the messages tier. Bedrock Converse text-only requests omit tool definitions because its tool choice has no `none` value. The focused wire checks run with `cargo test --offline --locked -p ycoding-core --test prompt_prefix_stability` from `rust/`.
+
+Recovery for answerless and unfinished endings is a bounded correctness path, not an efficiency retry. A valid settled silent response, or an unsettled response without a completed local tool call, may create one additional text-only logical `step` request per promoted input. That request omits trailing assistant messages that carry no tool call and either failed or have no non-whitespace text, so partial output is not resent as an assistant turn, and an ending that stays answerless after it adds no further request. A text-only recovery request sends canonical durable history as a full request with tool execution disabled and no stored Responses continuation. Routes that retain disabled tool definitions send the same Session-decorated definitions as ordinary steps; other routes omit them. Changes in history or provider state can still invalidate the cache. It never counts as a physical retry or `fallback`.
 
 An empty `stop` after recovery is a silent reply. Whitespace-only text or reasoning is retained in the transcript and settled as incomplete, without another recovery request.
 
@@ -230,18 +232,18 @@ OpenAI ChatGPT/Codex and Anthropic Claude Code connections retain the selected m
 | ------------------------ | ------------------------------------------------------------------------------ |
 | `first-request`          | No preceding request exists for comparison.                                    |
 | `compaction-reset`       | This is the owner's first provider request after an ended compaction.          |
-| `model-switched`         | The provider or catalog model changed since the preceding request.             |
+| `model-switched`         | The provider, catalog model, or profile changed since the preceding request.    |
 | `model-variant-switched` | The normalized model variant changed since the preceding request.              |
 | `stable-hit`             | The provider reported cached input reuse.                                      |
 | `prefix-changed`         | More than one stable-prefix component changed.                                 |
-| `system-prefix-changed`  | Only the model-visible system prefix changed.                                  |
-| `tool-prefix-changed`    | Only provider-visible tool definitions changed.                                |
+| `system-prefix-changed`  | The model-visible system prefix changed.                                       |
+| `tool-prefix-changed`    | Provider-visible tool definitions changed while the system prefix stayed equal. |
 | `below-minimum`          | The cacheable prefix is shorter than the model's published minimum.            |
 | `provider-not-reported`  | The route can cache, but the provider did not report read or write categories. |
 | `cache-disabled`         | The selected route or policy has no active cache mechanism.                    |
 | `retry-fallback`         | A physical retry or stored-continuation fallback occurred.                     |
 
-Historical provider-request records without a variant decode as the `default` variant. Provider-reported reuse, disabled, below-minimum, and unreported-cache conditions take precedence over inferred reset reasons. Otherwise, `compaction-reset` precedes `model-switched`, which precedes `model-variant-switched`.
+Historical provider-request records without a variant decode as the `default` variant. A settled request reports compaction, move, revert, or model resets and changes to the system or tool digest before a partial cache read can receive `stable-hit`. Move and revert use `prefix-changed` when no more specific reason applies. System changes take precedence over tool changes. A fallback retains `retry-fallback`, and an unsettled request retains `provider-not-reported`.
 
 ## Privacy and persistence
 

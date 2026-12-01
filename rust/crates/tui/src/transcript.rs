@@ -330,6 +330,7 @@ impl Transcript {
                 }
             }
             "session.renamed" => self.info["title"] = data["title"].clone(),
+            "session.cue.detected" | "session.recall.recorded" => {}
             "session.moved"
             | "session.deleted"
             | "session.archived"

@@ -1,11 +1,19 @@
 #[cfg(unix)]
 mod actions;
+mod attachment;
+#[cfg(unix)]
+mod attention;
+#[cfg(any(target_os = "linux", test))]
+mod audio_linux;
 #[cfg(unix)]
 mod authorize;
+#[cfg(unix)]
+mod board;
 #[cfg(unix)]
 mod browse;
 #[cfg(unix)]
 mod chrome;
+mod clipboard;
 #[cfg(unix)]
 mod composer;
 #[cfg(unix)]
@@ -22,6 +30,10 @@ mod dialog;
 mod diff;
 #[cfg(unix)]
 mod drafting;
+#[cfg(unix)]
+mod editor;
+#[cfg(unix)]
+mod editor_socket;
 #[cfg(unix)]
 mod export;
 #[cfg(unix)]
@@ -61,6 +73,8 @@ mod projects;
 #[cfg(unix)]
 mod rail;
 #[cfg(unix)]
+mod recall;
+#[cfg(unix)]
 mod services;
 #[cfg(unix)]
 mod session;
@@ -81,6 +95,8 @@ mod target;
 mod terminal;
 #[cfg(test)]
 mod testing;
+#[cfg(unix)]
+mod text_selection;
 #[cfg(unix)]
 mod theme;
 #[cfg(unix)]

@@ -168,9 +168,7 @@ fn controls(view: &SystemView, tab: Tab, session: bool, busy: bool) -> Vec<Contr
             control("Forget browser", SystemChange::BrowserForget, session),
             control(
                 "Start isolated browser",
-                SystemChange::IsolatedBrowserStart {
-                    url: "https://example.com".into(),
-                },
+                SystemChange::IsolatedBrowserStart { url: String::new() },
                 session,
             ),
             control(
@@ -201,10 +199,12 @@ pub fn prompt(change: &SystemChange) -> String {
             "Enable remote access to every Session on this backend?".into()
         }
         SystemChange::RemoteSet(false) => "Disable remote access?".into(),
-        SystemChange::BrowserStart => "browser-start?".into(),
-        SystemChange::BrowserForget => "browser-forget?".into(),
-        SystemChange::IsolatedBrowserStart { .. } => "isolated-browser-start?".into(),
-        SystemChange::IsolatedBrowserStop => "isolated-browser-stop?".into(),
+        SystemChange::BrowserStart => "Start browser pairing for this Session?".into(),
+        SystemChange::BrowserForget => "Forget the paired browser for this Session?".into(),
+        SystemChange::IsolatedBrowserStart { .. } => {
+            "Start an isolated browser for this Session?".into()
+        }
+        SystemChange::IsolatedBrowserStop => "Stop the isolated browser for this Session?".into(),
     }
 }
 

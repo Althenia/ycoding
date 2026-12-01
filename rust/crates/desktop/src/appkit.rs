@@ -1,5 +1,5 @@
 use crate::{
-    commands, keyboard, management, palette,
+    attention, commands, keyboard, management, palette,
     preferences::{self, Layout},
     presentation::{self, PresentationChange},
     settings,
@@ -18,7 +18,7 @@ use std::{
     mem::transmute,
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::Arc,
+    sync::{Arc, mpsc},
 };
 
 type Id = *mut c_void;
@@ -67,16 +67,22 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
 }
 
 #[link(name = "AppKit", kind = "framework")]
-#[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {
     static NSAccessibilityAnnouncementKey: Id;
     static NSAccessibilityPriorityKey: Id;
     static NSAccessibilityAnnouncementRequestedNotification: Id;
     static NSAppearanceNameDarkAqua: Id;
     static NSAppearanceNameAqua: Id;
-    static NSRunLoopCommonModes: Id;
     fn NSAccessibilityPostNotificationWithUserInfo(element: Id, notification: Id, user_info: Id);
 }
+
+#[link(name = "Foundation", kind = "framework")]
+unsafe extern "C" {
+    static NSRunLoopCommonModes: Id;
+}
+
+#[link(name = "UserNotifications", kind = "framework")]
+unsafe extern "C" {}
 
 #[link(name = "objc")]
 unsafe extern "C" {
@@ -367,6 +373,7 @@ enum Pane {
 #[derive(Clone, PartialEq)]
 enum Action {
     Dispatch(Intent),
+    ExportAttachment(u64, String, String, String),
     Mode,
     Connect,
     Search,
@@ -396,6 +403,10 @@ enum Action {
     StageModel(u64, ui::ModelSource, ui::ModelChoice),
     DefaultModel,
     StageAutonomy,
+    System(u64, ui::ModelSource, ui::SystemChange),
+    RevealPairing(u64, ui::ModelSource),
+    CopyPairing(u64, ui::ModelSource),
+    RefreshSystem(management::Tab),
     PaletteChoose(usize),
     Suggest(usize),
     ToggleRail,
@@ -406,6 +417,10 @@ enum Action {
     UnbindShortcut,
     DefaultShortcut,
     ResetShortcuts,
+    AttentionEnabled,
+    AttentionNotifications,
+    AttentionSound,
+    AttentionVolume,
 }
 
 struct Flow {
@@ -579,13 +594,22 @@ impl FieldControl {
 #[derive(Clone, PartialEq)]
 enum Panel {
     Text(String),
-    Transcript(u64, Vec<ui::Message>),
+    Transcript(u64, Vec<ui::Message>, Option<ui::AttachmentExport>),
     Sessions(u64, ui::SessionPage, usize, bool),
     Rows {
         revision: u64,
         rows: Vec<ui::DisplayRow>,
         empty: &'static str,
     },
+    System {
+        revision: u64,
+        source: ui::ModelSource,
+        rows: Vec<ui::DisplayRow>,
+        controls: Vec<management::Control>,
+        pairing: bool,
+        tab: management::Tab,
+    },
+    SystemUnavailable(String, management::Tab),
     Requests {
         revision: u64,
         requests: Vec<ui::PendingRequest>,
@@ -610,6 +634,11 @@ type Rail = (
     view::RailFilter,
     Option<ui::Note>,
 );
+
+enum NotificationResult {
+    Authorization(bool),
+    Failed,
+}
 
 struct Native {
     application: Box<dyn Application>,
@@ -697,6 +726,14 @@ struct Native {
     banner_text: Id,
     banner_retry: Id,
     banner_settings: Id,
+    attention: attention::Attention,
+    attention_settings: preferences::Attention,
+    attention_scope: (u64, Option<u64>),
+    attention_sound: Id,
+    notification_authorization: attention::NotificationAuthorization,
+    notification_pending: Vec<attention::Kind>,
+    notification_sender: mpsc::Sender<NotificationResult>,
+    notification_receiver: mpsc::Receiver<NotificationResult>,
 }
 
 impl Native {
@@ -708,6 +745,11 @@ impl Native {
         box_class: Id,
         layout_path: PathBuf,
     ) -> Self {
+        let (attention_settings, attention_notice) =
+            match preferences::Attention::load(&layout_path.with_file_name("attention.json")) {
+                Ok(value) => (value, None),
+                Err(error) => (preferences::Attention::default(), Some(error.to_owned())),
+            };
         let root = view(box_class);
         msg!(window, c"setContentView:", root => Id);
         let main_plane = backdrop(root);
@@ -820,8 +862,8 @@ impl Native {
         add(root, rail_resize);
         let banner_plane = backdrop(root);
         let banner_text = label(root, "", true, false);
-        let banner_retry = button(root, handler, "Retry");
-        let banner_settings = button(root, handler, "Open Settings");
+        let banner_retry = button(root, handler, view::BannerAction::Retry.label());
+        let banner_settings = button(root, handler, view::BannerAction::OpenSettings.label());
         let suggestions = Flow::new(root, box_class, "Suggestions");
         let suggestion_status = label(root, "", false, false);
         let palette_panel = backdrop(root);
@@ -856,13 +898,17 @@ impl Native {
             (choose_folder, Action::ChooseFolder),
             (rail_toggle, Action::ToggleRail),
             (rail_resize, Action::ResizeRail),
-            (banner_retry, Action::Dispatch(Intent::RetryConnection)),
+            (
+                banner_retry,
+                Action::Dispatch(view::BannerAction::Retry.intent()),
+            ),
             (
                 banner_settings,
-                Action::Dispatch(Intent::Show(Page::Settings)),
+                Action::Dispatch(view::BannerAction::OpenSettings.intent()),
             ),
         ]);
 
+        let (notification_sender, notification_receiver) = mpsc::channel();
         Self {
             state: application.snapshot(),
             application,
@@ -918,7 +964,10 @@ impl Native {
             sent_requests: Vec::new(),
             form: Vec::new(),
             transcript_rows: Vec::new(),
-            local_notice: layout_notice,
+            local_notice: match (layout_notice, attention_notice) {
+                (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                (a, b) => a.or(b),
+            },
             prior_rail: None,
             prior_panel: None,
             prior_size: None,
@@ -949,6 +998,14 @@ impl Native {
             banner_text,
             banner_retry,
             banner_settings,
+            attention: attention::Attention::default(),
+            attention_settings,
+            attention_scope: (0, None),
+            attention_sound: NIL,
+            notification_authorization: attention::NotificationAuthorization::default(),
+            notification_pending: Vec::new(),
+            notification_sender,
+            notification_receiver,
         }
     }
 
@@ -963,12 +1020,35 @@ impl Native {
     }
 
     fn refresh_snapshot(&mut self) {
+        let (event_connection, events) = self.application.drain_attention();
         let snapshot = self.application.snapshot();
         if !Arc::ptr_eq(&self.state, &snapshot) {
             self.state = snapshot;
             self.draft.sync(&self.state);
         }
         let revision = self.state.connection.revision();
+        let scope = (self.state.connection.generation, revision);
+        if self.attention_scope != scope {
+            let mut effects = Vec::new();
+            self.attention.reset(|effect| effects.push(effect));
+            for effect in effects {
+                self.attention_effect(effect);
+            }
+            self.attention_scope = scope;
+        }
+        let focused = msg!(self.window, c"isKeyWindow"; Bool) != (false as Bool);
+        let mut effects = Vec::new();
+        if event_connection.generation == scope.0 && event_connection.revision() == scope.1 {
+            for event in &events {
+                self.attention
+                    .event(event, self.attention_settings, focused, |effect| {
+                        effects.push(effect)
+                    });
+            }
+        }
+        for effect in effects {
+            self.attention_effect(effect);
+        }
         if self.prior_revision != revision {
             self.sent_requests.clear();
             self.selected_request = None;
@@ -1010,6 +1090,153 @@ impl Native {
             && selected.current(&self.state).is_none()
         {
             self.selected_request = None;
+        }
+    }
+
+    fn stop_attention_sound(&mut self) {
+        if self.attention_sound != NIL {
+            msg!(self.attention_sound, c"stop"; Bool);
+            msg!(self.attention_sound, c"release");
+            self.attention_sound = NIL;
+        }
+    }
+
+    fn post_notification(&mut self, kind: attention::Kind) -> bool {
+        let center = msg!(class(c"UNUserNotificationCenter"), c"currentNotificationCenter"; Id);
+        let content = msg!(class(c"UNMutableNotificationContent"), c"new"; Id);
+        if center == NIL || content == NIL {
+            if content != NIL {
+                msg!(content, c"release");
+            }
+            return false;
+        }
+        let body = match kind {
+            attention::Kind::Request => "A Session is waiting for your decision.",
+            attention::Kind::Complete => "A Session finished running.",
+            attention::Kind::Failure => "A Session failed. Open YCoding to review it.",
+        };
+        msg!(content, c"setTitle:", ns("YCoding") => Id);
+        msg!(content, c"setBody:", ns(body) => Id);
+        let request = msg!(class(c"UNNotificationRequest"), c"requestWithIdentifier:content:trigger:", ns(&uuid("attention")) => Id, content => Id, NIL => Id; Id);
+        msg!(content, c"release");
+        if request == NIL {
+            return false;
+        }
+        let sender = self.notification_sender.clone();
+        let completion = block2::RcBlock::new(move |error: Id| {
+            if error != NIL {
+                let _ = sender.send(NotificationResult::Failed);
+            }
+        });
+        msg!(center, c"addNotificationRequest:withCompletionHandler:", request => Id, block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);
+        true
+    }
+
+    fn notification_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.notification_receiver.try_recv() {
+            changed = true;
+            match result {
+                NotificationResult::Authorization(allowed) => {
+                    self.notification_authorization.resolve(allowed);
+                    self.prior_panel = None;
+                    let pending = std::mem::take(&mut self.notification_pending);
+                    if allowed
+                        && self.attention_settings.enabled
+                        && self.attention_settings.notifications
+                    {
+                        for kind in pending {
+                            if !self.post_notification(kind) {
+                                self.local_notice =
+                                    Some("Attention notification could not be delivered.".into());
+                            }
+                        }
+                    }
+                }
+                NotificationResult::Failed => {
+                    self.notification_pending.clear();
+                    if self.notification_authorization.allowed().is_none() {
+                        self.notification_authorization.fail();
+                        self.prior_panel = None;
+                    }
+                    self.local_notice =
+                        Some("Attention notification could not be delivered.".into());
+                }
+            }
+        }
+        changed
+    }
+
+    fn attention_effect(&mut self, effect: attention::Effect) {
+        let failed = match effect {
+            attention::Effect::Stop => {
+                self.stop_attention_sound();
+                false
+            }
+            attention::Effect::Play(sound, volume) => {
+                self.stop_attention_sound();
+                if volume == 0.0 {
+                    return;
+                }
+                let bytes: &[u8] = match sound {
+                    attention::Sound::Permission => include_bytes!(
+                        "../../../../packages/tui/src/assets/audio/staplebops-06.mp3"
+                    ),
+                    attention::Sound::Question => {
+                        include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-03.mp3")
+                    }
+                    attention::Sound::Complete => {
+                        include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-01.mp3")
+                    }
+                    attention::Sound::Failure => {
+                        include_bytes!("../../../../packages/tui/src/assets/audio/nope-03.mp3")
+                    }
+                };
+                let data = msg!(class(c"NSData"), c"dataWithBytes:length:", bytes.as_ptr() => *const u8, bytes.len() => usize; Id);
+                let sound = msg!(class(c"NSSound"), c"alloc"; Id);
+                let sound = msg!(sound, c"initWithData:", data => Id; Id);
+                if sound == NIL {
+                    true
+                } else {
+                    self.attention_sound = sound;
+                    msg!(sound, c"setVolume:", volume as f32 => f32);
+                    msg!(sound, c"play"; Bool) == (false as Bool)
+                }
+            }
+            attention::Effect::Notify(kind) => match self.notification_authorization.allowed() {
+                Some(true) => !self.post_notification(kind),
+                Some(false) => false,
+                None => {
+                    self.notification_pending.push(kind);
+                    if self.notification_authorization.begin() {
+                        let center = msg!(class(c"UNUserNotificationCenter"), c"currentNotificationCenter"; Id);
+                        if center == NIL {
+                            self.notification_pending.clear();
+                            self.notification_authorization.fail();
+                            self.prior_panel = None;
+                            self.local_notice =
+                                Some("Attention notification could not be delivered.".into());
+                            return;
+                        }
+                        let sender = self.notification_sender.clone();
+                        let completion = block2::RcBlock::new(
+                            move |allowed: objc2::runtime::Bool, error: Id| {
+                                let result = if error == NIL {
+                                    NotificationResult::Authorization(allowed.as_bool())
+                                } else {
+                                    NotificationResult::Failed
+                                };
+                                let _ = sender.send(result);
+                            },
+                        );
+                        msg!(center, c"requestAuthorizationWithOptions:completionHandler:", 4usize => usize, block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);
+                    }
+                    false
+                }
+            },
+        };
+        if failed {
+            self.local_notice = Some("Attention could not be delivered. Review notification access or click this window to enable sound.".into());
         }
     }
 
@@ -1056,13 +1283,80 @@ impl Native {
                     self.request_models(true);
                 }
             }
+            Action::ExportAttachment(revision, session_id, message_id, digest) => {
+                let picker = msg!(class(c"NSSavePanel"), c"savePanel"; Id);
+                msg!(picker, c"setTitle:", ns("Save attachment") => Id);
+                let accepted = msg!(picker, c"runModal"; isize) == 1;
+                msg!(self.window, c"makeFirstResponder:", object => Id; Bool);
+                if accepted {
+                    self.refresh_snapshot();
+                    if self.state.connection.revision() == Some(revision)
+                        && self
+                            .state
+                            .chat
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.id == session_id)
+                    {
+                        let url = msg!(picker, c"URL"; Id);
+                        if msg!(url, c"isFileURL"; Bool) != (false as Bool) {
+                            let path = rust_string(msg!(url, c"path"; Id));
+                            self.dispatch(Intent::ExportAttachment {
+                                revision,
+                                session_id,
+                                message_id,
+                                digest,
+                                path,
+                            });
+                        }
+                    }
+                }
+            }
             Action::Mode => {
-                self.settings.mode = if choice_index(self.mode) == Some(1) {
-                    Mode::Own
-                } else {
-                    Mode::Shared
-                };
-                self.settings.changed = true;
+                self.settings.select_mode(choice_index(self.mode));
+            }
+            Action::AttentionEnabled
+            | Action::AttentionNotifications
+            | Action::AttentionSound
+            | Action::AttentionVolume => {
+                let volume = matches!(action, Action::AttentionVolume);
+                match action {
+                    Action::AttentionEnabled => {
+                        self.attention_settings.enabled = !self.attention_settings.enabled
+                    }
+                    Action::AttentionNotifications => {
+                        self.attention_settings.notifications =
+                            !self.attention_settings.notifications
+                    }
+                    Action::AttentionSound => {
+                        self.attention_settings.sound = !self.attention_settings.sound
+                    }
+                    Action::AttentionVolume => {
+                        self.attention_settings.volume = (msg!(object, c"doubleValue"; f64) / 5.0)
+                            .round()
+                            .clamp(0.0, 20.0)
+                            / 20.0
+                    }
+                    _ => unreachable!(),
+                }
+                if !self.attention_settings.enabled || !self.attention_settings.notifications {
+                    self.notification_pending.clear();
+                }
+                let mut effects = Vec::new();
+                attention::Attention::settings_changed(self.attention_settings, |effect| {
+                    effects.push(effect)
+                });
+                for effect in effects {
+                    self.attention_effect(effect);
+                }
+                if self
+                    .attention_settings
+                    .save(&self.layout_path.with_file_name("attention.json"))
+                    .is_err()
+                {
+                    self.local_notice = Some(if volume { "The sound volume could not be saved. It applies only to this window." } else { "The attention preference could not be saved. It applies only to this window." }.into());
+                }
+                self.prior_panel = None;
             }
             Action::Connect => {
                 if self.settings.mode == Mode::Shared {
@@ -1111,20 +1405,16 @@ impl Native {
             }
             Action::TogglePinMode => self.pin_mode = !self.pin_mode,
             Action::OverviewPin(revision, session_id, pinned) => {
-                if view::visible(&self.state.sessions, self.state.connection.revision())
-                    .is_some_and(|page| {
-                        self.state.connection.revision() == Some(revision)
-                            && page
-                                .items
+                if self.state.connection.revision() == Some(revision)
+                    && let Some(row) =
+                        view::visible(&self.state.sessions, Some(revision)).and_then(|page| {
+                            page.items
                                 .iter()
-                                .any(|row| row.id == session_id && row.pinned != pinned)
-                    })
+                                .find(|row| row.id == session_id && row.pinned != pinned)
+                        })
                 {
-                    self.write_intent(Intent::Pin {
-                        revision,
-                        session_id,
-                        pinned,
-                    });
+                    let intent = view::pin_intent(revision, row);
+                    self.write_intent(intent);
                 }
             }
             Action::FindTranscript => {
@@ -1341,6 +1631,97 @@ impl Native {
                     self.prior_panel = None;
                 }
             }
+            Action::System(revision, source, mut change) => {
+                if self.state.connection.revision() != Some(revision)
+                    || self.state.system_busy
+                    || self.system_source() != source
+                    || !view::visible(&self.state.system, Some(revision))
+                        .is_some_and(|system| system.source == source)
+                {
+                    self.local_notice =
+                        Some("The system view changed. Refresh before trying again.".into());
+                } else {
+                    let alert = msg!(class(c"NSAlert"), c"new"; Id);
+                    msg!(alert, c"setMessageText:", ns("Confirm") => Id);
+                    let url_field = if matches!(
+                        change,
+                        ui::SystemChange::IsolatedBrowserStart { .. }
+                    ) {
+                        let field = view(class(c"NSTextField"));
+                        set_frame(field, rect(0.0, 0.0, 400.0, 32.0));
+                        msg!(field, c"setPlaceholderString:", ns("https://example.org") => Id);
+                        name(field, "Browser URL");
+                        msg!(alert, c"setAccessoryView:", field => Id);
+                        msg!(alert, c"setInformativeText:", ns("Enter a URL for the isolated browser.") => Id);
+                        Some(field)
+                    } else {
+                        msg!(alert, c"setInformativeText:", ns(&management::prompt(&change)) => Id);
+                        None
+                    };
+                    msg!(alert, c"addButtonWithTitle:", ns("Cancel") => Id; Id);
+                    msg!(alert, c"addButtonWithTitle:", ns("Confirm") => Id; Id);
+                    let accepted = msg!(alert, c"runModal"; isize) == 1001;
+                    if let Some(field) = url_field {
+                        change = ui::SystemChange::IsolatedBrowserStart {
+                            url: field_value(field),
+                        };
+                    }
+                    msg!(alert, c"release");
+                    self.refresh_snapshot();
+                    if accepted
+                        && self.state.connection.revision() == Some(revision)
+                        && !self.state.system_busy
+                        && self.system_source() == source
+                        && view::visible(&self.state.system, Some(revision))
+                            .is_some_and(|system| system.source == source)
+                    {
+                        self.write_intent(Intent::ManageSystem {
+                            revision,
+                            source,
+                            change,
+                        });
+                    }
+                }
+            }
+            Action::RevealPairing(revision, source) => {
+                if source == self.system_source()
+                    && let Some(pairing) = view::pairing(&self.state, revision, &source)
+                {
+                    let alert = msg!(class(c"NSAlert"), c"new"; Id);
+                    msg!(alert, c"setMessageText:", ns("Browser pairing secret") => Id);
+                    msg!(alert, c"setInformativeText:", ns(&format!("Expires {}", pairing.expires_at)) => Id);
+                    let field = view(class(c"NSTextField"));
+                    set_frame(field, rect(0.0, 0.0, 400.0, 32.0));
+                    msg!(field, c"setEditable:", false as Bool => Bool);
+                    msg!(field, c"setSelectable:", true as Bool => Bool);
+                    set_value(field, &pairing.secret);
+                    name(field, "Pairing secret");
+                    msg!(alert, c"setAccessoryView:", field => Id);
+                    msg!(alert, c"addButtonWithTitle:", ns("Close") => Id; Id);
+                    msg!(alert, c"runModal"; isize);
+                    msg!(alert, c"release");
+                } else {
+                    self.local_notice = Some("Refresh pairing before revealing the secret.".into());
+                }
+            }
+            Action::CopyPairing(revision, source) => {
+                if source == self.system_source()
+                    && let Some(pairing) = view::pairing(&self.state, revision, &source)
+                {
+                    let pasteboard = msg!(class(c"NSPasteboard"), c"generalPasteboard"; Id);
+                    msg!(pasteboard, c"clearContents"; isize);
+                    if msg!(pasteboard, c"setString:forType:", ns(&pairing.secret) => Id, ns("public.utf8-plain-text") => Id; Bool)
+                        == (false as Bool)
+                    {
+                        self.local_notice = Some("The pairing secret could not be copied.".into());
+                    } else {
+                        self.local_notice = Some("Pairing secret copied.".into());
+                    }
+                } else {
+                    self.local_notice = Some("Refresh pairing before copying the secret.".into());
+                }
+            }
+            Action::RefreshSystem(tab) => self.open_system(tab),
             Action::SwitchModel(revision, session_id, choice) => {
                 if let Some(intent) = view::switch_model(&self.state, revision, &session_id, choice)
                 {
@@ -1416,6 +1797,7 @@ impl Native {
             change,
         );
         self.presentation = next;
+        self.prior_panel = None;
         if let Some(notice) = notice {
             self.local_notice = Some(notice.into());
         }
@@ -1487,16 +1869,29 @@ impl Native {
             self.local_notice = Some("Connect to a backend first.".into());
             return;
         };
-        let source = match &self.state.chat.session {
-            Some(session) => ui::ModelSource::Session(session.id.clone()),
-            None => ui::ModelSource::Directory(None),
-        };
+        let source = self.system_source();
         self.system_tab = Some(tab);
         self.write_intent(Intent::ReadSystem { revision, source });
     }
 
+    fn system_source(&self) -> ui::ModelSource {
+        match &self.state.chat.session {
+            Some(session) => ui::ModelSource::Session(session.id.clone()),
+            None => ui::ModelSource::Directory(None),
+        }
+    }
+
     fn apply_effect(&mut self, effect: palette::Effect) {
         match effect {
+            palette::Effect::Documentation => {
+                let url = msg!(class(c"NSURL"), c"URLWithString:", ns("https://ycoding.althenia.app/docs") => Id; Id);
+                let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+                if url.is_null() || msg!(workspace, c"openURL:", url => Id; Bool) == (false as Bool)
+                {
+                    self.local_notice =
+                        Some("The documentation could not be opened in the browser.".into());
+                }
+            }
             palette::Effect::Intent(intent) => self.dispatch(*intent),
             palette::Effect::Palette => self.toggle_palette(),
             palette::Effect::Find(query) => {
@@ -1519,6 +1914,20 @@ impl Native {
             palette::Effect::Panel(tab) => self.open_system(tab),
             palette::Effect::Processes => self.dispatch(Intent::Show(Page::Team)),
             palette::Effect::Stash => self.stash(),
+            palette::Effect::ComposeCommand(name) => {
+                self.draft
+                    .edit(rust_string(msg!(self.composer, c"string"; Id)));
+                if self.draft.locked() || !self.draft.text().trim().is_empty() {
+                    self.local_notice =
+                        Some("Keep or clear the current draft before entering a command.".into());
+                } else {
+                    self.draft.edit(format!("/{name} "));
+                    msg!(self.composer, c"setString:", ns(self.draft.text()) => Id);
+                    self.composer_caret = self.draft.text().encode_utf16().count();
+                    msg!(self.composer, c"setSelectedRange:", Range { location: self.composer_caret, length: 0 } => Range);
+                    msg!(self.window, c"makeFirstResponder:", self.composer => Id; Bool);
+                }
+            }
             palette::Effect::SessionTool(_) => {
                 self.local_notice =
                     Some("This tool is not available in the native Desktop window.".into())
@@ -1532,7 +1941,18 @@ impl Native {
             palette::Effect::ManageSession(change) => {
                 self.manage_session(change);
             }
-            palette::Effect::Quit => msg!(self.app, c"stop:", NIL => Id),
+            palette::Effect::ConfirmQuit => {
+                let alert = msg!(class(c"NSAlert"), c"new"; Id);
+                msg!(alert, c"setMessageText:", ns("Quit YCoding Desktop?") => Id);
+                msg!(alert, c"setInformativeText:", ns("A shared backend keeps running. A private backend stops with this window.") => Id);
+                msg!(alert, c"addButtonWithTitle:", ns("Cancel") => Id; Id);
+                msg!(alert, c"addButtonWithTitle:", ns("Quit") => Id; Id);
+                let accepted = msg!(alert, c"runModal"; isize) == 1001;
+                msg!(alert, c"release");
+                if accepted {
+                    msg!(self.app, c"stop:", NIL => Id);
+                }
+            }
         }
     }
 
@@ -2075,7 +2495,7 @@ impl Native {
         if let Some(effect) =
             commands::composer(self.draft.text(), self.draft.locked(), &self.state)
         {
-            if !matches!(&effect, palette::Effect::Note(_)) {
+            if effect.clears_composer() {
                 self.draft.clear();
                 msg!(self.composer, c"setString:", ns(self.draft.text()) => Id);
             }
@@ -2166,13 +2586,19 @@ impl Native {
                         })
                         .collect();
                     rows.extend(body.rows);
-                    Panel::Rows {
+                    Panel::System {
                         revision: revision.unwrap_or_default(),
+                        source: system.source.clone(),
                         rows,
-                        empty: management::READING,
+                        controls: body.controls,
+                        pairing: system.pairing.is_some(),
+                        tab,
                     }
                 }
-                None => Panel::Text(view::unavailable(&state.system, management::TITLE)),
+                None => Panel::SystemUnavailable(
+                    view::unavailable(&state.system, management::TITLE),
+                    tab,
+                ),
             };
         }
         if state.page == Page::Sessions {
@@ -2222,9 +2648,13 @@ impl Native {
                 })
             }
             Pane::Transcript => match view::visible(&state.chat.transcript, revision) {
-                Some(messages) => Panel::Transcript(revision.unwrap_or_default(), messages.clone()),
+                Some(messages) => Panel::Transcript(
+                    revision.unwrap_or_default(),
+                    messages.clone(),
+                    state.attachment.clone(),
+                ),
                 None if matches!(state.chat.transcript, Read::Loading)
-                    && matches!(prior, Some(Panel::Transcript(old, _)) if Some(*old) == revision) =>
+                    && matches!(prior, Some(Panel::Transcript(old, _, _)) if Some(*old) == revision) =>
                 {
                     prior
                         .cloned()
@@ -2381,6 +2811,54 @@ impl Native {
     }
 
     fn draw_shortcuts(&mut self) {
+        self.panel.text("Attention", true);
+        if let Some(notice) = self.notification_authorization.notice() {
+            self.panel.text(notice, false);
+        }
+        for (label, value, action, enabled) in [
+            (
+                "Enable attention",
+                self.attention_settings.enabled,
+                Action::AttentionEnabled,
+                true,
+            ),
+            (
+                "Native attention notifications",
+                self.attention_settings.notifications,
+                Action::AttentionNotifications,
+                self.attention_settings.enabled,
+            ),
+            (
+                "Attention sound",
+                self.attention_settings.sound,
+                Action::AttentionSound,
+                self.attention_settings.enabled,
+            ),
+        ] {
+            let control = self.panel_button(
+                &format!("{label}: {}", if value { "On" } else { "Off" }),
+                action,
+            );
+            enable(control, enabled);
+        }
+        self.panel.text(
+            &format!(
+                "Sound volume: {}%",
+                (self.attention_settings.volume * 100.0).round() as u8
+            ),
+            false,
+        );
+        let slider = msg!(class(c"NSSlider"), c"sliderWithValue:minValue:maxValue:target:action:", self.attention_settings.volume * 100.0 => f64, 0.0 => f64, 100.0 => f64, self.handler => Id, sel(c"performAction:") => Sel; Id);
+        msg!(slider, c"setNumberOfTickMarks:", 21isize => isize);
+        msg!(slider, c"setAllowsTickMarkValuesOnly:", (true as Bool) => Bool);
+        name(slider, "Sound volume (%)");
+        enable(
+            slider,
+            self.attention_settings.enabled && self.attention_settings.sound,
+        );
+        self.panel.control(slider, 32.0);
+        self.panel
+            .action(slider, Action::AttentionVolume, &mut self.actions);
         self.panel.text("Keyboard shortcuts", true);
         let options = ShortcutEditor::options();
         let labels: Vec<&str> = options.iter().map(|(_, label)| label.as_str()).collect();
@@ -2457,7 +2935,7 @@ impl Native {
         match panel {
             Panel::Text(text) => self.panel.text(text, false),
             Panel::Shortcuts(..) => self.draw_shortcuts(),
-            Panel::Transcript(_, messages) => {
+            Panel::Transcript(revision, messages, attachment) => {
                 let mut filtered;
                 let messages = if let Some(query) = &self.prior_find {
                     filtered = messages.clone();
@@ -2480,7 +2958,7 @@ impl Native {
                         false,
                     );
                 }
-                self.draw_messages(messages);
+                self.draw_messages(*revision, messages, attachment.as_ref());
             }
             Panel::Sessions(revision, page, filter, pin_mode) => {
                 let items: Vec<_> = page.items.iter().filter(|row| row.ordinary).collect();
@@ -2596,6 +3074,41 @@ impl Native {
                         );
                     }
                 }
+            }
+            Panel::System {
+                revision,
+                source,
+                rows,
+                controls,
+                pairing,
+                tab,
+            } => {
+                for row in rows {
+                    self.panel.text(&view::safe_text(&row.title), true);
+                    self.panel.text(&view::display(&row.details), false);
+                }
+                for control in controls {
+                    let button = self.panel_button(
+                        &control.label,
+                        Action::System(*revision, source.clone(), control.change.clone()),
+                    );
+                    enable(button, control.enabled);
+                }
+                if *pairing {
+                    self.panel_button(
+                        "Reveal pairing secret",
+                        Action::RevealPairing(*revision, source.clone()),
+                    );
+                    self.panel_button(
+                        "Copy pairing secret",
+                        Action::CopyPairing(*revision, source.clone()),
+                    );
+                }
+                self.panel_button("Refresh status", Action::RefreshSystem(*tab));
+            }
+            Panel::SystemUnavailable(message, tab) => {
+                self.panel.text(message, false);
+                self.panel_button("Refresh status", Action::RefreshSystem(*tab));
             }
             Panel::Requests { revision, requests } => {
                 if requests.is_empty() {
@@ -2808,9 +3321,14 @@ impl Native {
         self.panel.control(control, 32.0)
     }
 
-    fn draw_messages(&mut self, messages: &[ui::Message]) {
+    fn draw_messages(
+        &mut self,
+        revision: u64,
+        messages: &[ui::Message],
+        attachment: Option<&ui::AttachmentExport>,
+    ) {
         for (index, message) in messages.iter().enumerate() {
-            let body = view::safe_text(&message.text);
+            let body = view::transcript_body(message, self.presentation.thinking);
             if let Some((author, text)) = self.transcript_rows.get(index) {
                 if let Some(author) = author {
                     set_value(*author, &view::safe_text(&message.author));
@@ -2833,6 +3351,41 @@ impl Native {
             }
             self.panel.control(text, 0.0);
             self.transcript_rows.push((author, text));
+            if message.from_user
+                && let Some(session) = self
+                    .state
+                    .chat
+                    .session
+                    .as_ref()
+                    .map(|session| session.id.clone())
+            {
+                for part in &message.parts {
+                    if let ui::MessagePart::Attachment { name, digest, .. } = part {
+                        let pending = attachment.is_some_and(|item| item.pending);
+                        let button = self.panel_button(
+                            &format!("Save attachment: {}", view::safe_text(name)),
+                            Action::ExportAttachment(
+                                revision,
+                                session.clone(),
+                                message.id.clone(),
+                                digest.clone(),
+                            ),
+                        );
+                        msg!(button, c"setEnabled:", (!pending as Bool) => Bool);
+                        if let Some(item) = attachment
+                            .filter(|item| item.message_id == message.id && item.digest == *digest)
+                        {
+                            self.panel.text(&item.notice, false);
+                            if item.pending {
+                                self.panel_button(
+                                    "Cancel attachment save",
+                                    Action::Dispatch(Intent::CancelAttachment),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3175,6 +3728,11 @@ impl Native {
             .or_else(|| state.session_action.note.as_deref().map(view::safe_text))
             .or_else(|| state.notice.as_deref().map(view::safe_text))
             .unwrap_or_default();
+        let (announcement, announcement_error) = view::connection_announcement(
+            &state.connection,
+            state.preferences_error.as_deref(),
+            &notice,
+        );
         let reference = session.map(|session| session.id.clone());
         let marked = self.prior_page != Some(page);
         let rail = (
@@ -3376,7 +3934,10 @@ impl Native {
         for item in [self.mode, self.connect, self.disconnect, self.settings_hint] {
             hide(item, !settings);
         }
-        hide(self.endpoint, !settings || !shared);
+        hide(
+            self.endpoint,
+            !view::shared_endpoint_visible(page, self.settings.mode),
+        );
         for item in [self.pane_picker, self.composer_scroll, self.compose] {
             hide(item, !chat);
         }
@@ -3570,14 +4131,19 @@ impl Native {
                     && same_pane
                     && self.prior_panel.as_ref().is_some_and(|(_, _, _, old)| {
                         match (old, &panel_stamp.3) {
-                            (Panel::Transcript(old_rev, old), Panel::Transcript(new_rev, new)) => {
+                            (
+                                Panel::Transcript(old_rev, old, old_attachment),
+                                Panel::Transcript(new_rev, new, new_attachment),
+                            ) => {
                                 old_rev == new_rev
+                                    && old_attachment == new_attachment
                                     && !old.is_empty()
                                     && old.len() <= new.len()
-                                    && old
-                                        .iter()
-                                        .zip(new)
-                                        .all(|(a, b)| a.id == b.id && a.from_user == b.from_user)
+                                    && old.iter().zip(new).all(|(a, b)| {
+                                        a.id == b.id
+                                            && a.from_user == b.from_user
+                                            && a.parts == b.parts
+                                    })
                             }
                             _ => false,
                         }
@@ -3615,6 +4181,9 @@ impl Native {
         }
         if panel_changed || rail_changed || resized || marked {
             msg!(self.window, c"recalculateKeyViewLoop");
+            if view::focus_connection_mode(self.prior_page, page) {
+                focus = Some(self.mode);
+            }
             if focus.is_none()
                 && (panel_changed || rail_changed)
                 && let Some(action) = focus_action
@@ -3630,9 +4199,8 @@ impl Native {
             }
         }
         self.layout_overlays(size, track, track_width, &palette);
-        let announcement = if notice.is_empty() { status } else { notice };
         if self.announced != announcement {
-            announce(self.app, &announcement, error);
+            announce(self.app, &announcement, announcement_error);
             self.announced = announcement;
         }
         self.prior_page = Some(page);
@@ -3678,11 +4246,15 @@ extern "C" fn action(_: Id, _: Sel, sender: Id) {
 
 extern "C" fn tick(_: Id, _: Sel, _: Id) {
     with_native((), |native| {
+        let notifications_changed = native.notification_results();
         let snapshot = Arc::clone(&native.state);
+        let notice = native.local_notice.clone();
         native.refresh_snapshot();
         let size = geometry(native.root, c"bounds").size;
         let palette = Palette::current(native.root);
-        if !Arc::ptr_eq(&snapshot, &native.state)
+        if notifications_changed
+            || notice != native.local_notice
+            || !Arc::ptr_eq(&snapshot, &native.state)
             || native.prior_size != Some(size)
             || native.prior_colors != Some((palette.ink, palette.canvas))
         {

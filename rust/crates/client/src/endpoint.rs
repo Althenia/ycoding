@@ -162,10 +162,13 @@ impl Endpoint {
             .headers()
             .get(AUTHORIZATION)
             .map(|value| value.as_bytes().to_vec());
-        let mut response = client
-            .execute(request)
-            .await
-            .map_err(|_| Error::Transport("health request"))?;
+        let mut response = client.execute(request).await.map_err(|error| {
+            if self.managed.is_some() && error.is_connect() && connection_refused(&error) {
+                Error::Transport("health connection refused")
+            } else {
+                Error::Transport("health request")
+            }
+        })?;
         check_status(response.status(), StatusCode::OK)?;
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -241,6 +244,22 @@ impl Endpoint {
             return Err(Error::IdentityMismatch);
         }
         Ok(health)
+    }
+}
+
+fn connection_refused(error: &reqwest::Error) -> bool {
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        let Some(source) = cause.source() else {
+            return false;
+        };
+        cause = source;
     }
 }
 

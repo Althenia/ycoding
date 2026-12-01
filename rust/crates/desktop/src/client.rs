@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, watch};
-use url::Url;
+use url::{Host, Url};
 use ycoding_client::{
     Client as SharedClient, Endpoint as SharedEndpoint, Error as SharedError, Location, Scope,
     Subscription,
@@ -110,7 +111,19 @@ pub enum ClientEvent {
     Resync,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct AttachmentAsset {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 pub trait Client: Send + Sync {
+    fn read_attachment<'a>(
+        &'a self,
+        session: &'a str,
+        digest: &'a str,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>>;
     fn request(
         &self,
         request: v5::Request,
@@ -185,7 +198,7 @@ impl ClientFactory for NativeClientFactory {
                     })
                     .await
                     .map_err(|_| ClientError::Unavailable)?
-                    .map_err(|_| ClientError::Incompatible)?
+                    .map_err(managed_registration_error)?
                 }
             };
             let client = loop {
@@ -259,8 +272,29 @@ impl ClientFactory for NativeClientFactory {
         cancellation: Cancellation,
     ) -> ClientFuture<'a, Result<(), ClientError>> {
         Box::pin(async move {
-            if registration_present(registration).await? {
-                return Ok(());
+            if cancellation.is_cancelled() {
+                return Err(ClientError::Cancelled);
+            }
+            let stale = registration_snapshot(registration).await?;
+            if let Some(bytes) = &stale {
+                let path = registration.to_owned();
+                tokio::task::spawn_blocking(move || SharedEndpoint::registered(&path))
+                    .await
+                    .map_err(|_| ClientError::Unavailable)?
+                    .map_err(managed_registration_error)?;
+                let probe = tokio::net::TcpStream::connect(registration_address(bytes)?);
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
+                    result = probe => match result {
+                        Ok(_) => return Ok(()),
+                        Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+                        Err(_) => return Err(ClientError::Unavailable),
+                    }
+                }
+            }
+            if registration_snapshot(registration).await? != stale {
+                return Err(ClientError::Unavailable);
             }
             if cancellation.is_cancelled() {
                 return Err(ClientError::Cancelled);
@@ -274,10 +308,9 @@ impl ClientFactory for NativeClientFactory {
                 .map_err(|_| ClientError::Unavailable)?;
             loop {
                 let status = child.try_wait().map_err(|_| ClientError::Unavailable)?;
-                if status.is_some_and(|status| !status.success()) {
-                    return Err(ClientError::Unavailable);
-                }
-                if registration_present(registration).await? {
+                if let Some(current) = registration_snapshot(registration).await?
+                    && Some(&current) != stale.as_ref()
+                {
                     return Ok(());
                 }
                 if status.is_some() {
@@ -287,6 +320,66 @@ impl ClientFactory for NativeClientFactory {
             }
         })
     }
+}
+
+fn managed_registration_error(error: SharedError) -> ClientError {
+    match error {
+        SharedError::RegistrationIo(ErrorKind::NotFound) => ClientError::Unavailable,
+        _ => ClientError::Incompatible,
+    }
+}
+
+fn registration_address(bytes: &[u8]) -> Result<SocketAddr, ClientError> {
+    #[derive(Deserialize)]
+    struct RegisteredOrigin {
+        url: String,
+    }
+    let record: RegisteredOrigin =
+        serde_json::from_slice(bytes).map_err(|_| ClientError::Incompatible)?;
+    let origin = Url::parse(&record.url).map_err(|_| ClientError::Incompatible)?;
+    let ip = match origin.host() {
+        Some(Host::Ipv4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Some(Host::Ipv6(ip)) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        Some(Host::Ipv4(ip)) if ip.is_loopback() => IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) if ip.is_loopback() => IpAddr::V6(ip),
+        _ => return Err(ClientError::Incompatible),
+    };
+    let port = origin
+        .port_or_known_default()
+        .filter(|port| *port != 0 && origin.scheme() == "http")
+        .ok_or(ClientError::Incompatible)?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+async fn registration_snapshot(path: &Path) -> Result<Option<Vec<u8>>, ClientError> {
+    if !registration_present(path).await? {
+        return Ok(None);
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ClientError::Incompatible),
+    };
+    if !file
+        .metadata()
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err(ClientError::Incompatible);
+    }
+    let mut bytes = Vec::new();
+    file.take(PATHS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| ClientError::Incompatible)?;
+    if bytes.len() as u64 > PATHS_BYTES {
+        return Err(ClientError::Incompatible);
+    }
+    Ok(Some(bytes))
 }
 
 #[derive(Deserialize)]
@@ -334,6 +427,7 @@ fn connect_error(error: SharedError) -> ClientError {
         | SharedError::Transport(
             "health client"
             | "health request"
+            | "health connection refused"
             | "health response"
             | "MoQ handshake timeout"
             | "MoQ handshake"
@@ -405,6 +499,36 @@ impl NativeClient {
 }
 
 impl Client for NativeClient {
+    fn read_attachment<'a>(
+        &'a self,
+        session: &'a str,
+        digest: &'a str,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+        Box::pin(async move {
+            let payload = Domain::Object(vec![(
+                "params".encode_utf16().collect(),
+                Domain::Object(vec![
+                    (
+                        "sessionID".encode_utf16().collect(),
+                        Domain::Text(session.encode_utf16().collect()),
+                    ),
+                    (
+                        "digest".encode_utf16().collect(),
+                        Domain::Text(digest.encode_utf16().collect()),
+                    ),
+                ]),
+            )]);
+            let output = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
+                _ = self.lifetime.cancelled() => return Err(ClientError::Cancelled),
+                output = self.client.call("session.attachment.read", Scope::Session(session.into()), payload) => output.map_err(|_| ClientError::Protocol)?,
+            };
+            attachment_response(output)
+        })
+    }
+
     fn request(
         &self,
         request: v5::Request,
@@ -463,6 +587,28 @@ impl Client for NativeClient {
             result
         })
     }
+}
+
+fn attachment_response(value: Domain) -> Result<AttachmentAsset, ClientError> {
+    let metadata = field(
+        field(&value, "metadata").ok_or(ClientError::Protocol)?,
+        "data",
+    )
+    .ok_or(ClientError::Protocol)?;
+    let mime = text(field(metadata, "mime").ok_or(ClientError::Protocol)?)?;
+    let Domain::Number(length) = field(metadata, "bytes").ok_or(ClientError::Protocol)? else {
+        return Err(ClientError::Protocol);
+    };
+    let Domain::Bytes(bytes) = field(&value, "bytes").ok_or(ClientError::Protocol)? else {
+        return Err(ClientError::Protocol);
+    };
+    if !length.is_finite() || *length != bytes.len() as f64 {
+        return Err(ClientError::Protocol);
+    }
+    Ok(AttachmentAsset {
+        mime,
+        bytes: bytes.clone(),
+    })
 }
 
 fn field<'a>(value: &'a Domain, name: &str) -> Option<&'a Domain> {
@@ -532,7 +678,127 @@ fn request_scope(scope: v5::scope::Target, request: &Domain) -> Result<Scope, Cl
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attachment_response_preserves_bytes_and_checks_metadata() {
+        use super::*;
+        let response = |size| {
+            Domain::Object(vec![
+                (
+                    "metadata".encode_utf16().collect(),
+                    Domain::Object(vec![(
+                        "data".encode_utf16().collect(),
+                        Domain::Object(vec![
+                            (
+                                "mime".encode_utf16().collect(),
+                                Domain::Text("application/octet-stream".encode_utf16().collect()),
+                            ),
+                            ("bytes".encode_utf16().collect(), Domain::Number(size)),
+                        ]),
+                    )]),
+                ),
+                (
+                    "bytes".encode_utf16().collect(),
+                    Domain::Bytes(vec![0, 255, 128]),
+                ),
+            ])
+        };
+        let asset = attachment_response(response(3.0)).unwrap();
+        assert_eq!(asset.mime, "application/octet-stream");
+        assert_eq!(asset.bytes, vec![0, 255, 128]);
+        assert_eq!(
+            attachment_response(response(4.0)),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(
+            attachment_response(Domain::Null),
+            Err(ClientError::Protocol)
+        );
+    }
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_launcher_starts_on_cold_absence_and_stale_refusal_only() {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::{
+            fs,
+            net::{Ipv4Addr, TcpListener},
+            os::unix::fs::PermissionsExt,
+        };
+
+        let mut nonce = [0; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-desktop-launch-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let registration = root.join("service.json");
+        let script = root.join("ycoding-runtime");
+        let marker = root.join("started");
+        fs::write(&script, "#!/bin/sh\n[ \"$1:$2\" = 'serve:--service' ] || exit 2\n: > \"${0%/*}/started\"\nprintf '{}' > \"${0%/*}/replacement\"\nmv \"${0%/*}/replacement\" \"${0%/*}/service.json\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = VerifiedRuntime::fixture_at(script, "1.0.0", "synthetic");
+        let factory = NativeClientFactory::new();
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let origin = format!("http://{}", socket.local_addr().unwrap());
+        drop(socket);
+        for stale_version in [None, Some("1.0.0"), Some("0.9.0")] {
+            if let Some(version) = stale_version {
+                fs::write(&registration, serde_json::json!({"id":"stale-fixture", "version":version, "pid":101, "url":origin, "password":"synthetic"}).to_string()).unwrap();
+            }
+            assert_eq!(
+                factory
+                    .ensure_managed(&runtime, &registration, Cancellation::default())
+                    .await,
+                Ok(())
+            );
+            assert!(
+                marker.is_file(),
+                "service did not start for {stale_version:?}"
+            );
+            fs::remove_file(&marker).unwrap();
+            fs::remove_file(&registration).unwrap();
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let live = serde_json::json!({"id":"live-fixture", "version":"0.9.0", "pid":101, "url":url, "password":"synthetic"}).to_string();
+        fs::write(&registration, &live).unwrap();
+        let endpoint = Endpoint::Managed {
+            registration: registration.clone(),
+            version: "1.0.0".into(),
+        };
+        assert!(matches!(
+            factory.acquire(&endpoint, Cancellation::default()).await,
+            Err(ClientError::Incompatible)
+        ));
+        assert_eq!(
+            factory
+                .ensure_managed(&runtime, &registration, Cancellation::default())
+                .await,
+            Ok(())
+        );
+        assert_eq!(fs::read_to_string(&registration).unwrap(), live);
+        assert!(!marker.exists());
+
+        let malformed = serde_json::json!({"url":origin,"password":"synthetic"}).to_string();
+        fs::write(&registration, &malformed).unwrap();
+        assert_eq!(
+            factory
+                .ensure_managed(&runtime, &registration, Cancellation::default())
+                .await,
+            Err(ClientError::Incompatible)
+        );
+        assert_eq!(fs::read_to_string(registration).unwrap(), malformed);
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn lifecycle_adapter_preserves_location_workspace_and_requires_the_negotiated_ack() {

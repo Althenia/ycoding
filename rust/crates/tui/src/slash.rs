@@ -26,8 +26,8 @@ pub(crate) struct Entry {
     pub command: Option<Command>,
 }
 
-pub(crate) fn catalog(entries: Vec<(Command, &str, &[&str])>) -> Vec<Entry> {
-    let mut result = entries
+pub(crate) fn catalog(app: &crate::session::App) -> Vec<Entry> {
+    let mut result = crate::palette::slash_entries(app)
         .into_iter()
         .map(|(command, title, names)| Entry {
             name: names[0].into(),
@@ -36,6 +36,40 @@ pub(crate) fn catalog(entries: Vec<(Command, &str, &[&str])>) -> Vec<Entry> {
             command: Some(command),
         })
         .collect::<Vec<_>>();
+    for command in &app.commands {
+        let Some(name) = crate::wire::field(command, "name") else {
+            continue;
+        };
+        result.push(Entry {
+            name: name.into(),
+            description: crate::wire::field(command, "description")
+                .unwrap_or_default()
+                .into(),
+            aliases: Vec::new(),
+            command: None,
+        });
+    }
+    for skill in &app.skill_catalog {
+        let Some(name) = crate::wire::field(skill, "id") else {
+            continue;
+        };
+        if skill["slash"] != true
+            || app
+                .commands
+                .iter()
+                .any(|command| crate::wire::field(command, "name") == Some(name))
+        {
+            continue;
+        }
+        result.push(Entry {
+            name: name.into(),
+            description: crate::wire::field(skill, "description")
+                .unwrap_or_default()
+                .into(),
+            aliases: Vec::new(),
+            command: None,
+        });
+    }
     result.sort_by(|left, right| left.name.cmp(&right.name));
     result
 }

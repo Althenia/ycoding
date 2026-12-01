@@ -18,6 +18,59 @@ use ui::{
     SendResult, State,
 };
 use view::{ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible};
+use ycoding_desktop::preferences;
+
+#[test]
+fn pairing_copy_requires_current_revision_and_session() {
+    let mut state = connected(4);
+    state.system = Read::Ready(AtRevision {
+        revision: 4,
+        value: ui::SystemView {
+            source: ui::ModelSource::Session("ses_one".into()),
+            sections: Default::default(),
+            notices: vec![],
+            pairing: Some(ui::Pairing {
+                secret: "synthetic".into(),
+                expires_at: 10,
+            }),
+        },
+    });
+    assert_eq!(
+        view::pairing(&state, 4, &ui::ModelSource::Session("ses_one".into()))
+            .map(|pairing| pairing.secret.as_str()),
+        Some("synthetic")
+    );
+    assert_eq!(
+        view::pairing(&state, 3, &ui::ModelSource::Session("ses_one".into())),
+        None
+    );
+    assert_eq!(
+        view::pairing(&state, 4, &ui::ModelSource::Session("ses_two".into())),
+        None
+    );
+    state.connection.phase = ConnectionPhase::Idle;
+    assert_eq!(
+        view::pairing(&state, 4, &ui::ModelSource::Session("ses_one".into())),
+        None
+    );
+}
+
+#[test]
+fn backend_mode_selection_rejects_unknown_choice_and_keeps_shared_origin() {
+    let mut editor = ConnectionEditor {
+        mode: Mode::Shared,
+        endpoint: "https://example.test".into(),
+        changed: false,
+    };
+    assert!(!editor.select_mode(None));
+    assert!(!editor.select_mode(Some(2)));
+    assert_eq!(editor.mode, Mode::Shared);
+    assert!(!editor.changed);
+    assert!(editor.select_mode(Some(1)));
+    assert_eq!(editor.mode, Mode::Own);
+    assert!(editor.select_mode(Some(0)));
+    assert_eq!(editor.endpoint, "https://example.test");
+}
 
 fn connected(revision: u64) -> State {
     let mut state = State::default();
@@ -31,8 +84,10 @@ fn connected(revision: u64) -> State {
 
 #[test]
 fn switching_mode_keeps_the_endpoint_local_and_retry_is_deliberate() {
-    let mut editor = ConnectionEditor::default();
-    editor.endpoint = " https://example.test:8443/ ".into();
+    let mut editor = ConnectionEditor {
+        endpoint: " https://example.test:8443/ ".into(),
+        ..ConnectionEditor::default()
+    };
     assert_eq!(
         editor.connect(false),
         Ok(Intent::Connect(Selection::Shared {
@@ -50,6 +105,48 @@ fn switching_mode_keeps_the_endpoint_local_and_retry_is_deliberate() {
         editor.connect(false),
         Ok(Intent::Connect(Selection::Shared { endpoint: None }))
     );
+}
+
+#[test]
+fn connection_editor_uses_backend_origin_validation_and_announces_errors() {
+    let mut editor = ConnectionEditor::default();
+    editor.select_mode(Some(0));
+    editor.endpoint = format!("https://{}/", "a".repeat(2100));
+    assert!(matches!(
+        editor.connect(false),
+        Ok(Intent::Connect(Selection::Shared { endpoint: Some(_) }))
+    ));
+    editor.endpoint = "https://example.test:invalid".into();
+    assert_eq!(
+        editor.connect(false),
+        Err("Enter an HTTP(S) origin without credentials, a path, query or fragment.")
+    );
+    let mut connection = ui::Connection::default();
+    assert!(view::focus_connection_mode(
+        Some(ui::Page::Chat),
+        ui::Page::Settings
+    ));
+    assert!(!view::focus_connection_mode(
+        Some(ui::Page::Settings),
+        ui::Page::Settings
+    ));
+    assert!(view::shared_endpoint_visible(
+        ui::Page::Settings,
+        Mode::Shared
+    ));
+    assert!(!view::shared_endpoint_visible(
+        ui::Page::Settings,
+        Mode::Own
+    ));
+    assert!(!view::shared_endpoint_visible(ui::Page::Chat, Mode::Shared));
+    connection.phase = ConnectionPhase::Connecting;
+    assert!(!view::connection_announcement(&connection, None, "").1);
+    assert!(view::connection_announcement(&connection, Some("Settings unavailable"), "").1);
+    connection.phase = ConnectionPhase::Failed("Synthetic failure".into());
+    let (announcement, urgent) = view::connection_announcement(&connection, None, "Draft retained");
+    assert!(urgent);
+    assert!(announcement.contains("Synthetic failure"));
+    assert!(announcement.contains("Draft retained"));
 }
 
 #[test]
@@ -372,6 +469,7 @@ fn transcript_find_filters_resident_turns_case_insensitively() {
         text: text.into(),
         author: "Assistant".into(),
         from_user: false,
+        parts: Vec::new(),
     };
     let resident = vec![
         row("a", "Review Résumé"),
@@ -484,6 +582,36 @@ fn open_session(revision: u64, id: &str) -> State {
 }
 
 #[test]
+fn redo_requires_a_current_staged_revert_and_idle_session() {
+    let mut state = open_session(4, "ses_example");
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+    state.chat.revert = Read::Ready(AtRevision {
+        revision: 4,
+        value: None,
+    });
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+    state.chat.revert = Read::Ready(AtRevision {
+        revision: 3,
+        value: Some("msg_test".into()),
+    });
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+    state.chat.revert = Read::Ready(AtRevision {
+        revision: 4,
+        value: Some("msg_test".into()),
+    });
+    assert_eq!(
+        view::manage_session(&state, ui::SessionManage::Redo),
+        Ok(Intent::ManageSession {
+            revision: 4,
+            session_id: "ses_example".into(),
+            change: ui::SessionManage::RedoAt("msg_test".into()),
+        })
+    );
+    state.chat.session.as_mut().unwrap().running = true;
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+}
+
+#[test]
 fn session_changes_use_bun_confirmations_and_stay_blocked_while_busy_or_uncertain() {
     use ui::SessionManage;
     assert_eq!(SessionManage::Archive.prompt(), "archive?");
@@ -574,6 +702,8 @@ fn composer_session_built_ins_await_their_operations_and_never_send_as_prompts()
     let mut editor = DraftEditor::default();
     editor.edit("/compact".into());
     assert_eq!(editor.command(), Some(SessionManage::Compact));
+    editor.edit("/redo".into());
+    assert_eq!(editor.command(), Some(SessionManage::Redo));
     editor.edit("/summarize".into());
     assert_eq!(editor.command(), Some(SessionManage::Compact));
     editor.edit("/rename  New title ".into());

@@ -77,23 +77,82 @@ pub(crate) fn load() -> Preference {
     decode(&root, file)
 }
 
-fn save(preference: &Preference) {
+fn save(preference: &Preference) -> Result<(), String> {
     let Some(path) = preference.file.clone() else {
-        return;
+        return Ok(());
     };
-    let mut root = read(&path);
+    let mut root = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !root.is_object() {
+        return Err("Model preferences are not an object".into());
+    }
     root["recent"] = json!(preference.recent);
     root["favorite"] = json!(preference.favorite);
     root["variant"] = Value::Object(preference.variant.clone());
     let Some(parent) = path.parent() else {
-        return;
+        return Err("Model preference directory is unavailable".into());
     };
     let temporary = parent.join(format!(".model.json.{}", std::process::id()));
-    let written = std::fs::create_dir_all(parent)
-        .and_then(|()| std::fs::write(&temporary, root.to_string()))
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    use std::io::Write as _;
+    let written = file
+        .write_all(root.to_string().as_bytes())
         .and_then(|()| std::fs::rename(&temporary, &path));
-    if written.is_err() {
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn toggle_favorite(app: &mut App, model: &Value) {
+    let item = json!({"providerID":model["providerID"],"modelID":model["id"]});
+    let pref = preference(app);
+    let previous = pref.favorite.clone();
+    if let Some(index) = pref
+        .favorite
+        .iter()
+        .position(|value| key(value) == key(&item))
+    {
+        pref.favorite.remove(index);
+    } else {
+        pref.favorite.insert(0, item);
+    }
+    let snapshot = pref.clone();
+    if let Err(error) = save(&snapshot) {
+        preference(app).favorite = previous;
+        warn(app, format!("Could not save model favorites: {error}"));
+    }
+}
+
+pub(crate) fn commit(app: &mut App, model: &Value) {
+    let (Some(provider), Some(id)) = (field(model, "providerID"), field(model, "id")) else {
+        return;
+    };
+    let mut item = json!({"providerID":provider,"modelID":id});
+    if let Some(profile) = field(model, "profile") {
+        item["profile"] = json!(profile);
+    }
+    let pref = preference(app);
+    pref.recent.retain(|entry| key(entry) != key(&item));
+    pref.recent.insert(0, item.clone());
+    pref.recent.truncate(10);
+    if let Some(variant) = field(model, "variant") {
+        pref.variant.insert(key(&item), json!(variant));
+    } else {
+        pref.variant.remove(&key(&item));
+    }
+    let snapshot = pref.clone();
+    if let Err(error) = save(&snapshot) {
+        warn(app, format!("Could not save model preferences: {error}"));
     }
 }
 
@@ -301,11 +360,7 @@ pub(crate) fn select(app: &mut App, input: &Value, variant: Option<Option<String
         value["variant"] = json!(text);
     }
     if app.id.is_none() {
-        let preference = preference(app);
-        preference.recent.retain(|item| key(item) != key(&desired));
-        preference.recent.insert(0, desired);
-        let snapshot = preference.clone();
-        save(&snapshot);
+        commit(app, &value);
     }
     app.preferred_models.insert(app.id.clone(), value);
 }
@@ -518,6 +573,16 @@ mod tests {
             .insert(app.id.clone(), json!({"providerID": "test", "id": "b"}));
         app.press(Key::Ctrl('t'), size);
         assert_eq!(chosen(&app), json!({"providerID": "test", "id": "b"}));
+    }
+
+    #[test]
+    fn variant_change_during_a_running_turn_is_staged_for_the_next_prompt() {
+        let mut app = app(true);
+        app.transcript.running = true;
+        let original = app.transcript.info["model"].clone();
+        assert!(app.press(Key::Ctrl('t'), (110, 50)).is_none());
+        assert_eq!(app.transcript.info["model"], original);
+        assert_eq!(chosen(&app)["variant"], "low");
     }
 
     #[test]

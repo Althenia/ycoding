@@ -146,12 +146,17 @@ pub struct World {
 pub fn world() -> &'static World {
     static WORLD: OnceLock<World> = OnceLock::new();
     WORLD.get_or_init(|| {
-        let directory =
-            std::env::temp_dir().join(format!("ycoding-runtime-{}", std::process::id()));
+        let directory = (0u32..)
+            .map(|suffix| std::env::temp_dir().join(format!("ycoding-runtime-{}-{suffix}", std::process::id())))
+            .find(|path| match std::fs::create_dir(path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => panic!("cannot create synthetic runtime directory: {error}"),
+            })
+            .unwrap();
         let state = directory.join("state");
         std::fs::create_dir_all(&state).unwrap();
         let path = directory.join("runtime.redb");
-        let _ = std::fs::remove_file(&path);
         let store =
             Store::initialize(&path, Options::core(), CATALOG, Metadata::new([7; 16], 1)).unwrap();
         store

@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub trait Application {
     fn submit(&self, intent: Intent) -> Result<(), &'static str>;
     fn snapshot(&self) -> Arc<State>;
+    fn drain_attention(&self) -> (Connection, Vec<serde_json::Value>);
     fn shutdown(&self);
 }
 
@@ -105,6 +106,16 @@ pub struct State {
     pub system: Read<AtRevision<SystemView>>,
     pub system_busy: bool,
     pub project_busy: bool,
+    pub attachment: Option<AttachmentExport>,
+    pub attention_events: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentExport {
+    pub message_id: String,
+    pub digest: String,
+    pub pending: bool,
+    pub notice: String,
 }
 
 pub const NEEDS_SESSION: &str = "Open a Session to use this command.";
@@ -226,6 +237,8 @@ pub enum SessionManage {
     Background,
     Delete,
     Compact,
+    Redo,
+    RedoAt(String),
     Fork,
     Rename(String),
     Move(String),
@@ -253,6 +266,7 @@ impl SessionManage {
         let args = args.trim();
         Some(match name {
             "compact" => Self::Compact,
+            "redo" => Self::Redo,
             "fork" => Self::Fork,
             "rename" if !args.is_empty() => Self::Rename(args.to_owned()),
             "cd" if !args.is_empty() => Self::Move(args.to_owned()),
@@ -273,6 +287,7 @@ impl SessionManage {
             Self::Background => "background",
             Self::Delete => "delete",
             Self::Compact => "compact",
+            Self::Redo | Self::RedoAt(_) => "redo",
             Self::Fork => "fork",
             Self::Rename(_) => "rename",
             Self::Move(_) => "move",
@@ -287,6 +302,7 @@ impl SessionManage {
                 "Compact this Session now? Earlier messages are replaced by a summary.".into()
             }
             Self::Fork => "Fork this Session?".into(),
+            Self::Redo | Self::RedoAt(_) => "Cancel the staged revert? Restoring the original files may overwrite changes made since staging.".into(),
             Self::Rename(title) => format!("Rename this Session to {title}?"),
             Self::Move(directory) => format!("Move this Session to {directory}?"),
             _ => format!("{}?", self.name()),
@@ -333,6 +349,7 @@ pub struct SessionRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
     pub session: Option<SessionRow>,
+    pub revert: Read<AtRevision<Option<String>>>,
     pub transcript: Read<AtRevision<Vec<Message>>>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
     pub files: Read<AtRevision<Vec<DisplayRow>>>,
@@ -394,6 +411,26 @@ pub struct Message {
     pub author: String,
     pub text: String,
     pub from_user: bool,
+    pub parts: Vec<MessagePart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessagePart {
+    Text(String),
+    Reasoning(String),
+    Tool {
+        id: String,
+        name: String,
+        status: String,
+        input: String,
+        content: Vec<String>,
+    },
+    Attachment {
+        name: String,
+        mime: String,
+        digest: String,
+        bytes: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -612,6 +649,14 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    ExportAttachment {
+        revision: u64,
+        session_id: String,
+        message_id: String,
+        digest: String,
+        path: String,
+    },
+    CancelAttachment,
     Connect(Selection),
     RetryConnection,
     Disconnect,

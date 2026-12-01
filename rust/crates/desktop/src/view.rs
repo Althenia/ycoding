@@ -42,13 +42,26 @@ pub struct ConnectionEditor {
 }
 
 impl ConnectionEditor {
+    pub fn select_mode(&mut self, index: Option<usize>) -> bool {
+        let mode = match index {
+            Some(0) => Mode::Shared,
+            Some(1) => Mode::Own,
+            _ => return false,
+        };
+        self.mode = mode;
+        self.changed = true;
+        true
+    }
+
     pub fn sync(&mut self, settings: &Settings) {
         if !self.changed {
             self.mode = settings.mode;
             self.endpoint = settings
                 .shared_endpoint
                 .as_deref()
-                .filter(|s| origin(s))
+                .filter(|s| {
+                    crate::preferences::SharedOrigin::parse(s).is_ok_and(|value| value.is_some())
+                })
                 .unwrap_or_default()
                 .into();
         }
@@ -64,29 +77,16 @@ impl ConnectionEditor {
                 let text = self.endpoint.trim();
                 let endpoint = if text.is_empty() {
                     None
-                } else if self.endpoint.len() <= 2048 && origin(text) {
-                    Some(text.to_owned())
                 } else {
-                    return Err(
-                        "Enter an HTTP(S) origin without credentials, a path, query or fragment.",
-                    );
+                    crate::preferences::SharedOrigin::parse(&self.endpoint)
+                        .map_err(|_| "Enter an HTTP(S) origin without credentials, a path, query or fragment.")?
+                        .map(|origin| origin.url().to_string())
                 };
                 Selection::Shared { endpoint }
             }
         };
         Ok(Intent::Connect(selection))
     }
-}
-
-fn origin(text: &str) -> bool {
-    let Some((scheme, host)) = text.split_once("://") else {
-        return false;
-    };
-    let host = host.strip_suffix('/').unwrap_or(host);
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && !host.is_empty()
-        && !host.contains(['@', '%', '\\', '/', '?', '#'])
-        && !host.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 pub fn connection_status(connection: &Connection) -> String {
@@ -328,13 +328,25 @@ impl DraftEditor {
 
 pub fn manage_session(
     state: &State,
-    change: SessionManage,
+    mut change: SessionManage,
 ) -> Result<Intent, Option<&'static str>> {
     let Some(session) = &state.chat.session else {
         return Err(Some(crate::ui::NEEDS_SESSION));
     };
     if change == SessionManage::Background && !session.running {
         return Err(Some(crate::ui::NOT_RUNNING));
+    }
+    if change == SessionManage::Redo {
+        if !session.status_known || session.running {
+            return Err(Some(
+                "Stop the Session and refresh its status before restoring a revert.",
+            ));
+        }
+        match visible(&state.chat.revert, state.connection.revision()) {
+            Some(Some(id)) => change = SessionManage::RedoAt(id.clone()),
+            Some(None) => return Err(Some("No revert is staged.")),
+            None => return Err(Some("Refresh the Session before restoring a revert.")),
+        }
     }
     let action = &state.session_action;
     let Some(revision) = state.connection.revision() else {
@@ -693,6 +705,47 @@ pub fn display(value: &DisplayValue) -> String {
     let mut result = String::new();
     write(value, 0, &mut result);
     result
+}
+
+pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
+    use crate::ui::MessagePart;
+    let mut rows = Vec::new();
+    for part in &message.parts {
+        let text = match part {
+            MessagePart::Text(text) => text.clone(),
+            MessagePart::Reasoning(text) if thinking => format!("Thinking:\n{text}"),
+            MessagePart::Reasoning(_) => continue,
+            MessagePart::Tool {
+                id: _,
+                name,
+                status,
+                input,
+                content,
+            } => {
+                let mut text = format!("{name} ({status})");
+                if !input.is_empty() && input != "{}" {
+                    text.push('\n');
+                    text.push_str(input);
+                }
+                for item in content {
+                    text.push('\n');
+                    text.push_str(item);
+                }
+                text
+            }
+            MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
+        };
+        rows.push(text);
+    }
+    let text = if message.parts.is_empty() {
+        message.text.clone()
+    } else {
+        rows.join("\n\n")
+    };
+    safe_text(&text.chars().take(16_384).collect::<String>())
+        .chars()
+        .take(16_384)
+        .collect()
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -1171,4 +1224,61 @@ pub fn connection_banner(
         own_backend,
         actions: [BannerAction::Retry, BannerAction::OpenSettings],
     })
+}
+
+pub fn connection_announcement(
+    connection: &Connection,
+    preferences_error: Option<&str>,
+    notice: &str,
+) -> (String, bool) {
+    let status = connection_status(connection);
+    if matches!(connection.phase, ConnectionPhase::Failed(_)) {
+        return (
+            if notice.is_empty() {
+                status
+            } else {
+                format!("{status} {notice}")
+            },
+            true,
+        );
+    }
+    if let Some(error) = preferences_error {
+        let error = safe_text(error);
+        return (
+            if notice.is_empty() {
+                error
+            } else {
+                format!("{error} {notice}")
+            },
+            true,
+        );
+    }
+    (
+        if notice.is_empty() {
+            status
+        } else {
+            notice.to_owned()
+        },
+        false,
+    )
+}
+
+pub fn focus_connection_mode(previous: Option<Page>, current: Page) -> bool {
+    previous != Some(Page::Settings) && current == Page::Settings
+}
+
+pub fn shared_endpoint_visible(page: Page, mode: Mode) -> bool {
+    page == Page::Settings && mode == Mode::Shared
+}
+pub fn pairing<'a>(
+    state: &'a State,
+    revision: u64,
+    source: &ModelSource,
+) -> Option<&'a crate::ui::Pairing> {
+    if state.connection.revision() != Some(revision) {
+        return None;
+    }
+    visible(&state.system, Some(revision))
+        .filter(|system| &system.source == source)
+        .and_then(|system| system.pairing.as_ref())
 }

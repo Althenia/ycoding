@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 pub mod appkit;
 pub mod application;
+pub mod attention;
 pub mod backend;
 pub mod client;
 pub mod commands;

@@ -212,6 +212,56 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     Ok(Some(bytes))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attention {
+    pub enabled: bool,
+    pub notifications: bool,
+    pub sound: bool,
+    pub volume: f64,
+}
+
+impl Default for Attention {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            notifications: true,
+            sound: true,
+            volume: 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("The attention preference could not be saved. It applies only to this window.")]
+pub struct AttentionSaveError;
+
+impl Attention {
+    pub fn load(path: &Path) -> Result<Self, &'static str> {
+        let bytes = read_bounded(path)
+            .map_err(|()| "Saved attention preferences could not be read. Attention is off.")?;
+        let Some(bytes) = bytes else {
+            return Ok(Self::default());
+        };
+        let saved: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| "Saved attention preferences could not be read. Attention is off.")?;
+        if !saved.volume.is_finite() || !(0.0..=1.0).contains(&saved.volume) {
+            return Err("Saved attention preferences could not be read. Attention is off.");
+        }
+        Ok(saved)
+    }
+
+    pub fn save(self, path: &Path) -> Result<(), AttentionSaveError> {
+        Self::load(path).map_err(|_| AttentionSaveError)?;
+        if !self.volume.is_finite() || !(0.0..=1.0).contains(&self.volume) {
+            return Err(AttentionSaveError);
+        }
+        let mut bytes = serde_json::to_vec(&self).map_err(|_| AttentionSaveError)?;
+        bytes.push(b'\n');
+        write_atomic(path, &bytes, "attention-preferences").map_err(|()| AttentionSaveError)
+    }
+}
+
 pub const LIST_MIN_WIDTH: u16 = 232;
 pub const LIST_MAX_WIDTH: u16 = 360;
 pub const LIST_WIDTH_STEP: u16 = 8;
@@ -317,6 +367,54 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_preferences_default_persist_and_preserve_unreadable_data() {
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-attention-test-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(directory);
+        let path = fixture.0.join("attention.json");
+        let defaults = Attention::load(&path).unwrap();
+        assert_eq!(
+            defaults,
+            Attention {
+                enabled: false,
+                notifications: true,
+                sound: true,
+                volume: 0.5
+            }
+        );
+        let changed = Attention {
+            enabled: true,
+            volume: 0.25,
+            ..defaults
+        };
+        changed.save(&path).unwrap();
+        assert_eq!(Attention::load(&path).unwrap(), changed);
+        fs::write(&path, b"broken").unwrap();
+        assert_eq!(
+            Attention::load(&path),
+            Err("Saved attention preferences could not be read. Attention is off.")
+        );
+        assert_eq!(changed.save(&path), Err(AttentionSaveError));
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        assert_eq!(
+            Attention::load(&fixture.0),
+            Err("Saved attention preferences could not be read. Attention is off.")
+        );
+        assert_eq!(changed.save(&fixture.0), Err(AttentionSaveError));
+    }
 
     #[test]
     fn lifecycle_shared_origin_bounds_utf8_and_rejects_credential_or_path() {

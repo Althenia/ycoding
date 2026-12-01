@@ -489,6 +489,7 @@ where
         current(&mut self.commands, attempt)?;
         let lifetime = attempt.lifetime.clone();
         let mut acquire_timeout = HEALTH;
+        let mut recovery = None;
         let endpoint = match selection {
             Selection::Own => {
                 if let Some(endpoint) = &attempt.private {
@@ -540,7 +541,10 @@ where
                 )
                 .await?
                 .map_err(|_| LifecycleError::Timeout)??;
-                if !discovered.present {
+                let version = runtime.version().to_owned();
+                if discovered.present {
+                    recovery = Some(runtime);
+                } else {
                     current(&mut self.commands, attempt)?;
                     during(
                         &mut self.commands,
@@ -560,31 +564,56 @@ where
                 }
                 Arc::new(Endpoint::Managed {
                     registration: discovered.path,
-                    version: runtime.version().to_owned(),
+                    version,
                 })
             }
         };
-        current(&mut self.commands, attempt)?;
-        let factory = self.factory.clone();
-        let acquire_lifetime = lifetime.clone();
-        let acquisition = attempt.acquiring.insert(tokio::spawn(async move {
-            factory.acquire(&endpoint, acquire_lifetime).await
-        }));
-        let acquired = during(
-            &mut self.commands,
-            &mut attempt.process,
-            tokio::time::timeout(acquire_timeout, acquisition),
-        )
-        .await?
-        .map_err(|_| LifecycleError::Timeout)?;
-        attempt.acquiring = None;
-        let Acquisition { health, client } = match acquired {
-            Ok(Ok(acquired)) => acquired,
-            Ok(Err(ClientError::Close)) | Err(_) => {
-                attempt.native_uncertain = true;
-                return Err(LifecycleError::NativeRetirement.into());
+        let Acquisition { health, client } = loop {
+            current(&mut self.commands, attempt)?;
+            let factory = self.factory.clone();
+            let acquire_lifetime = lifetime.clone();
+            let target = endpoint.clone();
+            let acquisition = attempt.acquiring.insert(tokio::spawn(async move {
+                factory.acquire(&target, acquire_lifetime).await
+            }));
+            let acquired = during(
+                &mut self.commands,
+                &mut attempt.process,
+                tokio::time::timeout(acquire_timeout, acquisition),
+            )
+            .await?
+            .map_err(|_| LifecycleError::Timeout)?;
+            attempt.acquiring = None;
+            match acquired {
+                Ok(Ok(acquired)) => break acquired,
+                Ok(Err(ClientError::Close)) | Err(_) => {
+                    attempt.native_uncertain = true;
+                    return Err(LifecycleError::NativeRetirement.into());
+                }
+                Ok(Err(error)) => {
+                    let (
+                        ClientError::Unavailable | ClientError::Incompatible,
+                        Some(runtime),
+                        Endpoint::Managed { registration, .. },
+                    ) = (error, recovery.take(), endpoint.as_ref())
+                    else {
+                        return Err(error.into());
+                    };
+                    current(&mut self.commands, attempt)?;
+                    during(
+                        &mut self.commands,
+                        &mut attempt.process,
+                        tokio::time::timeout(
+                            STARTUP,
+                            self.factory
+                                .ensure_managed(&runtime, registration, lifetime.clone()),
+                        ),
+                    )
+                    .await?
+                    .map_err(|_| LifecycleError::Timeout)??;
+                    acquire_timeout = STARTUP;
+                }
             }
-            Ok(Err(error)) => return Err(error.into()),
         };
         attempt.client = Some(client.clone());
         current(&mut self.commands, attempt)?;

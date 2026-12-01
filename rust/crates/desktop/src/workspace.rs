@@ -1,4 +1,5 @@
-use crate::client::{Cancellation, Client};
+use crate::client::{AttachmentAsset, Cancellation, Client};
+use crate::ui::MessagePart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -72,6 +73,7 @@ pub struct SessionItem {
     pub model: Option<ModelIdentity>,
     pub tokens: Tokens,
     pub cost: f64,
+    pub revert: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
@@ -111,6 +113,7 @@ pub struct Message {
     pub author: String,
     pub text: String,
     pub from_user: bool,
+    pub parts: Vec<MessagePart>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -291,6 +294,32 @@ pub(crate) struct SessionRecord {
 }
 
 impl Workspace {
+    pub async fn attachment_at_revision(
+        &self,
+        revision: Revision,
+        session: &str,
+        digest: &str,
+    ) -> Result<AttachmentAsset, WorkspaceError> {
+        validate_session(session)?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(WorkspaceError::Read(
+                "The attachment identifier is invalid.",
+            ));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let result = lease
+            .client
+            .read_attachment(session, digest, lease.cancel.clone())
+            .await;
+        if self.revision() != Some(revision) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        result.map_err(|_| WorkspaceError::Read("The attachment could not be read. Try again."))
+    }
     pub fn new(default_directory: Option<String>) -> Result<Self, WorkspaceError> {
         if let Some(directory) = &default_directory {
             validate_directory(directory)?;
@@ -681,19 +710,90 @@ impl Workspace {
         for message in array(field(field(&value, "data")?, "data")?)? {
             let id = text(message, "id")?.to_owned();
             let role = text(message, "type")?;
-            let (author, text, from_user) = match role {
-                "user" => ("You".to_owned(), text(message, "text")?.to_owned(), true),
+            let (author, text, from_user, parts) = match role {
+                "user" => {
+                    let body = text(message, "text")?.to_owned();
+                    let mut parts = vec![MessagePart::Text(body.clone())];
+                    if let Some(files) = message.get("files") {
+                        for file in array(files)? {
+                            parts.push(MessagePart::Attachment {
+                                name: file
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Attachment")
+                                    .into(),
+                                mime: text(file, "mime")?.into(),
+                                digest: text(field(file, "content")?, "digest")?.into(),
+                                bytes: optional_integer(field(file, "content")?, "bytes")?
+                                    .ok_or(INVALID_DATA)?,
+                            });
+                        }
+                    }
+                    ("You".to_owned(), body, true, parts)
+                }
                 "assistant" => {
                     let mut parts = Vec::new();
+                    let mut text_parts = Vec::new();
                     for item in array(field(message, "content")?)? {
-                        if text(item, "type")? == "text" {
-                            parts.push(text(item, "text")?);
+                        match text(item, "type")? {
+                            "text" => {
+                                let value = text(item, "text")?.to_owned();
+                                text_parts.push(value.clone());
+                                parts.push(MessagePart::Text(value));
+                            }
+                            "reasoning" => {
+                                parts.push(MessagePart::Reasoning(text(item, "text")?.into()))
+                            }
+                            "tool" => {
+                                let state = field(item, "state")?;
+                                let mut content = Vec::new();
+                                if let Some(items) = state.get("content") {
+                                    for value in array(items)? {
+                                        match value.get("type").and_then(Value::as_str) {
+                                            Some("text") => {
+                                                content.push(text(value, "text")?.into())
+                                            }
+                                            Some("file") => content.push(format!(
+                                                "Attachment: {} ({})",
+                                                value
+                                                    .get("name")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("Attachment"),
+                                                text(value, "mime")?
+                                            )),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if let Some(message) = state
+                                    .get("error")
+                                    .and_then(|error| error.get("message"))
+                                    .and_then(Value::as_str)
+                                {
+                                    content.push(message.into());
+                                }
+                                parts.push(MessagePart::Tool {
+                                    id: text(item, "id")?.into(),
+                                    name: text(item, "name")?.into(),
+                                    status: text(state, "status")?.into(),
+                                    input: crate::view::safe_text(
+                                        &sanitize(field(state, "input")?).to_string(),
+                                    ),
+                                    content,
+                                });
+                            }
+                            _ => {}
                         }
                     }
                     if parts.is_empty() {
                         continue;
                     }
-                    (text(message, "agent")?.to_owned(), parts.join("\n"), false)
+                    (
+                        text(message, "agent")?.to_owned(),
+                        text_parts.join("\n"),
+                        false,
+                        parts,
+                    )
                 }
                 _ => continue,
             };
@@ -702,6 +802,7 @@ impl Workspace {
                 author,
                 text,
                 from_user,
+                parts,
             });
         }
         Ok(lease.at(SessionData {
@@ -862,7 +963,41 @@ impl Workspace {
                 }
             }
         }
-        let mut payload = json!({"id":draft.message_id,"text":draft.text});
+        let command = if draft.text.starts_with('/') {
+            let catalog = self
+                .composer_catalog(draft.revision, Source::Session(draft.session_id.clone()))
+                .await?;
+            if catalog.value.command_error.is_some() {
+                return Err(WorkspaceError::NotSent(
+                    "The command catalog could not be read. Refresh before sending.",
+                ));
+            }
+            let names: Vec<&str> = catalog
+                .value
+                .commands
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            match crate::slash::composer_slash(&draft.text, &names) {
+                crate::slash::SlashAction::Backend { name, args } => Some((name, args)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (operation, mut payload) = match command {
+            Some((name, args)) => {
+                let mut payload = json!({"id":draft.message_id,"command":name});
+                if !args.is_empty() {
+                    payload["arguments"] = json!(args);
+                }
+                ("session.command", payload)
+            }
+            None => (
+                "session.prompt",
+                json!({"id":draft.message_id,"text":draft.text}),
+            ),
+        };
         if !files.is_empty() {
             payload["files"] = Value::Array(files);
         }
@@ -872,7 +1007,7 @@ impl Workspace {
         let result = self
             .mutate(
                 &lease,
-                "session.prompt",
+                operation,
                 session_scope(&draft.session_id),
                 json!({"params":{"sessionID":draft.session_id},"payload":payload}),
             )
@@ -981,6 +1116,30 @@ impl Workspace {
     pub async fn repositories(&self) -> Result<AtRevision<Vec<Repository>>, WorkspaceError> {
         let lease = self.lease(None, false)?;
         Ok(lease.at(self.inventory(&lease, json!({"limit":50})).await?.0))
+    }
+
+    pub(crate) async fn all_repositories(
+        &self,
+    ) -> Result<AtRevision<Vec<Repository>>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursor = None;
+        loop {
+            let mut query = json!({"limit":50});
+            if let Some(cursor) = cursor.take() {
+                query["cursor"] = json!(cursor);
+            }
+            let (page, next) = self.inventory(&lease, query).await?;
+            items.extend(page);
+            match next {
+                None => break,
+                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                Some(_) => return Err(INVALID_DATA),
+            }
+        }
+        self.lease(Some(lease.revision), false)?;
+        Ok(lease.at(items))
     }
 
     async fn admit_directory(&self, lease: &Lease, directory: &str) -> Result<(), WorkspaceError> {
@@ -1597,6 +1756,16 @@ pub(crate) fn session_record(value: &Value) -> Result<SessionRecord, WorkspaceEr
             model,
             tokens,
             cost: number(value, "cost")?,
+            revert: value
+                .get("revert")
+                .map(|revert| {
+                    let id = text(revert, "messageID")?;
+                    if id.is_empty() || id.len() > 256 {
+                        return Err(INVALID_DATA);
+                    }
+                    Ok(id.to_owned())
+                })
+                .transpose()?,
         },
     })
 }
@@ -1805,7 +1974,7 @@ fn from_domain(value: Domain) -> Value {
     match value {
         Domain::Null | Domain::Bytes(_) => Value::Null,
         Domain::Number(number)
-            if number >= 0.0 && number <= 9_007_199_254_740_991.0 && number.fract() == 0.0 =>
+            if (0.0..=9_007_199_254_740_991.0).contains(&number) && number.fract() == 0.0 =>
         {
             json!(number as u64)
         }

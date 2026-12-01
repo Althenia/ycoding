@@ -393,7 +393,7 @@ const SETTINGS: &[(&str, &str, &[&str], &str)] = &[
     ("Editor context", "Input", &["prompt", "editor"], "true"),
     ("Large pastes", "Input", &["prompt", "paste"], "compact"),
     ("Leader timeout", "Input", &["leader", "timeout"], "2000"),
-    ("Attention", "Alerts", &["attention", "enabled"], "false"),
+    ("Attention", "Alerts", &["attention", "enabled"], "true"),
     (
         "Notifications",
         "Alerts",
@@ -426,7 +426,7 @@ const CANONICAL: &[&str] = &[
 fn choices(title: &str) -> Option<Vec<Value>> {
     let text = |values: &[&str]| Some(values.iter().map(|value| json!(value)).collect());
     match title {
-        "Theme" => text(&["ycoding"]),
+        "Theme" => Some(crate::theme::names().map(|name| json!(name)).collect()),
         "Color mode" => text(&["system", "dark", "light"]),
         "Sidebar" => text(&["hide", "auto"]),
         "Thinking" => text(&["hide", "show"]),
@@ -1594,6 +1594,19 @@ mod tests {
     };
 
     const SIZE: (usize, usize) = (110, 50);
+
+    #[test]
+    fn settings_theme_cycles_available_names() {
+        let mut app = app();
+        let mut values = json!({"theme":{"name":"ycoding"}});
+        super::change(&mut app, &mut values, 0, 1);
+        assert_ne!(values["theme"]["name"], "ycoding");
+        assert!(crate::theme::known(
+            values["theme"]["name"].as_str().unwrap()
+        ));
+        super::change(&mut app, &mut values, 0, -1);
+        assert_eq!(values["theme"]["name"], "ycoding");
+    }
 
     fn app() -> App {
         let mut app = App::new(

@@ -1513,9 +1513,12 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Incumbent::Unclaimed,
         Err(_) => return Incumbent::Foreign,
     };
-    let (Some(password), Some(url)) = (
-        json_string(&registration, "password"),
+    let (Some(password), Some(url), Some(pid), Some(version), Some(epoch)) = (
+        json_string(&registration, "password").filter(|value| !value.is_empty()),
         json_string(&registration, "url"),
+        json_u64(&registration, "pid").filter(|pid| (1..=u64::from(u32::MAX)).contains(pid)),
+        json_string(&registration, "version").filter(|value| !value.is_empty()),
+        json_string(&registration, "id").filter(|value| !value.is_empty()),
     ) else {
         return Incumbent::Foreign;
     };
@@ -1536,7 +1539,7 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
         Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
         _ => return Incumbent::Foreign,
     };
-    let Some(port) = url.port_or_known_default() else {
+    let Some(port) = url.port_or_known_default().filter(|port| *port != 0) else {
         return Incumbent::Foreign;
     };
     let address = std::net::SocketAddr::new(ip, port);
@@ -1553,16 +1556,20 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
         return Incumbent::Foreign;
     }
     let health = match probe_health(address, &password).await {
-        HealthProbe::Unclaimed => return Incumbent::Unclaimed,
+        HealthProbe::Unclaimed => {
+            return if read_json_file(&file).as_ref() == Some(&registration) {
+                Incumbent::Unclaimed
+            } else {
+                Incumbent::Foreign
+            };
+        }
         HealthProbe::Foreign => return Incumbent::Foreign,
         HealthProbe::Native(health) => health,
     };
-    if json_u64(&registration, "pid") == Some(health.pid)
-        && health.pid != 0
-        && json_string(&registration, "version").as_deref() == Some(health.version.as_str())
+    if pid == health.pid
+        && version == health.version
         && health.version == config.version
-        && json_string(&registration, "id").as_deref() == Some(health.source_epoch.as_str())
-        && !health.source_epoch.is_empty()
+        && epoch == health.source_epoch
         && (config.password_generated || password == config.password)
         && config
             .port

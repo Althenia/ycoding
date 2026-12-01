@@ -594,6 +594,7 @@ pub enum SessionTool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    Documentation,
     Intent(Box<crate::ui::Intent>),
     Palette,
     Find(String),
@@ -604,12 +605,19 @@ pub enum Effect {
     Appearance,
     Theme(&'static str),
     Stash,
+    ComposeCommand(&'static str),
     SessionTool(SessionTool),
     Processes,
     Panel(crate::management::Tab),
     Note(String),
     ManageSession(crate::ui::SessionManage),
-    Quit,
+    ConfirmQuit,
+}
+
+impl Effect {
+    pub fn clears_composer(&self) -> bool {
+        !matches!(self, Self::Note(_) | Self::ConfirmQuit)
+    }
 }
 
 pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
@@ -625,6 +633,11 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
             }))
         }),
         Run::Theme(theme) => Some(Effect::Theme(theme)),
+        Run::Command { name, .. }
+            if matches!(*name, "rename" | "cd" | "daybreak") && scope.session.is_some() =>
+        {
+            Some(Effect::ComposeCommand(name))
+        }
         Run::Command { name, .. } => crate::commands::run(name, "", scope),
         Run::SessionChange { kind, .. } => {
             crate::ui::SessionManage::parse(kind).map(Effect::ManageSession)

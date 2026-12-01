@@ -305,76 +305,38 @@ mod unix {
     impl Managed {
         async fn connect(&mut self) -> io::Result<Client> {
             let initial = std::mem::take(&mut self.initial);
-            match registration(&self.registration).await? {
-                Some(current) if current.version == VERSION => {
-                    return self.authenticate(&current).await;
-                }
-                Some(current) if initial => {
-                    let owner = self.authenticate(&current).await?;
-                    if registration(&self.registration).await?.as_ref() != Some(&current) {
+            let stale = match registration(&self.registration).await? {
+                Some(current) => match self.authenticate(&current).await {
+                    Ok(client) if current.version == VERSION => return Ok(client),
+                    Ok(owner) if initial => {
+                        if let Some(client) = self.replace(&current, owner).await? {
+                            return Ok(client);
+                        }
+                        None
+                    }
+                    Ok(owner) => {
                         let _ = owner.shutdown().await;
                         return Err(io::Error::other(
-                            "managed registration changed before replacement",
+                            "managed runtime version differs from this terminal",
                         ));
                     }
-                    let stop = wire::read(
-                        &owner,
-                        "health.stop",
-                        Scope::Machine,
-                        json!({"payload": {"instanceID": current.epoch}}),
-                    )
-                    .await;
-                    let _ = owner.shutdown().await;
-                    let stop = stop.map_err(|_| {
-                        io::Error::other(
-                            "managed shutdown was not confirmed; no replacement was started",
-                        )
-                    })?;
-                    if stop["data"]["accepted"].as_bool() != Some(true) {
-                        return Err(io::Error::other(
-                            "the runtime did not accept managed replacement",
-                        ));
-                    }
-                    let ready = timeout(SHUTDOWN_TIMEOUT, async {
-                        loop {
-                            match registration(&self.registration).await? {
-                                None => return Ok(None),
-                                Some(next) if next == current => {
-                                    sleep(Duration::from_millis(100)).await
-                                }
-                                Some(next) if next.version == VERSION => {
-                                    return self.authenticate(&next).await.map(Some);
-                                }
-                                Some(_) => {
-                                    return Err(io::Error::other(
-                                        "a different managed runtime now owns the registration",
-                                    ));
-                                }
-                            }
-                        }
-                    })
-                    .await
-                    .map_err(|_| {
-                        io::Error::other("managed shutdown did not release its registration")
-                    })??;
-                    if let Some(client) = ready {
-                        return Ok(client);
-                    }
-                }
-                Some(_) => {
-                    return Err(io::Error::other(
-                        "managed runtime version differs from this terminal",
-                    ));
-                }
-                None if !initial => {
-                    return Err(io::Error::other("managed runtime is not registered"));
-                }
-                None => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Some(current),
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
+            if registration(&self.registration).await? != stale {
+                return Err(io::Error::other(
+                    "managed registration changed before startup",
+                ));
             }
             let mut child = self.bundle.serve("--service").spawn()?;
             timeout(START_TIMEOUT, async {
                 loop {
-                    if let Some(current) = registration(&self.registration).await? {
+                    let status = child.try_wait()?;
+                    if let Some(current) = registration(&self.registration).await?
+                        && Some(&current) != stale.as_ref()
+                    {
                         if current.version != VERSION {
                             return Err(io::Error::other(
                                 "managed runtime version differs from this terminal",
@@ -382,7 +344,7 @@ mod unix {
                         }
                         return self.authenticate(&current).await;
                     }
-                    if child.try_wait()?.is_some_and(|status| !status.success()) {
+                    if status.is_some() {
                         return Err(io::Error::other(
                             "the managed runtime could not start; check its service diagnostics",
                         ));
@@ -392,6 +354,49 @@ mod unix {
             })
             .await
             .map_err(|_| io::Error::other("the managed runtime did not report readiness"))?
+        }
+
+        async fn replace(&self, current: &Identity, owner: Client) -> io::Result<Option<Client>> {
+            if registration(&self.registration).await?.as_ref() != Some(current) {
+                let _ = owner.shutdown().await;
+                return Err(io::Error::other(
+                    "managed registration changed before replacement",
+                ));
+            }
+            let stop = wire::read(
+                &owner,
+                "health.stop",
+                Scope::Machine,
+                json!({"payload": {"instanceID": current.epoch}}),
+            )
+            .await;
+            let _ = owner.shutdown().await;
+            let stop = stop.map_err(|_| {
+                io::Error::other("managed shutdown was not confirmed; no replacement was started")
+            })?;
+            if stop["data"]["accepted"].as_bool() != Some(true) {
+                return Err(io::Error::other(
+                    "the runtime did not accept managed replacement",
+                ));
+            }
+            timeout(SHUTDOWN_TIMEOUT, async {
+                loop {
+                    match registration(&self.registration).await? {
+                        None => return Ok(None),
+                        Some(next) if &next == current => sleep(Duration::from_millis(100)).await,
+                        Some(next) if next.version == VERSION => {
+                            return self.authenticate(&next).await.map(Some);
+                        }
+                        Some(_) => {
+                            return Err(io::Error::other(
+                                "a different managed runtime now owns the registration",
+                            ));
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("managed shutdown did not release its registration"))?
         }
 
         async fn authenticate(&self, expected: &Identity) -> io::Result<Client> {
@@ -412,6 +417,12 @@ mod unix {
                         Ok(client) => return Ok(client),
                         Err(error) if still_starting(&error) => {
                             sleep(Duration::from_millis(100)).await
+                        }
+                        Err(Error::Transport("health connection refused")) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                Error::Transport("health request").to_string(),
+                            ));
                         }
                         Err(error) => return Err(client_error(error)),
                     }
@@ -533,11 +544,12 @@ mod unix {
         matches!(error, Error::EndpointStatus(503))
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(PartialEq, Eq)]
     struct Identity {
         version: String,
         pid: u64,
         epoch: String,
+        snapshot: Value,
     }
 
     impl Identity {
@@ -547,13 +559,14 @@ mod unix {
                 && self.epoch == client.source_epoch()
         }
 
-        fn parse(value: &Value) -> Option<Self> {
+        fn parse(value: Value) -> Option<Self> {
             Some(Self {
-                version: wire::field(value, "version")?.to_owned(),
+                version: wire::field(&value, "version")?.to_owned(),
                 pid: value["pid"]
                     .as_u64()
                     .filter(|pid| (1..=u32::MAX.into()).contains(pid))?,
-                epoch: wire::field(value, "id")?.to_owned(),
+                epoch: wire::field(&value, "id")?.to_owned(),
+                snapshot: value,
             })
         }
     }
@@ -592,7 +605,7 @@ mod unix {
         }
         serde_json::from_slice(&data)
             .ok()
-            .and_then(|value| Identity::parse(&value))
+            .and_then(Identity::parse)
             .map(Some)
             .ok_or_else(|| io::Error::other("managed runtime registration is invalid"))
     }
@@ -648,9 +661,95 @@ mod unix {
 
     #[cfg(test)]
     mod tests {
-        use super::{private_url, registration_path, still_starting};
-        use std::path::PathBuf;
+        use super::{
+            Bundle, Managed, VERSION, private_url, random_hex, registration_path, still_starting,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
         use ycoding_client::Error;
+
+        #[tokio::test]
+        async fn managed_launcher_starts_on_cold_absence_stale_refusal_and_reconnect() {
+            let root =
+                std::env::temp_dir().join(format!("ycoding-tui-launch-{}", random_hex().unwrap()));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    fs::remove_dir_all(&self.0).unwrap();
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let registration = root.join("service.json");
+            let runtime = root.join("ycoding-runtime");
+            let marker = root.join("started");
+            fs::write(&runtime, "#!/bin/sh\n[ \"$1:$2\" = 'serve:--service' ] || exit 2\n: > \"${0%/*}/started\"\nexit 1\n").unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let origin = format!("http://{}", socket.local_addr().unwrap());
+            drop(socket);
+            for (initial, version) in [
+                (true, None),
+                (true, Some(VERSION)),
+                (false, None),
+                (false, Some("0.1.0")),
+            ] {
+                if let Some(version) = version {
+                    fs::write(&registration, serde_json::json!({"id":"stale-fixture", "version":version, "pid":101, "url":origin, "password":"synthetic"}).to_string()).unwrap();
+                }
+                let mut managed = Managed {
+                    registration: registration.clone(),
+                    bundle: Bundle {
+                        runtime: runtime.clone(),
+                        frontend: root.join("ycoding-tui"),
+                    },
+                    initial,
+                };
+                assert!(managed.connect().await.is_err());
+                assert!(
+                    marker.is_file(),
+                    "service did not start: initial={initial}, stale={version:?}"
+                );
+                fs::remove_file(&marker).unwrap();
+                if version.is_some() {
+                    fs::remove_file(&registration).unwrap();
+                }
+            }
+
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for status in [401, 500] {
+                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                fs::write(&registration, serde_json::json!({"id":"responding-fixture", "version":VERSION, "pid":101, "url":origin, "password":"synthetic"}).to_string()).unwrap();
+                let peer = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut query = Vec::new();
+                    while !query.ends_with(b"\r\n\r\n") {
+                        query.push(socket.read_u8().await.unwrap());
+                        assert!(query.len() < 4096);
+                    }
+                    assert!(query.starts_with(b"GET /api/health HTTP/1.1"));
+                    socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                };
+                let mut managed = Managed {
+                    registration: registration.clone(),
+                    bundle: Bundle {
+                        runtime: runtime.clone(),
+                        frontend: root.join("ycoding-tui"),
+                    },
+                    initial: true,
+                };
+                let (connection, ()) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        tokio::join!(managed.connect(), peer)
+                    })
+                    .await
+                    .unwrap();
+                assert!(connection.is_err());
+                assert!(!marker.exists(), "HTTP {status} did not authorize startup");
+            }
+        }
 
         #[test]
         fn private_readiness_accepts_only_numeric_loopback_origins() {

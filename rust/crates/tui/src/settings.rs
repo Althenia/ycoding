@@ -80,6 +80,38 @@ impl Settings {
         &self.value["keybinds"]
     }
 
+    pub(crate) fn mouse(&self) -> bool {
+        self.value["mouse"] != false
+    }
+
+    pub(crate) fn copy_on_select(&self) -> bool {
+        self.value["terminal"]["copy_on_select"] != false
+    }
+
+    pub(crate) fn scroll_speed(&self) -> f64 {
+        self.value["scroll"]["speed"]
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.001)
+            .unwrap_or(3.0)
+    }
+
+    pub(crate) fn scroll_acceleration(&self) -> bool {
+        self.value["scroll"]["acceleration"] == true
+    }
+
+    pub(crate) fn coordination_notifications(&self) -> Value {
+        self.value["attention"]["coordination"]
+            .as_object()
+            .map(|_| self.value["attention"]["coordination"].clone())
+            .unwrap_or_else(|| serde_json::json!({"scope":"all"}))
+    }
+    pub(crate) fn attention(&self) -> &Value {
+        &self.value["attention"]
+    }
+    pub(crate) fn editor_context(&self) -> bool {
+        self.value["prompt"]["editor"] != false
+    }
+
     pub(crate) fn thinking_hidden(&self) -> bool {
         self.value["session"]["thinking"] == "hide"
     }

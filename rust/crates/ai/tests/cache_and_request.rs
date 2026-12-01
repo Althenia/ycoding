@@ -374,6 +374,27 @@ fn chronological_system_updates_and_local_tool_fence() {
 }
 
 #[test]
+fn anthropic_none_keeps_tool_definitions_and_cache_breakpoints() {
+    let route = Route::anthropic();
+    let mut request = Request::new(route.model("claude-opus-5"));
+    request.tools = vec![tool("lookup")];
+    request.messages = vec![Message::user("Hello")];
+    let ordinary: serde_json::Value =
+        serde_json::from_str(&route.prepare(&request).unwrap().encoded_body).unwrap();
+    request.tool_choice = Some(ToolChoice::None);
+    let disabled: serde_json::Value =
+        serde_json::from_str(&route.prepare(&request).unwrap().encoded_body).unwrap();
+    assert_eq!(ordinary["tools"], disabled["tools"]);
+    assert_eq!(ordinary["system"], disabled["system"]);
+    assert_eq!(disabled["tool_choice"], serde_json::json!({"type":"none"}));
+    request.tools.clear();
+    let empty: serde_json::Value =
+        serde_json::from_str(&route.prepare(&request).unwrap().encoded_body).unwrap();
+    assert!(empty.get("tools").is_none());
+    assert!(empty.get("tool_choice").is_none());
+}
+
+#[test]
 fn tool_choice_schema_projection_and_overlays() {
     let mut route = Route::anthropic();
     route.auth = Auth::header("x-api-key", Credential::value("test-secret"));
@@ -397,13 +418,9 @@ fn tool_choice_schema_projection_and_overlays() {
     assert!(route.prepare(&request).is_err());
     request.http.body = None;
     request.tool_choice = Some(ToolChoice::None);
-    assert!(
-        !route
-            .prepare(&request)
-            .unwrap()
-            .encoded_body
-            .contains("\"tools\"")
-    );
+    let disabled = route.prepare(&request).unwrap().encoded_body;
+    assert!(disabled.contains("\"tools\""));
+    assert!(disabled.contains("\"tool_choice\":{\"type\":\"none\"}"));
     request.tool_choice = Some(ToolChoice::Tool("".into()));
     assert!(route.prepare(&request).is_err());
     let debug = format!("{prepared:?} {:?}", route.auth);

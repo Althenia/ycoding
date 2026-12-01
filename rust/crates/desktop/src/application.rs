@@ -108,14 +108,26 @@ impl Application for DesktopApplication {
         lock(&self.snapshot).clone()
     }
 
+    fn drain_attention(&self) -> (ui::Connection, Vec<Value>) {
+        let mut snapshot = lock(&self.snapshot);
+        if snapshot.attention_events.is_empty() {
+            return (snapshot.connection.clone(), Vec::new());
+        }
+        let state = Arc::make_mut(&mut snapshot);
+        (
+            state.connection.clone(),
+            std::mem::take(&mut state.attention_events),
+        )
+    }
+
     fn shutdown(&self) {
         lock(&self.commands).take();
-        if let Some(worker) = lock(&self.worker).take() {
-            if worker.join().is_err() {
-                update(&self.snapshot, |state| {
-                    state.notice = Some("The Desktop controller stopped unexpectedly.".into())
-                });
-            }
+        if let Some(worker) = lock(&self.worker).take()
+            && worker.join().is_err()
+        {
+            update(&self.snapshot, |state| {
+                state.notice = Some("The Desktop controller stopped unexpectedly.".into())
+            });
         }
     }
 }
@@ -147,6 +159,8 @@ struct View {
     composer_request: u64,
     file_request: u64,
     system_request: u64,
+    attachment_request: u64,
+    attachment_job: Option<AbortHandle>,
     managing: bool,
 }
 
@@ -175,6 +189,13 @@ impl Reads {
 }
 
 enum Job {
+    Attachment {
+        token: u64,
+        revision: u64,
+        session_id: String,
+        path: PathBuf,
+        outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
+    },
     Refresh(u64),
     Mutation {
         revision: u64,
@@ -305,6 +326,27 @@ async fn run(
             intent = commands.recv() => {
                 let Some(intent) = intent else { break; };
                 match intent {
+                    Intent::ExportAttachment { revision, session_id, message_id, digest, path } => {
+                        let valid = workspace.revision() == Some(revision)
+                            && view.selected.as_deref() == Some(session_id.as_str())
+                            && std::path::Path::new(&path).is_absolute()
+                            && matches!(&lock(&snapshot).chat.transcript, ui::Read::Ready(messages) if messages.revision == revision && messages.value.iter().any(|message| message.id == message_id && message.from_user && message.parts.iter().any(|part| matches!(part, ui::MessagePart::Attachment { digest: value, .. } if value == &digest))));
+                        if !valid { continue; }
+                        if let Some(job) = view.attachment_job.take() { job.abort(); }
+                        view.attachment_request = view.attachment_request.wrapping_add(1);
+                        let token = view.attachment_request;
+                        update(&snapshot, |state| { state.notice = Some("Saving attachment…".into()); state.attachment = Some(ui::AttachmentExport { message_id, digest: digest.clone(), pending: true, notice: "Saving attachment…".into() }); });
+                        let workspace = workspace.clone();
+                        view.attachment_job = Some(jobs.spawn(async move {
+                            let outcome = workspace.attachment_at_revision(revision, &session_id, &digest).await;
+                            Job::Attachment { token, revision, session_id, path: PathBuf::from(path), outcome }
+                        }));
+                    }
+                    Intent::CancelAttachment => {
+                        if let Some(job) = view.attachment_job.take() { job.abort(); }
+                        view.attachment_request = view.attachment_request.wrapping_add(1);
+                        update(&snapshot, |state| { state.attachment = None; state.notice = Some("Attachment save cancelled.".into()); });
+                    }
                     Intent::Connect(selection) => {
                         let native = match native_selection(selection) {
                             Ok(selection) => selection,
@@ -364,7 +406,7 @@ async fn run(
                         jobs.spawn(async move { Job::Sibling { revision, session_id, forward, outcome: workspace.subagent_ids(&parent).await } });
                     }
                     Intent::ReadSystem { revision, source } => {
-                        if workspace.revision() != Some(revision) { continue; }
+                        if workspace.revision() != Some(revision) || lock(&snapshot).system_busy { continue; }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
                         update(&snapshot, |state| state.system = ui::Read::Loading);
@@ -405,6 +447,8 @@ async fn run(
                         jobs.spawn(async move { Job::Project { revision, outcome: workspace.change_project(revision, native).await.map(drop) } });
                     }
                     Intent::NewChat => {
+                        if let Some(job) = view.attachment_job.take() { job.abort(); }
+                        view.attachment_request = view.attachment_request.wrapping_add(1);
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         view.selected = None;
@@ -476,6 +520,8 @@ async fn run(
                                 ui::SessionManage::Background => SessionChange::Background,
                                 ui::SessionManage::Delete => SessionChange::Delete,
                                 ui::SessionManage::Compact => SessionChange::Compact,
+                                ui::SessionManage::RedoAt(id) => SessionChange::Redo(id),
+                                ui::SessionManage::Redo => SessionChange::Redo(String::new()),
                                 ui::SessionManage::Fork => SessionChange::Fork(None),
                                 ui::SessionManage::Rename(title) => SessionChange::Rename(title),
                                 ui::SessionManage::Move(directory) => SessionChange::Move(directory),
@@ -549,23 +595,30 @@ async fn run(
                         view.model_request = view.model_request.wrapping_add(1);
                         cursor = None;
                         pending_reads = Reads::default();
+                        update(&snapshot, |state| state.attention_events.clear());
                         mark_connection(&snapshot,state);
                     }
                     Notice::Ready { ready, .. } if workspace.revision() == Some(ready.revision) => {
-                        view.selected = None;
-                        update(&snapshot, |state| {
-                            state.connection.mode = Some(ui_mode(ready.mode));
-                            state.connection.phase = ui::ConnectionPhase::Ready { revision: ready.revision, version: ready.version, pid: ready.pid };
-                            state.chat = ui::Chat::default();
-                        });
+                        connection_ready(&mut view, &snapshot, ready.revision, ready.version, ready.pid, ui_mode(ready.mode));
                         pending_reads = Reads::ALL;
                     }
-                    Notice::Event { revision, event } if workspace.revision() == Some(revision) => pending_reads.union(invalidation(event,view.selected.as_deref())),
+                    Notice::Event { revision, event } if workspace.revision() == Some(revision) => {
+                        if let connection::Event::Native(raw) = &event
+                            && let Ok(value) = serde_json::from_str::<Value>(raw)
+                            && crate::attention::is_attention(&value)
+                        {
+                            update(&snapshot, |state| {
+                                state.attention_events.push(value);
+                            });
+                        }
+                        pending_reads.union(invalidation(event,view.selected.as_deref()));
+                    },
                     _ => {}
                 }
             }
             completion = jobs.join_next(), if !jobs.is_empty() => {
                 match completion {
+                    Some(Ok(Job::Attachment { token, revision, session_id, path, outcome })) => finish_attachment(&workspace, &snapshot, &mut view, (token, revision, &session_id, &path), outcome),
                     Some(Ok(Job::Refresh(id))) if id == read_id => { view.refresh = None; view.active_reads = Reads::default(); }
                     Some(Ok(Job::Models { token,revision,source,outcome })) if token == view.model_request && workspace.revision() == Some(revision) => {
                         update(&snapshot, |state| state.models = to_read(outcome,|models| ui_models(source,models)));
@@ -605,7 +658,11 @@ async fn run(
                             if !current { return; }
                             match outcome {
                                 Ok(value) => state.system = ui::Read::Ready(ui::AtRevision { revision, value }),
-                                Err(error) if managed => state.notice = Some(error.to_string()),
+                                Err(error @ WorkspaceError::NotSent(_)) if managed => state.notice = Some(error.to_string()),
+                                Err(error) if managed => {
+                                    state.notice = Some(error.to_string());
+                                    state.system = ui::Read::Failed("Refresh system status before trying again.".into());
+                                },
                                 Err(error) => state.system = ui::Read::Failed(error.to_string()),
                             }
                         });
@@ -707,11 +764,36 @@ async fn run(
     }
     workspace.disconnect();
     jobs.shutdown().await;
-    if let Ok(lifecycle) = Arc::try_unwrap(lifecycle) {
-        if let Err(error) = lifecycle.shutdown().await {
-            update(&snapshot, |state| state.notice = Some(error.to_string()));
-        }
+    if let Ok(lifecycle) = Arc::try_unwrap(lifecycle)
+        && let Err(error) = lifecycle.shutdown().await
+    {
+        update(&snapshot, |state| state.notice = Some(error.to_string()));
     }
+}
+
+fn connection_ready(
+    view: &mut View,
+    snapshot: &Snapshot,
+    revision: u64,
+    version: String,
+    pid: u32,
+    mode: ui::Mode,
+) {
+    if let Some(job) = view.attachment_job.take() {
+        job.abort();
+    }
+    view.attachment_request = view.attachment_request.wrapping_add(1);
+    view.model_request = view.model_request.wrapping_add(1);
+    update(snapshot, |state| {
+        state.connection.mode = Some(mode);
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision,
+            version,
+            pid,
+        };
+        state.chat = ui::Chat::default();
+        state.attachment = None;
+    });
 }
 
 async fn begin_connection(jobs: &mut JoinSet<Job>, (selection, lifecycle): NativeCommand) {
@@ -735,16 +817,66 @@ async fn begin_connection(jobs: &mut JoinSet<Job>, (selection, lifecycle): Nativ
 }
 
 fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, session_id: String) {
+    if let Some(job) = view.attachment_job.take() {
+        job.abort();
+    }
+    view.attachment_request = view.attachment_request.wrapping_add(1);
     view.cancel_refresh(pending);
     view.model_request = view.model_request.wrapping_add(1);
     view.selected = Some(session_id);
     update(snapshot, |state| {
         clear_chat(state);
+        state.attachment = None;
         clear_session_action(state);
         state.page = ui::Page::Chat;
         state.models = ui::Read::Unavailable;
     });
     pending.chat = true;
+}
+
+fn save_attachment(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)
+}
+
+fn finish_attachment(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    target: (u64, u64, &str, &std::path::Path),
+    outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
+) {
+    let (token, revision, session_id, path) = target;
+    if token != view.attachment_request
+        || workspace.revision() != Some(revision)
+        || view.selected.as_deref() != Some(session_id)
+    {
+        return;
+    }
+    view.attachment_job = None;
+    let notice = match outcome {
+        Ok(asset) => match save_attachment(path, &asset.bytes) {
+            Ok(()) => "Attachment saved.".to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                "That file already exists. Choose a new name and retry.".to_owned()
+            }
+            Err(_) => "Could not save the attachment. Choose a new name and retry.".to_owned(),
+        },
+        Err(error) => error.to_string(),
+    };
+    update(snapshot, |state| {
+        state.notice = Some(notice.clone());
+        if let Some(attachment) = &mut state.attachment {
+            attachment.pending = false;
+            attachment.notice = notice;
+        }
+    });
 }
 
 fn system_view(
@@ -862,6 +994,7 @@ fn native_source(source: ui::ModelSource) -> Source {
 }
 
 fn clear_chat(state: &mut ui::State) {
+    state.attachment = None;
     let directories = std::mem::take(&mut state.chat.directories);
     state.chat = ui::Chat {
         directories,
@@ -924,6 +1057,7 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.connection.phase = phase;
         state.sessions = ui::Read::Unavailable;
         state.chat = ui::Chat::default();
+        state.attachment = None;
         state.workspace = ui::Read::Unavailable;
         state.models = ui::Read::Unavailable;
         state.composer = ui::Read::Unavailable;
@@ -1050,6 +1184,7 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
             state.chat.transcript = ui::Read::Loading;
             state.chat.requests = ui::Read::Loading;
             state.chat.files = ui::Read::Loading;
+            state.chat.revert = ui::Read::Loading;
         });
         let (session, transcript, pending, files, running) = tokio::join!(
             workspace.session(id),
@@ -1063,7 +1198,12 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
         );
         publish(&workspace, &snapshot, request.revision, |state| {
             if let Ok(session) = session {
+                state.chat.revert = ui::Read::Ready(ui::AtRevision {
+                    revision: request.revision,
+                    value: session.value.revert.clone(),
+                });
                 let mut row = session_row(session.value);
+                row.status_known = running.is_ok();
                 row.running = running.unwrap_or(false);
                 row.waiting = pending.as_ref().is_ok_and(|pending| {
                     !pending.value.data.permissions.is_empty()
@@ -1074,6 +1214,7 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
                 });
                 state.chat.session = Some(row);
             } else if let Err(error) = session {
+                state.chat.revert = ui::Read::Failed(error.to_string());
                 state.notice = Some(error.to_string());
             }
             state.chat.transcript = to_read(transcript, |messages| {
@@ -1085,6 +1226,7 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
                         author: message.author,
                         text: message.text,
                         from_user: message.from_user,
+                        parts: message.parts,
                     })
                     .collect()
             });
@@ -1359,7 +1501,7 @@ fn ui_team(activity: workspace::SessionData<workspace::Activity>) -> ui::Team {
 async fn plain_rows(
     workspace: &Workspace,
     page: ui::Page,
-    selected: Option<&str>,
+    _selected: Option<&str>,
 ) -> Result<workspace::AtRevision<Vec<ui::DisplayRow>>, WorkspaceError> {
     match page {
         ui::Page::Usage => {
@@ -1385,15 +1527,10 @@ async fn plain_rows(
             })
         }
         ui::Page::Workspaces => {
-            let result = workspace
-                .models(selected.map_or(Source::Directory(None), |id| Source::Session(id.into())))
-                .await?;
-            let mut rows = vec![row(
-                "Location".into(),
-                json!({"directory":result.value.directory,"running":result.value.running,"current":result.value.current,"default":result.value.default.as_ref().map(|model| &model.identity)}),
-                None,
-            )];
-            rows.extend(result.value.items.into_iter().map(|model| row(model.name,json!({"model":model.identity,"status":model.status,"enabled":model.enabled,"context":model.context_limit,"output":model.output_limit,"variants":model.variants,"profiles":model.profiles.into_iter().map(|profile| profile.name).collect::<Vec<_>>()}),None)));
+            let result = workspace.all_repositories().await?;
+            let rows = result.value.into_iter().map(|entry| {
+                row(entry.name.unwrap_or_else(|| entry.directory.clone()), json!({"projectID":entry.project_id,"directory":entry.directory,"worktree":entry.worktree,"available":entry.available,"sessions":entry.sessions}), None)
+            }).collect();
             Ok(workspace::AtRevision {
                 revision: result.revision,
                 value: rows,
@@ -1414,6 +1551,7 @@ pub enum SessionChange {
     Daybreak(Option<Daybreak>),
     Background,
     Compact,
+    Redo(String),
     CancelSubagent(String),
     KillShell(String),
     ResolveSkillConflict { winner: String, loser: String },
@@ -1676,6 +1814,29 @@ impl Workspace {
                 json!({"params":params,"payload":{"daybreak": daybreak.map(|daybreak| match daybreak { Daybreak::Blue => "daybreak_blue", Daybreak::Red => "daybreak_red" })}}),
             ),
             SessionChange::Background => ("session.background", session_params(id)),
+            SessionChange::Redo(expected) => {
+                let response = self
+                    .read(&lease, "session.get", session_scope(id), session_params(id))
+                    .await
+                    .map_err(not_sent)?;
+                let session = session_record(field(&response, "data").map_err(not_sent)?)
+                    .map_err(not_sent)?;
+                if session.item.id != id {
+                    return Err(WorkspaceError::NotSent(
+                        "The backend returned a different Session.",
+                    ));
+                }
+                let revert = session
+                    .item
+                    .revert
+                    .ok_or(WorkspaceError::NotSent("No revert is staged."))?;
+                if revert.is_empty() || revert != expected {
+                    return Err(WorkspaceError::NotSent(
+                        "The staged revert changed. Refresh the Session before retrying.",
+                    ));
+                }
+                ("session.revert.clear", session_params(id))
+            }
             SessionChange::Compact => {
                 let compaction = new_id("cmp_")?;
                 let result = self
@@ -2661,4 +2822,523 @@ fn tab_list(value: &Value, id: &str) -> Result<Value, WorkspaceError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Value::Array(tabs))
+}
+
+#[cfg(test)]
+mod workspace_page_tests {
+    use super::*;
+
+    #[test]
+    fn attention_events_drain_once_in_order_at_the_connection_scope() {
+        let snapshot = Snapshot::default();
+        update(&snapshot, |state| {
+            state.connection.generation = 7;
+            state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 9,
+                version: "test".into(),
+                pid: 1,
+            };
+            state.attention_events = (0..300)
+                .map(|id| serde_json::json!({"type":"question.asked","id":id.to_string()}))
+                .collect();
+        });
+        let app = DesktopApplication {
+            commands: Mutex::new(None),
+            snapshot,
+            worker: Mutex::new(None),
+        };
+        let (connection, events) = app.drain_attention();
+        assert_eq!((connection.generation, connection.revision()), (7, Some(9)));
+        assert_eq!(events.len(), 300);
+        assert_eq!(events[0]["id"], "0");
+        assert_eq!(events[299]["id"], "299");
+        assert!(app.drain_attention().1.is_empty());
+    }
+
+    #[test]
+    fn attachment_export_creates_private_file_without_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("ycoding-desktop-export-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("asset");
+        save_attachment(&target, &[0, 255, 128]).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), [0, 255, 128]);
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(save_attachment(&target, b"replacement").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), [0, 255, 128]);
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn attachment_export_discards_cancelled_or_stale_results() {
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-desktop-stale-export-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("asset");
+        let snapshot = Snapshot::default();
+        let workspace = Workspace::default();
+        workspace
+            .connect(
+                1,
+                workspace_support::Script::new(|_| panic!("unexpected request")),
+            )
+            .unwrap();
+        let mut view = View {
+            selected: Some("ses_new".into()),
+            attachment_request: 1,
+            ..View::default()
+        };
+        let asset = || crate::client::AttachmentAsset {
+            mime: "application/octet-stream".into(),
+            bytes: vec![1],
+        };
+        finish_attachment(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (1, 1, "ses_old", &target),
+            Ok(asset()),
+        );
+        assert!(!target.exists());
+        view.selected = Some("ses_old".into());
+        view.attachment_request = 2;
+        finish_attachment(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (1, 1, "ses_old", &target),
+            Ok(asset()),
+        );
+        assert!(!target.exists());
+        view.attachment_request = 1;
+        finish_attachment(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (1, 1, "ses_old", &target),
+            Ok(asset()),
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), [1]);
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attachment_controller_reads_current_session_and_cancels_on_reconnect() {
+        use crate::client::{
+            AttachmentAsset, Cancellation, Client, ClientError, ClientEvent, ClientFuture,
+        };
+        struct AssetClient {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Client for AssetClient {
+            fn read_attachment<'a>(
+                &'a self,
+                session: &'a str,
+                digest: &'a str,
+                cancel: Cancellation,
+            ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+                Box::pin(async move {
+                    assert_eq!(session, "ses_example");
+                    assert_eq!(digest, "a".repeat(64));
+                    self.started.notify_one();
+                    tokio::select! {
+                        _ = cancel.cancelled() => Err(ClientError::Cancelled),
+                        _ = self.release.notified() => Ok(AttachmentAsset { mime: "application/octet-stream".into(), bytes: vec![0, 255] }),
+                    }
+                })
+            }
+            fn request(
+                &self,
+                _: ycoding_protocol::v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<ycoding_protocol::v5::Result, ClientError>> {
+                panic!("unexpected request")
+            }
+            fn next_event(
+                &self,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                panic!("unexpected event read")
+            }
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let client = Arc::new(AssetClient {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let worker = workspace.clone();
+        let read = tokio::spawn(async move {
+            worker
+                .attachment_at_revision(1, "ses_example", &"a".repeat(64))
+                .await
+        });
+        started.notified().await;
+        release.notify_one();
+        assert_eq!(read.await.unwrap().unwrap().bytes, vec![0, 255]);
+        let worker = workspace.clone();
+        let read = tokio::spawn(async move {
+            worker
+                .attachment_at_revision(1, "ses_example", &"a".repeat(64))
+                .await
+        });
+        started.notified().await;
+        workspace.connect(2, client).unwrap();
+        assert!(read.await.unwrap().is_err());
+    }
+
+    mod workspace_support {
+        use crate as ycoding_desktop;
+        include!("../tests/workspace_support/mod.rs");
+    }
+
+    #[test]
+    fn ready_revision_keeps_selected_session_for_refresh() {
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        let snapshot = Snapshot::default();
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        assert_eq!(view.selected.as_deref(), Some("ses_example"));
+        assert_eq!(lock(&snapshot).connection.revision(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn ready_revision_reloads_selected_session() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                if workspace_support::operation(&request).diagnostic_name == "session.get" {
+                    Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"id":"ses_example","projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Reopened","location":{"directory":"/synthetic"}}}),
+                    ))
+                } else {
+                    Err(crate::client::ClientError::Unavailable)
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    chat: true,
+                    ..Reads::default()
+                },
+                selected: view.selected.clone(),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        )
+        .await;
+        assert_eq!(
+            lock(&snapshot)
+                .chat
+                .session
+                .as_ref()
+                .map(|session| session.title.as_str()),
+            Some("Reopened")
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_revision_does_not_display_unavailable_session() {
+        let client = workspace_support::Script::new(|_| {
+            Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    chat: true,
+                    ..Reads::default()
+                },
+                selected: view.selected.clone(),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        )
+        .await;
+        assert!(lock(&snapshot).chat.session.is_none());
+        assert!(lock(&snapshot).notice.is_some());
+    }
+
+    #[tokio::test]
+    async fn transcript_keeps_reasoning_and_tool_only_messages() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.messages"
+                );
+                Ok(workspace_support::success(
+                    request,
+                    json!({"data":{"data":[{"id":"msg_reasoning","type":"assistant","agent":"build","model":{"id":"model","providerID":"provider"},"content":[{"type":"reasoning","text":"Thought"},{"type":"tool","id":"call_1","name":"read","state":{"status":"completed","input":{},"content":[{"type":"text","text":"result"}],"structured":{}},"time":{"created":1}}],"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1}}]}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let messages = workspace.transcript("ses_example").await.unwrap();
+        assert_eq!(messages.value.data.len(), 1);
+        let message = &messages.value.data[0];
+        let rendered = ui::Message {
+            id: message.id.clone(),
+            author: message.author.clone(),
+            text: message.text.clone(),
+            from_user: message.from_user,
+            parts: message.parts.clone(),
+        };
+        let hidden = crate::view::transcript_body(&rendered, false);
+        assert!(!hidden.contains("Thought"));
+        assert!(hidden.contains("read (completed)"));
+        assert!(hidden.contains("result"));
+        assert!(crate::view::transcript_body(&rendered, true).contains("Thought"));
+    }
+
+    #[tokio::test]
+    async fn transcript_shows_user_attachment_metadata() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                Ok(workspace_support::success(
+                    request,
+                    json!({"data":{"data":[{"id":"msg_user","type":"user","text":"See file","files":[{"mime":"text/plain","name":"note.txt","content":{"type":"managed","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":2,"path":"attachments/sha256/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],"time":{"created":1}}]}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let messages = workspace.transcript("ses_example").await.unwrap();
+        let message = &messages.value.data[0];
+        assert!(
+            matches!(&message.parts[1], ui::MessagePart::Attachment { digest, bytes: 2, .. } if digest == &"a".repeat(64))
+        );
+        let rendered = ui::Message {
+            id: message.id.clone(),
+            author: message.author.clone(),
+            text: message.text.clone(),
+            from_user: message.from_user,
+            parts: message.parts.clone(),
+        };
+        let body = crate::view::transcript_body(&rendered, false);
+        assert!(body.contains("See file"));
+        assert!(body.contains("note.txt (text/plain)"));
+        assert!(!body.contains("attachments/sha256"));
+    }
+
+    #[test]
+    fn transcript_rendering_bounds_and_redacts_content() {
+        let message = ui::Message {
+            id: "msg_example".into(),
+            author: "Agent".into(),
+            text: String::new(),
+            from_user: false,
+            parts: vec![ui::MessagePart::Text(format!(
+                "password=synthetic {}",
+                "x".repeat(20_000)
+            ))],
+        };
+        let body = crate::view::transcript_body(&message, true);
+        assert!(!body.contains("synthetic"));
+        assert!(body.chars().count() <= 16_384);
+    }
+
+    #[tokio::test]
+    async fn workspaces_page_shows_registered_repositories() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "project.inventory"
+                );
+                Ok(workspace_support::success(
+                    request,
+                    json!({"data":{"data":[{"projectID":"prj_example","projectWorktree":"/synthetic","directory":"/synthetic","projectName":"Example","sessions":2,"timeActive":0,"available":true}],"cursor":{}}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let page = workspace_rows(&workspace, ui::Page::Workspaces, None)
+            .await
+            .unwrap();
+        assert_eq!(page.value.rows.len(), 1);
+        assert_eq!(page.value.rows[0].title, "Example");
+        let ui::DisplayValue::Fields(fields) = &page.value.rows[0].details else {
+            panic!("expected workspace details");
+        };
+        assert_eq!(
+            fields["directory"],
+            ui::DisplayValue::Text("/synthetic".into())
+        );
+        assert_eq!(fields["available"], ui::DisplayValue::Flag(true));
+        assert_eq!(client.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn isolated_browser_rejects_unsafe_urls_without_sending() {
+        let client = workspace_support::Script::new(|_| {
+            Box::pin(async { panic!("invalid URL must not reach the server") })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        for url in [
+            "",
+            "javascript:alert(1)",
+            "https://user:password@example.test/",
+        ] {
+            let result = workspace
+                .manage_system(
+                    1,
+                    Source::Session("ses_example".into()),
+                    SystemChange::IsolatedBrowserStart { url: url.into() },
+                )
+                .await;
+            assert!(matches!(result, Err(WorkspaceError::NotSent(_))));
+        }
+        assert!(client.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_start_returns_pairing_separately_from_status() {
+        const SECRET: &str = "synthetic-pairing-secret-123456789";
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                if workspace_support::operation(&request).diagnostic_name == "browser.start" {
+                    Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"secret":SECRET,"expiresAt":42}}),
+                    ))
+                } else {
+                    Err(crate::client::ClientError::Unavailable)
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let result = workspace
+            .manage_system(
+                1,
+                Source::Session("ses_example".into()),
+                SystemChange::BrowserStart,
+            )
+            .await
+            .unwrap();
+        let pairing = result.value.pairing.unwrap();
+        assert_eq!(pairing.secret, SECRET);
+        assert_eq!(pairing.expires_at, 42);
+        assert!(!format!("{:?}", result.value.snapshot).contains(SECRET));
+        assert_eq!(client.calls().iter().filter(|call| workspace_support::operation(call).diagnostic_name == "browser.start").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn browser_start_failure_is_not_retried() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "browser.start"
+                );
+                Err(crate::client::ClientError::Unavailable)
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let result = workspace
+            .manage_system(
+                1,
+                Source::Session("ses_example".into()),
+                SystemChange::BrowserStart,
+            )
+            .await;
+        assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));
+        assert_eq!(client.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workspaces_page_reads_all_inventory_pages() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "project.inventory"
+                );
+                let input = workspace_support::request_data(&request);
+                let query = workspace_support::get(&input, "query");
+                let second = matches!(query, ycoding_protocol::domain_json::Domain::Object(fields) if fields.iter().any(|(key, _)| key == &"cursor".encode_utf16().collect::<Vec<_>>()));
+                let (directory, next) = if second {
+                    ("/second", json!({}))
+                } else {
+                    ("/first", json!({"next":"next-page"}))
+                };
+                Ok(workspace_support::success(
+                    request,
+                    json!({"data":{"data":[{"projectID":"prj_example","projectWorktree":directory,"directory":directory,"sessions":0,"timeActive":0,"available":true}],"cursor":next}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let page = workspace_rows(&workspace, ui::Page::Workspaces, None)
+            .await
+            .unwrap();
+        assert_eq!(page.value.rows.len(), 2);
+        assert_eq!(client.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn workspaces_page_rejects_repeated_inventory_cursor() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                Ok(workspace_support::success(
+                    request,
+                    json!({"data":{"data":[],"cursor":{"next":"same"}}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        assert!(
+            workspace_rows(&workspace, ui::Page::Workspaces, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(client.calls().len(), 2);
+    }
 }

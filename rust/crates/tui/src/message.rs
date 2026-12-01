@@ -24,15 +24,15 @@ const SUCCESS: Color = rgb(103, 215, 164);
 const ERROR: Color = rgb(239, 125, 132);
 const WARNING: Color = rgb(240, 190, 98);
 const BORDER: Color = rgb(59, 66, 77);
-const HEADING: Color = rgb(157, 124, 216);
-const STRONG: Color = rgb(245, 167, 66);
-const CODE: Color = rgb(127, 216, 143);
-const LIST: Color = rgb(250, 178, 131);
-const EMPHASIS: Color = rgb(229, 192, 123);
-const LINK: Color = rgb(86, 182, 194);
-const URL: Color = rgb(250, 178, 131);
-const CODE_BLOCK: Color = rgb(238, 238, 238);
-const RULE: Color = rgb(136, 136, 136);
+const HEADING: Color = crate::theme::semantic(9);
+const STRONG: Color = crate::theme::semantic(10);
+const CODE: Color = crate::theme::semantic(14);
+const LIST: Color = crate::theme::semantic(12);
+const EMPHASIS: Color = crate::theme::semantic(11);
+const LINK: Color = crate::theme::semantic(16);
+const URL: Color = crate::theme::semantic(15);
+const CODE_BLOCK: Color = crate::theme::semantic(17);
+const RULE: Color = crate::theme::semantic(18);
 
 type Glyph = (String, Color, bool);
 
@@ -104,7 +104,7 @@ impl Canvas {
             match spans.last_mut() {
                 Some((_, current)) if last == Some(key) => current.push_str(&text),
                 _ => {
-                    spans.push((style(fg, bg, bold), text));
+                    spans.push((crate::theme::semantic_style(style(fg, bg, bold)), text));
                     last = Some(key);
                 }
             }

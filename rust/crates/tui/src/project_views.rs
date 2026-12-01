@@ -15,8 +15,6 @@ use unicode_width::UnicodeWidthStr;
 
 pub(crate) const SECTIONS: [&str; 4] = ["General", "Members", "Delegation", "Notifications"];
 const NOTIFICATIONS: &str = "all Sessions";
-const NOTIFICATIONS_UNAVAILABLE: &str =
-    "Failed to save notifications: notification preferences are not available in the native TUI";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum View {
@@ -252,16 +250,33 @@ impl Projects {
                 rows
             }
             3 => {
-                let mut rows = vec![Row::item("scope", "External scope").value(NOTIFICATIONS)];
+                let scope = self.notifications["scope"].as_str().unwrap_or("all");
+                let mut rows = vec![Row::item("scope", "External scope").value(match scope {
+                    "coordinators" => "coordinators",
+                    "selected" => "selected Sessions",
+                    _ => NOTIFICATIONS,
+                })];
                 for (session, title) in master_choices(self.items.as_deref().unwrap_or_default()) {
+                    let selected = scope == "selected"
+                        && strings(&self.notifications["sessionIDs"]).contains(&session);
                     rows.push(
                         Row::item(format!("master:{session}"), format!("Master: {title}"))
-                            .value("off"),
+                            .value(if selected { "selected" } else { "off" }),
                     );
                 }
                 for kind in NOTIFICATION_KINDS {
                     rows.push(
-                        Row::item(format!("kind:{kind}"), format!("Category: {kind}")).value("on"),
+                        Row::item(format!("kind:{kind}"), format!("Category: {kind}")).value(
+                            if self.notifications.get("categories").is_none()
+                                || strings(&self.notifications["categories"])
+                                    .iter()
+                                    .any(|value| value == kind)
+                            {
+                                "on"
+                            } else {
+                                "off"
+                            },
+                        ),
                     );
                 }
                 rows
@@ -555,8 +570,43 @@ impl Projects {
             (View::Settings, key)
                 if key == "scope" || key.starts_with("master:") || key.starts_with("kind:") =>
             {
-                self.failure = Some(NOTIFICATIONS_UNAVAILABLE.into());
-                Outcome::None
+                let mut value = self.notifications.clone();
+                if !value.is_object() {
+                    value = json!({"scope":"all"});
+                }
+                if key == "scope" {
+                    let scope = value["scope"].as_str().unwrap_or("all");
+                    value["scope"] = json!(match scope {
+                        "all" => "coordinators",
+                        "coordinators" => "selected",
+                        _ => "all",
+                    });
+                } else if let Some(session) = key.strip_prefix("master:") {
+                    let mut ids = strings(&value["sessionIDs"]);
+                    if let Some(index) = ids.iter().position(|id| id == session) {
+                        ids.remove(index);
+                    } else {
+                        ids.push(session.into());
+                    }
+                    value["scope"] = json!("selected");
+                    value["sessionIDs"] = json!(ids);
+                } else if let Some(kind) = key.strip_prefix("kind:") {
+                    let mut kinds = if value.get("categories").is_none() {
+                        NOTIFICATION_KINDS
+                            .iter()
+                            .map(|item| (*item).to_owned())
+                            .collect()
+                    } else {
+                        strings(&value["categories"])
+                    };
+                    if let Some(index) = kinds.iter().position(|item| item == kind) {
+                        kinds.remove(index);
+                    } else {
+                        kinds.push(kind.into());
+                    }
+                    value["categories"] = json!(kinds);
+                }
+                Outcome::Notifications(value)
             }
             _ => Outcome::None,
         }
@@ -608,7 +658,19 @@ impl Projects {
                     );
                 }
             }
-            (View::Settings, "scope") => self.failure = Some(NOTIFICATIONS_UNAVAILABLE.into()),
+            (View::Settings, "scope") => {
+                let mut value = self.notifications.clone();
+                if !value.is_object() {
+                    value = json!({"scope":"all"});
+                }
+                let scopes = ["all", "coordinators", "selected"];
+                let current = scopes
+                    .iter()
+                    .position(|scope| value["scope"] == *scope)
+                    .unwrap_or(0);
+                value["scope"] = json!(scopes[(current as isize + direction + 3) as usize % 3]);
+                return Outcome::Notifications(value);
+            }
             _ => {}
         }
         Outcome::None
@@ -857,7 +919,17 @@ impl Projects {
                     ),
                     TEXT,
                 ),
-                (format!("Notifications {NOTIFICATIONS}"), TEXT),
+                (
+                    format!(
+                        "Notifications {}",
+                        match self.notifications["scope"].as_str() {
+                            Some("coordinators") => "coordinators",
+                            Some("selected") => "selected Sessions",
+                            _ => NOTIFICATIONS,
+                        }
+                    ),
+                    TEXT,
+                ),
                 (
                     " question · permission · review · failure · completion".into(),
                     TEXT,

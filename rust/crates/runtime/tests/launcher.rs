@@ -493,6 +493,44 @@ fn simultaneous_contenders_elect_one_owner_even_on_ephemeral_ports() {
 }
 
 #[test]
+fn managed_admission_reclaims_refused_exact_registration_but_preserves_malformed_registration() {
+    let directory = Directory::new();
+    let file = directory.registration("local");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    drop(socket);
+    let malformed = format!(r#"{{"url":"{url}","password":"synthetic"}}"#);
+    std::fs::write(&file, &malformed).unwrap();
+    let mut refused = Runtime::spawn(
+        directory.isolated("test-v1", "local"),
+        &["serve", "--service", "--port", "0"],
+    );
+    assert!(!refused.wait().success());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), malformed);
+
+    let stale = format!(
+        r#"{{"id":"retired-epoch","version":"test-v0","pid":101,"url":"{url}","password":"synthetic"}}"#
+    );
+    std::fs::write(&file, &stale).unwrap();
+    let (mut runtime, url, password, id) = service(&directory, "local");
+    assert_ne!(id, "retired-epoch");
+    assert_eq!(request(&url, "/api/health", Some(&password), None).0, 200);
+    assert_eq!(
+        request(
+            &url,
+            "/api/service/stop",
+            Some(&password),
+            Some(&format!("{{\"instanceID\":\"{id}\"}}"))
+        )
+        .1,
+        "{\"accepted\":true}"
+    );
+    assert!(runtime.wait().success());
+    assert!(!file.exists());
+}
+
+#[test]
 fn stop_auth_and_exact_instance_identity() {
     let directory = Directory::new();
     let (mut runtime, url, password, id) = service(&directory, "local");

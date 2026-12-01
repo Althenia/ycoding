@@ -465,10 +465,12 @@ pub(crate) enum Outcome {
     Open(String),
     Refresh,
     Write(Write),
+    Notifications(Value),
 }
 
 #[derive(Default)]
 pub(crate) struct Projects {
+    pub notifications: Value,
     pub items: Option<Vec<Project>>,
     pub error: Option<String>,
     pub loaded_at: Option<u64>,
@@ -2125,6 +2127,28 @@ mod tests {
         let mut master = state(Some(Ok(ready())), "");
         assert!(written(&mut master, "m x").is_none());
         assert!(master.confirm.is_none());
+    }
+
+    #[test]
+    fn notification_scope_and_categories_produce_config_updates() {
+        let mut project = state(Some(Ok(ready())), "s tab tab tab");
+        project.notifications = json!({"scope":"all"});
+        let result = project.key(&Key::Enter);
+        assert!(matches!(result,Outcome::Notifications(value) if value["scope"]=="coordinators"));
+        project.notifications = json!({"scope":"selected","sessionIDs":["ses_lead00000001"],"categories":["question","failure"]});
+        let rows = project.rows();
+        assert!(rows.iter().any(|row| {
+            row.key == "scope"
+                && row
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("selected"))
+        }));
+        project.form.focus(&rows, "kind:failure");
+        let result = project.key(&Key::Enter);
+        assert!(
+            matches!(result,Outcome::Notifications(value) if value["categories"]==json!(["question"]) && value["sessionIDs"]==json!(["ses_lead00000001"]))
+        );
     }
 
     #[test]

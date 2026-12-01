@@ -79,7 +79,7 @@ test("inventory: every configurable shortcut belongs to an explicit interaction 
   const families = [
     /^(leader|command_list|help_show|docs_open|app_)/,
     /^(diff_|theme_|sidebar_|scrollbar_|status_|debug_|display_)/,
-    /^(session_|messages_|project_)/,
+    /^(session_|messages_|project_|swarm_board)/,
     /^(editor_|prompt_|input_|history_|stash_)/,
     /^(model_|mcp_|provider_|agent_|variant_)/,
     /^(shell_output_|workspaces\.|dialog\.|permission\.|prompt\.)/,

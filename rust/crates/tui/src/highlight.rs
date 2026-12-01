@@ -393,12 +393,11 @@ pub(crate) fn path(path: &str) -> Option<&'static str> {
         .map(|(_, filetype)| *filetype)
 }
 
-pub(crate) fn lines(filetype: &str, text: &str, theme: &str) -> Option<Lines> {
+pub(crate) fn lines(filetype: &str, text: &str, _theme: &str) -> Option<Lines> {
     let spans = cached(filetype, text)?;
-    let palette = crate::theme::syntax(theme);
     let ink = |style: Style| Ink {
-        fg: tone(style.fg, theme, &palette),
-        bg: style.bg.map(|bg| tone(bg, theme, &palette)),
+        fg: tone(style.fg),
+        bg: style.bg.map(tone),
         bold: style.bold,
         italic: style.italic,
         underline: style.underline,
@@ -441,7 +440,7 @@ fn cached(filetype: &str, text: &str) -> Option<Vec<Span>> {
     spans
 }
 
-fn tone(tone: Tone, theme: &str, palette: &[Color; 17]) -> Color {
+fn tone(tone: Tone) -> Color {
     let rgb = |value: u32| Color::Rgb {
         r: (value >> 16) as u8,
         g: (value >> 8) as u8,
@@ -456,7 +455,7 @@ fn tone(tone: Tone, theme: &str, palette: &[Color; 17]) -> Color {
         Tone::Info => rgb(0x79b8ff),
         Tone::Subdued => rgb(0x98a2b3),
         Tone::Background => rgb(0x15181d),
-        Tone::Syntax(index) => crate::theme::source(theme, palette[index]),
+        Tone::Syntax(index) => crate::theme::semantic(index as u8),
     }
 }
 

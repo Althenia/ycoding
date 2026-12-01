@@ -35,3 +35,10 @@ ycoding-schema = { path = "../schema" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rusqlite.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+symphonia.workspace = true
+
+[dev-dependencies]
+symphonia.workspace = true

@@ -10,6 +10,53 @@ use ycoding_runtime::{LocalAuth, standard};
 const CALLS: usize = 100;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_subscription_disconnect_and_reconnect_leave_server_healthy() {
+    timeout(Duration::from_secs(30), async {
+        let server = start(
+            services(LocalAuth::with_password("synthetic"), true),
+            standard().unwrap(),
+        )
+        .await;
+        let origin = format!("http://{}", server.address());
+        let endpoint = || Endpoint::explicit(&origin, Some("synthetic".into())).unwrap();
+        for _ in 0..2 {
+            let client = Client::connect(endpoint()).await.unwrap();
+            let payload = from_json(parse_json(r#"{"scope":{"global":{}}}"#).unwrap());
+            let mut subscription = client
+                .subscribe("event.subscribe", Scope::Global, payload)
+                .await
+                .unwrap();
+            assert!(subscription.next().await.unwrap().is_some());
+            client.shutdown().await.unwrap();
+            assert!(matches!(subscription.next().await, Ok(None) | Err(_)));
+        }
+        let probe = Client::connect(endpoint()).await.unwrap();
+        assert!(matches!(
+            probe
+                .call(
+                    "arbitrary.http",
+                    Scope::Global,
+                    from_json(parse_json("{}").unwrap())
+                )
+                .await,
+            Err(Error::UnknownOperation(_))
+        ));
+        probe
+            .call(
+                "health.get",
+                Scope::Machine,
+                from_json(parse_json("{}").unwrap()),
+            )
+            .await
+            .unwrap();
+        probe.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_client_connects_over_webtransport_with_pinned_certificate_and_setup_token() {
     timeout(Duration::from_secs(120), async {
         let server = start(

@@ -113,13 +113,14 @@ pub(crate) fn listed(app: &App, command: Command) -> bool {
 
 pub(crate) fn mode(app: &App) -> &'static str {
     match app.settings.theme_mode() {
-        Some("light") if supports("light") => "light",
+        Some("light") => "light",
+        None if app.system_light => "light",
         _ => "dark",
     }
 }
 
 fn supports(mode: &str) -> bool {
-    mode == "dark"
+    matches!(mode, "dark" | "light")
 }
 
 pub(crate) fn startup() -> Op {

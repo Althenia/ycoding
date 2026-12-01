@@ -192,14 +192,172 @@ pub(crate) struct Editor {
     pub text: String,
     cursor: usize,
     pub pasted: bool,
+    pastes: Vec<PasteSpan>,
+}
+
+#[derive(Clone)]
+struct PasteSpan {
+    start: usize,
+    end: usize,
+    label: String,
+    file: Option<crate::clipboard::File>,
+    reference: Option<(String, String)>,
 }
 
 impl Editor {
     pub fn insert(&mut self, text: &str) {
         if self.text.len().saturating_add(text.len()) <= 65_536 {
+            self.adjust(self.cursor, self.cursor, text.len());
             self.text.insert_str(self.cursor, text);
             self.cursor += text.len();
         }
+    }
+
+    pub fn paste(&mut self, text: String, compact: bool) {
+        let normalized = safe_lines(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        let trimmed = normalized.trim();
+        let lines = trimmed.matches('\n').count() + 1;
+        let summary = compact && (lines >= 3 || trimmed.len() > 150);
+        let value = normalized.as_str();
+        let start = self.cursor;
+        self.pasted = true;
+        self.insert(value);
+        if summary && self.cursor == start + value.len() {
+            self.pastes.push(PasteSpan {
+                start,
+                end: self.cursor,
+                label: format!("[Pasted ~{lines} lines]"),
+                file: None,
+                reference: None,
+            });
+            self.pastes.sort_by_key(|span| span.start);
+        }
+    }
+
+    pub(crate) fn attach(&mut self, files: Vec<crate::clipboard::File>) {
+        for file in files {
+            let kind = if file.mime == "application/pdf" {
+                "PDF"
+            } else if file.mime.contains("excel") || file.mime.contains("spreadsheet") {
+                "Excel"
+            } else {
+                "Image"
+            };
+            let count = self
+                .pastes
+                .iter()
+                .filter(|span| {
+                    span.file.as_ref().is_some_and(|file| {
+                        if kind == "Image" {
+                            file.mime.starts_with("image/")
+                        } else if kind == "PDF" {
+                            file.mime == "application/pdf"
+                        } else {
+                            file.mime.contains("excel") || file.mime.contains("spreadsheet")
+                        }
+                    })
+                })
+                .count()
+                + 1;
+            let label = format!("[{kind} {count}]");
+            let start = self.cursor;
+            self.insert(&label);
+            if self.cursor == start + label.len() {
+                self.pastes.push(PasteSpan {
+                    start,
+                    end: self.cursor,
+                    label,
+                    file: Some(file),
+                    reference: None,
+                });
+                self.pastes.sort_by_key(|span| span.start);
+                self.pasted = true;
+                self.insert(" ");
+            }
+        }
+    }
+
+    pub(crate) fn attachments(&self) -> Vec<crate::clipboard::File> {
+        self.pastes
+            .iter()
+            .filter_map(|span| span.file.clone())
+            .collect()
+    }
+
+    pub(crate) fn attachment_mentions(&self) -> Vec<serde_json::Value> {
+        self.pastes
+            .iter()
+            .filter(|span| span.file.is_some())
+            .map(|span| {
+                serde_json::json!({
+                    "start": self.text[..span.start].encode_utf16().count(),
+                    "end": self.text[..span.end].encode_utf16().count(),
+                    "text": span.label,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn reference(&mut self, path: &str, directory: &str, start: u64, end: u64) {
+        let Ok(mut uri) = url::Url::from_file_path(path) else {
+            return;
+        };
+        uri.query_pairs_mut()
+            .append_pair("start", &start.to_string());
+        if end > start {
+            uri.query_pairs_mut().append_pair("end", &end.to_string());
+        }
+        let display = std::path::Path::new(path)
+            .strip_prefix(directory)
+            .ok()
+            .filter(|value| !value.as_os_str().is_empty())
+            .and_then(|value| value.to_str())
+            .unwrap_or(path);
+        let name = format!(
+            "{display}#{start}{}",
+            if end > start {
+                format!("-{end}")
+            } else {
+                String::new()
+            }
+        );
+        let label = format!("@{name}");
+        let pos = self.cursor;
+        self.insert(&label);
+        if self.cursor == pos + label.len() {
+            self.pastes.push(PasteSpan {
+                start: pos,
+                end: self.cursor,
+                label,
+                file: None,
+                reference: Some((uri.to_string(), name)),
+            });
+            self.pastes.sort_by_key(|span| span.start);
+            if !self.text[self.cursor..].starts_with(' ') {
+                self.insert(" ");
+            }
+        }
+    }
+
+    pub(crate) fn references(&self) -> Vec<serde_json::Value> {
+        self.pastes.iter().filter_map(|span|span.reference.as_ref().map(|(uri,name)|serde_json::json!({"uri":uri,"name":name,"mention":{"start":self.text[..span.start].encode_utf16().count(),"end":self.text[..span.end].encode_utf16().count(),"text":span.label}}))).collect()
+    }
+
+    fn adjust(&mut self, start: usize, end: usize, inserted: usize) {
+        self.pastes.retain_mut(|span| {
+            if end <= span.start {
+                span.start = span.start - (end - start) + inserted;
+                span.end = span.end - (end - start) + inserted;
+                true
+            } else {
+                start >= span.end
+            }
+        });
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        self.adjust(start, end, 0);
+        self.text.drain(start..end);
     }
 
     pub fn cursor(&self) -> usize {
@@ -221,12 +379,19 @@ impl Editor {
                 self.insert(ch.encode_utf8(&mut buffer));
             }
             Key::Paste(text) => {
-                self.pasted = true;
-                self.insert(&safe_lines(&text.replace("\r\n", "\n").replace('\r', "\n")));
+                self.paste(text, false);
             }
             Key::Newline => self.insert("\n"),
-            Key::Left => self.cursor = self.previous(),
-            Key::Right => self.cursor = self.next(),
+            Key::Left | Key::Ctrl('b') => self.cursor = self.previous(),
+            Key::Right | Key::Ctrl('f') => self.cursor = self.next(),
+            Key::Ctrl('a') => {
+                self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+            }
+            Key::Ctrl('e') => {
+                self.cursor = self.text[self.cursor..]
+                    .find('\n')
+                    .map_or(self.text.len(), |i| self.cursor + i)
+            }
             Key::Home => self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1),
             Key::End => {
                 self.cursor = self.text[self.cursor..]
@@ -257,17 +422,35 @@ impl Editor {
             }
             Key::Backspace => {
                 let start = self.previous();
-                self.text.drain(start..self.cursor);
+                self.remove(start, self.cursor);
                 self.cursor = start;
             }
             Key::Delete => {
                 let end = self.next();
-                self.text.drain(self.cursor..end);
+                self.remove(self.cursor, end);
             }
             Key::Ctrl('u') => {
                 let start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
-                self.text.drain(start..self.cursor);
+                self.remove(start, self.cursor);
                 self.cursor = start;
+            }
+            Key::Ctrl('k') => {
+                let end = self.text[self.cursor..]
+                    .find('\n')
+                    .map_or(self.text.len(), |i| self.cursor + i);
+                self.remove(self.cursor, end);
+            }
+            Key::Ctrl('w') => {
+                let line = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+                let before = &self.text[line..self.cursor];
+                let end = before.trim_end_matches(char::is_whitespace).len();
+                let start = before[..end]
+                    .char_indices()
+                    .rev()
+                    .find(|(_, ch)| ch.is_whitespace())
+                    .map_or(0, |(i, ch)| i + ch.len_utf8());
+                self.remove(line + start, self.cursor);
+                self.cursor = line + start;
             }
             _ => {}
         }
@@ -277,6 +460,9 @@ impl Editor {
     }
 
     fn previous(&self) -> usize {
+        if let Some(span) = self.pastes.iter().find(|span| span.end == self.cursor) {
+            return span.start;
+        }
         self.text[..self.cursor]
             .grapheme_indices(true)
             .next_back()
@@ -284,6 +470,9 @@ impl Editor {
     }
 
     fn next(&self) -> usize {
+        if let Some(span) = self.pastes.iter().find(|span| span.start == self.cursor) {
+            return span.end;
+        }
         self.cursor
             + self.text[self.cursor..]
                 .graphemes(true)
@@ -293,8 +482,26 @@ impl Editor {
 
     pub fn view(&self, width: usize, height: usize) -> (Vec<String>, (usize, usize)) {
         let width = width.max(1);
-        let mut lines = wrap(&self.text, width);
-        let before = wrap(&self.text[..self.cursor], width);
+        let mut display = String::new();
+        let mut display_cursor = None;
+        let mut start = 0;
+        for span in &self.pastes {
+            if self.cursor >= start && self.cursor < span.start {
+                display_cursor = Some(display.len() + self.cursor - start);
+            }
+            display.push_str(&self.text[start..span.start]);
+            if self.cursor >= span.start && self.cursor < span.end {
+                display_cursor = Some(display.len());
+            }
+            display.push_str(&span.label);
+            start = span.end;
+        }
+        if self.cursor >= start {
+            display_cursor = Some(display.len() + self.cursor - start);
+        }
+        display.push_str(&self.text[start..]);
+        let mut lines = wrap(&display, width);
+        let before = wrap(&display[..display_cursor.unwrap_or(display.len())], width);
         let mut row = before.len().saturating_sub(1);
         let mut column = before.last().map_or(0, |line| cell_width(line));
         if column >= width {
@@ -377,6 +584,10 @@ pub(crate) enum Key {
     PageDown,
     Wheel { up: bool, row: usize },
     Click { col: usize, row: usize },
+    MouseDown { col: usize, row: usize },
+    MouseDrag { col: usize, row: usize },
+    ThemeMode(bool),
+    Focus(bool),
     Tab,
     BackTab,
     Function(u8, bool),
@@ -415,7 +626,14 @@ impl Key {
                 },
             )),
             Key::Chord(name, mods) => Some((name.clone(), *mods)),
-            Key::Paste(_) | Key::Newline | Key::Wheel { .. } | Key::Click { .. } => None,
+            Key::Paste(_)
+            | Key::Newline
+            | Key::Wheel { .. }
+            | Key::Click { .. }
+            | Key::MouseDown { .. }
+            | Key::MouseDrag { .. }
+            | Key::ThemeMode(_)
+            | Key::Focus(_) => None,
         }
     }
 }
@@ -638,6 +856,8 @@ fn mouse(sequence: &[u8]) -> Option<Key> {
         return None;
     }
     match (button, *end) {
+        (0, b'M') => Some(Key::MouseDown { col, row }),
+        (32, b'M') => Some(Key::MouseDrag { col, row }),
         (64 | 65, b'M') => Some(Key::Wheel {
             up: button == 64,
             row,
@@ -738,6 +958,14 @@ fn sequence(raw: &[u8], expired: bool) -> Scan {
             .and_then(|at| chord(&format!("f{}", at + 1), Mods::NONE))
     } else if csi && raw[2] == b'<' {
         mouse(&raw[..end])
+    } else if csi && raw[2..end - 1].is_empty() && last == b'I' {
+        Some(Key::Focus(true))
+    } else if csi && raw[2..end - 1].is_empty() && last == b'O' {
+        Some(Key::Focus(false))
+    } else if csi && last == b'n' && &raw[2..end - 1] == b"?997;1" {
+        Some(Key::ThemeMode(false))
+    } else if csi && last == b'n' && &raw[2..end - 1] == b"?997;2" {
+        Some(Key::ThemeMode(true))
     } else {
         std::str::from_utf8(&raw[2..end - 1])
             .ok()
@@ -960,6 +1188,11 @@ struct Decoder {
     overflow: bool,
 }
 
+#[cfg(test)]
+pub(crate) fn decode_input(bytes: &[u8]) -> Vec<Key> {
+    Decoder::default().feed(bytes, true)
+}
+
 impl Decoder {
     fn feed(&mut self, bytes: &[u8], expired: bool) -> Vec<Key> {
         self.raw.extend_from_slice(bytes);
@@ -1050,9 +1283,10 @@ impl Decoder {
 }
 
 #[cfg(unix)]
-const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[>5u\x1b[>4;1m";
+const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[?996n\x1b[>5u\x1b[>4;1m";
 #[cfg(unix)]
-const MODES_OFF: &[u8] = b"\x1b[>4;0m\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
+const MODES_OFF: &[u8] =
+    b"\x1b[>4;0m\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
 
 #[cfg(unix)]
 pub(crate) struct Terminal {
@@ -1062,6 +1296,7 @@ pub(crate) struct Terminal {
     frame: Option<Frame>,
     monochrome: bool,
     title: Option<String>,
+    mouse: bool,
 }
 
 #[cfg(unix)]
@@ -1091,6 +1326,7 @@ impl Terminal {
             frame: None,
             monochrome: std::env::var_os("NO_COLOR").is_some(),
             title: None,
+            mouse: true,
         };
         execute!(
             owner.stdout,
@@ -1239,8 +1475,35 @@ impl Terminal {
 
     pub fn copy(&mut self, text: &str) -> io::Result<()> {
         use std::io::Write as _;
-        write!(self.stdout, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
-        self.stdout.flush()
+        crate::clipboard::write_with(
+            text,
+            |text| {
+                let sequence = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+                if std::env::var_os("TMUX").is_some() {
+                    write!(self.stdout, "\x1bPtmux;\x1b{sequence}\x1b\\")?;
+                } else if std::env::var_os("STY").is_some() {
+                    write!(self.stdout, "\x1bP{sequence}\x1b\\")?;
+                } else {
+                    self.stdout.write_all(sequence.as_bytes())?;
+                }
+                self.stdout.flush()
+            },
+            crate::clipboard::write_platform,
+        )
+    }
+
+    pub fn mouse(&mut self, enabled: bool) -> io::Result<()> {
+        use std::io::Write as _;
+        if self.mouse != enabled {
+            self.stdout.write_all(if enabled {
+                b"\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+            } else {
+                b"\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+            })?;
+            self.stdout.flush()?;
+            self.mouse = enabled;
+        }
+        Ok(())
     }
 
     pub fn suspend<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
@@ -1265,6 +1528,9 @@ impl Terminal {
             cursor::Hide
         )?;
         self.stdout.write_all(MODES_ON)?;
+        let mouse = self.mouse;
+        self.mouse = true;
+        self.mouse(mouse)?;
         self.stdout.flush()?;
         self.frame = None;
         Ok(result)
@@ -1335,6 +1601,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editor_file_mention_tracks_utf16_offsets_and_uri() {
+        let mut editor = Editor::default();
+        editor.insert("😀 ");
+        editor.reference("/repo/src/a.rs", "/repo", 3, 5);
+        assert_eq!(editor.text, "😀 @src/a.rs#3-5 ");
+        assert_eq!(
+            editor.references(),
+            vec![
+                serde_json::json!({"uri":"file:///repo/src/a.rs?start=3&end=5","name":"src/a.rs#3-5","mention":{"start":3,"end":16,"text":"@src/a.rs#3-5"}})
+            ]
+        );
+    }
+
+    #[test]
+    fn editor_mention_before_space_does_not_duplicate_it() {
+        let mut editor = Editor::default();
+        editor.insert("before after");
+        for _ in 0..6 {
+            editor.edit(Key::Left);
+        }
+        editor.reference("/repo/a.rs", "/repo", 2, 2);
+        assert_eq!(editor.text, "before@a.rs#2 after");
+        assert_eq!(editor.references()[0]["mention"]["text"], "@a.rs#2");
+    }
+
+    #[test]
+    fn composer_line_editing_shortcuts_preserve_surrounding_lines() {
+        let mut editor = Editor::default();
+        editor.insert("first\nhello world\nlast");
+        editor.edit(Key::Up);
+        editor.edit(Key::Ctrl('a'));
+        editor.edit(Key::Ctrl('f'));
+        editor.edit(Key::Ctrl('b'));
+        editor.edit(Key::Char('X'));
+        assert_eq!(editor.text, "first\nXhello world\nlast");
+        editor.edit(Key::Ctrl('e'));
+        editor.edit(Key::Ctrl('w'));
+        assert_eq!(editor.text, "first\nXhello \nlast");
+        editor.edit(Key::Ctrl('a'));
+        editor.edit(Key::Ctrl('k'));
+        assert_eq!(editor.text, "first\n\nlast");
+        editor.insert("a\u{2003}é");
+        editor.edit(Key::Ctrl('w'));
+        assert_eq!(editor.text, "first\na\u{2003}\nlast");
+    }
+
+    #[test]
     fn clipboard_payload_is_padded_base64() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"M"), "TQ==");
@@ -1368,6 +1681,21 @@ mod tests {
         editor.edit(keys.into_iter().next().unwrap());
         assert!(editor.pasted);
         assert_eq!(editor.text, "/interrupt\n\\u{3}");
+    }
+
+    #[test]
+    fn compact_paste_keeps_unicode_and_surrounding_edits() {
+        let mut editor = Editor::default();
+        editor.insert("前");
+        editor.paste("\nα\nβ\nγ\n".into(), true);
+        editor.insert("後");
+        assert_eq!(editor.text, "前\nα\nβ\nγ\n後");
+        let (lines, _) = editor.view(80, 5);
+        assert_eq!(lines, vec!["前[Pasted ~3 lines]後"]);
+        editor.edit(Key::Left);
+        editor.edit(Key::Backspace);
+        assert_eq!(editor.text, "前後");
+        assert_eq!(editor.view(80, 5).0, vec!["前後"]);
     }
 
     #[test]
@@ -1617,7 +1945,9 @@ mod tests {
         assert_eq!(
             decode(b"\x1b[I\x1b[1;3F\x1b[O\x1b[<64;4;8M\x1b[103;7u\x1b[<0;2;3m"),
             [
+                Key::Focus(true),
                 stroke("alt+end"),
+                Key::Focus(false),
                 Key::Wheel { up: true, row: 7 },
                 stroke("ctrl+alt+g"),
                 Key::Click { col: 1, row: 2 },
@@ -1636,11 +1966,17 @@ mod tests {
             ("\x1b[?2004h", "\x1b[?2004l"),
             ("\x1b[?1004h", "\x1b[?1004l"),
             ("\x1b[?1000h", "\x1b[?1000l"),
+            ("\x1b[?1002h", "\x1b[?1002l"),
             ("\x1b[?1006h", "\x1b[?1006l"),
+            ("\x1b[?2031h", "\x1b[?2031l"),
             ("\x1b[>5u", "\x1b[<u"),
             ("\x1b[>4;1m", "\x1b[>4;0m"),
         ];
-        let on = modes.iter().map(|(on, _)| *on).collect::<String>();
+        let on = modes
+            .iter()
+            .map(|(on, _)| *on)
+            .collect::<String>()
+            .replace("\x1b[?2031h", "\x1b[?2031h\x1b[?996n");
         let off = modes.iter().rev().map(|(_, off)| *off).collect::<String>();
         assert_eq!(MODES_ON, on.as_bytes());
         assert_eq!(MODES_OFF, off.as_bytes());

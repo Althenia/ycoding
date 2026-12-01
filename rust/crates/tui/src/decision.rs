@@ -1,10 +1,13 @@
-use crate::wire::{self, field};
+use crate::{
+    terminal::{Editor, Key},
+    wire::{self, field},
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io};
 use ycoding_client::{Client, Location, Scope};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-enum Kind {
+pub(crate) enum Kind {
     Guardrail,
     Permission,
     Form,
@@ -38,7 +41,424 @@ pub(crate) struct Call {
     pub request: Value,
 }
 
+pub(crate) struct Structured {
+    form: bool,
+    fields: Vec<Value>,
+    answers: Vec<Option<Value>>,
+    editors: Vec<Editor>,
+    index: usize,
+    option: usize,
+}
+
+impl Structured {
+    pub(crate) fn external_url(&self) -> Option<String> {
+        let item = self.fields.get(self.index)?;
+        if !self.form || item["type"] != "external" {
+            return None;
+        }
+        let raw = field(item, "url")?;
+        if raw.chars().any(char::is_control) {
+            return None;
+        }
+        let url = url::Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        Some(url.into())
+    }
+    fn visible(&self) -> Vec<usize> {
+        if !self.form {
+            return (0..self.fields.len()).collect();
+        }
+        let mut answers = serde_json::Map::new();
+        let mut visible = Vec::new();
+        for (index, (item, value)) in self.fields.iter().zip(&self.answers).enumerate() {
+            let active = list(&item["when"]).iter().all(|condition| {
+                let Some(previous) = condition
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|key| answers.get(key))
+                else {
+                    return false;
+                };
+                let hit = previous == &condition["value"]
+                    || previous
+                        .as_array()
+                        .is_some_and(|values: &Vec<Value>| values.contains(&condition["value"]));
+                if condition["op"] == "eq" { hit } else { !hit }
+            });
+            if active {
+                visible.push(index);
+                if let (Some(key), Some(value)) = (field(item, "key"), value) {
+                    answers.insert(key.into(), value.clone());
+                }
+            }
+        }
+        visible
+    }
+
+    fn select_field(&mut self, next: usize) {
+        self.index = next;
+        let options = self.options();
+        self.option = self.answers[self.index]
+            .as_ref()
+            .and_then(|answer| options.iter().position(|(_, value)| value == answer))
+            .unwrap_or_else(|| {
+                if self.custom() && !options.is_empty() && !self.editors[self.index].text.is_empty()
+                {
+                    options.len()
+                } else {
+                    0
+                }
+            });
+    }
+
+    fn options(&self) -> Vec<(String, Value)> {
+        let Some(item) = self.fields.get(self.index) else {
+            return Vec::new();
+        };
+        if self.form && item["type"] == "boolean" {
+            return vec![("Yes".into(), json!(true)), ("No".into(), json!(false))];
+        }
+        if self.form && item["type"] == "external" {
+            return vec![("I completed the external action".into(), json!(true))];
+        }
+        list(&item["options"])
+            .iter()
+            .filter_map(|option| {
+                let value = if self.form {
+                    field(option, "value")?
+                } else {
+                    field(option, "label")?
+                };
+                Some((
+                    field(option, "label").unwrap_or(value).to_owned(),
+                    json!(value),
+                ))
+            })
+            .collect()
+    }
+
+    fn custom(&self) -> bool {
+        let Some(item) = self.fields.get(self.index) else {
+            return false;
+        };
+        if self.form {
+            match field(item, "type") {
+                Some("string") if item.get("options").is_none() => true,
+                Some("number" | "integer") => true,
+                Some("string" | "multiselect") => item["custom"] == true,
+                _ => false,
+            }
+        } else {
+            item["custom"] != false
+        }
+    }
+
+    pub(crate) fn key(&mut self, key: Key) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let options = self.options();
+        let count = options.len() + usize::from(self.custom() && !options.is_empty());
+        match key {
+            Key::Ctrl('n') => {
+                if let Some(index) = self.visible().into_iter().find(|index| *index > self.index) {
+                    self.select_field(index);
+                }
+            }
+            Key::Ctrl('p') => {
+                if let Some(index) = self
+                    .visible()
+                    .into_iter()
+                    .rev()
+                    .find(|index| *index < self.index)
+                {
+                    self.select_field(index);
+                }
+            }
+            Key::Up if count > 0 => self.option = self.option.saturating_sub(1),
+            Key::Down if count > 0 => self.option = (self.option + 1).min(count - 1),
+            Key::Char(' ') | Key::Enter if self.option < options.len() => {
+                let value = options[self.option].1.clone();
+                let multiple = if self.form {
+                    self.fields[self.index]["type"] == "multiselect"
+                } else {
+                    self.fields[self.index]["multiple"] == true
+                };
+                if multiple {
+                    let mut values = self.answers[self.index]
+                        .take()
+                        .and_then(|value| value.as_array().cloned())
+                        .unwrap_or_default();
+                    if let Some(pos) = values.iter().position(|item| *item == value) {
+                        values.remove(pos);
+                    } else {
+                        values.push(value);
+                    }
+                    self.answers[self.index] = Some(json!(values));
+                } else if self.form {
+                    self.answers[self.index] = Some(value);
+                } else {
+                    self.answers[self.index] = Some(json!([value]));
+                }
+            }
+            key if self.custom() && (options.is_empty() || self.option == options.len()) => {
+                let previous = self.editors[self.index].text.clone();
+                self.editors[self.index].edit(if key == Key::Enter { Key::Newline } else { key });
+                let text = &self.editors[self.index].text;
+                let kind = field(&self.fields[self.index], "type");
+                let multiple = (self.form && kind == Some("multiselect"))
+                    || (!self.form && self.fields[self.index]["multiple"] == true);
+                self.answers[self.index] = if multiple {
+                    let mut values = self.answers[self.index]
+                        .take()
+                        .and_then(|value| value.as_array().cloned())
+                        .unwrap_or_default();
+                    if !previous.is_empty() {
+                        values.retain(|value| value.as_str() != Some(&previous));
+                    }
+                    if !text.is_empty() && !values.iter().any(|value| value.as_str() == Some(text))
+                    {
+                        values.push(json!(text));
+                    }
+                    Some(json!(values))
+                } else if text.is_empty() {
+                    None
+                } else if self.form && kind == Some("integer") {
+                    text.parse::<i64>()
+                        .ok()
+                        .filter(|value| value.unsigned_abs() <= 9_007_199_254_740_991)
+                        .map(|value| json!(value))
+                } else if self.form && kind == Some("number") {
+                    text.parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(|value| json!(value))
+                } else if self.form {
+                    Some(json!(text))
+                } else {
+                    Some(json!([text]))
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let Some(item) = self.fields.get(self.index) else {
+            return vec!["No fields".into()];
+        };
+        let label = if self.form {
+            field(item, "title").or_else(|| field(item, "key"))
+        } else {
+            field(item, "question")
+        }
+        .unwrap_or("Answer");
+        let mut lines = vec![format!(
+            "{} / {} · {}",
+            self.index + 1,
+            self.fields.len(),
+            label
+        )];
+        if let Some(description) = field(item, "description") {
+            lines.push(description.into());
+        }
+        if item["type"] == "external"
+            && let Some(url) = field(item, "url")
+        {
+            lines.push(url.into());
+            if self.external_url().is_some() {
+                lines.push("Ctrl+O open in browser".into());
+            }
+        }
+        let options = self.options();
+        for (index, (label, value)) in options.iter().enumerate() {
+            let selected = self.answers[self.index].as_ref().is_some_and(|answer| {
+                answer == value || answer.as_array().is_some_and(|items| items.contains(value))
+            });
+            lines.push(format!(
+                "{} [{}] {}",
+                if index == self.option { "▸" } else { " " },
+                if selected { "x" } else { " " },
+                label
+            ));
+        }
+        if self.custom() && !options.is_empty() {
+            lines.push(format!(
+                "{} Other",
+                if self.option == options.len() {
+                    "▸"
+                } else {
+                    " "
+                }
+            ));
+        }
+        if self.custom() && (options.is_empty() || self.option == options.len()) {
+            lines.push(format!("> {}", self.editors[self.index].text));
+        }
+        lines.push("↑↓ option · Space select · Ctrl+N/P field".into());
+        lines
+    }
+
+    pub(crate) fn answer(&self) -> io::Result<String> {
+        if !self.form {
+            return Ok(Value::Array(
+                self.answers
+                    .iter()
+                    .map(|answer| answer.clone().unwrap_or_else(|| json!([])))
+                    .collect(),
+            )
+            .to_string());
+        }
+        let mut answer = serde_json::Map::new();
+        for (index, (item, value)) in self.fields.iter().zip(&self.answers).enumerate() {
+            let active = list(&item["when"]).iter().all(|condition| {
+                let Some(previous) = condition
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|key| answer.get(key))
+                else {
+                    return false;
+                };
+                let hit = previous == &condition["value"]
+                    || previous
+                        .as_array()
+                        .is_some_and(|values: &Vec<Value>| values.contains(&condition["value"]));
+                if condition["op"] == "eq" { hit } else { !hit }
+            });
+            if !active {
+                continue;
+            }
+            let Some(key) = field(item, "key") else {
+                continue;
+            };
+            if item["type"] == "external" && value.as_ref() != Some(&json!(true)) {
+                return Err(io::Error::other(
+                    "Complete and acknowledge the external action before submitting",
+                ));
+            }
+            if matches!(field(item, "type"), Some("number" | "integer"))
+                && !self.editors[index].text.is_empty()
+                && value.is_none()
+            {
+                return Err(io::Error::other(format!(
+                    "{} requires a valid number",
+                    field(item, "title").unwrap_or(key)
+                )));
+            }
+            if item["required"] == true
+                && value.as_ref().is_some_and(|value| {
+                    value.as_str() == Some("") || value.as_array().is_some_and(Vec::is_empty)
+                })
+            {
+                return Err(io::Error::other(format!(
+                    "{} is required",
+                    field(item, "title").unwrap_or(key)
+                )));
+            }
+            if let Some(value) = value {
+                let label = field(item, "title").unwrap_or(key);
+                let invalid = match field(item, "type") {
+                    Some("number" | "integer") => value.as_f64().is_some_and(|number| {
+                        item["minimum"]
+                            .as_f64()
+                            .is_some_and(|minimum| number < minimum)
+                            || item["maximum"]
+                                .as_f64()
+                                .is_some_and(|maximum| number > maximum)
+                    }),
+                    Some("string") => value.as_str().is_some_and(|text| {
+                        let length = text.encode_utf16().count() as u64;
+                        item["minLength"].as_u64().is_some_and(|min| length < min)
+                            || item["maxLength"].as_u64().is_some_and(|max| length > max)
+                    }),
+                    Some("multiselect") => value.as_array().is_some_and(|values| {
+                        item["minItems"]
+                            .as_u64()
+                            .is_some_and(|min| (values.len() as u64) < min)
+                            || item["maxItems"]
+                                .as_u64()
+                                .is_some_and(|max| values.len() as u64 > max)
+                    }),
+                    _ => false,
+                };
+                if invalid {
+                    return Err(io::Error::other(format!(
+                        "{label} is outside its allowed range"
+                    )));
+                }
+                answer.insert(key.into(), value.clone());
+            } else if item["required"] == true {
+                return Err(io::Error::other(format!(
+                    "{} is required",
+                    field(item, "title").unwrap_or(key)
+                )));
+            }
+        }
+        Ok(Value::Object(answer).to_string())
+    }
+}
+
 impl Pending {
+    pub(crate) fn structured(&self) -> Option<Structured> {
+        let content = if self.identity.kind == Kind::Review {
+            &self.source["payload"]
+        } else {
+            &self.source
+        };
+        let form = self.identity.kind == Kind::Form
+            || (self.identity.kind == Kind::Review && content["type"] == "form");
+        let question = self.identity.kind == Kind::Question
+            || (self.identity.kind == Kind::Review && content["type"] == "question");
+        if !form && !question {
+            return None;
+        }
+        let fields = list(if form {
+            &content["fields"]
+        } else {
+            &content["questions"]
+        })
+        .to_vec();
+        let answers = fields
+            .iter()
+            .map(|field| field.get("default").cloned())
+            .collect();
+        let editors = fields
+            .iter()
+            .map(|field| {
+                let mut editor = Editor::default();
+                if let Some(value) = field.get("default") {
+                    if let Some(value) = value.as_str() {
+                        editor.insert(value);
+                    } else if value.is_number() {
+                        editor.insert(&value.to_string());
+                    }
+                }
+                editor
+            })
+            .collect();
+        let mut result = Structured {
+            form,
+            fields,
+            answers,
+            editors,
+            index: 0,
+            option: 0,
+        };
+        if let Some(index) = result.visible().first().copied() {
+            result.select_field(index);
+        }
+        Some(result)
+    }
+
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
     pub(crate) fn is_review(&self) -> bool {
         self.identity.kind == Kind::Review
     }
@@ -160,7 +580,7 @@ impl Pending {
         })
     }
 
-    fn parse(kind: Kind, owner: &str, item: &Value) -> Option<Self> {
+    pub(crate) fn parse(kind: Kind, owner: &str, item: &Value) -> Option<Self> {
         let session = field(item, "sessionID")?;
         let owner = match kind {
             Kind::ChildQuestion if field(item, "parentID") == Some(owner) => owner,
@@ -235,7 +655,7 @@ impl Pending {
                             "Dismiss"
                         },
                     ],
-                    Some("JSON object: field keys and typed values"),
+                    Some("Choose fields and enter answers"),
                 )
             }
             (Kind::Question, _) | (Kind::Review, "question") => {
@@ -250,7 +670,7 @@ impl Pending {
                             "Dismiss"
                         },
                     ],
-                    Some("JSON array of answers, e.g. [[\"option\"]]"),
+                    Some("Choose options or enter a custom answer"),
                 )
             }
             (Kind::ChildQuestion, _) | (Kind::Review, "subagent_question") => {
@@ -402,6 +822,7 @@ fn form_answer(form: &Value, draft: &str) -> io::Result<Value> {
         let valid = match field(field_value, "type") {
             Some("string") => value.is_string(),
             Some("boolean") => value.is_boolean(),
+            Some("external") => value == &json!(true),
             Some("integer") => value.as_f64().is_some_and(|number| {
                 number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0
             }),

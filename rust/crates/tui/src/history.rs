@@ -923,21 +923,8 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             &[0],
             &[],
         ),
-        Dialog::Themes(select, fresh) => {
+        Dialog::Themes(select, _) => {
             let options = theme_options(app);
-            let view = View::new(&options, &select.filter.text, &[]);
-            let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            let shifted;
-            let select = if *fresh {
-                shifted = Select {
-                    selected: select.selected,
-                    offset: centered(select.selected, options.len(), viewport),
-                    ..Select::default()
-                };
-                &shifted
-            } else {
-                select
-            };
             panel(
                 "Select theme",
                 select,

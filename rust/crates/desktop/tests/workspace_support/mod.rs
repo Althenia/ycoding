@@ -28,6 +28,14 @@ impl Script {
 }
 
 impl Client for Script {
+    fn read_attachment<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Cancellation,
+    ) -> ClientFuture<'a, Result<ycoding_desktop::client::AttachmentAsset, ClientError>> {
+        panic!("unexpected attachment read")
+    }
     fn request(
         &self,
         request: v5::Request,

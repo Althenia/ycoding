@@ -4949,6 +4949,83 @@ fn provider_requests(store: &ycoding_store::Store) -> Vec<ycoding_store::resourc
 }
 
 #[tokio::test]
+async fn partial_cache_read_reports_changed_system_or_tool_digest() {
+    for (system_changed, expected) in [
+        (true, "system-prefix-changed"),
+        (false, "tool-prefix-changed"),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, _requests, server) = server(vec![CACHED_HIT, CACHED_HIT]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let mut first = provider_requests(&store).remove(0);
+        if system_changed {
+            first.system_digest = "previous-system".into();
+        } else {
+            first.tool_digest = "previous-tools".into();
+        }
+        store
+            .submit(move |tx| ycoding_store::resources::RequestTable::put(tx, &first))
+            .unwrap()
+            .await
+            .unwrap();
+        admit_input(&service, "next", "Next", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let rows = provider_requests(&store);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].prompt_cache_key, rows[1].prompt_cache_key);
+        assert_eq!(rows[1].tokens.domain().unwrap().cache.read.get(), 2.0);
+        assert_eq!(rows[1].invalidation.as_str(), Some(expected));
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn partial_cache_read_reports_model_and_variant_switches() {
+    for (model, expected) in [
+        (
+            r#"{"providerID":"openai","id":"previous"}"#,
+            "model-switched",
+        ),
+        (
+            r#"{"providerID":"openai","id":"gpt-reasoning","variant":"high"}"#,
+            "model-variant-switched",
+        ),
+        (
+            r#"{"providerID":"openai","id":"gpt-reasoning","profile":"Work"}"#,
+            "model-switched",
+        ),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, _requests, server) = server(vec![CACHED_HIT, CACHED_HIT]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let mut first = provider_requests(&store).remove(0);
+        first.model = ycoding_store::session::Document::new(parse_json(model).unwrap()).unwrap();
+        store
+            .submit(move |tx| ycoding_store::resources::RequestTable::put(tx, &first))
+            .unwrap()
+            .await
+            .unwrap();
+        admit_input(&service, "next", "Next", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let rows = provider_requests(&store);
+        assert_eq!(rows[0].prompt_cache_key, rows[1].prompt_cache_key);
+        assert_eq!(rows[1].tokens.domain().unwrap().cache.read.get(), 2.0);
+        assert_eq!(rows[1].invalidation.as_str(), Some(expected));
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn each_logical_step_records_one_provider_request_with_attempts_cache_and_usage() {
     let store = support::store();
     let service = Service::new(store.client());

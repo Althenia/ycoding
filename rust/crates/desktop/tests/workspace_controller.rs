@@ -14,11 +14,178 @@ use ycoding_desktop::{
 };
 
 #[tokio::test]
+async fn redo_checks_the_staged_revert_before_clearing_it() {
+    use ycoding_desktop::application::SessionChange;
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    for (staged, expected, allowed) in [
+        (false, "msg_test", false),
+        (true, "msg_old", false),
+        (true, "msg_test", true),
+    ] {
+        let client = Script::new(move |request| {
+            Box::pin(async move {
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "session.get" => {
+                        let mut data = json!({"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}});
+                        if staged {
+                            data["revert"] = json!({"messageID":"msg_test"});
+                        }
+                        json!({"data":data})
+                    }
+                    "session.revert.clear" => json!({"data":{}}),
+                    other => panic!("unexpected {other}"),
+                };
+                Ok(success(request, data))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let result = workspace
+            .manage_session(1, SESSION, SessionChange::Redo(expected.into()))
+            .await;
+        assert_eq!(result.is_ok(), allowed);
+        assert_eq!(
+            client
+                .calls()
+                .iter()
+                .filter(|call| operation(call).diagnostic_name == "session.revert.clear")
+                .count(),
+            usize::from(allowed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn disconnected_workspace_does_not_send() {
     assert!(matches!(
         Workspace::default().stop("ses_example").await,
         Err(WorkspaceError::NotSent(_))
     ));
+}
+
+#[tokio::test]
+async fn listed_backend_command_is_admitted_as_a_command_not_a_prompt() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+            let data = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}})
+                }
+                "command.list" => {
+                    json!({"location":location,"data":[{"name":"review","template":"Review"}]})
+                }
+                "skill.list" | "agent.list" => json!({"location":location,"data":[]}),
+                "session.command" => {
+                    json!({"data":{"admittedSeq":1,"id":MESSAGE,"sessionID":SESSION,"timeCreated":1,"type":"user","data":{"text":"Review"},"delivery":"queue"}})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, data))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let draft = Draft {
+        revision: 1,
+        session_id: SESSION.into(),
+        message_id: MESSAGE.into(),
+        target: DraftTarget::Existing,
+        text: "/review changes".into(),
+        picks: Vec::new(),
+    };
+    assert_eq!(workspace.send(&draft).await.unwrap().value, SESSION);
+    let calls = client.calls();
+    let call = calls
+        .iter()
+        .find(|call| operation(call).diagnostic_name == "session.command")
+        .unwrap();
+    let body = request_data(call);
+    let payload = get(&body, "payload");
+    assert_eq!(text_of(get(payload, "id")), MESSAGE);
+    assert_eq!(text_of(get(payload, "command")), "review");
+    assert_eq!(text_of(get(payload, "arguments")), "changes");
+}
+
+#[tokio::test]
+async fn unlisted_slash_text_is_sent_as_a_prompt() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+            let data = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}})
+                }
+                "command.list" | "skill.list" | "agent.list" => {
+                    json!({"location":location,"data":[]})
+                }
+                "session.prompt" => {
+                    json!({"data":{"admittedSeq":1,"id":MESSAGE,"sessionID":SESSION,"timeCreated":1,"type":"user","data":{"text":"/unknown text"},"delivery":"queue"}})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, data))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let draft = Draft {
+        revision: 1,
+        session_id: SESSION.into(),
+        message_id: MESSAGE.into(),
+        target: DraftTarget::Existing,
+        text: "/unknown text".into(),
+        picks: Vec::new(),
+    };
+    assert_eq!(workspace.send(&draft).await.unwrap().value, SESSION);
+    let calls = client.calls();
+    let call = calls
+        .iter()
+        .find(|call| operation(call).diagnostic_name == "session.prompt")
+        .unwrap();
+    let body = request_data(call);
+    assert_eq!(text_of(get(get(&body, "payload"), "text")), "/unknown text");
+}
+
+#[tokio::test]
+async fn slash_text_is_not_sent_when_command_catalog_fails() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+            let data = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}})
+                }
+                "command.list" => return Err(ClientError::Unavailable),
+                "skill.list" | "agent.list" => json!({"location":location,"data":[]}),
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, data))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let draft = Draft {
+        revision: 1,
+        session_id: SESSION.into(),
+        message_id: "msg_22345678-1234-4abc-8def-123456789abc".into(),
+        target: DraftTarget::Existing,
+        text: "/review changes".into(),
+        picks: Vec::new(),
+    };
+    assert!(matches!(
+        workspace.send(&draft).await,
+        Err(WorkspaceError::NotSent(_))
+    ));
+    assert!(client.calls().iter().all(|call| !matches!(
+        operation(call).diagnostic_name.as_str(),
+        "session.prompt" | "session.command"
+    )));
 }
 
 #[tokio::test]

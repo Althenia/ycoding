@@ -22,7 +22,19 @@ fn dimensions((width, height): (usize, usize)) -> (usize, usize, usize) {
 }
 
 fn transcript(app: &App, width: usize) -> (usize, usize, Vec<TranscriptLine>) {
-    let messages = &app.transcript.messages;
+    let mut messages = app.transcript.messages.iter().collect::<Vec<_>>();
+    for entry in &app.recall.entries {
+        let created = entry["time"]["created"].as_u64().unwrap_or_default();
+        let at = messages
+            .iter()
+            .position(|message| {
+                message["time"]["created"]
+                    .as_u64()
+                    .is_some_and(|time| time > created)
+            })
+            .unwrap_or(messages.len());
+        messages.insert(at, entry);
+    }
     let anchor = app.transcript.anchor.as_ref().and_then(|anchor| {
         messages
             .iter()
@@ -68,7 +80,7 @@ fn transcript(app: &App, width: usize) -> (usize, usize, Vec<TranscriptLine>) {
             line: crate::message::history(label, width + 2),
         });
     }
-    for message in &messages[first..last] {
+    for &message in &messages[first..last] {
         let Some(id) = field(message, "id") else {
             continue;
         };
@@ -230,6 +242,23 @@ fn message_lines(
 ) -> Vec<Line> {
     let width = width + 2;
     match field(message, "type") {
+        Some("recall") => {
+            let hit = Hit::Toggle {
+                message: field(message, "id").unwrap_or_default().into(),
+                part: "recall".into(),
+                target: "recall".into(),
+            };
+            let withheld = Hit::Toggle {
+                message: field(message, "id").unwrap_or_default().into(),
+                part: "recall-withheld".into(),
+                target: "recall".into(),
+            };
+            crate::recall::lines(
+                message,
+                app.expanded_changes.contains(&hit),
+                app.expanded_changes.contains(&withheld),
+            )
+        }
         Some("user") => crate::message::user(
             message["text"].as_str().unwrap_or_default(),
             &crate::message::receipt(app, message),
@@ -717,7 +746,14 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         Modal::ConfirmYolo(_, _, confirm) => confirm.overlay(&mut frame, size),
         _ => {}
     }
-    crate::theme::apply(&mut frame, crate::history::theme(app));
+    if crate::system::mode(app) == "light" {
+        crate::theme::apply_light(&mut frame, crate::history::theme(app));
+    } else {
+        crate::theme::apply(&mut frame, crate::history::theme(app));
+    }
+    if let Some(selection) = &app.text_selection {
+        selection.highlight(&mut frame);
+    }
     frame
 }
 
@@ -758,6 +794,7 @@ pub(crate) fn agents_panel(
 fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     let now = crate::session::epoch_millis();
     match modal {
+        Modal::Board(board) => return board.render(size),
         Modal::Projects(state) => {
             let home = std::env::var("HOME").unwrap_or_default();
             return state.render(size, now, &home, (now / 80) as usize);
@@ -796,7 +833,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     };
     if app.id.is_none() && matches!(modal, Modal::None) && height >= 10 && app.receipt.is_none() {
         let entries = if app.slash.is_some() {
-            crate::slash::catalog(crate::palette::slash_entries(app))
+            crate::slash::catalog(app)
         } else {
             Vec::new()
         };
@@ -855,10 +892,192 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
             return usage.frame(size, now);
         }
+        Modal::Context(scroll) => {
+            let diagnostics = app.diagnostics.as_ref().unwrap_or(&Value::Null);
+            let info = &app.transcript.info;
+            let model = if diagnostics["model"].is_object() {
+                &diagnostics["model"]
+            } else {
+                &info["model"]
+            };
+            let number = |value: &Value| -> String {
+                let Some(value) = value.as_u64() else {
+                    return "—".into();
+                };
+                let digits = value.to_string();
+                let mut text = String::new();
+                for (index, ch) in digits.chars().enumerate() {
+                    if index > 0 && (digits.len() - index) % 3 == 0 {
+                        text.push(',');
+                    }
+                    text.push(ch);
+                }
+                text
+            };
+            let text = |value: &Value| value.as_str().map_or("—".to_owned(), terminal::safe);
+            let mut rows = vec![
+                format!("Session                 {}", text(&info["title"])),
+                format!(
+                    "{}Messages                {}",
+                    if app.transcript.before.is_some() {
+                        "Loaded "
+                    } else {
+                        ""
+                    },
+                    app.transcript.messages.len()
+                ),
+                format!("Provider                {}", text(&model["providerID"])),
+                format!(
+                    "Model                   {}{}{}",
+                    text(&model["id"]),
+                    model["profile"]
+                        .as_str()
+                        .map_or(String::new(), |value| format!(
+                            " ({})",
+                            terminal::safe(value)
+                        )),
+                    model["variant"]
+                        .as_str()
+                        .map_or(String::new(), |value| format!("#{}", terminal::safe(value)))
+                ),
+                format!(
+                    "Context limit           {}",
+                    number(&diagnostics["context"]["limit"])
+                ),
+                format!(
+                    "Total tokens            {}",
+                    number(&diagnostics["context"]["total"])
+                ),
+                format!(
+                    "Usage                   {}",
+                    diagnostics["context"]["percent"]
+                        .as_f64()
+                        .map_or("—".into(), |n| format!("{n}%"))
+                ),
+            ];
+            let tokens = if diagnostics["tokens"].is_object() {
+                &diagnostics["tokens"]
+            } else {
+                &info["tokens"]
+            };
+            for (label, key, fallback) in [
+                ("Input", "uncachedInput", "input"),
+                ("Output", "output", "output"),
+                ("Reasoning", "reasoning", "reasoning"),
+                ("Cache read", "cacheRead", ""),
+                ("Cache write", "cacheWrite", ""),
+            ] {
+                let value = if fallback.is_empty() && !diagnostics["tokens"].is_object() {
+                    &tokens["cache"][if key == "cacheRead" { "read" } else { "write" }]
+                } else if diagnostics["tokens"].is_object() {
+                    &tokens[key]
+                } else {
+                    &tokens[fallback]
+                };
+                rows.push(format!("{label:23} {}", number(value)));
+            }
+            for kind in ["user", "assistant"] {
+                let count = app
+                    .transcript
+                    .messages
+                    .iter()
+                    .filter(|message| message["type"] == kind)
+                    .count();
+                rows.push(format!(
+                    "{}{kind} messages       {count}",
+                    if app.transcript.before.is_some() {
+                        "Loaded "
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let cost = app
+                .usage
+                .as_ref()
+                .and_then(|value| value["cost"].as_f64())
+                .or_else(|| info["cost"].as_f64());
+            rows.push(format!(
+                "Total cost              {}",
+                cost.map_or("—".into(), |n| format!("${n:.2}"))
+            ));
+            for (label, key) in [
+                ("Created (Unix ms)", "created"),
+                ("Last activity (Unix ms)", "active"),
+            ] {
+                rows.push(format!("{label:23} {}", number(&info["time"][key])));
+            }
+            rows.push(String::new());
+            rows.push("Context breakdown".into());
+            let breakdown = &diagnostics["contextBreakdown"];
+            if breakdown.is_object() {
+                let categories = [
+                    ("System", "system"),
+                    ("Tools", "tools"),
+                    ("User", "user"),
+                    ("Assistant", "assistant"),
+                    ("Reasoning", "reasoning"),
+                    ("Tool calls", "toolCalls"),
+                    ("Other", "other"),
+                ];
+                let total = categories
+                    .iter()
+                    .filter_map(|(_, key)| breakdown[*key].as_u64())
+                    .fold(0_u64, u64::saturating_add);
+                for (label, key) in categories {
+                    let value = breakdown[key].as_u64();
+                    let percent = value.map_or("—".into(), |value| {
+                        format!(
+                            "{:.1}%",
+                            if total == 0 {
+                                0.0
+                            } else {
+                                value as f64 * 100.0 / total as f64
+                            }
+                        )
+                    });
+                    rows.push(format!("{label:23} {}  {percent}", number(&breakdown[key])));
+                }
+                rows.push(format!(
+                    "{:23} {}  {}",
+                    "Total",
+                    number(&Value::from(total)),
+                    if total == 0 { "0.0%" } else { "100.0%" }
+                ));
+            } else {
+                rows.push("The breakdown appears after this Session's next model step.".into());
+            }
+            let room = height.saturating_sub(3);
+            let start = (*scroll).min(rows.len().saturating_sub(room));
+            let mut lines = vec![
+                Line::new("Context breakdown", Ink::Chrome),
+                Line::new("", Ink::Normal),
+            ];
+            lines.extend(
+                rows.into_iter()
+                    .skip(start)
+                    .take(room)
+                    .map(|line| Line::new(terminal::trim_cells(&line, width), Ink::Normal)),
+            );
+            if height >= 3 {
+                lines.resize_with(height - 1, || Line::new("", Ink::Normal));
+                lines.push(Line::new("↑↓ scroll · Esc back", Ink::Subdued));
+            }
+            lines.truncate(height);
+            return Frame {
+                width,
+                lines,
+                cursor: None,
+            };
+        }
         Modal::None => {
             let composer_rows = ((height.saturating_sub(3)) / 3).clamp(1, 5).min(body);
             let (draft, caret) = app.draft.view(width.saturating_sub(2), composer_rows);
-            let chat = body.saturating_sub(draft.len());
+            let editor = app
+                .editor_selection
+                .as_ref()
+                .filter(|_| app.settings.editor_context());
+            let chat = body.saturating_sub(draft.len() + usize::from(editor.is_some()));
             let (_, _, all) = transcript(app, width);
             let start = transcript_start(app, &all, chat);
             if all.is_empty() && app.id.is_none() {
@@ -877,8 +1096,20 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     .take(chat)
                     .map(|entry| entry.line),
             );
-            while lines.len() < height.saturating_sub(draft.len() + 1) {
+            while lines.len()
+                < height.saturating_sub(draft.len() + 1 + usize::from(editor.is_some()))
+            {
                 lines.push(Line::new("", Ink::Normal));
+            }
+            if let Some(editor) = editor {
+                lines.push(Line::new(
+                    format!(
+                        "  Editor: {} · {}",
+                        editor["filePath"].as_str().unwrap_or_default(),
+                        if app.editor_sent { "sent" } else { "pending" }
+                    ),
+                    Ink::Subdued,
+                ));
             }
             if composer_rows > 0 {
                 let first = lines.len();
@@ -920,10 +1151,16 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             filter,
             selected,
         } => {
-            let rows = crate::model::options(&app.models, stage, &filter.text)
-                .into_iter()
-                .map(|(label, _)| label)
-                .collect::<Vec<_>>();
+            let rows = crate::model::options(
+                &app.models,
+                stage,
+                &filter.text,
+                app.actions.models.as_ref(),
+                &app.providers,
+            )
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>();
             let title = match stage {
                 crate::model::Stage::List => "Select model",
                 crate::model::Stage::Profile(_) => "Select profile",
@@ -938,6 +1175,21 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 "No matching models",
             );
         }
+        Modal::Attachments(selected) => {
+            let rows = crate::attachment::list(&app.transcript.messages)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>();
+            picker(
+                &mut lines,
+                "Export attachment",
+                &rows,
+                *selected,
+                body,
+                "No Session attachments",
+            );
+        }
+        Modal::AttachmentLoading(_) => lines.push(Line::new("Reading attachment…", Ink::Normal)),
         Modal::Terminals(selected) => {
             let rows = app
                 .terminals
@@ -1043,6 +1295,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Service(_)
         | Modal::Chrome(_)
         | Modal::Projects(_)
+        | Modal::Board(_)
         | Modal::Workspaces(_)
         | Modal::Sessions(_)
         | Modal::ConfirmYolo(..) => {}
@@ -1101,7 +1354,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 if limit > 0 {
                     lines.push(Line::new(editor.request.title.clone(), Ink::Warning));
                 }
-                let editing = if editor.request.input_hint.is_some() {
+                let editing = if editor.request.input_hint.is_some() && editor.structured.is_none()
+                {
                     ((limit.saturating_sub(3)) / 2)
                         .max(1)
                         .min(limit.saturating_sub(2))
@@ -1110,9 +1364,11 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 };
                 let action_rows = usize::from(limit >= 2);
                 let detail_height = limit.saturating_sub(1 + action_rows + editing);
-                let details = editor
-                    .request
-                    .detail
+                let detail = editor.structured.as_ref().map_or_else(
+                    || editor.request.detail.clone(),
+                    |structured| structured.lines(),
+                );
+                let details = detail
                     .iter()
                     .flat_map(|line| terminal::wrap(line, width))
                     .collect::<Vec<_>>();
@@ -1251,6 +1507,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             Modal::Approval(_) => "↑↓ select · ←→ cycle · 1 all Manual · 2 all YOLO · 3 all Auto",
             Modal::Models { .. } => "Type to filter · ↑↓ select · Enter choose · Esc close",
             Modal::Terminals(_) => "↑↓ select · Enter inspect · r refresh · Esc back",
+            Modal::Attachments(_) => "↑↓ select · Enter export · Esc back",
+            Modal::AttachmentLoading(_) => "Esc cancel",
             Modal::Shells(_) => "↑↓ select · Enter view output · r retry · Esc back",
             Modal::ShellOutput { shell, .. } if shell.status() == "running" => {
                 "↑↓ scroll · Ctrl+X k kill · r retry · Esc back"
@@ -1263,6 +1521,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Service(_)
             | Modal::Chrome(_)
             | Modal::Projects(_)
+            | Modal::Board(_)
             | Modal::Workspaces(_)
             | Modal::Usage(_)
             | Modal::Sessions(_)
@@ -1271,6 +1530,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             Modal::Decision => "Tab action · Ctrl+G confirm · PgUp/PgDn details · Esc back",
             Modal::Pending(_) => "↑↓ select · s steer · d withdraw · Esc close",
             Modal::Help => "Esc close · Ctrl+C quit",
+            Modal::Context(_) => "↑↓ scroll · Esc back",
         };
         let history = if app.transcript.checkpoint {
             Some("History checkpoint")
@@ -1582,7 +1842,24 @@ pub(crate) fn session_frame(
     let room = rule.saturating_sub(lines.len());
     lines.extend(picker.into_iter().take(room));
     lines.push(chrome::rule(main, chrome::rule_color(&app.autonomy)));
-    lines.push(chrome::empty(main));
+    if let Some(editor) = app
+        .editor_selection
+        .as_ref()
+        .filter(|_| app.settings.editor_context())
+    {
+        lines.push(chrome::body(
+            &format!(
+                "Editor: {} · {}",
+                editor["filePath"].as_str().unwrap_or_default(),
+                if app.editor_sent { "sent" } else { "pending" }
+            ),
+            chrome::PLACEHOLDER,
+            3,
+            main,
+        ));
+    } else {
+        lines.push(chrome::empty(main));
+    }
     lines.push(chrome::empty(main));
     let first = lines.len();
     if app.draft.text.is_empty() {
@@ -1617,7 +1894,7 @@ pub(crate) fn session_frame(
     lines.extend(footer);
     lines.truncate(height);
     if let Some(selected) = app.slash {
-        let entries = crate::slash::catalog(crate::palette::slash_entries(app));
+        let entries = crate::slash::catalog(app);
         overlay_slash(&mut lines, app, width, main, rule, &entries, selected);
     }
     if let Some((bar, column)) = find {

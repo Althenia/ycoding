@@ -24,11 +24,21 @@ const RECONNECT: Duration = Duration::from_secs(1);
 const EVENT_LIMIT: usize = 1024;
 const YOLO_RISK: &str = "Each YOLO category disables its blockers. With all categories in YOLO, all blockers are disabled: hard, catastrophic and destructive guardrails, permission blocks, and all questions, including free-text and open questions. Progression is aggressive. You accept full responsibility for its actions.";
 
+type AttentionInitial = tokio::sync::watch::Receiver<Option<Result<Value, String>>>;
+
 pub(crate) struct App {
     pub location: Location,
     pub id: Option<String>,
     pub transcript: Transcript,
+    pub recall: crate::recall::Recall,
+    pub editor_selection: Option<Value>,
+    pub editor_sent: bool,
+    editor_uncertain: bool,
+    editor_loading: bool,
+    editor_connected: bool,
     pub draft: Editor,
+    pub text_selection: Option<crate::text_selection::Selection>,
+    pub system_light: bool,
     pub modal: Modal,
     pub online: bool,
     pub fresh: bool,
@@ -42,6 +52,8 @@ pub(crate) struct App {
     pub models: Vec<Value>,
     pub providers: Vec<Value>,
     pub agents: Vec<Value>,
+    pub commands: Vec<Value>,
+    pub skill_catalog: Vec<Value>,
     pub branch: Option<String>,
     pub subagents: usize,
     pub mcp: Vec<Value>,
@@ -57,6 +69,14 @@ pub(crate) struct App {
     pub shells: Vec<shell::Shell>,
     pub shell_notice: String,
     pub shell_serial: u64,
+    attachment_serial: u64,
+    scroll_remainder: f64,
+    terminal_focused: bool,
+    attention_player: crate::attention::Player,
+    attention: crate::attention::Sessions,
+    attention_initial: BTreeMap<(String, u64), AttentionInitial>,
+    scroll_last: Option<Instant>,
+    scroll_intervals: std::collections::VecDeque<f64>,
     pub changes: Vec<Value>,
     pub expanded_changes: BTreeSet<crate::terminal::Hit>,
     pub changes_status: String,
@@ -119,8 +139,12 @@ pub(crate) enum Modal {
     Decision,
     Pending(usize),
     Help,
+    Context(usize),
+    Attachments(usize),
+    AttachmentLoading(u64),
     Chrome(usize),
     Projects(Box<crate::projects::Projects>),
+    Board(crate::board::Board),
     Workspaces(crate::workspaces::Workspaces),
     Usage(Box<crate::usage::Usage>),
     Service(Box<crate::services::Dialog>),
@@ -131,6 +155,7 @@ pub(crate) struct DecisionDraft {
     pub answer: Editor,
     pub selected: Option<usize>,
     pub scroll: usize,
+    pub structured: Option<decision::Structured>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -165,24 +190,56 @@ struct Prompt {
     text: String,
     delivery: Delivery,
     command: Option<(String, String)>,
+    skill: Option<String>,
+    files: Vec<crate::clipboard::File>,
+    mentions: Vec<Value>,
+    uploaded: Vec<Value>,
+    editor_done: bool,
 }
 
 impl Prompt {
-    fn from_draft(draft: &Editor, delivery: Delivery) -> Option<Self> {
+    fn from_draft(
+        draft: &Editor,
+        delivery: Delivery,
+        commands: &[Value],
+        skills: &[Value],
+    ) -> Option<Self> {
         let text = draft.text.trim();
         if text.is_empty() {
             return None;
         }
-        let command = (!draft.pasted)
+        let command = (!draft.pasted && draft.attachments().is_empty())
             .then(|| text.strip_prefix('/'))
             .flatten()
             .and_then(|rest| rest.split_once(char::is_whitespace).or(Some((rest, ""))))
             .filter(|(name, _)| !name.is_empty())
+            .filter(|(name, _)| {
+                commands
+                    .iter()
+                    .any(|command| wire::field(command, "name") == Some(*name))
+            })
             .map(|(name, args)| (name.to_owned(), args.trim_start().to_owned()));
+        let skill = if command.is_none() && !draft.pasted && draft.attachments().is_empty() {
+            text.strip_prefix('/')
+                .and_then(|rest| rest.split_whitespace().next())
+                .filter(|name| {
+                    skills.iter().any(|skill| {
+                        skill["slash"] == true && wire::field(skill, "id") == Some(*name)
+                    })
+                })
+                .map(str::to_owned)
+        } else {
+            None
+        };
         Some(Self {
             text: draft.text.clone(),
             delivery,
             command,
+            skill,
+            files: draft.attachments(),
+            mentions: draft.attachment_mentions(),
+            uploaded: draft.references(),
+            editor_done: false,
         })
     }
 }
@@ -223,18 +280,35 @@ impl Submission {
     fn admission(&self, session: &str) -> Call {
         let mut payload =
             json!({"id":self.id,"resume":false,"delivery":self.prompt.delivery.as_str()});
-        let operation = if let Some((name, args)) = &self.prompt.command {
+        let operation = if let Some(skill) = &self.prompt.skill {
+            payload = json!({"id":self.id,"skill":skill});
+            "session.skill"
+        } else if let Some((name, args)) = &self.prompt.command {
             payload["command"] = json!(name);
             payload["arguments"] = json!(args);
             "session.command"
         } else {
             payload["text"] = json!(self.prompt.text);
+            if !self.prompt.uploaded.is_empty() {
+                payload["files"] = json!(self.prompt.uploaded);
+            }
             "session.prompt"
         };
         session_call(operation, session, payload)
     }
 
     fn accept(&mut self, session: &str, result: Value) -> bool {
+        if self.prompt.skill.is_some() {
+            if result["data"]
+                .as_object()
+                .is_some_and(|data| data.is_empty())
+            {
+                self.state = SendState::Sent;
+                return true;
+            }
+            self.state = SendState::Uncertain;
+            return false;
+        }
         let item = &result["data"];
         if wire::field(item, "id") != Some(self.id.as_str())
             || wire::field(item, "sessionID") != Some(session)
@@ -304,6 +378,24 @@ enum Reply {
     Chrome(Chrome),
     Accounting(String, Option<Value>, Option<Value>),
     Projects(Result<crate::projects::Snapshot, String>),
+    Board(String, Result<(Value, Subscription), String>),
+    Recall(String, io::Result<crate::recall::Recall>),
+    Editor(String, Result<Option<Value>, String>),
+    EditorSent(String, String, Value, Prompt, io::Result<Value>),
+    EditorSocketClosed,
+    Attention(
+        String,
+        String,
+        String,
+        String,
+        Value,
+        u64,
+        io::Result<Value>,
+    ),
+    AttentionInitial,
+    AttentionProjects(Result<crate::projects::Snapshot, String>),
+    AttentionSettled(String, String, u64, bool, io::Result<Value>),
+    AttentionFailure(String, String, u64, Value, io::Result<Value>),
     ProjectWrite(crate::projects::Write, Result<Option<String>, String>),
     Inventory(u64, bool, Result<InventoryPage, String>),
     Recent(u64, String, Result<Vec<String>, String>),
@@ -323,6 +415,13 @@ enum Reply {
     Owner(Option<crate::browse::Owner>),
     Switcher(crate::switcher::Outcome),
     Integrations(io::Result<Value>),
+    Attachment(String, String, u64, io::Result<Vec<u8>>),
+    Clipboard(
+        String,
+        Option<String>,
+        io::Result<crate::clipboard::Content>,
+    ),
+    Uploaded(String, String, Submission, io::Result<Vec<Value>>),
 }
 
 type InventoryPage = (Vec<crate::workspaces::Entry>, Option<String>);
@@ -332,6 +431,8 @@ struct Chrome {
     agents: Option<Vec<Value>>,
     providers: Option<Vec<Value>>,
     models: Option<Vec<Value>>,
+    commands: Option<Vec<Value>>,
+    skills: Option<Vec<Value>>,
     default: Option<Value>,
 }
 
@@ -350,12 +451,14 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
             .ok()
         }
     };
-    let (branch, agents, providers, models, default) = tokio::join!(
+    let (branch, agents, providers, models, default, commands, skills) = tokio::join!(
         list("vcs.branch"),
         list("agent.list"),
         list("provider.list"),
         list("model.list"),
         list("model.default"),
+        list("command.list"),
+        list("skill.list"),
     );
     let items = |value: Option<Value>| {
         value.and_then(|mut value| value["data"].as_array_mut().map(std::mem::take))
@@ -365,6 +468,8 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
         agents: items(agents),
         providers: items(providers),
         models: items(models),
+        commands: items(commands),
+        skills: items(skills),
         default: default.map(|mut value| value["data"]["selection"].take()),
     }
 }
@@ -417,10 +522,12 @@ enum Action {
     Send(Prompt),
     Control(Identity, Call, &'static str),
     Projects,
+    Board,
     ProjectWrite(crate::projects::Write),
     Workspaces(crate::workspaces::Load),
     WorkspaceWrite(crate::workspaces::Write, String, String),
     Home(String),
+    Landing,
     Act(crate::actions::Op),
     Composer(crate::composer::Op),
     Drafting(crate::drafting::Op),
@@ -429,6 +536,9 @@ enum Action {
     Mcp,
     McpToggle(String, &'static str),
     Copy(String),
+    OpenUrl(String),
+    Attachment(String, u64),
+    Clipboard,
     Service(Vec<crate::services::Request>),
     History(crate::history::Op),
     Clip(crate::history::Clip),
@@ -441,6 +551,17 @@ enum Action {
 }
 
 impl App {
+    fn paste_content(&mut self, content: crate::clipboard::Content) {
+        match content {
+            crate::clipboard::Content::Files(files) => self.draft.attach(files),
+            crate::clipboard::Content::Text(text) => {
+                self.draft.paste(text, self.settings.paste_summary())
+            }
+            crate::clipboard::Content::Empty => {}
+        }
+        self.sync_slash(true);
+    }
+
     fn act(&mut self, next: crate::actions::Next) -> Action {
         match next {
             crate::actions::Next::None => Action::None,
@@ -548,7 +669,15 @@ impl App {
             location,
             id,
             transcript: Transcript::default(),
+            recall: crate::recall::Recall::default(),
+            editor_selection: None,
+            editor_sent: false,
+            editor_uncertain: false,
+            editor_loading: false,
+            editor_connected: false,
             draft: Editor::default(),
+            text_selection: None,
+            system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
             online: false,
             fresh: false,
@@ -562,6 +691,8 @@ impl App {
             models: Vec::new(),
             providers: Vec::new(),
             agents: Vec::new(),
+            commands: Vec::new(),
+            skill_catalog: Vec::new(),
             branch: None,
             subagents: 0,
             mcp: Vec::new(),
@@ -577,6 +708,14 @@ impl App {
             shells: Vec::new(),
             shell_notice: String::new(),
             shell_serial: 0,
+            attachment_serial: 0,
+            scroll_remainder: 0.0,
+            terminal_focused: false,
+            attention_player: crate::attention::Player::default(),
+            attention: crate::attention::Sessions::default(),
+            attention_initial: BTreeMap::new(),
+            scroll_last: None,
+            scroll_intervals: std::collections::VecDeque::new(),
             changes: Vec::new(),
             expanded_changes: BTreeSet::new(),
             changes_status: String::new(),
@@ -780,13 +919,19 @@ impl App {
     }
 
     fn home(&mut self, directory: String) {
-        if let Some(previous) = self.id.take() {
-            self.saved.insert(previous, std::mem::take(&mut self.draft));
-        }
+        self.commands.clear();
+        self.skill_catalog.clear();
         self.location = Location {
             directory,
             workspace_id: None,
         };
+        self.landing();
+    }
+
+    fn landing(&mut self) {
+        if let Some(previous) = self.id.take() {
+            self.saved.insert(previous, std::mem::take(&mut self.draft));
+        }
         self.mcp.clear();
         self.reset();
         self.selection = Selection::Home;
@@ -837,6 +982,87 @@ impl App {
     }
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
+        self.edit_at(key, dimensions, Instant::now())
+    }
+
+    fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        if !self.settings.mouse()
+            && matches!(
+                key,
+                Key::Wheel { .. }
+                    | Key::Click { .. }
+                    | Key::MouseDown { .. }
+                    | Key::MouseDrag { .. }
+            )
+        {
+            return Action::None;
+        }
+        match key {
+            Key::Focus(focused) => {
+                self.terminal_focused = focused;
+                if !focused {
+                    self.attention.available();
+                }
+                return Action::None;
+            }
+            Key::ThemeMode(light) => {
+                self.system_light = light;
+                return Action::None;
+            }
+            Key::MouseDown { row, col } => {
+                let dialog = !matches!(self.modal, Modal::None)
+                    || crate::actions::engaged(self)
+                    || crate::drafting::engaged(self)
+                    || crate::history::engaged(self)
+                    || crate::navigate::engaged(self)
+                    || crate::skills::engaged(self);
+                if dialog || (row >= 3 && row < 3 + view::chat_rows(self, dimensions)) {
+                    self.text_selection = Some(crate::text_selection::Selection::new(
+                        view::frame(self, dimensions),
+                        row,
+                        col,
+                        dialog,
+                    ));
+                }
+                return Action::None;
+            }
+            Key::MouseDrag { row, col } => {
+                if let Some(selection) = &mut self.text_selection {
+                    selection.update(row, col);
+                }
+                return Action::None;
+            }
+            Key::Click { row, col } => {
+                if let Some(mut selection) = self.text_selection.take() {
+                    selection.update(row, col);
+                    if selection.dragging {
+                        let text = selection.text();
+                        if selection.dialog && self.settings.copy_on_select() && !text.is_empty() {
+                            return Action::Copy(text);
+                        }
+                        self.text_selection = Some(selection);
+                        return Action::None;
+                    }
+                }
+            }
+            Key::Ctrl('c')
+                if self
+                    .text_selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragging) =>
+            {
+                let text = self
+                    .text_selection
+                    .take()
+                    .map(|selection| selection.text())
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    return Action::Copy(text);
+                }
+                return Action::None;
+            }
+            _ => {}
+        }
         if crate::actions::engaged(self) {
             if self.exits(&key) {
                 return Action::Quit;
@@ -881,7 +1107,48 @@ impl App {
                     if row >= 3 + view::chat_rows(self, dimensions) {
                         return Action::None;
                     }
-                    if view::scroll(self, dimensions, up, Some(3))
+                    let multiplier = if self.settings.scroll_acceleration() {
+                        match self
+                            .scroll_last
+                            .and_then(|last| now.checked_duration_since(last))
+                        {
+                            Some(interval)
+                                if interval <= Duration::from_millis(150)
+                                    && interval >= Duration::from_millis(6) =>
+                            {
+                                self.scroll_last = Some(now);
+                                self.scroll_intervals
+                                    .push_back(interval.as_secs_f64() * 1000.0);
+                                if self.scroll_intervals.len() > 3 {
+                                    self.scroll_intervals.pop_front();
+                                }
+                                let average = self.scroll_intervals.iter().sum::<f64>()
+                                    / self.scroll_intervals.len() as f64;
+                                (1.0 + 0.8 * ((100.0 / average / 3.0).exp() - 1.0)).min(6.0)
+                            }
+                            Some(interval) if interval < Duration::from_millis(6) => 1.0,
+                            _ => {
+                                self.scroll_last = Some(now);
+                                self.scroll_intervals.clear();
+                                1.0
+                            }
+                        }
+                    } else {
+                        self.scroll_last = None;
+                        self.scroll_intervals.clear();
+                        1.0
+                    };
+                    self.scroll_remainder += if self.settings.scroll_acceleration() {
+                        multiplier
+                    } else {
+                        self.settings.scroll_speed()
+                    };
+                    let step = self.scroll_remainder.floor() as usize;
+                    self.scroll_remainder -= step as f64;
+                    if step == 0 {
+                        return Action::None;
+                    }
+                    if view::scroll(self, dimensions, up, Some(step))
                         && self.transcript.before.is_some()
                     {
                         return Action::Older;
@@ -953,9 +1220,20 @@ impl App {
                         stage,
                     } => (
                         selected,
-                        crate::model::options(&self.models, stage, &filter.text).len(),
+                        crate::model::options(
+                            &self.models,
+                            stage,
+                            &filter.text,
+                            self.actions.models.as_ref(),
+                            &self.providers,
+                        )
+                        .len(),
                     ),
                     Modal::Terminals(selected) => (selected, self.terminals.len()),
+                    Modal::Attachments(selected) => (
+                        selected,
+                        crate::attachment::list(&self.transcript.messages).len(),
+                    ),
                     Modal::Shells(selected) => (selected, self.shells.len()),
                     Modal::Decisions(selected) => (selected, self.decisions.len()),
                     Modal::Changes {
@@ -976,6 +1254,14 @@ impl App {
             }
             key => key,
         };
+        if matches!(self.modal, Modal::None)
+            && !self.draft.text.is_empty()
+            && self.keymap.commands(false, &key).contains(&"input_clear")
+        {
+            self.draft.clear();
+            self.slash = None;
+            return Action::None;
+        }
         if self.exits(&key) {
             return Action::Quit;
         }
@@ -1041,7 +1327,7 @@ impl App {
         }
         let commands = self.keymap.commands(false, &key);
         if self.slash.is_some() && matches!(self.modal, Modal::None) {
-            let entries = crate::slash::catalog(crate::palette::slash_entries(self));
+            let entries = crate::slash::catalog(self);
             let shown = crate::slash::matches(
                 &entries,
                 crate::slash::search(&self.draft.text, self.draft.cursor()),
@@ -1093,6 +1379,23 @@ impl App {
             && let Some(next) = crate::composer::key(self, &key)
         {
             return self.compose(next);
+        }
+        if matches!(self.modal, Modal::None) && !self.draft.text.is_empty() {
+            let input = [
+                ("input_move_left", Key::Left),
+                ("input_move_right", Key::Right),
+                ("input_line_home", Key::Ctrl('a')),
+                ("input_line_end", Key::Ctrl('e')),
+                ("input_delete_to_line_start", Key::Ctrl('u')),
+                ("input_delete_to_line_end", Key::Ctrl('k')),
+                ("input_delete_word_backward", Key::Ctrl('w')),
+            ]
+            .into_iter()
+            .find_map(|(name, key)| commands.contains(&name).then_some(key));
+            if let Some(input) = input {
+                self.draft.edit(input);
+                return Action::None;
+            }
         }
         if matches!(self.modal, Modal::None)
             && let Some(action) = self.bound(&commands, false, dimensions)
@@ -1183,6 +1486,7 @@ impl App {
             | Modal::Mcp(_)
             | Modal::Service(_)
             | Modal::Projects(_)
+            | Modal::Board(_)
             | Modal::Workspaces(_) => {
                 unreachable!()
             }
@@ -1241,9 +1545,26 @@ impl App {
                 selected,
             } => {
                 use crate::model::{Pick, Stage, options};
-                let choices = options(&self.models, stage, &filter.text);
+                let choices = options(
+                    &self.models,
+                    stage,
+                    &filter.text,
+                    self.actions.models.as_ref(),
+                    &self.providers,
+                );
                 match key {
                     Key::Escape => self.modal = Modal::None,
+                    key if matches!(stage, Stage::List)
+                        && self
+                            .keymap
+                            .commands(false, &key)
+                            .contains(&"model_favorite_toggle") =>
+                    {
+                        if let Some((_, Pick::Model(model))) = choices.into_iter().nth(*selected) {
+                            crate::cycle::toggle_favorite(self, &model);
+                        }
+                        return Action::None;
+                    }
                     Key::Up => *selected = selected.saturating_sub(1),
                     Key::Down => {
                         *selected = selected
@@ -1259,13 +1580,41 @@ impl App {
                                     *stage = Stage::Profile(m);
                                     None
                                 }
-                                Pick::Model(m) => {
-                                    *stage = Stage::Variant(m, None);
-                                    None
+                                Pick::Model(m) | Pick::Profile(m, None) => {
+                                    let current = self
+                                        .preferred_models
+                                        .get(&self.id)
+                                        .unwrap_or(&self.transcript.info["model"]);
+                                    match crate::model::advance(
+                                        m,
+                                        None,
+                                        current,
+                                        self.actions.models.as_ref(),
+                                    ) {
+                                        Ok(value) => Some(value),
+                                        Err(next) => {
+                                            *stage = next;
+                                            None
+                                        }
+                                    }
                                 }
-                                Pick::Profile(m, p) => {
-                                    *stage = Stage::Variant(m, p);
-                                    None
+                                Pick::Profile(m, Some(profile)) => {
+                                    let current = self
+                                        .preferred_models
+                                        .get(&self.id)
+                                        .unwrap_or(&self.transcript.info["model"]);
+                                    match crate::model::advance(
+                                        m,
+                                        Some(profile),
+                                        current,
+                                        self.actions.models.as_ref(),
+                                    ) {
+                                        Ok(value) => Some(value),
+                                        Err(next) => {
+                                            *stage = next;
+                                            None
+                                        }
+                                    }
                                 }
                                 Pick::Selection(r) => Some(r),
                             };
@@ -1278,7 +1627,13 @@ impl App {
                                 return Action::Drafting(op);
                             }
                             if let Some(value) = selection {
-                                self.preferred_models.insert(self.id.clone(), value);
+                                if self.actions.models.is_some() {
+                                    let input = json!({"providerID":value["providerID"],"modelID":value["id"],"profile":value.get("profile").cloned().unwrap_or(Value::Null)});
+                                    let variant = value["variant"].as_str().map(str::to_owned);
+                                    crate::cycle::select(self, &input, Some(variant));
+                                } else {
+                                    self.preferred_models.insert(self.id.clone(), value);
+                                }
                                 self.modal = Modal::None;
                                 self.status("Model selected for next prompt", false);
                             }
@@ -1288,6 +1643,37 @@ impl App {
                         filter.edit(key);
                         *selected = 0;
                     }
+                }
+                return Action::None;
+            }
+            Modal::Attachments(selected) => {
+                match key {
+                    Key::Escape => self.modal = Modal::None,
+                    Key::Up => *selected = selected.saturating_sub(1),
+                    Key::Down => {
+                        *selected = selected.saturating_add(1).min(
+                            crate::attachment::list(&self.transcript.messages)
+                                .len()
+                                .saturating_sub(1),
+                        )
+                    }
+                    Key::Enter => {
+                        if let Some((_, digest)) =
+                            crate::attachment::list(&self.transcript.messages).get(*selected)
+                        {
+                            let digest = digest.clone();
+                            self.attachment_serial = self.attachment_serial.wrapping_add(1);
+                            self.modal = Modal::AttachmentLoading(self.attachment_serial);
+                            return Action::Attachment(digest, self.attachment_serial);
+                        }
+                    }
+                    _ => {}
+                }
+                return Action::None;
+            }
+            Modal::AttachmentLoading(_) => {
+                if key == Key::Escape {
+                    self.modal = Modal::None;
                 }
                 return Action::None;
             }
@@ -1399,6 +1785,19 @@ impl App {
                 }
                 return Action::None;
             }
+            Modal::Context(scroll) => {
+                match key {
+                    Key::Escape => self.modal = Modal::None,
+                    Key::Up => *scroll = scroll.saturating_sub(1),
+                    Key::Down => *scroll = scroll.saturating_add(1),
+                    Key::PageUp => *scroll = scroll.saturating_sub(dimensions.1.saturating_sub(3)),
+                    Key::PageDown => {
+                        *scroll = scroll.saturating_add(dimensions.1.saturating_sub(3))
+                    }
+                    _ => {}
+                }
+                return Action::None;
+            }
             Modal::Chrome(scroll) => {
                 match key {
                     Key::Escape => self.modal = Modal::None,
@@ -1436,6 +1835,7 @@ impl App {
                                 .is_some_and(|draft| draft.request.identity == request.identity)
                             {
                                 self.decision_draft = Some(DecisionDraft {
+                                    structured: request.structured(),
                                     request,
                                     answer: Editor::default(),
                                     selected: None,
@@ -1622,12 +2022,20 @@ impl App {
             }
             key => {
                 self.interrupt = None;
+                if matches!(
+                    key,
+                    Key::Left | Key::Right | Key::Ctrl('a' | 'b' | 'e' | 'f' | 'k' | 'u' | 'w')
+                ) {
+                    return Action::None;
+                }
                 let before = self.draft.text.clone();
-                self.draft.edit(if key == Key::Ctrl('d') {
-                    Key::Delete
-                } else {
-                    key
-                });
+                match key {
+                    Key::Paste(text) if text.is_empty() => return Action::Clipboard,
+                    Key::Paste(text) => self.paste_content(crate::clipboard::from_text(text)),
+                    Key::Ctrl('v') => return Action::Clipboard,
+                    Key::Ctrl('d') => self.draft.edit(Key::Delete),
+                    key => self.draft.edit(key),
+                }
                 self.sync_slash(before != self.draft.text);
                 Action::None
             }
@@ -1652,7 +2060,7 @@ impl App {
                 "agent_list" => self.open_agents(),
                 "session_list" => self.run(Command::Sessions, dimensions.0),
                 "help_show" => self.run(Command::Help, dimensions.0),
-                "session_new" if idle => Action::Create(None),
+                "session_new" if idle => Action::Landing,
                 "session_queued_prompts" if session => self.run(Command::Pending, dimensions.0),
                 "app_exit" if leader && idle => Action::Quit,
                 "messages_redo" if idle && crate::actions::reverted(self) => {
@@ -1815,7 +2223,7 @@ impl App {
                 crate::switcher::open(self);
                 Action::List
             }
-            Command::New => Action::Create(None),
+            Command::New => Action::Landing,
             Command::Reviews => {
                 self.modal = Modal::Decisions(0);
                 Action::None
@@ -1848,6 +2256,10 @@ impl App {
             Command::Subagents => {
                 let next = crate::composer::toggle(self);
                 self.compose(next)
+            }
+            Command::SwarmBoard => {
+                self.modal = Modal::Board(crate::board::Board::default());
+                Action::Board
             }
             Command::AgentCycle => self.cycle_agent(true),
             Command::AgentCycleReverse => self.cycle_agent(false),
@@ -1889,11 +2301,22 @@ impl App {
             }
             Command::Exit => Action::Quit,
             Command::Projects => {
-                self.modal = Modal::Projects(Box::new(crate::projects::Projects::new(
-                    self.id.clone(),
-                    epoch_millis(),
-                )));
+                let mut projects = crate::projects::Projects::new(self.id.clone(), epoch_millis());
+                projects.notifications = self.settings.coordination_notifications();
+                self.modal = Modal::Projects(Box::new(projects));
                 Action::Projects
+            }
+            Command::Context => {
+                if self.id.is_some() {
+                    self.modal = Modal::Context(0);
+                }
+                Action::None
+            }
+            Command::ExportAttachment => {
+                if self.id.is_some() {
+                    self.modal = Modal::Attachments(0);
+                }
+                Action::None
             }
             Command::Workspaces => {
                 let (state, load) = crate::workspaces::Workspaces::new();
@@ -2053,6 +2476,16 @@ impl App {
     fn route(&mut self, key: &Key, width: usize) -> Option<Action> {
         use crate::{projects, workspaces};
         Some(match &mut self.modal {
+            Modal::Board(board) => {
+                if *key == Key::Escape {
+                    self.modal = Modal::None;
+                    Action::None
+                } else if let Some(id) = board.key(key) {
+                    Action::Switch(id)
+                } else {
+                    Action::None
+                }
+            }
             Modal::Projects(state) => match state.key(key) {
                 projects::Outcome::None => Action::None,
                 projects::Outcome::Back => {
@@ -2062,6 +2495,22 @@ impl App {
                 projects::Outcome::Open(id) => Action::Switch(id),
                 projects::Outcome::Refresh => Action::Projects,
                 projects::Outcome::Write(write) => Action::ProjectWrite(write),
+                projects::Outcome::Notifications(value) => {
+                    match self
+                        .settings
+                        .update(&["attention", "coordination"], value.clone())
+                    {
+                        Ok(()) => {
+                            if let Modal::Projects(projects) = &mut self.modal {
+                                projects.notifications = value;
+                            }
+                        }
+                        Err(error) => {
+                            self.status(format!("Could not save notifications: {error}"), true)
+                        }
+                    }
+                    Action::None
+                }
             },
             Modal::Workspaces(state) => match state.key(key, width, &self.location.directory) {
                 workspaces::Outcome::None => Action::None,
@@ -2103,6 +2552,22 @@ impl App {
         };
         match key {
             Key::Escape => self.modal = Modal::Decisions(0),
+            Key::Ctrl('o') => {
+                let current = self.decisions.iter().any(|current| {
+                    current.identity == draft.request.identity
+                        && current.same_content(&draft.request)
+                });
+                if current
+                    && (draft.request.location.is_none() || self.forms_fresh)
+                    && let Some(url) = draft
+                        .structured
+                        .as_ref()
+                        .and_then(decision::Structured::external_url)
+                {
+                    return Action::OpenUrl(url);
+                }
+                self.status("No current external link is available", true);
+            }
             Key::PageUp => draft.scroll = draft.scroll.saturating_sub((height / 4).max(1)),
             Key::PageDown => draft.scroll = draft.scroll.saturating_add((height / 4).max(1)),
             Key::Tab => {
@@ -2126,6 +2591,10 @@ impl App {
                     self.status("Waiting for fresh Location Forms; nothing was sent", false);
                     return Action::None;
                 }
+                if !current.same_content(&draft.request) {
+                    self.status("The request changed; reopen it before answering", true);
+                    return Action::None;
+                }
                 let action = draft.selected.and_then(|i| draft.request.actions.get(i));
                 let Some(selected) = current
                     .actions
@@ -2135,13 +2604,35 @@ impl App {
                     self.status("Choose an action with Tab before confirming", true);
                     return Action::None;
                 };
-                return match current.control(selected, &draft.answer.text) {
+                let answer = if current.actions[selected] == "Reply" {
+                    match &draft.structured {
+                        Some(structured) => match structured.answer() {
+                            Ok(answer) => answer,
+                            Err(error) => {
+                                self.status(error.to_string(), true);
+                                return Action::None;
+                            }
+                        },
+                        None => draft.answer.text.clone(),
+                    }
+                } else {
+                    String::new()
+                };
+                return match current.control(selected, &answer) {
                     Ok(call) => Action::Control(Identity::Decision(identity), call, "Decision"),
                     Err(error) => {
                         self.status(error.to_string(), true);
                         Action::None
                     }
                 };
+            }
+            key if draft.structured.is_some() => {
+                if let Some(structured) = &mut draft.structured {
+                    if matches!(key, Key::Ctrl('n' | 'p')) {
+                        draft.scroll = 0;
+                    }
+                    structured.key(key);
+                }
             }
             key if draft.request.input_hint.is_some() => {
                 draft
@@ -2178,7 +2669,9 @@ impl App {
             self.status("This Session is archived", true);
             return Action::None;
         }
-        let Some(prompt) = Prompt::from_draft(&self.draft, delivery) else {
+        let Some(prompt) =
+            Prompt::from_draft(&self.draft, delivery, &self.commands, &self.skill_catalog)
+        else {
             return Action::None;
         };
         if !crate::target::ready(self) {
@@ -2230,6 +2723,11 @@ impl App {
                 .iter()
                 .find(|p| p.identity == draft.request.identity)
         {
+            if !draft.request.same_content(current) {
+                draft.structured = current.structured();
+                draft.answer.clear();
+                draft.selected = None;
+            }
             let action = draft
                 .selected
                 .and_then(|index| draft.request.actions.get(index));
@@ -2268,6 +2766,7 @@ pub(crate) async fn run(
     let mut terminal = Terminal::open()?;
     let mut app = App::new(location, selection);
     app.apply_settings(crate::settings::Settings::load());
+    app.actions.models = Some(crate::cycle::load());
     let mut ticks = interval(Duration::from_millis(35));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -2353,6 +2852,7 @@ pub(crate) async fn run(
                 crate::actions::arrive(&mut app);
             }
             Flow::Home(directory) => app.home(directory),
+            Flow::Landing => app.landing(),
             Flow::Lost => {
                 app.disconnected("Connection lost · retaining this view and draft");
                 if while_waiting(&mut terminal, &mut ticks, &mut app, sleep(RECONNECT))
@@ -2377,10 +2877,12 @@ async fn while_waiting<F: Future>(
         tokio::select! {
             output=&mut future=>return Ok(Some(output)),
             _=ticks.tick()=>{
+                if app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false {app.attention_player.apply(crate::attention::Effect::Stop);}
                 let dimensions=terminal.size()?;
                 for key in terminal.keys()? {
                     if matches!(app.edit(key,dimensions),Action::Quit) {return Ok(None);}
                 }
+                terminal.mouse(app.settings.mouse())?;
                 terminal.title(crate::system::terminal_title(app).as_deref())?;
                 terminal.draw(view::frame(app,dimensions))?;
             }
@@ -2426,10 +2928,7 @@ async fn open(
             .and_then(|item| wire::field(item, "id"))
             .map(str::to_owned);
     }
-    let scope = match id.as_ref() {
-        Some(id) => json!({"session":id}),
-        None => json!({"global":{}}),
-    };
+    let scope = json!({"global":{}});
     let subscription = timeout(
         wire::READ_TIMEOUT,
         client.subscribe(
@@ -2570,6 +3069,17 @@ fn session_call(operation: &'static str, id: &str, payload: Value) -> Call {
     }
 }
 
+fn settled_model(app: &mut App, session: &str, serialized: &str) {
+    let Ok(model) = serde_json::from_str::<Value>(serialized) else {
+        return;
+    };
+    crate::cycle::commit(app, &model);
+    let key = Some(session.to_owned());
+    if app.preferred_models.get(&key) == Some(&model) {
+        app.preferred_models.remove(&key);
+    }
+}
+
 pub(crate) fn new_id(prefix: &str) -> io::Result<String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2618,17 +3128,30 @@ fn admit(
     client: &Client,
     prompt: Prompt,
 ) -> io::Result<()> {
-    let Some(session) = &app.id else {
+    let Some(session) = app.id.clone() else {
         return Ok(());
     };
-    if let Some(agent) = app.preferred_agents.get(&app.id) {
+    if app.editor_uncertain
+        && prompt.command.is_none()
+        && prompt.skill.is_none()
+        && app.settings.editor_context()
+    {
+        app.status(
+            "Editor context was not confirmed; change or clear the selection before sending",
+            true,
+        );
+        return Ok(());
+    }
+    if prompt.skill.is_none()
+        && let Some(agent) = app.preferred_agents.get(&app.id)
+    {
         if wire::field(&app.transcript.info, "agent") != Some(agent.as_str()) {
             let identity = Identity::Agent(session.clone(), agent.clone());
             if app.uncertain.contains(&identity) {
                 app.status("Agent switch is unresolved; refresh before sending", true);
                 return Ok(());
             }
-            let call = session_call("session.switchAgent", session, json!({"agent":agent}));
+            let call = session_call("session.switchAgent", &session, json!({"agent":agent}));
             let mutation = Mutation::Control(identity, "Switch agent");
             app.busy = Some(mutation.clone());
             app.auto_prompt = Some((app.epoch.clone(), session.clone(), prompt));
@@ -2637,22 +3160,41 @@ fn admit(
         }
         app.preferred_agents.remove(&app.id);
     }
-    if let Some(model) = app.preferred_models.get(&app.id) {
+    if prompt.skill.is_none()
+        && let Some(model) = app.preferred_models.get(&app.id)
+    {
         if app.transcript.info["model"] != *model {
             let identity = Identity::Model(session.clone(), model.to_string());
             if app.uncertain.contains(&identity) {
                 app.status("Model switch is unresolved; refresh before sending", true);
                 return Ok(());
             }
-            let call = session_call("session.switchModel", session, json!({"model":model}));
+            let call = session_call("session.switchModel", &session, json!({"model":model}));
             let mutation = Mutation::Control(identity, "Switch model");
             app.busy = Some(mutation.clone());
             app.auto_prompt = Some((app.epoch.clone(), session.clone(), prompt));
             write(jobs, client, mutation, call);
             return Ok(());
         }
-        app.preferred_models.remove(&app.id);
+        let model = model.clone();
+        settled_model(app, &session, &model.to_string());
     }
+    let prompt = match prompt_action(app, prompt) {
+        PromptAction::Editor(text, prompt) => {
+            let call = editor_context_call(&session, new_id("msg")?, text);
+            let epoch = app.epoch.clone();
+            let client = client.clone();
+            let target = session.clone();
+            let selection = app.editor_selection.clone().unwrap_or_default();
+            app.busy = Some(Mutation::Admitted);
+            jobs.spawn(async move {
+                let result = wire::read(&client, call.operation, call.scope, call.request).await;
+                Reply::EditorSent(target, epoch, selection, prompt, result)
+            });
+            return Ok(());
+        }
+        PromptAction::Normal(prompt) => prompt,
+    };
     let submission = Submission {
         id: new_id("msg")?,
         prompt,
@@ -2660,7 +3202,18 @@ fn admit(
         epoch: app.epoch.clone(),
         admitted: None,
     };
-    let call = submission.admission(session);
+    if !submission.prompt.files.is_empty() {
+        let client = client.clone();
+        let epoch = app.epoch.clone();
+        app.busy = Some(Mutation::Admitted);
+        jobs.spawn(async move {
+            let result =
+                crate::clipboard::upload(&client, &session, &submission.prompt.files).await;
+            Reply::Uploaded(session, epoch, submission, result)
+        });
+        return Ok(());
+    }
+    let call = submission.admission(&session);
     if app.draft.text == submission.prompt.text {
         app.draft.clear();
     }
@@ -2670,11 +3223,72 @@ fn admit(
     Ok(())
 }
 
+fn editor_context_call(session: &str, id: String, text: String) -> Call {
+    Call {
+        operation: "session.synthetic",
+        scope: Scope::Session(session.to_owned()),
+        request: json!({"params":{"sessionID":session},"payload":{"id":id,"text":text,"resume":false}}),
+    }
+}
+
+enum PromptAction {
+    Editor(String, Prompt),
+    Normal(Prompt),
+}
+
+fn prompt_action(app: &App, prompt: Prompt) -> PromptAction {
+    if !prompt.editor_done
+        && prompt.skill.is_none()
+        && prompt.command.is_none()
+        && app.settings.editor_context()
+        && !app.editor_sent
+        && let Some(text) = app
+            .editor_selection
+            .as_ref()
+            .and_then(crate::editor::context)
+    {
+        return PromptAction::Editor(text, prompt);
+    }
+    PromptAction::Normal(prompt)
+}
+
+fn editor_settled(
+    app: &mut App,
+    id: &str,
+    epoch: &str,
+    selection: &Value,
+    mut prompt: Prompt,
+    result: io::Result<Value>,
+) -> Option<Prompt> {
+    if app.id.as_deref() != Some(id) || app.epoch != epoch {
+        return None;
+    }
+    app.busy = None;
+    match result {
+        Ok(_) => {
+            if app.editor_selection.as_ref() == Some(selection) {
+                app.editor_sent = true;
+            }
+            prompt.editor_done = true;
+            Some(prompt)
+        }
+        Err(error) => {
+            app.editor_uncertain = true;
+            app.status(
+                format!("Editor context was not confirmed: {error} · draft retained"),
+                true,
+            );
+            None
+        }
+    }
+}
+
 enum Flow {
     Resume,
     Quit,
     Switch(String),
     Home(String),
+    Landing,
     Lost,
 }
 
@@ -2698,6 +3312,16 @@ async fn connected(
     let mut reading_forms = false;
     app.forms_fresh = false;
     let mut next_refresh = Instant::now() + Duration::from_secs(10);
+    let mut next_editor = Instant::now();
+    let (editor_tx, mut editor_rx) = tokio::sync::mpsc::channel(32);
+    let (editor_directory, directory_rx) =
+        tokio::sync::watch::channel(app.location.directory.clone());
+    {
+        jobs.spawn(async move {
+            crate::editor_socket::run(directory_rx, editor_tx).await;
+            Reply::EditorSocketClosed
+        });
+    }
     let mut needs_chrome = true;
     let mut reading_chrome = false;
     let mut needs_accounting = false;
@@ -2715,7 +3339,209 @@ async fn connected(
         let client = client.clone();
         jobs.spawn(async move { Reply::Owner(crate::browse::owner(&client, id).await) });
     }
+    if let Some(id) = app.id.clone() {
+        let client = client.clone();
+        jobs.spawn(async move {
+            let recall = crate::recall::load(&client, &id).await;
+            Reply::Recall(id, recall)
+        });
+    }
+    for (id, state) in &mut app.attention.states {
+        let key = (id.clone(), state.initial_generation());
+        if app
+            .attention_initial
+            .get(&key)
+            .is_some_and(|receiver| receiver.borrow().is_none() && receiver.has_changed().is_err())
+        {
+            state.refresh_initial();
+        }
+    }
+    app.attention.reconnect();
+    let mut attention_settings = app.settings.attention().clone();
+    {
+        let client = client.clone();
+        jobs.spawn(async move { Reply::AttentionProjects(crate::projects::load(&client).await) });
+    }
     loop {
+        if attention_settings != *app.settings.attention() {
+            attention_settings = app.settings.attention().clone();
+            app.attention.available();
+        }
+        app.attention
+            .deliver_quotas(app.settings.attention(), app.terminal_focused, |effect| {
+                app.attention_player.apply(effect)
+            });
+        editor_directory.send_if_modified(|directory| {
+            if *directory == app.location.directory {
+                return false;
+            }
+            directory.clone_from(&app.location.directory);
+            app.editor_selection = None;
+            app.editor_sent = false;
+            app.editor_uncertain = false;
+            app.editor_connected = false;
+            true
+        });
+        for (owner, attention) in &mut app.attention.states {
+            for generation in attention.initial_checks() {
+                let id = owner.clone();
+                let client = client.clone();
+                let (send, receive) = tokio::sync::watch::channel(None);
+                app.attention_initial
+                    .retain(|(session, _), _| session != owner);
+                app.attention_initial
+                    .insert((owner.clone(), generation), receive);
+                jobs.spawn(async move {
+                    let result = wire::read(
+                        &client,
+                        "session.autonomy.get",
+                        Scope::Session(id.clone()),
+                        json!({"params":{"sessionID":id}}),
+                    )
+                    .await
+                    .map(|value| value["data"].clone())
+                    .map_err(|error| error.to_string());
+                    let _ = send.send(Some(result));
+                    Reply::AttentionInitial
+                });
+            }
+            if let Some((generation, event)) = attention.failure() {
+                let id = owner.clone();
+                let client = client.clone();
+                let epoch = app.epoch.clone();
+                jobs.spawn(async move {
+                    let result = wire::read(
+                        &client,
+                        "session.get",
+                        Scope::Session(id.clone()),
+                        json!({"params":{"sessionID":id}}),
+                    )
+                    .await
+                    .map(|value| value["data"].clone());
+                    Reply::AttentionFailure(id, epoch, generation, event, result)
+                });
+            }
+            if let Some((generation, completed)) = attention.settlement()
+                && let Some(mut initial) = app
+                    .attention_initial
+                    .get(&(owner.clone(), attention.initial_generation()))
+                    .cloned()
+            {
+                let id = owner.clone();
+                let client = client.clone();
+                let epoch = app.epoch.clone();
+                jobs.spawn(async move {
+                let result = async {
+                    while initial.borrow().is_none() {
+                        initial.changed().await.map_err(|_| io::Error::other("initial autonomy unavailable"))?;
+                    }
+                    let initial = initial.borrow().clone().expect("initial autonomy ready").map_err(io::Error::other)?;
+                    client.call("session.wait", Scope::Session(id.clone()), wire::encode(json!({"params":{"sessionID":id}}))).await.map_err(|_|io::Error::other("session wait unavailable"))?;
+                    let params = json!({"params":{"sessionID":id}});
+                    let (session, final_state, subagents) = tokio::try_join!(
+                        wire::read(&client,"session.get",Scope::Session(id.clone()),params.clone()),
+                        wire::read(&client,"session.autonomy.get",Scope::Session(id.clone()),params),
+                        wire::read(&client,"session.subagent.list",Scope::Session(id.clone()),crate::composer::tasks_request(&id,None)),
+                    )?;
+                    let location = Location {
+                        directory: session["data"]["location"]["directory"].as_str().ok_or_else(|| io::Error::other("session location unavailable"))?.to_owned(),
+                        workspace_id: session["data"]["location"]["workspaceID"].as_str().map(str::to_owned),
+                    };
+                    let shells = wire::read(&client,"shell.list",Scope::Location(location),json!({"query":{}})).await?;
+                    Ok(json!({"initial":initial,"session":session["data"],"final":final_state["data"],"subagents":subagents["data"],"shells":shells["data"]}))
+                }.await;
+                Reply::AttentionSettled(id,epoch,generation,completed,result)
+            });
+            }
+            for (category, request, event, serial) in attention.checks() {
+                let id = owner.clone();
+                let epoch = app.epoch.clone();
+                let client = client.clone();
+                jobs.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if event["data"]["form"]["sessionID"] == "global" {
+                        let Some(directory) = event["location"]["directory"].as_str() else {
+                            return Reply::Attention(
+                                id,
+                                epoch,
+                                category,
+                                request,
+                                event,
+                                serial,
+                                Err(io::Error::other("Location Form location unavailable")),
+                            );
+                        };
+                        let location = Location {
+                            directory: directory.to_owned(),
+                            workspace_id: event["location"]["workspaceID"]
+                                .as_str()
+                                .map(str::to_owned),
+                        };
+                        let mut place = json!({"directory":location.directory});
+                        if let Some(workspace) = &location.workspace_id {
+                            place["workspace"] = json!(workspace);
+                        }
+                        let result = wire::read(
+                            &client,
+                            "form.request.list",
+                            Scope::Location(location.clone()),
+                            json!({"query":{"location":place}}),
+                        )
+                        .await
+                        .and_then(|value| {
+                            if value["location"]["directory"] != location.directory
+                                || value["location"]["workspaceID"].as_str()
+                                    != location.workspace_id.as_deref()
+                            {
+                                return Err(io::Error::other("Location Form list mismatch"));
+                            }
+                            Ok(value)
+                        });
+                        return Reply::Attention(
+                            id, epoch, category, request, event, serial, result,
+                        );
+                    }
+                    let operation = match category.as_str() {
+                        "form" => "session.form.list",
+                        "question" => "session.question.list",
+                        "guardrail" => "session.guardrail.request.list",
+                        _ => "session.permission.list",
+                    };
+                    let scope = if category == "form" {
+                        Scope::Form(id.clone())
+                    } else {
+                        Scope::Session(id.clone())
+                    };
+                    let result = wire::read(
+                        &client,
+                        operation,
+                        scope,
+                        json!({"params":{"sessionID":id}}),
+                    )
+                    .await;
+                    let result = match result {
+                        Ok(mut value) => {
+                            match wire::read(
+                                &client,
+                                "session.get",
+                                Scope::Session(id.clone()),
+                                json!({"params":{"sessionID":id}}),
+                            )
+                            .await
+                            {
+                                Ok(session) => {
+                                    value["attentionSession"] = session["data"].clone();
+                                    Ok(value)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    Reply::Attention(id, epoch, category, request, event, serial, result)
+                });
+            }
+        }
         if needs_mcp && !reading_mcp {
             let client = client.clone();
             let location = app.location.clone();
@@ -2834,7 +3660,22 @@ async fn connected(
         }
         tokio::select! {
             biased;
-            kind=async {match &mut app.modal {Modal::Projects(state)=>crate::projects::next(&mut state.events).await,_=>None}}, if matches!(&app.modal,Modal::Projects(state) if state.events.is_some())=>{
+            Some(event)=editor_rx.recv()=>{
+                if event["method"]=="editor.connected" {app.editor_connected=true;}
+                if event["method"]=="editor.disconnected" {app.editor_connected=false;}
+                if event["method"]=="at_mentioned" && let (Some(path),Some(start),Some(end))=(event["params"]["filePath"].as_str(),event["params"]["lineStart"].as_u64(),event["params"]["lineEnd"].as_u64()) {app.draft.reference(path,&app.location.directory,start,end);}
+                if app.settings.editor_context() && event["method"]=="selection_changed" && let Some(selection)=crate::editor_socket::selection(&event["params"]) && app.editor_selection.as_ref()!=Some(&selection) {
+                    app.editor_selection=Some(selection);app.editor_sent=false;app.editor_uncertain=false;
+                }
+            }
+            (kind, event)=async {match &mut app.modal {
+                Modal::Projects(state)=>(crate::projects::next(&mut state.events).await,None),
+                Modal::Board(board)=>{let event=match &mut board.events {Some(events)=>events.next().await.ok().flatten().and_then(|event|wire::decode(event).ok()),None=>None};(None,Some(event))},
+                _=>std::future::pending().await
+            }}, if matches!(&app.modal,Modal::Projects(state) if state.events.is_some()) || matches!(&app.modal,Modal::Board(board) if board.events.is_some())=>{
+                if let (Modal::Board(board),Some(event))=(&mut app.modal,event) {
+                    if let Some(event)=event {board.event(&event);} else {board.events=None;board.error=Some("Swarm event stream disconnected".into());}
+                }
                 if let (Modal::Projects(state),Some(kind))=(&mut app.modal,kind) && crate::projects::refreshes(&kind) && !state.scheduled {
                     state.scheduled=true;
                     let client=client.clone();
@@ -2848,11 +3689,14 @@ async fn connected(
                 let event=match event {Ok(Some(value))=>wire::decode(value),_=>return Ok(Flow::Lost)};
                 let Ok(event)=event else {return Ok(Flow::Lost);};
                 if wire::field(&event,"sourceEpoch").is_some_and(|source|source!=app.epoch) {return Ok(Flow::Lost);}
-                if matches!(wire::field(&event,"type"),Some("vcs.branch.updated" | "agent.updated")) {
+                if matches!(wire::field(&event,"type"),Some("vcs.branch.updated" | "agent.updated" | "command.updated" | "skill.updated")) {
                     needs_chrome = true;
                 }
                 if matches!(wire::field(&event,"type"),Some("mcp.status.changed" | "mcp.tools.changed")) {
                     needs_mcp = true;
+                }
+                if wire::field(&event,"type")==Some("server.connected") {
+                    app.attention.available();
                 }
                 if let (Modal::Usage(usage),Some(kind))=(&mut app.modal,wire::field(&event,"type"))
                     && let Some(request) = usage.event(kind) {
@@ -2867,6 +3711,15 @@ async fn connected(
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         Reply::Projects(crate::projects::load(&client).await)
                     });
+                }
+                if app.attention.event(app.settings.attention(),&event,app.terminal_focused,|effect|app.attention_player.apply(effect))
+                    && let Some(body)=event["data"]["body"].as_str() {
+                    let title=event["data"]["title"].as_str().unwrap_or("Quota");
+                    crate::actions::toast(app,crate::actions::Variant::Warning,Some(title),body,5000);
+                }
+                if wire::field(&event,"type").is_some_and(|kind|kind.starts_with("coordination.") || kind=="server.connected") {
+                    let client=client.clone();
+                    jobs.spawn(async move {Reply::AttentionProjects(crate::projects::load(&client).await)});
                 }
                 if app.id.is_none() { continue; }
                 if wire::field(&event["data"],"sessionID")==app.id.as_deref() {
@@ -2891,13 +3744,51 @@ async fn connected(
                     app.composer.dirty = true;
                 }
                 if syncing {
-                    if buffered.len()>=EVENT_LIMIT {return Ok(Flow::Lost);}
-                    buffered.push(event);
+                    let owner=app.id.as_deref();
+                    let relevant=if event.get("durable").is_some() {wire::field(&event["durable"],"aggregateID")==owner} else {wire::field(&event["data"],"sessionID")==owner || wire::field(&event["data"],"rootSessionID")==owner};
+                    if relevant {
+                        if buffered.len()>=EVENT_LIMIT {return Ok(Flow::Lost);}
+                        buffered.push(event);
+                    }
                 } else if !apply_event(app,&event,&mut needs_sync) {return Ok(Flow::Lost);}
             }
             result=jobs.join_next(), if !jobs.is_empty()=>{
                 let Some(Ok(result))=result else {return Ok(Flow::Lost);};
                 match result {
+                    Reply::Uploaded(id,epoch,mut submission,result)=>{
+                        if app.id.as_deref()==Some(id.as_str()) && app.epoch==epoch {
+                            match result {
+                                Ok(mut files)=>{
+                                    for (file,mention) in files.iter_mut().zip(&submission.prompt.mentions) {file["mention"]=mention.clone();}
+                                    submission.prompt.uploaded.extend(files);
+                                    let call=submission.admission(&id);
+                                    if app.draft.text==submission.prompt.text && app.draft.attachments()==submission.prompt.files {app.draft.clear();}
+                                    app.receipt=Some(submission);
+                                    write(&mut jobs,client,Mutation::Admitted,call);
+                                }
+                                Err(error)=>{
+                                    app.busy=None;
+                                    app.status(format!("Attachment upload failed: {error} · draft retained"),true);
+                                }
+                            }
+                        }
+                    }
+                    Reply::Clipboard(epoch,id,result)=>{
+                        if app.epoch==epoch && app.id==id {
+                            match result {
+                                Ok(content)=>app.paste_content(content),
+                                Err(error)=>app.status(format!("Clipboard read failed: {error}"),true),
+                            }
+                        }
+                    }
+                    Reply::Attachment(id,epoch,serial,result)=>{
+                        if app.id.as_deref()==Some(&id) && app.epoch==epoch && matches!(app.modal,Modal::AttachmentLoading(current) if current==serial) {
+                            match result.and_then(|bytes|crate::attachment::save(&bytes)) {
+                                Ok(path)=>{app.modal=Modal::None;app.status(format!("Attachment exported to {}",path.display()),false);},
+                                Err(error)=>{app.modal=Modal::Attachments(0);app.status(format!("Attachment export failed: {error}"),true)},
+                            }
+                        }
+                    }
                     Reply::Accounting(id,diagnostics,usage)=>{
                         reading_accounting=false;
                         if app.id.as_deref()==Some(id.as_str()) {
@@ -2928,11 +3819,59 @@ async fn connected(
                         if let Some(agents) = data.agents { app.agents = agents; }
                         if let Some(providers) = data.providers { app.providers = providers; }
                         if let Some(models) = data.models { app.models = models; }
+                        if let Some(commands) = data.commands { app.commands = commands; }
+                        if let Some(skills) = data.skills { app.skill_catalog = skills; }
                     }
                     Reply::Projects(result)=>if let Modal::Projects(state)=&mut app.modal {
                         state.scheduled=false;
                         state.apply(result,epoch_millis());
                         crate::browse::focus(app);
+                    },
+                    Reply::Board(id,result)=>if app.id.as_deref()==Some(id.as_str()) && let Modal::Board(board)=&mut app.modal {
+                        match result { Ok((data,events))=>{board.data=data;board.events=Some(events)}, Err(error)=>board.error=Some(error) }
+                    },
+                    Reply::Recall(id,result)=>if app.id.as_deref()==Some(id.as_str()) {
+                        match result {Ok(mut recall)=>{for mut event in std::mem::take(&mut app.recall.entries) {event["type"]=json!("session.recall.recorded");recall.event(&event);} app.recall=recall;},Err(error)=>app.status(format!("Recall history unavailable: {error}"),true)}
+                    },
+                    Reply::Editor(directory,result)=>{
+                        app.editor_loading=false;
+                        if !app.editor_connected && app.location.directory==directory && let Ok(selection)=result && selection!=app.editor_selection {app.editor_selection=selection;app.editor_sent=false;app.editor_uncertain=false;}
+                    },
+                    Reply::EditorSocketClosed=>{},
+                    Reply::AttentionInitial=>{},
+                    Reply::AttentionProjects(result)=>{
+                        app.attention.masters=result.ok().map(|snapshot|snapshot.projects.into_iter().map(|project|project.master.session).collect());
+                        for state in app.attention.states.values_mut() {state.masters=app.attention.masters.clone();}
+                    },
+                    Reply::AttentionFailure(id,epoch,generation,event,result)=>{
+                        if app.epoch==epoch && let Ok(session)=result && let Some(attention)=app.attention.states.get_mut(&id) {
+                            attention.confirm_failure(generation,&event,&session,app.settings.attention(),app.terminal_focused,|effect|app.attention_player.apply(effect));
+                        }
+                    },
+                    Reply::AttentionSettled(id,epoch,generation,completed,result)=>{
+                        if app.epoch==epoch && let Some(attention)=app.attention.states.get_mut(&id) {
+                            if let Ok(snapshot)=result {
+                                attention.finish(generation,completed,&snapshot,app.settings.attention(),app.terminal_focused,|effect|app.attention_player.apply(effect));
+                            } else {
+                                attention.settlement_failed(generation);
+                            }
+                        }
+                    },
+                    Reply::Attention(id,epoch,category,request,event,serial,result)=>{
+                        if app.epoch==epoch && let Some(attention)=app.attention.states.get_mut(&id) {
+                            let pending=result.ok().and_then(|value|{attention.child=value["attentionSession"]["parentID"].is_string();value["data"].as_array().map(|items|items.iter().any(|item|item["id"]==request && (event["data"]["form"]["sessionID"]!="global" || item["sessionID"]=="global")))});
+                            if let Some(pending)=pending {
+                                let session=if id.starts_with("global\0") {"global"} else {&id};
+                                attention.confirm(session,(&category,&request,&event,serial),pending,app.settings.attention(),app.terminal_focused,|effect|app.attention_player.apply(effect));
+                            } else {
+                                attention.check_failed(&category,&request,serial);
+                            }
+                        }
+                    },
+                    Reply::EditorSent(id,epoch,selection,prompt,result)=>{
+                        if let Some(prompt)=editor_settled(app,&id,&epoch,&selection,prompt,result) {
+                            admit(app,&mut jobs,client,prompt)?;
+                        }
                     },
                     Reply::ProjectWrite(write,result)=>{
                         let open=if let Modal::Projects(state)=&mut app.modal {state.settle(&write,result)} else {None};
@@ -3144,10 +4083,13 @@ async fn connected(
                                 app.status(format!("Session creation {}",error.description()),true);
                             }
                             (Mutation::Admitted,Ok(result))=>{
+                                let mut skill_sent=false;
                                 if let (Some(id),Some(receipt))=(&app.id,&mut app.receipt)
-                                    && receipt.accept(id,result) && let Some(admitted)=&receipt.admitted {
-                                    app.transcript.record_pending(admitted.clone());
+                                    && receipt.accept(id,result) {
+                                    skill_sent=receipt.prompt.skill.is_some();
+                                    if let Some(admitted)=&receipt.admitted {app.transcript.record_pending(admitted.clone());}
                                 }
+                                if skill_sent {app.receipt=None;app.status("Skill loaded",false);}
                             }
                             (Mutation::Woken,Ok(result))=>{
                                 if let (Some(id),Some(receipt))=(&app.id,&mut app.receipt) && receipt.accept(id,result) {
@@ -3164,7 +4106,7 @@ async fn connected(
                             (Mutation::Control(identity,label),Ok(result))=>{
                                 if matches!(&identity,Identity::Autonomy(..)) {app.autonomy=result["data"].clone();}
                                 if matches!(identity,Identity::Decision(_)) {app.modal=Modal::Decisions(0);app.decision_draft=None;}
-                                if matches!(&identity,Identity::Model(..)) {app.preferred_models.remove(&app.id);}
+                                if let Identity::Model(session,model)=&identity {settled_model(app,session,model);}
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
                                 app.status(format!("{label} accepted"),false);
                             }
@@ -3180,6 +4122,16 @@ async fn connected(
             }
             _=ticks.tick()=>{
                 let dimensions=terminal.size()?;
+                if app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false {app.attention_player.apply(crate::attention::Effect::Stop);}
+                if Instant::now()>=next_editor && !app.editor_connected && !app.editor_loading && app.settings.editor_context() && (std::env::var("ZED_TERM").as_deref()==Ok("true") || std::env::var("TERM_PROGRAM").is_ok_and(|value|value.eq_ignore_ascii_case("zed"))) {
+                    next_editor=Instant::now()+Duration::from_secs(3);
+                    app.editor_loading=true;
+                    let directory=app.location.directory.clone();
+                    jobs.spawn_blocking(move || {
+                        let result=crate::editor::zed_path().ok_or_else(||"Zed database unavailable".to_owned()).and_then(|path|crate::editor::zed(&path,std::path::Path::new(&directory)));
+                        Reply::Editor(directory,result)
+                    });
+                }
                 if Instant::now()>=next_refresh {
                     next_refresh=Instant::now()+Duration::from_secs(10);
                     needs_forms|=!reading_forms;
@@ -3269,6 +4221,19 @@ async fn connected(
                             Ok(())=>if let Modal::Mcp(state)=&mut app.modal {state.copied=true;},
                             Err(error)=>crate::actions::toast(app,crate::actions::Variant::Error,None,error.to_string(),5000),
                         },
+                        Action::Clipboard=>{
+                            let epoch=app.epoch.clone();let id=app.id.clone();
+                            jobs.spawn(async move {
+                                let result=tokio::task::spawn_blocking(||crate::clipboard::read_with(crate::clipboard::read))
+                                    .await.map_err(io::Error::other).and_then(|result|result);
+                                Reply::Clipboard(epoch,id,result)
+                            });
+                        }
+                        Action::OpenUrl(url)=>if let Err(error)=crate::services::browse(&url) {app.status(format!("Could not open link: {error}"),true)},
+                        Action::Attachment(digest,serial)=>if let Some(id)=app.id.clone() {
+                            let client=client.clone();let epoch=app.epoch.clone();
+                            jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
+                        },
                         Action::Refresh=>{needs_sync|=app.id.is_some();needs_forms=true;app.forms_fresh=false;}
                         Action::Older if !app.paging && !syncing && app.fresh=>{
                             if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
@@ -3315,10 +4280,21 @@ async fn connected(
                         },
                         Action::Create(_)=>app.status("Waiting for Location or Session state; no Session was created",false),
                         Action::Home(directory)=>return Ok(Flow::Home(directory)),
+                        Action::Landing=>{
+                            if app.receipt.as_ref().is_some_and(|item|matches!(item.state,SendState::Uncertain|SendState::NeedWake)) {
+                                app.status("Resolve the current send receipt before switching Sessions",true);
+                            } else {
+                                return Ok(Flow::Landing);
+                            }
+                        },
                         Action::Projects=>{
                             let client=client.clone();
                             jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
                         }
+                        Action::Board=>if let Some(id)=app.id.clone() {
+                            let client=client.clone();
+                            jobs.spawn(async move {let result=crate::board::load(&client,&id).await;Reply::Board(id,result)});
+                        },
                         Action::ProjectWrite(write)=>{
                             let client=client.clone();
                             jobs.spawn(async move {
@@ -3351,6 +4327,7 @@ async fn connected(
                         _=>{}
                     }
                 }
+                terminal.mouse(app.settings.mouse())?;
                 terminal.title(crate::system::terminal_title(app).as_deref())?;
                 terminal.draw(view::frame(app,dimensions))?;
             }
@@ -3417,6 +4394,9 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
             app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
         }
     }
+    if result != Event::Ignored || kind == "form.created" {
+        app.recall.event(event);
+    }
     app.reconcile_receipt();
     true
 }
@@ -3437,6 +4417,1071 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editor_context_precedes_prompt_only_when_enabled_and_present() {
+        for (enabled, present) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_test".into()),
+            );
+            app.settings = crate::settings::Settings::default();
+            app.settings
+                .update(&["prompt", "editor"], json!(enabled))
+                .unwrap();
+            if present {
+                app.editor_selection = Some(
+                    json!({"filePath":"/repo/a.rs","ranges":[{"text":"x","selection":{"start":{"line":1,"character":1},"end":{"line":1,"character":2}}}]}),
+                );
+            }
+            app.draft.insert("hello");
+            let prompt = Prompt::from_draft(&app.draft, Delivery::Queue, &[], &[]).unwrap();
+            let mut operations = Vec::new();
+            let prompt = match prompt_action(&app, prompt) {
+                PromptAction::Editor(text, prompt) => {
+                    assert!(text.contains("/repo/a.rs"));
+                    let call = editor_context_call("ses_test", "msg_context".into(), text);
+                    assert_eq!(call.request["payload"]["resume"], false);
+                    operations.push(call.operation);
+                    let selection = app.editor_selection.clone().unwrap();
+                    let epoch = app.epoch.clone();
+                    let prompt = editor_settled(
+                        &mut app,
+                        "ses_test",
+                        &epoch,
+                        &selection,
+                        prompt,
+                        Ok(json!({})),
+                    )
+                    .unwrap();
+                    match prompt_action(&app, prompt) {
+                        PromptAction::Normal(prompt) => prompt,
+                        PromptAction::Editor(_, _) => panic!("context repeated"),
+                    }
+                }
+                PromptAction::Normal(prompt) => prompt,
+            };
+            let submission = Submission {
+                id: "msg_test".into(),
+                prompt,
+                state: SendState::Admitting,
+                epoch: "epoch".into(),
+                admitted: None,
+            };
+            operations.push(submission.admission("ses_test").operation);
+            let expected = if enabled && present {
+                vec!["session.synthetic", "session.prompt"]
+            } else {
+                vec!["session.prompt"]
+            };
+            assert_eq!(operations, expected);
+        }
+    }
+
+    #[test]
+    fn editor_mention_is_kept_in_prompt_files() {
+        let mut draft = Editor::default();
+        draft.reference("/repo/a.rs", "/repo", 2, 4);
+        let prompt = Prompt::from_draft(&draft, Delivery::Queue, &[], &[]).unwrap();
+        assert_eq!(prompt.text, "@a.rs#2-4 ");
+        assert_eq!(prompt.uploaded[0]["uri"], "file:///repo/a.rs?start=2&end=4");
+        assert_eq!(prompt.uploaded[0]["mention"]["text"], "@a.rs#2-4");
+    }
+
+    #[test]
+    fn swarm_board_command_opens_and_navigates_roster() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        assert!(matches!(app.run(Command::SwarmBoard, 100), Action::Board));
+        let Modal::Board(board) = &mut app.modal else {
+            panic!("board did not open")
+        };
+        board.data = json!({"nodes":[{"sessionID":"ses_test","title":"Root","role":"master","state":"running"},{"sessionID":"ses_child","title":"Child","role":"subagent","state":"waiting"}]});
+        assert!(
+            view::frame(&app, (100, 30))
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Child") && line.text.contains("waiting"))
+        );
+        app.edit(Key::Down, (100, 30));
+        assert!(matches!(app.edit(Key::Enter,(100,30)),Action::Switch(id) if id=="ses_child"));
+    }
+
+    #[test]
+    fn editor_selection_is_shown_as_pending_and_sent() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.editor_selection = Some(
+            json!({"filePath":"/repo/a.rs","ranges":[{"text":"x","selection":{"start":{"line":1,"character":1},"end":{"line":1,"character":2}}}]}),
+        );
+        let lines = view::frame(&app, (100, 30)).lines;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("/repo/a.rs") && line.text.contains("pending"))
+        );
+        app.editor_sent = true;
+        assert!(
+            view::frame(&app, (100, 30))
+                .lines
+                .iter()
+                .any(|line| line.text.contains("/repo/a.rs") && line.text.contains("sent"))
+        );
+    }
+
+    #[test]
+    fn recall_event_appears_in_transcript_and_expands() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let event = json!({"id":"evt_recall","type":"session.recall.recorded","created":1000,"data":{"sessionID":"ses_test","key":"key","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected"}],"elapsedMs":25,"injectedTokens":35}});
+        assert!(apply_event(&mut app, &event, &mut false));
+        let frame = view::frame(&app, (100, 30));
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("Recalled 1 memory: guide"))
+            .unwrap();
+        let col = line.text.find('↺').unwrap();
+        app.edit(Key::Click { row, col }, (100, 30));
+        assert!(
+            view::frame(&app, (100, 30))
+                .lines
+                .iter()
+                .any(|line| line.text.contains("trigger prompt"))
+        );
+    }
+
+    #[test]
+    fn new_session_returns_to_home_without_creating_a_session() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: Some("workspace".into()),
+            },
+            Selection::Exact("ses_current".into()),
+        );
+        let size = (80, 24);
+        for character in "/new".chars() {
+            app.edit(Key::Char(character), size);
+        }
+        assert!(matches!(app.edit(Key::Enter, size), Action::Landing));
+        assert_eq!(app.location.workspace_id.as_deref(), Some("workspace"));
+        app.edit(Key::Ctrl('x'), size);
+        assert!(matches!(app.edit(Key::Char('n'), size), Action::Landing));
+        app.landing();
+        assert_eq!(app.location.workspace_id.as_deref(), Some("workspace"));
+        assert!(app.id.is_none());
+    }
+
+    #[test]
+    fn control_c_clears_a_focused_draft_before_exiting() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        app.draft.insert("keep typing");
+        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::None));
+        assert!(app.draft.text.is_empty());
+        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+        app.draft.insert("abc");
+        assert!(matches!(app.edit(Key::Ctrl('b'), size), Action::None));
+        app.edit(Key::Char('X'), size);
+        assert_eq!(app.draft.text, "abXc");
+    }
+
+    #[test]
+    fn unrecognized_slash_text_is_a_prompt() {
+        let mut draft = Editor::default();
+        draft.insert("/unknown argument");
+        let prompt = Prompt::from_draft(&draft, Delivery::Steer, &[], &[]).unwrap();
+        assert!(prompt.command.is_none());
+        assert_eq!(prompt.text, "/unknown argument");
+        draft.clear();
+        draft.insert("/summarize now");
+        let prompt =
+            Prompt::from_draft(&draft, Delivery::Steer, &[json!({"name":"summarize"})], &[])
+                .unwrap();
+        assert_eq!(prompt.command, Some(("summarize".into(), "now".into())));
+    }
+
+    #[test]
+    fn location_command_is_offered_and_inserts_its_arguments() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.commands = vec![json!({"name":"summarize", "description":"Summarize work"})];
+        let size = (80, 24);
+        for character in "/summarize".chars() {
+            app.edit(Key::Char(character), size);
+        }
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert_eq!(app.draft.text, "/summarize ");
+    }
+
+    #[test]
+    fn slash_enabled_skill_is_offered_and_invoked() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.skill_catalog = vec![
+            json!({"id":"review", "slash":true, "description":"Review"}),
+            json!({"id":"hidden", "slash":false}),
+        ];
+        let entries = crate::slash::catalog(&app);
+        assert!(entries.iter().any(|entry| entry.name == "review"));
+        assert!(!entries.iter().any(|entry| entry.name == "hidden"));
+        let mut draft = Editor::default();
+        draft.insert("/review notes");
+        let prompt =
+            Prompt::from_draft(&draft, Delivery::Steer, &app.commands, &app.skill_catalog).unwrap();
+        let mut receipt = Submission {
+            id: "msg_test".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: "epoch".into(),
+            admitted: None,
+        };
+        let call = receipt.admission("ses_test");
+        assert_eq!(call.operation, "session.skill");
+        assert_eq!(
+            call.request["payload"],
+            json!({"id":"msg_test", "skill":"review"})
+        );
+        assert!(receipt.accept("ses_test", json!({"data":{}})));
+        assert_eq!(receipt.state, SendState::Sent);
+        assert!(receipt.wake("ses_test", "epoch").is_none());
+        let mut pasted = Editor::default();
+        pasted.edit(Key::Paste("/review notes".into()));
+        let pasted = Prompt::from_draft(&pasted, Delivery::Steer, &[], &app.skill_catalog).unwrap();
+        assert!(pasted.skill.is_none());
+        app.commands = vec![json!({"name":"review"})];
+        let prompt =
+            Prompt::from_draft(&draft, Delivery::Steer, &app.commands, &app.skill_catalog).unwrap();
+        assert!(prompt.skill.is_none());
+        assert_eq!(prompt.command.unwrap().0, "review");
+        assert_eq!(
+            crate::slash::catalog(&app)
+                .iter()
+                .filter(|entry| entry.name == "review")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn question_options_submit_without_json_entry() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let request = decision::Pending::parse(decision::Kind::Question, "ses_test", &json!({"id":"qst_test","sessionID":"ses_test","questions":[{"question":"Choose","options":[{"label":"Alpha"},{"label":"Beta"}],"custom":false}]})).unwrap();
+        app.decisions.push(request);
+        app.modal = Modal::Decisions(0);
+        let size = (80, 24);
+        app.edit(Key::Enter, size);
+        app.edit(Key::Down, size);
+        app.edit(Key::Char(' '), size);
+        app.edit(Key::Tab, size);
+        let Action::Control(_, call, _) = app.edit(Key::Ctrl('g'), size) else {
+            panic!("question reply was not submitted")
+        };
+        assert_eq!(call.operation, "session.question.reply");
+        assert_eq!(call.request["payload"]["answers"], json!([["Beta"]]));
+    }
+
+    #[test]
+    fn form_controls_submit_typed_conditional_fields() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let request = decision::Pending::parse(decision::Kind::Form, "ses_test", &json!({"id":"form_test","sessionID":"ses_test","fields":[
+            {"key":"ready","type":"boolean","required":true},
+            {"key":"details","type":"string","required":true,"when":[{"key":"ready","op":"eq","value":true}]},
+            {"key":"count","type":"integer","required":true}
+        ]})).unwrap();
+        app.decisions.push(request);
+        app.modal = Modal::Decisions(0);
+        let size = (80, 24);
+        app.edit(Key::Enter, size);
+        app.edit(Key::Char(' '), size);
+        app.edit(Key::Ctrl('n'), size);
+        for ch in "ready".chars() {
+            app.edit(Key::Char(ch), size);
+        }
+        app.edit(Key::Ctrl('n'), size);
+        app.edit(Key::Char('3'), size);
+        app.edit(Key::Tab, size);
+        let Action::Control(_, call, _) = app.edit(Key::Ctrl('g'), size) else {
+            panic!("form reply was not submitted")
+        };
+        assert_eq!(call.operation, "session.form.reply");
+        assert_eq!(
+            call.request["payload"]["answer"],
+            json!({"ready":true,"details":"ready","count":3})
+        );
+    }
+
+    #[test]
+    fn form_prevents_out_of_range_numeric_submission() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let request=decision::Pending::parse(decision::Kind::Form,"ses_test",&json!({"id":"form_test","sessionID":"ses_test","fields":[{"key":"count","type":"integer","minimum":3,"maximum":5,"required":true}]})).unwrap();
+        app.decisions.push(request);
+        app.modal = Modal::Decisions(0);
+        let size = (80, 24);
+        app.edit(Key::Enter, size);
+        app.edit(Key::Char('2'), size);
+        app.edit(Key::Tab, size);
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
+        app.edit(Key::Backspace, size);
+        app.edit(Key::Char('4'), size);
+        let Action::Control(_, call, _) = app.edit(Key::Ctrl('g'), size) else {
+            panic!("valid answer was not submitted")
+        };
+        assert_eq!(call.request["payload"]["answer"], json!({"count":4}));
+    }
+
+    #[test]
+    fn form_validates_text_and_selection_lengths() {
+        let request=decision::Pending::parse(decision::Kind::Form,"ses_test",&json!({"id":"form_test","sessionID":"ses_test","fields":[{"key":"name","type":"string","minLength":2,"maxLength":3},{"key":"items","type":"multiselect","minItems":1,"maxItems":1,"options":[{"label":"A","value":"a"},{"label":"B","value":"b"}]}]})).unwrap();
+        let mut form = request.structured().unwrap();
+        form.key(Key::Char('x'));
+        assert!(form.answer().is_err());
+        form.key(Key::Char('y'));
+        form.key(Key::Ctrl('n'));
+        form.key(Key::Char(' '));
+        assert_eq!(
+            serde_json::from_str::<Value>(&form.answer().unwrap()).unwrap(),
+            json!({"name":"xy","items":["a"]})
+        );
+        form.key(Key::Down);
+        form.key(Key::Char(' '));
+        assert!(form.answer().is_err());
+    }
+
+    #[test]
+    fn question_multiselect_keeps_choices_when_typing_other() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let request = decision::Pending::parse(decision::Kind::Question, "ses_test", &json!({"id":"qst_test","sessionID":"ses_test","questions":[{"question":"Choose","multiple":true,"options":[{"label":"Alpha"}]}]})).unwrap();
+        app.decisions.push(request);
+        app.modal = Modal::Decisions(0);
+        let size = (80, 24);
+        app.edit(Key::Enter, size);
+        app.edit(Key::Char(' '), size);
+        app.edit(Key::Down, size);
+        for ch in "Other value".chars() {
+            app.edit(Key::Char(ch), size);
+        }
+        app.edit(Key::Tab, size);
+        let Action::Control(_, call, _) = app.edit(Key::Ctrl('g'), size) else {
+            panic!("question reply was not submitted")
+        };
+        assert_eq!(
+            call.request["payload"]["answers"],
+            json!([["Alpha", "Other value"]])
+        );
+    }
+
+    #[test]
+    fn disabled_mouse_does_not_scroll_the_transcript() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_current".into()),
+        );
+        app.transcript.messages = (0..30)
+            .map(|index| json!({"id":format!("msg_{index:02}"),"type":"user","text":format!("message {index}")}))
+            .collect();
+        app.apply_settings(crate::settings::Settings::with(json!({"mouse":false})));
+        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        assert!(app.transcript.anchor.is_none());
+        app.apply_settings(crate::settings::Settings::with(json!({"mouse":true})));
+        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        assert!(app.transcript.anchor.is_some());
+    }
+
+    #[test]
+    fn wheel_uses_configured_scroll_speed() {
+        let create = |speed| {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_test".into()),
+            );
+            app.transcript.messages=(0..80).map(|index|json!({"id":format!("msg_{index:02}"),"type":"user","text":format!("message {index}")})).collect();
+            app.apply_settings(crate::settings::Settings::with(
+                json!({"scroll":{"speed":speed}}),
+            ));
+            app
+        };
+        let mut slow = create(1);
+        let mut fast = create(8);
+        slow.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        fast.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        assert_ne!(slow.transcript.anchor, fast.transcript.anchor);
+    }
+
+    #[test]
+    fn wheel_acceleration_increases_scrolling_for_rapid_events() {
+        let create = |enabled| {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_test".into()),
+            );
+            app.transcript.messages = (0..80).map(|index| json!({"id":format!("msg_{index:02}"),"type":"user","text":format!("message {index}")})).collect();
+            app.apply_settings(crate::settings::Settings::with(
+                json!({"scroll":{"speed":2,"acceleration":enabled}}),
+            ));
+            app
+        };
+        let mut normal = create(false);
+        let mut accelerated = create(true);
+        let mut accelerated_fast = create(true);
+        accelerated_fast.apply_settings(crate::settings::Settings::with(
+            json!({"scroll":{"speed":8,"acceleration":true}}),
+        ));
+        let now = Instant::now();
+        for delay in [0, 20] {
+            let at = now + Duration::from_millis(delay);
+            normal.edit_at(Key::Wheel { up: true, row: 5 }, (80, 24), at);
+            accelerated.edit_at(Key::Wheel { up: true, row: 5 }, (80, 24), at);
+            accelerated_fast.edit_at(Key::Wheel { up: true, row: 5 }, (80, 24), at);
+        }
+        assert_ne!(normal.transcript.anchor, accelerated.transcript.anchor);
+        assert_eq!(
+            accelerated.transcript.anchor,
+            accelerated_fast.transcript.anchor
+        );
+    }
+
+    #[test]
+    fn fractional_wheel_speed_accumulates_over_multiple_events() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.messages = (0..80)
+            .map(|index| json!({"id":format!("msg_{index:02}"),"type":"user","text":"message"}))
+            .collect();
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"scroll":{"speed":0.5}}),
+        ));
+        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        assert!(app.transcript.anchor.is_none());
+        app.edit(Key::Wheel { up: true, row: 5 }, (80, 24));
+        assert!(app.transcript.anchor.is_some());
+    }
+
+    #[test]
+    fn composer_honors_configured_cursor_binding() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"keybinds":{"input_move_left":"ctrl+h"}}),
+        ));
+        app.draft.insert("abc");
+        let size = (80, 24);
+        app.edit(Key::Left, size);
+        app.edit(Key::Ctrl('h'), size);
+        app.edit(Key::Char('X'), size);
+        assert_eq!(app.draft.text, "abXc");
+    }
+
+    #[test]
+    fn model_without_variants_selects_without_an_extra_dialog() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_current".into()),
+        );
+        app.models = vec![
+            json!({"id":"plain","providerID":"fixture","name":"Plain","enabled":true,"variants":[]}),
+        ];
+        let size = (80, 24);
+        app.edit(Key::Ctrl('x'), size);
+        assert!(matches!(app.edit(Key::Char('m'), size), Action::Models));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(
+            app.preferred_models[&Some("ses_current".into())],
+            json!({"id":"plain","providerID":"fixture"})
+        );
+    }
+
+    #[test]
+    fn model_picker_displays_favorites_before_other_providers() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.models = vec![
+            json!({"providerID":"acme","id":"one","name":"One","enabled":true}),
+            json!({"providerID":"other","id":"two","name":"Two","enabled":true}),
+        ];
+        app.actions.models = Some(crate::cycle::Preference {
+            favorite: vec![json!({"providerID":"other","modelID":"two"})],
+            ..Default::default()
+        });
+        app.open_models();
+        let text = view::frame(&app, (100, 30))
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Favorites"));
+        assert!(text.find("other/Two").unwrap() < text.find("acme/One").unwrap());
+    }
+
+    #[test]
+    fn model_picker_toggles_the_selected_favorite() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.models = vec![json!({"providerID":"acme","id":"one","name":"One","enabled":true})];
+        app.actions.models = Some(crate::cycle::Preference::default());
+        app.open_models();
+        app.edit(Key::Ctrl('f'), (100, 30));
+        assert_eq!(
+            app.actions.models.as_ref().unwrap().favorite,
+            vec![json!({"providerID":"acme","modelID":"one"})]
+        );
+    }
+
+    #[test]
+    fn model_picker_reuses_a_valid_remembered_variant() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.models = vec![
+            json!({"providerID":"acme","id":"one","name":"One","enabled":true,"variants":[{"id":"fast"},{"id":"careful"}]}),
+        ];
+        app.actions.models = Some(crate::cycle::Preference {
+            variant: serde_json::from_value(json!({"acme/one":"careful"})).unwrap(),
+            ..Default::default()
+        });
+        app.open_models();
+        app.edit(Key::Enter, (100, 30));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(
+            app.preferred_models[&Some("ses_test".into())]["variant"],
+            "careful"
+        );
+    }
+
+    #[test]
+    fn selecting_a_landing_model_updates_recent_preferences() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.models =
+            vec![json!({"providerID":"acme","id":"one","name":"One","enabled":true,"variants":[]})];
+        app.actions.models = Some(crate::cycle::Preference::default());
+        app.open_models();
+        app.edit(Key::Enter, (100, 30));
+        assert_eq!(
+            app.actions.models.as_ref().unwrap().recent,
+            vec![json!({"providerID":"acme","modelID":"one"})]
+        );
+    }
+
+    #[test]
+    fn model_settlement_records_the_accepted_model_without_discarding_a_newer_choice() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.actions.models = Some(crate::cycle::Preference::default());
+        app.preferred_models
+            .insert(app.id.clone(), json!({"providerID":"p","id":"new"}));
+        settled_model(
+            &mut app,
+            "ses_test",
+            &json!({"providerID":"p","id":"old","variant":"fast"}).to_string(),
+        );
+        assert_eq!(app.preferred_models[&Some("ses_test".into())]["id"], "new");
+        assert_eq!(
+            app.actions.models.as_ref().unwrap().recent,
+            vec![json!({"providerID":"p","modelID":"old"})]
+        );
+        assert_eq!(
+            app.actions.models.as_ref().unwrap().variant["p/old"],
+            "fast"
+        );
+    }
+
+    #[test]
+    fn empty_paste_requests_clipboard_content() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        assert!(!matches!(
+            app.edit(Key::Paste(String::new()), (100, 30)),
+            Action::None
+        ));
+        assert!(app.draft.text.is_empty());
+    }
+
+    #[test]
+    fn pasted_file_url_is_presented_as_an_attachment() {
+        let path = std::env::temp_dir().join(format!("{}.png", new_id("tui-test").unwrap()));
+        let bytes = [137, 80, 78, 71, 13, 10, 26, 10];
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        let uri = url::Url::from_file_path(&path).unwrap().to_string();
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.edit(Key::Paste(uri), (100, 30));
+        let frame = view::frame(&app, (100, 30));
+        let text = frame
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::remove_file(path).unwrap();
+        assert!(text.contains("[Image 1]"));
+    }
+
+    #[test]
+    fn injected_clipboard_image_becomes_prompt_file() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let content = crate::clipboard::read_with(|| {
+            Ok(crate::clipboard::Content::Files(vec![
+                crate::clipboard::File {
+                    name: "clipboard.png".into(),
+                    mime: "image/png",
+                    bytes: vec![1, 2, 3],
+                },
+            ]))
+        })
+        .unwrap();
+        app.paste_content(content);
+        let mut prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        assert_eq!(prompt.files[0].bytes, vec![1, 2, 3]);
+        prompt.uploaded = vec![json!({"uri":"ycoding-upload://test","name":"clipboard.png"})];
+        let submission = Submission {
+            id: "msg_test".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: "epoch".into(),
+            admitted: None,
+        };
+        let call = submission.admission("ses_test");
+        assert_eq!(call.operation, "session.prompt");
+        assert_eq!(
+            call.request["payload"]["files"][0]["uri"],
+            "ycoding-upload://test"
+        );
+        assert_eq!(call.request["payload"]["text"], "[Image 1] ");
+    }
+
+    #[test]
+    fn transcript_drag_copies_only_on_control_c() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.messages = vec![
+            json!({"id":"msg_test","type":"assistant","content":[{"type":"text","text":"clipboard target"}]}),
+        ];
+        let frame = view::frame(&app, (100, 30));
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("clipboard target"))
+            .unwrap();
+        let col = line.text.find("clipboard target").unwrap();
+        let drag = format!(
+            "\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 16,
+            row + 1,
+            col + 16,
+            row + 1
+        );
+        for key in crate::terminal::decode_input(drag.as_bytes()) {
+            assert!(!matches!(app.edit(key, (100, 30)), Action::Copy(_)));
+        }
+        assert!(view::frame(&app, (100, 30)).lines[row].spans.iter().any(|(style, _)| style.background_color == Some(crossterm::style::Color::DarkGrey)));
+        assert!(
+            matches!(app.edit(Key::Ctrl('c'), (100, 30)), Action::Copy(text) if text == "clipboard target")
+        );
+    }
+
+    #[test]
+    fn dialog_drag_copy_follows_setting() {
+        for enabled in [false, true] {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                Selection::Home,
+            );
+            app.apply_settings(crate::settings::Settings::with(
+                json!({"terminal":{"copy_on_select":enabled}}),
+            ));
+            app.modal = Modal::Help;
+            let frame = view::frame(&app, (100, 30));
+            let (row, line) = frame
+                .lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.text.contains("Keyboard shortcuts"))
+                .unwrap();
+            let col = line.text.find("Keyboard").unwrap();
+            let drag = format!(
+                "\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+                col + 1,
+                row + 1,
+                col + 8,
+                row + 1,
+                col + 8,
+                row + 1
+            );
+            let mut copied = None;
+            for key in crate::terminal::decode_input(drag.as_bytes()) {
+                if let Action::Copy(text) = app.edit(key, (100, 30)) {
+                    copied = Some(text);
+                }
+            }
+            assert_eq!(
+                copied.as_deref(),
+                if enabled { Some("Keyboard") } else { None }
+            );
+            if !enabled {
+                assert!(
+                    matches!(app.edit(Key::Ctrl('c'), (100, 30)), Action::Copy(text) if text == "Keyboard")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn github_light_theme_renders_github_text() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"theme":{"name":"github","mode":"light"}}),
+        ));
+        let frame = view::frame(&app, (100, 30));
+        let line = frame
+            .lines
+            .iter()
+            .find(|line| line.ink == crate::terminal::Ink::Normal)
+            .unwrap();
+        let (style, _) = &crate::terminal::cells(line, frame.width)[0];
+        assert_eq!(
+            style.foreground_color,
+            Some(crossterm::style::Color::Rgb {
+                r: 36,
+                g: 41,
+                b: 47
+            })
+        );
+    }
+
+    #[test]
+    fn light_mode_uses_ycoding_light_canvas_and_text() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"theme":{"name":"ycoding","mode":"light"}}),
+        ));
+        let frame = view::frame(&app, (100, 30));
+        let line = frame
+            .lines
+            .iter()
+            .find(|line| line.ink == crate::terminal::Ink::Normal)
+            .unwrap();
+        let (style, _) = &crate::terminal::cells(line, frame.width)[0];
+        assert_eq!(
+            style.background_color,
+            Some(crossterm::style::Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            })
+        );
+        assert_eq!(
+            style.foreground_color,
+            Some(crossterm::style::Color::Rgb {
+                r: 26,
+                g: 26,
+                b: 26
+            })
+        );
+    }
+
+    #[test]
+    fn system_theme_tracks_terminal_color_mode_reports() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"theme":{"mode":"system"}}),
+        ));
+        for key in crate::terminal::decode_input(b"\x1b[?997;2n") {
+            app.edit(key, (100, 30));
+        }
+        assert_eq!(crate::system::mode(&app), "light");
+        for key in crate::terminal::decode_input(b"\x1b[?997;1n") {
+            app.edit(key, (100, 30));
+        }
+        assert_eq!(crate::system::mode(&app), "dark");
+    }
+
+    #[test]
+    fn large_paste_is_compact_in_the_composer_without_changing_the_draft() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let text = "first\nsecond\nthird";
+        app.edit(Key::Paste(text.into()), (100, 30));
+        let rendered = view::frame(&app, (100, 30))
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("[Pasted ~3 lines]"));
+        assert_eq!(app.draft.text, text);
+        app.edit(Key::Backspace, (100, 30));
+        assert!(app.draft.text.is_empty());
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"prompt":{"paste":"full"}}),
+        ));
+        app.edit(Key::Paste(text.into()), (100, 30));
+        let rendered = view::frame(&app, (100, 30))
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("first"));
+        assert!(!rendered.contains("[Pasted ~3 lines]"));
+        assert_eq!(app.draft.text, text);
+    }
+
+    #[test]
+    fn context_breakdown_displays_session_diagnostics() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.diagnostics = Some(
+            json!({"model":{"providerID":"p","id":"m"},"context":{"total":120,"limit":1000,"percent":12},"contextBreakdown":{"system":20,"tools":30,"user":70,"assistant":0,"reasoning":0,"toolCalls":0,"other":0}}),
+        );
+        app.run(Command::Context, 100);
+        let frame = view::frame(&app, (100, 40));
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Context breakdown"));
+        assert!(text.contains("System"));
+        assert!(text.contains("120"));
+        assert!(text.contains("1,000"));
+        app.edit(Key::Escape, (100, 40));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn external_form_opens_only_a_current_http_link() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let request=decision::Pending::parse(decision::Kind::Form,"ses_test",&json!({"id":"frm_test","sessionID":"ses_test","fields":[{"key":"auth","type":"external","url":"https://example.test/authorize"}]})).unwrap();
+        app.decisions = vec![request.clone()];
+        app.modal = Modal::Decision;
+        app.decision_draft = Some(DecisionDraft {
+            structured: request.structured(),
+            request,
+            answer: Editor::default(),
+            selected: None,
+            scroll: 0,
+        });
+        assert!(
+            matches!(app.edit(Key::Ctrl('o'),(100,30)),Action::OpenUrl(url) if url=="https://example.test/authorize")
+        );
+        app.decisions.clear();
+        assert!(matches!(app.edit(Key::Ctrl('o'), (100, 30)), Action::None));
+        let request=decision::Pending::parse(decision::Kind::Form,"ses_test",&json!({"id":"form_other","sessionID":"ses_test","fields":[{"key":"auth","type":"external","url":"file:///tmp/unsafe"}]})).unwrap();
+        app.decisions = vec![request.clone()];
+        app.decision_draft = Some(DecisionDraft {
+            structured: request.structured(),
+            request,
+            answer: Editor::default(),
+            selected: None,
+            scroll: 0,
+        });
+        assert!(matches!(app.edit(Key::Ctrl('o'), (100, 30)), Action::None));
+    }
+
+    #[test]
+    fn attachment_export_lists_only_owned_session_attachments() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.messages = vec![
+            json!({"type":"user","files":[{"name":"chart.png","content":{"digest":"abc123"}}]}),
+            json!({"type":"assistant","files":[{"name":"other","content":{"digest":"ignored"}}]}),
+        ];
+        app.run(Command::ExportAttachment, 100);
+        let text = view::frame(&app, (100, 30))
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("chart.png"));
+        assert!(!text.contains("ignored"));
+        assert!(
+            matches!(app.edit(Key::Enter,(100,30)),Action::Attachment(digest,_) if digest=="abc123")
+        );
+    }
+
+    #[test]
     fn admission_and_wake_preserve_id_delivery_and_canonical_command_text() {
         let mut receipt = Submission {
             id: "msg_exact".into(),
@@ -3444,6 +5489,11 @@ mod tests {
                 text: "/summarize now".into(),
                 delivery: Delivery::Queue,
                 command: Some(("summarize".into(), "now".into())),
+                skill: None,
+                files: Vec::new(),
+                mentions: Vec::new(),
+                uploaded: Vec::new(),
+                editor_done: false,
             },
             state: SendState::Admitting,
             epoch: "epoch_a".into(),

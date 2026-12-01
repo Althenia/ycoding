@@ -48,11 +48,13 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
             | "terminals"
             | "session-actions"
             | "processes"
+            | "variants"
             | "background"
             | "archive"
             | "unarchive"
             | "delete"
             | "compact"
+            | "redo"
             | "fork"
             | "rename"
             | "cd"
@@ -83,6 +85,7 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
         "terminals" => Effect::SessionTool(SessionTool::Terminals),
         "session-actions" => Effect::SessionTool(SessionTool::Assist),
         "processes" => Effect::Processes,
+        "variants" => Effect::Models,
         "background" if !session.running => Effect::Note(NOT_RUNNING.into()),
         _ => Effect::ManageSession(SessionManage::command(name, args)?),
     })
@@ -108,7 +111,6 @@ fn unavailable(name: &str, args: &str) -> String {
         "cd" => "Add an absolute working directory after /cd.".into(),
         "move" => "Use /cd with an absolute working directory to move this Session.".into(),
         "daybreak" => "Use /daybreak blue, /daybreak red or /daybreak off.".into(),
-        "redo" => "No revert is staged.".into(),
         "always-ask" | "auto" | "yolo" if !args.is_empty() => {
             format!("Use /{name} without arguments.")
         }
@@ -135,6 +137,7 @@ pub fn sibling<'a>(ids: &'a [String], current: &str, forward: bool) -> Option<&'
 
 fn common(name: &str, args: &str) -> Option<Effect> {
     Some(match name {
+        "docs" => Effect::Documentation,
         "new" => intent(Intent::NewChat),
         "sessions" => intent(Intent::Show(Page::Sessions)),
         "projects" => intent(Intent::Show(Page::Projects)),
@@ -142,7 +145,7 @@ fn common(name: &str, args: &str) -> Option<Effect> {
         "usage" => intent(Intent::Show(Page::Usage)),
         "settings" => intent(Intent::Show(Page::Settings)),
         "models" => Effect::Models,
-        "exit" => Effect::Quit,
+        "exit" => Effect::ConfirmQuit,
         "theme" | "themes" => match theme_command(args) {
             Ok(None) => Effect::Appearance,
             Ok(Some(theme)) => Effect::Theme(theme),
@@ -159,6 +162,41 @@ fn common(name: &str, args: &str) -> Option<Effect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_requests_confirmation_before_quitting() {
+        assert_eq!(
+            run("exit", "", &Scope::default()),
+            Some(Effect::ConfirmQuit)
+        );
+        assert!(!Effect::ConfirmQuit.clears_composer());
+        assert!(!Effect::Note("unavailable".into()).clears_composer());
+        assert!(Effect::Documentation.clears_composer());
+    }
+
+    #[test]
+    fn docs_command_opens_the_documentation() {
+        assert!(matches!(
+            run("docs", "", &Scope::default()),
+            Some(Effect::Documentation)
+        ));
+    }
+
+    #[test]
+    fn variants_opens_the_model_picker_for_the_selected_session() {
+        let session = row(None, false);
+        assert!(matches!(
+            run(
+                "variants",
+                "",
+                &Scope {
+                    revision: Some(1),
+                    session: Some(&session)
+                }
+            ),
+            Some(Effect::Models)
+        ));
+    }
 
     fn row(parent: Option<&str>, running: bool) -> SessionRow {
         SessionRow {
@@ -217,12 +255,12 @@ mod tests {
             "processes",
             "background",
             "compact",
+            "redo",
             "fork",
             "rename",
         ] {
             assert_eq!(run(name, "", &scope), note(NEEDS_SESSION), "{name}");
         }
-        assert_eq!(run("redo", "", &scope), None);
     }
 
     #[test]
