@@ -343,7 +343,7 @@ enum Job {
     System {
         token: u64,
         revision: u64,
-        managed: bool,
+        kind: SystemJobKind,
         outcome: Result<ui::SystemView, WorkspaceError>,
     },
     ProjectBoard {
@@ -791,11 +791,11 @@ async fn run(
                         if workspace.revision() != Some(revision) || lock(&snapshot).system_busy || view.remote_write.is_some() { continue; }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
-                        update(&snapshot, |state| state.system = ui::Read::Loading);
+                        update(&snapshot, begin_system_read);
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome = workspace.system_snapshot(native_source(source.clone())).await.map(|result| system_view(source, result.value, None));
-                            Job::System { token, revision, managed: false, outcome }
+                            Job::System { token, revision, kind: SystemJobKind::Read, outcome }
                         });
                     }
                     Intent::ChangeService { revision, source, change } => {
@@ -840,7 +840,7 @@ async fn run(
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome = read_service(&workspace, revision, source, service).await;
-                            Job::System { token, revision, managed: false, outcome }
+                            Job::System { token, revision, kind: SystemJobKind::Read, outcome }
                         });
                     }
                     Intent::RefreshRemote { revision, source } => {
@@ -915,8 +915,13 @@ async fn run(
                                 ui::SystemChange::DotsComputer { receipt, replace_others } => SystemChange::DotsComputer { receipt, replace_others },
                                 ui::SystemChange::RemoteSet(enabled) => SystemChange::RemoteSet(enabled),
                             };
+                            let kind = if matches!(&native, SystemChange::DotsComputer { .. }) {
+                                SystemJobKind::DotsComputer
+                            } else {
+                                SystemJobKind::Change
+                            };
                             let outcome = workspace.manage_system(revision, native_source(source.clone()), native).await.map(|result| system_view(source, result.value.snapshot, result.value.pairing));
-                            Job::System { token, revision, managed: true, outcome }
+                            Job::System { token, revision, kind, outcome }
                         });
                     }
                     Intent::ToggleProjectBoard(ref target) | Intent::RetryProjectBoard(ref target) => {
@@ -1391,21 +1396,9 @@ async fn run(
                             begin_remote_change(&workspace, &mut view, &mut jobs, write.revision, enabled);
                         }
                     }
-                    Some(Ok(Job::System { token,revision,managed,outcome })) => {
+                    Some(Ok(Job::System { token, revision, kind, outcome })) => {
                         let current = token == view.system_request && workspace.revision() == Some(revision);
-                        update(&snapshot, |state| {
-                            if managed { state.system_busy = false; }
-                            if !current { return; }
-                            match outcome {
-                                Ok(value) => state.system = ui::Read::Ready(ui::AtRevision { revision, value }),
-                                Err(error @ WorkspaceError::NotSent(_)) if managed => state.notice = Some(error.to_string()),
-                                Err(error) if managed => {
-                                    state.notice = Some(error.to_string());
-                                    state.system = ui::Read::Failed("Refresh system status before trying again.".into());
-                                },
-                                Err(error) => state.system = ui::Read::Failed(error.to_string()),
-                            }
-                        });
+                        update(&snapshot, |state| settle_system(state, revision, kind, current, outcome));
                     }
                     Some(Ok(Job::ProjectBoard { token, target, outcome }))
                         if token == view.project_board_request => {
@@ -2289,6 +2282,52 @@ async fn read_service(
     Ok(view)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemJobKind {
+    Read,
+    Change,
+    DotsComputer,
+}
+
+const DOTS_REFRESH_REQUIRED: &str = "Refresh Dots status before trying again.";
+
+fn begin_system_read(state: &mut ui::State) {
+    if matches!(&state.system, ui::Read::Failed(message) if message == DOTS_REFRESH_REQUIRED) {
+        state.notice = None;
+    }
+    state.system = ui::Read::Loading;
+}
+
+fn settle_system(
+    state: &mut ui::State,
+    revision: u64,
+    kind: SystemJobKind,
+    current: bool,
+    outcome: Result<ui::SystemView, WorkspaceError>,
+) {
+    if kind != SystemJobKind::Read {
+        state.system_busy = false;
+    }
+    if !current {
+        return;
+    }
+    match outcome {
+        Ok(value) => state.system = ui::Read::Ready(ui::AtRevision { revision, value }),
+        Err(error @ WorkspaceError::NotSent(_)) if kind == SystemJobKind::Change => {
+            state.notice = Some(error.to_string());
+        }
+        Err(error) if kind != SystemJobKind::Read => {
+            state.notice = Some(error.to_string());
+            state.system = ui::Read::Failed(if kind == SystemJobKind::DotsComputer {
+                DOTS_REFRESH_REQUIRED.into()
+            } else {
+                "Refresh system status before trying again.".into()
+            });
+        }
+        Err(error) => state.system = ui::Read::Failed(error.to_string()),
+    }
+}
+
 fn dots_computer_receipt(status: &Value) -> Option<ui::DotsAttachment> {
     use ycoding_schema::{DomainDecode, dots::ComputerTarget};
     let access = &status["access"];
@@ -2709,6 +2748,9 @@ async fn refresh_with_usage(
             if !matches!(state.chat.context, ui::Read::Ready(_)) {
                 state.chat.context = ui::Read::Loading;
             }
+            if !matches!(state.chat.retained_context, ui::Read::Ready(_)) {
+                state.chat.retained_context = ui::Read::Loading;
+            }
             state.chat.requests = ui::Read::Loading;
             state.chat.pending_inputs = ui::Read::Loading;
             state.chat.files = ui::Read::Loading;
@@ -2802,6 +2844,10 @@ async fn refresh_with_usage(
                     }),
                     Err(error) => ui::Read::Failed(error.to_string()),
                 };
+                state.chat.retained_context = ui::Read::Ready(ui::AtRevision {
+                    revision: request.revision,
+                    value: transcript.data.retained,
+                });
                 transcript
                     .data
                     .messages
@@ -2819,6 +2865,7 @@ async fn refresh_with_usage(
             });
             if let ui::Read::Failed(error) = &state.chat.transcript {
                 state.chat.context = ui::Read::Failed(error.clone());
+                state.chat.retained_context = ui::Read::Failed(error.clone());
             }
             state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
             state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
@@ -6442,6 +6489,70 @@ mod workspace_page_tests {
                     .all(|row| row.title != DOTS_COMPUTER_ATTACHMENT)
             );
         }
+    }
+
+    #[test]
+    fn rejected_dots_attachment_requires_an_explicit_refresh_before_rearming() {
+        use crate::management::{Tab, body};
+        let source = ui::ModelSource::Directory(None);
+        let snapshot = ui::SystemView {
+            source,
+            sections: BTreeMap::new(),
+            notices: Vec::new(),
+            pairing: None,
+            dots_attachment: Some(ui::DotsAttachment {
+                attached: false,
+                access_revision: 3,
+                target: None,
+            }),
+        };
+        let mut state = ui::State {
+            system: ui::Read::Ready(ui::AtRevision {
+                revision: 4,
+                value: snapshot.clone(),
+            }),
+            system_busy: true,
+            ..ui::State::default()
+        };
+        let before = crate::view::visible(&state.system, Some(4)).unwrap();
+        let attach = body(before, Tab::Dots, None, false)
+            .controls
+            .remove(0)
+            .change;
+        assert!(crate::management::dots_computer_allows(before, &attach));
+
+        settle_system(
+            &mut state,
+            4,
+            SystemJobKind::DotsComputer,
+            true,
+            Err(WorkspaceError::NotSent("The Dots computer changed.")),
+        );
+        assert!(!state.system_busy);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Not sent"))
+        );
+        assert!(
+            matches!(state.system, ui::Read::Failed(ref message) if message.contains("Refresh"))
+        );
+        assert!(crate::view::visible(&state.system, Some(4)).is_none());
+
+        begin_system_read(&mut state);
+        assert!(state.notice.is_none());
+        assert!(crate::view::visible(&state.system, Some(4)).is_none());
+        let mut fresh = snapshot;
+        fresh.dots_attachment.as_mut().unwrap().access_revision = 5;
+        settle_system(&mut state, 4, SystemJobKind::Read, true, Ok(fresh));
+        let current = crate::view::visible(&state.system, Some(4)).unwrap();
+        assert!(!crate::management::dots_computer_allows(current, &attach));
+        let attach = body(current, Tab::Dots, None, false)
+            .controls
+            .remove(0)
+            .change;
+        assert!(crate::management::dots_computer_allows(current, &attach));
     }
 
     #[tokio::test]

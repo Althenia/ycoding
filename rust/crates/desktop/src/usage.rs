@@ -1170,6 +1170,23 @@ fn streaks(activity: &[ActivityDay]) -> (usize, usize) {
     (current, longest)
 }
 
+fn stats_count(value: u64) -> String {
+    let (divisor, suffix) = match value {
+        999_950_000.. => (1_000_000_000., "B"),
+        999_950.. => (1_000_000., "M"),
+        100_000.. => (1_000., "K"),
+        _ => return grouped_decimal(value as f64, 0),
+    };
+    format!("{:.1}{suffix}", value as f64 / divisor)
+}
+
+fn stats_tokens(metrics: &Value) -> Option<String> {
+    let tokens = token_count(metrics);
+    let complete = metrics["cacheReadReported"] == true;
+    (complete || tokens > 0)
+        .then(|| format!("{}{}", if complete { "" } else { "≥" }, stats_count(tokens)))
+}
+
 fn metrics(value: &Value) -> Vec<String> {
     let mut lines = record(
         value,
@@ -1834,22 +1851,52 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
             report.activity = activity(daily, now);
             let (current, longest) = streaks(&report.activity);
             let active = report.activity.iter().filter(|day| day.tokens > 0).count();
-            let busiest = report
-                .activity
-                .iter()
-                .filter(|day| day.tokens > 0)
-                .max_by_key(|day| day.tokens);
-            report.rows.push(row("Total", metrics(&daily["total"])));
+            let busiest = entries(&daily["rows"]).fold(None, |best: Option<&Value>, candidate| {
+                if best.is_none_or(|best| token_count(candidate) > token_count(best)) {
+                    Some(candidate)
+                } else {
+                    best
+                }
+            });
+            let total = &daily["total"];
+            let mut totals = Vec::new();
+            if let Some(tokens) = stats_tokens(total) {
+                totals.push(format!("Total tokens {tokens}"));
+            }
+            if let Some(cost) = total["cost"].as_f64() {
+                let cost = if cost >= 100_000. {
+                    format!("${}", stats_count(cost as u64))
+                } else {
+                    usd(cost, 2)
+                };
+                totals.push(format!("Total cost {cost}"));
+            }
+            report.rows.push(row("Total", totals));
+            let day_label = |count| if count == 1 { "day" } else { "days" };
             report.rows.push(row(
                 "Activity",
                 vec![
-                    format!("{active} active days"),
-                    format!("Current streak {current} days"),
-                    format!("Longest streak {longest} days"),
-                    busiest.map_or("No usage yet".into(), |day| {
-                        format!("Busiest day {} · {} tokens", day.date, day.tokens)
-                    }),
+                    format!("Active days {active}/{}", report.activity.len()),
+                    format!("Current streak {current} {}", day_label(current)),
+                    format!("Longest streak {longest} {}", day_label(longest)),
+                    busiest
+                        .and_then(|day| {
+                            let date = text(day, "key")?.get(..10)?;
+                            Some(stats_tokens(day).map_or_else(
+                                || format!("Busiest day {date}"),
+                                |tokens| format!("Busiest day {date} · {tokens} tokens"),
+                            ))
+                        })
+                        .unwrap_or_else(|| "Busiest day No usage yet".into()),
                 ],
+            ));
+            report.rows.push(row(
+                "History",
+                vec![if busiest.is_some() {
+                    "Retained history only; missing days do not prove inactivity.".into()
+                } else {
+                    "No usage recorded in the last 52 weeks.".into()
+                }],
             ));
             let favorite = entries(&value["monthly"]["rows"])
                 .next()
@@ -2386,6 +2433,81 @@ mod tests {
         }
         assert!(report.rows[2].lines.is_empty());
         assert!(present(&query, &json!({"status":"preparing"}), 1_800_000_000_000).preparing);
+    }
+
+    #[test]
+    fn usage_stats_matches_pinned_bun_prepared_graph_summary() {
+        let metric = |input: u64, complete: bool| {
+            json!({
+                "tokens":{"input":input,"output":input / 10,"reasoning":input / 40,"cache":{"read":input / 5,"write":input / 20}},
+                "cacheReadReported":complete
+            })
+        };
+        let mut rows = [
+            ("2026-09-16", 1_000, true),
+            ("2026-09-21", 2_000, true),
+            ("2026-09-22", 4_000, false),
+        ]
+        .map(|(day, tokens, complete)| {
+            let mut row = metric(tokens, complete);
+            row["key"] = json!(day);
+            row
+        })
+        .to_vec();
+        let mut total = metric(3_000, true);
+        total["cost"] = json!(1.5);
+        let query = Query {
+            view: View::Stats,
+            ..Default::default()
+        };
+        let now = utc_date("2026-09-22").unwrap() + 12 * 3_600_000;
+        let build = |rows: &[Value]| {
+            present(
+                &query,
+                &json!({
+                    "status":"ready", "daily":{"total":total,"rows":rows},
+                    "monthly":{"rows":[{"model":{"providerID":"openai","id":"gpt-6-luna"}}]},
+                    "breakdown":{"rowCount":7}
+                }),
+                now,
+            )
+        };
+        let report = build(&rows);
+        assert_eq!(
+            report.rows[0].lines,
+            ["Total tokens 4,125", "Total cost $1.50"]
+        );
+        assert_eq!(
+            report.rows[1].lines,
+            [
+                "Active days 3/360",
+                "Current streak 2 days",
+                "Longest streak 2 days",
+                "Busiest day 2026-09-22 · ≥5,500 tokens",
+            ]
+        );
+        assert_eq!(
+            report.rows[2].lines,
+            ["Retained history only; missing days do not prove inactivity."]
+        );
+        assert_eq!(report.rows[3].lines, ["openai/gpt-6-luna"]);
+        assert_eq!(report.rows[4].lines, ["7"]);
+
+        let mut tied = metric(4_000, true);
+        tied["key"] = json!("2026-09-20");
+        rows.insert(1, tied);
+        let tied = build(&rows);
+        assert!(
+            tied.rows[1]
+                .lines
+                .iter()
+                .any(|line| line == "Busiest day 2026-09-20 · 5,500 tokens")
+        );
+        let empty = build(&[]);
+        assert_eq!(
+            empty.rows[2].lines,
+            ["No usage recorded in the last 52 weeks."]
+        );
     }
 
     #[test]

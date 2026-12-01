@@ -690,6 +690,7 @@ pub struct Chat {
     pub revert: Read<AtRevision<Option<String>>>,
     pub transcript: Read<AtRevision<Vec<Message>>>,
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
+    pub retained_context: Read<AtRevision<Vec<crate::companion::RetainedMessage>>>,
     pub transcript_history: Option<TranscriptHistory>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
     pub child_answer_result: Option<ChildAnswerResult>,

@@ -953,10 +953,9 @@ impl Desktop {
                                 report.limit.saturating_sub(report.used)
                             ))
                             .child(format!(
-                                "Latest response · {}/{} · {} retained messages",
+                                "Latest response · {}/{}",
                                 view::safe_text(&report.provider),
                                 view::safe_text(&report.model),
-                                report.retained_messages
                             ));
                         body.child(estimated_context_section(report, active, palette))
                     }
@@ -1001,12 +1000,45 @@ impl Desktop {
         if let Some(data) = data {
             body = self.more_activity(body, data);
         }
-        body.child(self.button(
+        body = body.child(self.button(
             "companion-usage",
             "Open usage",
             None,
             super::Action::Intent(Intent::Show(Page::Usage)),
-        ))
+        ));
+        if let Some(rows) = view::visible(
+            &self.state.chat.retained_context,
+            self.state.connection.revision(),
+        ) {
+            const LABEL: &str = "Retained transcript messages";
+            let open = self.companion.expanded.contains(&LABEL);
+            body = body.child(self.companion_button(
+                "companion-retained-transcript",
+                format!("{LABEL} · {}", rows.len()),
+                Some(open),
+                Action::Disclosure(LABEL),
+            ));
+            if open && !rows.is_empty() {
+                let mut retained = column()
+                    .id("companion-retained-transcript-list")
+                    .role(Role::List)
+                    .aria_label(LABEL);
+                for row in rows {
+                    retained = retained.child(
+                        div()
+                            .id(format!("companion-retained-message-{}", row.id))
+                            .role(Role::ListItem)
+                            .child(format!(
+                                "{} · {}",
+                                view::safe_text(&row.role),
+                                view::safe_text(&row.summary),
+                            )),
+                    );
+                }
+                body = body.child(retained);
+            }
+        }
+        body
     }
 
     fn companion_section(&self, body: Div, section: &Section, disclosure: bool) -> Div {

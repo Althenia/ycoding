@@ -171,6 +171,34 @@ pub struct ContextReport {
     pub stale: Option<&'static str>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetainedMessage {
+    pub id: String,
+    pub role: String,
+    pub summary: String,
+}
+
+pub(crate) fn retained_messages(items: &[serde_json::Value]) -> Vec<RetainedMessage> {
+    items
+        .iter()
+        .filter_map(|message| {
+            let role = message["type"].as_str()?;
+            let summary = match role {
+                "user" | "system" | "synthetic" => message["text"].as_str().unwrap_or_default(),
+                "shell" => message["command"].as_str().unwrap_or_default(),
+                _ => role,
+            };
+            let summary =
+                String::from_utf16_lossy(&summary.encode_utf16().take(160).collect::<Vec<_>>());
+            Some(RetainedMessage {
+                id: message["id"].as_str()?.to_owned(),
+                role: role.to_owned(),
+                summary,
+            })
+        })
+        .collect()
+}
+
 #[cfg(any(target_os = "macos", test))]
 impl ContextReport {
     pub(crate) fn estimated_tokens(&self) -> Option<u128> {
@@ -365,6 +393,41 @@ pub(crate) fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn retained_context_preserves_wire_roles_order_and_bounded_summaries() {
+        let mut fixture: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-retained-transcript.json"
+        ))
+        .unwrap();
+        fixture.push(serde_json::json!({
+            "id": "unicode",
+            "type": "user",
+            "text": format!("{}🧪 rest", "a".repeat(159)),
+        }));
+        let projected = retained_messages(&fixture);
+        let expected = [
+            ("one", "user", "hello"),
+            ("two", "user", "later"),
+            ("system", "system", "system reminder"),
+            ("synthetic", "synthetic", "synthetic selection"),
+            ("shell", "shell", "pwd"),
+            ("assistant", "assistant", "assistant"),
+            ("compact", "compaction", "compaction"),
+        ];
+        assert_eq!(
+            projected[..expected.len()]
+                .iter()
+                .map(|item| (item.id.as_str(), item.role.as_str(), item.summary.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            projected[expected.len()].summary,
+            format!("{}�", "a".repeat(159))
+        );
+        assert!(retained_messages(&[]).is_empty());
+    }
 
     #[test]
     fn guardrail_history_keeps_unrecorded_fields_and_termination_reasons() {
