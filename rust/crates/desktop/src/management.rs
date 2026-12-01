@@ -1,4 +1,7 @@
-use crate::ui::{DisplayRow, DisplayValue, Intent, ModelSource, Service, SystemChange, SystemView};
+use crate::ui::{
+    DisplayRow, DisplayValue, Intent, ModelSource, Service, ServiceAttempt, ServiceChange,
+    SystemChange, SystemView,
+};
 
 pub const TITLE: &str = "System and Session tools";
 pub const PLUGINS_NOTE: &str = "Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.";
@@ -188,8 +191,6 @@ pub fn body_with_remote(
     let note = match tab {
         Tab::Plugins => Some(PLUGINS_NOTE),
         Tab::Dots => Some(DOTS_NOTE),
-        Tab::Providers => Some("Provider discovery is read-only here."),
-        Tab::Mcp => Some("Server and resource discovery is read-only here."),
         _ => None,
     };
     if tab == Tab::RemotePairing
@@ -279,6 +280,107 @@ pub fn remote_change(view: &SystemView) -> Option<SystemChange> {
             Some(SystemChange::RemoteSet(false))
         }
         _ => None,
+    }
+}
+
+pub fn rows(value: Option<&DisplayValue>) -> &[DisplayValue] {
+    match value {
+        Some(DisplayValue::List(rows)) => rows,
+        _ => &[],
+    }
+}
+
+pub fn property<'a>(value: &'a DisplayValue, key: &str) -> Option<&'a DisplayValue> {
+    match value {
+        DisplayValue::Fields(fields) => fields.get(key),
+        _ => None,
+    }
+}
+
+pub fn text<'a>(value: &'a DisplayValue, key: &str) -> Option<&'a str> {
+    match property(value, key) {
+        Some(DisplayValue::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+pub fn service_allows(
+    view: &SystemView,
+    attempt: Option<&ServiceAttempt>,
+    change: &ServiceChange,
+) -> bool {
+    use crate::ui::{AttemptAction, CredentialAction};
+    let listed = |name: &str| rows(view.sections.get(name));
+    let providers = listed("Providers");
+    let methods = |owner: &str| {
+        providers
+            .iter()
+            .find(|provider| text(provider, "id") == Some(owner))
+            .map_or(&[][..], |provider| rows(property(provider, "methods")))
+    };
+    let check_text =
+        |text: &str| !text.trim().is_empty() && text.len() <= 65_536 && !text.contains('\0');
+    match change {
+        ServiceChange::Key {
+            integration, key, ..
+        } => {
+            attempt.is_none()
+                && check_text(key)
+                && methods(integration)
+                    .iter()
+                    .any(|method| text(method, "type") == Some("key"))
+        }
+        ServiceChange::Authorize {
+            integration,
+            method,
+            oauth,
+            ..
+        } => {
+            attempt.is_none()
+                && methods(integration).iter().any(|entry| {
+                    text(entry, "id") == Some(method.as_str())
+                        && text(entry, "type") == Some(if *oauth { "oauth" } else { "command" })
+                })
+        }
+        ServiceChange::Attempt { id, action, .. } => {
+            view.sections.contains_key("Providers")
+                && attempt.is_some_and(|attempt| {
+                    attempt.id == *id && (*action != AttemptAction::Complete || attempt.oauth)
+                })
+        }
+        ServiceChange::DismissAttempt(id) => {
+            view.sections.contains_key("Providers")
+                && attempt.is_some_and(|attempt| {
+                    attempt.id == *id
+                        && matches!(text(&attempt.details, "status"), Some("expired" | "failed"))
+                })
+        }
+        ServiceChange::WellKnown(url) => {
+            attempt.is_none() && view.sections.contains_key("Providers") && check_text(url)
+        }
+        ServiceChange::Credential { id, action, label } => {
+            attempt.is_none()
+                && (action != &CredentialAction::Rename || label.as_deref().is_some_and(check_text))
+                && providers
+                    .iter()
+                    .flat_map(|provider| rows(property(provider, "connections")))
+                    .any(|credential| {
+                        text(credential, "type") == Some("credential")
+                            && text(credential, "id") == Some(id)
+                            && (*action != CredentialAction::Refresh
+                                || text(credential, "kind") == Some("oauth"))
+                    })
+        }
+        ServiceChange::Mcp { name, .. } => listed("MCP servers")
+            .iter()
+            .any(|server| text(server, "name") == Some(name)),
+        ServiceChange::McpAdd { name, .. } => {
+            view.sections.contains_key("MCP servers")
+                && check_text(name)
+                && !listed("MCP servers")
+                    .iter()
+                    .any(|server| text(server, "name") == Some(name))
+        }
     }
 }
 

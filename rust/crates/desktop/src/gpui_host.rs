@@ -27,6 +27,7 @@ mod companion;
 mod interaction;
 mod panels;
 mod requests;
+mod services;
 mod session_tools;
 #[cfg(feature = "visual-fixture")]
 pub mod visual_fixture;
@@ -156,6 +157,7 @@ enum Action {
     Variant(Option<String>),
     ApplyModel,
     DefaultModel,
+    ServiceForm(services::Form),
     System(management::Tab),
     CloseSystem,
     SystemChange(u64, ui::ModelSource, ui::SystemChange),
@@ -212,6 +214,7 @@ struct Desktop {
     profile: Option<String>,
     variant: Option<String>,
     system: Option<management::Tab>,
+    services: services::Editor,
     system_opener: Option<FocusHandle>,
     system_close_focus: FocusHandle,
     settings_service_focus: [FocusHandle; 2],
@@ -395,6 +398,7 @@ impl Desktop {
                                 cx.notify();
                             }
                             root.poll_remote();
+                            root.service_tick();
                         }
                     })
                     .is_err()
@@ -459,6 +463,7 @@ impl Desktop {
             profile: None,
             variant: None,
             system: None,
+            services: Default::default(),
             system_opener: None,
             system_close_focus: cx.focus_handle(),
             settings_service_focus: [cx.focus_handle(), cx.focus_handle()],
@@ -527,6 +532,9 @@ impl Desktop {
             intent,
             Intent::ReadSystem { .. } | Intent::ManageSystem { .. }
         ) {
+            if self.system.is_some() {
+                self.reset_service_form();
+            }
             self.system = None;
             self.system_opener = None;
         }
@@ -614,6 +622,7 @@ impl Desktop {
             || self.state.chat.session.as_ref().map(|row| &row.id)
                 != snapshot.chat.session.as_ref().map(|row| &row.id);
         if scope_changed {
+            self.reset_service_form();
             self.prompted_child_answer = None;
             self.suspended_answer = None;
             self.suspended_answer_field = None;
@@ -681,6 +690,7 @@ impl Desktop {
             self.draft.directory = Some(chosen.clone());
             self.chosen_folder = None;
             if let Some(tab) = self.system.filter(|tab| tab.service().is_some()) {
+                self.reset_service_form();
                 self.open_system(tab);
             }
         }
@@ -1503,6 +1513,7 @@ impl Desktop {
                 self.profile = None;
                 self.variant = None;
             }
+            Action::ServiceForm(form) => self.handle_service_form(form, window, cx),
             Action::System(tab) => {
                 let opening = self.system.is_none();
                 if opening {
@@ -1524,6 +1535,7 @@ impl Desktop {
             Action::CloseSystem => {
                 self.system = None;
                 self.inputs.remove("browser-url");
+                self.reset_service_form();
                 let focus = self
                     .system_opener
                     .take()
@@ -2151,6 +2163,9 @@ impl Desktop {
 
     fn open_system(&mut self, tab: management::Tab) {
         if let Some(revision) = self.state.connection.revision() {
+            if self.system != Some(tab) {
+                self.reset_service_form();
+            }
             self.system = Some(tab);
             self.remote_poll = std::time::Instant::now() + Duration::from_secs(2);
             self.write(tab.read_intent(revision, self.system_source()));

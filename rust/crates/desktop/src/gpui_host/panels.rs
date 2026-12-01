@@ -807,7 +807,33 @@ impl Desktop {
                     .child(note),
             );
         }
+        if tab.service().is_some() {
+            if let Some(notice) = &state.service_notice {
+                panel = panel.child(
+                    div()
+                        .id("service-status")
+                        .role(Role::Status)
+                        .child(view::safe_text(notice)),
+                );
+            }
+            if state.system_busy {
+                panel = panel.child(
+                    div()
+                        .id("service-working")
+                        .role(Role::Status)
+                        .child("Applying service action…"),
+                );
+            }
+            panel = match tab {
+                management::Tab::Providers => panel.child(self.provider_forms(system, window, cx)),
+                management::Tab::Mcp => panel.child(self.mcp_forms(system, window, cx)),
+                _ => panel,
+            };
+        }
         for row in body.rows {
+            if matches!(row.title.as_str(), "Providers" | "MCP servers") {
+                continue;
+            }
             panel = panel
                 .child(title(&view::safe_text(&row.title)))
                 .child(view::display(&row.details));

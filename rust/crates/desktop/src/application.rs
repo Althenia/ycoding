@@ -318,6 +318,11 @@ enum Job {
         source: ui::ModelSource,
         outcome: Result<Value, WorkspaceError>,
     },
+    ServiceChanged {
+        token: u64,
+        revision: u64,
+        outcome: Result<ServiceResult, WorkspaceError>,
+    },
     RemoteChanged(RemoteWrite, Result<Value, WorkspaceError>),
     System {
         token: u64,
@@ -685,11 +690,45 @@ async fn run(
                             Job::System { token, revision, managed: false, outcome }
                         });
                     }
+                    Intent::ChangeService { revision, source, change } => {
+                        if workspace.revision() != Some(revision) || view.remote_write.is_some() { continue; }
+                        let state = lock(&snapshot);
+                        let Some(system) = crate::view::visible(&state.system, Some(revision)) else { continue; };
+                        if state.system_busy || state.service_review_required || system.source != source
+                            || !crate::management::service_allows(system, state.service_attempt.as_ref(), &change)
+                        { continue; }
+                        if matches!(change, ui::ServiceChange::DismissAttempt(_)) {
+                            drop(state);
+                            update(&snapshot, |state| state.service_attempt = None);
+                            continue;
+                        }
+                        let active = state.service_attempt.clone();
+                        drop(state);
+                        view.system_request = view.system_request.wrapping_add(1);
+                        let token = view.system_request;
+                        update(&snapshot, |state| {
+                            state.system_busy = true;
+                            state.service_notice = None;
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = change_service(&workspace, revision, source, change, active).await;
+                            Job::ServiceChanged { token, revision, outcome }
+                        });
+                    }
                     Intent::ReadService { revision, source, service } => {
                         if workspace.revision() != Some(revision) || lock(&snapshot).system_busy || view.remote_write.is_some() { continue; }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
-                        update(&snapshot, |state| state.system = ui::Read::Loading);
+                        update(&snapshot, |state| {
+                            let previous = crate::view::visible(&state.system, Some(revision));
+                            if service != ui::Service::Providers || previous.is_none_or(|system| system.source != source) {
+                                state.service_attempt = None;
+                            }
+                            state.service_review_required = false;
+                            state.service_notice = None;
+                            state.system = ui::Read::Loading;
+                        });
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome = read_service(&workspace, revision, source, service).await;
@@ -1097,6 +1136,32 @@ async fn run(
                                         system.sections.remove("Remote");
                                         system.notices.push("Remote".into());
                                     }
+                                }
+                            }
+                        });
+                    }
+                    Some(Ok(Job::ServiceChanged { token, revision, outcome })) => {
+                        if token != view.system_request || workspace.revision() != Some(revision) { continue; }
+                        update(&snapshot, |state| {
+                            state.system_busy = false;
+                            match outcome {
+                                Ok(ServiceResult::Attempt(attempt)) => state.service_attempt = Some(attempt),
+                                Ok(ServiceResult::Applied(snapshot)) => {
+                                    state.service_attempt = None;
+                                    match snapshot {
+                                        Ok(value) => {
+                                            state.system = ui::Read::Ready(ui::AtRevision { revision, value });
+                                            state.service_notice = Some("Change confirmed.".into());
+                                        }
+                                        Err(_) => {
+                                            state.service_review_required = true;
+                                            state.service_notice = Some("Change confirmed. Refresh to read the updated inventory.".into());
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    state.service_review_required = matches!(error, WorkspaceError::NotConfirmed(_));
+                                    state.service_notice = Some(error.to_string());
                                 }
                             }
                         });
@@ -1718,6 +1783,194 @@ fn remote_data(value: Value) -> Result<Value, WorkspaceError> {
     Ok(pick(data, &["state", "message"]))
 }
 
+enum ServiceResult {
+    Applied(Result<ui::SystemView, WorkspaceError>),
+    Attempt(ui::ServiceAttempt),
+}
+
+async fn change_service(
+    workspace: &Workspace,
+    revision: u64,
+    source: ui::ModelSource,
+    change: ui::ServiceChange,
+    active: Option<ui::ServiceAttempt>,
+) -> Result<ServiceResult, WorkspaceError> {
+    use ui::{AttemptAction, CredentialAction, McpAction, McpSetup, ServiceChange};
+    let previous = active.as_ref().map(|attempt| attempt.details.clone());
+    let service = change.service();
+    let native = native_source(source.clone());
+    let provider = match change {
+        ServiceChange::Mcp { name, action } => {
+            let change = match action {
+                McpAction::Connect => McpChange::Connect(name),
+                McpAction::Disconnect => McpChange::Disconnect(name),
+                McpAction::Remove => McpChange::Remove(name),
+            };
+            workspace.manage_mcp(revision, native, change).await?;
+            return Ok(ServiceResult::Applied(
+                read_service(workspace, revision, source, service).await,
+            ));
+        }
+        ServiceChange::McpAdd {
+            name,
+            configuration,
+            disabled,
+        } => {
+            let disabled = Some(disabled);
+            let configuration = match configuration {
+                McpSetup::Local { command, directory } => McpConfiguration::Local {
+                    command,
+                    directory,
+                    disabled,
+                },
+                McpSetup::Remote { url } => McpConfiguration::Remote { url, disabled },
+            };
+            workspace
+                .manage_mcp(
+                    revision,
+                    native,
+                    McpChange::Add {
+                        name,
+                        configuration,
+                    },
+                )
+                .await?;
+            return Ok(ServiceResult::Applied(
+                read_service(workspace, revision, source, service).await,
+            ));
+        }
+        ServiceChange::Key {
+            integration,
+            key,
+            label,
+        } => (
+            None,
+            IntegrationChange::ConnectKey {
+                integration,
+                key,
+                label,
+            },
+        ),
+        ServiceChange::Authorize {
+            integration,
+            method,
+            oauth,
+            label,
+            inputs,
+        } => {
+            let owner = Some(integration.clone());
+            (
+                owner,
+                if oauth {
+                    IntegrationChange::StartOAuth {
+                        integration,
+                        method,
+                        label,
+                        inputs,
+                    }
+                } else {
+                    IntegrationChange::StartCommand {
+                        integration,
+                        method,
+                        label,
+                    }
+                },
+            )
+        }
+        ServiceChange::Attempt { id, action, code } => {
+            let active =
+                active
+                    .filter(|attempt| attempt.id == id)
+                    .ok_or(WorkspaceError::NotSent(
+                        "This authorization attempt is no longer active.",
+                    ))?;
+            let integration = active.integration;
+            let owner = Some(integration.clone());
+            let change = match (active.oauth, action) {
+                (true, AttemptAction::Refresh) => IntegrationChange::OAuthStatus {
+                    integration,
+                    attempt: id,
+                },
+                (true, AttemptAction::Complete) => IntegrationChange::CompleteOAuth {
+                    integration,
+                    attempt: id,
+                    code,
+                },
+                (true, AttemptAction::Cancel) => IntegrationChange::CancelOAuth {
+                    integration,
+                    attempt: id,
+                },
+                (false, AttemptAction::Refresh) => IntegrationChange::CommandStatus {
+                    integration,
+                    attempt: id,
+                },
+                (false, AttemptAction::Cancel) => IntegrationChange::CancelCommand {
+                    integration,
+                    attempt: id,
+                },
+                (false, AttemptAction::Complete) => {
+                    return Err(WorkspaceError::NotSent(
+                        "Refresh the command authorization to check completion.",
+                    ));
+                }
+            };
+            (owner, change)
+        }
+        ServiceChange::DismissAttempt(_) => {
+            return Err(WorkspaceError::NotSent(
+                "Only finished attempts can be dismissed.",
+            ));
+        }
+        ServiceChange::WellKnown(url) => (None, IntegrationChange::AddWellKnown(url)),
+        ServiceChange::Credential { id, action, label } => {
+            let change = match action {
+                CredentialAction::Activate => IntegrationChange::ActivateCredential(id),
+                CredentialAction::Rename => IntegrationChange::RenameCredential {
+                    id,
+                    label: label.ok_or(WorkspaceError::NotSent("Enter a profile label."))?,
+                },
+                CredentialAction::Refresh => IntegrationChange::RefreshCredential(id),
+                CredentialAction::Remove => IntegrationChange::RemoveCredential(id),
+            };
+            (None, change)
+        }
+    };
+    let (owner, change) = provider;
+    match workspace
+        .manage_integration(revision, native, change)
+        .await?
+        .value
+    {
+        IntegrationResult::Attempt { id, kind, data } => {
+            let integration = owner.ok_or(INVALID_DATA)?;
+            if data["status"] == "complete" {
+                return Ok(ServiceResult::Applied(
+                    read_service(workspace, revision, source, service).await,
+                ));
+            }
+            let mut details = match previous {
+                Some(ui::DisplayValue::Fields(fields)) => fields,
+                _ => BTreeMap::new(),
+            };
+            if let ui::DisplayValue::Fields(fields) = display(data) {
+                details.extend(fields);
+            }
+            details
+                .entry("status".into())
+                .or_insert_with(|| ui::DisplayValue::Text("pending".into()));
+            Ok(ServiceResult::Attempt(ui::ServiceAttempt {
+                integration,
+                id,
+                oauth: kind == AttemptKind::OAuth,
+                details: ui::DisplayValue::Fields(details),
+            }))
+        }
+        IntegrationResult::Applied => Ok(ServiceResult::Applied(
+            read_service(workspace, revision, source, service).await,
+        )),
+    }
+}
+
 async fn read_service(
     workspace: &Workspace,
     revision: u64,
@@ -1979,6 +2232,10 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.attachment = None;
         state.workspace = ui::Read::Unavailable;
         state.system = ui::Read::Unavailable;
+        state.system_busy = false;
+        state.service_attempt = None;
+        state.service_notice = None;
+        state.service_review_required = false;
         state.remote_pending = None;
         state.usage = ui::Read::Unavailable;
         state.usage_clear_confirm = None;
@@ -2775,6 +3032,7 @@ pub enum IntegrationChange {
         label: String,
     },
     RemoveCredential(String),
+    RefreshCredential(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3470,6 +3728,12 @@ impl Workspace {
                 None,
                 false,
             ),
+            IntegrationChange::RefreshCredential(id) => (
+                "credential.refresh",
+                json!({"params":{"credentialID":id}}),
+                None,
+                false,
+            ),
             IntegrationChange::RemoveCredential(id) => (
                 "credential.remove",
                 json!({"params":{"credentialID":id}}),
@@ -3486,6 +3750,11 @@ impl Workspace {
         if result.get("location").is_some() {
             check_location(&result, &directory, workspace.as_deref())
                 .map_err(|error| if reading { error } else { not_confirmed(error) })?;
+        }
+        if operation == "credential.refresh" && result["data"]["status"] == "failed" {
+            return Err(WorkspaceError::Read(
+                "The provider could not refresh this credential.",
+            ));
         }
         let value = if let Some((kind, attempt)) = attempt {
             let raw = field(&result, "data")
@@ -4173,6 +4442,139 @@ mod workspace_page_tests {
     mod workspace_support {
         use crate as ycoding_desktop;
         include!("../tests/workspace_support/mod.rs");
+    }
+
+    #[tokio::test]
+    async fn service_mutations_send_exact_scoped_key_attempt_and_mcp_configuration() {
+        use workspace_support::{json_domain, operation, success};
+        let directory = "/synthetic";
+        let sample = "synthetic-placeholder";
+        let client = workspace_support::Script::new(move |request| {
+            Box::pin(async move {
+                let query = json!({"location":{"directory":directory}});
+                let location =
+                    json!({"directory":directory,"project":{"id":"global","directory":directory}});
+                let descriptor = operation(&request);
+                let operation = descriptor.diagnostic_name.as_str();
+                let (input, response) = match operation {
+                    "integration.connect.key" => (
+                        json!({"params":{"integrationID":"test_provider"},"payload":{"key":sample,"label":"Work"},"query":query}),
+                        json!({"data":{}}),
+                    ),
+                    "integration.oauth.connect" => (
+                        json!({"params":{"integrationID":"test_provider"},"payload":{"methodID":"browser","inputs":{"selection":"one"}},"query":query}),
+                        json!({"location":location,"data":{"attemptID":"con_synthetic","url":"https://example.test/authorize","instructions":"Open the test URL","mode":"code","manualCode":true,"time":{"created":10,"expires":1000}}}),
+                    ),
+                    "integration.oauth.status" => (
+                        json!({"params":{"integrationID":"test_provider","attemptID":"con_synthetic"},"query":query}),
+                        json!({"location":location,"data":{"status":"pending","time":{"created":10,"expires":1000}}}),
+                    ),
+                    "integration.oauth.complete" => (
+                        json!({"params":{"integrationID":"test_provider","attemptID":"con_synthetic"},"query":query,"payload":{"code":sample}}),
+                        json!({"data":{}}),
+                    ),
+                    "integration.list" => (
+                        json!({"query":query}),
+                        json!({"location":location,"data":[]}),
+                    ),
+                    "mcp.add" => (
+                        json!({"params":{"server":"synthetic"},"payload":{"config":{"type":"local","command":["example-program","argument",""],"disabled":true}},"query":query}),
+                        json!({"data":{}}),
+                    ),
+                    "mcp.list" => (
+                        json!({"query":query}),
+                        json!({"location":location,"data":[]}),
+                    ),
+                    "mcp.resource.catalog" => (
+                        json!({"query":query}),
+                        json!({"location":location,"data":{"resources":[],"templates":[]}}),
+                    ),
+                    _ => panic!("unexpected service operation"),
+                };
+                // Compare silently so even a failed assertion cannot print a key or code.
+                let expected = ycoding_protocol::domain_json::encode(
+                    &descriptor.request_type,
+                    &json_domain(input),
+                    1_048_576,
+                )
+                .unwrap_or_else(|_| panic!("could not encode synthetic {operation} arguments"));
+                assert!(
+                    request.payload == expected,
+                    "unexpected {operation} arguments"
+                );
+                Ok(success(request, response))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let source = ui::ModelSource::Directory(Some(directory.into()));
+        let key = ui::ServiceChange::Key {
+            integration: "test_provider".into(),
+            key: sample.into(),
+            label: Some("Work".into()),
+        };
+        assert!(!format!("{key:?}").contains(sample));
+        let applied = change_service(&workspace, 2, source.clone(), key, None)
+            .await
+            .unwrap();
+        assert!(matches!(applied, ServiceResult::Applied(Ok(_))));
+        let start = ui::ServiceChange::Authorize {
+            integration: "test_provider".into(),
+            method: "browser".into(),
+            oauth: true,
+            label: None,
+            inputs: BTreeMap::from([("selection".into(), "one".into())]),
+        };
+        let ServiceResult::Attempt(active) =
+            change_service(&workspace, 2, source.clone(), start, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected an attempt")
+        };
+        assert_eq!(active.id, "con_synthetic");
+        let refresh = ui::ServiceChange::Attempt {
+            id: active.id.clone(),
+            action: ui::AttemptAction::Refresh,
+            code: None,
+        };
+        let ServiceResult::Attempt(active) =
+            change_service(&workspace, 2, source.clone(), refresh, Some(active))
+                .await
+                .unwrap()
+        else {
+            panic!("expected a pending attempt")
+        };
+        assert_eq!(
+            crate::management::text(&active.details, "url"),
+            Some("https://example.test/authorize")
+        );
+        let complete = ui::ServiceChange::Attempt {
+            id: active.id.clone(),
+            action: ui::AttemptAction::Complete,
+            code: Some(sample.into()),
+        };
+        assert!(matches!(
+            change_service(&workspace, 2, source.clone(), complete, Some(active))
+                .await
+                .unwrap(),
+            ServiceResult::Applied(Ok(_))
+        ));
+        let server = ui::ServiceChange::McpAdd {
+            name: "synthetic".into(),
+            disabled: true,
+            configuration: ui::McpSetup::Local {
+                command: vec!["example-program".into(), "argument".into(), "".into()],
+                directory: None,
+            },
+        };
+        assert!(matches!(
+            change_service(&workspace, 2, source, server, None)
+                .await
+                .unwrap(),
+            ServiceResult::Applied(Ok(_))
+        ));
+        assert_eq!(client.calls().len(), 9);
     }
 
     #[tokio::test]

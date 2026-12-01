@@ -111,6 +111,9 @@ pub struct State {
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
     pub system: Read<AtRevision<SystemView>>,
     pub system_busy: bool,
+    pub service_attempt: Option<ServiceAttempt>,
+    pub service_notice: Option<String>,
+    pub service_review_required: bool,
     pub remote_pending: Option<bool>,
     pub project_busy: bool,
     pub attachment: Option<AttachmentExport>,
@@ -194,6 +197,109 @@ pub struct TeamShell {
 pub enum Service {
     Providers,
     Mcp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialAction {
+    Activate,
+    Rename,
+    Refresh,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpAction {
+    Connect,
+    Disconnect,
+    Remove,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum McpSetup {
+    Local {
+        command: Vec<String>,
+        directory: Option<String>,
+    },
+    Remote {
+        url: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttemptAction {
+    Refresh,
+    Complete,
+    Cancel,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ServiceAttempt {
+    pub integration: String,
+    pub id: String,
+    pub oauth: bool,
+    pub details: DisplayValue,
+}
+
+impl std::fmt::Debug for ServiceAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceAttempt")
+            .field("oauth", &self.oauth)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ServiceChange {
+    Key {
+        integration: String,
+        key: String,
+        label: Option<String>,
+    },
+    Authorize {
+        integration: String,
+        method: String,
+        oauth: bool,
+        label: Option<String>,
+        inputs: BTreeMap<String, String>,
+    },
+    Attempt {
+        id: String,
+        action: AttemptAction,
+        code: Option<String>,
+    },
+    DismissAttempt(String),
+    WellKnown(String),
+    Credential {
+        id: String,
+        action: CredentialAction,
+        label: Option<String>,
+    },
+    Mcp {
+        name: String,
+        action: McpAction,
+    },
+    McpAdd {
+        name: String,
+        configuration: McpSetup,
+        disabled: bool,
+    },
+}
+
+impl ServiceChange {
+    pub fn service(&self) -> Service {
+        match self {
+            Self::Mcp { .. } | Self::McpAdd { .. } => Service::Mcp,
+            _ => Service::Providers,
+        }
+    }
+}
+
+impl std::fmt::Debug for ServiceChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceChange")
+            .field("service", &self.service())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -860,6 +966,11 @@ pub enum Intent {
         revision: u64,
         source: ModelSource,
         service: Service,
+    },
+    ChangeService {
+        revision: u64,
+        source: ModelSource,
+        change: ServiceChange,
     },
     RefreshRemote {
         revision: u64,

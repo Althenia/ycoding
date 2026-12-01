@@ -538,6 +538,82 @@ impl Input {
     }
 }
 
+pub(crate) struct SecureInput {
+    native: NativeView,
+    field: Retained<AnyObject>,
+}
+
+impl SecureInput {
+    pub(crate) fn new(window: &mut Window, cx: &mut App, label: &str) -> Result<Self, String> {
+        if unsafe { pthread_main_np() } != 1 {
+            return Err("Protected text input must start on the main thread.".into());
+        }
+        let field: Retained<AnyObject> = unsafe { msg_send![class!(NSSecureTextField), new] };
+        let label_string: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+        let label_string: Retained<AnyObject> = unsafe {
+            msg_send![label_string, initWithBytes: label.as_ptr(), length: label.len(), encoding: 4usize]
+        };
+        unsafe {
+            let _: () = msg_send![&*field, setAccessibilityLabel: &*label_string];
+        }
+        let native = unsafe { NativeView::new(NonNull::from(&*field).cast(), window, cx) }
+            .map_err(|error| error.to_string())?;
+        Ok(Self { native, field })
+    }
+
+    pub(crate) fn view(&self) -> impl IntoElement {
+        self.native.clone().into_element().tab_stop(true)
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        unsafe {
+            let _: () = msg_send![&*self.field, setEnabled: Bool::new(enabled)];
+        }
+    }
+
+    pub(crate) fn take(&self) -> String {
+        let current: *mut AnyObject = unsafe { msg_send![&*self.field, currentEditor] };
+        let value: *mut AnyObject = unsafe {
+            if current.is_null() {
+                msg_send![&*self.field, stringValue]
+            } else {
+                msg_send![current, string]
+            }
+        };
+        let text = string(value);
+        let empty: Retained<AnyObject> = unsafe { msg_send![class!(NSString), new] };
+        unsafe {
+            if !current.is_null() {
+                let _: () = msg_send![current, setString: &*empty];
+            }
+            let _: () = msg_send![&*self.field, setStringValue: &*empty];
+        }
+        text
+    }
+}
+
+#[doc(hidden)]
+pub fn check_protected_input(window: &mut Window, cx: &mut App) -> Result<(), String> {
+    const SAMPLE: &str = "synthetic placeholder";
+    let input = SecureInput::new(window, cx, "Protected input smoke test")?;
+    let masked: Bool =
+        unsafe { msg_send![&*input.field, isKindOfClass: class!(NSSecureTextField)] };
+    if !masked.as_bool() {
+        return Err("protected field is not an NSSecureTextField".into());
+    }
+    let sample: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+    let sample: Retained<AnyObject> = unsafe {
+        msg_send![sample, initWithBytes: SAMPLE.as_ptr(), length: SAMPLE.len(), encoding: 4usize]
+    };
+    unsafe {
+        let _: () = msg_send![&*input.field, setStringValue: &*sample];
+    }
+    if input.take() != SAMPLE || !input.take().is_empty() {
+        return Err("protected field did not clear after extraction".into());
+    }
+    Ok(())
+}
+
 impl Drop for Input {
     fn drop(&mut self) {
         unsafe {

@@ -6,7 +6,7 @@ fn main() -> Result<(), String> {
         runtime::{AnyObject, Bool},
     };
     use std::{cell::RefCell, rc::Rc, time::Duration};
-    use ycoding_desktop::gpui_input::Input;
+    use ycoding_desktop::gpui_input::{Input, check_protected_input};
 
     struct Composer {
         input: Input,
@@ -42,6 +42,8 @@ fn main() -> Result<(), String> {
     gpui_platform::application().run(move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         let window = match cx.open_window(WindowOptions::default(), |window, cx| {
+            check_protected_input(window, cx)
+                .expect("masked input clears immediately after extraction");
             let input = Input::new(window, cx, "Smoke test draft", Rc::new(|_| false))
                 .expect("attach NSTextView to a real GPUI window on the main thread");
             cx.new(|_| Composer { input, frames: 0 })
