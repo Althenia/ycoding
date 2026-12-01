@@ -2473,6 +2473,14 @@ impl App {
                 return Action::None;
             }
         }
+        if matches!(self.modal, Modal::None)
+            && key == Key::Escape
+            && !crate::find::engaged(self)
+            && crate::composer::visible(self).is_none()
+            && self.draft.clear_selection()
+        {
+            return Action::None;
+        }
         if self.edit_prompt_history(&commands) {
             return Action::None;
         }
@@ -3434,6 +3442,20 @@ impl App {
         use crate::composer_editor::DraftEdit;
         if !matches!(self.modal, Modal::None) || crate::composer::worker(self) {
             return false;
+        }
+        if !crate::find::engaged(self)
+            && crate::composer::visible(self).is_none()
+            && self.recall_focus.is_none()
+        {
+            if commands.contains(&"input_select_all") {
+                self.draft.select_all();
+                return true;
+            }
+            let right = commands.contains(&"input_select_right");
+            if right || commands.contains(&"input_select_left") {
+                self.draft.select_horizontal(right);
+                return true;
+            }
         }
         if commands.contains(&"input_newline") {
             let before = self.draft.text();
@@ -8439,6 +8461,60 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn composer_keyboard_selection_uses_bun_cell_edges_and_keeps_modal_scope() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        let press = |app: &mut App, bytes: &[u8]| {
+            for key in crate::terminal::decode_input(bytes) {
+                app.edit(key, size);
+            }
+        };
+        app.draft.replace("abc雪");
+        press(&mut app, b"\x1b[H\x1b[C\x1b[1;2C");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(1..3));
+        assert!(view::frame(&app, size).lines.iter().any(|line| {
+            line.spans.iter().any(|(style, text)| {
+                style.background_color == Some(crate::dialog::FOCUSED) && text == "bc"
+            })
+        }));
+        press(&mut app, b"x");
+        assert_eq!(app.draft.text(), "ax雪");
+        press(&mut app, b"\x1b[45;5u");
+        assert_eq!(app.draft.text(), "a雪");
+        press(&mut app, b"\x1b[45;5u");
+        assert_eq!(app.draft.text(), "abc雪");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), None);
+
+        press(&mut app, b"\x1b[97;9u\x7f");
+        assert!(app.draft.text().is_empty());
+        press(&mut app, b"\x1b[45;5u");
+        assert_eq!(app.draft.text(), "abc雪");
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_select_left": "ctrl+y",
+            "input_select_right": "<leader>j",
+        }})));
+        press(&mut app, b"\x1b[H\x1b[C\x18j");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(1..3));
+        press(&mut app, b"\x1b[C");
+        assert_eq!(app.draft.cursor(), 3);
+        assert_eq!(app.draft.selected_columns(0, 74, 5), None);
+
+        press(&mut app, b"\x10\x19");
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert_eq!(app.draft.selected_columns(0, 74, 5), None);
+        app.edit(Key::Escape, size);
+        press(&mut app, b"\x19");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(2..5));
     }
 
     #[test]

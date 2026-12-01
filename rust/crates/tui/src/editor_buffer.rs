@@ -141,6 +141,31 @@ impl Buffer {
         result
     }
 
+    pub fn step(&self, text: &str, cursor: usize, right: bool) -> usize {
+        if right {
+            self.tokens
+                .iter()
+                .find(|token| token.start == cursor)
+                .map_or_else(
+                    || cursor + text[cursor..].graphemes(true).next().map_or(0, str::len),
+                    |token| token.end,
+                )
+        } else {
+            self.tokens
+                .iter()
+                .find(|token| token.end == cursor)
+                .map_or_else(
+                    || {
+                        text[..cursor]
+                            .grapheme_indices(true)
+                            .next_back()
+                            .map_or(0, |(at, _)| at)
+                    },
+                    |token| token.start,
+                )
+        }
+    }
+
     pub fn word_boundary(&self, text: &str, cursor: usize, forward: bool) -> usize {
         let line_start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
         let line_end = text[cursor..]

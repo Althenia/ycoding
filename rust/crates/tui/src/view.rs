@@ -812,6 +812,8 @@ pub(crate) fn landing_frame(
     let LandingDraft {
         inset,
         lines: draft,
+        width: draft_width,
+        viewport,
         caret,
         first,
         ..
@@ -858,13 +860,21 @@ pub(crate) fn landing_frame(
     lines.resize_with(rule, || Line::new("", Ink::Normal));
     lines.push(Line::new("─".repeat(width), Ink::Mint));
     lines.push(clipboard_notice(app, width));
-    for text in draft {
+    for (index, text) in draft.into_iter().enumerate() {
         let (value, ink) = if app.draft.text().is_empty() {
             ("Message YCoding…", Ink::Subdued)
         } else {
             (text.as_str(), Ink::Normal)
         };
-        lines.push(Line::new(format!("{}{value}", " ".repeat(inset)), ink));
+        let mut line = Line::new(format!("{}{value}", " ".repeat(inset)), ink);
+        highlight_draft_selection(
+            &mut line,
+            app.draft.selected_columns(index, draft_width, viewport),
+            &text,
+            inset,
+            width,
+        );
+        lines.push(line);
     }
     lines.resize_with(height - 3, || Line::new("", Ink::Normal));
     for line in &mut lines {
@@ -902,6 +912,27 @@ fn clipboard_notice(app: &App, width: usize) -> Line {
         3,
         width,
     )
+}
+
+fn highlight_draft_selection(
+    line: &mut Line,
+    selection: Option<std::ops::Range<usize>>,
+    text: &str,
+    inset: usize,
+    width: usize,
+) {
+    let Some(selection) = selection else { return };
+    let start = inset.saturating_add(selection.start);
+    let end = inset.saturating_add(selection.end.min(terminal::cell_width(text)));
+    if start >= end {
+        return;
+    }
+    let mut cells = terminal::cells(line, width);
+    for (style, _) in cells.iter_mut().take(end).skip(start) {
+        style.foreground_color = Some(crate::dialog::FOCUSED_TEXT);
+        style.background_color = Some(crate::dialog::FOCUSED);
+    }
+    line.spans = cells;
 }
 
 struct LandingDraft {
@@ -1381,7 +1412,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             if composer_rows > 0 && !draft.is_empty() {
                 let first = lines.len();
                 for (index, text) in draft.into_iter().enumerate() {
-                    lines.push(Line::new(
+                    let mut line = Line::new(
                         if index == 0 && app.child_answer_submitted() {
                             "> Answer accepted".into()
                         } else if index == 0
@@ -1399,7 +1430,21 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                         } else {
                             Ink::Composer
                         },
-                    ));
+                    );
+                    if question.is_none() && prediction.is_none() {
+                        highlight_draft_selection(
+                            &mut line,
+                            app.draft.selected_columns(
+                                index,
+                                width.saturating_sub(2).max(1),
+                                composer_rows,
+                            ),
+                            &text,
+                            2,
+                            width,
+                        );
+                    }
+                    lines.push(line);
                 }
                 cursor = (!app.child_answer_submitted()).then_some((
                     (inset + 2 + caret.0).min(size.0 - 1) as u16,
@@ -2575,8 +2620,16 @@ pub(crate) fn session_frame(
             main,
         ));
     } else {
-        for text in draft {
-            lines.push(chrome::body(&text, chrome::DRAFT, 3, main));
+        for (index, text) in draft.into_iter().enumerate() {
+            let mut line = chrome::body(&text, chrome::DRAFT, 3, main);
+            highlight_draft_selection(
+                &mut line,
+                app.draft.selected_columns(index, text_width, DRAFT_ROWS),
+                &text,
+                3,
+                main,
+            );
+            lines.push(line);
         }
     }
     while lines.len() < footer_start {

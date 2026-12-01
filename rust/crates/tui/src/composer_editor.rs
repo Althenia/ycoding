@@ -3,7 +3,7 @@ use crate::{
     editor_buffer::{Buffer, Token},
     terminal::{self, Key},
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
 const EDIT_HISTORY_COUNT: usize = 50;
@@ -44,6 +44,7 @@ pub(crate) struct Editor {
     buffer: Buffer,
     pub pasted: bool,
     history: Option<EditHistory>,
+    selection_anchor: Option<usize>,
 }
 
 impl Clone for Editor {
@@ -52,6 +53,7 @@ impl Clone for Editor {
             buffer: self.buffer.clone(),
             pasted: self.pasted,
             history: self.history.as_ref().map(|_| EditHistory::default()),
+            selection_anchor: None,
         }
     }
 }
@@ -77,6 +79,7 @@ impl Editor {
     }
 
     pub fn reset_edit_history(&mut self) {
+        self.clear_selection();
         if let Some(history) = &mut self.history {
             *history = EditHistory::default();
         }
@@ -122,6 +125,7 @@ impl Editor {
     }
 
     fn restore_edit(&mut self, undo: bool) {
+        self.clear_selection();
         let Some(history) = self.history.as_mut() else {
             return;
         };
@@ -145,6 +149,96 @@ impl Editor {
         self.pasted = snapshot.pasted;
     }
 
+    pub fn clear_selection(&mut self) -> bool {
+        self.selection_anchor.take().is_some()
+    }
+
+    pub fn select_horizontal(&mut self, right: bool) {
+        let cursor = self.buffer.visible_cursor();
+        let text = self.buffer.visible();
+        let target = self.buffer.step(&text, cursor, right);
+        let anchor = self.selection_anchor.unwrap_or(cursor);
+        self.selection_anchor = (target != anchor).then_some(anchor);
+        self.buffer.place(target);
+    }
+
+    pub fn select_all(&mut self) {
+        let end = self.buffer.visible().len();
+        self.selection_anchor = (end > 0).then_some(0);
+        self.buffer.place(end);
+    }
+
+    fn selected_range(&self) -> Option<Range<usize>> {
+        let anchor = self.selection_anchor?;
+        let cursor = self.buffer.visible_cursor();
+        let start = anchor.min(cursor);
+        let last = anchor.max(cursor);
+        let text = self.buffer.visible();
+        // OpenTUI keyboard selection occupies both endpoint cells. The gap at
+        // a logical line break has no occupied cell.
+        let end = if text[last..].starts_with('\n') {
+            last
+        } else {
+            self.buffer.step(&text, last, true)
+        };
+        (anchor != cursor && start < end).then_some(start..end)
+    }
+
+    fn collapse_selection(&mut self, right: bool) -> bool {
+        let range = self.selected_range();
+        self.clear_selection();
+        if let Some(range) = range {
+            self.buffer
+                .place(if right { range.end } else { range.start });
+            return true;
+        }
+        false
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let range = self.selected_range();
+        self.clear_selection();
+        let Some(range) = range else { return false };
+        let before = self.before_edit();
+        self.buffer.replace(range.start, range.end, "");
+        if self.buffer.visible().is_empty() {
+            self.pasted = false;
+        }
+        self.after_edit(before);
+        true
+    }
+
+    fn fits(&self, added: usize) -> bool {
+        let removed = self.selected_range().map_or(0, |range| {
+            self.token_offset(range.end) - self.token_offset(range.start)
+        });
+        self.text()
+            .len()
+            .saturating_sub(removed)
+            .saturating_add(added)
+            <= 65_536
+    }
+
+    pub fn selected_columns(
+        &self,
+        row: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<Range<usize>> {
+        let selection = self.selected_range()?;
+        let text = self.buffer.visible();
+        let (_, caret_row) = visual_position(&text, self.buffer.visible_cursor(), width);
+        let (start_col, start_row) = visual_position(&text, selection.start, width);
+        let (end_col, end_row) = visual_position(&text, selection.end, width);
+        let row = caret_row.saturating_sub(height.saturating_sub(1)) + row;
+        if row < start_row || row > end_row {
+            return None;
+        }
+        let start = if row == start_row { start_col } else { 0 };
+        let end = if row == end_row { end_col } else { width };
+        (start < end).then_some(start..end)
+    }
+
     pub fn text(&self) -> String {
         self.buffer.text()
     }
@@ -153,6 +247,7 @@ impl Editor {
     }
 
     pub fn move_to_start(&mut self) {
+        self.clear_selection();
         self.buffer.place(0);
     }
 
@@ -162,6 +257,10 @@ impl Editor {
     }
 
     pub fn insert(&mut self, text: &str) {
+        if text.is_empty() || !self.fits(text.len()) {
+            return;
+        }
+        self.delete_selection();
         let before = self.before_edit();
         self.insert_text(text);
         self.after_edit(before);
@@ -179,11 +278,15 @@ impl Editor {
         let normalized = terminal::safe_multiline(&normalized);
         let trimmed = normalized.trim();
         let lines = trimmed.matches('\n').count() + 1;
-        let before = self.before_edit();
-        self.pasted = true;
-        if self.text().len().saturating_add(normalized.len()) > 65_536 {
+        if !self.fits(normalized.len()) {
+            self.pasted = true;
             return;
         }
+        if !normalized.is_empty() {
+            self.delete_selection();
+        }
+        let before = self.before_edit();
+        self.pasted = true;
         if compact && (lines >= 3 || trimmed.len() > 150) {
             let at = self.buffer.visible_cursor();
             self.buffer
@@ -195,6 +298,9 @@ impl Editor {
     }
 
     pub(crate) fn attach(&mut self, files: Vec<clipboard::File>) {
+        if !files.is_empty() {
+            self.delete_selection();
+        }
         let before = self.before_edit();
         for file in files {
             let kind = if file.mime == "application/pdf" {
@@ -289,6 +395,7 @@ impl Editor {
         if self.text().len().saturating_add(label.len()) > 65_536 {
             return;
         }
+        self.clear_selection();
         let before = self.before_edit();
         let at = self.buffer.visible_cursor();
         self.buffer.insert_token(at, &label, &label);
@@ -315,6 +422,7 @@ impl Editor {
     }
 
     pub(crate) fn place_cursor(&mut self, row: usize, col: usize, width: usize, height: usize) {
+        self.clear_selection();
         let width = width.max(1);
         let absolute = self.view(width, usize::MAX).1.1;
         let target = absolute.saturating_sub(height.saturating_sub(1)) + row;
@@ -390,6 +498,9 @@ impl Editor {
     }
 
     pub fn move_visual_edge(&mut self, width: usize, end: bool) {
+        if self.collapse_selection(end) {
+            return;
+        }
         let width = width.max(1);
         let text = self.buffer.visible();
         let cursor = self.buffer.visible_cursor();
@@ -460,6 +571,17 @@ impl Editor {
             self.restore_edit(matches!(action, DraftEdit::Undo));
             return;
         }
+        match action {
+            DraftEdit::Forward | DraftEdit::BufferEnd if self.collapse_selection(true) => return,
+            DraftEdit::Backward | DraftEdit::BufferStart if self.collapse_selection(false) => {
+                return;
+            }
+            DraftEdit::DeleteForward if self.delete_selection() => return,
+            DraftEdit::DeleteLine => {
+                self.clear_selection();
+            }
+            _ => {}
+        }
         let changes_text = matches!(action, DraftEdit::DeleteLine | DraftEdit::DeleteForward);
         let before = changes_text.then(|| self.before_edit()).flatten();
         let text = self.buffer.visible();
@@ -503,6 +625,17 @@ impl Editor {
     }
 
     pub fn edit(&mut self, input: Key) {
+        match input {
+            Key::Left | Key::Home | Key::Ctrl('a' | 'b') if self.collapse_selection(false) => {
+                return;
+            }
+            Key::Right | Key::End | Key::Ctrl('e' | 'f') if self.collapse_selection(true) => return,
+            Key::Backspace | Key::Delete | Key::Ctrl('w') if self.delete_selection() => return,
+            Key::Up | Key::Down | Key::Ctrl('u' | 'k') => {
+                self.clear_selection();
+            }
+            _ => {}
+        }
         let deletes = matches!(
             input,
             Key::Backspace | Key::Delete | Key::Ctrl('u' | 'k' | 'w')
@@ -510,31 +643,6 @@ impl Editor {
         let before = deletes.then(|| self.before_edit()).flatten();
         let text = self.buffer.visible();
         let cursor = self.buffer.visible_cursor();
-        let previous = || {
-            self.buffer
-                .tokens
-                .iter()
-                .find(|token| token.end == cursor)
-                .map_or_else(
-                    || {
-                        text[..cursor]
-                            .grapheme_indices(true)
-                            .next_back()
-                            .map_or(0, |(at, _)| at)
-                    },
-                    |token| token.start,
-                )
-        };
-        let next = || {
-            self.buffer
-                .tokens
-                .iter()
-                .find(|token| token.start == cursor)
-                .map_or_else(
-                    || cursor + text[cursor..].graphemes(true).next().map_or(0, str::len),
-                    |token| token.end,
-                )
-        };
         match input {
             Key::Char(ch) => {
                 let mut bytes = [0; 4];
@@ -542,8 +650,8 @@ impl Editor {
             }
             Key::Paste(text) => self.paste(text, false),
             Key::Newline => self.insert("\n"),
-            Key::Left | Key::Ctrl('b') => self.buffer.place(previous()),
-            Key::Right | Key::Ctrl('f') => self.buffer.place(next()),
+            Key::Left | Key::Ctrl('b') => self.buffer.place(self.buffer.step(&text, cursor, false)),
+            Key::Right | Key::Ctrl('f') => self.buffer.place(self.buffer.step(&text, cursor, true)),
             Key::Ctrl('a') | Key::Home => self
                 .buffer
                 .place(text[..cursor].rfind('\n').map_or(0, |at| at + 1)),
@@ -574,7 +682,9 @@ impl Editor {
                 }
             }
             Key::Backspace => self.buffer.backspace(),
-            Key::Delete => self.buffer.replace(cursor, next(), ""),
+            Key::Delete => self
+                .buffer
+                .replace(cursor, self.buffer.step(&text, cursor, true), ""),
             Key::Ctrl('u') => self.buffer.replace(
                 text[..cursor].rfind('\n').map_or(0, |at| at + 1),
                 cursor,
@@ -611,15 +721,9 @@ impl Editor {
         let display = self.buffer.visible();
         let cursor = self.buffer.visible_cursor();
         let mut lines = terminal::wrap(&display, width);
-        let before = terminal::wrap(&display[..cursor], width);
-        let mut row = before.len().saturating_sub(1);
-        let mut column = before.last().map_or(0, |line| terminal::cell_width(line));
-        if column >= width {
-            row += 1;
-            column = 0;
-            if row >= lines.len() {
-                lines.push(String::new());
-            }
+        let (column, row) = visual_position(&display, cursor, width);
+        if row >= lines.len() {
+            lines.push(String::new());
         }
         let first = row.saturating_sub(height.saturating_sub(1));
         (
@@ -629,9 +733,43 @@ impl Editor {
     }
 }
 
+fn visual_position(text: &str, cursor: usize, width: usize) -> (usize, usize) {
+    let before = terminal::wrap(&text[..cursor], width);
+    let row = before.len().saturating_sub(1);
+    let column = before.last().map_or(0, |line| terminal::cell_width(line));
+    if column >= width {
+        (0, row + 1)
+    } else {
+        (column, row)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_an_attachment_deletes_and_restores_the_whole_atom() {
+        let mut editor = Editor::tracked();
+        editor.replace("a ");
+        editor.attach(vec![clipboard::File {
+            name: "staged.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        editor.insert("tail");
+        let marker = editor.attachment_mentions();
+        editor.buffer.place("a ".len());
+        editor.select_horizontal(false);
+        assert_eq!(editor.selected_range(), Some(1.."a [Image 1]".len()));
+        editor.edit(Key::Backspace);
+        assert_eq!(editor.text(), "a tail");
+        assert!(editor.attachments().is_empty());
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.text(), "a [Image 1] tail");
+        assert_eq!(editor.attachment_mentions(), marker);
+        assert!(editor.selected_range().is_none());
+    }
 
     #[test]
     fn undo_redo_restores_atomic_markers_cursor_and_paste_state() {
