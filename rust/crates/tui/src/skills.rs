@@ -105,7 +105,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
     let options = options(&ordered, &state.scopes);
     let view = View::new(&options, &state.select.filter.text(), &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
-    match state.select.key(key, &view, viewport) {
+    match state.select.bound_key(key, &app.keymap, &view, viewport) {
         dialog::Outcome::Close => app.skills.dialog = None,
         dialog::Outcome::Submit(index) => {
             state.detail = Some(Detail {

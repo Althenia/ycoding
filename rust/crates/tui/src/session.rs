@@ -1720,9 +1720,18 @@ impl App {
                         self.sync_slash(true);
                         return Action::None;
                     }
-                    if let Some(section) = view::rail_hit(self, dimensions, row, col) {
-                        self.rail.toggle_section(section);
-                        return Action::None;
+                    if let Some(target) = view::rail_hit(self, dimensions, row, col) {
+                        return match target {
+                            crate::rail::Target::Section(section) => {
+                                self.rail.toggle_section(section);
+                                Action::None
+                            }
+                            crate::rail::Target::Child(id) => Action::Switch(id),
+                            crate::rail::Target::TaskPage { older } => {
+                                crate::composer::rail_task_page(self, older)
+                                    .map_or(Action::None, Action::Composer)
+                            }
+                        };
                     }
                     let frame = view::frame(self, dimensions);
                     self.recall_focus = None;
@@ -2032,7 +2041,7 @@ impl App {
             let view = crate::dialog::View::new(&options, &select.filter.text(), &[]);
             let viewport =
                 crate::dialog::viewport(crate::dialog::Layout::Dialog, dimensions, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &self.keymap, &view, viewport) {
                 crate::dialog::Outcome::Close => self.modal = Modal::None,
                 crate::dialog::Outcome::Submit(index) => {
                     self.modal = Modal::None;
@@ -2043,7 +2052,7 @@ impl App {
             return Action::None;
         }
         if let Modal::Mcp(state) = &mut self.modal {
-            return match crate::mcp::key(&self.mcp, state, key, dimensions) {
+            return match crate::mcp::key(&self.mcp, state, key, &self.keymap, dimensions) {
                 crate::mcp::Next::None => Action::None,
                 crate::mcp::Next::Close => {
                     self.modal = Modal::None;
@@ -2068,7 +2077,7 @@ impl App {
             };
             let view = crate::dialog::View::new(&options, &select.filter.text(), &promoted);
             let viewport = crate::dialog::palette_viewport(dimensions.1);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &self.keymap, &view, viewport) {
                 crate::dialog::Outcome::Close => self.modal = Modal::None,
                 crate::dialog::Outcome::Submit(index) => {
                     self.modal = Modal::None;
@@ -6789,8 +6798,10 @@ mod tests {
         assert_eq!(app.draft.text(), "keep draft");
         let mut hit = None;
         for _ in 0..50 {
-            hit = (3..size.1 - 3)
-                .find_map(|row| view::rail_hit(&app, size, row, 129).map(|section| (row, section)));
+            hit = (3..size.1 - 3).find_map(|row| match view::rail_hit(&app, size, row, 129) {
+                Some(crate::rail::Target::Section(section)) => Some((row, section)),
+                _ => None,
+            });
             if hit.is_some() && app.rail.scroll > 0 {
                 break;
             }
@@ -6818,6 +6829,65 @@ mod tests {
                 .any(|line| line.text.contains("SESSION"))
         );
         assert_eq!(app.transcript.anchor, before);
+    }
+
+    #[test]
+    fn subagent_rail_clicks_open_the_exact_child_and_page_the_resident_parent() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_parent".into()),
+        );
+        app.transcript.info = json!({"id":"ses_parent","title":"Parent"});
+        app.draft.insert("keep the ordinary draft");
+        app.rail.toggle_section(crate::rail::Section::Subagents);
+        let size = (140, 50);
+        let col = 125;
+        let apply = |app: &mut App, top: bool, cursor: Value| {
+            crate::composer::apply(
+                app,
+                crate::composer::Outcome::Tasks(
+                    "ses_parent".into(),
+                    top,
+                    0,
+                    Ok((
+                        json!({"data":[
+                    {"sessionID":"ses_child_a","parentID":"ses_parent","agent":"worker","description":"First","state":"running"},
+                    {"sessionID":"ses_child_b","parentID":"ses_parent","agent":"worker","description":"Second","state":"running"},
+                ],"summary":{"total":3},"cursor":cursor}),
+                        Default::default(),
+                    )),
+                ),
+            )
+        };
+        let action_row = |app: &App, expected: crate::rail::Target| {
+            (0..size.1)
+                .find(|row| view::rail_hit(app, size, *row, col).as_ref() == Some(&expected))
+                .unwrap()
+        };
+        apply(&mut app, true, json!({"next":"older"}));
+        let target = crate::rail::Target::Child("ses_child_b".into());
+        let row = action_row(&app, target);
+        assert!(
+            matches!(app.edit(Key::Click { row, col }, size), Action::Switch(id) if id == "ses_child_b")
+        );
+        let row = action_row(&app, crate::rail::Target::TaskPage { older: true });
+        assert!(matches!(app.edit(Key::Click { row, col }, size),
+            Action::Composer(crate::composer::Op::Tasks { parent, cursor: Some(cursor), top: false, .. })
+                if parent == "ses_parent" && cursor == "older"));
+        assert!(matches!(
+            app.edit(Key::Click { row, col }, size),
+            Action::None
+        ));
+        apply(&mut app, false, json!({"previous":"newer"}));
+        let row = action_row(&app, crate::rail::Target::TaskPage { older: false });
+        assert!(matches!(app.edit(Key::Click { row, col }, size),
+            Action::Composer(crate::composer::Op::Tasks { parent, cursor: Some(cursor), top: false, .. })
+                if parent == "ses_parent" && cursor == "newer"));
+        assert_eq!(app.draft.text(), "keep the ordinary draft");
+        assert!(view::rail_hit(&app, size, row, 5).is_none());
     }
 
     #[test]
@@ -8571,6 +8641,74 @@ mod tests {
                 if id == "ses_active" && call.operation == "session.interrupt"
         ));
         assert_eq!(app.draft.text(), "keep this draft");
+    }
+
+    #[test]
+    fn composer_accepts_bun_word_backspace_alternatives() {
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.draft.insert("first second third");
+        for key in crate::terminal::decode_input(b"\x1b[127;5u") {
+            app.edit(key, (110, 50));
+        }
+        assert_eq!(app.draft.text(), "first second ");
+        for key in crate::terminal::decode_input(b"\x1b\x7f") {
+            app.edit(key, (110, 50));
+        }
+        assert_eq!(app.draft.text(), "first ");
+    }
+
+    #[test]
+    fn palette_honors_configured_navigation_and_submit_without_editing_the_draft() {
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "keybinds": {
+                "dialog.select.prev": "a",
+                "dialog.select.next": "b",
+                "dialog.select.page_up": "c",
+                "dialog.select.page_down": "d",
+                "dialog.select.home": "j",
+                "dialog.select.end": "k",
+                "dialog.select.submit": "ctrl+g"
+            }
+        })));
+        let size = (110, 50);
+        let selected = |app: &App| match &app.modal {
+            Modal::Commands(select) => select.selected,
+            _ => panic!("expected the command palette"),
+        };
+        app.draft.insert("keep the draft");
+        app.edit(Key::Ctrl('p'), size);
+        assert_eq!(selected(&app), 0);
+        app.edit(Key::Down, size);
+        app.edit(Key::Ctrl('n'), size);
+        assert_eq!(selected(&app), 0);
+        app.edit(Key::Char('b'), size);
+        assert_eq!(selected(&app), 1);
+        app.edit(Key::Char('a'), size);
+        assert_eq!(selected(&app), 0);
+        app.edit(Key::Char('d'), size);
+        assert_eq!(selected(&app), 10);
+        app.edit(Key::Char('c'), size);
+        assert_eq!(selected(&app), 0);
+        app.edit(Key::Char('k'), size);
+        assert!(selected(&app) > 10);
+        app.edit(Key::Char('j'), size);
+        app.edit(Key::Enter, size);
+        assert_eq!(selected(&app), 0);
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::List));
+        assert_eq!(app.draft.text(), "keep the draft");
     }
 
     #[test]

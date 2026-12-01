@@ -318,7 +318,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let Modal::Sessions(select) = &mut app.modal else {
                 return Next::None;
             };
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 dialog::Outcome::Close => {
                     app.modal = Modal::None;
                     Next::None

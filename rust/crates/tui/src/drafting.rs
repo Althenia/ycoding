@@ -422,7 +422,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let options = skill_options(list);
             let view = dialog::View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(dialog::Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 dialog::Outcome::Close => app.drafting.dialog = None,
                 dialog::Outcome::Submit(index) => {
                     let id = field(&list[index], "id").unwrap_or_default().to_owned();
@@ -551,7 +551,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let options = move_options(&roots, current);
             let view = dialog::View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(dialog::Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 dialog::Outcome::Close => app.drafting.dialog = None,
                 dialog::Outcome::Submit(index) => {
                     let directory = roots[index].0.clone();

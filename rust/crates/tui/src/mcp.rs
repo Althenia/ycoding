@@ -88,7 +88,13 @@ fn options(servers: &[&Value]) -> Vec<SelectOption> {
         .collect()
 }
 
-pub(crate) fn key(servers: &[Value], state: &mut Dialog, key: Key, size: (usize, usize)) -> Next {
+pub(crate) fn key(
+    servers: &[Value],
+    state: &mut Dialog,
+    key: Key,
+    keymap: &crate::keymap::Keymap,
+    size: (usize, usize),
+) -> Next {
     if let Some(server) = &state.detail {
         let height = scroll_height(size);
         let last = detail_text(server, size.0).len().saturating_sub(height);
@@ -135,7 +141,7 @@ pub(crate) fn key(servers: &[Value], state: &mut Dialog, key: Key, size: (usize,
         _ => {}
     }
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
-    match state.select.key(key, &view, viewport) {
+    match state.select.bound_key(key, keymap, &view, viewport) {
         dialog::Outcome::Close => Next::Close,
         _ => Next::None,
     }
@@ -523,32 +529,33 @@ mod tests {
     fn toggle_follows_server_status_and_waits_for_the_pending_call() {
         let size = (110, 50);
         let mut state = Dialog::default();
+        let keymap = crate::keymap::Keymap::default();
         let list = servers();
         assert!(matches!(
-            key(&list, &mut state, Key::Char(' '), size),
+            key(&list, &mut state, Key::Char(' '), &keymap, size),
             Next::Toggle(server, "mcp.disconnect") if server == "browser"
         ));
         assert!(matches!(
-            key(&list, &mut state, Key::Char(' '), size),
+            key(&list, &mut state, Key::Char(' '), &keymap, size),
             Next::None
         ));
         state.loading = None;
-        key(&list, &mut state, Key::Down, size);
+        key(&list, &mut state, Key::Down, &keymap, size);
         assert!(matches!(
-            key(&list, &mut state, Key::Char(' '), size),
+            key(&list, &mut state, Key::Char(' '), &keymap, size),
             Next::Authorize(server) if server == "github"
         ));
-        key(&list, &mut state, Key::Down, size);
+        key(&list, &mut state, Key::Down, &keymap, size);
         assert!(matches!(
-            key(&list, &mut state, Key::Char(' '), size),
+            key(&list, &mut state, Key::Char(' '), &keymap, size),
             Next::Toggle(server, "mcp.connect") if server == "linear"
         ));
         state.loading = None;
         for _ in 0..3 {
-            key(&list, &mut state, Key::Down, size);
+            key(&list, &mut state, Key::Down, &keymap, size);
         }
         assert!(matches!(
-            key(&list, &mut state, Key::Char(' '), size),
+            key(&list, &mut state, Key::Char(' '), &keymap, size),
             Next::None
         ));
         assert!(state.loading.is_none());
@@ -560,25 +567,26 @@ mod tests {
         let mut list = servers();
         list[3]["status"]["error"] = json!("word ".repeat(200));
         let mut state = Dialog::default();
-        key(&list, &mut state, Key::Down, size);
-        key(&list, &mut state, Key::Down, size);
-        key(&list, &mut state, Key::Enter, size);
+        let keymap = crate::keymap::Keymap::default();
+        key(&list, &mut state, Key::Down, &keymap, size);
+        key(&list, &mut state, Key::Down, &keymap, size);
+        key(&list, &mut state, Key::Enter, &keymap, size);
         assert!(state.detail.is_some());
-        key(&list, &mut state, Key::End, size);
+        key(&list, &mut state, Key::End, &keymap, size);
         let last = detail_text(state.detail.as_ref().unwrap(), size.0).len() - scroll_height(size);
         assert_eq!(state.scroll, last);
-        key(&list, &mut state, Key::Down, size);
+        key(&list, &mut state, Key::Down, &keymap, size);
         assert_eq!(state.scroll, last);
-        key(&list, &mut state, Key::PageUp, size);
+        key(&list, &mut state, Key::PageUp, &keymap, size);
         assert_eq!(state.scroll, last - scroll_height(size));
         assert!(matches!(
-            key(&list, &mut state, Key::Char('c'), size),
+            key(&list, &mut state, Key::Char('c'), &keymap, size),
             Next::Copy(text) if text.starts_with("word word")
         ));
-        key(&list, &mut state, Key::Escape, size);
+        key(&list, &mut state, Key::Escape, &keymap, size);
         assert!(state.detail.is_none());
         assert!(matches!(
-            key(&list, &mut state, Key::Escape, size),
+            key(&list, &mut state, Key::Escape, &keymap, size),
             Next::Close
         ));
     }

@@ -29,7 +29,10 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("input_line_end", "ctrl+e"),
     ("input_delete_to_line_start", "ctrl+u"),
     ("input_delete_to_line_end", "ctrl+k"),
-    ("input_delete_word_backward", "ctrl+w"),
+    (
+        "input_delete_word_backward",
+        "ctrl+w,ctrl+backspace,alt+backspace",
+    ),
     ("model_list", "<leader>m"),
     ("model_favorite_toggle", "ctrl+f"),
     ("model_cycle_recent", "f2"),
@@ -85,6 +88,13 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("app_toggle_file_context", "none"),
     ("app_toggle_diffwrap", "none"),
     ("app_toggle_paste_summary", "none"),
+    ("dialog.select.prev", "up,ctrl+p"),
+    ("dialog.select.next", "down,ctrl+n"),
+    ("dialog.select.page_up", "pageup"),
+    ("dialog.select.page_down", "pagedown"),
+    ("dialog.select.home", "home"),
+    ("dialog.select.end", "end"),
+    ("dialog.select.submit", "return"),
 ];
 
 const COMMANDS: &[(&str, Command)] = &[
@@ -172,6 +182,17 @@ struct Sequence {
     stroke: Stroke,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SelectAction {
+    Previous,
+    Next,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Submit,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Keymap {
     leader: Option<Stroke>,
@@ -221,6 +242,21 @@ impl Keymap {
             .filter(|(_, sequences)| sequences.contains(&sequence))
             .map(|(name, _)| *name)
             .collect()
+    }
+
+    pub(crate) fn select(&self, key: &Key) -> Option<SelectAction> {
+        self.commands(false, key).into_iter().find_map(|name| {
+            Some(match name {
+                "dialog.select.prev" => SelectAction::Previous,
+                "dialog.select.next" => SelectAction::Next,
+                "dialog.select.page_up" => SelectAction::PageUp,
+                "dialog.select.page_down" => SelectAction::PageDown,
+                "dialog.select.home" => SelectAction::Home,
+                "dialog.select.end" => SelectAction::End,
+                "dialog.select.submit" => SelectAction::Submit,
+                _ => return None,
+            })
+        })
     }
 
     pub(crate) fn display(&self, name: &str) -> String {
@@ -500,7 +536,10 @@ mod tests {
     fn defaults_follow_the_bun_keybinds() {
         let keys = Keymap::default();
         assert!(keys.leader(&Key::Ctrl('x')));
-        assert_eq!(keys.commands(false, &Key::Ctrl('p')), ["command_list"]);
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            ["command_list", "dialog.select.prev"]
+        );
         assert_eq!(keys.commands(false, &Key::Tab), ["agent_cycle"]);
         assert_eq!(
             keys.commands(false, &Key::Function(2, true)),
@@ -511,7 +550,10 @@ mod tests {
             ["session_queued_prompts", "app_exit"]
         );
         assert_eq!(keys.commands(true, &Key::Down), ["session_child_first"]);
-        assert_eq!(keys.commands(false, &Key::Down), ["session_child_first"]);
+        assert_eq!(
+            keys.commands(false, &Key::Down),
+            ["session_child_first", "dialog.select.next"]
+        );
         assert!(keys.commands(false, &Key::Char('q')).is_empty());
         assert_eq!(keys.display("session_child_first"), "↓, ⌃x ↓");
         assert_eq!(keys.display("app_exit"), "⌃c, ⌃d, ⌃x q");
@@ -583,7 +625,10 @@ mod tests {
         }));
         assert!(keys.leader(&Key::Ctrl('a')));
         assert!(!keys.leader(&Key::Ctrl('x')));
-        assert!(keys.commands(false, &Key::Ctrl('p')).is_empty());
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            ["dialog.select.prev"]
+        );
         assert_eq!(
             keys.commands(false, &Key::Ctrl('k')),
             ["command_list", "input_delete_to_line_end"]
@@ -626,7 +671,10 @@ mod tests {
             "session_new": {"key": 1},
         }));
         assert!(keys.leader(&Key::Ctrl('x')));
-        assert_eq!(keys.commands(false, &Key::Ctrl('p')), ["command_list"]);
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            ["command_list", "dialog.select.prev"]
+        );
         assert_eq!(keys.commands(true, &Key::Char('l')), ["session_list"]);
         assert_eq!(keys.commands(true, &Key::Char('m')), ["model_list"]);
         assert_eq!(keys.commands(true, &Key::Char('a')), ["agent_list"]);

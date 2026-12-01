@@ -207,7 +207,8 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         }
         Command::Daybreak => daybreak(app, None),
         Command::Diff => {
-            app.history.diff = Some(crate::diff::Diff::new());
+            let (tree, single, view) = app.settings.diff_viewer();
+            app.history.diff = Some(crate::diff::Diff::configured(tree, single, view));
             app.history.load_diff("working")
         }
         _ => Next::None,
@@ -510,6 +511,18 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 let mode = diff.mode;
                 app.history.load_diff(mode)
             }
+            crate::diff::Outcome::Preference(name, value) => {
+                if let Err(error) = app.settings.update(&["diffs", name], value) {
+                    toast(
+                        app,
+                        Variant::Error,
+                        Some("Could not save diff preference"),
+                        &error,
+                        5000,
+                    );
+                }
+                Next::None
+            }
         };
     }
     let Some(dialog) = app.history.dialog.take() else {
@@ -523,7 +536,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             follow(&mut select, &view, viewport, |at| {
                 targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
             });
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {}
                 Outcome::Submit(index) => match targets[index].clone() {
                     Some((id, text)) => {
@@ -554,7 +567,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let options = message_options();
             let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => Next::None,
                 Outcome::Submit(index) => match MESSAGE_ACTIONS[index] {
                     "Copy message" | "Copy as markdown" => Next::Clip(Clip {
@@ -614,7 +627,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let options = result_options(&path);
             let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => Next::None,
                 Outcome::Submit(1) => {
                     open(&path);
@@ -649,7 +662,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 key => key,
             };
             let before = select.filter.text().clone();
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {
                     app.history.preview = None;
                     Next::None
@@ -702,7 +715,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             }
             let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {}
                 Outcome::Submit(index) => {
                     crate::cycle::select(app, &input, Some(Some(options[index].title.clone())));
@@ -1783,15 +1796,19 @@ mod tests {
                 .text
                 .contains("No changes to show")
         );
+        assert!(app.edit_history(Key::Char('d'), size).is_none());
+        assert!(app.edit_history(Key::Down, size).is_none());
         assert!(matches!(
-            app.edit_history(Key::Char('d'), size),
+            app.edit_history(Key::Enter, size),
             Some(Op::Diff {
                 mode: "branch",
                 request: 2
             })
         ));
+        assert!(app.edit_history(Key::Char('d'), size).is_none());
+        assert!(app.edit_history(Key::Up, size).is_none());
         assert!(matches!(
-            app.edit_history(Key::Char('d'), size),
+            app.edit_history(Key::Enter, size),
             Some(Op::Diff {
                 mode: "working",
                 request: 3

@@ -125,6 +125,25 @@ pub(crate) enum Next {
     Answer(ChildTarget),
 }
 
+pub(crate) fn rail_task_page(app: &mut App, older: bool) -> Option<Op> {
+    if app.composer.loading {
+        return None;
+    }
+    let page = app.composer.page.as_ref()?;
+    if app.id.as_deref() != Some(&page.parent) {
+        return None;
+    }
+    let cursor = if older { &page.older } else { &page.newer };
+    let op = Op::Tasks {
+        parent: page.parent.clone(),
+        cursor: Some(cursor.clone()?),
+        top: false,
+        generation: app.composer.generation,
+    };
+    app.composer.loading = true;
+    Some(op)
+}
+
 pub(crate) const ANSWER: &str = "composer.subagent.answer";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]

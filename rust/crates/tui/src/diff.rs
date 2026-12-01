@@ -1,5 +1,5 @@
 use crate::{
-    dialog::style,
+    dialog::{self, FOCUSED, FOCUSED_TEXT, PANEL, Panel, style},
     highlight::Run,
     terminal::{self, Frame, Ink, Key, Line},
 };
@@ -7,6 +7,14 @@ use crossterm::style::{Attribute, Color, ContentStyle};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+const SOURCES: [(&str, &str, &str); 2] = [
+    ("working", "Working tree", "Show current git changes"),
+    (
+        "branch",
+        "Main branch",
+        "Show changes compared to main branch",
+    ),
+];
 const TREE: usize = 32;
 const BACKGROUND: Color = rgb(21, 24, 29);
 const TEXT: Color = rgb(242, 244, 247);
@@ -50,12 +58,17 @@ pub(crate) struct Diff {
     tree_focused: bool,
     tree_index: usize,
     tree_offset: usize,
+    source_choice: Option<usize>,
+    single: bool,
+    single_file: Option<usize>,
+    view_override: Option<bool>,
 }
 
 pub(crate) enum Outcome {
     None,
     Close,
     Reload,
+    Preference(&'static str, Value),
 }
 
 impl Diff {
@@ -69,11 +82,16 @@ impl Diff {
             tree_focused: false,
             tree_index: 0,
             tree_offset: 0,
+            source_choice: None,
+            single: false,
+            single_file: None,
+            view_override: None,
         }
     }
 
     pub(crate) fn loaded(&mut self, result: Result<Value, String>) {
         self.scroll = 0;
+        self.single_file = None;
         self.tree_index = 0;
         self.tree_offset = 0;
         self.tree_focused = false;
@@ -106,6 +124,28 @@ impl Diff {
         }
     }
 
+    pub(crate) fn configured(tree: bool, single: bool, view: Option<bool>) -> Self {
+        Self {
+            tree_visible: tree,
+            single,
+            view_override: view,
+            ..Self::new()
+        }
+    }
+
+    fn split_available(&self, width: usize) -> bool {
+        let tree = if self.tree_visible(width) {
+            TREE + 1
+        } else {
+            0
+        };
+        width.saturating_sub(tree + 4) >= 100
+    }
+
+    fn split(&self, width: usize) -> bool {
+        self.split_available(width) && self.view_override != Some(false)
+    }
+
     fn tree_visible(&self, width: usize) -> bool {
         self.tree_visible && self.files().len() > 1 && width >= TREE + 20
     }
@@ -119,7 +159,103 @@ impl Diff {
         }
     }
 
+    fn picker_geometry(size: (usize, usize)) -> (usize, usize, usize) {
+        let width = size.0.min(64);
+        ((size.0 - width) / 2, size.1.saturating_sub(8) / 2, width)
+    }
+
+    fn source_key(&mut self, key: &Key, size: (usize, usize), current: usize) -> Outcome {
+        let (x, y, width) = Self::picker_geometry(size);
+        let choice = match key {
+            Key::Escape | Key::Char('q') => {
+                self.source_choice = None;
+                return Outcome::None;
+            }
+            Key::Up | Key::Char('k') => {
+                self.source_choice = Some(current.saturating_sub(1));
+                return Outcome::None;
+            }
+            Key::Down | Key::Char('j') => {
+                self.source_choice = Some((current + 1).min(SOURCES.len() - 1));
+                return Outcome::None;
+            }
+            Key::Enter => current,
+            Key::Click { row, col } if *col >= x && *col < x + width => {
+                let Some(choice) = row
+                    .checked_sub(y + 3)
+                    .map(|position| position / 2)
+                    .filter(|_| *row < y + 7)
+                else {
+                    return Outcome::None;
+                };
+                choice
+            }
+            _ => return Outcome::None,
+        };
+        self.source_choice = None;
+        let mode = SOURCES[choice].0;
+        if mode == self.mode {
+            return Outcome::None;
+        }
+        self.mode = mode;
+        self.load = Load::Loading;
+        Outcome::Reload
+    }
+
+    fn source_panel(&self, size: (usize, usize), selected: usize) -> Panel {
+        let (x, y, width) = Self::picker_geometry(size);
+        let row = |text: String, active: bool, heading: bool| {
+            let background = if active { FOCUSED } else { PANEL };
+            let foreground = if active {
+                FOCUSED_TEXT
+            } else if heading {
+                dialog::TEXT
+            } else {
+                dialog::SUBDUED
+            };
+            dialog::row(
+                width,
+                vec![(
+                    0,
+                    format!("{text:<width$}"),
+                    style(foreground, background, heading),
+                )],
+            )
+        };
+        let blank = || row(String::new(), false, false);
+        let mut lines = vec![
+            blank(),
+            row("   Switch source".to_owned(), false, true),
+            blank(),
+        ];
+        for (index, (mode, label, description)) in SOURCES.iter().enumerate() {
+            let current = if *mode == self.mode { "●" } else { " " };
+            let selected_marker = if index == selected { "›" } else { " " };
+            lines.push(row(
+                format!("   {selected_marker} {current} {label}"),
+                index == selected,
+                true,
+            ));
+            lines.push(row(
+                format!("       {description}"),
+                index == selected,
+                false,
+            ));
+        }
+        lines.push(blank());
+        Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor: None,
+        }
+    }
+
     pub(crate) fn key(&mut self, key: &Key, size: (usize, usize)) -> Outcome {
+        if let Some(selected) = self.source_choice {
+            return self.source_key(key, size, selected);
+        }
         let rows = self.rows(size.0);
         let page = size.1.saturating_sub(6).max(1);
         let max = rows.len().saturating_sub(page);
@@ -157,12 +293,16 @@ impl Diff {
                 self.select_tree(at, tree.len(), tree_page);
             }
             if clicked.is_some() || focused && matches!(key, Key::Enter) {
-                if let Some((_, _, Some(file))) = tree.get(self.tree_index)
-                    && let Some(at) = rows
+                if let Some((_, _, Some(file))) = tree.get(self.tree_index) {
+                    if self.single {
+                        self.single_file = Some(*file);
+                        self.scroll = 0;
+                    } else if let Some(at) = rows
                         .iter()
                         .position(|row| matches!(row, Row::Header(index) if index == file))
-                {
-                    self.scroll = at.min(max);
+                    {
+                        self.scroll = at.min(max);
+                    }
                 }
                 return Outcome::None;
             }
@@ -187,15 +327,50 @@ impl Diff {
             Key::Char('b') => {
                 self.tree_visible = !self.tree_visible;
                 self.tree_focused = false;
+                self.scroll = 0;
+                return Outcome::Preference("tree", self.tree_visible.into());
+            }
+            Key::Char('s') => {
+                self.single = !self.single;
+                if self.single {
+                    self.single_file = current_file;
+                    self.scroll = 0;
+                } else {
+                    self.scroll = self.rows(size.0).iter()
+                        .position(|row| matches!(row, Row::Header(index) if Some(*index) == self.single_file))
+                        .unwrap_or(0)
+                        .min(self.rows(size.0).len().saturating_sub(page));
+                }
+                return Outcome::Preference("single", self.single.into());
+            }
+            Key::Char('v') if self.split_available(size.0) => {
+                let split = !self.split(size.0);
+                self.view_override = Some(split);
+                self.scroll = 0;
+                return Outcome::Preference("view", if split { "split" } else { "unified" }.into());
+            }
+            Key::Char(direction @ ('n' | 'p')) if self.single => {
+                let order = flatten(self.files())
+                    .into_iter()
+                    .filter_map(|(_, _, file)| file)
+                    .collect::<Vec<_>>();
+                let at = order
+                    .iter()
+                    .position(|index| Some(*index) == current_file)
+                    .unwrap_or(0);
+                let next = if *direction == 'n' {
+                    at + 1
+                } else {
+                    at.saturating_sub(1)
+                };
+                if let Some(index) = order.get(next) {
+                    self.single_file = Some(*index);
+                    self.scroll = 0;
+                }
             }
             Key::Char('d') => {
-                self.mode = if self.mode == "working" {
-                    "branch"
-                } else {
-                    "working"
-                };
-                self.load = Load::Loading;
-                return Outcome::Reload;
+                self.source_choice = SOURCES.iter().position(|(mode, ..)| *mode == self.mode);
+                return Outcome::None;
             }
             Key::Up | Key::Char('k') => self.scroll = self.scroll.saturating_sub(1),
             Key::Down | Key::Char('j') => self.scroll = (self.scroll + 1).min(max),
@@ -245,7 +420,13 @@ impl Diff {
         Outcome::None
     }
 
-    fn highlight(&self, files: &[File], rows: &[Row], theme: &str) -> Vec<Option<Vec<Run>>> {
+    fn highlight(
+        &self,
+        files: &[File],
+        rows: &[Row],
+        theme: &str,
+        right: bool,
+    ) -> Vec<Option<Vec<Run>>> {
         let mut texts: Vec<Vec<&str>> = vec![Vec::new(); files.len()];
         let mut owner = None;
         let places = rows
@@ -259,6 +440,13 @@ impl Diff {
                     texts[file].push(text);
                     (file, texts[file].len() - 1)
                 }),
+                Row::Split(left, next) => {
+                    let (_, _, text) = (if right { next } else { left }).as_ref()?;
+                    owner.map(|file| {
+                        texts[file].push(text);
+                        (file, texts[file].len() - 1)
+                    })
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -285,13 +473,18 @@ impl Diff {
             .collect()
     }
 
-    fn rows(&self, _width: usize) -> Vec<Row> {
+    fn rows(&self, width: usize) -> Vec<Row> {
         let mut rows = Vec::new();
+        let split = self.split(width);
         let files = self.files();
-        let order = flatten(files)
+        let mut order = flatten(files)
             .into_iter()
             .filter_map(|(_, _, file)| file)
             .collect::<Vec<_>>();
+        if self.single {
+            let selected = self.single_file.or_else(|| order.first().copied());
+            order.retain(|index| Some(*index) == selected);
+        }
         for (position, index) in order.into_iter().enumerate() {
             let file = &files[index];
             if position > 0 {
@@ -305,11 +498,12 @@ impl Diff {
             }
             let (mut old, mut new) = (0u64, 0u64);
             let mut first = true;
+            let mut previous = Vec::new();
+            let mut next = Vec::new();
             for line in file.patch.lines() {
                 if let Some(rest) = line.strip_prefix("@@") {
-                    let (from, to) = hunk(rest);
-                    old = from;
-                    new = to;
+                    flush_split(&mut rows, &mut previous, &mut next);
+                    (old, new) = hunk(rest);
                     if !first {
                         rows.push(Row::Hunk);
                     }
@@ -319,27 +513,41 @@ impl Diff {
                 if first {
                     continue;
                 }
-                match line.chars().next() {
-                    Some('+') => {
-                        rows.push(Row::Line(new, '+', line[1..].to_owned()));
+                let text = || line.get(1..).unwrap_or_default().to_owned();
+                match line.as_bytes().first() {
+                    Some(b'+') => {
+                        if split {
+                            next.push((new, '+', text()));
+                        } else {
+                            rows.push(Row::Line(new, '+', text()));
+                        }
                         new += 1;
                     }
-                    Some('-') => {
-                        rows.push(Row::Line(old, '-', line[1..].to_owned()));
+                    Some(b'-') => {
+                        if split {
+                            previous.push((old, '-', text()));
+                        } else {
+                            rows.push(Row::Line(old, '-', text()));
+                        }
                         old += 1;
                     }
-                    Some('\\') => {}
+                    Some(b'\\') => {}
                     _ => {
-                        rows.push(Row::Line(
-                            new,
-                            ' ',
-                            line.get(1..).unwrap_or_default().to_owned(),
-                        ));
+                        if split {
+                            flush_split(&mut rows, &mut previous, &mut next);
+                            rows.push(Row::Split(
+                                Some((old, ' ', text())),
+                                Some((new, ' ', text())),
+                            ));
+                        } else {
+                            rows.push(Row::Line(new, ' ', text()));
+                        }
                         old += 1;
                         new += 1;
                     }
                 }
             }
+            flush_split(&mut rows, &mut previous, &mut next);
         }
         rows
     }
@@ -414,7 +622,12 @@ impl Diff {
                     Vec::new()
                 };
                 let rows = self.rows(width);
-                let painted = self.highlight(files, &rows, theme);
+                let painted = self.highlight(files, &rows, theme, false);
+                let painted_right = if self.split(width) {
+                    self.highlight(files, &rows, theme, true)
+                } else {
+                    Vec::new()
+                };
                 for at in 0..body {
                     let mut cells = Vec::new();
                     let tree_at = self.tree_offset + at;
@@ -437,7 +650,7 @@ impl Diff {
                         }
                     }
                     let item = rows.get(self.scroll + at);
-                    let runs = painted.get(self.scroll + at).cloned().flatten();
+                    let runs = painted.get(self.scroll + at).and_then(Option::as_deref);
                     let joint = if matches!(item, Some(Row::Rule)) {
                         "├"
                     } else {
@@ -477,47 +690,26 @@ impl Diff {
                             style(SUBDUED, BACKGROUND, false),
                         )),
                         Some(Row::Line(number, sign, text)) => {
-                            let (gutter, fill, mark) = match sign {
-                                '+' => (ADDED_GUTTER, ADDED_ROW, ADDED_SIGN),
-                                '-' => (REMOVED_GUTTER, REMOVED_ROW, REMOVED_SIGN),
-                                _ => (BACKGROUND, BACKGROUND, NUMBER),
-                            };
-                            cells.push((left, format!(" {number} "), style(NUMBER, gutter, false)));
-                            let at = left + 2 + number.to_string().len();
-                            cells.push((at, sign.to_string(), style(mark, gutter, false)));
-                            cells.push((at + 1, " ".into(), style(TEXT, gutter, false)));
-                            let runs = match &runs {
-                                Some(runs) => runs
-                                    .iter()
-                                    .map(|(text, ink)| {
-                                        let mut cell = crate::theme::semantic_style(style(
-                                            ink.fg,
-                                            ink.bg.unwrap_or(fill),
-                                            ink.bold,
-                                        ));
-                                        if ink.italic {
-                                            cell.attributes.set(Attribute::Italic);
-                                        }
-                                        if ink.underline {
-                                            cell.attributes.set(Attribute::Underlined);
-                                        }
-                                        (text.as_str(), cell)
-                                    })
-                                    .collect::<Vec<_>>(),
-                                None => vec![(text.as_str(), style(TEXT, fill, false))],
-                            };
-                            let mut column = at + 2;
-                            for (text, style) in runs {
-                                let text = terminal::safe(&text.replace('\t', "    "));
-                                let next = column + terminal::cell_width(&text);
-                                cells.push((column, text, style));
-                                column = next;
+                            patch_line(&mut cells, left, width, (*number, *sign, text), runs);
+                        }
+                        Some(Row::Split(old, new)) => {
+                            let center = left + room / 2;
+                            if let Some((number, sign, text)) = old {
+                                patch_line(&mut cells, left, center, (*number, *sign, text), runs);
                             }
-                            cells.push((
-                                column,
-                                " ".repeat(width.saturating_sub(column)),
-                                style(TEXT, fill, false),
-                            ));
+                            cells.push((center, "│".into(), style(BORDER, BACKGROUND, false)));
+                            if let Some((number, sign, text)) = new {
+                                let runs = painted_right
+                                    .get(self.scroll + at)
+                                    .and_then(Option::as_deref);
+                                patch_line(
+                                    &mut cells,
+                                    center + 1,
+                                    width,
+                                    (*number, *sign, text),
+                                    runs,
+                                );
+                            }
                         }
                         None => {}
                     }
@@ -579,11 +771,15 @@ impl Diff {
             lines.push(row(width, Vec::new()));
         }
         lines.truncate(height);
-        Frame {
+        let mut frame = Frame {
             width,
             lines,
             cursor: None,
+        };
+        if let Some(selected) = self.source_choice {
+            dialog::overlay(&mut frame, self.source_panel((width, height), selected));
         }
+        frame
     }
 }
 
@@ -593,6 +789,63 @@ enum Row {
     Hunk,
     Empty,
     Line(u64, char, String),
+    Split(Option<DiffLine>, Option<DiffLine>),
+}
+
+type DiffLine = (u64, char, String);
+
+fn flush_split(rows: &mut Vec<Row>, previous: &mut Vec<DiffLine>, next: &mut Vec<DiffLine>) {
+    let count = previous.len().max(next.len());
+    let mut previous = previous.drain(..);
+    let mut next = next.drain(..);
+    rows.extend((0..count).map(|_| Row::Split(previous.next(), next.next())));
+}
+
+fn patch_line(
+    cells: &mut Vec<(usize, String, ContentStyle)>,
+    left: usize,
+    right: usize,
+    (number, sign, text): (u64, char, &str),
+    runs: Option<&[Run]>,
+) {
+    let (gutter, fill, mark) = match sign {
+        '+' => (ADDED_GUTTER, ADDED_ROW, ADDED_SIGN),
+        '-' => (REMOVED_GUTTER, REMOVED_ROW, REMOVED_SIGN),
+        _ => (BACKGROUND, BACKGROUND, NUMBER),
+    };
+    cells.push((left, format!(" {number} "), style(NUMBER, gutter, false)));
+    let at = left + 2 + number.to_string().len();
+    cells.push((at, sign.to_string(), style(mark, gutter, false)));
+    cells.push((at + 1, " ".into(), style(TEXT, gutter, false)));
+
+    let mut column = at + 2;
+    let mut append = |text: &str, style| {
+        let text = terminal::safe(&text.replace('\t', "    "));
+        let text = terminal::trim_cells(&text, right.saturating_sub(column));
+        let size = terminal::cell_width(&text);
+        cells.push((column, text, style));
+        column += size;
+    };
+    if let Some(runs) = runs {
+        for (text, ink) in runs {
+            let mut cell =
+                crate::theme::semantic_style(style(ink.fg, ink.bg.unwrap_or(fill), ink.bold));
+            if ink.italic {
+                cell.attributes.set(Attribute::Italic);
+            }
+            if ink.underline {
+                cell.attributes.set(Attribute::Underlined);
+            }
+            append(text, cell);
+        }
+    } else {
+        append(text, style(TEXT, fill, false));
+    }
+    cells.push((
+        column,
+        " ".repeat(right.saturating_sub(column)),
+        style(TEXT, fill, false),
+    ));
 }
 
 fn hunk(rest: &str) -> (u64, u64) {
@@ -893,8 +1146,21 @@ mod tests {
         assert_eq!(diff.scroll, 5);
         assert!(matches!(
             diff.key(&Key::Char('d'), (110, 50)),
-            Outcome::Reload
+            Outcome::None
         ));
+        assert!(
+            text(&diff.render((110, 50), DEFAULT))
+                .iter()
+                .any(|row| row.contains("Switch source"))
+        );
+        assert!(matches!(diff.key(&Key::Escape, (110, 50)), Outcome::None));
+        assert_eq!(diff.mode, "working");
+        assert!(matches!(
+            diff.key(&Key::Char('d'), (110, 50)),
+            Outcome::None
+        ));
+        assert!(matches!(diff.key(&Key::Down, (110, 50)), Outcome::None));
+        assert!(matches!(diff.key(&Key::Enter, (110, 50)), Outcome::Reload));
         assert_eq!(diff.mode, "branch");
         assert!(matches!(diff.key(&Key::Escape, (110, 50)), Outcome::Close));
     }
@@ -935,6 +1201,71 @@ mod tests {
         assert!(!diff.tree_visible(size.0));
         diff.key(&Key::Char('b'), size);
         assert!(diff.tree_visible(size.0));
+    }
+
+    #[test]
+    fn diff_split_uses_patch_width_and_aligns_old_and_new_lines() {
+        let files = json!({"data": [
+            {"file": "src/a.ts", "patch": "@@ -7,2 +9,3 @@\n-const previous = 1\n+const next = 2\n+const extra = 3\n const keep = 4\n", "additions": 2, "deletions": 1, "status": "modified"},
+            {"file": "src/b.ts", "patch": "", "additions": 0, "deletions": 0, "status": "modified"},
+        ]});
+        let mut diff = Diff::new();
+        diff.loaded(Ok(files));
+        let narrow = (136, 20);
+        let wide = (137, 20);
+        assert!(!diff.split(narrow.0));
+        assert!(diff.split(wide.0));
+        assert!(matches!(diff.key(&Key::Char('v'), narrow), Outcome::None));
+        let lines = text(&diff.render(wide, DEFAULT));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("7 - const previous") && line.contains("9 + const next"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("10 + const extra") && !line.contains("previous"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("8   const keep") && line.contains("11   const keep"))
+        );
+        assert!(
+            matches!(diff.key(&Key::Char('v'), wide), Outcome::Preference("view", value) if value == "unified")
+        );
+        assert!(!diff.split(wide.0));
+        assert!(text(&diff.render(wide, DEFAULT)).iter().all(|line| {
+            !(line.contains("7 - const previous") && line.contains("9 + const next"))
+        }));
+    }
+
+    #[test]
+    fn diff_single_patch_keeps_file_navigation_and_tree_click() {
+        let mut diff = Diff::configured(true, true, Some(false));
+        let size = (110, 18);
+        diff.loaded(Ok(json!({"data": [
+            {"file": "src/a.ts", "patch": "@@ -1 +1 @@\n-one\n+two\n", "additions": 1, "deletions": 1, "status": "modified"},
+            {"file": "src/b.ts", "patch": "@@ -1 +1 @@\n-three\n+four\n", "additions": 1, "deletions": 1, "status": "modified"},
+        ]})));
+        let has = |diff: &Diff, label: &str| {
+            text(&diff.render(size, DEFAULT))
+                .iter()
+                .any(|row| row.contains(label))
+        };
+        assert!(has(&diff, "src/a.ts"));
+        assert!(!has(&diff, "src/b.ts"));
+        diff.key(&Key::Char('n'), size);
+        assert!(!has(&diff, "src/a.ts"));
+        assert!(has(&diff, "src/b.ts"));
+        diff.key(&Key::Click { row: 3, col: 4 }, size);
+        assert!(has(&diff, "src/a.ts"));
+        assert!(!has(&diff, "src/b.ts"));
+        assert!(
+            matches!(diff.key(&Key::Char('s'), size), Outcome::Preference("single", value) if value == false)
+        );
+        assert!(has(&diff, "src/a.ts") && has(&diff, "src/b.ts"));
     }
 
     #[test]

@@ -143,6 +143,19 @@ impl Settings {
         self.value["prompt"]["editor"] != false
     }
 
+    pub(crate) fn diff_viewer(&self) -> (bool, bool, Option<bool>) {
+        let diffs = &self.value["diffs"];
+        (
+            diffs["tree"] != false,
+            diffs["single"] == true,
+            match diffs["view"].as_str() {
+                Some("split") => Some(true),
+                Some("unified") => Some(false),
+                _ => None,
+            },
+        )
+    }
+
     pub(crate) fn diff_wrap(&self) -> bool {
         self.value["diffs"]["wrap"] != "none"
     }

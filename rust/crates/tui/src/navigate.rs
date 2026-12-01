@@ -481,7 +481,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) {
         return;
     }
     let before = state.select.selected;
-    match state.select.key(key, &view, viewport) {
+    match state.select.bound_key(key, &app.keymap, &view, viewport) {
         dialog::Outcome::Close => app.navigation.dialog = None,
         dialog::Outcome::Submit(at) => {
             app.navigation.dialog = None;

@@ -171,9 +171,16 @@ impl Canvas {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Section(Section),
+    Child(String),
+    TaskPage { older: bool },
+}
+
 pub(crate) struct Rendered {
     pub lines: Vec<Line>,
-    pub bands: Vec<(usize, Section)>,
+    pub targets: Vec<(usize, Target)>,
     pub max_scroll: usize,
 }
 
@@ -182,7 +189,7 @@ struct Builder {
     rail: f64,
     label_pad: usize,
     rows: Vec<Canvas>,
-    bands: Vec<(usize, Section)>,
+    targets: Vec<(usize, Target)>,
 }
 
 impl Builder {
@@ -233,8 +240,8 @@ impl Builder {
         self.rows.push(Canvas::band(self.cols));
         self.rows.push(middle);
         self.rows.push(Canvas::band(self.cols));
-        self.bands
-            .extend((start..start + 3).map(|row| (row, section)));
+        self.targets
+            .extend((start..start + 3).map(|row| (row, Target::Section(section))));
     }
 
     fn text(&mut self, text: &str, fg: Color, bold: bool, width: usize) {
@@ -293,7 +300,7 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         rail,
         label_pad: usize::from(rail >= 50.0),
         rows: Vec::new(),
-        bands: Vec::new(),
+        targets: Vec::new(),
     };
     let expanded = |section: Section| app.rail.expanded.contains(&section);
     builder.header(
@@ -339,8 +346,8 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     while lines.len() < rows {
         lines.push(Canvas::new(cols).line());
     }
-    let bands = builder
-        .bands
+    let targets = builder
+        .targets
         .into_iter()
         .filter_map(|(row, section)| {
             row.checked_sub(offset)
@@ -350,7 +357,7 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         .collect();
     Rendered {
         lines,
-        bands,
+        targets,
         max_scroll,
     }
 }
@@ -445,6 +452,14 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
                 }
             }
         };
+        if let Some(child) = field(task, "sessionID").filter(|child| !child.is_empty())
+            && child != page.parent
+            && field(task, "parentID") == Some(&page.parent)
+        {
+            builder
+                .targets
+                .push((builder.rows.len(), Target::Child(child.into())));
+        }
         builder.row(&label, &value, if blocked { WARNING } else { INFO });
     }
     let more = if page.top {
@@ -453,9 +468,15 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
         0
     };
     if more > 0 {
+        builder
+            .targets
+            .push((builder.rows.len(), Target::TaskPage { older: true }));
         builder.row(&format!("+{more} more"), "older", TEXT);
     }
     if !page.top {
+        builder
+            .targets
+            .push((builder.rows.len(), Target::TaskPage { older: false }));
         builder.row("newer", "top", TEXT);
     }
     builder.blank();

@@ -1979,7 +1979,7 @@ pub(crate) fn rail_hit(
     size: (usize, usize),
     row: usize,
     col: usize,
-) -> Option<crate::rail::Section> {
+) -> Option<crate::rail::Target> {
     let placement = crate::rail::placement(app, size.0)?;
     let cols = crate::rail::columns(placement, size.0);
     if !(size.0 - cols..size.0).contains(&col)
@@ -1989,10 +1989,10 @@ pub(crate) fn rail_hit(
     }
     let rows = size.1.saturating_sub(HEADER_ROWS + FOOTER_ROWS);
     let rail = crate::rail::render(app, cols, crate::rail::width(size.0), rows);
-    rail.bands
+    rail.targets
         .into_iter()
-        .find(|(band, _)| *band + HEADER_ROWS == row)
-        .map(|(_, section)| section)
+        .find(|(target_row, _)| *target_row + HEADER_ROWS == row)
+        .map(|(_, target)| target)
 }
 
 struct SessionGeometry {

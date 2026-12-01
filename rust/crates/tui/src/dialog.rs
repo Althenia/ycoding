@@ -1,3 +1,4 @@
+use crate::keymap::{Keymap, SelectAction};
 use crate::terminal::{self, Editor, Frame, Key, Line};
 use crossterm::style::{Attribute, Color, ContentStyle};
 
@@ -168,28 +169,39 @@ impl View {
 
 impl Select {
     pub fn key(&mut self, key: Key, view: &View, viewport: usize) -> Outcome {
+        static DEFAULT: std::sync::LazyLock<Keymap> = std::sync::LazyLock::new(Keymap::default);
+        self.bound_key(key, &DEFAULT, view, viewport)
+    }
+
+    pub fn bound_key(
+        &mut self,
+        key: Key,
+        keymap: &Keymap,
+        view: &View,
+        viewport: usize,
+    ) -> Outcome {
         let count = view.order.len();
-        let delta = match key {
-            Key::Escape => return Outcome::Close,
-            Key::Enter => {
+        let delta = match keymap.select(&key) {
+            None if matches!(key, Key::Escape) => return Outcome::Close,
+            Some(SelectAction::Submit) => {
                 return view
                     .order
                     .get(self.selected)
                     .map_or(Outcome::None, |&index| Outcome::Submit(index));
             }
-            Key::Up | Key::Ctrl('p') => Some(-1),
-            Key::Down | Key::Ctrl('n') => Some(1),
-            Key::PageUp => Some(-10),
-            Key::PageDown => Some(10),
-            Key::Home => {
+            Some(SelectAction::Previous) => Some(-1),
+            Some(SelectAction::Next) => Some(1),
+            Some(SelectAction::PageUp) => Some(-10),
+            Some(SelectAction::PageDown) => Some(10),
+            Some(SelectAction::Home) => {
                 self.move_to(0, view, viewport, false);
                 None
             }
-            Key::End => {
+            Some(SelectAction::End) => {
                 self.move_to(count.saturating_sub(1), view, viewport, false);
                 None
             }
-            key => {
+            None => {
                 let before = self.filter.text().clone();
                 self.filter.edit(key);
                 if self.filter.text() != before {
