@@ -17,6 +17,7 @@ use ycoding_client::{Client, Location, Scope};
 use ycoding_schema::{JsonPath, LosslessString, ObjectDecoder, isolated_browser};
 
 pub(crate) const DOCS: &str = "https://ycoding.althenia.app/docs";
+const BROWSER_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const DOTS_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEP_AWAKE: &str = "Keep machine awake";
@@ -261,12 +262,44 @@ impl BrowserOrigin {
 pub(crate) struct IsolatedBrowser {
     origin: BrowserOrigin,
     status: BrowserStatus,
+    notice: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BrowserControl {
+    Pause,
+    Resume,
+}
+
+impl BrowserControl {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+        }
+    }
+
+    fn pending_label(self) -> &'static str {
+        match self {
+            Self::Pause => "Pausing",
+            Self::Resume => "Resuming",
+        }
+    }
+
+    fn uncertain(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause result was uncertain. Checking current status.",
+            Self::Resume => "Resume result was uncertain. Checking current status.",
+        }
+    }
 }
 
 pub(crate) enum BrowserStatus {
     Loading,
+    Controlling(BrowserControl),
     Reported {
         label: &'static str,
+        control: Option<BrowserControl>,
         reason: Option<String>,
         target: Option<String>,
     },
@@ -295,6 +328,17 @@ impl BrowserStatus {
             isolated_browser::State::Paused => "Paused",
             isolated_browser::State::Stopped => "Stopped",
         };
+        let control = match status.state {
+            isolated_browser::State::Ready
+                if status.tab.as_ref().is_some_and(|tab| {
+                    tab.status != ycoding_schema::browser::TabStatus::Unavailable
+                }) =>
+            {
+                Some(BrowserControl::Pause)
+            }
+            isolated_browser::State::Paused => Some(BrowserControl::Resume),
+            _ => None,
+        };
         let target = status.tab.and_then(|tab| {
             let page = tab.page;
             Some(format!(
@@ -305,6 +349,7 @@ impl BrowserStatus {
         });
         Self::Reported {
             label,
+            control,
             reason: status.reason.and_then(|reason| reason.to_utf8().ok()),
             target,
         }
@@ -312,6 +357,16 @@ impl BrowserStatus {
 }
 
 impl IsolatedBrowser {
+    fn control(&self, app: &App) -> Option<BrowserControl> {
+        if let BrowserStatus::Reported { control, .. } = self.status
+            && self.origin.current(app)
+        {
+            control
+        } else {
+            None
+        }
+    }
+
     fn panel(&self, app: &App, size: (usize, usize)) -> Panel {
         let (x, y, width, height) = dialog::palette_geometry(size);
         let ink = |role, bold| style(role, PANEL, bold);
@@ -327,11 +382,13 @@ impl IsolatedBrowser {
         } else {
             match &self.status {
                 BrowserStatus::Loading => ("Loading", None, None),
+                BrowserStatus::Controlling(action) => (action.pending_label(), None, None),
                 BrowserStatus::Failed(message) => ("Status unknown", Some(message.as_str()), None),
                 BrowserStatus::Reported {
                     label,
                     reason,
                     target,
+                    ..
                 } => (*label, reason.as_deref(), target.as_deref()),
             }
         };
@@ -349,8 +406,25 @@ impl IsolatedBrowser {
             line("Isolated browser".into(), TEXT, true),
             line(state.into(), TEXT, false),
         ];
-        lines.extend(reason.chain(target).take(height.saturating_sub(3)));
-        lines.push(line("r refresh · esc close".into(), SUBDUED, false));
+        let notices = self
+            .notice
+            .filter(|_| self.origin.current(app))
+            .into_iter()
+            .flat_map(wrap)
+            .map(|text| line(text, ERROR, false));
+        lines.extend(
+            notices
+                .chain(reason)
+                .chain(target)
+                .take(height.saturating_sub(3)),
+        );
+        let footer = match self.control(app) {
+            Some(BrowserControl::Pause) => "p pause · r refresh · esc close",
+            Some(BrowserControl::Resume) => "p resume · r refresh · esc close",
+            None if matches!(self.status, BrowserStatus::Controlling(_)) => "esc close",
+            None => "r refresh · esc close",
+        };
+        lines.push(line(footer.into(), SUBDUED, false));
         Panel {
             x,
             y,
@@ -394,6 +468,7 @@ pub(crate) enum Pair {
 pub(crate) enum Request {
     KeepAwakeGet,
     IsolatedBrowser(BrowserOrigin),
+    IsolatedBrowserControl(BrowserOrigin, BrowserControl),
     KeepAwakeSet(bool),
     Remote(u64, Option<bool>),
     Telemetry,
@@ -409,6 +484,7 @@ pub(crate) enum Request {
 pub(crate) enum Response {
     KeepAwake(Option<bool>, Result<Value, String>),
     IsolatedBrowser(BrowserOrigin, BrowserStatus),
+    IsolatedBrowserControl(BrowserOrigin, Result<isolated_browser::Status, String>),
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
@@ -445,6 +521,7 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
                 Dialog::IsolatedBrowser(IsolatedBrowser {
                     origin: origin.clone(),
                     status: BrowserStatus::Loading,
+                    notice: None,
                 }),
                 vec![Request::IsolatedBrowser(origin)],
             )
@@ -1200,14 +1277,32 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
     match dialog {
         Dialog::IsolatedBrowser(browser) => match key {
             Key::Escape => (false, Next::None),
-            Key::Char('r') => match BrowserOrigin::capture(app) {
-                Some(origin) => {
-                    browser.origin = origin.clone();
-                    browser.status = BrowserStatus::Loading;
-                    (true, Next::Requests(vec![Request::IsolatedBrowser(origin)]))
+            Key::Char('r') if !matches!(browser.status, BrowserStatus::Controlling(_)) => {
+                match BrowserOrigin::capture(app) {
+                    Some(origin) => {
+                        browser.origin = origin.clone();
+                        browser.status = BrowserStatus::Loading;
+                        browser.notice = None;
+                        (true, Next::Requests(vec![Request::IsolatedBrowser(origin)]))
+                    }
+                    None => (false, Next::None),
                 }
-                None => (false, Next::None),
-            },
+            }
+            Key::Char('p') => {
+                let Some(control) = browser.control(app) else {
+                    return (true, Next::None);
+                };
+                let Some(origin) = BrowserOrigin::capture(app) else {
+                    return (true, Next::None);
+                };
+                browser.origin = origin.clone();
+                browser.status = BrowserStatus::Controlling(control);
+                browser.notice = None;
+                (
+                    true,
+                    Next::Requests(vec![Request::IsolatedBrowserControl(origin, control)]),
+                )
+            }
             _ => (true, Next::None),
         },
         Dialog::Status(list) => {
@@ -1676,6 +1771,10 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             );
             Response::IsolatedBrowser(origin, status)
         }
+        Request::IsolatedBrowserControl(origin, control) => {
+            let result = call_isolated_browser_control(client, &origin.session, control).await;
+            Response::IsolatedBrowserControl(origin, result)
+        }
         Request::KeepAwakeGet => {
             Response::KeepAwake(None, data(machine("keepAwake.get", json!({})).await))
         }
@@ -1778,6 +1877,29 @@ async fn isolated_browser_status(
     decode_isolated_browser_status(result)
 }
 
+fn isolated_browser_control_payload(session: &str, control: BrowserControl) -> Value {
+    json!({"params": {"sessionID": session}, "payload": {"action": control.action()}})
+}
+
+async fn call_isolated_browser_control(
+    client: &Client,
+    session: &str,
+    control: BrowserControl,
+) -> Result<isolated_browser::Status, String> {
+    let result = timeout(
+        BROWSER_CONTROL_TIMEOUT,
+        client.call(
+            "isolatedBrowser.control",
+            Scope::Session(session.into()),
+            wire::encode(isolated_browser_control_payload(session, control)),
+        ),
+    )
+    .await
+    .map_err(|_| "Isolated browser control timed out.".to_owned())?
+    .map_err(crate::actions::failure)?;
+    decode_isolated_browser_status(result)
+}
+
 fn decode_isolated_browser_status(
     result: ycoding_client::Domain,
 ) -> Result<isolated_browser::Status, String> {
@@ -1802,7 +1924,7 @@ pub(crate) async fn call(
     wire::decode(result).map_err(|error| error.to_string())
 }
 
-pub(crate) fn settle(app: &mut App, response: Response) {
+pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
     match response {
         Response::IsolatedBrowser(origin, status) => {
             if origin.current(app)
@@ -1811,6 +1933,21 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                 && browser.origin == origin
             {
                 browser.status = status;
+            }
+        }
+        Response::IsolatedBrowserControl(origin, result) => {
+            if origin.current(app)
+                && let Modal::Service(dialog) = &mut app.modal
+                && let Dialog::IsolatedBrowser(browser) = dialog.as_mut()
+                && browser.origin == origin
+                && let BrowserStatus::Controlling(control) = browser.status
+            {
+                if result.is_err() {
+                    browser.status = BrowserStatus::Loading;
+                    browser.notice = Some(control.uncertain());
+                    return Some(Request::IsolatedBrowser(origin));
+                }
+                browser.status = BrowserStatus::read(&origin.session, result);
             }
         }
         Response::KeepAwake(None, result) => {
@@ -1852,10 +1989,10 @@ pub(crate) fn settle(app: &mut App, response: Response) {
         Response::Dots(confirm, changed, current) => {
             let online = app.online;
             let Modal::Service(dialog) = &mut app.modal else {
-                return;
+                return None;
             };
             let Dialog::Dots(dots) = dialog.as_mut() else {
-                return;
+                return None;
             };
             let mut failed = None;
             if let Some(Err(message)) = &changed {
@@ -1886,7 +2023,7 @@ pub(crate) fn settle(app: &mut App, response: Response) {
         }
         Response::Server(result) => {
             let Modal::Service(dialog) = &mut app.modal else {
-                return;
+                return None;
             };
             if let Dialog::Pair(pair) = dialog.as_mut() {
                 *pair = match result {
@@ -1907,6 +2044,7 @@ pub(crate) fn settle(app: &mut App, response: Response) {
         }
         Response::Connect(response) => crate::connect::settle(app, response),
     }
+    None
 }
 
 fn accept(dots: &mut Dots, next: Value) {
@@ -2197,6 +2335,104 @@ mod tests {
         assert!(screen.contains("Ready"));
         assert!(screen.contains("Target https://example.test/page"));
         assert!(!screen.contains("Hidden title"));
+    }
+
+    #[test]
+    fn isolated_browser_pause_resume_uses_owned_status_and_reconciles_without_replay() {
+        use super::{BrowserControl, isolated_browser_control_payload};
+
+        let mut app = app();
+        let size = (85, 20);
+        let session = "ses_palette_keyboard";
+        let fixture = |state, tab: Option<(&str, &str)>| {
+            let mut data = json!({"mode": "isolated", "state": state});
+            if let Some((owner, status)) = tab {
+                data["tab"] = json!({
+                    "id": "btab_fixture", "sessionID": owner, "title": "Hidden title",
+                    "page": {"origin": "https://example.test", "path": "/page"},
+                    "status": status, "generation": 1, "documentGeneration": 1,
+                    "observationRevision": 0
+                });
+            }
+            json!({"data": data})
+        };
+        let press_control = |app: &mut App, expected: BrowserControl| {
+            let Next::Requests(requests) = key(app, Key::Char('p'), size) else {
+                panic!("expected browser control request");
+            };
+            let [Request::IsolatedBrowserControl(origin, control)] = requests.as_slice() else {
+                panic!("expected exactly one browser control request");
+            };
+            assert_eq!(*control, expected);
+            assert_eq!(origin.session, session);
+            assert_eq!(origin.location, app.location);
+            let action = match expected {
+                BrowserControl::Pause => "pause",
+                BrowserControl::Resume => "resume",
+            };
+            assert_eq!(
+                isolated_browser_control_payload(&origin.session, *control),
+                json!({"params": {"sessionID": session}, "payload": {"action": action}})
+            );
+            origin.clone()
+        };
+        let mut origin = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+        for tab in [
+            None,
+            Some((session, "unavailable")),
+            Some(("ses_foreign", "shared")),
+        ] {
+            assert!(matches!(key(&mut app, Key::Char('p'), size), Next::None));
+            assert!(settle(&mut app, browser_read_result(origin, fixture("ready", tab))).is_none());
+            assert!(!render(&app, size).contains("p pause"));
+            assert!(matches!(key(&mut app, Key::Char('p'), size), Next::None));
+            origin = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        }
+        assert!(
+            settle(
+                &mut app,
+                browser_read_result(origin, fixture("ready", Some((session, "shared"))))
+            )
+            .is_none()
+        );
+        assert!(render(&app, size).contains("p pause"));
+        let pause = press_control(&mut app, BrowserControl::Pause);
+        assert!(render(&app, size).contains("Pausing"));
+        for ch in ['p', 'r'] {
+            assert!(matches!(key(&mut app, Key::Char(ch), size), Next::None));
+        }
+        let result = decode_isolated_browser_status(wire::encode(fixture("paused", None)));
+        assert!(settle(&mut app, Response::IsolatedBrowserControl(pause, result)).is_none());
+        assert!(render(&app, size).contains("p resume"));
+
+        let resume = press_control(&mut app, BrowserControl::Resume);
+        let err = || Response::IsolatedBrowserControl(resume.clone(), Err("disconnected".into()));
+        assert!(matches!(
+            settle(&mut app, err()),
+            Some(Request::IsolatedBrowser(origin)) if origin == resume
+        ));
+        assert!(settle(&mut app, err()).is_none());
+        assert!(matches!(key(&mut app, Key::Char('p'), size), Next::None));
+        assert!(render(&app, size).contains("Resume result was uncertain"));
+        assert!(
+            settle(
+                &mut app,
+                browser_read_result(resume, fixture("ready", Some((session, "shared"))))
+            )
+            .is_none()
+        );
+        assert!(render(&app, size).contains("p pause"));
+
+        let late = press_control(&mut app, BrowserControl::Pause);
+        app.press(Key::Escape, size);
+        assert!(
+            settle(
+                &mut app,
+                Response::IsolatedBrowserControl(late, Err("closed".into())),
+            )
+            .is_none()
+        );
+        assert!(matches!(app.modal, Modal::None));
     }
 
     fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {

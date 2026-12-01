@@ -5680,7 +5680,9 @@ async fn connected(
                     }
                     Reply::Service(response)=>{
                         let previous = crate::model::pending_provider(&app.modal);
-                        crate::services::settle(app,response);
+                        if let Some(request) = crate::services::settle(app,response) {
+                            service_jobs(&mut jobs, client, &app.location, vec![request]);
+                        }
                         if let Some(serial) = crate::model::pending_provider(&app.modal)
                             && Some(serial) != previous
                         {
