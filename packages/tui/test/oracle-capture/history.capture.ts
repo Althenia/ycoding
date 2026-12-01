@@ -1,4 +1,5 @@
 import { test } from "bun:test"
+import { getTreeSitterClient } from "@opentui/core"
 import { json, sessionSnapshot } from "../fixture/tui-client"
 import { renderScreen } from "../screen/harness"
 import { encode, fixtures, hex, idle, route, stableRoute, sessionID, type Screen } from "./common"
@@ -104,6 +105,14 @@ const diff = [
 ]
 const vcs = (data: unknown, status = 200): Handler => (url) =>
   url.pathname === "/api/vcs/diff" ? (status === 200 ? json({ location, data }) : json({ message: "boom" }, { status })) : undefined
+const preloadDiffSyntax = (...filetypes: string[]): Step => async () => {
+  const client = getTreeSitterClient()
+  await client.initialize()
+  // Parser downloads can take longer than painting the mounted diff.
+  await Promise.all(filetypes.map(async (filetype) => {
+    if (!(await client.preloadParser(filetype))) throw new Error(`Diff parser unavailable: ${filetype}`)
+  }))
+}
 const waitForDiffSyntax = (...tokens: string[]): Step => async (screen) => {
   const deadline = performance.now() + 15_000
   for (;;) {
@@ -125,6 +134,6 @@ const languages = [
   { file: "tools/config.json", patch: "--- a/tools/config.json\n+++ b/tools/config.json\n@@ -1,1 +1,1 @@\n-{\"warm\": false}\n+{\"warm\": true, \"count\": 2}\n", additions: 1, deletions: 1, status: "modified" },
   { file: "run.sh", patch: "--- a/run.sh\n+++ b/run.sh\n@@ -1,1 +1,1 @@\n-echo \"cold\"\n+echo \"warm $HOME\"\n", additions: 1, deletions: 1, status: "modified" },
 ]
-test("diff languages", () => capture("diff-languages", 110, 50, [...slash("diff"), waitForDiffSyntax("pub", "def")], vcs(languages)), 60_000)
+test("diff languages", () => capture("diff-languages", 110, 50, [preloadDiffSyntax("rust", "python"), ...slash("diff"), waitForDiffSyntax("pub", "def")], vcs(languages)), 60_000)
 test("diff empty", () => capture("diff-empty", 110, 50, slash("diff"), vcs([])), 40_000)
 test("diff error", () => capture("diff-error", 110, 50, slash("diff"), vcs([], 500)), 40_000)
