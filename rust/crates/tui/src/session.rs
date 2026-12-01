@@ -3487,6 +3487,11 @@ impl App {
                 self.draft.select_horizontal(right);
                 return true;
             }
+            let forward = commands.contains(&"input_select_word_forward");
+            if forward || commands.contains(&"input_select_word_backward") {
+                self.draft.select_word(forward);
+                return true;
+            }
             if let Some(edge) = [
                 ("input_select_line_home", SelectionEdge::LineStart),
                 ("input_select_line_end", SelectionEdge::LineEnd),
@@ -8802,6 +8807,47 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn composer_word_selection_uses_decoded_aliases_and_isolated_overrides() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        let press = |app: &mut App, bytes: &[u8]| {
+            for key in crate::terminal::decode_input(bytes) {
+                app.edit(key, size);
+            }
+        };
+        app.draft.replace("abc---def");
+        press(&mut app, b"\x1b[H\x1b[102;4u");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(0..5));
+        press(&mut app, b"\x1b[1;4C");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(0..7));
+        press(&mut app, b"\x1b[1;4D");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(0..6));
+        press(&mut app, b"\x1b[98;4u");
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(0..5));
+        app.edit(Key::Escape, size);
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_select_word_forward": "ctrl+y",
+            "input_select_word_backward": "<leader>j"
+        }})));
+        press(&mut app, b"\x1b[H\x1b[102;4u");
+        assert_eq!(app.draft.cursor(), 0);
+        press(&mut app, b"\x19");
+        assert_eq!(app.draft.cursor(), 4);
+        app.edit(Key::Escape, size);
+        press(&mut app, b"\x18j");
+        assert_eq!(app.draft.cursor(), 0);
+        assert_eq!(app.draft.selected_columns(0, 74, 5), Some(0..5));
+        press(&mut app, b"\x7f");
+        assert_eq!(app.draft.text(), "-def");
     }
 
     #[test]

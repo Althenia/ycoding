@@ -167,6 +167,12 @@ impl Editor {
         self.extend_selection(cursor, self.buffer.step(&text, cursor, right));
     }
 
+    pub fn select_word(&mut self, forward: bool) {
+        let cursor = self.buffer.visible_cursor();
+        let text = self.buffer.visible();
+        self.extend_selection(cursor, self.buffer.word_boundary(&text, cursor, forward));
+    }
+
     pub fn select_edge(&mut self, edge: SelectionEdge) {
         let cursor = self.buffer.visible_cursor();
         let text = self.buffer.visible();
@@ -789,6 +795,36 @@ fn visual_position(text: &str, cursor: usize, width: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_selection_reuses_bun_breaks_and_contracts_at_the_anchor() {
+        let text = "abc---中文X\néclair café";
+        let mut editor = Editor::tracked();
+        editor.replace(text);
+        editor.move_to_start();
+        for (forward, expected) in [(true, "abc--"), (true, "abc---中"), (false, "abc---")] {
+            editor.select_word(forward);
+            assert_eq!(&text[editor.selected_range().unwrap()], expected);
+        }
+        editor.edit_bound(DraftEdit::Backward);
+        assert_eq!(editor.cursor(), 0);
+        assert!(editor.selected_range().is_none());
+
+        editor.buffer.place("abc---中文".len());
+        editor.select_word(false);
+        assert_eq!(&text[editor.selected_range().unwrap()], "中文X");
+        editor.select_word(true);
+        assert!(editor.selected_range().is_none());
+
+        editor.clear();
+        editor.paste("one\ntwo\nthree".into(), true);
+        editor.select_word(false);
+        editor.edit(Key::Backspace);
+        assert_eq!(editor.text(), "");
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.text(), "one\ntwo\nthree");
+        assert!(editor.selected_range().is_none());
+    }
 
     #[test]
     fn logical_and_buffer_selection_edges_match_bun_across_newlines() {

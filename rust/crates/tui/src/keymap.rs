@@ -68,6 +68,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("input_select_left", "shift+left"),
     ("input_select_right", "shift+right"),
     ("input_select_all", "super+a"),
+    ("input_select_word_forward", "alt+shift+f,alt+shift+right"),
+    ("input_select_word_backward", "alt+shift+b,alt+shift+left"),
     ("input_select_line_home", "ctrl+shift+a"),
     ("input_select_line_end", "ctrl+shift+e"),
     ("input_select_buffer_home", "shift+home"),
