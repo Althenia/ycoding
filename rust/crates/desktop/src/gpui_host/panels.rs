@@ -91,6 +91,22 @@ impl Desktop {
                 Some(self.appearance.thinking),
                 Action::Presentation(PresentationChange::Thinking(!self.appearance.thinking)),
             ));
+        use crate::presentation::CompanionLaunch;
+        panel = panel.child(title("Session companion at launch"));
+        for (choice, label) in [
+            (
+                CompanionLaunch::Auto,
+                "Open when the window is wide enough to dock",
+            ),
+            (CompanionLaunch::Hide, "Closed"),
+        ] {
+            panel = panel.child(self.button(
+                label,
+                label,
+                Some(self.appearance.companion == choice),
+                Action::Presentation(PresentationChange::CompanionLaunch(choice)),
+            ));
+        }
         panel = panel.child(title("Attention"));
         if let Some(notice) = self.attention_output.authorization.notice() {
             panel = panel.child(notice);

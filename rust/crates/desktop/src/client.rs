@@ -140,6 +140,14 @@ pub trait Client: Send + Sync {
         cancellation: Cancellation,
     ) -> ClientFuture<'_, Result<v5::Result, ClientError>>;
 
+    fn transcript_events<'a>(
+        &'a self,
+        _: &'a str,
+        _: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async { Err(ClientError::Unavailable) })
+    }
+
     fn next_event(
         &self,
         cancellation: Cancellation,
@@ -513,6 +521,40 @@ impl Client for NativeClient {
         Some(self.client.origin())
     }
 
+    fn transcript_events<'a>(
+        &'a self,
+        session: &'a str,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async move {
+            let payload = ycoding_client::from_json(
+                ycoding_schema::parse_json(
+                    &serde_json::json!({"params":{"sessionID":session},"query":{"follow":false}})
+                        .to_string(),
+                )
+                .map_err(|_| ClientError::Protocol)?,
+            );
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(ClientError::Cancelled),
+                _ = self.lifetime.cancelled() => Err(ClientError::Cancelled),
+                output = async {
+                    let mut stream = self.client.subscribe("session.log",Scope::Session(session.into()),payload).await.map_err(|_| ClientError::Protocol)?;
+                    let mut records = Vec::new();
+                    while let Some(event) = stream.next().await.map_err(|_| ClientError::Protocol)? {
+                        let event = ycoding_client::to_json(event).map_err(|_|ClientError::Protocol)?;
+                        let event = serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(&event)).map_err(|_|ClientError::Protocol)?;
+                        let kind = event["type"].as_str().ok_or(ClientError::Protocol)?;
+                        if !transcript_event_kind(kind) { continue; }
+                        if records.len() == 20_000 { return Err(ClientError::Protocol); }
+                        records.push(event);
+                    }
+                    Ok(records)
+                } => output,
+            }
+        })
+    }
+
     fn read_attachment<'a>(
         &'a self,
         session: &'a str,
@@ -601,6 +643,12 @@ impl Client for NativeClient {
             result
         })
     }
+}
+
+pub(crate) fn transcript_event_kind(kind: &str) -> bool {
+    let kind = kind.strip_suffix(".1").unwrap_or(kind);
+    matches!(kind, "session.cue.detected" | "session.recall.recorded")
+        || ycoding_client::lifecycle::is_event(kind)
 }
 
 fn attachment_response(value: Domain) -> Result<AttachmentAsset, ClientError> {

@@ -1,6 +1,7 @@
 use crate::{
     backend::{Backend, NativeBackend},
     client::ClientFactory,
+    companion,
     connection::{self, Lifecycle, Notice},
     folders::{directory_on_disk, https_url, register},
     interaction,
@@ -169,6 +170,9 @@ struct View {
     inspector: Option<ActiveInspector>,
     interaction: Option<interaction::Flow>,
     interaction_sequence: u64,
+    companion_reads: [Option<(u64, AbortHandle)>; 5],
+    companion_sequence: u64,
+    companion_activity_dirty: bool,
 }
 
 struct ActiveInspector {
@@ -189,6 +193,7 @@ struct Reads {
     chat: bool,
     page: bool,
     directories: bool,
+    transcript_history: bool,
 }
 
 impl Reads {
@@ -197,6 +202,7 @@ impl Reads {
         chat: true,
         page: true,
         directories: true,
+        transcript_history: true,
     };
 
     fn union(&mut self, other: Self) {
@@ -204,10 +210,12 @@ impl Reads {
         self.chat |= other.chat;
         self.page |= other.page;
         self.directories |= other.directories;
+        self.transcript_history |= other.transcript_history;
     }
 }
 
 enum Job {
+    Companion(u64, companion::Request, companion::Output),
     Inspector(u64),
     Interaction(u64, interaction::Output),
     SessionTool {
@@ -357,6 +365,14 @@ async fn run(
             intent = commands.recv() => {
                 let Some(intent) = intent else { break; };
                 match intent {
+                    Intent::ReadCompanion(request) => {
+                        start_companion(&workspace, &snapshot, &mut view, &mut jobs, request);
+                    }
+                    Intent::CloseCompanion(owner) => {
+                        if lock(&snapshot).companion.as_ref().is_some_and(|data| data.owner == owner) {
+                            close_companion(&snapshot, &mut view);
+                        }
+                    }
                     Intent::Interaction(owner, command) => {
                         if workspace.revision() == Some(owner.revision)
                             && interaction::Owner::current(&lock(&snapshot)).as_ref() == Some(&owner)
@@ -494,6 +510,7 @@ async fn run(
                         view.cancel_refresh(&mut pending_reads);
                         update(&snapshot, |state| { state.page = page; state.workspace = ui::Read::Unavailable; });
                         pending_reads.page = true;
+                        pending_reads.transcript_history |= page == ui::Page::Chat;
                         pending_reads.rail |= page == ui::Page::Sessions;
                     }
                     Intent::FindSessions(search) => {
@@ -743,25 +760,33 @@ async fn run(
                         pending_reads = Reads::ALL;
                     }
                     Notice::Event { revision, event } if workspace.revision() == Some(revision) => {
+                        let value = match &event {
+                            connection::Event::Native(raw) => serde_json::from_str::<Value>(raw).ok(),
+                            connection::Event::Resync => None,
+                        };
                         if let Some(flow) = &mut view.interaction
                             && flow.view.owner.revision == revision
-                            && let Some(generation) = flow.view.owner.changed(&event)
+                            && let Some(generation) = flow.view.owner.changed(value.as_ref())
                         { flow.changed(generation.as_ref()); }
-                        if let connection::Event::Native(raw) = &event
-                            && let Ok(value) = serde_json::from_str::<Value>(raw)
-                            && crate::attention::is_attention(&value)
+                        pending_reads.union(invalidation(value.as_ref(),view.selected.as_deref()));
+                        if lock(&snapshot).companion.as_ref().is_some_and(|data| companion_activity_event(value.as_ref(), data)) {
+                            view.companion_activity_dirty = true;
+                        }
+                        if let Some(value) = value && crate::attention::is_attention(&value)
                         {
                             update(&snapshot, |state| {
                                 state.attention_events.push(value);
                             });
                         }
-                        pending_reads.union(invalidation(event,view.selected.as_deref()));
                     },
                     _ => {}
                 }
             }
             completion = jobs.join_next(), if !jobs.is_empty() => {
                 match completion {
+                    Some(Ok(Job::Companion(token, request, data))) => {
+                        finish_companion(&workspace, &snapshot, &mut view, token, request, data);
+                    }
                     Some(Ok(Job::Interaction(token, output))) => {
                         if let Some(flow) = &mut view.interaction
                             && flow.flight.as_ref().is_some_and(|(current, _, _)| *current == token)
@@ -922,6 +947,35 @@ async fn run(
             update(&snapshot, |state| state.inspector = None);
         }
         sync_interaction(&workspace, &snapshot, &mut view, &mut jobs);
+        let lost_companion = {
+            let state = lock(&snapshot);
+            state
+                .companion
+                .as_ref()
+                .is_some_and(|data| companion::Owner::current(&state).as_ref() != Some(&data.owner))
+        };
+        if lost_companion {
+            close_companion(&snapshot, &mut view);
+        }
+        if view.companion_activity_dirty && view.companion_reads[0].is_none() {
+            view.companion_activity_dirty = false;
+            let owner = lock(&snapshot)
+                .companion
+                .as_ref()
+                .map(|data| data.owner.clone());
+            if let Some(owner) = owner {
+                start_companion(
+                    &workspace,
+                    &snapshot,
+                    &mut view,
+                    &mut jobs,
+                    companion::Request {
+                        owner,
+                        query: companion::Query::Activity,
+                    },
+                );
+            }
+        }
         let Some(revision) = workspace.revision() else {
             continue;
         };
@@ -929,7 +983,8 @@ async fn run(
             && (pending_reads.rail
                 || pending_reads.chat
                 || pending_reads.page
-                || pending_reads.directories)
+                || pending_reads.directories
+                || pending_reads.transcript_history)
         {
             read_id = read_id.wrapping_add(1);
             let request = Refresh {
@@ -958,25 +1013,190 @@ async fn run(
     }
 }
 
-fn sync_interaction(workspace: &Workspace, snapshot: &Snapshot, view: &mut View, jobs: &mut JoinSet<Job>) {
-    let owner = interaction::Owner::current(&lock(snapshot)).filter(|owner| workspace.revision() == Some(owner.revision));
+fn close_companion(snapshot: &Snapshot, view: &mut View) {
+    view.companion_activity_dirty = false;
+    for slot in &mut view.companion_reads {
+        if let Some((_, job)) = slot.take() {
+            job.abort();
+        }
+    }
+    update(snapshot, |state| state.companion = None);
+}
+
+fn finish_companion(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    token: u64,
+    request: companion::Request,
+    output: companion::Output,
+) {
+    let slot = &mut view.companion_reads[request.query.slot()];
+    if !slot
+        .as_ref()
+        .is_some_and(|(expected, _)| *expected == token)
+    {
+        return;
+    }
+    *slot = None;
+    publish(workspace, snapshot, request.owner.revision, |state| {
+        if companion::Owner::current(state).as_ref() == Some(&request.owner)
+            && let Some(snapshot) = &mut state.companion
+            && snapshot.owner == request.owner
+        {
+            snapshot.finish(output);
+        }
+    });
+}
+
+fn companion_activity_event(value: Option<&Value>, data: &companion::Snapshot) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let event = value.get("event").unwrap_or(value);
+    let kind = event
+        .get("type")
+        .or_else(|| event.get("typeName"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !matches!(
+        kind,
+        "session.task.updated"
+            | "session.task.updated.1"
+            | "session.shell.started"
+            | "session.shell.started.1"
+            | "session.shell.ended"
+            | "session.shell.ended.1"
+    ) {
+        return false;
+    }
+    let props = event
+        .get("data")
+        .or_else(|| event.get("properties"))
+        .or_else(|| event.get("payload"))
+        .unwrap_or(event);
+    let owns = |id: &str| {
+        id == data.owner.session
+            || matches!(&data.activity,ui::Read::Ready(activity) if activity.children.iter().any(|child| child.session_id == id))
+    };
+    [
+        props.get("sessionID"),
+        props.get("parentID"),
+        value.get("durable").and_then(|value| {
+            value
+                .get("aggregateID")
+                .or_else(|| value.get("aggregate_id"))
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .any(owns)
+}
+
+fn start_companion(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    jobs: &mut JoinSet<Job>,
+    request: companion::Request,
+) {
+    if workspace.revision() != Some(request.owner.revision)
+        || view.selected.as_ref() != Some(&request.owner.session)
+    {
+        return;
+    }
+    let (prior, children) = {
+        let mut state = lock(snapshot);
+        if companion::Owner::current(&state).as_ref() != Some(&request.owner) {
+            return;
+        }
+        let previous = state
+            .companion
+            .as_ref()
+            .filter(|data| data.owner == request.owner)
+            .cloned()
+            .unwrap_or_else(|| companion::Snapshot::new(request.owner.clone()));
+        let mut loading = previous.clone();
+        if !loading.begin(&request.query) {
+            return;
+        }
+        let mut children = Vec::new();
+        if request.query == companion::Query::Context {
+            if let ui::Read::Ready(activity) = &previous.activity {
+                children.extend(
+                    activity
+                        .children
+                        .iter()
+                        .map(|child| child.session_id.clone()),
+                );
+            }
+            if let ui::Read::Ready(rail) = &state.sessions
+                && rail.revision == request.owner.revision
+            {
+                children.extend(
+                    rail.value
+                        .items
+                        .iter()
+                        .filter(|row| row.parent_id.as_ref() == Some(&request.owner.session))
+                        .map(|row| row.id.clone()),
+                );
+            }
+            children.sort_unstable();
+            children.dedup();
+        }
+        Arc::make_mut(&mut state).companion = Some(loading);
+        (previous, children)
+    };
+    let slot = &mut view.companion_reads[request.query.slot()];
+    if let Some((_, job)) = slot.take() {
+        job.abort();
+    }
+    view.companion_sequence = view.companion_sequence.wrapping_add(1);
+    let token = view.companion_sequence;
+    let workspace = workspace.clone();
+    *slot = Some((
+        token,
+        jobs.spawn(async move {
+            let output = companion::read(&workspace, &request, &prior, children).await;
+            Job::Companion(token, request, output)
+        }),
+    ));
+}
+
+fn sync_interaction(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    jobs: &mut JoinSet<Job>,
+) {
+    let owner = interaction::Owner::current(&lock(snapshot))
+        .filter(|owner| workspace.revision() == Some(owner.revision));
     if view.interaction.as_ref().map(|flow| &flow.view.owner) != owner.as_ref() {
-        if let Some(flow) = view.interaction.take() { flow.cancel(); }
+        if let Some(flow) = view.interaction.take() {
+            flow.cancel();
+        }
         view.interaction = owner.map(|owner| {
             let local = owner.local(workspace);
             interaction::Flow::new(owner, local)
         });
     }
-    if let Some(flow) = &mut view.interaction && let Some(call) = flow.next() {
+    if let Some(flow) = &mut view.interaction
+        && let Some(call) = flow.next()
+    {
         view.interaction_sequence = view.interaction_sequence.wrapping_add(1);
         let token = view.interaction_sequence;
         let (workspace, owner, work) = (workspace.clone(), flow.view.owner.clone(), call.clone());
-        let job = jobs.spawn(async move { Job::Interaction(token, interaction::execute(&workspace, &owner, work).await) });
+        let job = jobs.spawn(async move {
+            Job::Interaction(token, interaction::execute(&workspace, &owner, work).await)
+        });
         flow.flight = Some((token, call, job));
     }
     let next = view.interaction.as_ref().map(|flow| &flow.view);
     let mut state = lock(snapshot);
-    if state.interaction.as_ref() != next { Arc::make_mut(&mut state).interaction = next.cloned(); }
+    if state.interaction.as_ref() != next {
+        Arc::make_mut(&mut state).interaction = next.cloned();
+    }
 }
 
 fn connection_ready(
@@ -1041,6 +1261,7 @@ fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, sessi
         state.models = ui::Read::Unavailable;
     });
     pending.chat = true;
+    pending.transcript_history = true;
 }
 
 fn save_attachment(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1277,17 +1498,14 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
     });
 }
 
-fn invalidation(event: connection::Event, selected: Option<&str>) -> Reads {
-    let connection::Event::Native(event) = event else {
-        return Reads::ALL;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&event) else {
+fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
+    let Some(value) = value else {
         return Reads::ALL;
     };
     let event = value
         .get("event")
         .filter(|event| event.is_object())
-        .unwrap_or(&value);
+        .unwrap_or(value);
     let kind = event
         .get("type")
         .or_else(|| event.get("typeName"))
@@ -1318,6 +1536,9 @@ fn invalidation(event: connection::Event, selected: Option<&str>) -> Reads {
     if kind.is_empty() {
         return Reads::ALL;
     }
+    if kind == "session.interaction.changed" {
+        return Reads::default();
+    }
     let rail = kind.starts_with("session.") || kind.starts_with("session_");
     let chat = selected.is_some() && (selected == session || (rail && session.is_none()));
     let directories = kind.starts_with("project.") || kind.starts_with("location.");
@@ -1326,6 +1547,9 @@ fn invalidation(event: connection::Event, selected: Option<&str>) -> Reads {
         chat,
         page: chat || directories,
         directories,
+        transcript_history: selected.is_some()
+            && selected == session
+            && crate::client::transcript_event_kind(kind),
     }
 }
 
@@ -1391,6 +1615,9 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
         };
         update(&snapshot, |state| {
             state.chat.transcript = ui::Read::Loading;
+            if !matches!(state.chat.context, ui::Read::Ready(_)) {
+                state.chat.context = ui::Read::Loading;
+            }
             state.chat.requests = ui::Read::Loading;
             state.chat.pending_inputs = ui::Read::Loading;
             state.chat.files = ui::Read::Loading;
@@ -1411,6 +1638,18 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
             }
         );
         publish(&workspace, &snapshot, request.revision, |state| {
+            if state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id != id)
+            {
+                return;
+            }
+            let model = session
+                .as_ref()
+                .ok()
+                .and_then(|record| record.item.model.clone());
             if let Ok(session) = session {
                 state.chat.tool_session = Some(session_tools::Session::from(&session));
                 state.chat.revert = ui::Read::Ready(ui::AtRevision {
@@ -1433,12 +1672,30 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
                 state.chat.revert = ui::Read::Failed(error.to_string());
                 state.notice = Some(error.to_string());
             }
-            state.chat.transcript = to_read(transcript, |messages| {
-                messages
+            state.chat.transcript = to_read(transcript, |transcript| {
+                state.chat.context = match transcript.data.context {
+                    Ok(report) => ui::Read::Ready(ui::AtRevision {
+                        revision: request.revision,
+                        value: report.map(|mut report| {
+                            if report.stale.is_none()
+                                && model.is_some_and(|model| {
+                                    model.id != report.model || model.provider_id != report.provider
+                                })
+                            {
+                                report.stale = Some("The model changed after the last report.");
+                            }
+                            report
+                        }),
+                    }),
+                    Err(error) => ui::Read::Failed(error.to_string()),
+                };
+                transcript
                     .data
+                    .messages
                     .into_iter()
                     .map(|message| ui::Message {
                         id: message.id,
+                        created: message.created,
                         author: message.author,
                         text: message.text,
                         from_user: message.from_user,
@@ -1446,11 +1703,57 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
                     })
                     .collect()
             });
+            if let ui::Read::Failed(error) = &state.chat.transcript {
+                state.chat.context = ui::Read::Failed(error.clone());
+            }
             state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
             state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
-            state.chat.files = to_read(files, |files| {
-                files.data.into_iter().map(|change| row(change.path, json!({"additions":change.additions,"deletions":change.deletions,"patch":change.patch}),None)).collect()
-            });
+            state.chat.files = to_read(files, |files| files.data);
+        });
+    };
+    let transcript_history = async {
+        let Some(id) = request
+            .selected
+            .as_deref()
+            .filter(|_| request.reads.transcript_history && request.page == ui::Page::Chat)
+        else {
+            return;
+        };
+        let generation = lock(&snapshot).connection.generation;
+        publish(&workspace, &snapshot, request.revision, |state| {
+            if !state
+                .chat
+                .transcript_history
+                .as_ref()
+                .is_some_and(|history| {
+                    history.session_id == id
+                        && history.revision == request.revision
+                        && history.generation == generation
+                        && matches!(history.notices, ui::Read::Ready(_))
+                })
+            {
+                state.chat.transcript_history = Some(ui::TranscriptHistory {
+                    session_id: id.into(),
+                    revision: request.revision,
+                    generation,
+                    notices: ui::Read::Loading,
+                });
+            }
+        });
+        let result = workspace.transcript_history(request.revision, id).await;
+        publish(&workspace, &snapshot, request.revision, |state| {
+            if state.connection.generation == generation
+                && state.page == ui::Page::Chat
+                && let Some(history) = &mut state.chat.transcript_history
+                && history.session_id == id
+                && history.revision == request.revision
+                && history.generation == generation
+            {
+                history.notices = match result {
+                    Ok(notices) => ui::Read::Ready(notices),
+                    Err(error) => ui::Read::Failed(error.to_string()),
+                };
+            }
         });
     };
     let directories = async {
@@ -1518,7 +1821,7 @@ async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
             state.workspace = to_read(result, |read| read.rows);
         });
     };
-    tokio::join!(rail, chat, directories, page);
+    tokio::join!(rail, chat, directories, page, transcript_history);
 }
 
 fn publish(
@@ -3046,6 +3349,34 @@ mod workspace_page_tests {
     use super::*;
 
     #[test]
+    fn transcript_log_refresh_is_selected_session_only_and_ignores_stream_fragments() {
+        let event = |kind, id| json!({"type":kind,"data":{"sessionID":id}});
+        for kind in [
+            "session.cue.detected",
+            "session.recall.recorded.1",
+            "session.lifecycle.recorded.1",
+            "session.harness.probed",
+        ] {
+            assert!(
+                invalidation(Some(&event(kind, "ses_selected")), Some("ses_selected"))
+                    .transcript_history
+            );
+            assert!(
+                !invalidation(Some(&event(kind, "ses_other")), Some("ses_selected"))
+                    .transcript_history
+            );
+            assert!(!invalidation(Some(&event(kind, "ses_selected")), None).transcript_history);
+        }
+        assert!(
+            !invalidation(
+                Some(&event("session.message.text.delta", "ses_selected")),
+                Some("ses_selected")
+            )
+            .transcript_history
+        );
+    }
+
+    #[test]
     fn attention_events_drain_once_in_order_at_the_connection_scope() {
         let snapshot = Snapshot::default();
         update(&snapshot, |state| {
@@ -3223,6 +3554,125 @@ mod workspace_page_tests {
         include!("../tests/workspace_support/mod.rs");
     }
 
+    #[tokio::test]
+    async fn companion_reads_captured_turns_only_for_the_selected_session_and_connection() {
+        use crate::client::ClientError;
+        use workspace_support::{operation, request_data, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    operation(&request).diagnostic_name,
+                    "session.capturedInputs"
+                );
+                let input = request_data(&request);
+                assert_eq!(
+                    input,
+                    workspace_support::json_domain(
+                        json!({"params":{"sessionID":"ses_companion"},"query":{"limit":50}})
+                    )
+                );
+                Ok(success(
+                    request,
+                    json!({"data":{"data":[
+                        {"id":"msg_turn","type":"user"},
+                        {"id":"msg_response","type":"assistant","content":[{"type":"tool","name":"edit","state":{"structured":{"files":[{"file":"note.txt","patch":"--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-before\n+after"}]}}}]}
+                    ]}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let mut view = View {
+            selected: Some("ses_companion".into()),
+            ..View::default()
+        };
+        let snapshot = Snapshot::default();
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        update(&snapshot, |state| {
+            state.chat.session = Some(ui::SessionRow {
+                id: "ses_companion".into(),
+                title: "Companion".into(),
+                directory: None,
+                parent_id: None,
+                activity: 0,
+                archived: false,
+                pinned: false,
+                ordinary: true,
+                status_known: true,
+                running: false,
+                waiting: false,
+            })
+        });
+        let owner = companion::Owner::current(&lock(&snapshot)).unwrap();
+        let request = companion::Request {
+            owner: owner.clone(),
+            query: companion::Query::Changes,
+        };
+        let mut jobs = JoinSet::new();
+        let stale = companion::Request {
+            owner: companion::Owner {
+                generation: owner.generation.wrapping_add(1),
+                ..owner.clone()
+            },
+            ..request.clone()
+        };
+        start_companion(&workspace, &snapshot, &mut view, &mut jobs, stale);
+        assert!(jobs.is_empty());
+        start_companion(&workspace, &snapshot, &mut view, &mut jobs, request.clone());
+        assert!(
+            matches!(&lock(&snapshot).companion,Some(data) if data.changes == ui::Read::Loading)
+        );
+        let Job::Companion(token, completed, output) = jobs.join_next().await.unwrap().unwrap()
+        else {
+            panic!("expected Companion result");
+        };
+        finish_companion(&workspace, &snapshot, &mut view, token, completed, output);
+        {
+            let state = lock(&snapshot);
+            let Some(data) = &state.companion else {
+                panic!("missing Companion state");
+            };
+            let ui::Read::Ready(data) = &data.changes else {
+                panic!("missing captured changes: {:?}", data.changes);
+            };
+            assert_eq!(data.turns.len(), 1);
+            assert_eq!(data.turns[0].id, "msg_turn");
+            assert_eq!(data.turns[0].files[0].path, "note.txt");
+            assert_eq!(
+                (
+                    data.turns[0].files[0].additions,
+                    data.turns[0].files[0].deletions
+                ),
+                (1, 1)
+            );
+        }
+        workspace
+            .connect(
+                3,
+                workspace_support::Script::new(|_| {
+                    Box::pin(async { Err(ClientError::Unavailable) })
+                }),
+            )
+            .unwrap();
+        finish_companion(
+            &workspace,
+            &snapshot,
+            &mut view,
+            token,
+            request,
+            companion::Output::Changes(Ok(companion::Changes {
+                turns: Vec::new(),
+                partial: false,
+            })),
+        );
+        assert!(
+            matches!(&lock(&snapshot).companion,Some(data) if matches!(&data.changes,ui::Read::Ready(changes) if changes.turns.len() == 1))
+        );
+        close_companion(&snapshot, &mut view);
+        assert!(lock(&snapshot).companion.is_none());
+        assert_eq!(client.calls().len(), 1);
+    }
+
     #[test]
     fn ready_revision_keeps_selected_session_for_refresh() {
         let mut view = View {
@@ -3333,10 +3783,11 @@ mod workspace_page_tests {
         let workspace = Workspace::default();
         workspace.connect(1, client).unwrap();
         let messages = workspace.transcript("ses_example").await.unwrap();
-        assert_eq!(messages.value.data.len(), 1);
-        let message = &messages.value.data[0];
+        assert_eq!(messages.value.data.messages.len(), 1);
+        let message = &messages.value.data.messages[0];
         let rendered = ui::Message {
             id: message.id.clone(),
+            created: message.created,
             author: message.author.clone(),
             text: message.text.clone(),
             from_user: message.from_user,
@@ -3362,12 +3813,13 @@ mod workspace_page_tests {
         let workspace = Workspace::default();
         workspace.connect(1, client).unwrap();
         let messages = workspace.transcript("ses_example").await.unwrap();
-        let message = &messages.value.data[0];
+        let message = &messages.value.data.messages[0];
         assert!(
             matches!(&message.parts[1], ui::MessagePart::Attachment { digest, bytes: 2, .. } if digest == &"a".repeat(64))
         );
         let rendered = ui::Message {
             id: message.id.clone(),
+            created: message.created,
             author: message.author.clone(),
             text: message.text.clone(),
             from_user: message.from_user,
@@ -3383,6 +3835,7 @@ mod workspace_page_tests {
     fn transcript_rendering_bounds_and_redacts_content() {
         let message = ui::Message {
             id: "msg_example".into(),
+            created: 1,
             author: "Agent".into(),
             text: String::new(),
             from_user: false,

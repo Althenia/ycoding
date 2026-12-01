@@ -316,6 +316,8 @@ const sessionPaths: Record<string, string> = {
   capturedInputs: "message/captured-inputs",
   "fileChange.list": "file-change",
   taskCosts: "usage/tasks",
+  "interaction.status": "interaction",
+  "interaction.request": "interaction",
 }
 const locationPaths: Record<string, string> = {
   "telemetry.append": "server/web-latency",

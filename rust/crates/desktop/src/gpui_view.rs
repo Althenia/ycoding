@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+mod transcript_notice;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
 
@@ -476,10 +477,43 @@ pub fn transcript(
         Read::Ready(messages) if state.connection.revision() == Some(messages.revision) => messages,
         Read::Ready(_) => return panel.child("Transcript unavailable."),
     };
-    if messages.value.is_empty() {
-        return panel.child("No messages in this Session.");
+    let history = state.chat.transcript_history.as_ref().filter(|history| {
+        state.page == ui::Page::Chat
+            && state.connection.revision() == Some(history.revision)
+            && state.connection.generation == history.generation
+            && state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == history.session_id)
+    });
+    let records = history
+        .and_then(|history| match &history.notices {
+            Read::Ready(records) => Some(records.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if messages.value.is_empty() && records.is_empty() {
+        panel = panel.child("No messages in this Session.");
     }
+    let mut placements = transcript_notice::placements(&messages.value, records).into_iter();
+    let scope = history.map(|history| {
+        (
+            history.revision,
+            history.generation,
+            history.session_id.as_str(),
+        )
+    });
     for message in &messages.value {
+        if let Some(scope) = scope
+            && let Some(items) = placements.next()
+        {
+            panel = panel.children(
+                items
+                    .into_iter()
+                    .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
+            );
+        }
         let mut row = div()
             .flex()
             .flex_col()
@@ -541,6 +575,22 @@ pub fn transcript(
         }
         panel = panel.child(row);
     }
+    if let Some(scope) = scope
+        && let Some(items) = placements.next()
+    {
+        panel = panel.children(
+            items
+                .into_iter()
+                .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
+        );
+    }
+    if let Some(ui::TranscriptHistory {
+        notices: Read::Failed(error),
+        ..
+    }) = history
+    {
+        panel = panel.child(crate::view::safe_text(error));
+    }
     panel
 }
 
@@ -588,6 +638,7 @@ impl RenderOnce for TranscriptText {
         let text = StyledText::new(self.text.clone()).with_highlights(selected);
         let layout = text.layout().clone();
         div()
+            .debug_selector(|| self.id.to_string())
             .id(self.id)
             .track_focus(&focus)
             .cursor_text()

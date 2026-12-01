@@ -58,7 +58,7 @@ const fn shortcut(
     }
 }
 
-pub const SHORTCUTS: [Shortcut; 9] = [
+pub const SHORTCUTS: [Shortcut; 10] = [
     shortcut(
         "palette",
         "Commands",
@@ -113,6 +113,13 @@ pub const SHORTCUTS: [Shortcut; 9] = [
         "sidebar",
         "Toggle navigation rail",
         "B",
+        Modifier::PrimaryShift,
+        Context::Page,
+    ),
+    shortcut(
+        "companion",
+        "Toggle Session companion",
+        "J",
         Modifier::PrimaryShift,
         Context::Page,
     ),

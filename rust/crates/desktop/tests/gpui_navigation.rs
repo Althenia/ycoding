@@ -37,3 +37,28 @@ fn keyboard_navigation_reaches_the_requested_page(cx: &mut TestAppContext) {
         [Intent::Show(ui::Page::Projects)]
     ));
 }
+
+#[gpui::test]
+fn activity_bar_tabs_visit_the_six_destinations_in_order(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Navigation {
+        state: ui::State::default(),
+        actions: output,
+    });
+    for _ in 0..6 {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+    }
+    assert!(matches!(
+        &actions.borrow()[..],
+        [
+            Intent::Show(ui::Page::Chat),
+            Intent::Show(ui::Page::Team),
+            Intent::Show(ui::Page::Projects),
+            Intent::Show(ui::Page::Workspaces),
+            Intent::Show(ui::Page::Usage),
+            Intent::Show(ui::Page::Settings)
+        ]
+    ));
+}

@@ -41,6 +41,7 @@ pub(crate) struct State {
     generation: u64,
     cache: BTreeMap<String, f64>,
     recovery: BTreeMap<String, Recovery>,
+    locating: Option<String>,
     shell: Option<String>,
     side: Side,
 }
@@ -52,6 +53,7 @@ pub(crate) struct Page {
     older: Option<String>,
     newer: Option<String>,
     pub top: bool,
+    offset: usize,
 }
 
 #[derive(Clone)]
@@ -149,6 +151,141 @@ fn parent(app: &App) -> Option<String> {
 
 fn side_chat(app: &App) -> bool {
     field(&app.transcript.info, "agent") == Some("btw")
+}
+
+pub(crate) fn worker(app: &App) -> bool {
+    field(&app.transcript.info, "parentID").is_some() && !side_chat(app)
+}
+
+pub(crate) fn worker_question(app: &App) -> Option<(String, String, String)> {
+    if !worker(app) {
+        return None;
+    }
+    let parent = field(&app.transcript.info, "parentID")?;
+    let page = app
+        .composer
+        .page
+        .as_ref()
+        .filter(|page| page.parent == parent)?;
+    let task = page
+        .tasks
+        .iter()
+        .find(|task| field(task, "sessionID") == app.id.as_deref() && task["state"] == "waiting")?;
+    let question = &task["question"];
+    if question["deferred"] == true {
+        return None;
+    }
+    Some((
+        parent.to_owned(),
+        field(question, "id")?.to_owned(),
+        field(question, "text")?.to_owned(),
+    ))
+}
+
+pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
+    if !worker(app) {
+        return None;
+    }
+    let page = app.composer.page.as_ref()?;
+    if page.parent != field(&app.transcript.info, "parentID")? || page.tasks.is_empty() {
+        return None;
+    }
+    let current = app.id.as_deref()?;
+    let index = page
+        .tasks
+        .iter()
+        .position(|task| field(task, "sessionID") == Some(current))?;
+    let total = page.summary["total"]
+        .as_u64()
+        .unwrap_or(page.tasks.len() as u64);
+    let right = format!(
+        "{} of {total}  ·  ↑ parent  ← prev  → next",
+        page.offset + index + 1
+    );
+    let labels = std::iter::once(&page.tasks[index])
+        .chain(
+            page.tasks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != index)
+                .map(|(_, task)| task),
+        )
+        .map(|task| {
+            let marker = if task["state"] == "waiting" && field(&task["question"], "text").is_some()
+            {
+                "?"
+            } else {
+                "◦"
+            };
+            format!("{marker} {}", field(task, "agent").unwrap_or_default())
+        })
+        .collect::<Vec<_>>()
+        .join("     ");
+    let available = width.saturating_sub(terminal::cell_width(&right));
+    let labels = terminal::trim_cells(&labels, available.saturating_sub(1));
+    Some(format!(
+        "{labels}{}{right}",
+        " ".repeat(available.saturating_sub(terminal::cell_width(&labels)))
+    ))
+}
+
+pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
+    if !worker(app) || worker_question(app).is_some() {
+        return Vec::new();
+    }
+    let Some(cost) = app.transcript.info["cost"]
+        .as_f64()
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    if let Some(diagnostics) = &app.diagnostics {
+        let context = &diagnostics["context"];
+        if let (Some(total), Some(limit)) = (context["total"].as_u64(), context["limit"].as_u64()) {
+            let percent = context["percent"]
+                .as_f64()
+                .map(|value| format!(" · {value}%"))
+                .unwrap_or_default();
+            values.push(("Context", format!("{total} / {limit}{percent}")));
+        }
+        if let Some(hit) = diagnostics["cache"]["hitRatio"]
+            .as_f64()
+            .filter(|value| value.is_finite())
+        {
+            values.push(("Cache hit", format!("{:.0}%", hit * 100.0)));
+        }
+        for (label, reported, key) in [
+            ("Reads", "readReported", "cacheRead"),
+            ("Writes", "writeReported", "cacheWrite"),
+        ] {
+            if diagnostics["cache"][reported] == true
+                && let Some(value) = diagnostics["tokens"][key].as_u64()
+            {
+                values.push((label, value.to_string()));
+            }
+        }
+    }
+    values.push(("Spent", format!("${cost:.2}")));
+    let cols = (width / 22).clamp(1, 7);
+    let col_width = (width / cols).max(1);
+    let mut rows = vec![
+        Line::new("SUBAGENT ECONOMICS", terminal::Ink::Primary),
+        Line::new("", terminal::Ink::Normal),
+    ];
+    for chunk in values.chunks(cols) {
+        let labels = chunk
+            .iter()
+            .map(|(label, _)| format!("{label:<col_width$}"))
+            .collect::<String>();
+        let data = chunk
+            .iter()
+            .map(|(_, value)| format!("{value:<col_width$}"))
+            .collect::<String>();
+        rows.push(Line::new(labels, terminal::Ink::Subdued));
+        rows.push(Line::new(data, terminal::Ink::Normal));
+    }
+    rows
 }
 
 pub(crate) fn toggle(app: &mut App) -> Next {
@@ -432,6 +569,7 @@ pub(crate) fn invalidate(app: &mut App) {
     state.loading = false;
     state.dirty = true;
     state.error = None;
+    state.locating = None;
     if state.side.loading {
         state.side.parent = None;
         state.side.loading = false;
@@ -444,20 +582,23 @@ pub(crate) fn due(app: &mut App) -> Option<Op> {
         return None;
     }
     let parent = parent(app)?;
+    let is_worker = worker(app);
     let state = &mut app.composer;
     let stale = state.page.as_ref().is_none_or(|page| page.parent != parent);
-    let showing = state.tab == Some(Tab::Subagents);
+    let showing = state.tab == Some(Tab::Subagents) || is_worker;
     let failed = state
         .error
         .as_ref()
         .is_some_and(|(owner, _)| owner == &parent);
-    if !state.loading && !failed && (state.dirty || (showing && stale)) {
+    if !state.loading && !failed && (state.dirty || state.locating.is_some() || (showing && stale))
+    {
         state.loading = true;
         state.dirty = false;
+        let cursor = state.locating.take();
         return Some(Op::Tasks {
             parent,
-            cursor: None,
-            top: true,
+            top: cursor.is_none(),
+            cursor,
             generation: state.generation,
         });
     }
@@ -499,6 +640,21 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 .unwrap_or_default();
             let newer = field(&page["cursor"], "previous").map(str::to_owned);
             app.composer.cache.extend(cache);
+            let previous = app.composer.page.as_ref();
+            let offset = if top {
+                0
+            } else {
+                previous.map_or(0, |page| page.offset + page.tasks.len())
+            };
+            let requested = if top {
+                None
+            } else {
+                previous.and_then(|page| page.older.as_ref()).cloned()
+            };
+            let locating = worker(app)
+                && !tasks
+                    .iter()
+                    .any(|task| field(task, "sessionID") == app.id.as_deref());
             app.composer.page = Some(Page {
                 parent: parent.clone(),
                 tasks: tasks.into_iter().take(PAGE_LIMIT).collect(),
@@ -506,7 +662,18 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 older: field(&page["cursor"], "next").map(str::to_owned),
                 top: top || newer.is_none(),
                 newer,
+                offset,
             });
+            app.composer.locating = if locating {
+                app.composer
+                    .page
+                    .as_ref()
+                    .and_then(|page| page.older.clone())
+                    .filter(|next| Some(next) != requested.as_ref())
+            } else {
+                None
+            };
+            app.refresh_child_answer();
             if app.id.as_deref() == Some(parent.as_str()) {
                 app.subagents = app
                     .composer
@@ -1457,6 +1624,116 @@ mod tests {
             tasks_request("ses_parent", None)["query"],
             json!({"limit":page})
         );
+    }
+
+    #[test]
+    fn worker_loads_parent_task_page_with_picker_closed() {
+        let mut app = app();
+        app.transcript.info = json!({"id":"ses_child","parentID":"ses_parent","agent":"worker"});
+        app.composer.dirty = false;
+        assert!(matches!(due(&mut app), Some(Op::Tasks { parent, .. }) if parent == "ses_parent"));
+    }
+
+    #[test]
+    fn worker_finds_its_task_on_an_older_page() {
+        let mut app = app();
+        app.transcript.info =
+            json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker"});
+        assert!(matches!(due(&mut app), Some(Op::Tasks { .. })));
+        apply(
+            &mut app,
+            Outcome::Tasks(
+                "ses_parent".into(),
+                true,
+                0,
+                Ok((
+                    json!({"data":[{"sessionID":"other","agent":"other","state":"running"}],"summary":{"total":2},"cursor":{"next":"older"}}),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
+        assert!(
+            matches!(due(&mut app), Some(Op::Tasks { cursor: Some(cursor), .. }) if cursor == "older")
+        );
+        apply(
+            &mut app,
+            Outcome::Tasks(
+                "ses_parent".into(),
+                false,
+                0,
+                Ok((
+                    json!({"data":[{"sessionID":"ses_palette_keyboard","agent":"worker","state":"running"}],"summary":{"total":2},"cursor":{}}),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
+        assert!(siblings(&app, 100).unwrap().contains("2 of 2"));
+    }
+
+    #[test]
+    fn worker_view_shows_sibling_switcher() {
+        let mut app = app();
+        app.transcript.info =
+            json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker"});
+        apply(
+            &mut app,
+            Outcome::Tasks(
+                "ses_parent".into(),
+                true,
+                0,
+                Ok((
+                    json!({"data":[
+            {"sessionID":"ses_palette_keyboard","agent":"worker","state":"running"},
+            {"sessionID":"ses_other","agent":"review","state":"waiting","question":{"id":"q","text":"Need input"}}
+        ],"summary":{"total":2},"cursor":{}}),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
+        let frame = view::frame(&app, SIZE);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("worker")
+                && text.contains("? review")
+                && text.contains("1 of 2")
+                && text.contains("↑ parent"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn worker_view_displays_reported_economics() {
+        let mut app = app();
+        app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
+        app.diagnostics = Some(
+            json!({"context":{"total":120,"limit":1000,"percent":12},"cache":{"hitRatio":0.5,"readReported":true,"writeReported":true},"tokens":{"cacheRead":60,"cacheWrite":10}}),
+        );
+        let text = view::frame(&app, SIZE)
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "SUBAGENT ECONOMICS",
+            "Context",
+            "120 / 1000",
+            "Cache hit",
+            "50%",
+            "Reads",
+            "60",
+            "Writes",
+            "10",
+            "Spent",
+            "$1.25",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
     }
 
     #[test]

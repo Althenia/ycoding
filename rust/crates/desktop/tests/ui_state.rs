@@ -18,7 +18,7 @@ use ui::{
     SendResult, State,
 };
 use view::{ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible};
-use ycoding_desktop::{inspector, interaction, preferences, session_tools};
+use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
 
 #[test]
 fn pairing_copy_requires_current_revision_and_session() {
@@ -468,6 +468,7 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_tur
 fn transcript_find_filters_resident_turns_case_insensitively() {
     let row = |id: &str, text: &str| ui::Message {
         id: id.into(),
+        created: 1,
         text: text.into(),
         author: "Assistant".into(),
         from_user: false,

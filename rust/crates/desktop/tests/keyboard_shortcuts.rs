@@ -66,19 +66,14 @@ fn overrides(entries: &[(&'static str, Option<Binding>)]) -> Overrides {
 fn the_catalog_is_the_palette_plus_every_advertised_slash_command_without_aliases() {
     let ids: Vec<_> = keyboard_actions().iter().map(|action| action.id).collect();
     let mut expected = vec!["palette"];
-    expected.extend(
-        BUILT_IN_SLASH_COMMANDS
-            .iter()
-            .map(|command| command.name)
-            .filter(|name| *name != "companion"),
-    );
+    expected.extend(BUILT_IN_SLASH_COMMANDS.iter().map(|command| command.name));
     assert_eq!(ids, expected);
-    assert_eq!(ids.len(), 64);
+    assert_eq!(ids.len(), 65);
     assert_eq!(
         parse_overrides(Some(
             r#"{"companion":{"key":"J","modifier":"primary-shift"}}"#
         )),
-        Overrides::new()
+        overrides(&[("companion", Some(bind("J", Modifier::PrimaryShift)))])
     );
     for alias in BUILT_IN_SLASH_COMMANDS
         .iter()
@@ -114,6 +109,7 @@ fn default_bindings_match_the_desktop_reference() {
             ("next-child", "Ctrl+ArrowRight"),
             ("previous-child", "Ctrl+ArrowLeft"),
             ("sidebar", "Ctrl+Shift+B"),
+            ("companion", "Ctrl+Shift+J"),
             ("find", "Ctrl+F"),
             ("settings", "Ctrl+,"),
         ]
@@ -158,7 +154,8 @@ fn default_bindings_match_the_desktop_reference() {
         shift: true,
         ..meta("j")
     };
-    assert_eq!(desktop_shortcut(&companion, PAGE, &none), None);
+    assert_eq!(desktop_shortcut(&companion, PAGE, &none), Some("companion"));
+    assert_eq!(desktop_shortcut(&companion, EDITABLE, &none), None);
     assert_eq!(desktop_shortcut(&meta("b"), PAGE, &none), None);
     assert_eq!(desktop_shortcut(&meta("n"), MODAL, &none), None);
     assert_eq!(desktop_shortcut(&meta("k"), MODAL, &none), None);

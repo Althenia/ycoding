@@ -180,6 +180,7 @@ fn common(name: &str, args: &str) -> Option<Effect> {
             Err(problem) => Effect::Note(problem.into()),
         },
         "sidebar" => Effect::ToggleRail,
+        "companion" => Effect::ToggleCompanion,
         "toggle-thinking" => Effect::ToggleThinking,
         "share" | "unshare" => Effect::Note(SHARING_UNAVAILABLE.into()),
         "stash" => Effect::Stash,
@@ -247,7 +248,7 @@ mod tests {
         let scope = Scope::default();
         let note = |text: &str| Some(Effect::Note(text.into()));
         assert_eq!(run("sidebar", "", &scope), Some(Effect::ToggleRail));
-        assert_eq!(run("companion", "", &scope), None);
+        assert_eq!(run("companion", "", &scope), Some(Effect::ToggleCompanion));
         assert_eq!(
             run("toggle-thinking", "", &scope),
             Some(Effect::ToggleThinking)
@@ -396,7 +397,7 @@ mod tests {
         );
         assert_eq!(
             composer("/companion", false, &state),
-            note("/companion is not available in the native Desktop window. The draft was kept.")
+            Some(Effect::ToggleCompanion)
         );
     }
 

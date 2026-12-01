@@ -134,13 +134,11 @@ pub(crate) fn write_platform(text: &str) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn write_platform(text: &str) -> io::Result<()> {
-    let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
-    clipboard.set_text(text).map_err(io::Error::other)
+    write_macos(text, None)
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn write_macos(text: &str, name: Option<&str>) -> io::Result<()> {
-    use std::{io::Write, process::Stdio};
     let script = r#"
 ObjC.import('AppKit');
 function run(argv) {
@@ -157,17 +155,25 @@ function run(argv) {
     if let Some(name) = name {
         command.arg(name);
     }
+    write_macos_process(command, text)
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_process(mut command: Command, text: &str) -> io::Result<()> {
+    use std::{io::Write, process::Stdio};
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    child
+    let written = child
         .stdin
         .take()
-        .ok_or_else(|| io::Error::other("Clipboard input unavailable"))?
-        .write_all(text.as_bytes())?;
-    if child.wait()?.success() {
+        .ok_or_else(|| io::Error::other("Clipboard input unavailable"))
+        .and_then(|mut input| input.write_all(text.as_bytes()));
+    let status = child.wait();
+    written?;
+    if status?.success() {
         Ok(())
     } else {
         Err(io::Error::other("Clipboard write failed"))
@@ -617,6 +623,78 @@ function run(argv) {
                 ("platform", "selected".to_owned())
             ]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_text_copy_round_trips_unicode_on_named_pasteboard() {
+        let name = crate::session::new_id("ycoding-clipboard-write-test").unwrap();
+        let text = "Synthetic héllo 世界 😀\nsecond line";
+        write_macos(text, Some(&name)).unwrap();
+        let copied = read_macos(Some(&name)).unwrap();
+        let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
+        assert!(
+            Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", cleanup, &name])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(copied, Content::Text(text.into()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_text_copy_reports_child_failure_without_terminal_output() {
+        const FLAG: &str = "YCODING_CLIPBOARD_CHILD_TEST";
+        if std::env::var_os(FLAG).is_some() {
+            let mut failure = Command::new("/bin/sh");
+            failure.args([
+                "-c",
+                "printf clipboard_stdout_marker; printf clipboard_stderr_marker >&2; exit 7",
+            ]);
+            assert!(write_macos_process(failure, "synthetic").is_err());
+            let mut success = Command::new("/bin/sh");
+            success.args(["-c", "cat >/dev/null; exit 0"]);
+            assert!(write_macos_process(success, "héllo 世界\n😀").is_ok());
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "clipboard::tests::macos_text_copy_reports_child_failure_without_terminal_output",
+                "--nocapture",
+            ])
+            .env(FLAG, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        for bytes in [&output.stdout, &output.stderr] {
+            let output = String::from_utf8_lossy(bytes);
+            assert!(!output.contains("clipboard_stdout_marker"));
+            assert!(!output.contains("clipboard_stderr_marker"));
+        }
+    }
+
+    #[test]
+    fn write_propagates_terminal_and_platform_failures() {
+        let called = std::cell::Cell::new(false);
+        let result = write_with(
+            "synthetic",
+            |_| Err(io::Error::other("terminal failed")),
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "terminal failed");
+        assert!(!called.get());
+        let result = write_with(
+            "synthetic",
+            |_| Ok(()),
+            |_| Err(io::Error::other("platform failed")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "platform failed");
     }
 
     #[tokio::test]

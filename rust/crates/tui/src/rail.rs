@@ -994,7 +994,11 @@ mod tests {
 
     #[test]
     fn docked_join_pads_plain_rows_before_the_sidebar() {
-        let left = Line::new("hi", Ink::Normal).action(crate::terminal::Hit::RetryChanges);
+        let hit = crate::terminal::Hit::Change {
+            message: "msg_test".into(),
+            path: None,
+        };
+        let left = Line::new("hi", Ink::Normal).action(hit.clone());
         let mut sidebar = Canvas::new(4);
         sidebar.put(1, "abc", TEXT, false);
         let joined = join(left, sidebar.line(), 6);
@@ -1004,7 +1008,7 @@ mod tests {
         assert_eq!(cells[6].1, "│");
         assert_eq!(cells[7].1, "a");
         assert_eq!(cells[5].0.background_color, cells[0].0.background_color);
-        assert_eq!(joined.hit, Some(crate::terminal::Hit::RetryChanges));
+        assert_eq!(joined.hit, Some(hit));
         let left = Line::new("abc世界", Ink::Normal);
         let mut sidebar = Canvas::new(4);
         sidebar.put(1, "abc", TEXT, false);

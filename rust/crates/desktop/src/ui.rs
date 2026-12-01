@@ -110,6 +110,7 @@ pub struct State {
     pub session_tool: Option<crate::session_tools::Progress>,
     pub inspector: Option<(u64, crate::inspector::Content)>,
     pub interaction: Option<crate::interaction::View>,
+    pub companion: Option<crate::companion::Snapshot>,
     pub attention_events: Vec<serde_json::Value>,
 }
 
@@ -355,11 +356,27 @@ pub struct Chat {
     pub tool_session: Option<crate::session_tools::Session>,
     pub revert: Read<AtRevision<Option<String>>>,
     pub transcript: Read<AtRevision<Vec<Message>>>,
+    pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
+    pub transcript_history: Option<TranscriptHistory>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
     pub pending_inputs: Read<AtRevision<Vec<PendingInput>>>,
     pub pending_input_busy: bool,
-    pub files: Read<AtRevision<Vec<DisplayRow>>>,
+    pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
     pub directories: Read<AtRevision<Vec<Directory>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptHistory {
+    pub session_id: String,
+    pub revision: u64,
+    pub generation: u64,
+    pub notices: Read<Vec<TranscriptNotice>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TranscriptNotice {
+    Recall(serde_json::Value),
+    Lifecycle(ycoding_client::lifecycle::Step),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,6 +450,7 @@ pub struct ModelChoice {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Message {
     pub id: String,
+    pub created: u64,
     pub author: String,
     pub text: String,
     pub from_user: bool,
@@ -676,6 +694,8 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    ReadCompanion(crate::companion::Request),
+    CloseCompanion(crate::companion::Owner),
     Interaction(crate::interaction::Owner, crate::interaction::Command),
     SessionTool(crate::session_tools::Request),
     CloseSessionTool(u64),

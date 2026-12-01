@@ -1,0 +1,1140 @@
+use super::*;
+use crate::{
+    companion::{Companion, Owner, Query, Request, Section, Snapshot, Tab},
+    ui::DisplayValue,
+};
+
+#[derive(Clone)]
+pub(super) enum Action {
+    Toggle,
+    Close,
+    Context,
+    Show(Tab),
+    Tab(Tab),
+    Refresh,
+    Read(Query),
+    Shell(Option<String>),
+    File(Option<String>),
+    Turn(Option<String>),
+    FullChanges,
+    Disclosure(&'static str),
+}
+
+pub(super) struct Panel {
+    pub state: Companion,
+    pub docked: bool,
+    pub focus: FocusHandle,
+    toggle: FocusHandle,
+    context: FocusHandle,
+    opener: Option<FocusHandle>,
+    owner: Option<Owner>,
+    running_children: bool,
+    children: Vec<String>,
+    shell: Option<String>,
+    path: Option<String>,
+    turn: Option<String>,
+    full: bool,
+    expanded: Vec<&'static str>,
+    pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
+}
+
+impl Panel {
+    pub(super) fn new(
+        presentation: &presentation::Presentation,
+        window: &Window,
+        cx: &App,
+    ) -> Self {
+        let width = f64::from(window.viewport_size().width);
+        Self {
+            state: Companion::startup(presentation, width),
+            docked: Companion::docked(width),
+            focus: cx.focus_handle(),
+            toggle: cx.focus_handle(),
+            context: cx.focus_handle(),
+            opener: None,
+            owner: None,
+            running_children: false,
+            children: Vec::new(),
+            shell: None,
+            path: None,
+            turn: None,
+            full: false,
+            expanded: Vec::new(),
+            preview: None,
+        }
+    }
+
+    fn focus_open(&mut self, window: &mut Window, cx: &mut App) {
+        self.opener = window
+            .focused(cx)
+            .filter(|focus| !self.focus.contains_focused(window, cx) && focus != &self.focus);
+        window.focus(&self.focus, cx);
+    }
+
+    fn focus_closed(&mut self, window: &mut Window, cx: &mut App) {
+        let focus = self.opener.take().unwrap_or_else(|| self.toggle.clone());
+        window.focus(&focus, cx);
+    }
+}
+
+impl Desktop {
+    fn companion_data(&self) -> Option<&Snapshot> {
+        self.state
+            .companion
+            .as_ref()
+            .filter(|data| self.companion.owner.as_ref() == Some(&data.owner))
+    }
+
+    fn companion_running(&self) -> bool {
+        self.companion.owner.is_some()
+            && (self.companion.running_children
+                || self
+                    .state
+                    .chat
+                    .session
+                    .as_ref()
+                    .is_some_and(|row| row.status_known && row.running))
+    }
+
+    fn visible_companion_tab(&self) -> Tab {
+        self.companion.state.visible_tab(self.companion_running())
+    }
+
+    pub(super) fn companion_full_changes(&self) -> bool {
+        self.companion.state.open
+            && self.visible_companion_tab() == Tab::Changes
+            && self.companion.full
+    }
+
+    fn read_companion(&mut self, query: Query) {
+        if self.companion.state.open
+            && let Some(owner) = &self.companion.owner
+        {
+            self.write(Intent::ReadCompanion(Request {
+                owner: owner.clone(),
+                query,
+            }));
+        }
+    }
+
+    fn read_companion_tab(&mut self, refresh: bool) {
+        let tab = self.visible_companion_tab();
+        if refresh
+            && tab == Tab::Activity
+            && let Some(id) = self.companion.shell.clone()
+        {
+            self.read_companion(Query::Shell { id, cursor: None });
+        }
+        for query in [
+            Some(Query::Activity),
+            match tab {
+                Tab::Activity | Tab::Running => Some(Query::Bridges),
+                Tab::Changes => Some(Query::Changes),
+                Tab::Context => Some(Query::Context),
+            },
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let missing = self.companion_data().is_none_or(|data| match query {
+                Query::Activity => data.activity == Read::Unavailable,
+                Query::Bridges => data.bridges == Read::Unavailable,
+                Query::Changes => data.changes == Read::Unavailable,
+                Query::Context => data.context == Read::Unavailable,
+                _ => false,
+            });
+            if refresh || missing {
+                self.read_companion(query);
+            }
+        }
+    }
+
+    pub(super) fn sync_companion(&mut self, window: &mut Window, cx: &mut App) {
+        let docked = Companion::docked(window.viewport_size().width.into());
+        if self.companion.docked != docked {
+            self.companion.docked = docked;
+            self.hide_companion_preview();
+        }
+        let owner = Owner::current(&self.state);
+        if self.companion.owner != owner {
+            self.hide_companion_preview();
+            if self.companion.focus.contains_focused(window, cx) && self.state.page == Page::Chat {
+                window.focus(&self.companion.toggle, cx);
+            }
+            self.companion.owner = owner;
+            self.companion.running_children = false;
+            self.companion.children.clear();
+            self.companion.shell = None;
+            self.companion.path = None;
+            self.companion.turn = None;
+            self.companion.full = false;
+            self.companion.expanded.clear();
+            self.read_companion_tab(false);
+        }
+        if let Some(Snapshot {
+            activity: Read::Ready(activity),
+            ..
+        }) = self.companion_data()
+        {
+            let running = activity.active_total > 0
+                || activity
+                    .shells
+                    .iter()
+                    .any(|shell| shell.status == "running");
+            let mut ids = activity
+                .children
+                .iter()
+                .map(|child| child.session_id.clone())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            self.companion.running_children = running;
+            if self.companion.children != ids {
+                self.companion.children = ids;
+                if self.visible_companion_tab() == Tab::Context {
+                    self.read_companion(Query::Context);
+                }
+            }
+        }
+        if self.companion.state.tab == Tab::Running
+            && !self.companion_running()
+            && (self.companion.owner.is_none()
+                || matches!(
+                    self.companion_data(),
+                    Some(Snapshot {
+                        activity: Read::Ready(_),
+                        ..
+                    })
+                ))
+        {
+            self.companion.state.tab = Tab::Activity;
+        }
+    }
+
+    pub(super) fn handle_companion(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if self.state.page != Page::Chat {
+            return;
+        }
+        let was_open = self.companion.state.open;
+        let previous = self.visible_companion_tab();
+        let change = match action {
+            Action::Toggle => Some(self.companion.state.toggle()),
+            Action::Close => Some(self.companion.state.set_open(false)),
+            Action::Context if self.companion.owner.is_none() => {
+                Some(self.companion.state.show(Tab::Context))
+            }
+            Action::Context => Some(self.companion.state.context()),
+            Action::Show(tab) => Some(self.companion.state.show(tab)),
+            Action::Tab(tab) => {
+                self.companion.state.select(tab, self.companion_running());
+                if tab != previous {
+                    window.focus(&self.companion.focus, cx);
+                }
+                None
+            }
+            Action::Refresh => {
+                self.read_companion_tab(true);
+                if self.companion.owner.is_some() {
+                    self.dispatch(Intent::Refresh);
+                }
+                None
+            }
+            Action::Read(query) => {
+                self.read_companion(query);
+                None
+            }
+            Action::Shell(shell) => {
+                self.companion.state.tab = Tab::Activity;
+                self.companion.shell = shell.clone();
+                if let Some(id) = shell {
+                    self.read_companion(Query::Shell { id, cursor: None });
+                }
+                None
+            }
+            Action::File(path) => {
+                self.companion.path = path;
+                None
+            }
+            Action::Turn(turn) => {
+                self.companion.turn = turn;
+                self.companion.path = None;
+                None
+            }
+            Action::FullChanges => {
+                self.companion.full = !self.companion.full;
+                None
+            }
+            Action::Disclosure(label) => {
+                if self.companion.expanded.contains(&label) {
+                    self.companion.expanded.retain(|item| *item != label);
+                } else {
+                    self.companion.expanded.push(label);
+                }
+                None
+            }
+        };
+        if let Some(change) = change {
+            self.handle(super::Action::Presentation(change), window, cx);
+        }
+        let open = self.companion.state.open;
+        let tab = self.visible_companion_tab();
+        if (was_open && !open) || tab != previous {
+            self.hide_companion_preview();
+        }
+        if open && (!was_open || tab != previous) {
+            if !was_open {
+                self.companion.focus_open(window, cx);
+            }
+            self.read_companion_tab(false);
+        } else if was_open && !open {
+            self.companion.full = false;
+            if let Some(owner) = self.companion.owner.clone() {
+                self.write(Intent::CloseCompanion(owner));
+            }
+            self.companion.focus_closed(window, cx);
+        }
+    }
+
+    pub(super) fn show_docked_preview(&mut self, window: &mut Window, cx: &mut App) {
+        if self.companion.docked {
+            let open = self.companion.state.open;
+            self.companion.state.open = true;
+            self.companion.state.tab = Tab::Activity;
+            if !open {
+                self.companion.focus_open(window, cx);
+            }
+            self.read_companion_tab(false);
+        }
+    }
+
+    fn companion_button(
+        &self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        selected: Option<bool>,
+        action: Action,
+    ) -> gpui::Stateful<Div> {
+        self.button(id, label, selected, super::Action::Companion(action))
+    }
+
+    pub(super) fn companion_toggle(&self) -> gpui::Stateful<Div> {
+        self.companion_button(
+            "companion-toggle",
+            self.companion.state.toggle_label(),
+            Some(self.companion.state.open),
+            Action::Toggle,
+        )
+        .track_focus(&self.companion.toggle)
+    }
+
+    pub(super) fn context_control(&self) -> gpui::Stateful<Div> {
+        let report = view::visible(&self.state.chat.context, self.state.connection.revision())
+            .and_then(Option::as_ref)
+            .filter(|report| report.stale.is_none());
+        let label = report.map_or_else(
+            || "Context".into(),
+            |report| {
+                format!(
+                    "Context: {}",
+                    crate::companion::context_label(report.used, report.limit)
+                )
+            },
+        );
+        self.companion_button(
+            "companion-context",
+            label,
+            Some(self.companion.state.open && self.visible_companion_tab() == Tab::Context),
+            Action::Context,
+        )
+        .track_focus(&self.companion.context)
+    }
+
+    pub(super) fn companion_panel(&self, background: u32, edge: u32) -> gpui::Stateful<Div> {
+        let tab = self.visible_companion_tab();
+        let data = self.companion_data();
+        let content = if self.state.chat.session.is_none() && self.opening_session.is_none() {
+            column().child(tab.new_chat_text())
+        } else if self.companion.owner.is_none() {
+            column().child(status(
+                "Session details are unavailable until the Session is connected.",
+                false,
+            ))
+        } else {
+            match tab {
+                Tab::Activity | Tab::Running => self.companion_activity(data, tab),
+                Tab::Changes => self.companion_changes(data),
+                Tab::Context => self.companion_context(data),
+            }
+        };
+        let sender = self.sender.clone();
+        surface(
+            &self.companion.focus,
+            tab,
+            self.companion_running(),
+            background,
+            edge,
+            content,
+            Rc::new(move |action| {
+                let _ = sender.send(super::Action::Companion(action));
+            }),
+        )
+    }
+
+    fn companion_activity(&self, data: Option<&Snapshot>, tab: Tab) -> Div {
+        let running = tab == Tab::Running;
+        let mut body = column()
+            .gap_2()
+            .child(title(if running { "Running work" } else { "Activity" }))
+            .child(self.companion_button(
+                "refresh-companion-activity",
+                "Refresh activity",
+                None,
+                Action::Refresh,
+            ));
+        if !running && self.companion.docked {
+            body = body.when_some(self.interaction_preview(), |body, preview| {
+                body.child(preview)
+            });
+        }
+        match data.map(|data| &data.activity) {
+            Some(Read::Ready(activity)) => {
+                let children = activity
+                    .children
+                    .iter()
+                    .filter(|child| !running || child.status == "running")
+                    .collect::<Vec<_>>();
+                body = body.child(format!(
+                    "Subagents · {} active · {} reported",
+                    activity.active_total, activity.total
+                ));
+                if children.is_empty() {
+                    body = body.child(if running {
+                        "No running subagents in the loaded results."
+                    } else {
+                        "No subagents in the loaded results."
+                    });
+                }
+                let owner = data.map(|data| &data.owner);
+                for child in children {
+                    let Some(owner) = owner else {
+                        break;
+                    };
+                    let label = format!(
+                        "{} · {}",
+                        view::safe_text(&child.title),
+                        view::safe_text(&child.status)
+                    );
+                    body = body
+                        .child(self.button(
+                            format!("companion-child-{}", child.session_id),
+                            label,
+                            None,
+                            super::Action::Intent(Intent::SelectSession {
+                                revision: owner.revision,
+                                session_id: child.session_id.clone(),
+                            }),
+                        ))
+                        .when_some(child.agent.as_ref(), |body, agent| {
+                            body.child(view::safe_text(agent))
+                        })
+                        .when_some(child.model.as_ref(), |body, model| {
+                            body.child(view::safe_text(model))
+                        })
+                        .when_some(child.progress.as_ref(), |body, progress| {
+                            body.child(view::safe_text(progress))
+                        })
+                        .when_some(child.question.as_ref(), |body, question| {
+                            body.child(view::safe_text(question))
+                        });
+                }
+                body = body.child("Shells");
+                let shells = activity
+                    .shells
+                    .iter()
+                    .filter(|shell| !running || shell.status == "running")
+                    .collect::<Vec<_>>();
+                if shells.is_empty() {
+                    body = body.child(if running {
+                        "No running shells in the loaded results."
+                    } else {
+                        "No attributed shells in the loaded results."
+                    });
+                }
+                for shell in shells {
+                    body = body
+                        .child(self.companion_button(
+                            format!("companion-shell-{}", shell.id),
+                            format!(
+                                "{} · {}",
+                                view::safe_text(&shell.id),
+                                view::safe_text(&shell.status)
+                            ),
+                            Some(self.companion.shell.as_ref() == Some(&shell.id)),
+                            Action::Shell(Some(shell.id.clone())),
+                        ))
+                        .child(view::safe_text(&shell.directory));
+                }
+                if activity.unattributed_shell_count > 0 {
+                    body = body.child(format!(
+                        "{} shells without Session attribution are not included.",
+                        activity.unattributed_shell_count
+                    ));
+                }
+                if let Some(data) = data {
+                    body = self.more_activity(body, data);
+                }
+                if !running {
+                    body = self.loaded_children(body, activity);
+                }
+            }
+            Some(Read::Failed(error)) => body = body.child(status(error, true)),
+            _ => {
+                body = body.child(status(
+                    if running {
+                        "Reading running work…"
+                    } else {
+                        "Reading activity…"
+                    },
+                    false,
+                ))
+            }
+        }
+        if !running && let Some(id) = &self.companion.shell {
+            body = body
+                .child(title("Shell output"))
+                .child(self.companion_button(
+                    "close-shell-output",
+                    "Close shell output",
+                    None,
+                    Action::Shell(None),
+                ));
+            match data.map(|data| &data.shell) {
+                Some(Read::Ready(shell)) if &shell.id == id => {
+                    body = body
+                        .child(view::safe_text(&shell.command))
+                        .child(view::safe_text(&shell.directory))
+                        .child(view::safe_text(&shell.status))
+                        .child(format!("Started: {}", shell.started))
+                        .when_some(shell.completed, |body, value| {
+                            body.child(format!("Completed: {value}"))
+                        })
+                        .when_some(shell.pid, |body, value| body.child(format!("PID: {value}")))
+                        .when_some(shell.exit, |body, value| {
+                            body.child(format!("Exit code: {value}"))
+                        })
+                        .child(if shell.output.is_empty() {
+                            "No shell output recorded.".into()
+                        } else {
+                            view::safe_text(&shell.output)
+                        });
+                    if shell.truncated {
+                        body = body.child(status("The backend truncated shell output.", false));
+                    }
+                    if shell.cursor < shell.size {
+                        body = body.child(self.companion_button(
+                            "more-shell-output",
+                            "Load more shell output",
+                            None,
+                            Action::Read(Query::Shell {
+                                id: id.clone(),
+                                cursor: Some(shell.cursor),
+                            }),
+                        ));
+                    }
+                }
+                Some(Read::Failed(error)) => {
+                    body = body.child(status(error, true)).child(self.companion_button(
+                        "retry-shell-output",
+                        "Retry shell output",
+                        None,
+                        Action::Read(Query::Shell {
+                            id: id.clone(),
+                            cursor: None,
+                        }),
+                    ))
+                }
+                _ => body = body.child(status("Reading shell output…", false)),
+            }
+        }
+        body = body
+            .child(title("Bridge activity"))
+            .child(self.companion_button(
+                "refresh-bridges",
+                "Refresh bridges",
+                None,
+                Action::Read(Query::Bridges),
+            ));
+        match data.map(|data| &data.bridges) {
+            Some(Read::Ready(sections)) => {
+                for section in sections {
+                    body = self.companion_section(body, section, false);
+                }
+            }
+            Some(Read::Failed(error)) => body = body.child(status(error, true)),
+            _ => body = body.child(status("Reading bridge status…", false)),
+        }
+        body.child(view::connection_status(&self.state.connection))
+    }
+
+    fn loaded_children(&self, mut body: Div, activity: &crate::workspace::Activity) -> Div {
+        let Some(owner) = &self.companion.owner else {
+            return body;
+        };
+        let rows = view::visible(&self.state.sessions, Some(owner.revision));
+        if let Some(rail) = rows {
+            body = body.child(title("Child Sessions"));
+            let mut count = 0;
+            for row in rail
+                .items
+                .iter()
+                .filter(|row| row.parent_id.as_ref() == Some(&owner.session))
+            {
+                if activity
+                    .children
+                    .iter()
+                    .any(|child| child.session_id == row.id)
+                {
+                    continue;
+                }
+                count += 1;
+                let state = if !row.status_known {
+                    "Status not reported"
+                } else if row.running {
+                    "Running"
+                } else if row.waiting {
+                    "Waiting"
+                } else {
+                    "Idle"
+                };
+                body = body.child(self.button(
+                    format!("companion-session-{}", row.id),
+                    format!("{} · {state}", view::safe_text(&row.title)),
+                    None,
+                    super::Action::Intent(Intent::SelectSession {
+                        revision: owner.revision,
+                        session_id: row.id.clone(),
+                    }),
+                ));
+            }
+            if count == 0 {
+                body = body.child("No additional child Sessions in the loaded list.");
+            }
+            body.child("Only loaded Sessions and current execution status are shown.")
+        } else if let Read::Failed(error) = &self.state.sessions {
+            body.child(status(error, true))
+        } else {
+            body.child(status("Reading child Sessions…", false))
+        }
+    }
+
+    fn more_activity(&self, mut body: Div, data: &Snapshot) -> Div {
+        if let Read::Failed(error) = &data.more {
+            body = body.child(status(error, true));
+        }
+        if let Read::Ready(activity) = &data.activity
+            && let Some(cursor) = &activity.subagent_next
+        {
+            body = body.child("More subagents may be available.");
+            if data.more == Read::Loading {
+                body = body.child(status("Reading more subagents…", false));
+            } else {
+                body = body.child(self.companion_button(
+                    "more-companion-children",
+                    "Load more subagents",
+                    None,
+                    Action::Read(Query::More(cursor.clone())),
+                ));
+            }
+        }
+        body
+    }
+
+    fn companion_changes(&self, data: Option<&Snapshot>) -> Div {
+        let mut body = column().gap_2().child(title("Captured changes"))
+            .child(self.companion_button("full-companion-changes",if self.companion_full_changes() { "Compact changes view" } else { "Open full changes page" },None,Action::FullChanges))
+            .child(self.companion_button("refresh-companion-changes","Refresh changes",None,Action::Refresh))
+            .child("Captured changes belong to this Session. Turn filters cover loaded captured inputs.");
+        let mut turn = None;
+        match data.map(|data| &data.changes) {
+            Some(Read::Ready(changes)) => {
+                if changes.partial {
+                    body = body.child(status(
+                        "Turn filters cover the first 50 captured inputs.",
+                        false,
+                    ));
+                }
+                if !changes.turns.is_empty() {
+                    body = body.child(self.companion_button(
+                        "all-companion-changes",
+                        "Entire Session",
+                        Some(self.companion.turn.is_none()),
+                        Action::Turn(None),
+                    ));
+                    for entry in &changes.turns {
+                        let selected = self.companion.turn.as_ref() == Some(&entry.id);
+                        if selected {
+                            turn = Some(entry);
+                        }
+                        body = body.child(self.companion_button(
+                            format!("companion-turn-{}", entry.id),
+                            format!(
+                                "{} · {}",
+                                view::safe_text(&entry.kind),
+                                view::safe_text(&entry.id)
+                            ),
+                            Some(selected),
+                            Action::Turn(Some(entry.id.clone())),
+                        ));
+                    }
+                }
+            }
+            Some(Read::Failed(error)) => {
+                body = body.child(status(
+                    &format!("Turn filters could not be read. Showing Session changes. {error}"),
+                    true,
+                ))
+            }
+            _ => body = body.child(status("Reading captured turns…", false)),
+        }
+        let rows = match &self.state.chat.files {
+            Read::Ready(rows)
+                if self
+                    .companion
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| rows.revision == owner.revision) =>
+            {
+                Some(&rows.value)
+            }
+            Read::Failed(error) => {
+                body = body.child(status(error, true));
+                None
+            }
+            _ => {
+                body = body.child(status("Reading captured changes…", false));
+                None
+            }
+        };
+        if let Some(turn) = turn {
+            if turn.files.is_empty() {
+                body = body.child("No captured changes for this turn.");
+            }
+            for file in &turn.files {
+                body = self.change_row(
+                    body,
+                    &file.path,
+                    file.additions,
+                    file.deletions,
+                    &file.patch,
+                );
+            }
+        } else if let Some(rows) = rows {
+            if rows.is_empty() {
+                body = body.child("No captured file changes.");
+            }
+            for file in rows {
+                body = self.change_row(
+                    body,
+                    &file.path,
+                    file.additions,
+                    file.deletions,
+                    &file.patch,
+                );
+            }
+        }
+        body
+    }
+
+    fn change_row(
+        &self,
+        body: Div,
+        path: &str,
+        additions: u64,
+        deletions: u64,
+        patch: &str,
+    ) -> Div {
+        let selected = self.companion.path.as_deref() == Some(path);
+        body.child(self.companion_button(
+            format!("companion-file-{path}"),
+            format!("{} · +{additions} −{deletions}", view::safe_text(path)),
+            Some(selected),
+            Action::File((!selected).then(|| path.into())),
+        ))
+        .when(selected, |body| {
+            body.child(
+                div()
+                    .font_family("JetBrains Mono")
+                    .w_full()
+                    .min_w_0()
+                    .child(view::safe_text(patch)),
+            )
+        })
+    }
+
+    fn companion_context(&self, data: Option<&Snapshot>) -> Div {
+        let mut body = column()
+            .gap_2()
+            .child(title("Context"))
+            .child(self.companion_button(
+                "refresh-context",
+                "Refresh insights",
+                None,
+                Action::Refresh,
+            ));
+        body = match &self.state.chat.context {
+            Read::Ready(report) if Some(report.revision) == self.state.connection.revision() => {
+                match &report.value {
+                    Some(report) if report.stale.is_none() => {
+                        let total = report
+                            .breakdown
+                            .iter()
+                            .fold(0u64, |total, (_, count)| total.saturating_add(*count));
+                        let mut report_view = column()
+                            .gap_1()
+                            .child(format!(
+                                "{} of {} tokens · {} remaining",
+                                report.used,
+                                report.limit,
+                                report.limit.saturating_sub(report.used)
+                            ))
+                            .child(format!(
+                                "Latest response · {} · {} retained messages",
+                                view::safe_text(&report.model),
+                                report.retained_messages
+                            ));
+                        if total != 0 {
+                            report_view = report_view.child(title("Estimated input tokens"));
+                            for (label, count) in &report.breakdown {
+                                report_view = report_view.child(format!(
+                                    "{label}: {count} · {:.0}%",
+                                    *count as f64 * 100. / total as f64
+                                ));
+                            }
+                        }
+                        body.child(report_view)
+                    }
+                    Some(report) => body.child(status(report.stale.unwrap_or_default(), false)),
+                    None => body.child("No response has reported context usage."),
+                }
+            }
+            Read::Failed(error) => body.child(status(error, true)),
+            _ => body.child(status("Reading context usage…", false)),
+        };
+        match data.map(|data| &data.context) {
+            Some(Read::Ready(context)) => {
+                for section in &context.sections {
+                    body = self.companion_section(
+                        body,
+                        section,
+                        matches!(
+                            section.label,
+                            "Diagnostics" | "Loaded child task costs" | "Compaction history"
+                        ),
+                    );
+                }
+            }
+            Some(Read::Failed(error)) => body = body.child(status(error, true)),
+            _ => body = body.child(status("Reading Session diagnostics and costs…", false)),
+        }
+        if let Some(data) = data {
+            body = self.more_activity(body, data);
+        }
+        body.child(self.button(
+            "companion-usage",
+            "Open usage",
+            None,
+            super::Action::Intent(Intent::Show(Page::Usage)),
+        ))
+    }
+
+    fn companion_section(&self, body: Div, section: &Section, disclosure: bool) -> Div {
+        let open = self.companion.expanded.contains(&section.label);
+        let body = if disclosure {
+            body.child(self.companion_button(
+                section.label,
+                section.label,
+                Some(open),
+                Action::Disclosure(section.label),
+            ))
+        } else {
+            body.child(title(section.label))
+        };
+        if !disclosure || open {
+            body.child(match &section.data {
+                Ok(data) => snapshot_value(data).into_any_element(),
+                Err(error) => status(error, true).into_any_element(),
+            })
+        } else {
+            body
+        }
+    }
+}
+
+pub(super) fn layout(
+    content: impl IntoElement,
+    pane: gpui::Stateful<Div>,
+    docked: bool,
+    full: bool,
+) -> Div {
+    let root = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .min_w_0();
+    if full {
+        root.child(pane.flex_1().min_w_0())
+    } else if docked {
+        root.child(content).child(pane.w(px(320.)).flex_none())
+    } else {
+        root.child(content).child(
+            pane.absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(320.))
+                .max_w_full()
+                .shadow_lg(),
+        )
+    }
+}
+
+fn surface(
+    focus: &FocusHandle,
+    selected: Tab,
+    running: bool,
+    background: u32,
+    edge: u32,
+    content: Div,
+    action: Rc<dyn Fn(Action)>,
+) -> gpui::Stateful<Div> {
+    let mut tabs = div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .items_center()
+        .flex_none()
+        .p_2()
+        .border_b_1()
+        .border_color(rgb(edge));
+    for tab in Tab::tabs(running) {
+        let action = action.clone();
+        tabs = tabs.child(gpui_view::action_button(
+            format!("companion-tab-{}", tab.label()),
+            tab.label().into(),
+            tab.label().into(),
+            Some(tab == selected),
+            Rc::new(move || action(Action::Tab(tab))),
+        ));
+    }
+    tabs = tabs.child(gpui_view::action_button(
+        "companion-close".into(),
+        "Close".into(),
+        "Close companion".into(),
+        None,
+        Rc::new(move || action(Action::Close)),
+    ));
+    column()
+        .id("session-companion")
+        .role(Role::Group)
+        .aria_label("Session companion")
+        .track_focus(focus)
+        .occlude()
+        .min_h_0()
+        .bg(rgb(background))
+        .border_l_1()
+        .border_color(rgb(edge))
+        .child(tabs)
+        .child(scroll_panel(
+            "companion-tab-content",
+            content.min_w_0().p_3(),
+        ))
+}
+
+fn status(value: &str, error: bool) -> gpui::Stateful<Div> {
+    div()
+        .id("companion-status")
+        .role(if error { Role::Alert } else { Role::Status })
+        .child(view::safe_text(value))
+}
+
+fn snapshot_value(value: &DisplayValue) -> Div {
+    match value {
+        DisplayValue::Fields(fields) if !fields.is_empty() => {
+            let mut rows = column().min_w_0().gap_1();
+            for (key, value) in fields {
+                rows = rows.child(
+                    column()
+                        .min_w_0()
+                        .child(view::safe_text(key))
+                        .child(snapshot_value(value).pl_2()),
+                );
+            }
+            rows
+        }
+        DisplayValue::List(list) if !list.is_empty() => {
+            let mut rows = column().min_w_0().gap_2();
+            for value in list {
+                rows = rows.child(snapshot_value(value));
+            }
+            rows
+        }
+        DisplayValue::Empty => column().child("Not reported."),
+        DisplayValue::Fields(_) | DisplayValue::List(_) => column().child("No records."),
+        value => column().min_w_0().child(view::display(value)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn companion_tabs_and_close_are_keyboard_reachable_with_or_without_running_work(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestPane {
+            panel: Panel,
+            running: bool,
+            seen: Rc<RefCell<Vec<Option<Tab>>>>,
+        }
+        impl Render for TestPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.seen.clone();
+                div()
+                    .size_full()
+                    .child(div().id("opener").track_focus(&self.panel.toggle))
+                    .child(surface(
+                        &self.panel.focus,
+                        Tab::Context,
+                        self.running,
+                        0xf9fafb,
+                        0xc9d0d7,
+                        column(),
+                        Rc::new(move |action| {
+                            seen.borrow_mut().push(match action {
+                                Action::Tab(tab) => Some(tab),
+                                Action::Close => None,
+                                _ => panic!("unexpected Companion action"),
+                            });
+                        }),
+                    ))
+            }
+        }
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let trace = seen.clone();
+        let (pane, cx) = cx.add_window_view(move |window, cx| TestPane {
+            panel: Panel::new(&presentation::Presentation::default(), window, cx),
+            running: false,
+            seen: trace,
+        });
+        for (running, expected) in [
+            (
+                false,
+                vec![
+                    Some(Tab::Activity),
+                    Some(Tab::Changes),
+                    Some(Tab::Context),
+                    None,
+                ],
+            ),
+            (
+                true,
+                vec![
+                    Some(Tab::Activity),
+                    Some(Tab::Running),
+                    Some(Tab::Changes),
+                    Some(Tab::Context),
+                    None,
+                ],
+            ),
+        ] {
+            cx.update(|window, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.running = running;
+                    window.focus(&pane.panel.toggle, cx);
+                    pane.panel.focus_open(window, cx);
+                    assert!(pane.panel.focus.is_focused(window));
+                    cx.notify();
+                })
+            });
+            for _ in &expected {
+                cx.update(|window, cx| window.focus_next(cx));
+                cx.simulate_keystrokes("enter");
+            }
+            assert_eq!(std::mem::take(&mut *seen.borrow_mut()), expected);
+            cx.update(|window, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.panel.focus_closed(window, cx);
+                    assert!(pane.panel.toggle.is_focused(window));
+                })
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn companion_overlays_at_the_width_floor_and_docks_without_covering_the_conversation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        for (width, full, conversation, pane_origin, pane_width) in [
+            (1000., false, Some(1000.), 680., 320.),
+            (1181., false, Some(861.), 861., 320.),
+            (1181., true, None, 0., 1181.),
+        ] {
+            let main_bounds = Rc::new(RefCell::new(None));
+            let pane_bounds = Rc::new(RefCell::new(None));
+            let main = main_bounds.clone();
+            let side = pane_bounds.clone();
+            cx.draw(
+                gpui::point(px(0.), px(0.)),
+                size(px(width), px(600.)),
+                move |_, _| {
+                    layout(
+                        div().flex_1().min_w_0().child(
+                            gpui::canvas(
+                                move |bounds, _, _| {
+                                    *main.borrow_mut() = Some(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .size_full(),
+                        ),
+                        div().id("companion-layout").child(
+                            gpui::canvas(
+                                move |bounds, _, _| {
+                                    *side.borrow_mut() = Some(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .size_full(),
+                        ),
+                        Companion::docked(f64::from(width)),
+                        full,
+                    )
+                    .size_full()
+                },
+            );
+            assert_eq!(
+                main_bounds.borrow().map(|bounds| bounds.size.width),
+                conversation.map(px)
+            );
+            let pane = pane_bounds.borrow().unwrap();
+            assert_eq!(
+                (pane.origin.x, pane.size.width),
+                (px(pane_origin), px(pane_width))
+            );
+        }
+    }
+}

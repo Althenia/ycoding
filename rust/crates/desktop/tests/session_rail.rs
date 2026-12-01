@@ -7,7 +7,7 @@ mod ui;
 #[path = "../src/view.rs"]
 #[allow(dead_code)]
 mod view;
-use ycoding_desktop::{inspector, interaction, preferences, session_tools};
+use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
 
 use ui::SessionRow;
 use view::{

@@ -41,6 +41,7 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
         revision: 4,
         value: vec![ui::Message {
             id: "msg_example".into(),
+            created: 1,
             author: "Assistant".into(),
             text: "First line\nSecond line é".into(),
             from_user: false,
@@ -88,6 +89,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
         revision: 4,
         value: vec![ui::Message {
             id: "msg_example".into(),
+            created: 1,
             author: "You".into(),
             text: "text".into(),
             from_user: true,

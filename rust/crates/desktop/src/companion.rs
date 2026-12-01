@@ -1,4 +1,122 @@
 use crate::presentation::{COMPANION_DOCK_MIN_WIDTH, Presentation, PresentationChange};
+use crate::ui::{Page, Read, State};
+use crate::workspace::{Activity, FileChange};
+
+mod reads;
+pub(crate) use reads::{Output, context_report, read};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Owner {
+    pub revision: u64,
+    pub generation: u64,
+    pub session: String,
+}
+
+impl Owner {
+    pub(crate) fn current(state: &State) -> Option<Self> {
+        if state.page != Page::Chat {
+            return None;
+        }
+        Some(Self {
+            revision: state.connection.revision()?,
+            generation: state.connection.generation,
+            session: state.chat.session.as_ref()?.id.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub owner: Owner,
+    pub query: Query,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Query {
+    Activity,
+    More(String),
+    Shell { id: String, cursor: Option<u64> },
+    Changes,
+    Context,
+    Bridges,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub owner: Owner,
+    pub activity: Read<Activity>,
+    pub more: Read<()>,
+    pub shell: Read<ShellOutput>,
+    pub changes: Read<Changes>,
+    pub context: Read<Context>,
+    pub bridges: Read<Vec<Section>>,
+}
+
+impl Snapshot {
+    pub(crate) fn new(owner: Owner) -> Self {
+        Self {
+            owner,
+            activity: Read::Unavailable,
+            more: Read::Unavailable,
+            shell: Read::Unavailable,
+            changes: Read::Unavailable,
+            context: Read::Unavailable,
+            bridges: Read::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    pub label: &'static str,
+    pub data: Result<crate::ui::DisplayValue, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Context {
+    pub sections: Vec<Section>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextReport {
+    pub used: u64,
+    pub limit: u64,
+    pub breakdown: Vec<(&'static str, u64)>,
+    pub retained_messages: usize,
+    pub model: String,
+    pub provider: String,
+    pub stale: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Changes {
+    pub turns: Vec<Turn>,
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turn {
+    pub id: String,
+    pub kind: String,
+    pub files: Vec<FileChange>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellOutput {
+    pub id: String,
+    pub owner: String,
+    pub command: String,
+    pub directory: String,
+    pub status: String,
+    pub pid: Option<u64>,
+    pub exit: Option<u64>,
+    pub started: u64,
+    pub completed: Option<u64>,
+    pub output: String,
+    pub cursor: u64,
+    pub size: u64,
+    pub truncated: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Tab {

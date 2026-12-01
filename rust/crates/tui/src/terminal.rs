@@ -101,7 +101,6 @@ pub(crate) enum Hit {
         message: String,
         path: Option<String>,
     },
-    RetryChanges,
     Toggle {
         message: String,
         part: String,

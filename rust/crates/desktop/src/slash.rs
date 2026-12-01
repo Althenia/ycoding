@@ -100,12 +100,8 @@ pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 64] = [
     command("toggle-thinking", &["thinking"], "Show or hide reasoning"),
 ];
 
-const UNADVERTISED_COMMANDS: [&str; 1] = ["companion"];
-
 pub fn advertised_slash_commands() -> impl Iterator<Item = &'static SlashCommand> + Clone {
-    BUILT_IN_SLASH_COMMANDS
-        .iter()
-        .filter(|command| !UNADVERTISED_COMMANDS.contains(&command.name))
+    BUILT_IN_SLASH_COMMANDS.iter()
 }
 
 const ARGUMENT_COMMANDS: [&str; 10] = [

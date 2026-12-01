@@ -23,6 +23,7 @@ use crate::{
     },
 };
 
+mod companion;
 mod interaction;
 mod panels;
 mod requests;
@@ -94,13 +95,13 @@ impl Render for Root {
 enum Pane {
     Transcript,
     Requests,
-    Files,
     Models,
     Workspaces,
 }
 
 #[derive(Clone)]
 enum Action {
+    Companion(companion::Action),
     Intent(Intent),
     Interaction(interaction::Action),
     Pane(Pane),
@@ -213,6 +214,7 @@ struct Desktop {
     layout: Layout,
     layout_path: PathBuf,
     appearance: presentation::Presentation,
+    companion: companion::Panel,
     attention: attention::Attention,
     attention_output: AttentionOutput,
     attention_scope: (u64, Option<u64>),
@@ -357,6 +359,8 @@ impl Desktop {
                 Err(error) => (preferences::Attention::default(), Some(error.to_owned())),
             };
         let settings_path = layout_path.with_file_name("settings.json");
+        let appearance = settings::load_presentation(&settings_path);
+        let companion = companion::Panel::new(&appearance, window, cx);
         let mut root = Self {
             _window_services: window_services,
             _events: events,
@@ -402,7 +406,8 @@ impl Desktop {
             shortcuts: ShortcutEditor::load(settings_path.clone()),
             layout,
             layout_path,
-            appearance: settings::load_presentation(&settings_path),
+            appearance,
+            companion,
             attention_output: AttentionOutput::new(attention),
             attention: Default::default(),
             attention_scope: (0, None),
@@ -531,6 +536,7 @@ impl Desktop {
             }
         }
         self.state = snapshot;
+        self.sync_companion(window, cx);
         self.sync_interaction(window, cx);
         self.read_composer();
         let prior_draft = self.draft.text().to_owned();
@@ -894,6 +900,12 @@ impl Desktop {
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
+                    } if field == "interaction-url" => sender
+                        .send(Action::Interaction(interaction::Action::Cancel))
+                        .is_ok(),
+                    InputEvent::Command {
+                        command: InputCommand::Escape,
+                        ..
                     } if field.starts_with("request-field-") => {
                         sender.send(Action::CloseRequest).is_ok()
                     }
@@ -966,8 +978,13 @@ impl Desktop {
             return;
         }
         if self.chrome_proposal.is_some()
-            && !matches!(action, Action::Interaction(_) | Action::Traverse(_) | Action::Changed(_))
-        { return; }
+            && !matches!(
+                action,
+                Action::Interaction(_) | Action::Traverse(_) | Action::Changed(_)
+            )
+        {
+            return;
+        }
         if !matches!(
             action,
             Action::Input(_)
@@ -980,9 +997,20 @@ impl Desktop {
             self.notice = None;
         }
         match action {
+            Action::Companion(action) => self.handle_companion(action, window, cx),
             Action::Interaction(action) => self.handle_interaction(action, window, cx),
             Action::Intent(intent) => {
                 let new_chat = intent == Intent::NewChat;
+                if matches!(
+                    intent,
+                    Intent::NewChat | Intent::SelectSession { .. } | Intent::Show(Page::Team)
+                ) || matches!(intent, Intent::Show(page) if page != Page::Chat)
+                {
+                    self.hide_companion_preview();
+                }
+                if intent == Intent::Show(Page::Team) && self.companion.state.open {
+                    self.handle_companion(companion::Action::Close, window, cx);
+                }
                 self.dispatch(intent);
                 if new_chat {
                     window.focus(&self.composer.focus_handle(cx), cx);
@@ -1119,6 +1147,7 @@ impl Desktop {
                 match field.as_str() {
                     "endpoint" => self.edit_endpoint(),
                     "palette" => self.palette.set_query(self.field_text(&field)),
+                    "interaction-url" => self.clear_chrome_error(),
                     _ => (),
                 }
             }
@@ -1782,6 +1811,9 @@ impl Desktop {
                 }
             }
             palette::Effect::ToggleRail => self.handle(Action::ToggleRail, window, cx),
+            palette::Effect::ToggleCompanion => {
+                self.handle_companion(companion::Action::Toggle, window, cx)
+            }
             palette::Effect::ManageSession(change) => {
                 self.manage_session(change, false, window, cx)
             }
@@ -1922,8 +1954,71 @@ fn scroll_panel(id: &'static str, body: impl IntoElement) -> impl IntoElement {
         .child(body)
 }
 
+fn session_rail_frame(
+    rail: Div,
+    width: u16,
+    edge: u32,
+    foreground: u32,
+    tx: UnboundedSender<Action>,
+) -> impl IntoElement {
+    rail.id("session-list-frame")
+        .debug_selector(|| "session-list-frame".into())
+        .relative()
+        .w(px(f32::from(width)))
+        .flex_none()
+        .min_h_0()
+        .p_2()
+        .border_l_1()
+        .border_color(rgb(edge))
+        .child(
+            div()
+                .id("resize-session-list")
+                .debug_selector(|| "resize-session-list".into())
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w_2()
+                .border_r_1()
+                .border_color(rgb(edge))
+                .role(Role::Splitter)
+                .aria_orientation(gpui::Orientation::Vertical)
+                .aria_label("Session list width")
+                .aria_value(format!("{width} points"))
+                .aria_numeric_value(f64::from(width))
+                .aria_min_numeric_value(f64::from(preferences::LIST_MIN_WIDTH))
+                .aria_max_numeric_value(f64::from(preferences::LIST_MAX_WIDTH))
+                .aria_numeric_value_step(f64::from(preferences::LIST_WIDTH_STEP))
+                .focusable()
+                .tab_stop(true)
+                .hover(move |style| style.bg(rgb(edge)))
+                .focus_visible(move |style| style.border_r_2().border_color(rgb(foreground)))
+                .cursor_ew_resize()
+                .on_mouse_down(gpui::MouseButton::Left, {
+                    let tx = tx.clone();
+                    move |event, _, _| {
+                        let _ = tx.send(Action::StartRailDrag(event.position.x));
+                    }
+                })
+                .on_key_down(move |event, _, cx| {
+                    let key = match event.keystroke.key.as_str() {
+                        "left" => "ArrowLeft",
+                        "right" => "ArrowRight",
+                        "home" => "Home",
+                        "end" => "End",
+                        _ => return,
+                    };
+                    if let Some(width) = preferences::list_width_for_key(width, key) {
+                        let _ = tx.send(Action::ResizeRail(width));
+                        cx.stop_propagation();
+                    }
+                }),
+        )
+}
+
 impl Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Root>) -> impl IntoElement {
+        self.sync_companion(window, cx);
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -1954,14 +2049,7 @@ impl Desktop {
         let rail = if self.layout.list_collapsed {
             div().into_any_element()
         } else {
-            let mut rail = column()
-                .w(px(f32::from(width)))
-                .flex_none()
-                .min_h_0()
-                .p_2()
-                .border_l_1()
-                .border_r_1()
-                .border_color(rgb(edge));
+            let mut rail = column();
             if state.connection.revision().is_some() {
                 rail = rail
                     .child(self.field(
@@ -1974,61 +2062,34 @@ impl Desktop {
                     ))
                     .child(self.button("search-sessions", "Search Sessions", None, Action::Search));
             }
-            let tx = self.sender.clone();
-            rail.child(gpui_view::session_rail(
-                &state,
-                self.searched,
-                self.rail_filter,
-                submit.clone(),
-                filter.clone(),
-            ))
-            .when_some(state.pin_note.as_ref(), |panel, note| {
-                panel.child(view::safe_text(&note.text))
-            })
-            .child(
-                div()
-                    .id("resize-session-list")
-                    .role(Role::Slider)
-                    .aria_label("Session list width")
-                    .aria_value(format!("{width} points"))
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|style| style.underline())
-                    .cursor_ew_resize()
-                    .child(format!("Session list width: {width}"))
-                    .on_mouse_down(gpui::MouseButton::Left, {
-                        let tx = tx.clone();
-                        move |event, _, _| {
-                            let _ = tx.send(Action::StartRailDrag(event.position.x));
-                        }
-                    })
-                    .on_key_down(move |event, _, cx| {
-                        let key = match event.keystroke.key.as_str() {
-                            "left" => "ArrowLeft",
-                            "right" => "ArrowRight",
-                            "home" => "Home",
-                            "end" => "End",
-                            _ => return,
-                        };
-                        if let Some(width) = preferences::list_width_for_key(width, key) {
-                            let _ = tx.send(Action::ResizeRail(width));
-                            cx.stop_propagation();
-                        }
-                    }),
-            )
-            .into_any_element()
+            rail = rail
+                .child(gpui_view::session_rail(
+                    &state,
+                    self.searched,
+                    self.rail_filter,
+                    submit.clone(),
+                    filter.clone(),
+                ))
+                .when_some(state.pin_note.as_ref(), |panel, note| {
+                    panel.child(view::safe_text(&note.text))
+                });
+            session_rail_frame(rail, width, edge, foreground, self.sender.clone())
+                .into_any_element()
         };
         let header = div()
             .flex()
             .items_center()
             .gap_2()
             .flex_wrap()
-            .child(self.button(
-                "toggle-rail",
-                view::rail_toggle_label(self.layout.list_collapsed),
-                Some(!self.layout.list_collapsed),
-                Action::ToggleRail,
-            ))
+            .child(
+                self.button(
+                    "toggle-rail",
+                    view::rail_toggle_label(self.layout.list_collapsed),
+                    None,
+                    Action::ToggleRail,
+                )
+                .aria_expanded(!self.layout.list_collapsed),
+            )
             .child(title(&view::safe_text(if state.page == Page::Chat {
                 state
                     .chat
@@ -2039,6 +2100,14 @@ impl Desktop {
                 state.page.label()
             })))
             .child(view::connection_status(&state.connection))
+            .when(
+                state.page == Page::Chat && !self.companion_full_changes(),
+                |header| {
+                    header
+                        .child(self.context_control())
+                        .child(self.companion_toggle())
+                },
+            )
             .child(self.button(
                 "commands",
                 "Commands",
@@ -2075,6 +2144,7 @@ impl Desktop {
             .mx_auto()
             .px_4()
             .py_2()
+            .min_w_0()
             .min_h_0()
             .flex_1()
             .child(header)
@@ -2087,6 +2157,23 @@ impl Desktop {
                 )
             })
             .child(body);
+        let show_companion = state.page == Page::Chat
+            && self.companion.state.open
+            && self.chrome_proposal.is_none()
+            && !self.palette.is_open()
+            && self.system.is_none();
+        let content = if show_companion {
+            let full = self.companion_full_changes();
+            companion::layout(
+                content,
+                self.companion_panel(background, edge),
+                self.companion.docked,
+                full,
+            )
+            .into_any_element()
+        } else {
+            content.into_any_element()
+        };
         let tx = self.sender.clone();
         let release = tx.clone();
         let escape_target = tx.clone();
@@ -2100,6 +2187,10 @@ impl Desktop {
             Some(Action::CloseFind)
         } else if self.system.is_some() {
             Some(Action::CloseSystem)
+        } else if show_companion
+            && (self.companion.focus.contains_focused(window, cx) || !self.companion.docked)
+        {
+            Some(Action::Companion(companion::Action::Close))
         } else {
             None
         };
@@ -2130,7 +2221,7 @@ impl Desktop {
                 &self.focus,
                 submit,
                 rail,
-                content.into_any_element(),
+                content,
             ))
             .into_any_element()
     }
@@ -2150,11 +2241,10 @@ impl Desktop {
             for (label, pane) in [
                 ("Conversation", Pane::Transcript),
                 ("Requests", Pane::Requests),
-                ("Files", Pane::Files),
                 ("Models", Pane::Models),
                 ("Workspace folder", Pane::Workspaces),
             ] {
-                if (state.chat.session.is_none() && matches!(pane, Pane::Requests | Pane::Files))
+                if (state.chat.session.is_none() && pane == Pane::Requests)
                     || (state.chat.session.is_some() && pane == Pane::Workspaces)
                 {
                     continue;
@@ -2169,6 +2259,12 @@ impl Desktop {
             if let Some(session) = &state.chat.session {
                 tools = tools
                     .child(self.button(
+                        "captured-changes",
+                        "Captured changes",
+                        None,
+                        Action::Companion(companion::Action::Show(crate::companion::Tab::Changes)),
+                    ))
+                    .child(self.button(
                         "pin-session",
                         view::pin_label(session),
                         Some(session.pinned),
@@ -2182,7 +2278,14 @@ impl Desktop {
                     ));
             }
         }
-        body = body.child(tools).when_some(self.interaction_panel(), |body, panel| body.child(panel));
+        body = body
+            .child(tools)
+            .when_some(self.interaction_panel(), |body, panel| body.child(panel))
+            .when(!self.companion.docked, |body| {
+                body.when_some(self.interaction_preview(), |body, preview| {
+                    body.child(preview)
+                })
+            });
         let mut visible = self.retained_transcript.as_ref().map(|retained| {
             let mut display = (*state).clone();
             display.chat.transcript = retained.chat.transcript.clone();
@@ -2216,6 +2319,9 @@ impl Desktop {
                 && let Some(revision) = revision
             {
                 let mut filtered = (*state).clone();
+                if !query.trim().is_empty() {
+                    filtered.chat.transcript_history = None;
+                }
                 filtered.chat.transcript = Read::Ready(ui::AtRevision {
                     revision,
                     value: messages,
@@ -2369,16 +2475,6 @@ impl Desktop {
                     .into_any_element();
             }
             Pane::Requests => gpui_view::requests(&state, open).into_any_element(),
-            Pane::Files => scroll_panel(
-                "session-files",
-                read_rows(
-                    &state.chat.files,
-                    revision,
-                    "Files",
-                    "No captured file changes.",
-                ),
-            )
-            .into_any_element(),
             Pane::Models => {
                 scroll_panel("model-panel", self.models_panel(window, cx)).into_any_element()
             }
@@ -2404,28 +2500,53 @@ fn disabled(label: &str) -> impl IntoElement {
         .child(label.to_owned())
 }
 
-fn read_rows(
-    read: &Read<ui::AtRevision<Vec<ui::DisplayRow>>>,
-    revision: Option<u64>,
-    name: &str,
-    empty: &str,
-) -> Div {
-    let Some(rows) = view::visible(read, revision) else {
-        return column().child(view::unavailable(read, name));
-    };
-    if rows.is_empty() {
-        return column().child(empty.to_owned());
-    }
-    column().children(rows.iter().map(|row| {
-        column()
-            .child(title(&view::safe_text(&row.title)))
-            .child(view::display(&row.details))
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn session_list_resizes_from_its_shared_edge_and_keyboard(cx: &mut gpui::TestAppContext) {
+        struct Shell(UnboundedSender<Action>);
+
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().size_full().child(session_rail_frame(
+                    column().child("Sessions"),
+                    280,
+                    0xc9d0d7,
+                    0x20252c,
+                    self.0.clone(),
+                ))
+            }
+        }
+
+        let (tx, mut actions) = mpsc::unbounded_channel();
+        let (_, cx) = cx.add_window_view(move |_, _| Shell(tx));
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        let rail = cx.debug_bounds("session-list-frame").unwrap();
+        let handle = cx.debug_bounds("resize-session-list").unwrap();
+        assert_eq!(rail.size.width, px(280.));
+        assert_eq!((handle.top(), handle.bottom()), (rail.top(), rail.bottom()));
+        assert_eq!(handle.right(), rail.right());
+        assert!(handle.size.width <= px(12.));
+
+        let divider = gpui::point(handle.center().x, rail.center().y);
+        cx.simulate_click(divider, Default::default());
+        assert!(matches!(actions.try_recv(), Ok(Action::StartRailDrag(x)) if x == divider.x));
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("right left home end");
+        for target in [
+            288,
+            272,
+            preferences::LIST_MIN_WIDTH,
+            preferences::LIST_MAX_WIDTH,
+        ] {
+            assert!(matches!(actions.try_recv(), Ok(Action::ResizeRail(width)) if width == target));
+        }
+        assert!(actions.try_recv().is_err());
+    }
+
     #[gpui::test]
     fn session_tool_commands_open_from_keyboard(cx: &mut gpui::TestAppContext) {
         struct Conversation {

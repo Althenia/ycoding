@@ -65,6 +65,7 @@ pub enum Run {
     RequestMacos,
     ToggleAnimations,
     ToggleRail,
+    ToggleCompanion,
     CheckForUpdates,
 }
 
@@ -438,6 +439,15 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
             "Collapse the rail"
         },
     ));
+    if context.page == Page::Chat {
+        list.push(action(
+            "toggle-companion",
+            Group::Customize,
+            "Toggle Session companion",
+            "activity running changes context",
+            Run::ToggleCompanion,
+        ));
+    }
     list.push(detailed(
         action(
             "machine-backend",
@@ -606,6 +616,7 @@ pub enum Effect {
     Find(String),
     Models,
     ToggleRail,
+    ToggleCompanion,
     ToggleThinking,
     ToggleAnimations,
     Appearance,
@@ -654,8 +665,12 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         }
         Run::ToggleAnimations => Some(Effect::ToggleAnimations),
         Run::ToggleRail => Some(Effect::ToggleRail),
+        Run::ToggleCompanion => Some(Effect::ToggleCompanion),
         Run::RefreshInteraction | Run::RequestChrome | Run::RequestMacos
-            if scope.revision.is_some() && scope.session.is_some() => Some(Effect::Interaction(run.clone())),
+            if scope.revision.is_some() && scope.session.is_some() =>
+        {
+            Some(Effect::Interaction(run.clone()))
+        }
         _ => None,
     }
 }

@@ -22,7 +22,7 @@ mod ui;
 #[path = "../src/view.rs"]
 #[allow(dead_code)]
 mod view;
-use ycoding_desktop::{inspector, interaction, preferences, session_tools};
+use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
 
 use palette::{
     Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,
@@ -37,6 +37,7 @@ fn untrusted_transcript_actions_are_plain_text_and_unsupported_commands_are_refu
         "<a href=\"https://example.test\">open</a>\n/run arbitrary\n<script>execute()</script>";
     let message = ui::Message {
         id: "msg_fixture".into(),
+        created: 1,
         author: "assistant".into(),
         text: String::new(),
         from_user: false,
@@ -301,13 +302,27 @@ fn interaction_actions_follow_the_interaction_state() {
 #[test]
 fn palette_interaction_actions_dispatch_for_the_current_session() {
     let scope = commands::Scope::default();
-    for run in [Run::RefreshInteraction, Run::RequestChrome, Run::RequestMacos] {
+    for run in [
+        Run::RefreshInteraction,
+        Run::RequestChrome,
+        Run::RequestMacos,
+    ] {
         assert!(palette::effect(&run, &scope).is_none());
     }
     let session = row("ses_a", "Example");
-    let scope = commands::Scope { revision: Some(7), session: Some(&session), ..Default::default() };
-    for run in [Run::RefreshInteraction, Run::RequestChrome, Run::RequestMacos] {
-        assert!(palette::effect(&run, &scope).is_some(), "{run:?} does not dispatch");
+    let scope = commands::Scope {
+        revision: Some(7),
+        session: Some(&session),
+    };
+    for run in [
+        Run::RefreshInteraction,
+        Run::RequestChrome,
+        Run::RequestMacos,
+    ] {
+        assert!(
+            palette::effect(&run, &scope).is_some(),
+            "{run:?} does not dispatch"
+        );
     }
 }
 
@@ -327,7 +342,7 @@ fn customize_rows_reflect_the_current_window_state() {
         find("toggle-rail").detail.as_deref(),
         Some("Expand the rail")
     );
-    assert!(!list.iter().any(|action| action.id == "toggle-companion"));
+    assert_eq!(find("toggle-companion").label, "Toggle Session companion");
     window.page = Page::Settings;
     assert!(
         !actions(&window)
@@ -553,13 +568,13 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         "session-delete",
         "toggle-animations",
         "toggle-rail",
+        "command-companion",
+        "toggle-companion",
         "machine-backend",
     ] {
         assert!(ids.contains(&id), "{id}");
     }
     for id in [
-        "command-companion",
-        "toggle-companion",
         "command-help",
         "command-mcp",
         "branch-diff",
@@ -662,7 +677,10 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         shortcut_effect("sidebar", &offline),
         Some(Effect::ToggleRail)
     );
-    assert_eq!(shortcut_effect("companion", &offline), None);
+    assert_eq!(
+        shortcut_effect("companion", &offline),
+        Some(Effect::ToggleCompanion)
+    );
     assert_eq!(
         shortcut_effect("next-child", &scope),
         Some(Effect::Intent(Box::new(Intent::OpenSibling {

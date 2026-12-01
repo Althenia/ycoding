@@ -114,10 +114,16 @@ pub struct CacheTokens {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: String,
+    pub created: u64,
     pub author: String,
     pub text: String,
     pub from_user: bool,
     pub parts: Vec<MessagePart>,
+}
+
+pub(crate) struct Transcript {
+    pub messages: Vec<Message>,
+    pub context: Result<Option<crate::companion::ContextReport>, WorkspaceError>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -707,10 +713,10 @@ impl Workspace {
         Ok(lease.at(self.session_at(&lease, id).await?.item))
     }
 
-    pub async fn transcript(
+    pub(crate) async fn transcript(
         &self,
         id: &str,
-    ) -> Result<AtRevision<SessionData<Vec<Message>>>, WorkspaceError> {
+    ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
         let value = self
@@ -722,7 +728,9 @@ impl Workspace {
             )
             .await?;
         let mut messages = Vec::new();
-        for message in array(field(field(&value, "data")?, "data")?)? {
+        let items = array(field(field(&value, "data")?, "data")?)?;
+        let context = crate::companion::context_report(items);
+        for message in items {
             let id = text(message, "id")?.to_owned();
             let role = text(message, "type")?;
             let (author, text, from_user, parts) = match role {
@@ -814,6 +822,7 @@ impl Workspace {
             };
             messages.push(Message {
                 id,
+                created: integer(field(message, "time")?, "created")?,
                 author,
                 text,
                 from_user,
@@ -822,8 +831,26 @@ impl Workspace {
         }
         Ok(lease.at(SessionData {
             session_id: id.into(),
-            data: messages,
+            data: Transcript { messages, context },
         }))
+    }
+
+    pub(crate) async fn transcript_history(
+        &self,
+        revision: u64,
+        id: &str,
+    ) -> Result<Vec<crate::ui::TranscriptNotice>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let events = lease
+            .client
+            .transcript_events(id, lease.cancel.clone())
+            .await
+            .map_err(|_| {
+                WorkspaceError::Read("Transcript notices could not be read. Refresh to retry.")
+            })?;
+        self.lease(Some(revision), false)?;
+        Ok(transcript_notices(&events))
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), WorkspaceError> {
@@ -1375,15 +1402,31 @@ impl Workspace {
         &self,
         id: &str,
     ) -> Result<AtRevision<SessionData<Activity>>, WorkspaceError> {
-        validate_session(id)?;
         let lease = self.lease(None, false)?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: self.activity_at(&lease, id, None).await?,
+        }))
+    }
+
+    pub(crate) async fn activity_at(
+        &self,
+        lease: &Lease,
+        id: &str,
+        cursor: Option<&str>,
+    ) -> Result<Activity, WorkspaceError> {
+        validate_session(id)?;
+        let mut query = json!({"limit":10});
+        if let Some(cursor) = cursor {
+            query["cursor"] = json!(cursor);
+        }
         let (record, response) = tokio::try_join!(
-            self.session_at(&lease, id),
+            self.session_at(lease, id),
             self.read(
-                &lease,
+                lease,
                 "session.subagent.list",
                 session_scope(id),
-                json!({"params":{"parentID":id},"query":{"limit":10}})
+                json!({"params":{"parentID":id},"query":query})
             )
         )?;
         let page = field(&response, "data")?;
@@ -1443,7 +1486,7 @@ impl Workspace {
             let (scope, query) =
                 location_request(&record.item.directory, record.workspace_id.as_deref());
             let response = self
-                .read(&lease, "shell.list", scope, json!({"query":query}))
+                .read(lease, "shell.list", scope, json!({"query":query}))
                 .await?;
             check_location(
                 &response,
@@ -1472,10 +1515,7 @@ impl Workspace {
                 });
             }
         }
-        Ok(lease.at(SessionData {
-            session_id: id.into(),
-            data: activity,
-        }))
+        Ok(activity)
     }
 
     pub async fn usage(&self) -> Result<AtRevision<Usage>, WorkspaceError> {
@@ -2036,6 +2076,25 @@ pub(crate) fn optional_text(value: &Value, key: &str) -> Result<Option<String>, 
 pub(crate) fn boolean(value: &Value, key: &str) -> Result<bool, WorkspaceError> {
     field(value, key)?.as_bool().ok_or(INVALID_DATA)
 }
+pub(crate) fn transcript_notices(events: &[Value]) -> Vec<crate::ui::TranscriptNotice> {
+    use crate::ui::TranscriptNotice;
+
+    let mut recall = ycoding_client::recall::Recall::default();
+    for event in events {
+        recall.event(event);
+    }
+    recall
+        .entries
+        .into_iter()
+        .map(TranscriptNotice::Recall)
+        .chain(
+            ycoding_client::lifecycle::visible_steps(events)
+                .into_iter()
+                .map(TranscriptNotice::Lifecycle),
+        )
+        .collect()
+}
+
 pub(crate) fn integer(value: &Value, key: &str) -> Result<u64, WorkspaceError> {
     optional_integer(value, key)?.ok_or(INVALID_DATA)
 }

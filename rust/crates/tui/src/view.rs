@@ -368,7 +368,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             let receipt = crate::message::receipt(app, pending);
             result.push(
                 id,
-                crate::message::user(text, &receipt, root, width + 2).into(),
+                crate::message::user(text, &[], &receipt, root, width + 2).into(),
                 Vec::new(),
             );
         }
@@ -379,7 +379,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             let label = crate::message::receipt(app, &message);
             result.push(
                 &receipt.id,
-                crate::message::user(receipt.text(), &label, root, width + 2).into(),
+                crate::message::user(receipt.text(), &[], &label, root, width + 2).into(),
                 Vec::new(),
             );
         }
@@ -418,14 +418,27 @@ fn message_lines(
                 part: "recall-withheld".into(),
                 target: "recall".into(),
             };
-            crate::recall::lines(
+            let mut lines = crate::recall::lines(
                 message,
                 app.expanded_changes.contains(&hit),
                 app.expanded_changes.contains(&withheld),
-            )
+                width.saturating_sub(2),
+            );
+            for line in &mut lines {
+                if !line.spans.is_empty() {
+                    line.text.insert_str(0, "   ");
+                    line.spans
+                        .insert(0, (crossterm::style::ContentStyle::default(), "   ".into()));
+                }
+            }
+            lines
         }
         Some("user") => crate::message::user(
             message["text"].as_str().unwrap_or_default(),
+            message["files"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
             &crate::message::receipt(app, message),
             root,
             width,
@@ -554,19 +567,6 @@ fn spaced(left: &str, right: &str, width: usize) -> String {
     let left = terminal::trim_cells(left, width.saturating_sub(terminal::cell_width(&right) + 1));
     let gap = width.saturating_sub(terminal::cell_width(&left) + terminal::cell_width(&right));
     format!("{left}{}{right}", " ".repeat(gap))
-}
-
-fn capture_warning(app: &App, width: usize) -> Option<String> {
-    const WARNING: &str = "Captured changes unavailable";
-    const RETRY: &str = " · Retry";
-    let detail = app.changes_status.strip_prefix(WARNING)?;
-    let fixed = terminal::cell_width(WARNING) + terminal::cell_width(RETRY);
-    Some(if width < fixed {
-        terminal::trim_cells("Capture failed · Retry", width)
-    } else {
-        let detail = terminal::trim_cells(&terminal::safe(detail), width - fixed);
-        format!("{WARNING}{detail}{RETRY}")
-    })
 }
 
 fn shell_frame(
@@ -1076,22 +1076,14 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         } else {
             format!("{title} · {}", app.notice)
         };
-        lines.push(
-            if matches!(modal, Modal::None)
-                && let Some(warning) = capture_warning(app, width)
-            {
-                Line::new(warning, Ink::Warning).action(Hit::RetryChanges)
+        lines.push(Line::new(
+            status,
+            if app.danger {
+                Ink::Warning
             } else {
-                Line::new(
-                    status,
-                    if app.danger {
-                        Ink::Warning
-                    } else {
-                        Ink::Subdued
-                    },
-                )
+                Ink::Subdued
             },
-        );
+        ));
     }
     let body = height.saturating_sub(lines.len() + 1);
     match modal {
@@ -1276,15 +1268,25 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         }
         Modal::None => {
             let composer_rows = ((height.saturating_sub(3)) / 3).clamp(1, 5).min(body);
-            let (draft, caret) = app.draft.view(width.saturating_sub(2), composer_rows);
+            let question = crate::composer::worker_question(app);
+            let (draft, caret) = if question.is_some() {
+                app.child_answer
+                    .view(width.saturating_sub(2), composer_rows)
+            } else if crate::composer::worker(app) {
+                (Vec::new(), (0, 0))
+            } else {
+                app.draft.view(width.saturating_sub(2), composer_rows)
+            };
             let editor = app
                 .editor_selection
                 .as_ref()
-                .filter(|_| app.settings.editor_context());
+                .filter(|_| app.settings.editor_context() && !crate::composer::worker(app));
             let chat = body.saturating_sub(draft.len() + usize::from(editor.is_some()));
             let all = transcript(app, width);
             let start = transcript_start(app, &all, chat);
-            if all.len == 0 && app.id.is_none() {
+            if let Some((_, _, question)) = &question {
+                lines.push(Line::new(question, Ink::Normal));
+            } else if all.len == 0 && app.id.is_none() {
                 landing(&mut lines, width, chat);
             } else if all.len == 0 && chat > 0 {
                 let text = if app.fresh {
@@ -1294,7 +1296,9 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 };
                 lines.push(Line::new(text, Ink::Subdued));
             }
-            lines.extend(all.visible(start, chat));
+            if question.is_none() {
+                lines.extend(all.visible(start, chat));
+            }
             while lines.len()
                 < height.saturating_sub(draft.len() + 1 + usize::from(editor.is_some()))
             {
@@ -1310,11 +1314,18 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     Ink::Subdued,
                 ));
             }
-            if composer_rows > 0 {
+            if composer_rows > 0 && !draft.is_empty() {
                 let first = lines.len();
                 for (index, text) in draft.into_iter().enumerate() {
                     lines.push(Line::new(
-                        if index == 0 && app.id.is_none() && app.draft.text().is_empty() {
+                        if index == 0 && app.child_answer_submitted() {
+                            "> Answer accepted".into()
+                        } else if index == 0
+                            && question.is_some()
+                            && app.child_answer.text().is_empty()
+                        {
+                            "> Enter answer".into()
+                        } else if index == 0 && app.id.is_none() && app.draft.text().is_empty() {
                             "> Message YCoding…".into()
                         } else {
                             format!("{}{text}", if index == 0 { "> " } else { "  " })
@@ -1664,7 +1675,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                         crate::keymap::footer(app, crate::palette::Command::Exit, ""),
                         "quit",
                     ),
-                    ("/discard-send".to_owned(), "restore unresolved text"),
+                    ("/retry-send".to_owned(), "retry unresolved send"),
+                    ("/discard-send".to_owned(), "restore unresolved draft"),
                 ],
             ];
             let rows = rows.into_iter().map(|row| {
@@ -1947,6 +1959,7 @@ pub(crate) fn rail_hit(
 }
 
 struct SessionGeometry {
+    sibling_rows: usize,
     placement: Option<crate::rail::Placement>,
     rail_cols: usize,
     main: usize,
@@ -1970,9 +1983,14 @@ impl SessionGeometry {
             width
         };
         let text_width = main.saturating_sub(6).max(1);
-        let (draft, caret) = app.draft.view(text_width, DRAFT_ROWS);
+        let (draft, caret) = if crate::composer::worker_question(app).is_some() {
+            app.child_answer.view(text_width, DRAFT_ROWS)
+        } else {
+            app.draft.view(text_width, DRAFT_ROWS)
+        };
         let footer_start = height.saturating_sub(FOOTER_ROWS);
         let mut picker = crate::composer::panel(app, main, height, app.presentation_time());
+        picker.extend(crate::composer::economics(app, text_width));
         let find = crate::find::bar(app, main);
         picker.extend(find.iter().flat_map(|(lines, _)| lines.iter().cloned()));
         let bottom_pad = (height / 16).clamp(1, 4) - 1;
@@ -1982,6 +2000,11 @@ impl SessionGeometry {
             .min(footer_start.saturating_sub(1))
             .max(HEADER_ROWS);
         Self {
+            sibling_rows: if crate::composer::siblings(app, text_width).is_some() {
+                3
+            } else {
+                0
+            },
             placement,
             rail_cols,
             main,
@@ -1997,7 +2020,12 @@ impl SessionGeometry {
     }
 
     fn chat_rows(&self) -> usize {
-        self.rule.saturating_sub(HEADER_ROWS + self.picker.len())
+        self.rule
+            .saturating_sub(HEADER_ROWS + self.picker.len() + self.siblings())
+    }
+
+    fn siblings(&self) -> usize {
+        self.sibling_rows
     }
 
     fn draft_start(&self) -> usize {
@@ -2011,7 +2039,11 @@ pub(crate) fn composer_hit(
     row: usize,
     col: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    if !matches!(app.modal, Modal::None) || app.slash.is_some() || crate::find::engaged(app) {
+    if !matches!(app.modal, Modal::None)
+        || app.slash.is_some()
+        || crate::find::engaged(app)
+        || crate::composer::worker(app)
+    {
         return None;
     }
     let (width, height) = size;
@@ -2114,6 +2146,7 @@ pub(crate) fn session_frame(
     let chat = layout.chat_rows();
     let first = layout.draft_start();
     let SessionGeometry {
+        sibling_rows,
         placement,
         rail_cols,
         main,
@@ -2126,6 +2159,16 @@ pub(crate) fn session_frame(
         rule,
         footer_start,
     } = layout;
+    if sibling_rows > 0 {
+        lines.push(chrome::empty(main));
+        lines.push(chrome::body(
+            &crate::composer::siblings(app, text_width).unwrap_or_default(),
+            chrome::TEXT,
+            3,
+            main,
+        ));
+        lines.push(chrome::empty(main));
+    }
     let back = btw_back_label(app, width);
     let back_width = back
         .as_ref()
@@ -2161,7 +2204,17 @@ pub(crate) fn session_frame(
     let all = transcript(app, content_width);
     let start = transcript_start(app, &all, chat);
     let total = all.len;
-    for mut line in all.visible(start, chat) {
+    if let Some((_, _, question)) = crate::composer::worker_question(app) {
+        lines.push(chrome::body(&question, chrome::TEXT, 3, main));
+    }
+    for mut line in
+        all.visible(start, chat)
+            .take(if crate::composer::worker_question(app).is_some() {
+                0
+            } else {
+                chat
+            })
+    {
         if line.spans.is_empty() {
             line.text = format!(
                 "   {}",
@@ -2174,9 +2227,10 @@ pub(crate) fn session_frame(
         lines.push(chrome::empty(main));
     }
     if content_width < text_width {
-        let end = (header_rows + chat).min(lines.len());
+        let start_row = header_rows + sibling_rows;
+        let end = (start_row + chat).min(lines.len());
         scrollbar(
-            &mut lines[header_rows..end],
+            &mut lines[start_row..end],
             main,
             main.saturating_sub(3),
             total,
@@ -2189,7 +2243,7 @@ pub(crate) fn session_frame(
     if let Some(editor) = app
         .editor_selection
         .as_ref()
-        .filter(|_| app.settings.editor_context())
+        .filter(|_| app.settings.editor_context() && !crate::composer::worker(app))
     {
         lines.push(chrome::body(
             &format!(
@@ -2204,16 +2258,24 @@ pub(crate) fn session_frame(
     } else {
         lines.push(chrome::empty(main));
     }
-    let notice_width = if placement == Some(crate::rail::Placement::Overlay) {
-        main.saturating_sub(rail_cols + 6)
-    } else {
-        text_width
-    };
-    lines.push(capture_warning(app, notice_width).map_or_else(
-        || chrome::empty(main),
-        |text| chrome::body(&text, chrome::WARNING, 3, main).action(Hit::RetryChanges),
-    ));
-    if app.draft.text().is_empty() {
+    lines.push(chrome::empty(main));
+    if app.child_answer_submitted() {
+        lines.push(chrome::body(
+            "Answer accepted",
+            chrome::PLACEHOLDER,
+            3,
+            main,
+        ));
+    } else if crate::composer::worker_question(app).is_some() && app.child_answer.text().is_empty()
+    {
+        lines.push(chrome::body("Enter answer", chrome::PLACEHOLDER, 3, main));
+    } else if crate::composer::worker_question(app).is_some() {
+        for text in draft {
+            lines.push(chrome::body(&text, chrome::DRAFT, 3, main));
+        }
+    } else if crate::composer::worker(app) {
+        lines.push(chrome::empty(main));
+    } else if app.draft.text().is_empty() {
         lines.push(chrome::body(
             "Message YCoding…",
             chrome::PLACEHOLDER,
@@ -2259,12 +2321,16 @@ pub(crate) fn session_frame(
     Frame {
         width,
         lines,
-        cursor: (first + caret.1 < footer_start).then(|| {
-            (
-                (3 + caret.0).min(width.saturating_sub(1)) as u16,
-                (first + caret.1).min(height.saturating_sub(1)) as u16,
-            )
-        }),
+        cursor: ((!crate::composer::worker(app)
+            || crate::composer::worker_question(app).is_some())
+            && !app.child_answer_submitted()
+            && first + caret.1 < footer_start)
+            .then(|| {
+                (
+                    (3 + caret.0).min(width.saturating_sub(1)) as u16,
+                    (first + caret.1).min(height.saturating_sub(1)) as u16,
+                )
+            }),
     }
 }
 
@@ -2300,7 +2366,7 @@ mod tests {
         app.transcript
             .latest("ses_test", "epoch", page(10, &cooking))
             .unwrap();
-        let recall = json!({"id":"evt_recall","type":"session.recall.recorded","created":2,"data":{"key":"parser","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected"}],"elapsedMs":2,"injectedTokens":9}});
+        let recall = json!({"id":"evt_recall","type":"session.recall.recorded","created":2,"data":{"key":"parser","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}});
         app.recall.event(&recall);
         app.expanded_changes.insert(Hit::Toggle {
             message: "evt_recall".into(),
@@ -2310,7 +2376,7 @@ mod tests {
         let before = frame(&app, size);
         let expected = Anchor {
             id: "evt_recall".into(),
-            line: 1,
+            line: 3,
         };
         let (width, rows) = chat_geometry(&app, size);
         let lines = transcript(&app, width);
@@ -2339,7 +2405,7 @@ mod tests {
             app.transcript.event("ses_test", "epoch", &delta),
             crate::transcript::Event::Applied
         );
-        app.recall.event(&json!({"id":"evt_recall_second","type":"session.recall.recorded","created":4,"data":{"key":"second","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"another","stage":"injected"}],"elapsedMs":3,"injectedTokens":4}}));
+        app.recall.event(&json!({"id":"evt_recall_second","type":"session.recall.recorded","created":4,"data":{"key":"second","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"another","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":3,"injectedTokens":4}}));
         app.transcript
             .latest(
                 "ses_test",
@@ -2465,7 +2531,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_refresh_error_keeps_chat_rows_and_retry_available() {
+    fn captured_refresh_error_keeps_session_frame_unchanged() {
         let mut app = App::new(
             ycoding_client::Location {
                 directory: "/synthetic".into(),
@@ -2482,19 +2548,13 @@ mod tests {
         let failed = frame(&app, size);
         assert_eq!(failed.lines[rows.clone()], ready.lines[rows.clone()]);
         assert!(app.transcript.anchor.is_none());
-        let (row, notice) = failed
-            .lines
-            .iter()
-            .enumerate()
-            .find(|(_, line)| line.hit == Some(Hit::RetryChanges))
-            .unwrap();
-        assert!(!rows.contains(&row));
-        assert!(
-            notice
-                .text
-                .contains("Captured changes unavailable · Backend timeout")
-        );
-        assert!(notice.text.contains("Retry"));
+        assert_eq!(failed.lines, ready.lines);
+        for size in [(80, 10), (144, 24)] {
+            app.changes_status.clear();
+            let ready = frame(&app, size);
+            app.changes_status = "Captured changes unavailable · Backend timeout".into();
+            assert_eq!(frame(&app, size).lines, ready.lines);
+        }
         scroll(&mut app, size, true, Some(3));
         let anchor = app.transcript.anchor.clone();
         let failed = frame(&app, size);
@@ -2527,7 +2587,7 @@ mod tests {
             ("restored", 4, "restored", "guide".to_owned()),
             ("long", 8, "injected", "long-notice-".repeat(30)),
         ] {
-            app.recall.event(&json!({"id":id,"type":"session.recall.recorded","created":created,"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":outcome,"items":[{"kind":"memory","id":item,"stage":if outcome == "restored" {"restored"} else {"injected"}}],"elapsedMs":2,"injectedTokens":9}}));
+            app.recall.event(&json!({"id":id,"type":"session.recall.recorded","created":created,"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":outcome,"items":[{"kind":"memory","id":item,"stage":if outcome == "restored" {"restored"} else {"injected"},"method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
         }
         app.todos = (0..8)
             .map(|i| json!({"content":format!("Task {i}"),"status":"pending"}))
@@ -2640,7 +2700,7 @@ mod tests {
         app.transcript.messages = vec![
             json!({"id":"msg_current","type":"user","text":"Check the parser","time":{"created":1}}),
         ];
-        app.recall.event(&json!({"id":"evt_recall","type":"session.recall.recorded","created":2,"data":{"key":"parser","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected"}],"elapsedMs":2,"injectedTokens":9}}));
+        app.recall.event(&json!({"id":"evt_recall","type":"session.recall.recorded","created":2,"data":{"key":"parser","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
         app.todos = (0..10)
             .map(|i| json!({"content":format!("Review sample path {i}"),"status":"pending"}))
             .collect();
@@ -2693,12 +2753,7 @@ mod tests {
             "接続に失敗しました ".repeat(30)
         );
         let failed = frame(&app, size);
-        assert!(
-            failed
-                .lines
-                .iter()
-                .any(|line| line.hit == Some(Hit::RetryChanges) && line.text.contains("Retry"))
-        );
+        assert!(failed.lines.iter().all(|line| !line.text.contains("Retry")));
         verify(failed);
         app.changes_status = "Loading captured changes".into();
         verify(frame(&app, size));

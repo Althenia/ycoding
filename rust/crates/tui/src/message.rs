@@ -642,7 +642,13 @@ pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
     }
 }
 
-pub(crate) fn user(text: &str, receipt: &Receipt, root: bool, width: usize) -> Vec<Line> {
+pub(crate) fn user(
+    text: &str,
+    files: &[Value],
+    receipt: &Receipt,
+    root: bool,
+    width: usize,
+) -> Vec<Line> {
     let none = BTreeSet::new();
     let mut frame = Frame {
         width,
@@ -656,14 +662,44 @@ pub(crate) fn user(text: &str, receipt: &Receipt, root: bool, width: usize) -> V
         fill: None,
         clipped: false,
     };
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && files.is_empty() {
         return frame.lines;
     }
     frame.blank();
     let cap = ((width * 515 / 1000).saturating_sub(4)).max(20);
+    let chips = files
+        .iter()
+        .map(|file| {
+            let name = field(file, "name")
+                .map(str::to_owned)
+                .or_else(|| field(file, "uri").map(str::to_owned))
+                .or_else(|| {
+                    field(&file["content"], "digest")
+                        .map(|digest| format!("ycoding-attachment://sha256/{digest}"))
+                })
+                .unwrap_or_default();
+            let kind = if file["mime"] == "application/x-directory" {
+                "dir"
+            } else {
+                "file"
+            };
+            (format!(" {kind} "), format!(" {name} "))
+        })
+        .collect::<Vec<_>>();
     let longest = text
         .split('\n')
         .map(|line| terminal::cell_width(&terminal::safe(line)).min(cap))
+        .chain(std::iter::once(
+            chips
+                .iter()
+                .map(|(kind, name)| {
+                    terminal::cell_width(&terminal::safe(kind))
+                        + terminal::cell_width(&terminal::safe(name))
+                })
+                .sum::<usize>()
+                .saturating_add(chips.len().saturating_sub(1))
+                .min(cap),
+        ))
         .max()
         .unwrap_or(1)
         .max(1);
@@ -684,6 +720,49 @@ pub(crate) fn user(text: &str, receipt: &Receipt, root: bool, width: usize) -> V
         let mut canvas = frame.canvas();
         edge(&mut canvas, "│", "│");
         canvas.glyphs(left + 2, &row);
+        frame.lines.push(canvas.line());
+    }
+    if !chips.is_empty() {
+        let mut blank = frame.canvas();
+        edge(&mut blank, "│", "│");
+        frame.lines.push(blank.line());
+        let mut canvas = frame.canvas();
+        edge(&mut canvas, "│", "│");
+        let mut x = 0;
+        for (kind, name) in chips {
+            let chip_width = terminal::cell_width(&terminal::safe(&kind))
+                + terminal::cell_width(&terminal::safe(&name));
+            if x > 0 && x + 1 + chip_width > inner {
+                frame.lines.push(canvas.line());
+                canvas = frame.canvas();
+                edge(&mut canvas, "│", "│");
+                x = 0;
+            } else if x > 0 {
+                x += 1;
+            }
+            let kind_width =
+                terminal::cell_width(&terminal::safe(&kind)).min(inner.saturating_sub(x));
+            canvas.fill(left + 2 + x, left + 2 + x + kind_width, INFO);
+            canvas.put(left + 2 + x, &kind, BACKGROUND, true);
+            x += kind_width;
+            let name_width =
+                terminal::cell_width(&terminal::safe(&name)).min(inner.saturating_sub(x));
+            canvas.fill(left + 2 + x, left + 2 + x + name_width, BACKGROUND);
+            let available = name_width;
+            let name = terminal::safe(&name)
+                .graphemes(true)
+                .scan(0, |used, glyph| {
+                    let next = *used + glyph.width();
+                    if next > available {
+                        return None;
+                    }
+                    *used = next;
+                    Some(glyph)
+                })
+                .collect::<String>();
+            canvas.put(left + 2 + x, &name, SUBDUED, false);
+            x += name_width;
+        }
         frame.lines.push(canvas.line());
     }
     let mut bottom = frame.canvas();
