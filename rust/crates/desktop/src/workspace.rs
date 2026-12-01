@@ -778,7 +778,11 @@ impl Workspace {
                                 parts.push(MessagePart::Text(value));
                             }
                             "reasoning" => {
-                                parts.push(MessagePart::Reasoning(text(item, "text")?.into()))
+                                parts.push(MessagePart::Reasoning(crate::ui::ReasoningPart {
+                                    text: text(item, "text")?.to_owned(),
+                                    created: item["time"]["created"].as_u64(),
+                                    completed: item["time"]["completed"].as_u64(),
+                                }));
                             }
                             "tool" => {
                                 let state = field(item, "state")?;

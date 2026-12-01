@@ -6373,6 +6373,65 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
+    async fn reasoning_disclosure_uses_the_first_and_last_visible_part_times() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/reasoning-duration-journey.json"
+        ))
+        .unwrap();
+        let client = workspace_support::Script::new(move |request| {
+            let content = fixture.clone();
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.messages"
+                );
+                Ok(workspace_support::success(
+                    request,
+                    json!({"data":{"data":[{
+                        "id":"msg_reasoning", "type":"assistant", "agent":"build",
+                        "model":{"id":"model","providerID":"provider"}, "time":{"created":1},
+                        "content":content
+                    }]}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let response = workspace.transcript("ses_example").await.unwrap();
+        let message = &response.value.data.messages[0];
+        let rendered = ui::Message {
+            id: message.id.clone(),
+            created: message.created,
+            streaming: message.streaming,
+            author: message.author.clone(),
+            text: message.text.clone(),
+            from_user: message.from_user,
+            parts: message.parts.clone(),
+        };
+        let groups = crate::view::transcript_blocks(&rendered, Default::default());
+        let reasoning = groups
+            .iter()
+            .filter_map(|group| match group {
+                crate::view::TranscriptBlock::Reasoning {
+                    index,
+                    text,
+                    seconds,
+                } => Some((*index, text.as_str(), *seconds)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasoning,
+            [
+                (0, "First thought\n\nLater thought", Some(3)),
+                (5, "Unfinished thought", None),
+                (7, "Clock skew", Some(0)),
+                (9, "Unreported timing", None),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn transcript_shows_user_attachment_metadata() {
         let client = workspace_support::Script::new(|request| {
             Box::pin(async move {

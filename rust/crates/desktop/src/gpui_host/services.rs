@@ -2,8 +2,8 @@ use super::*;
 use crate::{
     gpui_input::SecureInput,
     management::{
-        CUSTOM_PROVIDER_LABEL, property, provider_matches, provider_registry, rows, service_allows,
-        text,
+        CUSTOM_PROVIDER_LABEL, CredentialDefault, property, provider_matches, provider_registry,
+        rows, service_allows, text,
     },
     ui::{AttemptAction, CredentialAction, DisplayValue, McpAction, McpSetup, ServiceChange},
 };
@@ -667,18 +667,11 @@ impl Desktop {
                 else {
                     continue;
                 };
-                let label = text(connection, "label").unwrap_or("Provider profile");
-                let active = matches!(
-                    property(connection, "active"),
-                    Some(DisplayValue::Flag(true))
-                );
+                let label = text(connection, "label").unwrap_or("Provider credential");
+                let status = CredentialDefault::from_row(connection);
                 panel = panel
                     .child(title(&view::safe_text(label)))
-                    .child(if active {
-                        "Default profile"
-                    } else {
-                        "Saved profile"
-                    })
+                    .child(status.label())
                     .child(self.field(
                         &format!("service-label-{credential}"),
                         "Rename profile",
@@ -688,7 +681,11 @@ impl Desktop {
                         cx,
                     ));
                 for (name, action, allowed) in [
-                    ("Set default", CredentialAction::Activate, !active),
+                    (
+                        "Set default",
+                        CredentialAction::Activate,
+                        status.can_set_default(),
+                    ),
                     ("Rename", CredentialAction::Rename, true),
                     (
                         "Refresh credential",

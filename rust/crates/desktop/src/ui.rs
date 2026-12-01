@@ -801,7 +801,7 @@ pub struct Message {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessagePart {
     Text(String),
-    Reasoning(String),
+    Reasoning(ReasoningPart),
     Tool {
         id: String,
         name: String,
@@ -815,6 +815,23 @@ pub enum MessagePart {
         digest: String,
         bytes: u64,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReasoningPart {
+    pub text: String,
+    pub created: Option<u64>,
+    pub completed: Option<u64>,
+}
+
+impl From<&str> for ReasoningPart {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            created: None,
+            completed: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

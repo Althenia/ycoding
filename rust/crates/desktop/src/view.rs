@@ -827,7 +827,7 @@ fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<Stri
     use crate::ui::MessagePart;
     Some(match part {
         MessagePart::Text(text) => text.clone(),
-        MessagePart::Reasoning(text) if thinking => format!("Thinking:\n{text}"),
+        MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
         MessagePart::Reasoning(_) => return None,
         MessagePart::Tool {
             name,
@@ -882,6 +882,7 @@ pub(crate) enum TranscriptBlock {
     Reasoning {
         index: usize,
         text: String,
+        seconds: Option<u64>,
     },
     Tools {
         index: usize,
@@ -907,15 +908,22 @@ pub(crate) fn transcript_blocks(
         MessagePart::Reasoning(_) => 1,
         _ => 2,
     };
-    let mut blocks = Vec::new();
-    let mut start = 0;
-    for run in message
+    let parts = message
         .parts
-        .chunk_by(|left, right| part_kind(left) == part_kind(right))
-    {
-        if matches!(run[0], MessagePart::Tool { .. }) {
-            let parts = run.iter().collect::<Vec<_>>();
-            let mut index = start;
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| match part {
+            MessagePart::Text(text) => !text.trim().is_empty(),
+            MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
+            _ => true,
+        })
+        .collect::<Vec<_>>();
+    let mut blocks = Vec::new();
+    for run in parts.chunk_by(|left, right| part_kind(left.1) == part_kind(right.1)) {
+        let (start, first) = run[0];
+        if matches!(first, MessagePart::Tool { .. }) {
+            let parts = run.iter().map(|(_, part)| *part).collect::<Vec<_>>();
+            let mut ordinal = 0;
             for group in crate::presentation::tool_disclosures(&parts, presentation.grouping) {
                 let tools = group
                     .iter()
@@ -937,7 +945,7 @@ pub(crate) fn transcript_blocks(
                     summary.push_str(&format!(" · {failed} failed"));
                 }
                 blocks.push(TranscriptBlock::Tools {
-                    index,
+                    index: run[ordinal].0,
                     summary: safe_text(&summary),
                     evidence: group
                         .iter()
@@ -945,27 +953,37 @@ pub(crate) fn transcript_blocks(
                         .map(|text| bounded_transcript_text(&text))
                         .collect(),
                 });
-                index += group.len();
+                ordinal += group.len();
             }
-        } else if matches!(run[0], MessagePart::Reasoning(_)) {
-            let text = run
+        } else if let MessagePart::Reasoning(first) = first {
+            let reasoning = run
                 .iter()
-                .filter_map(|part| match part {
-                    MessagePart::Reasoning(text) if !text.trim().is_empty() => Some(text.as_str()),
+                .filter_map(|(_, part)| match part {
+                    MessagePart::Reasoning(part) => Some(part),
                     _ => None,
                 })
+                .collect::<Vec<_>>();
+            let seconds = first
+                .created
+                .zip(reasoning.last().and_then(|part| part.completed))
+                .map(|(start, end)| {
+                    let elapsed = end.saturating_sub(start);
+                    elapsed / 1000 + u64::from(elapsed % 1000 >= 500)
+                });
+            let text = reasoning
+                .iter()
+                .map(|part| part.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            if !text.is_empty() {
-                blocks.push(TranscriptBlock::Reasoning {
-                    index: start,
-                    text: bounded_transcript_text(&text),
-                });
-            }
+            blocks.push(TranscriptBlock::Reasoning {
+                index: start,
+                text: bounded_transcript_text(&text),
+                seconds,
+            });
         } else {
             let text = run
                 .iter()
-                .filter_map(|part| transcript_part(part, false))
+                .filter_map(|(_, part)| transcript_part(part, false))
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if !text.is_empty() {
@@ -975,7 +993,6 @@ pub(crate) fn transcript_blocks(
                 });
             }
         }
-        start += run.len();
     }
     blocks
 }
@@ -1585,7 +1602,7 @@ mod transcript_projection_tests {
             TranscriptBlock::Tools { index: 0, summary, evidence },
             TranscriptBlock::Text { index: 2, text },
             TranscriptBlock::Tools { index: 3, .. },
-            TranscriptBlock::Reasoning { index: 4, text: reasoning },
+            TranscriptBlock::Reasoning { index: 4, text: reasoning, .. },
             TranscriptBlock::Tools { index: 5, .. },
         ] if summary == "2 tools · 1 failed"
             && evidence[0].contains("first output")
@@ -1606,7 +1623,7 @@ mod transcript_projection_tests {
             TranscriptBlock::Tools { index: 1, summary: second, .. },
             TranscriptBlock::Text { index: 2, .. },
             TranscriptBlock::Tools { index: 3, .. },
-            TranscriptBlock::Reasoning { index: 4, text },
+            TranscriptBlock::Reasoning { index: 4, text, .. },
             TranscriptBlock::Tools { index: 5, .. },
         ] if first == "first (completed)" && second == "second (error)" && text.contains("Hidden thought")));
     }

@@ -32,8 +32,15 @@ impl Render for Shell {
             &self.state,
             &self.focus,
             submit.clone(),
-            gpui_view::session_rail(&self.state, false, RailFilter::All, submit, Rc::new(|_| {}))
-                .into_any_element(),
+            gpui_view::session_rail(
+                &self.state,
+                false,
+                RailFilter::All,
+                submit,
+                Rc::new(|_| {}),
+                ycoding_desktop::presentation::shell_palette("dark", true),
+            )
+            .into_any_element(),
             content,
             ycoding_desktop::presentation::shell_palette("dark", true),
         )

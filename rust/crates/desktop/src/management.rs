@@ -542,6 +542,37 @@ pub fn text<'a>(value: &'a DisplayValue, key: &str) -> Option<&'a str> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum CredentialDefault {
+    Default,
+    NotDefault,
+    Unreported,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CredentialDefault {
+    pub(crate) fn from_row(credential: &DisplayValue) -> Self {
+        match property(credential, "active") {
+            Some(DisplayValue::Flag(true)) => Self::Default,
+            Some(DisplayValue::Flag(false)) => Self::NotDefault,
+            _ => Self::Unreported,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::NotDefault => "Not default",
+            Self::Unreported => "Default status not reported",
+        }
+    }
+
+    pub(crate) fn can_set_default(self) -> bool {
+        self != Self::Default
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const CUSTOM_PROVIDER_LABEL: &str = "Custom OpenAI-compatible Endpoint";
 
 #[cfg(any(target_os = "macos", test))]
@@ -729,6 +760,35 @@ mod tests {
             notices: vec!["Skills".into(), "Dots".into(), "Server URLs".into()],
             pairing: None,
             dots_attachment: None,
+        }
+    }
+
+    #[test]
+    fn provider_default_status_matches_reported_bun_states() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/provider-profile-status.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let fields = case["credential"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| {
+                    let value = match value {
+                        serde_json::Value::Bool(value) => DisplayValue::Flag(*value),
+                        serde_json::Value::String(value) => DisplayValue::Text(value.clone()),
+                        _ => DisplayValue::Empty,
+                    };
+                    (key.clone(), value)
+                })
+                .collect();
+            let status = CredentialDefault::from_row(&DisplayValue::Fields(fields));
+            assert_eq!(status.label(), case["label"].as_str().unwrap());
+            assert_eq!(
+                status.can_set_default(),
+                case["canSetDefault"].as_bool().unwrap()
+            );
         }
     }
 

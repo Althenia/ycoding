@@ -2756,6 +2756,7 @@ impl Desktop {
                     self.rail_filter,
                     submit.clone(),
                     filter.clone(),
+                    palette,
                 ))
                 .when_some(state.pin_note.as_ref(), |panel, note| {
                     panel.child(view::safe_text(&note.text))

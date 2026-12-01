@@ -23,6 +23,7 @@ impl Render for Rail {
             RailFilter::All,
             Rc::new(move |intent| actions.borrow_mut().push(intent)),
             Rc::new(move |filter| filters.borrow_mut().push(filter)),
+            ycoding_desktop::presentation::shell_palette("dark", true),
         )
     }
 }

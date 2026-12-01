@@ -1652,6 +1652,51 @@ fn quota_windows(windows: &Value, now: u64) -> Vec<QuotaWindow> {
         .collect()
 }
 
+fn matched_quota_windows(snapshot: &Value, forecast: &Value, now: u64) -> Vec<QuotaWindow> {
+    let mut windows = quota_windows(&snapshot["windows"], now);
+    let as_of = forecast["asOf"].as_u64().unwrap_or(now);
+    let raw = entries(&snapshot["windows"]).filter(|window| text(window, "label").is_some());
+    for (raw, window) in raw.zip(&mut windows) {
+        let matched = entries(&forecast["quotas"]).find(|estimate| {
+            text(snapshot, "providerID") == text(estimate, "providerID")
+                && text(snapshot, "profile") == text(estimate, "profile")
+                && text(raw, "id").is_some_and(|id| text(estimate, "windowID") == Some(id))
+                && text(raw, "unit").is_some_and(|unit| text(estimate, "unit") == Some(unit))
+                && snapshot["updatedAt"]
+                    .as_u64()
+                    .is_some_and(|at| estimate["updatedAt"].as_u64() == Some(at))
+        });
+        if let Some(label) = matched.and_then(|estimate| forecast_summary(estimate, now, as_of)) {
+            window.details.push(label);
+        } else if text(raw, "id").is_some() {
+            let reason = if forecast["quotas"].is_array() {
+                "No matching quota observation"
+            } else {
+                "Not loaded"
+            };
+            window
+                .details
+                .push(format!("Forecast unavailable · {reason}"));
+        }
+        if let Some(pace) = matched.map(|estimate| &estimate["pace"]) {
+            match text(pace, "verdict") {
+                Some("ahead") => window.details.push("Ahead".into()),
+                Some("cutting-it-close") => window.details.push("Cutting it close".into()),
+                Some("will-run-out") => {
+                    window
+                        .details
+                        .push(pace["exhaustionAt"].as_u64().map_or_else(
+                            || "Will run out".into(),
+                            |at| format!("Will run out {}", forecast_exhaustion(at, now, as_of)),
+                        ))
+                }
+                _ => {}
+            }
+        }
+    }
+    windows
+}
+
 fn quota_snapshots(quota: &Value) -> Vec<&Value> {
     let mut retained = std::collections::BTreeMap::new();
     for snapshot in entries(&quota["providers"]).filter(|snapshot| {
@@ -1941,6 +1986,7 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
         }
         View::Usage => {
             let quota = &value["quota"];
+            let forecast = &quota["forecast"];
             let snapshots = quota_snapshots(quota);
             let has_provider_quotas = !snapshots.is_empty();
             let labels = quota_account_labels(&snapshots);
@@ -1959,38 +2005,13 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 provider_row.quota = Some(QuotaProvider {
                     account,
                     status: text(provider, "status").map(str::to_owned),
-                    windows: quota_windows(&provider["windows"], now),
+                    windows: matched_quota_windows(provider, forecast, now),
                 });
                 report.rows.push(provider_row);
             }
-            let forecast = &quota["forecast"];
             report
                 .rows
                 .extend(entries(&forecast["localRates"]).filter_map(recorded_rate_row));
-            let as_of = forecast["asOf"].as_u64().unwrap_or(now);
-            for estimate in entries(&forecast["quotas"]) {
-                let Some(provider) = text(estimate, "providerID") else {
-                    continue;
-                };
-                let Some(window) = text(estimate, "windowID") else {
-                    continue;
-                };
-                let mut lines = record(estimate, &[("profile", "Profile")]);
-                lines.extend(forecast_summary(estimate, now, as_of));
-                let pace = &estimate["pace"];
-                match text(pace, "verdict") {
-                    Some("ahead") => lines.push("Ahead".into()),
-                    Some("cutting-it-close") => lines.push("Cutting it close".into()),
-                    Some("will-run-out") => lines.push(pace["exhaustionAt"].as_u64().map_or_else(
-                        || "Will run out".into(),
-                        |at| format!("Will run out {}", forecast_exhaustion(at, now, as_of)),
-                    )),
-                    _ => {}
-                }
-                report
-                    .rows
-                    .push(row(format!("{provider} · {window}"), lines));
-            }
             report.status = match text(quota, "status") {
                 Some("preparing") => {
                     report.preparing = true;
@@ -2181,11 +2202,20 @@ mod tests {
                 item["providerID"] = json!("openai");
                 item["windowID"] = json!(format!("window-{index}"));
                 item["unit"] = json!("percent");
+                item["updatedAt"] = fixture["asOf"].clone();
                 item
             })
             .collect();
         let local_rates: Vec<_> = entries(&fixture["rates"])
             .map(|entry| entry["input"].clone())
+            .collect();
+        let windows: Vec<_> = quotas
+            .iter()
+            .map(|quota| {
+                json!({
+                    "id":quota["windowID"],"label":quota["windowID"],"unit":"percent","used":10
+                })
+            })
             .collect();
         let report = present(
             &Query {
@@ -2193,7 +2223,10 @@ mod tests {
                 ..Default::default()
             },
             &json!({
-                "status":"ready","quota":{"status":"ready","forecast":{
+                "status":"ready","quota":{"status":"ready","providers":[{
+                    "providerID":"openai","label":"OpenAI","status":"available",
+                    "updatedAt":fixture["asOf"],"windows":windows
+                }],"forecast":{
                     "asOf":fixture["asOf"],"quotas":quotas,"localRates":local_rates
                 }}
             }),
@@ -2202,6 +2235,7 @@ mod tests {
         for (row, expected) in report
             .rows
             .iter()
+            .skip(1)
             .take(local_rates.len())
             .zip(entries(&fixture["rates"]))
         {
@@ -2223,14 +2257,45 @@ mod tests {
                 format!("{}{suffix}", expected["cost"].as_str().unwrap())
             );
         }
-        for (row, expected) in report
-            .rows
-            .iter()
-            .skip(local_rates.len())
-            .zip(entries(&fixture["quota"]))
-        {
-            assert_eq!(row.lines, [expected["summary"].as_str().unwrap()]);
+        let windows = &report.rows[0].quota.as_ref().unwrap().windows;
+        assert_eq!(windows.len(), quotas.len());
+        for (window, expected) in windows.iter().zip(entries(&fixture["quota"])) {
+            assert_eq!(
+                window.details.last().map(String::as_str),
+                expected["summary"].as_str()
+            );
         }
+        assert_eq!(report.rows.len(), 1 + local_rates.len());
+    }
+
+    #[test]
+    fn usage_quota_forecasts_match_only_the_current_profile_window_and_observation() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/usage-quota-observation.json"
+        ))
+        .unwrap();
+        let now = fixture["asOf"].as_u64().unwrap();
+        let limited = &fixture["snapshots"][0];
+        let healthy = &fixture["snapshots"][1];
+        let mut forecast = json!({"asOf":now,"quotas":fixture["estimates"]});
+        let reported_limited = matched_quota_windows(limited, &forecast, now);
+        assert_eq!(reported_limited[0].details, ["100%", "Exhausted"]);
+        let reported_healthy = matched_quota_windows(healthy, &forecast, now);
+        assert_eq!(
+            reported_healthy[0].details,
+            ["5%", "Forecast unavailable · No matching quota observation"]
+        );
+        let unrequested = matched_quota_windows(healthy, &Value::Null, now);
+        assert_eq!(
+            unrequested[0].details,
+            ["5%", "Forecast unavailable · Not loaded"]
+        );
+        forecast["quotas"].as_array_mut().unwrap().push(json!({
+            "providerID":"anthropic","profile":"Healthy","windowID":"seven-day","unit":"percent",
+            "updatedAt":now,"state":"insufficient","evidence":"insufficient"
+        }));
+        let reported_healthy = matched_quota_windows(healthy, &forecast, now);
+        assert_eq!(reported_healthy[0].details, ["5%", "Forecast unavailable"]);
     }
 
     #[test]

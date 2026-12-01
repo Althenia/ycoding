@@ -508,6 +508,7 @@ pub fn session_rail(
     filter: RailFilter,
     submit: Rc<dyn Fn(Intent)>,
     set_filter: Rc<dyn Fn(RailFilter)>,
+    palette: crate::presentation::ShellPalette,
 ) -> impl IntoElement {
     let mut panel = div()
         .id("session-rail")
@@ -560,27 +561,48 @@ pub fn session_rail(
             let select = submit.clone();
             let intent = crate::view::pin_intent(revision, entry.row);
             let pin = submit.clone();
+            let selected = state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == entry.row.id);
             let row = div()
+                .scene_probe(&format!("session-list-row-{session_id}"))
                 .flex()
+                .relative()
+                .min_w_0()
                 .gap_2()
-                .child(action_button(
-                    format!("session-{session_id}"),
-                    crate::view::safe_text(&entry.row.title),
-                    crate::view::safe_text(&entry.label),
-                    Some(
-                        state
-                            .chat
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| session.id == entry.row.id),
-                    ),
-                    Rc::new(move || {
-                        select(Intent::SelectSession {
-                            revision,
-                            session_id: session_id.clone(),
-                        })
-                    }),
-                ))
+                .when(selected, |row| {
+                    row.rounded(gpui::px(6.))
+                        .bg(rgb(palette.current))
+                        .text_color(rgb(palette.current_ink))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_2()
+                                .bottom_2()
+                                .w(gpui::px(2.))
+                                .rounded_full()
+                                .bg(rgb(palette.current_ink)),
+                        )
+                })
+                .child(
+                    action_button(
+                        format!("session-{session_id}"),
+                        crate::view::safe_text(&entry.row.title),
+                        crate::view::safe_text(&entry.label),
+                        Some(selected),
+                        Rc::new(move || {
+                            select(Intent::SelectSession {
+                                revision,
+                                session_id: session_id.clone(),
+                            })
+                        }),
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                )
                 .child(action_button(
                     format!("pin-{}", entry.row.id),
                     if entry.row.pinned { "Unpin" } else { "Pin" }.into(),
@@ -779,16 +801,23 @@ fn transcript_rows(
                         text: text.into(),
                     });
                 }
-                TranscriptBlock::Reasoning { index, text } => {
+                TranscriptBlock::Reasoning {
+                    index,
+                    text,
+                    seconds,
+                } => {
+                    let label = if message.streaming {
+                        "Thinking"
+                    } else {
+                        "Thought"
+                    };
                     row = row.child(TranscriptDisclosure {
                         id: format!("reasoning-{}-{}-{index}", messages.revision, message.id)
                             .into(),
-                        summary: if message.streaming {
-                            "Thinking"
-                        } else {
-                            "Thought"
-                        }
-                        .into(),
+                        summary: seconds.map_or_else(
+                            || label.into(),
+                            |seconds| format!("{label} · {seconds}s"),
+                        ),
                         evidence: vec![text],
                         initially_open: presentation.thinking,
                     });
