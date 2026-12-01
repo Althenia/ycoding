@@ -1,6 +1,10 @@
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), String> {
     use gpui::{AppContext as _, Context, QuitMode, Window, WindowOptions, div, prelude::*};
+    use objc2::{
+        class, msg_send,
+        runtime::{AnyObject, Bool},
+    };
     use std::{cell::RefCell, rc::Rc, time::Duration};
     use ycoding_desktop::gpui_input::Input;
 
@@ -13,6 +17,22 @@ fn main() -> Result<(), String> {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.frames += 1;
             div().size_full().child(self.input.view())
+        }
+    }
+
+    fn appkit_text_has_focus() -> bool {
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let window: *mut AnyObject = msg_send![app, keyWindow];
+            if window.is_null() {
+                return false;
+            }
+            let responder: *mut AnyObject = msg_send![window, firstResponder];
+            if responder.is_null() {
+                return false;
+            }
+            let owns_focus: Bool = msg_send![responder, isKindOfClass: class!(NSTextView)];
+            owns_focus.as_bool()
         }
     }
 
@@ -57,7 +77,11 @@ fn main() -> Result<(), String> {
                             cx.notify();
                             None
                         }
-                        Some(frame) if view.frames > frame && focus.is_focused(window) => {
+                        Some(frame)
+                            if view.frames > frame
+                                && focus.is_focused(window)
+                                && appkit_text_has_focus() =>
+                        {
                             Some(if view.input.text() == DRAFT {
                                 Ok(())
                             } else {

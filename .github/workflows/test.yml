@@ -414,8 +414,16 @@ jobs:
         with:
           cache-profile: clients
 
+      - name: Install the GPUI toolchain
+        id: gpui-rust
+        if: needs.build-inputs.outputs.appkit != 'false'
+        # The pinned GPUI revision uses the upstream 1.100.0 toolchain.
+        run: rustup toolchain install 1.100.0 --profile minimal
+
       - name: Test native Desktop
         if: needs.build-inputs.outputs.appkit != 'false'
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast
 
       - name: Test native TUI clipboard and PTY redraw
@@ -424,8 +432,10 @@ jobs:
           cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
 
       - name: Exercise the main-thread AppKit GPUI window
-        if: ${{ !cancelled() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.build-inputs.outputs.appkit != 'false' && steps.gpui-rust.outcome == 'success' }}
         timeout-minutes: 5
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke
 
       - name: Save Rust dependencies
