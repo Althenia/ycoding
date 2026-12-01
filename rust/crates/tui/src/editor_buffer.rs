@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use tui_textarea::{AtomicRange, CursorMove, TextArea};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -71,12 +72,12 @@ fn word_breaks(text: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Token {
     pub start: usize,
     pub end: usize,
     pub payload: String,
-    pub file: Option<crate::clipboard::File>,
+    pub file: Option<Arc<crate::clipboard::File>>,
     pub reference: Option<(String, String)>,
 }
 
@@ -87,6 +88,13 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    pub fn restore(&mut self, text: &str, cursor: usize, tokens: Vec<Token>) {
+        *self.area = TextArea::new(text.split('\n').map(str::to_owned).collect());
+        self.tokens = tokens;
+        self.ranges();
+        self.place(cursor);
+    }
+
     pub fn visible(&self) -> String {
         self.area.lines().join("\n")
     }

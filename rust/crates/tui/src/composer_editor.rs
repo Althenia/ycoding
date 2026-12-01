@@ -1,14 +1,59 @@
 use crate::{
     clipboard,
-    editor_buffer::Buffer,
+    editor_buffer::{Buffer, Token},
     terminal::{self, Key},
 };
+use std::{collections::VecDeque, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Default)]
+const EDIT_HISTORY_COUNT: usize = 50;
+const EDIT_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+
+struct DraftSnapshot {
+    text: String,
+    cursor: usize,
+    tokens: Vec<Token>,
+    pasted: bool,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo: VecDeque<DraftSnapshot>,
+    redo: VecDeque<DraftSnapshot>,
+}
+
+fn push_snapshot(stack: &mut VecDeque<DraftSnapshot>, snapshot: DraftSnapshot) {
+    if snapshot.bytes > EDIT_HISTORY_BYTES {
+        stack.clear();
+        return;
+    }
+    let mut bytes = stack.iter().fold(snapshot.bytes, |total, entry| {
+        total.saturating_add(entry.bytes)
+    });
+    while bytes > EDIT_HISTORY_BYTES || stack.len() >= EDIT_HISTORY_COUNT {
+        if let Some(entry) = stack.pop_front() {
+            bytes = bytes.saturating_sub(entry.bytes);
+        }
+    }
+    stack.push_back(snapshot);
+}
+
+#[derive(Default)]
 pub(crate) struct Editor {
     buffer: Buffer,
     pub pasted: bool,
+    history: Option<EditHistory>,
+}
+
+impl Clone for Editor {
+    fn clone(&self) -> Self {
+        Self {
+            buffer: self.buffer.clone(),
+            pasted: self.pasted,
+            history: self.history.as_ref().map(|_| EditHistory::default()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -19,9 +64,87 @@ pub(crate) enum DraftEdit {
     BufferStart,
     BufferEnd,
     DeleteLine,
+    Undo,
+    Redo,
 }
 
 impl Editor {
+    pub fn tracked() -> Self {
+        Self {
+            history: Some(EditHistory::default()),
+            ..Self::default()
+        }
+    }
+
+    pub fn reset_edit_history(&mut self) {
+        if let Some(history) = &mut self.history {
+            *history = EditHistory::default();
+        }
+    }
+
+    fn snapshot(&self) -> DraftSnapshot {
+        let text = self.buffer.visible();
+        let bytes = self.buffer.tokens.iter().fold(text.len(), |sum, token| {
+            sum.saturating_add(token.payload.len())
+                .saturating_add(token.file.as_ref().map_or(0, |file| file.bytes.len()))
+                .saturating_add(
+                    token
+                        .reference
+                        .as_ref()
+                        .map_or(0, |(uri, name)| uri.len() + name.len()),
+                )
+        });
+        DraftSnapshot {
+            text,
+            cursor: self.buffer.visible_cursor(),
+            tokens: self.buffer.tokens.clone(),
+            pasted: self.pasted,
+            bytes,
+        }
+    }
+
+    fn before_edit(&self) -> Option<DraftSnapshot> {
+        self.history.as_ref().map(|_| self.snapshot())
+    }
+
+    fn after_edit(&mut self, before: Option<DraftSnapshot>) {
+        let Some(before) = before else { return };
+        if before.text == self.buffer.visible()
+            && before.tokens == self.buffer.tokens
+            && before.pasted == self.pasted
+        {
+            return;
+        }
+        if let Some(history) = &mut self.history {
+            history.redo.clear();
+            push_snapshot(&mut history.undo, before);
+        }
+    }
+
+    fn restore_edit(&mut self, undo: bool) {
+        let Some(history) = self.history.as_mut() else {
+            return;
+        };
+        let snapshot = if undo {
+            history.undo.pop_back()
+        } else {
+            history.redo.pop_back()
+        };
+        let Some(snapshot) = snapshot else { return };
+        let current = self.snapshot();
+        if let Some(history) = &mut self.history {
+            let target = if undo {
+                &mut history.redo
+            } else {
+                &mut history.undo
+            };
+            push_snapshot(target, current);
+        }
+        self.buffer
+            .restore(&snapshot.text, snapshot.cursor, snapshot.tokens);
+        self.pasted = snapshot.pasted;
+    }
+
     pub fn text(&self) -> String {
         self.buffer.text()
     }
@@ -35,11 +158,17 @@ impl Editor {
 
     pub fn replace(&mut self, text: &str) {
         self.clear();
-        self.insert(text);
+        self.insert_text(text);
     }
 
     pub fn insert(&mut self, text: &str) {
-        if self.text().len().saturating_add(text.len()) <= 65_536 {
+        let before = self.before_edit();
+        self.insert_text(text);
+        self.after_edit(before);
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        if !text.is_empty() && self.text().len().saturating_add(text.len()) <= 65_536 {
             let at = self.buffer.visible_cursor();
             self.buffer.replace(at, at, text);
         }
@@ -50,6 +179,7 @@ impl Editor {
         let normalized = terminal::safe_multiline(&normalized);
         let trimmed = normalized.trim();
         let lines = trimmed.matches('\n').count() + 1;
+        let before = self.before_edit();
         self.pasted = true;
         if self.text().len().saturating_add(normalized.len()) > 65_536 {
             return;
@@ -59,11 +189,13 @@ impl Editor {
             self.buffer
                 .insert_token(at, &format!("[Pasted ~{lines} lines]"), &normalized);
         } else {
-            self.insert(&normalized);
+            self.insert_text(&normalized);
         }
+        self.after_edit(before);
     }
 
     pub(crate) fn attach(&mut self, files: Vec<clipboard::File>) {
+        let before = self.before_edit();
         for file in files {
             let kind = if file.mime == "application/pdf" {
                 "PDF"
@@ -96,17 +228,18 @@ impl Editor {
                 .iter_mut()
                 .find(|token| token.start == at)
                 .unwrap()
-                .file = Some(file);
+                .file = Some(Arc::new(file));
             self.pasted = true;
-            self.insert(" ");
+            self.insert_text(" ");
         }
+        self.after_edit(before);
     }
 
     pub(crate) fn attachments(&self) -> Vec<clipboard::File> {
         self.buffer
             .tokens
             .iter()
-            .filter_map(|token| token.file.clone())
+            .filter_map(|token| token.file.as_deref().cloned())
             .collect()
     }
 
@@ -156,6 +289,7 @@ impl Editor {
         if self.text().len().saturating_add(label.len()) > 65_536 {
             return;
         }
+        let before = self.before_edit();
         let at = self.buffer.visible_cursor();
         self.buffer.insert_token(at, &label, &label);
         self.buffer
@@ -166,8 +300,9 @@ impl Editor {
             .reference = Some((uri.to_string(), name));
         let cursor = self.buffer.visible_cursor();
         if !self.buffer.visible()[cursor..].starts_with(' ') {
-            self.insert(" ");
+            self.insert_text(" ");
         }
+        self.after_edit(before);
     }
 
     pub(crate) fn references(&self) -> Vec<serde_json::Value> {
@@ -247,7 +382,11 @@ impl Editor {
         terminal::cell_width(&terminal::safe(&self.text()[..self.cursor()]))
     }
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = if self.history.is_some() {
+            Self::tracked()
+        } else {
+            Self::default()
+        };
     }
 
     pub fn move_visual_edge(&mut self, width: usize, end: bool) {
@@ -317,6 +456,12 @@ impl Editor {
     }
 
     pub fn edit_bound(&mut self, action: DraftEdit) {
+        if matches!(action, DraftEdit::Undo | DraftEdit::Redo) {
+            self.restore_edit(matches!(action, DraftEdit::Undo));
+            return;
+        }
+        let changes_text = matches!(action, DraftEdit::DeleteLine | DraftEdit::DeleteForward);
+        let before = changes_text.then(|| self.before_edit()).flatten();
         let text = self.buffer.visible();
         match action {
             DraftEdit::BufferStart => self.buffer.place(0),
@@ -335,12 +480,12 @@ impl Editor {
             DraftEdit::Forward | DraftEdit::Backward | DraftEdit::DeleteForward => {
                 self.edit_word(&text, action);
             }
+            DraftEdit::Undo | DraftEdit::Redo => unreachable!(),
         }
-        if matches!(action, DraftEdit::DeleteLine | DraftEdit::DeleteForward)
-            && self.buffer.visible().is_empty()
-        {
+        if changes_text && self.buffer.visible().is_empty() {
             self.pasted = false;
         }
+        self.after_edit(before);
     }
 
     fn edit_word(&mut self, text: &str, action: DraftEdit) {
@@ -358,6 +503,11 @@ impl Editor {
     }
 
     pub fn edit(&mut self, input: Key) {
+        let deletes = matches!(
+            input,
+            Key::Backspace | Key::Delete | Key::Ctrl('u' | 'k' | 'w')
+        );
+        let before = deletes.then(|| self.before_edit()).flatten();
         let text = self.buffer.visible();
         let cursor = self.buffer.visible_cursor();
         let previous = || {
@@ -453,6 +603,7 @@ impl Editor {
         if self.text().is_empty() {
             self.pasted = false;
         }
+        self.after_edit(before);
     }
 
     pub fn view(&self, width: usize, height: usize) -> (Vec<String>, (usize, usize)) {
@@ -481,6 +632,49 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_redo_restores_atomic_markers_cursor_and_paste_state() {
+        let mut editor = Editor::tracked();
+        editor.replace("é ");
+        editor.attach(vec![clipboard::File {
+            name: "staged.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        let marker = editor.attachment_mentions();
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.text(), "é ");
+        assert!(editor.attachments().is_empty());
+        assert!(!editor.pasted);
+
+        editor.edit_bound(DraftEdit::Redo);
+        assert_eq!(editor.text(), "é [Image 1] ");
+        assert_eq!(editor.attachment_mentions(), marker);
+        assert_eq!(editor.attachments()[0].bytes, [1, 2, 3]);
+        assert!(editor.pasted);
+
+        editor.edit_bound(DraftEdit::DeleteLine);
+        assert_eq!(editor.text(), "");
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.attachment_mentions(), marker);
+        assert_eq!(editor.cursor(), "é [Image 1] ".len());
+        editor.paste("one\ntwo\nthree".into(), true);
+        assert!(editor.text().ends_with("one\ntwo\nthree"));
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.text(), "é [Image 1] ");
+        editor.edit_bound(DraftEdit::Redo);
+        editor.edit_bound(DraftEdit::Redo);
+        assert!(editor.text().ends_with("one\ntwo\nthree"));
+
+        editor.replace("replaced");
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.text(), "replaced");
+        editor.edit(Key::Char('x'));
+        editor.clear();
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.text(), "");
+    }
 
     #[test]
     fn visual_edges_use_wrapped_logical_rows_and_never_split_a_token() {

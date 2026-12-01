@@ -11630,6 +11630,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "icu_segmenter",
  "insta",
  "libc",
  "nucleo-matcher",

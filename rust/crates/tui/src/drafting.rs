@@ -174,6 +174,10 @@ pub(crate) fn side_chat(app: &App) -> bool {
         && field(&app.transcript.info, "parentID").is_some()
 }
 
+pub(crate) fn dialog_open(app: &App) -> bool {
+    app.drafting.dialog.is_some()
+}
+
 pub(crate) fn engaged(app: &mut App) -> bool {
     if !matches!(app.modal, Modal::Models { .. }) {
         app.drafting.btw = None;
@@ -642,14 +646,10 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 }
             }
         }
-        Outcome::Prediction(session, result) => match result {
+        Outcome::Prediction(session, _) if app.id.as_ref() != Some(&session) => {}
+        Outcome::Prediction(_, result) => match result {
             Err(error) => actions::toast(app, Variant::Error, None, error, 5000),
-            Ok(value) if value["status"] == "suggested" => {
-                let text = field(&value, "text").unwrap_or_default().to_owned();
-                if app.id.as_ref() == Some(&session) && app.draft.text().is_empty() {
-                    app.draft.insert(&text);
-                }
-            }
+            Ok(value) if value["status"] == "suggested" => {}
             Ok(_) => actions::toast(
                 app,
                 Variant::Info,

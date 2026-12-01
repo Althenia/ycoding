@@ -1310,6 +1310,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         }
         Modal::None => {
             let composer_rows = ((height.saturating_sub(3)) / 3).clamp(1, 5).min(body);
+            let prediction = app.prediction_text();
             let answer = app.answer_question();
             let question = answer.clone().or_else(|| parent_question(app));
             let (draft, caret) = if question.is_some() {
@@ -1322,6 +1323,16 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 }
             } else if crate::composer::worker(app) {
                 (Vec::new(), (0, 0))
+            } else if let Some(prediction) = prediction {
+                (
+                    crate::prediction::lines(
+                        prediction,
+                        &app.prediction_shortcut(),
+                        width.saturating_sub(2).max(1),
+                        composer_rows,
+                    ),
+                    (0, 0),
+                )
             } else {
                 app.draft.view(width.saturating_sub(2), composer_rows)
             };
@@ -1383,7 +1394,11 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                         } else {
                             format!("{}{text}", if index == 0 { "> " } else { "  " })
                         },
-                        Ink::Composer,
+                        if prediction.is_some() {
+                            Ink::Subdued
+                        } else {
+                            Ink::Composer
+                        },
                     ));
                 }
                 cursor = (!app.child_answer_submitted()).then_some((
@@ -2037,6 +2052,7 @@ struct SessionGeometry {
     text_width: usize,
     content_width: usize,
     draft: Vec<String>,
+    ghost: bool,
     caret: (usize, usize),
     picker: Vec<Line>,
     picker_caret: Option<(u16, u16)>,
@@ -2052,9 +2068,20 @@ impl SessionGeometry {
         let main = session_main_width(width, placement, rail_cols);
         let text_width = main.saturating_sub(6).max(1);
         let answering = app.answer_question().is_some();
+        let prediction = app.prediction_text();
         let (draft, caret) = if answering {
             app.child_answer
                 .view(text_width, height.saturating_sub(13).clamp(1, DRAFT_ROWS))
+        } else if let Some(prediction) = prediction {
+            (
+                crate::prediction::lines(
+                    prediction,
+                    &app.prediction_shortcut(),
+                    text_width,
+                    height.saturating_sub(12).max(1),
+                ),
+                (0, 0),
+            )
         } else {
             app.draft.view(text_width, DRAFT_ROWS)
         };
@@ -2084,6 +2111,7 @@ impl SessionGeometry {
             text_width,
             content_width: transcript_width(app, text_width),
             draft,
+            ghost: prediction.is_some(),
             caret,
             picker,
             picker_caret,
@@ -2386,6 +2414,7 @@ pub(crate) fn session_frame(
         text_width,
         content_width,
         draft,
+        ghost,
         caret,
         picker,
         picker_caret,
@@ -2534,6 +2563,10 @@ pub(crate) fn session_frame(
         }
     } else if crate::composer::worker(app) {
         lines.push(chrome::empty(main));
+    } else if ghost {
+        for text in draft {
+            lines.push(chrome::body(&text, chrome::PLACEHOLDER, 3, main));
+        }
     } else if app.draft.text().is_empty() {
         lines.push(chrome::body(
             "Message YCoding…",

@@ -34,6 +34,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("prompt.autocomplete.complete", "tab"),
     ("prompt_submit", "none"),
     ("input_submit", "return"),
+    ("input_undo", "ctrl+-,super+z"),
+    ("input_redo", "ctrl+.,super+shift+z"),
     (
         "input_newline",
         "shift+return,ctrl+return,alt+return,ctrl+j",
@@ -145,6 +147,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("diff_open", "none"),
     ("editor_open", "<leader>e"),
     ("prompt_editor_context_clear", "none"),
+    ("prompt.prediction.accept", "right"),
     ("theme_list", "<leader>t"),
     ("status_view", "<leader>s"),
     ("debug_view", "none"),
@@ -346,6 +349,16 @@ impl Keymap {
             .filter(|(_, sequences)| sequences.contains(&sequence))
             .map(|(name, _)| *name)
             .collect()
+    }
+
+    pub(crate) fn prediction_hint(&self, hide_right: bool) -> String {
+        let hidden = pressed(&Key::Right)
+            .filter(|_| hide_right)
+            .map(|stroke| Sequence {
+                leader: false,
+                stroke,
+            });
+        self.shown("prompt.prediction.accept", hidden.as_slice())
     }
 
     pub(crate) fn dialog_prompt_submit(&self, key: &Key) -> bool {

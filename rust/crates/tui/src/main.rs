@@ -67,6 +67,8 @@ mod navigate;
 #[cfg(unix)]
 mod palette;
 #[cfg(unix)]
+mod prediction;
+#[cfg(unix)]
 mod project_form;
 #[cfg(unix)]
 mod project_members;

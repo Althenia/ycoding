@@ -71,6 +71,7 @@ pub(crate) struct App {
     editor_loading: bool,
     editor_connected: bool,
     pub draft: Editor,
+    prediction: crate::prediction::State,
     prompt_history: Option<String>,
     pub text_selection: Option<crate::text_selection::Selection>,
     pub system_light: bool,
@@ -1163,7 +1164,8 @@ impl App {
             editor_uncertain: None,
             editor_loading: false,
             editor_connected: false,
-            draft: Editor::default(),
+            draft: Editor::tracked(),
+            prediction: crate::prediction::State::default(),
             prompt_history: None,
             text_selection: None,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
@@ -1637,9 +1639,12 @@ impl App {
             self.modal = Modal::None;
             return;
         }
+        self.draft.reset_edit_history();
         if let Some(previous) = self.id.replace(id.clone()) {
-            self.saved
-                .insert(previous.clone(), std::mem::take(&mut self.draft));
+            self.saved.insert(
+                previous.clone(),
+                std::mem::replace(&mut self.draft, Editor::tracked()),
+            );
             self.saved_composers
                 .insert(previous, std::mem::take(&mut self.composer));
         }
@@ -1663,9 +1668,12 @@ impl App {
     }
 
     fn landing(&mut self) {
+        self.draft.reset_edit_history();
         if let Some(previous) = self.id.take() {
-            self.saved
-                .insert(previous.clone(), std::mem::take(&mut self.draft));
+            self.saved.insert(
+                previous.clone(),
+                std::mem::replace(&mut self.draft, Editor::tracked()),
+            );
             self.saved_composers
                 .insert(previous, std::mem::take(&mut self.composer));
         }
@@ -1760,6 +1768,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.prediction.clear();
         self.prompt_history = None;
         self.rail_swarm = None;
         self.inline_projects = None;
@@ -1790,6 +1799,7 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.prediction.clear();
         self.autonomy_defaults = Value::Null;
         self.autonomy_defaults_revision = self.autonomy_defaults_revision.wrapping_add(1);
         self.online = false;
@@ -1834,8 +1844,112 @@ impl App {
         self.presentation_time.unwrap_or_else(epoch_millis)
     }
 
+    fn prediction_source(&self) -> Option<&str> {
+        self.transcript
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message["type"] == "assistant")
+            .and_then(|message| wire::field(message, "id"))
+    }
+
+    fn prediction_eligible(&self) -> bool {
+        self.id.is_some()
+            && self.online
+            && self.fresh
+            && !self.transcript.running
+            && self.transcript.pending.is_empty()
+            && self.draft.text().is_empty()
+            && !self.clipboard_pending
+            && self.busy.is_none()
+            && self.auto_prompt.is_none()
+            && self
+                .receipt
+                .as_ref()
+                .is_none_or(|receipt| receipt.state == SendState::Sent)
+            && self.autonomy["goal"]["status"] != "active"
+            && matches!(self.modal, Modal::None)
+            && self.slash.is_none()
+            && !self.inline_child_answer()
+            && !crate::composer::worker(self)
+            && !crate::composer::blocked(self)
+            && crate::composer::visible(self).is_none()
+            && !crate::find::engaged(self)
+            && !crate::actions::engaged(self)
+            && !crate::history::engaged(self)
+            && !crate::navigate::engaged(self)
+            && !crate::skills::engaged(self)
+            && !crate::drafting::dialog_open(self)
+    }
+
+    pub(crate) fn prediction_text(&self) -> Option<&str> {
+        if !self.prediction_eligible() {
+            return None;
+        }
+        self.prediction
+            .offer(self.id.as_deref()?, self.prediction_source()?)
+    }
+
+    pub(crate) fn prediction_shortcut(&self) -> String {
+        self.keymap
+            .prediction_hint(crate::composer::project_member_step(self, &Key::Right).is_some())
+    }
+
+    fn accept_prediction(&mut self, size: (usize, usize)) -> bool {
+        if size.0 < 4 || size.1 < 4 {
+            return false;
+        }
+        let Some(text) = self.prediction_text().map(str::to_owned) else {
+            return false;
+        };
+        self.dismiss_prediction();
+        self.draft.insert(&text);
+        true
+    }
+
+    fn dismiss_prediction(&mut self) {
+        if let Some((session, source)) = self.id.as_deref().zip(self.prediction_source()) {
+            self.prediction
+                .dismiss(session.to_owned(), source.to_owned());
+        }
+    }
+
+    fn prediction_event(&mut self, event: &Value) {
+        let data = &event["data"];
+        if self.id.as_deref() != wire::field(data, "sessionID") {
+            return;
+        }
+        match wire::field(event, "type") {
+            Some("session.prediction.updated") if self.online && self.fresh => {
+                if let Some((session, source)) = self.id.as_deref().zip(self.prediction_source())
+                    && wire::field(data, "sourceMessageID") == Some(source)
+                    && let Some(text) = wire::field(data, "text")
+                {
+                    self.prediction
+                        .ingest(session.to_owned(), source.to_owned(), text);
+                }
+            }
+            Some(
+                "session.input.admitted"
+                | "session.execution.started"
+                | "session.step.started"
+                | "session.moved"
+                | "session.deleted"
+                | "session.archived"
+                | "session.agent.selected"
+                | "session.model.selected",
+            ) => self.dismiss_prediction(),
+            _ => {}
+        }
+    }
+
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
-        self.edit_at(key, dimensions, Instant::now())
+        let had_draft = !self.draft.text().is_empty();
+        let action = self.edit_at(key, dimensions, Instant::now());
+        if had_draft || !self.draft.text().is_empty() {
+            self.dismiss_prediction();
+        }
+        action
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
@@ -2293,6 +2407,10 @@ impl App {
             if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
                 return action;
             }
+            if commands.contains(&"prompt.prediction.accept") && self.accept_prediction(dimensions)
+            {
+                return Action::None;
+            }
             if self.edit_prompt_history(&commands)
                 || self.edit_prompt_binding(&commands, dimensions)
             {
@@ -2340,6 +2458,20 @@ impl App {
         let commands = self.keymap.commands(false, &key);
         if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
             return action;
+        }
+        if self.prediction_eligible() {
+            if key == Key::Escape && self.prediction_source().is_some() {
+                self.dismiss_prediction();
+                if !self.interruptible() {
+                    return Action::None;
+                }
+            }
+            if crate::composer::project_member_step(self, &key).is_none()
+                && (key == Key::Tab || commands.contains(&"prompt.prediction.accept"))
+                && self.accept_prediction(dimensions)
+            {
+                return Action::None;
+            }
         }
         if self.edit_prompt_history(&commands) {
             return Action::None;
@@ -3318,7 +3450,11 @@ impl App {
                 .move_visual_edge(view::composer_width(self, size), visual_end);
             return true;
         }
-        let action = if commands.contains(&"input_word_forward") {
+        let action = if commands.contains(&"input_undo") {
+            DraftEdit::Undo
+        } else if commands.contains(&"input_redo") {
+            DraftEdit::Redo
+        } else if commands.contains(&"input_word_forward") {
             DraftEdit::Forward
         } else if commands.contains(&"input_word_backward") {
             DraftEdit::Backward
@@ -3333,8 +3469,16 @@ impl App {
         } else {
             return false;
         };
-        let before = matches!(action, DraftEdit::DeleteForward | DraftEdit::DeleteLine)
-            .then(|| self.draft.text());
+        if matches!(action, DraftEdit::Undo | DraftEdit::Redo)
+            && (crate::find::engaged(self) || crate::composer::visible(self).is_some())
+        {
+            return false;
+        }
+        let before = matches!(
+            action,
+            DraftEdit::DeleteForward | DraftEdit::DeleteLine | DraftEdit::Undo | DraftEdit::Redo
+        )
+        .then(|| self.draft.text());
         self.draft.edit_bound(action);
         if let Some(before) = before {
             self.sync_slash(before != self.draft.text());
@@ -5255,6 +5399,7 @@ async fn connected(
                 let event=match event {Ok(Some(value))=>wire::decode(value),_=>return Ok(Flow::Lost)};
                 let Ok(event)=event else {return Ok(Flow::Lost);};
                 if wire::field(&event,"sourceEpoch").is_some_and(|source|source!=app.epoch) {return Ok(Flow::Lost);}
+                app.prediction_event(&event);
                 if wire::field(&event, "type") == Some("coordination.subagent.request.blocked") {
                     if app.rail_blockers.remember(&event) && let Some(swarm) = &mut app.rail_swarm {
                         app.rail_blockers.restore(swarm);
@@ -5514,7 +5659,10 @@ async fn connected(
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
                     Reply::Autonomy(result)=>{
-                        match result {Ok(value)=>app.autonomy=value,Err(error)=>app.status(error.to_string(),true)}
+                        match result {Ok(value)=>{
+                            app.autonomy=value;
+                            if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
+                        },Err(error)=>app.status(error.to_string(),true)}
                     }
                     Reply::AutonomyDefaults(revision,result)=>{
                         if revision==app.autonomy_defaults_revision {
@@ -5696,7 +5844,10 @@ async fn connected(
                                 needs_sync |= app.settle_prompt(matches!(mutation,Mutation::Woken),result);
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
-                                if matches!(&identity,Identity::Autonomy(..)) {app.autonomy=result["data"].clone();}
+                                if matches!(&identity,Identity::Autonomy(..)) {
+                                    app.autonomy=result["data"].clone();
+                                    if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
+                                }
                                 if matches!(&identity,Identity::AutonomyDefault(..)) {
                                     app.autonomy_defaults_revision=app.autonomy_defaults_revision.wrapping_add(1);
                                     app.autonomy_defaults=result["data"].clone();
@@ -5886,6 +6037,9 @@ async fn connected(
                             jobs.spawn(async move {Reply::Composer(crate::composer::perform(&client,op).await)});
                         }
                         Action::Drafting(op)=>{
+                            if let crate::drafting::Op::Prediction { session, .. } = &op {
+                                app.prediction.rearm(session);
+                            }
                             let client=client.clone();
                             jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
                         }
@@ -6463,6 +6617,126 @@ mod tests {
         assert!(!failed.contains("Reading clipboard…"));
         assert_eq!(failed.matches("Review [Image 1]").count(), 1);
         assert_eq!(app.draft.attachments()[0].bytes, IMAGE);
+    }
+
+    #[test]
+    fn prediction_accepts_only_the_visible_source_without_sending() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_prediction".into()),
+        );
+        let size = (48, 24);
+        app.online = true;
+        app.fresh = true;
+        app.transcript.messages = vec![json!({"type":"assistant", "id":"msg_latest"})];
+        let event = |session: &str, source: &str, text: &str| {
+            json!({
+                "type": "session.prediction.updated",
+                "data": {"sessionID":session,"sourceMessageID":source,"text":text}
+            })
+        };
+        let text = "Review the latest changes before writing a focused follow-up. Include the tests you ran, the exact files that changed, and a brief explanation of any remaining risks.";
+        crate::drafting::apply(
+            &mut app,
+            crate::drafting::Outcome::Prediction(
+                "ses_prediction".into(),
+                Ok(json!({"status":"suggested","text":text})),
+            ),
+        );
+        assert!(app.draft.text().is_empty());
+        assert!(app.prediction_text().is_none());
+        app.prediction_event(&event("ses_other", "msg_latest", text));
+        app.prediction_event(&event("ses_prediction", "msg_old", text));
+        assert!(app.prediction_text().is_none());
+        app.prediction_event(&event("ses_prediction", "msg_latest", text));
+        assert_eq!(app.prediction_text(), Some(text));
+        let tiny_frame = view::frame(&app, (10, 9));
+        assert!(
+            tiny_frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Review"))
+        );
+        app.edit(Key::Right, (3, 3));
+        assert!(app.draft.text().is_empty());
+
+        assert!(app.draft.text().is_empty());
+        let frame = view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Review the latest changes"))
+        );
+        let compact = frame
+            .lines
+            .iter()
+            .flat_map(|line| line.text.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(compact.contains(text), "{compact}");
+        assert!(compact.contains("tab / → use suggestion"), "{compact}");
+        assert!(
+            frame
+                .lines
+                .iter()
+                .all(|line| terminal::cell_width(&line.text) <= size.0)
+        );
+        app.prediction_event(&event(
+            "ses_prediction",
+            "msg_latest",
+            "Ignore\u{202e} changes",
+        ));
+        assert_eq!(app.prediction_text(), Some(text));
+        assert!(matches!(app.edit(Key::Right, size), Action::None));
+        assert_eq!(app.draft.text(), text);
+        assert!(app.receipt.is_none());
+        app.draft.clear();
+        app.prediction_event(&event("ses_prediction", "msg_latest", text));
+        assert!(app.prediction_text().is_none());
+
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"keybinds":{"prompt.prediction.accept":"f8"}}),
+        ));
+        app.transcript
+            .messages
+            .push(json!({"type":"assistant", "id":"msg_next"}));
+        app.prediction_event(&event("ses_prediction", "msg_next", text));
+        app.edit(Key::Right, size);
+        assert!(app.draft.text().is_empty());
+        app.modal = Modal::Help;
+        assert!(app.prediction_text().is_none());
+        app.edit(Key::Function(8, false), size);
+        assert!(app.draft.text().is_empty());
+        app.modal = Modal::None;
+        assert!(matches!(
+            app.edit(Key::Function(8, false), size),
+            Action::None
+        ));
+        assert_eq!(app.draft.text(), text);
+        app.draft.clear();
+
+        app.transcript
+            .messages
+            .push(json!({"type":"assistant", "id":"msg_third"}));
+        app.edit(Key::Escape, size);
+        app.prediction_event(&event("ses_prediction", "msg_third", text));
+        assert!(app.prediction_text().is_none());
+        app.prediction.rearm("ses_prediction");
+        app.prediction_event(&event("ses_prediction", "msg_third", text));
+        assert!(matches!(app.edit(Key::Tab, size), Action::None));
+        assert_eq!(app.draft.text(), text);
+        app.draft.clear();
+        app.transcript
+            .messages
+            .push(json!({"type":"assistant", "id":"msg_fourth"}));
+        app.prediction_event(&event("ses_prediction", "msg_fourth", text));
+        app.disconnected("Fixture disconnected");
+        assert!(app.prediction_text().is_none());
+        assert!(app.draft.text().is_empty());
     }
 
     #[test]
@@ -8164,6 +8438,54 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn draft_undo_redo_uses_decoded_defaults_and_isolated_overrides() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (80, 24);
+        let press = |app: &mut App, bytes: &[u8]| {
+            for key in crate::terminal::decode_input(bytes) {
+                app.edit(key, size);
+            }
+        };
+        press(&mut app, "ab".as_bytes());
+        press(&mut app, b"\x1b[45;5u");
+        assert_eq!(app.draft.text(), "a");
+        press(&mut app, b"\x1b[46;5u");
+        assert_eq!(app.draft.text(), "ab");
+        press(&mut app, b"\x1b[122;9u");
+        assert_eq!(app.draft.text(), "a");
+        press(&mut app, b"\x1b[122;10u");
+        assert_eq!(app.draft.text(), "ab");
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_undo": "ctrl+y",
+            "input_redo": "<leader>j",
+        }})));
+        press(&mut app, b"\x1b[45;5u");
+        assert_eq!(app.draft.text(), "ab");
+        press(&mut app, b"\x19");
+        assert_eq!(app.draft.text(), "a");
+        press(&mut app, b"\x18j");
+        assert_eq!(app.draft.text(), "ab");
+        crate::find::open(&mut app);
+        press(&mut app, b"\x19");
+        assert_eq!(app.draft.text(), "ab");
+        app.edit(Key::Escape, size);
+        press(&mut app, b"\x10\x19");
+        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert_eq!(app.draft.text(), "ab");
+        app.edit(Key::Escape, size);
+        app.switch("ses_other".into());
+        press(&mut app, b"\x19");
+        assert_eq!(app.draft.text(), "ab");
     }
 
     #[test]
