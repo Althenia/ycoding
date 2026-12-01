@@ -429,8 +429,22 @@ jobs:
         # The pinned GPUI revision uses the upstream 1.100.0 toolchain.
         run: rustup toolchain install 1.100.0 --profile minimal
 
+      - name: Check native Desktop and acceptance targets
+        id: desktop-compile
+        if: steps.gpui-rust.outcome == 'success'
+        timeout-minutes: 10
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+          DESKTOP_VISUAL_CAPTURE: ${{ inputs.desktop_visual_capture }}
+        run: |
+          targets=(--tests --example appkit_smoke)
+          if [[ "$DESKTOP_VISUAL_CAPTURE" == "true" ]]; then
+            targets+=(--features visual-fixture --example visual_scene)
+          fi
+          cargo check --locked --manifest-path rust/Cargo.toml -p ycoding-desktop "${targets[@]}"
+
       - name: Test native Desktop
-        if: needs.build-inputs.outputs.appkit != 'false'
+        if: steps.desktop-compile.outcome == 'success'
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast
@@ -441,7 +455,7 @@ jobs:
           cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
 
       - name: Exercise the main-thread AppKit GPUI window
-        if: ${{ !cancelled() && needs.build-inputs.outputs.appkit != 'false' && steps.gpui-rust.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.desktop-compile.outcome == 'success' }}
         timeout-minutes: 5
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
@@ -449,7 +463,7 @@ jobs:
 
       - name: Build the native visual acceptance harness
         id: desktop-visual-build
-        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.gpui-rust.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-compile.outcome == 'success' }}
         timeout-minutes: 10
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
