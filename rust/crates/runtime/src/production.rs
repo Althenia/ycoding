@@ -2314,6 +2314,18 @@ impl Factory {
                         )),
                     },
                 ).with_composition_verification().with_operator_approvals(roots.state.clone());
+                #[cfg(target_os = "linux")]
+                let engine = if prepared.disk.capabilities.allows_instruction(
+                    &roots.config.join("AGENTS.md").to_string_lossy().as_ref().into(),
+                    ycoding_core::resources::config::capabilities::InstructionSource::Global,
+                ) {
+                    let key = harness_directory.parent().and_then(|path| path.file_name())
+                        .and_then(|name| name.to_str())
+                        .ok_or_else(|| unavailable("harness repository identity"))?;
+                    engine.with_canonical_agents(roots.clone(), key.to_owned())
+                } else {
+                    engine
+                };
                 runner.install_harness(
                     ycoding_core::session::runner::harness_hooks::Hooks {
                         controller: Arc::new(engine),

@@ -1476,3 +1476,140 @@ async fn reflection_never_writes_verification_into_the_okf_concept() {
         assert!(content.contains("verified: []"), "{content}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn verified_canonical_adoption_changes_only_exactly_approved_user_instructions() {
+    use ycoding_core::{
+        harness::{CANONICAL_AGENTS, resources::rollback_committed},
+        resources::{config::Roots, instruction_discovery},
+    };
+    const BEFORE: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const AFTER: &str = "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282";
+    let repo = format!("repo_{}", "a".repeat(64));
+    for (grant, conflict, expected) in [
+        (Some(("user", AFTER)), false, None),
+        (None, false, Some("canonical-approval-required")),
+        (
+            Some(("repository", AFTER)),
+            false,
+            Some("canonical-approval-required"),
+        ),
+        (
+            Some(("user", BEFORE)),
+            false,
+            Some("canonical-approval-required"),
+        ),
+        (Some(("user", AFTER)), true, Some("canonical-conflict")),
+    ] {
+        let dir = Dir::new();
+        let roots = Roots::development(&dir.0).unwrap();
+        roots.initialize().unwrap();
+        let source = roots.config.join("AGENTS.md");
+        let approvals = roots.state.join("harness/approvals.json");
+        fs::write(&source, "abc").unwrap();
+        let write_grant = |scope: &str, before: &str, after: &str| {
+            fs::create_dir_all(approvals.parent().unwrap()).unwrap();
+            fs::write(
+                &approvals,
+                serde_json::json!({
+                    "schemaVersion": 1,
+                    "plugins": [],
+                    "resources": [{
+                        "repositoryId": repo, "scope": scope, "path": "AGENTS.md",
+                        "beforeSha256": before, "afterSha256": after,
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        if let Some((scope, after)) = grant {
+            // An otherwise valid grant for a different replacement remains non-authorizing.
+            write_grant(
+                scope,
+                BEFORE,
+                if after == BEFORE {
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                } else {
+                    after
+                },
+            );
+        }
+        let source_at_probe = source.clone();
+        let mut rig = Setup::new(Box::new(move |base| {
+            assert_eq!(
+                base.harness.items[&Component::SystemPrompt][0].content,
+                "abc"
+            );
+            if conflict {
+                fs::write(&source_at_probe, "owner edit").unwrap();
+            }
+            vec![candidate(
+                "replace-source",
+                base,
+                vec![edit(Component::SystemPrompt, CANONICAL_AGENTS, "xyz")],
+            )]
+        }))
+        .rig();
+        rig.engine = rig
+            .engine
+            .with_composition_verification()
+            .with_canonical_agents(roots.clone(), repo.clone());
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+        assert!(
+            prepared
+                .probes
+                .iter()
+                .any(|probe| probe.candidate.starts_with("verify-"))
+        );
+        assert!(prepared.adopted.is_empty());
+        assert_eq!(prepared.version, rules::genesis());
+        if let Some(reason) = expected {
+            assert_eq!(
+                rig.events.details().last(),
+                Some(&Detail::Skipped(reason.into()))
+            );
+            assert_eq!(
+                fs::read_to_string(&source).unwrap(),
+                if conflict { "owner edit" } else { "abc" }
+            );
+        } else {
+            assert_eq!(rig.events.details().last(), Some(&Detail::CanonicalAdopted));
+            let options = instruction_discovery::Options {
+                directory: dir.0.clone(),
+                project_root: dir.0.clone(),
+                global_config: roots.config.clone(),
+                project: false,
+                max_bytes: None,
+            };
+            assert!(
+                instruction_discovery::observe(&options)
+                    .render(None, &options)
+                    .unwrap()
+                    .contains("xyz")
+            );
+            let journal = roots
+                .data
+                .join("repositories")
+                .join(&repo)
+                .join("harness/adoptions");
+            let entry = fs::read_dir(journal)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            write_grant("user", AFTER, BEFORE);
+            rollback_committed(
+                &roots,
+                &repo,
+                entry.file_stem().unwrap().to_str().unwrap(),
+                b"abc",
+                b"xyz",
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&source).unwrap(), "abc");
+        }
+    }
+}

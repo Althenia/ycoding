@@ -99,6 +99,7 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
         )))
     };
     match &event.detail {
+        Detail::CanonicalAdopted => evaluated(0, false, None),
         Detail::Skipped(reason) => {
             let reason = match reason.as_str() {
                 known @ ("disabled"
@@ -108,7 +109,11 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
                 | "no-probe-results"
                 | "no-improvement"
                 | "no-change"
-                | "conflict") => known,
+                | "conflict"
+                | "canonical-approval-required"
+                | "canonical-conflict"
+                | "canonical-unavailable"
+                | "canonical-unsupported") => known,
                 value if value.starts_with("conflict: ") => "conflict",
                 _ => "unknown",
             };

@@ -77,6 +77,7 @@ pub fn apply(
                 .get(&component)
                 .into_iter()
                 .flatten()
+                .filter(|item| !item.key.starts_with("canonical:"))
                 .map(move |item| {
                     guidance(
                         format!("Harness {}", component.as_str()),

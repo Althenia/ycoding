@@ -305,13 +305,21 @@ fn instructions(base: Option<String>, harness: &Harness) -> String {
                 .filter(|items| !items.is_empty())?;
             let body = items
                 .iter()
+                .filter(|item| item.key != crate::harness::CANONICAL_AGENTS)
                 .map(|item| format!("### {}\n{}", item.key, item.content))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            Some(format!("## Harness {}\n{body}", component.as_str()))
+            (!body.is_empty()).then(|| format!("## Harness {}\n{body}", component.as_str()))
         })
         .collect::<Vec<_>>();
-    [base.filter(|base| !base.trim().is_empty())]
+    let canonical = harness
+        .items
+        .get(&Component::SystemPrompt)
+        .into_iter()
+        .flatten()
+        .find(|item| item.key == crate::harness::CANONICAL_AGENTS)
+        .map(|item| format!("Instructions from: AGENTS.md\n{}", item.content));
+    [base.filter(|base| !base.trim().is_empty()), canonical]
         .into_iter()
         .flatten()
         .chain([DRY_RUN.to_owned()])

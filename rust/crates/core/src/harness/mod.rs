@@ -30,3 +30,6 @@ pub use service::{
 pub use settings::Settings;
 pub use store::FileVersions;
 pub use version::{Ceiling, Edit, Harness, Item, Op, Version, VersionId};
+
+/// Reserved for a literal replacement of the global instruction source.
+pub const CANONICAL_AGENTS: &str = "canonical:user:AGENTS.md";

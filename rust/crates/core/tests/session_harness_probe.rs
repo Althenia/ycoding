@@ -232,6 +232,47 @@ async fn probe_appends_replayed_harness_items_and_quotes_the_task() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matched_probe_replaces_the_canonical_instruction_block() {
+    const KEY: &str = "canonical:user:AGENTS.md";
+    let fake = Fake::new(&[Some("plan"), Some("plan")]);
+    let (_fixture, dependencies) = fixture(&fake).await;
+    let prober = prober(dependencies);
+    let task = task("verify an edit", &[]);
+    let base = version(&[set(Component::SystemPrompt, KEY, "Original instruction.")]);
+    let candidate = candidate(
+        &base,
+        "canonical-edit",
+        vec![set(Component::SystemPrompt, KEY, "Revised instruction.")],
+    );
+    let (_, replay) = prober
+        .baseline(&task, &base.harness, budget(100_000, 60_000))
+        .await
+        .unwrap();
+    prober
+        .probe(&task, &candidate, &replay, budget(100_000, 60_000))
+        .await
+        .unwrap();
+    let seen = fake.seen.lock().unwrap();
+    assert!(
+        seen[0]
+            .system
+            .contains("Instructions from: AGENTS.md\nOriginal instruction.")
+    );
+    assert!(
+        seen[1]
+            .system
+            .contains("Instructions from: AGENTS.md\nRevised instruction.")
+    );
+    assert_eq!(
+        seen[0]
+            .system
+            .replace("Original instruction.", "Revised instruction."),
+        seen[1].system,
+    );
+    assert!(!seen[1].system.contains(KEY));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exhausted_budget_refuses_to_start_a_replay() {
     let fake = Fake::new(&[Some("plan")]);
     let (_fixture, dependencies) = fixture(&fake).await;

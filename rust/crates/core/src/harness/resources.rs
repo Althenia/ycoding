@@ -32,6 +32,11 @@ pub struct Applied {
     transaction: String,
 }
 
+pub(super) fn snapshot_global_agents(roots: &Roots) -> Result<Vec<u8>, Error> {
+    let directory = open_directory(&roots.config)?;
+    read(&anchored(&directory).join("AGENTS.md"))
+}
+
 pub fn apply(roots: &Roots, proposal: Proposal<'_>) -> Result<Applied, Error> {
     apply_with_lineage(roots, proposal, None)
 }

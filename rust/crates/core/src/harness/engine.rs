@@ -32,6 +32,8 @@ pub struct Engine {
     compositions: Mutex<HashMap<session::Id, Composition>>,
     verify_composition: bool,
     operator_state: Option<std::path::PathBuf>,
+    #[cfg(target_os = "linux")]
+    canonical: Option<(crate::resources::config::Roots, String)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -95,6 +97,8 @@ impl Engine {
             compositions: Mutex::new(HashMap::new()),
             verify_composition: false,
             operator_state: None,
+            #[cfg(target_os = "linux")]
+            canonical: None,
         }
     }
 
@@ -105,6 +109,16 @@ impl Engine {
 
     pub fn with_operator_approvals(mut self, state: std::path::PathBuf) -> Self {
         self.operator_state = Some(state);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_canonical_agents(
+        mut self,
+        roots: crate::resources::config::Roots,
+        repository: String,
+    ) -> Self {
+        self.canonical = Some((roots, repository));
         self
     }
 
@@ -185,7 +199,31 @@ impl Engine {
         } else {
             1
         };
+        #[cfg(target_os = "linux")]
+        let canonical = self.canonical.as_ref().and_then(|(roots, repository)| {
+            let bytes = super::resources::snapshot_global_agents(roots).ok()?;
+            let content = String::from_utf8(bytes).ok()?;
+            if content.len() > run.ceiling.max_item_bytes
+                || content.len() > crate::resources::instruction_discovery::DEFAULT_MAX_BYTES
+            {
+                return None;
+            }
+            Some((roots, repository, content))
+        });
         let mut working = origin.clone();
+        #[cfg(target_os = "linux")]
+        if let Some((_, _, content)) = &canonical {
+            working
+                .harness
+                .items
+                .entry(Component::SystemPrompt)
+                .or_default()
+                .push(super::Item {
+                    key: super::CANONICAL_AGENTS.into(),
+                    content: content.clone(),
+                });
+            working.id = rules::identify(working.parent.as_ref(), &working.harness);
+        }
         let mut adopted: Vec<Edit> = Vec::new();
         let mut stopped = (Stage::Compose, "no-improvement");
         for _ in 0..rounds {
@@ -195,6 +233,70 @@ impl Engine {
                     break;
                 }
                 Round::Kept(edits) => {
+                    if edits.iter().any(|edit| edit.key.starts_with("canonical:")) {
+                        let reason = "canonical-unsupported";
+                        if adopted.is_empty()
+                            && self.verify_composition
+                            && let [edit] = edits.as_slice()
+                            && edit.key == super::CANONICAL_AGENTS
+                            && edit.component == Component::SystemPrompt
+                            && let super::Op::Set(after) = &edit.op
+                        {
+                            #[cfg(target_os = "linux")]
+                            if let Some((roots, repository, before)) = &canonical {
+                                let result = super::resources::apply(
+                                    roots,
+                                    super::resources::Proposal {
+                                        repository,
+                                        scope: super::approvals::Scope::User,
+                                        path: "AGENTS.md",
+                                        before: before.as_bytes(),
+                                        after: after.as_bytes(),
+                                    },
+                                )
+                                .and_then(super::resources::Applied::commit);
+                                let reason = match result {
+                                    Ok(()) => {
+                                        self.emit(
+                                            &run.task.session,
+                                            Stage::Adopt,
+                                            Detail::CanonicalAdopted,
+                                        );
+                                        return Ok(Prepared {
+                                            version: origin,
+                                            adopted: vec![],
+                                            baseline: run.baseline,
+                                            probes: run.probes,
+                                            lessons: run.lessons,
+                                        });
+                                    }
+                                    Err(Error::Denied(_)) => "canonical-approval-required",
+                                    Err(Error::Conflict(_)) => "canonical-conflict",
+                                    Err(_) => "canonical-unavailable",
+                                };
+                                let task = run.task.clone();
+                                let lessons = run.lessons.clone();
+                                return Ok(self.skipped(
+                                    Some(run),
+                                    &task,
+                                    Stage::Adopt,
+                                    reason,
+                                    origin,
+                                    &lessons,
+                                ));
+                            }
+                        }
+                        let task = run.task.clone();
+                        let lessons = run.lessons.clone();
+                        return Ok(self.skipped(
+                            Some(run),
+                            &task,
+                            Stage::Adopt,
+                            reason,
+                            origin,
+                            &lessons,
+                        ));
+                    }
                     let harness = rules::admit(&run.ceiling, &working.harness, &edits)?;
                     adopted.extend(edits);
                     working = Version {
@@ -219,6 +321,13 @@ impl Engine {
         if adopted.is_empty() {
             return Ok(self.skipped(Some(run), &task, stopped.0, stopped.1, origin, &lessons));
         }
+        if let Some(items) = working.harness.items.get_mut(&Component::SystemPrompt) {
+            items.retain(|item| item.key != super::CANONICAL_AGENTS);
+            if items.is_empty() {
+                working.harness.items.remove(&Component::SystemPrompt);
+            }
+        }
+        working.id = rules::identify(working.parent.as_ref(), &working.harness);
         if working.harness == origin.harness {
             return Ok(self.skipped(
                 Some(run),
@@ -604,6 +713,11 @@ fn screen(
             candidate.base == base.id
                 && !candidate.edits.is_empty()
                 && !candidate.id.trim().is_empty()
+                && (candidate.edits.len() == 1
+                    || candidate
+                        .edits
+                        .iter()
+                        .all(|edit| !edit.key.starts_with("canonical:")))
                 && seen.insert(candidate.id.clone())
         })
         .filter_map(|mut candidate| {
