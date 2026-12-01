@@ -211,6 +211,11 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
     .toContain("macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft")
   expect(mac.find((step) => step.name === "Exercise the main-thread AppKit GPUI window")?.run)
     .toBe("cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke")
+  const capture = mac.find((step) => step.name === "Capture synthetic AppKit Desktop scenes")
+  expect(capture?.run).toContain("cargo build --locked")
+  expect(capture?.run).not.toContain("cargo run")
+  const upload = mac.find((step) => step.name === "Upload synthetic Desktop scene captures")
+  expect(yamlFields(upload?.with)["if-no-files-found"]).toBe("error")
 })
 
 test("standalone Web tags verify an artifact and only opted-in full releases can deploy", () => {

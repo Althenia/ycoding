@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, ptr::NonNull, rc::Rc, sync::OnceLock};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull, rc::Rc, sync::OnceLock};
 
 use gpui::{App, FocusHandle, Focusable, NativeView, Window, prelude::*};
 use objc2::{
@@ -238,11 +238,11 @@ unsafe fn pasteboard_image_from(
         if length == 0 || length > crate::ui::DraftImage::MAX_BYTES {
             return Some(Err(TOO_LARGE));
         }
-        let bytes: *const u8 = msg_send![data, bytes];
+        let bytes: *const c_void = msg_send![data, bytes];
         if bytes.is_null() {
             return Some(Err(INVALID));
         }
-        let bytes = std::slice::from_raw_parts(bytes, length);
+        let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), length);
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Some(Err(INVALID));
         }
@@ -353,6 +353,13 @@ fn scroll_class() -> &'static AnyClass {
     })
 }
 
+fn native_string(value: &str) -> Retained<AnyObject> {
+    // Foundation's byte initializer takes a const void pointer; objc2 checks the encoding.
+    let string: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+    let bytes = value.as_ptr().cast::<c_void>();
+    unsafe { msg_send![string, initWithBytes: bytes, length: value.len(), encoding: 4usize] }
+}
+
 fn string(value: *mut AnyObject) -> String {
     if value.is_null() {
         return String::new();
@@ -419,10 +426,7 @@ impl Input {
         let editor: Retained<AnyObject> = unsafe { msg_send![editor_class, new] };
         let scroll: Retained<AnyObject> = unsafe { msg_send![scroll_class(), new] };
         let delegate: Retained<AnyObject> = unsafe { msg_send![delegate_class(), new] };
-        let label_string: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
-        let label_string: Retained<AnyObject> = unsafe {
-            msg_send![label_string, initWithBytes: label.as_ptr(), length: label.len(), encoding: 4usize]
-        };
+        let label_string = native_string(label);
         unsafe {
             let _: () = msg_send![&*editor, setRichText: Bool::NO];
             let _: () = msg_send![&*editor, setAllowsUndo: Bool::YES];
@@ -527,10 +531,7 @@ impl Input {
         if self.text() == value {
             return true;
         }
-        let text: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
-        let text: Retained<AnyObject> = unsafe {
-            msg_send![text, initWithBytes: value.as_ptr(), length: value.len(), encoding: 4usize]
-        };
+        let text = native_string(value);
         unsafe {
             let _: () = msg_send![&*self.editor, setString: &*text];
         }
@@ -549,10 +550,7 @@ impl SecureInput {
             return Err("Protected text input must start on the main thread.".into());
         }
         let field: Retained<AnyObject> = unsafe { msg_send![class!(NSSecureTextField), new] };
-        let label_string: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
-        let label_string: Retained<AnyObject> = unsafe {
-            msg_send![label_string, initWithBytes: label.as_ptr(), length: label.len(), encoding: 4usize]
-        };
+        let label_string = native_string(label);
         unsafe {
             let _: () = msg_send![&*field, setAccessibilityLabel: &*label_string];
         }
@@ -601,10 +599,7 @@ pub fn check_protected_input(window: &mut Window, cx: &mut App) -> Result<(), St
     if !masked.as_bool() {
         return Err("protected field is not an NSSecureTextField".into());
     }
-    let sample: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
-    let sample: Retained<AnyObject> = unsafe {
-        msg_send![sample, initWithBytes: SAMPLE.as_ptr(), length: SAMPLE.len(), encoding: 4usize]
-    };
+    let sample = native_string(SAMPLE);
     unsafe {
         let _: () = msg_send![&*input.field, setStringValue: &*sample];
     }
@@ -649,8 +644,11 @@ mod image_tests {
             assert!(ok.as_bool());
             let png = pasteboard_image_from(board).unwrap().unwrap();
             let length: usize = msg_send![&*data, length];
-            let bytes: *const u8 = msg_send![&*data, bytes];
-            assert_eq!(&*png, std::slice::from_raw_parts(bytes, length));
+            let bytes: *const c_void = msg_send![&*data, bytes];
+            assert_eq!(
+                &*png,
+                std::slice::from_raw_parts(bytes.cast::<u8>(), length)
+            );
 
             let bitmap: *mut AnyObject =
                 msg_send![class!(NSBitmapImageRep), imageRepWithData: &*data];

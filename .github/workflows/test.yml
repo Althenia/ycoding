@@ -454,12 +454,14 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
           outcome=0
           for scene in streaming settings new-chat; do
-            cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene -- "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
+            "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
           done
           for viewport in 1000x600 1180x900 1181x900; do
-            cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene -- streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
+            "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
           done
           exit "$outcome"
 
@@ -472,6 +474,7 @@ jobs:
             ${{ runner.temp }}/gpui-scenes/stitch-*.png
             ${{ runner.temp }}/gpui-scenes/stitch-*.json
           retention-days: 7
+          if-no-files-found: error
 
       - name: Save Rust dependencies
         if: always() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success'

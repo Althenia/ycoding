@@ -28,6 +28,7 @@ impl Render for Usage {
                 Rc::new(move |intent| actions.borrow_mut().push(intent)),
                 window.viewport_size().width,
                 None,
+                None,
             ))
     }
 }
