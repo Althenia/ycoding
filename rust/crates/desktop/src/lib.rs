@@ -32,6 +32,7 @@ pub mod slash;
 pub mod stash;
 pub mod team;
 pub mod ui;
+mod updates;
 pub mod usage;
 mod view;
 pub mod workspace;

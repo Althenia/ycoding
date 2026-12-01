@@ -704,6 +704,7 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         Run::ToggleAnimations => Some(Effect::ToggleAnimations),
         Run::ToggleRail => Some(Effect::ToggleRail),
         Run::ToggleCompanion => Some(Effect::ToggleCompanion),
+        Run::CheckForUpdates => Some(Effect::Intent(Box::new(Intent::CheckForUpdates))),
         Run::RefreshInteraction | Run::RequestChrome | Run::RequestMacos
             if scope.revision.is_some() && scope.session.is_some() =>
         {

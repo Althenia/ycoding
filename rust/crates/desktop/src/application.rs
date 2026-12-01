@@ -319,6 +319,7 @@ enum Job {
         source: ui::ModelSource,
         outcome: Result<Value, WorkspaceError>,
     },
+    UpdateChecked(Result<ui::DesktopUpdate, crate::updates::Error>),
     BackendSettingsRead {
         token: u64,
         revision: u64,
@@ -690,6 +691,24 @@ async fn run(
                         let parent = parent_id.unwrap_or_else(|| session_id.clone());
                         let workspace = workspace.clone();
                         jobs.spawn(async move { Job::Sibling { revision, session_id, forward, outcome: workspace.subagent_ids(&parent).await } });
+                    }
+                    Intent::CheckForUpdates => {
+                        let state = lock(&snapshot);
+                        let checking = state.desktop_update == ui::Read::Loading;
+                        let switching = state.page != ui::Page::Settings;
+                        drop(state);
+                        if switching {
+                            view.cancel_refresh(&mut pending_reads);
+                        }
+                        update(&snapshot, |state| {
+                            state.page = ui::Page::Settings;
+                            if !checking {
+                                state.desktop_update = ui::Read::Loading;
+                            }
+                        });
+                        if !checking {
+                            jobs.spawn(async { Job::UpdateChecked(crate::updates::check(APP_VERSION).await) });
+                        }
                     }
                     Intent::ReadBackendSettings { revision, source } => {
                         if workspace.revision() != Some(revision) { continue; }
@@ -1198,6 +1217,12 @@ async fn run(
                                     }
                                 }
                             }
+                        });
+                    }
+                    Some(Ok(Job::UpdateChecked(outcome))) => {
+                        update(&snapshot, |state| state.desktop_update = match outcome {
+                            Ok(info) => ui::Read::Ready(info),
+                            Err(error) => ui::Read::Failed(error.to_string()),
                         });
                     }
                     Some(Ok(Job::BackendSettingsRead { token, revision, outcome })) => {

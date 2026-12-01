@@ -73,6 +73,7 @@ impl Desktop {
             Mode::Shared => "Closing Desktop leaves its shared backend running.",
         });
         panel = panel.child(self.backend_settings_panel(&state));
+        panel = panel.child(self.desktop_update_panel(&state));
         panel = panel.child(title("Appearance"));
         let mut themes = div().flex().flex_wrap().gap_1();
         for (theme, name, _) in palette::THEMES {
@@ -271,6 +272,66 @@ impl Desktop {
                     .filter(|tab| tab.service().is_none())
                     .map(|tab| self.button(tab.label(), tab.label(), None, Action::System(tab))),
             )
+    }
+
+    fn desktop_update_panel(&self, state: &State) -> Div {
+        let panel = column().gap_1().child(title("Updates")).child(format!(
+            "Current Desktop version {}",
+            crate::application::APP_VERSION
+        ));
+        if state.desktop_update == Read::Loading {
+            return panel.child(
+                div()
+                    .id("desktop-update-checking")
+                    .role(Role::Status)
+                    .child("Checking for updates…"),
+            );
+        }
+        let mut panel = panel.child(self.button(
+            "check-for-desktop-updates",
+            "Check for updates",
+            None,
+            Action::Intent(Intent::CheckForUpdates),
+        ));
+        panel = match &state.desktop_update {
+            Read::Ready(release) => {
+                let status = if release.available {
+                    format!("Update available · v{}", release.version)
+                } else {
+                    format!(
+                        "No newer Desktop release reported · v{} is latest",
+                        release.version
+                    )
+                };
+                let mut report = column().gap_1().child(
+                    div()
+                        .id("desktop-update-result")
+                        .role(Role::Status)
+                        .child(status),
+                );
+                if release.available && !release.desktop_artifacts_listed {
+                    report = report.child("This release does not list both the Desktop archive and its checksum manifest.");
+                }
+                if !release.notes.is_empty() {
+                    report = report.child(view::safe_text(&release.notes));
+                }
+                report = report.child(self.button(
+                    "desktop-release-page",
+                    "Open release page",
+                    None,
+                    Action::OpenDesktopRelease,
+                ));
+                panel.child(report)
+            }
+            Read::Failed(error) => panel.child(
+                div()
+                    .id("desktop-update-error")
+                    .role(Role::Alert)
+                    .child(view::safe_text(error)),
+            ),
+            _ => panel.child("Not checked yet"),
+        };
+        panel
     }
 
     fn backend_settings_panel(&self, state: &State) -> Div {

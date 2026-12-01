@@ -162,6 +162,7 @@ enum Action {
     ApplyModel,
     DefaultModel,
     ServiceForm(services::Form),
+    OpenDesktopRelease,
     BackendSettingsRefresh,
     BackendSettingsChange(ui::BackendSettingsChange),
     System(management::Tab),
@@ -1635,6 +1636,13 @@ impl Desktop {
                 self.model = None;
                 self.profile = None;
                 self.variant = None;
+            }
+            Action::OpenDesktopRelease => {
+                if self.state.page == Page::Settings
+                    && let Read::Ready(release) = &self.state.desktop_update
+                {
+                    cx.open_url(&release.release_url);
+                }
             }
             Action::BackendSettingsRefresh => self.sync_backend_settings(true),
             Action::BackendSettingsChange(change) => {

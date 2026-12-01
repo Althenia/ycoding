@@ -588,16 +588,21 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         "command-companion",
         "toggle-companion",
         "machine-backend",
+        "check-for-updates",
     ] {
         assert!(ids.contains(&id), "{id}");
     }
-    for id in ["command-help", "branch-diff", "check-for-updates"] {
+    for id in ["command-help", "branch-diff"] {
         assert!(!ids.contains(&id), "{id}");
     }
     let effect = |id: &str| {
         let action = list.iter().find(|action| action.id == id).unwrap();
         palette::effect(&action.run, &scope)
     };
+    assert_eq!(
+        effect("check-for-updates"),
+        Some(Effect::Intent(Box::new(Intent::CheckForUpdates)))
+    );
     assert_eq!(
         effect("command-connect"),
         Some(Effect::Panel(management::Tab::Providers))

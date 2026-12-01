@@ -88,6 +88,7 @@ pub struct AtRevision<T> {
 pub struct State {
     pub connection: Connection,
     pub settings: Settings,
+    pub desktop_update: Read<DesktopUpdate>,
     pub backend_settings: Read<AtRevision<BackendSettings>>,
     pub backend_settings_busy: bool,
     pub backend_settings_review: bool,
@@ -304,6 +305,15 @@ impl std::fmt::Debug for ServiceChange {
             .field("service", &self.service())
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DesktopUpdate {
+    pub version: String,
+    pub available: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub desktop_artifacts_listed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1019,6 +1029,7 @@ pub enum Intent {
         parent_id: Option<String>,
         forward: bool,
     },
+    CheckForUpdates,
     ReadBackendSettings {
         revision: u64,
         source: ModelSource,

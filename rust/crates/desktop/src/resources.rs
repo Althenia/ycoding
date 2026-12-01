@@ -398,7 +398,7 @@ impl<'de> Deserialize<'de> for Digests {
     }
 }
 
-fn valid_version(version: &str) -> bool {
+pub(crate) fn valid_version(version: &str) -> bool {
     fn number(value: &str) -> bool {
         !value.is_empty()
             && (value.len() == 1 || !value.starts_with('0'))
