@@ -59,6 +59,7 @@ enum Scene {
     Streaming,
     Settings,
     NewChat,
+    ContextMeter,
 }
 
 impl Scene {
@@ -67,6 +68,7 @@ impl Scene {
             "streaming" => Ok(Self::Streaming),
             "settings" => Ok(Self::Settings),
             "new-chat" => Ok(Self::NewChat),
+            "context-meter" => Ok(Self::ContextMeter),
             _ => Err("unknown visual scene".into()),
         }
     }
@@ -104,11 +106,26 @@ impl Scene {
                 next: None,
             },
         });
-        if !running {
+        if !matches!(self, Self::Streaming | Self::ContextMeter) {
             return state;
         }
         state.chat.selected_session = Some(session.id.clone());
         state.chat.session = Some(session);
+        if self == Self::ContextMeter {
+            state.chat.context = Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: Some(model::ContextReport {
+                    used: 84_000,
+                    limit: 200_000,
+                    breakdown: Vec::new(),
+                    retained_messages: 2,
+                    model: "fixture-model".into(),
+                    provider: "fixture-provider".into(),
+                    stale: None,
+                }),
+            });
+            return state;
+        }
         state.chat.transcript = Read::Ready(ui::AtRevision {
             revision: 1,
             value: vec![
@@ -211,6 +228,37 @@ impl Application for Fixture {
         (self.0.connection.clone(), Vec::new())
     }
     fn shutdown(&self) {}
+}
+
+fn validate_context_meter_geometry(geometry: &Geometry) -> Result<[f32; 4], String> {
+    let bounds = |id: &str| {
+        geometry
+            .get(id)
+            .copied()
+            .ok_or_else(|| format!("Context meter fixture is missing {id}"))
+    };
+    let button = bounds("companion-context")?;
+    let ring = bounds("companion-context-ring")?;
+    let values = bounds("companion-context-values")?;
+    let within_button = |part: [f32; 4]| {
+        part[0] >= button[0]
+            && part[1] >= button[1]
+            && part[0] + part[2] <= button[0] + button[2]
+            && part[1] + part[3] <= button[1] + button[3]
+    };
+    if ring[2] != 24.
+        || ring[3] != 24.
+        || values[0] < ring[0] + ring[2]
+        || values[2] <= 0.
+        || values[3] < 24.
+        || !within_button(ring)
+        || !within_button(values)
+    {
+        return Err(format!(
+            "Context meter geometry mismatch. Button {button:?}, ring {ring:?}, values {values:?}"
+        ));
+    }
+    Ok(ring)
 }
 
 pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
@@ -316,6 +364,35 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
                     |(viewport, scale, docked, display, image)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
+                        if scene == Scene::ContextMeter {
+                            let viewport = (f32::from(viewport.width), f32::from(viewport.height));
+                            if viewport != (f32::from(width), f32::from(height)) {
+                                return Err(format!(
+                                    "Context meter requires a realized {width}×{height} viewport. Measured {viewport:?}"
+                                ));
+                            }
+                            let ring = validate_context_meter_geometry(
+                                geometry.as_ref().ok_or("Missing Context meter geometry")?,
+                            )?;
+                            let palette = presentation::shell_palette("dark", true);
+                            let pixel_matches = |x: f32, y: f32, expected: u32| {
+                                let x = (x * scale).floor() as u32;
+                                let y = (y * scale).floor() as u32;
+                                if x >= image.width() || y >= image.height() {
+                                    return false;
+                                }
+                                let [r, g, b, _] = image.get_pixel(x, y).0;
+                                [r, g, b].into_iter().zip([16, 8, 0]).all(|(actual, shift)| {
+                                    actual.abs_diff((expected >> shift) as u8) <= 24
+                                })
+                            };
+                            // A clockwise 42% sweep covers three o'clock and leaves nine o'clock on the track.
+                            if !pixel_matches(ring[0] + 21., ring[1] + 12., palette.green_graphic)
+                                || !pixel_matches(ring[0] + 3., ring[1] + 12., palette.field_edge)
+                            {
+                                return Err("Context meter raster did not show the expected sweep and track".into());
+                            }
+                        }
                         let manifest = serde_json::json!({
                             "scene": scene_name,
                             "appearance": "dark",
