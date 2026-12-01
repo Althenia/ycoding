@@ -8799,6 +8799,71 @@ mod tests {
     }
 
     #[test]
+    fn diff_help_returns_to_the_same_viewer_for_default_and_custom_keys() {
+        for (configured, open) in [(false, '?'), (true, 'h')] {
+            let mut app = App::new(
+                Location {
+                    directory: "/landing".into(),
+                    workspace_id: None,
+                },
+                Selection::Home,
+            );
+            if configured {
+                app.apply_settings(crate::settings::Settings::with(json!({
+                    "keybinds":{"diff_help":"h","diff_next_hunk":"j"}
+                })));
+            }
+            let size = (110, 50);
+            app.draft.insert("/diff");
+            assert!(matches!(app.edit(Key::Enter, size), Action::History(_)));
+            let patch = format!(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,90 +1,90 @@\n{}",
+                " old line\n".repeat(90)
+            );
+            app.history.diff.as_mut().unwrap().loaded(Ok(json!({"data":[{
+                "file":"src/lib.rs","patch":patch,"additions":0,"deletions":0,"status":"modified"
+            }]})));
+            app.edit(Key::PageDown, size);
+            let scroll = app.history.diff.as_ref().unwrap().scroll;
+            assert!(scroll > 0);
+            let render =
+                |app: &App| crate::testing::encode(&view::frame(app, size), (0, 0, size.0, size.1));
+            let before = render(&app);
+            if configured {
+                app.edit(Key::Char('?'), size);
+                assert_eq!(render(&app), before);
+            }
+            app.edit(Key::Char(open), size);
+            let help = view::frame(&app, size);
+            let lines = help
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>();
+            assert!(lines.iter().any(|row| row.contains("Diff shortcuts")));
+            assert!(lines.iter().any(|row| row.contains("Key")
+                && row.contains("Action")
+                && row.contains("Description")));
+            assert!(lines.iter().any(|row| row.contains("Mark reviewed")));
+            assert!(
+                lines
+                    .iter()
+                    .any(|row| row.contains("E    Expand all folders"))
+            );
+            assert!(lines.iter().any(|row| row.contains(if configured {
+                "j    Next hunk"
+            } else {
+                "]    Next hunk"
+            })));
+            app.edit(Key::Char('q'), size);
+            app.edit(Key::PageDown, size);
+            app.edit(Key::Escape, size);
+            assert_eq!(app.history.diff.as_ref().unwrap().scroll, scroll);
+            assert_eq!(render(&app), before);
+        }
+    }
+
+    #[test]
     fn diff_route_uses_named_keys_and_keeps_the_source_prompt_separate() {
         let mut app = App::new(
             Location {

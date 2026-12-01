@@ -131,6 +131,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("diff_single_patch", "s"),
     ("diff_switch_source", "d"),
     ("diff_toggle_view", "v"),
+    ("diff_help", "?"),
 ];
 
 const COMMANDS: &[(&str, Command)] = &[
@@ -348,6 +349,7 @@ impl Keymap {
                 "diff_single_patch" => Key::Char('s'),
                 "diff_switch_source" => Key::Char('d'),
                 "diff_toggle_view" => Key::Char('v'),
+                "diff_help" => Key::Char('?'),
                 _ => return None,
             })
         }) {
@@ -359,7 +361,9 @@ impl Keymap {
             | Key::Left
             | Key::Right
             | Key::Tab
-            | Key::Char('q' | ' ' | 'E' | '[' | ']' | 'n' | 'p' | 'b' | 's' | 'd' | 'v') => None,
+            | Key::Char('q' | ' ' | 'E' | '[' | ']' | 'n' | 'p' | 'b' | 's' | 'd' | 'v' | '?') => {
+                None
+            }
             _ => Some(key.clone()),
         }
     }

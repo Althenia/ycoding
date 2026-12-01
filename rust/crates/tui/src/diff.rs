@@ -16,6 +16,61 @@ const SOURCES: [(&str, &str, &str); 2] = [
         "Show changes compared to main branch",
     ),
 ];
+const HELP: [(&str, &str, &str); 12] = [
+    ("diff_close", "Close viewer", "Quit the diff viewer"),
+    (
+        "diff_switch_focus",
+        "Focus file tree",
+        "Move keyboard focus between the file tree and patch pane",
+    ),
+    ("diff_next_hunk", "Next hunk", "Jump to the next diff hunk"),
+    (
+        "diff_previous_hunk",
+        "Previous hunk",
+        "Jump to the previous diff hunk",
+    ),
+    (
+        "diff_next_file",
+        "Next file",
+        "Select the next changed file in file-tree order",
+    ),
+    (
+        "diff_previous_file",
+        "Previous file",
+        "Select the previous changed file in file-tree order",
+    ),
+    (
+        "diff_toggle_file_tree",
+        "Toggle file tree",
+        "Show or hide the file tree sidebar",
+    ),
+    (
+        "diff_single_patch",
+        "Toggle patches",
+        "Switch between one selected patch and all patches",
+    ),
+    (
+        "diff_switch_source",
+        "Switch source",
+        "Choose working tree or main branch changes",
+    ),
+    (
+        "diff_toggle_view",
+        "Toggle view",
+        "Switch between split and unified diff layout",
+    ),
+    (
+        "diff_expand_all",
+        "Expand all folders",
+        "Open every folder in the file tree",
+    ),
+    (
+        "",
+        "Mark reviewed",
+        "Toggle reviewed state for the selected file",
+    ),
+];
+
 const TREE: usize = 32;
 const BACKGROUND: Color = rgb(21, 24, 29);
 const TEXT: Color = rgb(242, 244, 247);
@@ -61,6 +116,7 @@ pub(crate) struct Diff {
     tree_offset: usize,
     collapsed: BTreeSet<usize>,
     source_choice: Option<usize>,
+    help_offset: Option<usize>,
     single: bool,
     single_file: Option<usize>,
     view_override: Option<bool>,
@@ -86,6 +142,7 @@ impl Diff {
             tree_offset: 0,
             collapsed: BTreeSet::new(),
             source_choice: None,
+            help_offset: None,
             single: false,
             single_file: None,
             view_override: None,
@@ -256,6 +313,114 @@ impl Diff {
         }
     }
 
+    fn help_geometry((width, height): (usize, usize)) -> (usize, usize, usize) {
+        let panel = if width < 100 {
+            width
+        } else {
+            dialog::PANEL_WIDTH
+        };
+        let top = (height / 4).min(height.saturating_sub(6));
+        ((width - panel) / 2, top, panel)
+    }
+
+    fn help_columns(width: usize) -> (usize, usize, usize) {
+        let key = 2.min(width / 4);
+        let action = key + (width / 5).clamp(1, 5);
+        let description = action + (width / 3).clamp(1, 22);
+        (key, action, description)
+    }
+
+    fn help_rows(width: usize, keymap: &crate::keymap::Keymap) -> Vec<Line> {
+        let (key, action, description) = Self::help_columns(width);
+        let plain = style(dialog::TEXT, PANEL, false);
+        let subdued = style(dialog::SUBDUED, PANEL, false);
+        let available = width.saturating_sub(description + key);
+        let mut rows = Vec::new();
+        for (binding, label, summary) in HELP {
+            if !rows.is_empty() {
+                rows.push(dialog::row(width, Vec::new()));
+            }
+            let display = keymap.display(binding);
+            let shortcut = match (binding, display.as_str()) {
+                ("", _) => "m",
+                ("diff_close", "escape, q") => "q",
+                (_, "") => "-",
+                _ => display.split(", ").next().unwrap_or("-"),
+            };
+            let upper = shortcut
+                .strip_prefix("shift+")
+                .filter(|letter| letter.len() == 1 && letter.as_bytes()[0].is_ascii_lowercase())
+                .map(str::to_ascii_uppercase);
+            let shortcut = upper.as_deref().unwrap_or(shortcut);
+            for (index, text) in crate::projects::wrap(summary, available)
+                .into_iter()
+                .enumerate()
+            {
+                let mut cells = Vec::new();
+                if index == 0 {
+                    cells.push((key, terminal::trim_cells(shortcut, action - key), plain));
+                    cells.push((
+                        action,
+                        terminal::trim_cells(label, description - action),
+                        plain,
+                    ));
+                }
+                cells.push((description, text, subdued));
+                rows.push(dialog::row(width, cells));
+            }
+        }
+        rows
+    }
+
+    fn help_panel(size: (usize, usize), offset: usize, keymap: &crate::keymap::Keymap) -> Panel {
+        let (x, y, width) = Self::help_geometry(size);
+        let (key, action, description) = Self::help_columns(width);
+        let blank = || dialog::row(width, Vec::new());
+        let subdued = style(dialog::SUBDUED, PANEL, false);
+        let title = style(dialog::TEXT, PANEL, true);
+        let mut lines = vec![
+            blank(),
+            dialog::row(
+                width,
+                vec![
+                    (
+                        key,
+                        terminal::trim_cells("Diff shortcuts", width.saturating_sub(key + 5)),
+                        title,
+                    ),
+                    (width.saturating_sub(key + 3), "esc".into(), subdued),
+                ],
+            ),
+            blank(),
+            dialog::row(
+                width,
+                vec![
+                    (key, terminal::trim_cells("Key", action - key), subdued),
+                    (
+                        action,
+                        terminal::trim_cells("Action", description - action),
+                        subdued,
+                    ),
+                    (description, "Description".into(), subdued),
+                ],
+            ),
+            blank(),
+        ];
+        let available = size.1.saturating_sub(y + 6);
+        let rows = Self::help_rows(width, keymap);
+        let offset = offset.min(rows.len().saturating_sub(available));
+        lines.extend(rows.into_iter().skip(offset).take(available));
+        lines.push(blank());
+        lines.truncate(size.1.saturating_sub(y));
+        Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor: None,
+        }
+    }
+
     pub(crate) fn bound_key(
         &mut self,
         key: &Key,
@@ -264,6 +429,20 @@ impl Diff {
     ) -> Outcome {
         if self.source_choice.is_some() {
             return self.key(key, size);
+        }
+        if let Some(offset) = self.help_offset {
+            let (_, top, width) = Self::help_geometry(size);
+            let page = size.1.saturating_sub(top + 6).max(1);
+            let maximum = Self::help_rows(width, keymap).len().saturating_sub(page);
+            self.help_offset = match key {
+                Key::Escape => None,
+                Key::Up => Some(offset.saturating_sub(1)),
+                Key::Down => Some((offset + 1).min(maximum)),
+                Key::PageUp => Some(offset.saturating_sub(page)),
+                Key::PageDown => Some((offset + page).min(maximum)),
+                _ => Some(offset.min(maximum)),
+            };
+            return Outcome::None;
         }
         keymap
             .diff_key(key)
@@ -392,6 +571,10 @@ impl Diff {
             }
         }
         match key {
+            Key::Char('?') => {
+                self.help_offset = Some(0);
+                return Outcome::None;
+            }
             Key::Escape | Key::Char('q') => return Outcome::Close,
             Key::Char('b') => {
                 self.tree_visible = !self.tree_visible;
@@ -881,7 +1064,7 @@ impl Diff {
             (display("diff_previous_file"), "previous file"),
             (display("diff_switch_source"), "switch source"),
             ("m".into(), "mark reviewed"),
-            ("?".into(), "all"),
+            (display("diff_help"), "all"),
         ];
         let mut cells = Vec::new();
         let mut at = 1;
@@ -915,6 +1098,11 @@ impl Diff {
         };
         if let Some(selected) = self.source_choice {
             dialog::overlay(&mut frame, self.source_panel((width, height), selected));
+        } else if let Some(offset) = self.help_offset {
+            dialog::overlay(
+                &mut frame,
+                Self::help_panel((width, height), offset, keymap),
+            );
         }
         frame
     }
