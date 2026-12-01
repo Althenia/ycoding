@@ -63,6 +63,8 @@ The server-hosted remote connector writes warning-level diagnostics to the activ
 
 When `$XDG_CONFIG_HOME` is `~/.config`, the global JSONC source is `~/.config/ycoding/ycoding.jsonc`. Compaction helper selection reads the merged runtime configuration from this normal discovery chain; it does not use a separate helper-only configuration file.
 
+On first startup the native runtime creates a minimal `ycoding.jsonc` and the standard `agents/`, `commands/`, `guardrails/`, `plugins/`, `prompts/` and `skills/` directories in the global config root. A new config root receives the fundamental role prompt files from versioned seed assets. Existing files are kept and ordinary startup does not restore deleted prompt files. Startup without a `harness` object leaves adaptation off.
+
 ## Runtime configuration discovery and precedence
 
 Configuration entries are assembled from lowest to highest priority. For scalar values, the latest document that defines the field wins. Agents, commands, providers, plugins, permissions, and similar domains apply their own ordered merge behavior.

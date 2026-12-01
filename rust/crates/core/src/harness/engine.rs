@@ -30,6 +30,7 @@ pub struct Engine {
     parts: Parts,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     compositions: Mutex<HashMap<session::Id, Composition>>,
+    verify_composition: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -91,7 +92,13 @@ impl Engine {
             parts,
             clock,
             compositions: Mutex::new(HashMap::new()),
+            verify_composition: false,
         }
+    }
+
+    pub fn with_composition_verification(mut self) -> Self {
+        self.verify_composition = true;
+        self
     }
 
     fn emit(&self, session: &session::Id, stage: Stage, detail: Detail) {
@@ -301,7 +308,16 @@ impl Engine {
             )
             .await?;
         run.probes.extend(executions);
-        let (kept, dropped) = judge(&proposal, &probed, &run.ceiling, &base.harness);
+        let (mut kept, mut dropped) = judge(&proposal, &probed, &run.ceiling, &base.harness);
+        let verification_failed = self.verify_composition
+            && !kept.is_empty()
+            && !self.verify(run, base, &baseline, &replay, &kept).await?;
+        if verification_failed {
+            dropped.extend(
+                kept.drain(..)
+                    .map(|edit| (edit, "verification-failed".into())),
+            );
+        }
         self.emit(
             &run.task.session,
             Stage::Compose,
@@ -318,11 +334,50 @@ impl Engine {
         composition.kept.extend(kept.iter().cloned());
         composition.dropped.extend(dropped);
         composition.contrasts.extend(proposal.contrasts);
-        Ok(if kept.is_empty() {
+        Ok(if verification_failed {
+            Round::Stopped(Stage::Compose, "verification-failed")
+        } else if kept.is_empty() {
             Round::Stopped(Stage::Compose, "no-improvement")
         } else {
             Round::Kept(kept)
         })
+    }
+
+    async fn verify(
+        &self,
+        run: &mut Run,
+        base: &Version,
+        baseline: &Execution,
+        replay: &Replay,
+        edits: &[Edit],
+    ) -> Result<bool, Error> {
+        let harness = rules::admit(&run.ceiling, &base.harness, edits)?;
+        let candidate = Candidate {
+            id: format!("verify-{}", rules::identify(Some(&base.id), &harness).0),
+            origin: super::Origin::General,
+            base: base.id.clone(),
+            harness,
+            edits: edits.to_vec(),
+        };
+        let (probed, executions) = self.probe(run, replay, vec![candidate]).await;
+        let verified = if probed.is_empty() {
+            false
+        } else {
+            let verdict = self
+                .parts
+                .proposer
+                .compose(&run.task, base, baseline, &executions, &probed, run.prior())
+                .await?;
+            let (kept, _) = judge(&verdict, &probed, &run.ceiling, &base.harness);
+            edits.iter().all(|edit| kept.contains(edit))
+                && verdict
+                    .contrasts
+                    .iter()
+                    .filter(|contrast| edits.contains(&contrast.edit))
+                    .all(|contrast| contrast.worse.is_empty())
+        };
+        run.probes.extend(executions);
+        Ok(verified)
     }
 
     async fn probe(

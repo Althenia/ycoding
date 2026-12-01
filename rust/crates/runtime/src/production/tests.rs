@@ -163,7 +163,7 @@ async fn harness_versions_use_the_xdg_repository_path() {
 
 #[tokio::test]
 async fn repository_resource_layers_keep_configured_and_noncolliding_resources() {
-    let fixture = fixture("{}", "{}");
+    let fixture = fixture(r#"{"harness":{"enabled":false}}"#, "{}");
     let roots = &fixture.factory.options.roots;
     let directory = roots.home.join("project");
     let git_directory = directory.join(".git");
@@ -176,6 +176,27 @@ async fn repository_resource_layers_keep_configured_and_noncolliding_resources()
     let repository_resources = repository_resource_path(roots, Some(&repository))
         .unwrap()
         .unwrap();
+    std::fs::create_dir_all(repository_resources.join("prompts")).unwrap();
+    for name in ["main.md", "child.md"] {
+        std::fs::remove_file(roots.config.join("prompts").join(name)).unwrap();
+    }
+    for (root, name, text) in [
+        (&roots.config, "project.md", "Configured project guidance"),
+        (
+            &repository_resources,
+            "project.md",
+            "Repository project guidance",
+        ),
+        (&repository_resources, "main.md", "Repository main guidance"),
+        (
+            &repository_resources,
+            "child.md",
+            "Repository child guidance",
+        ),
+        (&roots.config, "decision.md", "Configured decision guidance"),
+    ] {
+        std::fs::write(root.join("prompts").join(name), text).unwrap();
+    }
     for (root, names) in [
         (&repository_resources, ["shared", "repo-only"]),
         (&roots.config, ["shared", "config-only"]),
@@ -221,7 +242,10 @@ async fn repository_resource_layers_keep_configured_and_noncolliding_resources()
     assert_eq!(skills.len(), 3);
     let agents = stage
         .agents(&agent::Service::new(
-            fixture.factory.builtin_agents().unwrap(),
+            fixture
+                .factory
+                .builtin_agents_at(Some(&repository_resources))
+                .unwrap(),
         ))
         .unwrap();
     for name in ["god", "occam"] {
@@ -230,6 +254,23 @@ async fn repository_resource_layers_keep_configured_and_noncolliding_resources()
             "missing built-in {name}"
         );
     }
+    let prompt = |name: &str| {
+        agents
+            .get(&name.into())
+            .unwrap()
+            .system
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .unwrap()
+    };
+    for name in ["god", "occam"] {
+        assert!(prompt(name).starts_with("Configured project guidance\n\n"));
+        assert!(!prompt(name).contains("Repository project guidance"));
+    }
+    assert!(prompt("god").ends_with("Repository main guidance"));
+    assert!(prompt("occam").ends_with("Repository child guidance"));
+    assert_eq!(prompt("decision"), "Configured decision guidance");
     for (name, root) in [
         ("shared", &roots.config),
         ("repo-only", &repository_resources),
@@ -251,6 +292,58 @@ async fn repository_resource_layers_keep_configured_and_noncolliding_resources()
         );
     }
     assert!(!roots.state.join("harness").exists());
+}
+
+#[test]
+fn native_markdown_guardrails_evaluate_with_adaptation_off() {
+    use ycoding_core::{process::guardrails::classify, tools::policy::Effect};
+
+    let fixture = fixture(r#"{"harness":{"enabled":false}}"#, "{}");
+    let roots = &fixture.factory.options.roots;
+    let directory = roots.home.join("project");
+    let target = |file: &str| directory.join(file).to_string_lossy().into_owned();
+    for (id, decision, file) in [
+        ("fixture-allow", "allow", "allowed.txt"),
+        ("fixture-deny", "deny", "protected.txt"),
+    ] {
+        std::fs::write(
+            roots.config.join("guardrails").join(format!("{id}.md")),
+            format!(
+                "---\nid: {id}\nenabled: true\ndecision: {decision}\nactions: [write]\nresources: [\"{}\"]\nreason: Scoped rule\npriority: 5\n---\nExplanatory text\n",
+                target(file)
+            ),
+        )
+        .unwrap();
+    }
+    let disk = config::Configuration::load(config::LoadOptions {
+        directory: directory.clone(),
+        roots: roots.clone(),
+        project: true,
+        file: None,
+        content: None,
+        env: BTreeMap::new(),
+    })
+    .unwrap();
+    let layers = tools::guardrails(&disk)();
+    let paths = Paths {
+        workdir: directory.to_string_lossy().as_ref().into(),
+        project: directory.to_string_lossy().as_ref().into(),
+        home: roots.home.to_string_lossy().as_ref().into(),
+        tmpdir: None,
+        trusted_paths: vec![],
+    };
+    let classify_file = |name| classify("write", &[target(name).as_str().into()], &paths, &layers);
+    assert_eq!(classify_file("allowed.txt").effect, Effect::Allow);
+    assert_eq!(
+        classify_file("allowed.txt").rule_ids,
+        ["fixture-allow".into()]
+    );
+    assert_eq!(classify_file("protected.txt").effect, Effect::Deny);
+    assert_eq!(
+        classify_file("protected.txt").rule_ids,
+        ["fixture-deny".into()]
+    );
+    assert!(classify_file("unmatched.txt").rule_ids.is_empty());
 }
 
 #[test]

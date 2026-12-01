@@ -1086,6 +1086,43 @@ async fn sequential_mode_builds_on_each_round_and_publishes_once() {
 }
 
 #[tokio::test]
+async fn adoption_requires_a_matched_probe_of_the_composed_revision() {
+    let edit = edit(Component::SystemPrompt, "verify", "Run the focused check.");
+    let genesis = rules::genesis();
+    let identity = format!(
+        "verify-{}",
+        rules::identify(
+            Some(&genesis.id),
+            &rules::apply(&genesis.harness, std::slice::from_ref(&edit)),
+        )
+        .0
+    );
+    for verified in [true, false] {
+        let mut setup = Setup::new(single(vec![edit.clone()]));
+        if !verified {
+            setup.results.insert(
+                identity.clone(),
+                Ok(execution(&identity, Outcome::Abstained, 10, 10, vec![])),
+            );
+        }
+        let mut rig = setup.rig();
+        rig.engine = rig.engine.with_composition_verification();
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+        assert_eq!(prepared.probes.last().unwrap().candidate, identity);
+        if verified {
+            assert_eq!(prepared.adopted, [edit.clone()]);
+        } else {
+            assert!(prepared.adopted.is_empty());
+            assert_eq!(prepared.version, genesis);
+            assert!(matches!(
+                rig.events.details().last(),
+                Some(Detail::Skipped(reason)) if reason == "verification-failed"
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_next_task_does_not_inherit_a_published_execution_harness() {
     let rig = Setup::new(Box::new({
         let calls = AtomicUsize::new(0);

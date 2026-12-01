@@ -58,9 +58,17 @@ fn fixture(catalog: Catalog, refresh: CatalogTask) -> CatalogServices {
     let roots = Roots::runtime(
         Path::new("/home/fixture"),
         Path::new("/tmp"),
-        &BTreeMap::new(),
+        &BTreeMap::from([(
+            "YCODING_CONFIG_DIR".into(),
+            std::env::temp_dir()
+                .join(format!("ycoding-catalog-config-{}", std::process::id()))
+                .to_str()
+                .unwrap()
+                .into(),
+        )]),
     )
     .unwrap();
+    roots.seed_user_prompts().unwrap();
     let entries = [
         Entry::Document { path: Some("/home/fixture/ycoding.json".into()), info: parse_json(r#"{"commands":{"review":{"template":"user","agent":"zeus","model":{"providerID":"fixture","model":"code","profile":"Work","variant":"high"},"subtask":true}},"references":{"guide":{"type":"local","path":"/user/guide","description":"user"}}}"#).unwrap() },
         Entry::Document { path: Some("/project/ycoding.json".into()), info: parse_json(r#"{"commands":{"review":{"template":"project","description":"review project"}},"references":{"guide":{"type":"local","path":"./guide","description":"project","hidden":true},"remote":{"type":"git","repository":"https://github.com/example/guide","branch":"main","description":"remote guide"}},"default_agent":"yangi"}"#).unwrap() },

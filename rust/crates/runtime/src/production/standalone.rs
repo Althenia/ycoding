@@ -54,8 +54,9 @@ impl Factory {
         let agents = agent::Service::from_documents(
             &disk.entries,
             &roots.home,
-            agent::builtin::catalog(roots, Scope::Standalone)
-                .map_err(|_| unavailable("standalone built-in agent catalog"))?,
+            agent::builtin::catalog(roots, Scope::Standalone).map_err(|error| {
+                Failure::Unavailable(format!("standalone built-in agent catalog: {error}"))
+            })?,
         )
         .map_err(|_| unavailable("standalone agents"))?;
         let mut catalog = Catalog::new(

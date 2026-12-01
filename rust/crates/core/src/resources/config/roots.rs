@@ -2,8 +2,23 @@ use super::Error;
 use std::{
     collections::BTreeMap,
     fs,
+    io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
 };
+
+fn seed(path: &Path, content: &[u8]) -> Result<(), Error> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file
+            .write_all(content)
+            .map_err(|cause| io_error(path, cause)),
+        Err(cause) if cause.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(cause) => Err(io_error(path, cause)),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Roots {
@@ -70,6 +85,10 @@ impl Roots {
 
     pub fn initialize(&self) -> Result<(), Error> {
         self.validate()?;
+        let fresh = !self
+            .config
+            .try_exists()
+            .map_err(|cause| io_error(&self.config, cause))?;
         for path in [
             &self.data,
             &self.config,
@@ -82,11 +101,37 @@ impl Roots {
         ] {
             fs::create_dir_all(path).map_err(|cause| io_error(path, cause))?;
         }
+        for name in [
+            "agents",
+            "commands",
+            "guardrails",
+            "plugins",
+            "prompts",
+            "skills",
+        ] {
+            let path = self.config.join(name);
+            self.check(&path)?;
+            fs::create_dir_all(&path).map_err(|cause| io_error(&path, cause))?;
+        }
+        seed(&self.config.join("ycoding.jsonc"), b"{}\n")?;
+        if fresh {
+            self.seed_user_prompts()?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&self.log, fs::Permissions::from_mode(0o700))
                 .map_err(|cause| io_error(&self.log, cause))?;
+        }
+        Ok(())
+    }
+
+    pub fn seed_user_prompts(&self) -> Result<(), Error> {
+        let directory = self.config.join("prompts");
+        self.check(&directory)?;
+        fs::create_dir_all(&directory).map_err(|cause| io_error(&directory, cause))?;
+        for (name, content) in crate::resources::agent::prompts::SEEDS {
+            seed(&directory.join(name), content.as_bytes())?;
         }
         Ok(())
     }

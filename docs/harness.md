@@ -32,7 +32,7 @@ Task adaptation and reflection are separate loops. Every task starts with the or
 3. **Authorize.** Every candidate edit is checked against the `Ceiling` before it is probed (see below). A candidate with any rejected edit is dropped whole.
 4. **Probe.** In `sequential` mode, the engine waits for each probe to finish before starting the next. In `parallel` mode and when `adaptive` mode runs probes, candidates run in chunks of up to `max_concurrency`. The engine divides the remaining token budget equally among the probes in each chunk. It starts the chunk only if each probe can receive at least one token and latency budget remains. Reported costs count against the budget even when a result is rejected. Tokens add up across probes, and latency adds the slowest probe per chunk. A probe can support keeping its edits only if it completes within its budget and reports the expected candidate ID.
 5. **Compose.** `Proposer::compose` selects the edits to keep. The engine keeps an edit only when it appears in a probed candidate, has a contrast with non-empty `better` evidence and a non-empty observation, and passes authorization again against the running harness. The composed harness must also fit `max_items`. Everything else lands in `dropped` with a reason.
-6. **Adopt.** The kept edits become a child version published against the repository head read at the start. The task uses its baseline if there are no changes or another task publishes first. A sequential round receives the preceding round's revision and prior probe and composition evidence.
+6. **Verify and adopt.** The native runtime probes the composed revision on the same task and within the remaining budget. It keeps the revision only if the matched result supports every retained edit and reports no regression for them. The verified edits become a child version published against the repository head read at the start. The task uses its baseline if the first round finds no verified change or another task publishes first. A sequential round receives the preceding round's verified revision and prior probe and composition evidence.
 
 ## Authorization
 
@@ -83,6 +83,52 @@ The `harness` runtime object configures adaptation for a Location in a Git repos
 | `harness.ceiling.max_items` | positive integer | `64` | Largest total item count. |
 
 A probe is a dry replay: it sends the task to the helper model with the candidate's items for all eight components and executes no tools.
+
+## Request and execution order
+
+The native runner assembles the selected agent prompt, initial instructions and enabled harness guidance into ordered system text parts. It lowers the Session transcript separately as ordered user, assistant and tool messages. The provider adapter turns those two collections into its wire format.
+
+OpenAI Responses starts a fresh request with a system item in `input`. Function calls and results carry a shared `call_id`. A stored continuation with `previous_response_id` sends the continuation slice.
+
+```json
+{
+  "model": "example-model",
+  "input": [
+    {"role": "system", "content": "Use the project conventions."},
+    {"role": "user", "content": [{"type": "input_text", "text": "Read the sample."}]},
+    {"type": "function_call", "call_id": "call_sample", "name": "read", "arguments": "{\"path\":\"sample.txt\"}"},
+    {"type": "function_call_output", "call_id": "call_sample", "output": "Sample text"}
+  ]
+}
+```
+
+Anthropic Messages sends initial system text as top-level `system` blocks. Assistant `tool_use` and user `tool_result` blocks share a tool-use ID.
+
+```json
+{
+  "model": "example-model",
+  "max_tokens": 512,
+  "system": [{"type": "text", "text": "Use the project conventions."}],
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "Read the sample."}]},
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_sample", "name": "read", "input": {"path": "sample.txt"}}]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_sample", "content": "Sample text"}]}
+  ]
+}
+```
+
+Prompt source precedence selects the contents before assembly. The extension host derives its registration order from configured position and uses that order for Session context callbacks. Probe concurrency and sequential rounds are controlled by the harness settings.
+
+| Collection and position | Source | Cache stability |
+| --- | --- | --- |
+| `tools` array | Available tool definitions, canonicalized and sorted by tool name after request transforms | Stable while the tool set, schemas and options stay the same |
+| System text, first | Selected agent prompt, or the eligible model-family prompt when the agent has no system text | Stable across ordinary continuations with the same agent and route |
+| System text, next | Initial built-in instructions, global and applicable project `AGENTS.md`, memory guidance, references, sorted skill summaries, then applicable MCP and Project guidance | The Session pins initial instruction values for the current epoch. Changes append chronology instead of replacing the initial snapshot |
+| System text, after request transforms | Enabled harness version guidance and evidence-backed experience excerpts | Pinned for the prepared run. A later run can change it |
+| History in Session order | User and assistant messages, tool calls and results, durable instruction updates and activated skill bodies | Prior items can be reused as the tail grows. Compaction and other context changes can start a new prefix |
+| Recall at the recorded history position or current tail | Restored recall slots and newly selected repository or delegation evidence | Fresh recall is a volatile user message. Restored recall keeps its recorded position |
+
+The JSON key order has no cache semantics. Claude forms its cache prefix as `tools`, then `system`, then `messages`. OpenAI Responses exposes the order of items within `input` and a separate `tools` field. YCoding uses supported route-specific cache options and does not infer OpenAI's internal prefix order from the JSON layout. [Claude prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 
 ## Events
 

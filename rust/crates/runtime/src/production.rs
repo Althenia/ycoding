@@ -118,6 +118,8 @@ pub(crate) struct Prepared {
     disk: Arc<config::Configuration>,
     models: Arc<model::Resolver>,
     builtin_agents: agent::Service,
+    repository: Option<git::Repository>,
+    repository_resources: Option<std::path::PathBuf>,
     skills: Arc<tokio::sync::Mutex<skill::Service>>,
     refresh: reference::Refresh,
     models_updated: watch::Receiver<u64>,
@@ -1387,7 +1389,6 @@ impl Factory {
                     .insert("apiKey".into(), JsonValue::String(key.as_str().into()));
             }
         }
-        let configuration = self.configuration(&disk)?;
         let path = |text: &LosslessString| {
             text.to_utf8()
                 .map(std::path::PathBuf::from)
@@ -1395,6 +1396,13 @@ impl Factory {
         };
         let location_directory = path(directory)?;
         let roots = &self.options.roots;
+        let repository = self
+            .git
+            .discover(&location_directory)
+            .map_err(|_| unavailable("Location repository"))?;
+        let repository_resources = repository_resource_path(roots, repository.as_ref())?;
+        let builtin_agents = self.builtin_agents_at(repository_resources.as_deref())?;
+        let configuration = self.configuration_with_agents(&disk, builtin_agents.clone())?;
         let skills = skill::Service::from_entries(
             &disk.entries,
             &location_directory,
@@ -1406,7 +1414,9 @@ impl Factory {
             configuration,
             disk,
             models: Arc::new(model::Resolver::new(catalog)),
-            builtin_agents: agent::Service::new(self.builtin_agents()?),
+            builtin_agents: agent::Service::new(builtin_agents),
+            repository,
+            repository_resources,
             skills: Arc::new(tokio::sync::Mutex::new(skills)),
             refresh: if force {
                 reference::Refresh::Fetch
@@ -1418,28 +1428,41 @@ impl Factory {
         })
     }
 
+    #[cfg(test)]
     fn builtin_agents(&self) -> Result<Vec<ycoding_core::ycoding_schema::agent::Info>, Failure> {
-        let mut builtins = agent::builtin::catalog(
+        self.builtin_agents_at(None)
+    }
+
+    fn builtin_agents_at(
+        &self,
+        repository: Option<&std::path::Path>,
+    ) -> Result<Vec<ycoding_core::ycoding_schema::agent::Info>, Failure> {
+        let mut builtins = agent::builtin::catalog_with_repository(
             &self.options.roots,
             ycoding_core::ycoding_schema::session_scope::Scope::Bound,
+            repository,
         )
-        .map_err(|_| unavailable("built-in agent catalog"))?;
+        .map_err(|error| Failure::Unavailable(format!("built-in agent catalog: {error}")))?;
         if self.globals.meetings.enabled() {
             builtins.push(ycoding_core::session::analysis::analysis_agent());
         }
         Ok(builtins)
     }
 
+    #[cfg(test)]
     fn configuration(&self, disk: &config::Configuration) -> Result<Configuration, Failure> {
+        self.configuration_with_agents(disk, self.builtin_agents()?)
+    }
+
+    fn configuration_with_agents(
+        &self,
+        disk: &config::Configuration,
+        builtin_agents: Vec<ycoding_core::ycoding_schema::agent::Info>,
+    ) -> Result<Configuration, Failure> {
         let roots = &self.options.roots;
         let agents = Arc::new(
-            agent::Service::from_entries(
-                &disk.entries,
-                &roots.home,
-                self.builtin_agents()?,
-                &mut vec![],
-            )
-            .map_err(|_| unavailable("agent configuration"))?,
+            agent::Service::from_entries(&disk.entries, &roots.home, builtin_agents, &mut vec![])
+                .map_err(|_| unavailable("agent configuration"))?,
         );
         let mut limits = Limits {
             hard_review_expiry: Duration::from_secs(
@@ -1542,10 +1565,7 @@ impl Factory {
                 .to_utf8()
                 .map_err(|_| unavailable("Project directory"))?,
         );
-        let repository = self
-            .git
-            .discover(&directory)
-            .map_err(|_| unavailable("Location repository"))?;
+        let repository = prepared.repository.clone();
         let semantic = ycoding_core::resources::recall::semantic::Semantic::new(
             ycoding_core::resources::recall::semantic::Config::new(roots.data.join("models"), None),
         );
@@ -1802,7 +1822,7 @@ impl Factory {
             let harness = ycoding_core::session::harness_config::resolve(prepared.disk.values("harness"))
                 .map_err(|_| unavailable("harness configuration"))?
                 .filter(ycoding_core::session::harness_config::Resolved::active);
-            let repository_resources = repository_resource_path(roots, repository.as_ref())?;
+            let repository_resources = prepared.repository_resources.clone();
             let attachments = Arc::new(
                 attachment_store::Store::new(roots.data.clone())
                     .map_err(|_| unavailable("managed attachments"))?,
@@ -2265,7 +2285,7 @@ impl Factory {
                     })
                     .map_err(|_| unavailable("harness experience store"))?,
                 );
-                let engine = Arc::new(ycoding_core::harness::Engine::new(
+                let engine = ycoding_core::harness::Engine::new(
                     harness.settings,
                     ycoding_core::harness::Parts {
                         proposer: Arc::new(ycoding_core::session::harness_proposer::Service::new(
@@ -2288,10 +2308,10 @@ impl Factory {
                             self.globals.clock.clone(),
                         )),
                     },
-                ));
+                ).with_composition_verification();
                 runner.install_harness(
                     ycoding_core::session::runner::harness_hooks::Hooks {
-                        controller: engine,
+                        controller: Arc::new(engine),
                         ceiling: harness.ceiling,
                     },
                 );

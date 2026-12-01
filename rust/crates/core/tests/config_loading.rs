@@ -93,6 +93,66 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn first_boot_creates_only_the_canonical_config_resources() {
+    let fixture = Fixture::new();
+    let options = fixture.options("project");
+    fs::create_dir(&options.directory).unwrap();
+    let roots = &options.roots;
+    roots.initialize().unwrap();
+
+    assert_eq!(roots.config, fixture.0.join("global/ycoding"));
+    assert_eq!(roots.data, fixture.0.join("data/ycoding"));
+    assert_eq!(roots.state, fixture.0.join("state/ycoding"));
+    let configuration = roots.config.join("ycoding.jsonc");
+    assert_eq!(fs::read_to_string(&configuration).unwrap(), "{}\n");
+    for name in ["agents", "commands", "guardrails", "plugins", "skills"] {
+        assert_eq!(fs::read_dir(roots.config.join(name)).unwrap().count(), 0);
+    }
+    let prompts = roots.config.join("prompts");
+    for name in [
+        "project.md",
+        "main.md",
+        "notice.md",
+        "child.md",
+        "god.md",
+        "occam.md",
+    ] {
+        assert!(fs::metadata(prompts.join(name)).unwrap().len() > 0);
+    }
+    let default = Configuration::load(options.clone()).unwrap();
+    assert!(default.latest("harness").is_none());
+    assert!(!roots.data.join("repositories").exists());
+    assert!(!roots.state.join("harness").exists());
+
+    let existing = r#"{"harness":{"enabled":false}}"#;
+    fs::write(&configuration, existing).unwrap();
+    fs::write(prompts.join("project.md"), "User project prompt").unwrap();
+    fs::remove_file(prompts.join("main.md")).unwrap();
+    roots.initialize().unwrap();
+    assert_eq!(fs::read_to_string(configuration).unwrap(), existing);
+    assert_eq!(
+        fs::read_to_string(prompts.join("project.md")).unwrap(),
+        "User project prompt"
+    );
+    assert!(!prompts.join("main.md").exists());
+    let agents = ycoding_core::resources::agent::builtin::catalog(
+        roots,
+        ycoding_schema::session_scope::Scope::Bound,
+    );
+    assert!(
+        agents
+            .unwrap_err()
+            .to_string()
+            .contains(prompts.join("main.md").to_str().unwrap())
+    );
+    let loaded = Configuration::load(options).unwrap();
+    let settings = ycoding_core::session::harness_config::resolve(loaded.values("harness"))
+        .unwrap()
+        .unwrap();
+    assert!(!settings.active());
+}
+
+#[test]
 fn resolved_sources_validate_and_failed_reload_preserves_prior_sources_and_entries() {
     use ycoding_core::resources::config::Source;
     let fixture = Fixture::new();
