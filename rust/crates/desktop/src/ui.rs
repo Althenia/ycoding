@@ -415,6 +415,21 @@ impl std::fmt::Debug for Pairing {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IsolatedBrowserControl {
+    Pause,
+    Resume,
+}
+
+impl IsolatedBrowserControl {
+    pub fn expected_state(self) -> &'static str {
+        match self {
+            Self::Pause => "ready",
+            Self::Resume => "paused",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SystemChange {
     BrowserStart,
@@ -423,6 +438,7 @@ pub enum SystemChange {
         url: String,
     },
     IsolatedBrowserStop,
+    IsolatedBrowserControl(IsolatedBrowserControl),
     RemoteSet(bool),
     DotsSet {
         enabled: bool,

@@ -846,6 +846,17 @@ async fn run(
                         {
                             continue;
                         }
+                        if let ui::SystemChange::IsolatedBrowserControl(control) = change {
+                            let state = lock(&snapshot);
+                            if !matches!(&source, ui::ModelSource::Session(id)
+                                if view.selected.as_ref() == Some(id))
+                                || !crate::view::visible(&state.system, Some(revision))
+                                    .filter(|system| system.source == source)
+                                    .is_some_and(|system| crate::management::isolated_browser_allows(system, control))
+                            {
+                                continue;
+                            }
+                        }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
                         update(&snapshot, |state| state.system_busy = true);
@@ -856,6 +867,7 @@ async fn run(
                                 ui::SystemChange::BrowserForget => SystemChange::BrowserForget,
                                 ui::SystemChange::IsolatedBrowserStart { url } => SystemChange::IsolatedBrowserStart { url },
                                 ui::SystemChange::IsolatedBrowserStop => SystemChange::IsolatedBrowserStop,
+                                ui::SystemChange::IsolatedBrowserControl(control) => SystemChange::IsolatedBrowserControl(control),
                                 ui::SystemChange::DotsSet { enabled, expected_revision } => SystemChange::DotsSet { enabled, expected_revision },
                                 ui::SystemChange::RemoteSet(enabled) => SystemChange::RemoteSet(enabled),
                             };
@@ -3293,6 +3305,7 @@ pub enum SystemChange {
         url: String,
     },
     IsolatedBrowserStop,
+    IsolatedBrowserControl(ui::IsolatedBrowserControl),
     DotsSet {
         enabled: bool,
         expected_revision: u64,
@@ -4341,6 +4354,33 @@ impl Workspace {
                         "isolatedBrowser.start"
                     }
                     SystemChange::IsolatedBrowserStop => "isolatedBrowser.stop",
+                    SystemChange::IsolatedBrowserControl(control) => {
+                        const REFRESH: &str = "The isolated browser state could not be verified. Refresh status before retrying.";
+                        let status = self
+                            .read(
+                                &lease,
+                                "isolatedBrowser.status",
+                                session_scope(id),
+                                session_params(id),
+                            )
+                            .await
+                            .map_err(|_| WorkspaceError::NotSent(REFRESH))?;
+                        let data =
+                            field(&status, "data").map_err(|_| WorkspaceError::NotSent(REFRESH))?;
+                        if text(data, "mode").ok() != Some("isolated")
+                            || text(data, "state").ok() != Some(control.expected_state())
+                        {
+                            return Err(WorkspaceError::NotSent(
+                                "The isolated browser state changed. Refresh status before retrying.",
+                            ));
+                        }
+                        let action = match control {
+                            ui::IsolatedBrowserControl::Pause => "pause",
+                            ui::IsolatedBrowserControl::Resume => "resume",
+                        };
+                        input["payload"] = json!({"action": action});
+                        "isolatedBrowser.control"
+                    }
                     _ => return Err(WorkspaceError::NotSent("Invalid browser operation.")),
                 };
                 let response = self.mutate(&lease, name, session_scope(id), input).await?;
@@ -5493,6 +5533,81 @@ mod workspace_page_tests {
         );
         assert_eq!(fields["available"], ui::DisplayValue::Flag(true));
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn isolated_browser_controls_recheck_backend_status_and_keep_session_scope() {
+        use ui::IsolatedBrowserControl::{Pause, Resume};
+        for (control, state, action, revision, source, expected) in [
+            (Pause, "ready", "pause", 1, Some("ses_example"), true),
+            (Resume, "paused", "resume", 1, Some("ses_example"), true),
+            (Pause, "paused", "pause", 1, Some("ses_example"), false),
+            (Resume, "ready", "resume", 1, Some("ses_example"), false),
+            (Pause, "ready", "pause", 2, Some("ses_example"), false),
+            (Pause, "ready", "pause", 1, None, false),
+        ] {
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    match workspace_support::operation(&request)
+                        .diagnostic_name
+                        .as_str()
+                    {
+                        "isolatedBrowser.status" => Ok(workspace_support::success(
+                            request,
+                            json!({"data": {"mode": "isolated", "state": state}}),
+                        )),
+                        "isolatedBrowser.control" => {
+                            let input = workspace_support::request_data(&request);
+                            assert_eq!(request.scope.target, Some(session_scope("ses_example")));
+                            assert_eq!(
+                                workspace_support::get(
+                                    workspace_support::get(&input, "payload"),
+                                    "action"
+                                ),
+                                &ycoding_protocol::domain_json::Domain::Text(
+                                    action.encode_utf16().collect()
+                                )
+                            );
+                            Ok(workspace_support::success(
+                                request,
+                                json!({"data": {"mode": "isolated", "state": if action == "pause" { "paused" } else { "ready" }}}),
+                            ))
+                        }
+                        _ => Err(crate::client::ClientError::Unavailable),
+                    }
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let result = workspace
+                .manage_system(
+                    revision,
+                    source.map_or(Source::Directory(None), |id| Source::Session(id.into())),
+                    SystemChange::IsolatedBrowserControl(control),
+                )
+                .await;
+            let calls = client.calls();
+            assert_eq!(result.is_ok(), expected);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(
+                        |request| workspace_support::operation(request).diagnostic_name
+                            == "isolatedBrowser.control"
+                    )
+                    .count(),
+                usize::from(expected),
+            );
+            if revision != 1 || source.is_none() {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(
+                    workspace_support::operation(&calls[0]).diagnostic_name,
+                    "isolatedBrowser.status"
+                );
+                assert_eq!(calls[0].scope.target, Some(session_scope("ses_example")));
+            }
+        }
     }
 
     #[tokio::test]

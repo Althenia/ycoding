@@ -2421,6 +2421,14 @@ impl Desktop {
                         root.system == Some(management::Tab::Dots)
                             && current.and_then(management::dots_change).as_ref() == Some(&change)
                     }
+                    ui::SystemChange::IsolatedBrowserControl(control) => {
+                        root.system == Some(management::Tab::Browser)
+                            && matches!(&source, ui::ModelSource::Session(id)
+                                if root.state.chat.selected_session.as_ref() == Some(id))
+                            && current.is_some_and(|view| {
+                                management::isolated_browser_allows(view, *control)
+                            })
+                    }
                     _ => true,
                 };
                 if root.system_current(revision, &source) && exact {

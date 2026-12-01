@@ -1,6 +1,6 @@
 use crate::ui::{
-    DisplayRow, DisplayValue, Intent, ModelSource, Service, ServiceAttempt, ServiceChange,
-    SystemChange, SystemView,
+    DisplayRow, DisplayValue, Intent, IsolatedBrowserControl, ModelSource, Service, ServiceAttempt,
+    ServiceChange, SystemChange, SystemView,
 };
 
 pub const TITLE: &str = "System and Session tools";
@@ -212,20 +212,30 @@ pub fn body_with_remote(
         controls: controls(
             view,
             tab,
-            session.is_some() && !busy && pending.is_none(),
+            session.filter(|_| !busy && pending.is_none()),
             busy,
             pending,
         ),
     }
 }
 
+pub fn isolated_browser_allows(view: &SystemView, control: IsolatedBrowserControl) -> bool {
+    matches!(view.source, ModelSource::Session(_))
+        && view.sections.get("Isolated browser").is_some_and(|status| {
+            text(status, "mode") == Some("isolated")
+                && text(status, "state") == Some(control.expected_state())
+        })
+}
+
 fn controls(
     view: &SystemView,
     tab: Tab,
-    session: bool,
+    session: Option<&str>,
     busy: bool,
     pending: Option<bool>,
 ) -> Vec<Control> {
+    let owned = matches!(&view.source, ModelSource::Session(id) if session == Some(id.as_str()));
+    let session = session.is_some();
     let control = |label: &str, change: SystemChange, enabled: bool| Control {
         label: label.into(),
         change,
@@ -244,6 +254,16 @@ fn controls(
                 "Stop isolated browser",
                 SystemChange::IsolatedBrowserStop,
                 session,
+            ),
+            control(
+                "Pause isolated browser",
+                SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Pause),
+                owned && isolated_browser_allows(view, IsolatedBrowserControl::Pause),
+            ),
+            control(
+                "Resume isolated browser",
+                SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Resume),
+                owned && isolated_browser_allows(view, IsolatedBrowserControl::Resume),
             ),
         ],
         Tab::RemotePairing => {
@@ -441,6 +461,12 @@ pub fn prompt(change: &SystemChange) -> String {
             "Start an isolated browser for this Session?".into()
         }
         SystemChange::IsolatedBrowserStop => "Stop the isolated browser for this Session?".into(),
+        SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Pause) => {
+            "Pause the isolated browser for this Session?".into()
+        }
+        SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Resume) => {
+            "Resume the isolated browser for this Session?".into()
+        }
     }
 }
 
@@ -533,12 +559,56 @@ mod tests {
     }
 
     #[test]
+    fn isolated_browser_controls_require_the_matching_owned_state() {
+        let mut view = view();
+        view.source = ModelSource::Session("ses_a".into());
+        for (state, expected) in [
+            ("ready", Some(IsolatedBrowserControl::Pause)),
+            ("paused", Some(IsolatedBrowserControl::Resume)),
+            ("stopped", None),
+        ] {
+            view.sections.insert(
+                "Isolated browser".into(),
+                DisplayValue::Fields(BTreeMap::from([
+                    ("mode".into(), DisplayValue::Text("isolated".into())),
+                    ("state".into(), DisplayValue::Text(state.into())),
+                ])),
+            );
+            for (session, busy, expected) in [
+                (Some("ses_a"), false, expected),
+                (Some("ses_b"), false, None),
+                (None, false, None),
+                (Some("ses_a"), true, None),
+            ] {
+                let offered = body(&view, Tab::Browser, session, busy)
+                    .controls
+                    .into_iter()
+                    .filter_map(|option| match option.change {
+                        SystemChange::IsolatedBrowserControl(control) if option.enabled => {
+                            Some(control)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(offered, expected.into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
     fn browser_controls_need_a_session_and_remote_toggles_its_state() {
         let mut view = view();
         let browser = body(&view, Tab::Browser, None, false);
         assert!(browser.controls.iter().all(|control| !control.enabled));
         let browser = body(&view, Tab::Browser, Some("ses_a"), false);
-        assert!(browser.controls.iter().all(|control| control.enabled));
+        assert_eq!(
+            browser
+                .controls
+                .iter()
+                .filter(|control| control.enabled)
+                .count(),
+            4
+        );
         let remote = body(&view, Tab::RemotePairing, None, false);
         assert_eq!(
             remote
