@@ -254,6 +254,7 @@ fn validate_context_meter_geometry(geometry: &Geometry) -> Result<[f32; 4], Stri
             .copied()
             .ok_or_else(|| format!("Context meter fixture is missing {id}"))
     };
+    let header = bounds("main-header")?;
     let button = bounds("companion-context")?;
     let ring = bounds("companion-context-ring")?;
     let values = bounds("companion-context-values")?;
@@ -263,7 +264,9 @@ fn validate_context_meter_geometry(geometry: &Geometry) -> Result<[f32; 4], Stri
             && part[0] + part[2] <= button[0] + button[2]
             && part[1] + part[3] <= button[1] + button[3]
     };
-    if ring[2] != 24.
+    if button[1] < header[1]
+        || button[1] + button[3] > header[1] + header[3]
+        || ring[2] != 24.
         || ring[3] != 24.
         || values[0] < ring[0] + ring[2]
         || values[2] <= 0.
@@ -427,8 +430,8 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                                     actual.abs_diff((expected >> shift) as u8) <= 24
                                 })
                             };
+                            let ring = validate_context_meter_geometry(geometry)?;
                             if scene == Scene::ContextMeter {
-                                let ring = validate_context_meter_geometry(geometry)?;
                                 // A clockwise 42% sweep covers three o'clock and leaves nine o'clock on the track.
                                 if !pixel_matches(ring[0] + 21., ring[1] + 12., palette.green_graphic)
                                     || !pixel_matches(ring[0] + 3., ring[1] + 12., palette.field_edge)

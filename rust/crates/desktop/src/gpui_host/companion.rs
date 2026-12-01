@@ -360,7 +360,10 @@ impl Desktop {
                     level,
                 ))
             });
-        let label = column().text_xs().font_family("JetBrains Mono");
+        let label = column()
+            .text_size(px(12.))
+            .line_height(px(14.))
+            .font_family("JetBrains Mono");
         let (label, description, fill) = if let Some((amount, fraction, percentage, level)) = report
         {
             let color = match level {
@@ -400,6 +403,11 @@ impl Desktop {
                 let _ = sender.send(super::Action::Companion(Action::Context));
             }),
         )
+        .flex()
+        .items_center()
+        .min_h(px(32.))
+        .px_1()
+        .py_0()
         .track_focus(&self.companion.context)
     }
 
