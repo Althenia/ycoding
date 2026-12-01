@@ -11,6 +11,7 @@ pub(crate) enum Command {
     GoalToggle,
     Compact,
     Context,
+    SessionMemory,
     Undo,
     Redo,
     GoalSet,
@@ -971,6 +972,14 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::Context,
         "Open context breakdown",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::SessionMemory,
+        "Session memory",
         "Session",
         &[],
         "",

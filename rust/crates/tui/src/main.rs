@@ -82,6 +82,7 @@ mod recall;
 mod services;
 #[cfg(unix)]
 mod session;
+mod session_memory;
 #[cfg(unix)]
 mod settings;
 #[cfg(unix)]

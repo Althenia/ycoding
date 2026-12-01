@@ -2206,14 +2206,21 @@ mod tests {
         settle(
             &mut app,
             Response::Connect(crate::connect::Response::Key(
+                "openrouter".into(),
                 "OpenRouter".into(),
+                None,
                 Err("Invalid key".into()),
             )),
         );
         assert!(matches!(app.modal, Modal::Service(_)));
         settle(
             &mut app,
-            Response::Connect(crate::connect::Response::Key("OpenRouter".into(), Ok(()))),
+            Response::Connect(crate::connect::Response::Key(
+                "openrouter".into(),
+                "OpenRouter".into(),
+                None,
+                Ok(()),
+            )),
         );
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(

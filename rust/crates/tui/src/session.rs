@@ -87,6 +87,9 @@ pub(crate) struct App {
     autonomy_defaults_revision: u64,
     setup_autonomy: BTreeMap<String, Value>,
     pub models: Vec<Value>,
+    model_dialog_serial: u64,
+    model_dialog_source: Option<(String, Location, Option<String>)>,
+    model_dialog_return: Option<Box<Modal>>,
     pub providers: Vec<Value>,
     pub agents: Vec<Value>,
     pub commands: Vec<Value>,
@@ -195,6 +198,7 @@ pub(crate) enum Modal {
     Pending(usize),
     Help,
     Context(usize),
+    SessionMemory(crate::session_memory::Memory),
     Attachments(usize),
     AttachmentLoading(u64),
     Chrome(usize),
@@ -518,6 +522,7 @@ enum Reply {
     Autonomy(io::Result<Value>),
     AutonomyDefaults(u64, io::Result<Value>),
     Models(io::Result<Vec<Value>>),
+    ProviderModels(u64, io::Result<crate::model::ProviderCatalog>),
     Terminals(io::Result<Vec<Value>>),
     Shells(u64, io::Result<Vec<shell::Shell>>),
     Output(u64, io::Result<shell::Output>),
@@ -1175,6 +1180,9 @@ impl App {
             autonomy_defaults_revision: 0,
             setup_autonomy: BTreeMap::new(),
             models: Vec::new(),
+            model_dialog_serial: 0,
+            model_dialog_source: None,
+            model_dialog_return: None,
             providers: Vec::new(),
             agents: Vec::new(),
             commands: Vec::new(),
@@ -1347,12 +1355,114 @@ impl App {
     }
 
     fn open_models(&mut self) -> Action {
+        self.return_to_models();
+        Action::Models
+    }
+
+    pub(crate) fn return_to_models(&mut self) {
         self.modal = Modal::Models {
             selected: 0,
             filter: Editor::default(),
             stage: crate::model::Stage::List,
         };
-        Action::Models
+    }
+
+    pub(crate) fn model_origin_current(&self, serial: u64) -> bool {
+        self.model_dialog_serial == serial
+            && self
+                .model_dialog_source
+                .as_ref()
+                .is_some_and(|(epoch, location, session)| {
+                    epoch == &self.epoch && location == &self.location && session == &self.id
+                })
+    }
+
+    pub(crate) fn cancel_model_integration(&mut self, serial: u64) {
+        if self.model_origin_current(serial)
+            && let Some(model) = self.model_dialog_return.take()
+        {
+            self.modal = *model;
+        }
+    }
+
+    pub(crate) fn resume_provider_models(&mut self, integration: String, serial: u64) {
+        if !self.model_origin_current(serial) {
+            return;
+        }
+        self.model_dialog_return = None;
+        self.return_to_models();
+        if let Modal::Models { stage, .. } = &mut self.modal {
+            *stage = crate::model::Stage::Provider {
+                integration,
+                serial,
+                loading: true,
+            };
+        }
+    }
+
+    fn apply_provider_models(
+        &mut self,
+        serial: u64,
+        result: io::Result<crate::model::ProviderCatalog>,
+    ) {
+        if crate::model::pending_provider(&self.modal) != Some(serial)
+            || !self.model_origin_current(serial)
+        {
+            return;
+        }
+        match result {
+            Ok(data) => {
+                self.models = data.models;
+                self.providers = data.providers;
+                if let Modal::Models {
+                    stage:
+                        crate::model::Stage::Provider {
+                            integration,
+                            loading,
+                            ..
+                        },
+                    ..
+                } = &mut self.modal
+                {
+                    if crate::model::provider_for_integration(
+                        &self.providers,
+                        &self.models,
+                        integration,
+                    )
+                    .is_some()
+                    {
+                        *loading = false;
+                    } else {
+                        self.return_to_models();
+                        self.status(
+                            "No model provider was reported for the connected integration",
+                            false,
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                self.modal = Modal::None;
+                self.status(
+                    "Could not refresh models for the connected integration",
+                    true,
+                );
+            }
+        }
+    }
+
+    fn connect_from_models(&mut self, width: usize) -> Action {
+        self.model_dialog_serial = self.model_dialog_serial.wrapping_add(1);
+        self.model_dialog_source =
+            Some((self.epoch.clone(), self.location.clone(), self.id.clone()));
+        self.model_dialog_return = Some(Box::new(std::mem::take(&mut self.modal)));
+        let action = self.run(Command::Connect, width);
+        if let Modal::Service(dialog) = &mut self.modal
+            && let crate::services::Dialog::Connect(connect) = dialog.as_mut()
+        {
+            connect.model_origin = Some(self.model_dialog_serial);
+        }
+        action
     }
 
     pub(crate) fn selectable_agents(&self) -> Vec<&Value> {
@@ -2481,11 +2591,23 @@ impl App {
                 );
                 match key {
                     Key::Escape => self.modal = Modal::None,
-                    key if matches!(stage, Stage::List)
-                        && self
-                            .keymap
-                            .commands(false, &key)
-                            .contains(&"model_favorite_toggle") =>
+                    key if matches!(
+                        stage,
+                        Stage::List | Stage::Provider { loading: false, .. }
+                    ) && self
+                        .keymap
+                        .commands(false, &key)
+                        .contains(&"model_provider_list") =>
+                    {
+                        return self.connect_from_models(dimensions.0);
+                    }
+                    key if matches!(
+                        stage,
+                        Stage::List | Stage::Provider { loading: false, .. }
+                    ) && self
+                        .keymap
+                        .commands(false, &key)
+                        .contains(&"model_favorite_toggle") =>
                     {
                         if let Some(choice) = choices.get(*selected) {
                             match &choice.pick {
@@ -2733,6 +2855,12 @@ impl App {
                 }
                 return Action::None;
             }
+            Modal::SessionMemory(memory) => {
+                if !memory.key(key, &self.transcript.messages, dimensions) {
+                    self.modal = Modal::None;
+                }
+                return Action::None;
+            }
             Modal::Context(scroll) => {
                 match key {
                     Key::Escape => self.modal = Modal::None,
@@ -2760,7 +2888,7 @@ impl App {
                 return Action::None;
             }
             Modal::Usage(usage) => {
-                return match usage.key(key) {
+                return match usage.key(key, &self.keymap) {
                     Some(requests) => Action::Usage(requests),
                     None => {
                         self.modal = Modal::None;
@@ -3465,6 +3593,14 @@ impl App {
                 projects.notifications = self.settings.coordination_notifications();
                 self.modal = Modal::Projects(Box::new(projects));
                 Action::Projects
+            }
+            Command::SessionMemory => {
+                if self.id.is_some() {
+                    self.modal = Modal::SessionMemory(crate::session_memory::Memory::capture(
+                        &self.transcript.messages,
+                    ));
+                }
+                Action::None
             }
             Command::Context => {
                 if self.id.is_some() {
@@ -4176,6 +4312,14 @@ pub(crate) async fn run(
             }
         }
         crate::skills::reset(&mut app);
+        if crate::model::pending_provider(&app.modal).is_some()
+            || matches!(&app.modal, Modal::Service(dialog)
+                if matches!(dialog.as_ref(), crate::services::Dialog::Connect(connect) if connect.model_origin.is_some()))
+        {
+            app.modal = Modal::None;
+        }
+        app.model_dialog_source = None;
+        app.model_dialog_return = None;
         app.epoch = client.source_epoch().to_owned();
         app.online = true;
         app.fresh = app.id.is_none();
@@ -5220,7 +5364,18 @@ async fn connected(
                             Err(error)=>if matches!(app.modal,Modal::Mcp(_)) {crate::actions::toast(app,crate::actions::Variant::Error,None,error,5000);},
                         }
                     }
-                    Reply::Service(response)=>crate::services::settle(app,response),
+                    Reply::Service(response)=>{
+                        let previous = crate::model::pending_provider(&app.modal);
+                        crate::services::settle(app,response);
+                        if let Some(serial) = crate::model::pending_provider(&app.modal)
+                            && Some(serial) != previous
+                        {
+                            let client=client.clone();
+                            let location=app.location.clone();
+                            jobs.spawn(async move {Reply::ProviderModels(serial,crate::model::refresh_provider_catalog(&client,&location).await)});
+                        }
+                    },
+                    Reply::ProviderModels(serial,data)=>app.apply_provider_models(serial,data),
                     Reply::McpToggle(server,result)=>{
                         if let Modal::Mcp(state)=&mut app.modal && state.loading.as_deref()==Some(server.as_str()) {state.loading=None;}
                         if let Err(error)=result {crate::actions::toast(app,crate::actions::Variant::Error,None,error,5000);}
@@ -7405,6 +7560,127 @@ mod tests {
     }
 
     #[test]
+    fn model_provider_shortcut_reuses_integrations_and_fences_catalog_completion() {
+        let size = (80, 24);
+        let mut app = crate::browse::sample();
+        assert!(matches!(app.open_models(), Action::Models));
+        assert!(matches!(
+            app.edit(Key::Ctrl('a'),size),
+            Action::Service(requests) if matches!(requests.as_slice(), [crate::services::Request::Connect(crate::connect::Request::Load)])
+        ));
+        assert!(
+            matches!(&app.modal, Modal::Service(dialog) if matches!(dialog.as_ref(),
+            crate::services::Dialog::Connect(connect) if connect.model_origin == Some(1)))
+        );
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(
+            app.modal,
+            Modal::Models {
+                stage: crate::model::Stage::List,
+                ..
+            }
+        ));
+        app.edit(Key::Ctrl('a'), size);
+        crate::connect::connected(&mut app, "selected");
+        assert_eq!(crate::model::pending_provider(&app.modal), Some(2));
+        let catalog = || crate::model::ProviderCatalog {
+            models: vec![
+                json!({"id":"scoped","providerID":"provider","name":"Scoped model","enabled":true}),
+            ],
+            providers: vec![json!({"id":"provider","integrationID":"selected","name":"Provider"})],
+        };
+        app.apply_provider_models(1, Ok(catalog()));
+        assert_eq!(crate::model::pending_provider(&app.modal), Some(2));
+        app.apply_provider_models(2, Ok(catalog()));
+        let frame = crate::view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Scoped model"))
+        );
+    }
+
+    #[test]
+    fn model_integration_cancellation_restores_filtered_picker_and_ignores_late_auth() {
+        let mut app = crate::browse::sample();
+        let size = (110, 30);
+        app.open_models();
+        app.edit(Key::Ctrl('a'), size);
+        crate::connect::connected(&mut app, "integration");
+        let catalog = crate::model::ProviderCatalog {
+            models: vec![
+                json!({"id":"one","providerID":"canonical","name":"Scoped model","enabled":true}),
+            ],
+            providers: vec![
+                json!({"id":"canonical","integrationID":"integration","name":"Canonical"}),
+            ],
+        };
+        app.apply_provider_models(1, Ok(catalog));
+        app.edit(Key::Char('s'), size);
+        app.edit(Key::Ctrl('a'), size);
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(
+            matches!(&app.modal, Modal::Models { stage: crate::model::Stage::Provider { integration, loading: false, .. }, filter, .. }
+            if integration == "integration" && filter.text() == "s")
+        );
+        crate::connect::settle(
+            &mut app,
+            crate::connect::Response::Key("other".into(), "Other".into(), Some(2), Ok(())),
+        );
+        assert!(
+            matches!(&app.modal, Modal::Models { stage: crate::model::Stage::Provider { integration, loading: false, .. }, .. } if integration == "integration")
+        );
+
+        app.edit(Key::Ctrl('a'), size);
+        if let Modal::Service(dialog) = &mut app.modal
+            && let crate::services::Dialog::Connect(connect) = dialog.as_mut()
+        {
+            connect.stage = crate::connect::Stage::Key {
+                integration: json!({"id":"later"}),
+                method: json!({"type":"key"}),
+                label: None,
+                credential: None,
+                input: Editor::default(),
+                error: None,
+            };
+        } else {
+            panic!("expected integration dialog");
+        }
+        app.epoch = "replacement-source".into();
+        crate::connect::settle(
+            &mut app,
+            crate::connect::Response::Key("later".into(), "Later".into(), Some(3), Ok(())),
+        );
+        assert!(matches!(app.modal, Modal::Service(_)));
+        assert_eq!(crate::model::pending_provider(&app.modal), None);
+    }
+
+    #[test]
+    fn model_integration_without_provider_metadata_never_guesses_provider_identity() {
+        let mut app = crate::browse::sample();
+        app.open_models();
+        app.edit(Key::Ctrl('a'), (110, 30));
+        crate::connect::connected(&mut app, "unmapped");
+        app.apply_provider_models(1, Ok(crate::model::ProviderCatalog {
+            models: vec![json!({"id":"one","providerID":"somebody-else","name":"Unscoped","enabled":true})],
+            providers: vec![json!({"id":"somebody-else","name":"unmapped"})],
+        }));
+        assert!(matches!(
+            app.modal,
+            Modal::Models {
+                stage: crate::model::Stage::List,
+                ..
+            }
+        ));
+        assert_eq!(
+            app.notice,
+            "No model provider was reported for the connected integration"
+        );
+        assert!(app.preferred_models.is_empty());
+    }
+
+    #[test]
     fn composer_mouse_places_wrapped_cursor_and_preserves_attachment() {
         let mut app = App::new(
             Location {
@@ -9150,6 +9426,64 @@ mod tests {
         assert!(text.contains("120"));
         assert!(text.contains("1,000"));
         app.edit(Key::Escape, (100, 40));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn session_memory_is_palette_scoped_and_refresh_preserves_the_draft() {
+        let location = Location {
+            directory: "/repo".into(),
+            workspace_id: None,
+        };
+        let size = (110, 40);
+        let home = App::new(location.clone(), Selection::Home);
+        assert!(
+            !crate::palette::options(&home, size.0)
+                .2
+                .contains(&Command::SessionMemory)
+        );
+        let mut app = App::new(location, Selection::Exact("ses_memory".into()));
+        app.draft.insert("keep this draft");
+        app.transcript
+            .messages
+            .push(json!({"type":"user","text":"first"}));
+        assert_eq!(crate::palette::slash(&app, "memory"), None);
+        app.edit(Key::Ctrl('p'), size);
+        for c in "session memory".chars() {
+            app.edit(Key::Char(c), size);
+        }
+        app.edit(Key::Enter, size);
+        assert!(matches!(app.modal, Modal::SessionMemory(_)));
+        let visible = |app: &App, requested| {
+            view::frame(app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains(requested))
+        };
+        assert!(visible(&app, "Global process metrics (direct)"));
+        assert!(visible(&app, "Estimated resident payload (approximate)"));
+        assert!(visible(&app, "Messages 1"));
+        assert!(view::frame(&app, size).cursor.is_none());
+        app.transcript
+            .messages
+            .push(json!({"type":"synthetic","text":"second"}));
+        assert!(visible(&app, "Messages 1"));
+        app.edit(Key::Char('r'), size);
+        assert!(visible(&app, "Messages 2"));
+        let narrow = view::frame(&app, (80, 24));
+        assert!(
+            narrow
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Messages 2"))
+        );
+        assert!(narrow.cursor.is_none());
+        app.edit(Key::Char('q'), size);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.draft.text(), "keep this draft");
+        assert!(view::frame(&app, size).cursor.is_some());
+        app.run(Command::SessionMemory, size.0);
+        app.edit(Key::Escape, size);
         assert!(matches!(app.modal, Modal::None));
     }
 

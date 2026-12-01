@@ -3,6 +3,11 @@ use serde_json::{Value, json};
 
 pub(crate) enum Stage {
     List,
+    Provider {
+        integration: String,
+        serial: u64,
+        loading: bool,
+    },
     Profile(Value),
     Variant(Value, Option<String>),
 }
@@ -109,11 +114,7 @@ pub(crate) fn panel(
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
         return None;
     };
-    let title = match stage {
-        Stage::List => "Select model",
-        Stage::Profile(_) => "Select profile",
-        Stage::Variant(..) => "Select variant",
-    };
+    let title = title(stage, &app.models, &app.providers);
     let width = size.0.saturating_sub(4).min(crate::dialog::PANEL_WIDTH);
     let height = if size.1 < 16 {
         (viewport + 6) * 2
@@ -188,6 +189,27 @@ pub(crate) fn panel(
         *column < panel.x + panel.width && *column < size.0 && *row < size.1
     });
     Some(panel)
+}
+
+pub(crate) fn title<'a>(stage: &Stage, models: &[Value], providers: &'a [Value]) -> &'a str {
+    match stage {
+        Stage::List => "Select model",
+        Stage::Provider { loading: true, .. } => "Loading integration models…",
+        Stage::Provider {
+            integration,
+            loading: false,
+            ..
+        } => provider_for_integration(providers, models, integration)
+            .and_then(|id| {
+                providers
+                    .iter()
+                    .find(|provider| field(provider, "id") == Some(id))
+            })
+            .and_then(|provider| field(provider, "name"))
+            .unwrap_or("Select model"),
+        Stage::Profile(_) => "Select profile",
+        Stage::Variant(..) => "Select variant",
+    }
 }
 
 fn detail_row<'a>(
@@ -345,6 +367,66 @@ fn profiles(model: &Value) -> impl Iterator<Item = &Value> {
     model["profiles"].as_array().into_iter().flatten()
 }
 
+pub(crate) fn provider_for_integration<'a>(
+    providers: &'a [Value],
+    models: &[Value],
+    integration: &str,
+) -> Option<&'a str> {
+    let mut matches = providers.iter().filter_map(|provider| {
+        let id = field(provider, "id")?;
+        (id == integration || field(provider, "integrationID") == Some(integration)).then_some(id)
+    });
+    matches
+        .clone()
+        .find(|id| {
+            models.iter().any(|model| {
+                field(model, "providerID") == Some(*id) && model["status"] != "deprecated"
+            })
+        })
+        .or_else(|| matches.next())
+}
+
+pub(crate) fn pending_provider(modal: &crate::session::Modal) -> Option<u64> {
+    match modal {
+        crate::session::Modal::Models {
+            stage:
+                Stage::Provider {
+                    serial,
+                    loading: true,
+                    ..
+                },
+            ..
+        } => Some(*serial),
+        _ => None,
+    }
+}
+
+pub(crate) struct ProviderCatalog {
+    pub(crate) models: Vec<Value>,
+    pub(crate) providers: Vec<Value>,
+}
+
+pub(crate) async fn refresh_provider_catalog(
+    client: &ycoding_client::Client,
+    location: &ycoding_client::Location,
+) -> std::io::Result<ProviderCatalog> {
+    let read = |operation| async move {
+        let mut result = crate::wire::read(
+            client,
+            operation,
+            ycoding_client::Scope::Location(location.clone()),
+            json!({"query":{}}),
+        )
+        .await?;
+        result["data"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .ok_or_else(|| std::io::Error::other("Invalid provider model catalog"))
+    };
+    let (models, providers) = tokio::try_join!(read("model.list"), read("provider.list"))?;
+    Ok(ProviderCatalog { models, providers })
+}
+
 fn provider_name<'a>(providers: &'a [Value], provider: &'a str) -> &'a str {
     providers
         .iter()
@@ -471,6 +553,23 @@ pub(crate) fn options(
         Stage::List => {
             rows = catalog_rows(models, preference, providers, !filter.trim().is_empty())
         }
+        Stage::Provider {
+            integration,
+            loading: false,
+            ..
+        } => {
+            let scoped = provider_for_integration(providers, models, integration)
+                .map(|provider| {
+                    models
+                        .iter()
+                        .filter(|model| field(model, "providerID") == Some(provider))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            rows = catalog_rows(&scoped, None, providers, !filter.trim().is_empty());
+        }
+        Stage::Provider { loading: true, .. } => {}
         Stage::Profile(model) => {
             if model["enabled"] == true {
                 rows.push(OptionRow::new(
@@ -778,6 +877,60 @@ mod tests {
         let rows = options(&[], &stage, "", None, &[]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "Default");
+    }
+
+    #[test]
+    fn connected_integration_filters_to_canonical_provider_with_available_models() {
+        let providers = vec![
+            json!({"id":"stale","integrationID":"connected","name":"Shared"}),
+            json!({"id":"current","integrationID":"connected","name":"Shared"}),
+            json!({"id":"other","integrationID":"unrelated","name":"Shared"}),
+        ];
+        let models = vec![
+            json!({"id":"same","providerID":"other","name":"Other account","enabled":true}),
+            json!({"id":"old","providerID":"stale","name":"Deprecated","status":"deprecated","enabled":true}),
+            json!({"id":"same","providerID":"current","name":"Expected account","enabled":true,
+                "profiles":[{"name":"work","active":true},{"name":"personal","active":true}]}),
+        ];
+        assert_eq!(
+            provider_for_integration(&providers, &models, "connected"),
+            Some("current")
+        );
+        let stage = Stage::Provider {
+            integration: "connected".to_owned(),
+            serial: 1,
+            loading: false,
+        };
+        let rows = options(&models, &stage, "", None, &providers);
+        assert!(!rows.is_empty());
+        let model = rows
+            .iter()
+            .find_map(|row| match &row.pick {
+                Pick::Model(model) => Some(model.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let profiles = options(&models, &Stage::Profile(model), "", None, &providers);
+        let names = profiles
+            .iter()
+            .filter_map(|row| match &row.pick {
+                Pick::Profile(model, Some(name)) if model["providerID"] == "current" => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["work", "personal"]);
+        assert!(rows.iter().all(|row| {
+            row.pick
+                .route(&stage)
+                .is_some_and(|(model, _)| model["providerID"] == "current")
+        }));
+        assert!(
+            !options(&models, &stage, "Other account", None, &providers)
+                .iter()
+                .any(|row| row.title.contains("Other"))
+        );
     }
 
     #[test]

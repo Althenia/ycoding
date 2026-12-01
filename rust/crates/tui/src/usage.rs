@@ -1,5 +1,6 @@
 use crate::{
     dialog::{FOCUSED, FOCUSED_TEXT, PANEL, Panel, Select, SelectOption},
+    keymap::Keymap,
     terminal::{Editor, Frame, Ink, Key, Line, cell_width},
     wire,
 };
@@ -969,12 +970,12 @@ impl Usage {
         self.report.preparing = false;
     }
 
-    pub(crate) fn key(&mut self, key: Key) -> Option<Vec<Request>> {
+    pub(crate) fn key(&mut self, key: Key, keymap: &Keymap) -> Option<Vec<Request>> {
         if let Key::Click { col, row } = key {
-            return self.click(col, row);
+            return self.click(col, row, keymap);
         }
         if self.dialog.is_some() {
-            return Some(self.dialog_key(key));
+            return Some(self.dialog_key(key, keymap));
         }
         let mut requests = Vec::new();
         match key {
@@ -996,9 +997,9 @@ impl Usage {
         Some(requests)
     }
 
-    fn click(&mut self, col: usize, row: usize) -> Option<Vec<Request>> {
-        if let Some(panel) = self.dialog_panel(self.size.get()) {
-            return Some(self.dialog_click(panel, col, row));
+    fn click(&mut self, col: usize, row: usize, keymap: &Keymap) -> Option<Vec<Request>> {
+        if let Some(panel) = self.dialog_panel(self.size.get(), keymap) {
+            return Some(self.dialog_click(panel, col, row, keymap));
         }
         let hit = self
             .hits
@@ -1010,9 +1011,9 @@ impl Usage {
         match hit {
             None => Some(Vec::new()),
             Some(Click::Back) => None,
-            Some(Click::Refresh) => self.key(Key::Char('r')),
+            Some(Click::Refresh) => self.key(Key::Char('r'), keymap),
             Some(Click::View(view)) => Some(self.select_view(view)),
-            Some(Click::Key(key)) => self.key(key),
+            Some(Click::Key(key)) => self.key(key, keymap),
             Some(Click::Row(key)) => {
                 if self.selected.as_deref() == Some(key.as_str()) {
                     self.open_details();
@@ -1025,7 +1026,13 @@ impl Usage {
         }
     }
 
-    fn dialog_click(&mut self, panel: Panel, col: usize, row: usize) -> Vec<Request> {
+    fn dialog_click(
+        &mut self,
+        panel: Panel,
+        col: usize,
+        row: usize,
+        keymap: &Keymap,
+    ) -> Vec<Request> {
         let inside = (panel.x..panel.x + panel.width).contains(&col)
             && (panel.y..panel.y + panel.lines.len()).contains(&row);
         if !inside {
@@ -1059,7 +1066,7 @@ impl Usage {
             }
             _ => return Vec::new(),
         }
-        self.dialog_key(Key::Enter)
+        self.dialog_key(Key::Enter, keymap)
     }
 
     fn select_view(&mut self, view: usize) -> Vec<Request> {
@@ -1185,7 +1192,7 @@ impl Usage {
         }
     }
 
-    fn dialog_key(&mut self, key: Key) -> Vec<Request> {
+    fn dialog_key(&mut self, key: Key, keymap: &Keymap) -> Vec<Request> {
         let Some(dialog) = self.dialog.take() else {
             return Vec::new();
         };
@@ -1259,7 +1266,7 @@ impl Usage {
             },
             Dialog::Filter(field, mut value) => match key {
                 Key::Escape => Vec::new(),
-                Key::Enter => {
+                key if keymap.dialog_prompt_submit(&key) => {
                     let Some(view) = self.table_view() else {
                         return Vec::new();
                     };
@@ -1280,7 +1287,7 @@ impl Usage {
             },
             Dialog::Custom(mut value) => match key {
                 Key::Escape => Vec::new(),
-                Key::Enter => match Range::parse(&value.text()) {
+                key if keymap.dialog_prompt_submit(&key) => match Range::parse(&value.text()) {
                     Some(range) => self.change_range(range),
                     None => {
                         match &mut self.incidents {
@@ -1601,7 +1608,7 @@ impl Usage {
         }]
     }
 
-    fn dialog_panel(&self, size: (usize, usize)) -> Option<Panel> {
+    fn dialog_panel(&self, size: (usize, usize), keymap: &Keymap) -> Option<Panel> {
         let dialog = self.dialog.as_ref()?;
         let (width, height) = size;
         let panel = width.min(98);
@@ -1701,10 +1708,15 @@ impl Usage {
                 if let Dialog::Filter(..) = dialog {
                     rows.push(Vec::new());
                 }
-                rows.push(vec![
-                    (6, span("Enter", TEXT), None),
-                    (11, span(" confirm", SUBDUED), None),
-                ]);
+                let submit = keymap.dialog_prompt_hint();
+                if submit.is_empty() {
+                    rows.push(Vec::new());
+                } else {
+                    rows.push(vec![
+                        (6, span(&submit, TEXT), None),
+                        (6 + cell_width(&submit), span(" confirm", SUBDUED), None),
+                    ]);
+                }
             }
             Dialog::Group(_) | Dialog::Details { .. } => {}
         }
@@ -1740,7 +1752,7 @@ impl Usage {
             .unwrap_or_default()
     }
 
-    pub(crate) fn frame(&self, size: (usize, usize), now: f64) -> Frame {
+    pub(crate) fn frame(&self, size: (usize, usize), now: f64, keymap: &Keymap) -> Frame {
         self.size.set(size);
         self.now.set(now);
         self.hits.borrow_mut().clear();
@@ -1801,7 +1813,7 @@ impl Usage {
             self.draw_stats(&mut canvas, top, bottom);
         }
         let mut frame = canvas.frame();
-        if let Some(panel) = self.dialog_panel(size) {
+        if let Some(panel) = self.dialog_panel(size, keymap) {
             crate::dialog::overlay(&mut frame, panel);
         }
         frame
@@ -5014,17 +5026,21 @@ mod tests {
             .and_then(|size| size.split_once('x'))
             .map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))
             .unwrap();
+        let keymap = Keymap::default();
         let now = number(&script["now"]);
         let exchanges = script["exchanges"].as_array().unwrap();
         let mut used = vec![false; exchanges.len()];
         let (mut usage, requests) = Usage::open();
         serve(name, exchanges, &mut used, &mut usage, requests);
         for key_name in script["keys"].as_array().unwrap() {
-            usage.frame((width, height), now);
-            let requests = usage.key(key(key_name.as_str().unwrap())).unwrap();
+            usage.frame((width, height), now, &keymap);
+            let requests = usage.key(key(key_name.as_str().unwrap()), &keymap).unwrap();
             serve(name, exchanges, &mut used, &mut usage, requests);
         }
-        let actual = encode(&usage.frame((width, height), now), (0, 0, width, height));
+        let actual = encode(
+            &usage.frame((width, height), now, &keymap),
+            (0, 0, width, height),
+        );
         compare(name, &fixture(&format!("{name}.panel")), &actual)
     }
 
@@ -5081,41 +5097,54 @@ mod tests {
 
     #[test]
     fn mouse_leaves_the_route_and_drives_dialogs() {
+        let keymap = Keymap::default();
         let (mut usage, _) = Usage::open();
-        usage.frame((110, 40), 0.0);
-        assert!(usage.key(Key::Click { col: 50, row: 20 }).is_some());
-        assert!(usage.key(Key::Click { col: 100, row: 1 }).is_none());
-        usage.key(Key::Right);
-        usage.key(Key::Right);
-        usage.frame((110, 40), 0.0);
-        usage.key(Key::Char('f'));
+        usage.frame((110, 40), 0.0, &keymap);
         assert!(
             usage
-                .key(Key::Click { col: 20, row: 11 })
+                .key(Key::Click { col: 50, row: 20 }, &keymap)
+                .is_some()
+        );
+        assert!(
+            usage
+                .key(Key::Click { col: 100, row: 1 }, &keymap)
+                .is_none()
+        );
+        usage.key(Key::Right, &keymap);
+        usage.key(Key::Right, &keymap);
+        usage.frame((110, 40), 0.0, &keymap);
+        usage.key(Key::Char('f'), &keymap);
+        assert!(
+            usage
+                .key(Key::Click { col: 20, row: 11 }, &keymap)
                 .unwrap()
                 .is_empty()
         );
         assert!(usage.dialog.is_some());
-        assert!(usage.key(Key::Click { col: 100, row: 1 }).is_some());
+        assert!(
+            usage
+                .key(Key::Click { col: 100, row: 1 }, &keymap)
+                .is_some()
+        );
         assert!(usage.dialog.is_none());
-        usage.key(Key::Char('f'));
-        let requests = usage.key(Key::Click { col: 20, row: 14 }).unwrap();
+        usage.key(Key::Char('f'), &keymap);
+        let requests = usage.key(Key::Click { col: 20, row: 14 }, &keymap).unwrap();
         assert!(usage.dialog.is_none());
         assert_eq!(usage.range.label(), "Last 7 days");
         assert!(
             matches!(requests.as_slice(), [Request::Report { query, .. }] if query["from"].is_number())
         );
-        usage.key(Key::Char('b'));
-        usage.frame((110, 40), 0.0);
-        let requests = usage.key(Key::Click { col: 20, row: 19 }).unwrap();
+        usage.key(Key::Char('b'), &keymap);
+        usage.frame((110, 40), 0.0, &keymap);
+        let requests = usage.key(Key::Click { col: 20, row: 19 }, &keymap).unwrap();
         assert!(usage.dialog.is_none());
         assert!(
             matches!(requests.as_slice(), [Request::Report { query, .. }] if query["group"] == "provider-profile-model")
         );
-        usage.key(Key::Char('b'));
+        usage.key(Key::Char('b'), &keymap);
         assert!(
             usage
-                .key(Key::Click { col: 98, row: 12 })
+                .key(Key::Click { col: 98, row: 12 }, &keymap)
                 .unwrap()
                 .is_empty()
         );
@@ -5164,6 +5193,67 @@ mod tests {
         assert!(matches!(&app.modal, Modal::Usage(usage) if VIEWS[usage.view] == "models"));
         assert!(app.usage(Key::Escape, size).is_none());
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn usage_text_dialogs_honor_prompt_submit_without_remapping_the_range_picker() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(
+            json!({"keybinds":{"dialog.prompt.submit":"f8"}}),
+        ));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+
+        let submit = Key::Function(8, false);
+        let frame_contains = |app: &App, text| {
+            crate::view::frame(app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains(text))
+        };
+        app.usage(Key::Char('p'), size);
+        for character in "openai".chars() {
+            app.usage(Key::Char(character), size);
+        }
+        assert!(frame_contains(&app, "f8 confirm"));
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(frame_contains(&app, "f8 confirm"));
+        let requests = app.usage(submit.clone(), size).unwrap();
+        assert!(
+            matches!(requests.as_slice(), [Request::Report { query, .. }] if query["providerID"] == "openai")
+        );
+        assert!(!frame_contains(&app, "f8 confirm"));
+
+        app.usage(Key::Char('f'), size);
+        app.usage(Key::Up, size);
+        assert!(frame_contains(&app, "Custom UTC range"));
+        assert!(app.usage(submit.clone(), size).unwrap().is_empty());
+        assert!(frame_contains(&app, "Custom UTC range"));
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(frame_contains(&app, "Date range (UTC)"));
+        assert!(frame_contains(&app, "f8 confirm"));
+        for character in "2025-01-01..2025-01-03".chars() {
+            app.usage(Key::Char(character), size);
+        }
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        let requests = app.usage(submit, size).unwrap();
+        assert!(
+            matches!(requests.as_slice(), [Request::Report { query, .. }]
+            if query["from"].as_i64() == Some(1_735_689_600_000)
+                && query["to"].as_i64() == Some(1_735_862_400_000)
+                && query["providerID"] == "openai")
+        );
+        assert!(!frame_contains(&app, "f8 confirm"));
     }
 
     #[test]

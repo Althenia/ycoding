@@ -73,6 +73,7 @@ const DEFAULTS: &[(&str, &str)] = &[
         "ctrl+w,ctrl+backspace,alt+backspace",
     ),
     ("model_list", "<leader>m"),
+    ("model_provider_list", "ctrl+a"),
     ("model_favorite_toggle", "ctrl+f"),
     ("model_cycle_recent", "f2"),
     ("model_cycle_recent_reverse", "shift+f2"),

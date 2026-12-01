@@ -406,6 +406,8 @@ Open **Models** from the chat controls or command palette. **Recent** lists mode
 
 Native Desktop Settings opens the **Models & Providers** and **MCP** inventories for the current Session Location or a directory chosen from the workspace. These views read provider and server state. Credential and server configuration forms are separate Bun Desktop features.
 
+`/theme`, `/themes`, or **Settings → Appearance → Open Appearance** opens the Desktop color scheme and animations dialog. Changes apply to the current window and save to the same display preferences. Escape or **Close** returns focus to the invoking control. A named argument such as `/theme dark` applies the listed scheme directly.
+
 The same `settings.json` holds display preferences under `presentation`:
 
 | Field        | Values                                                                                                                         | Default    |
@@ -1815,7 +1817,7 @@ Attention sound names are `default`, `question`, `permission`, `error`, `done`, 
 
 **Remove editor context** dismisses the current editor selection from the native TUI prompt. Configure `keybinds.prompt_editor_context_clear` to give it a shortcut. It is unbound by default.
 
-The native TUI’s Goal and reviewed side-chat export dialogs accept a single-stroke override at `keybinds["dialog.prompt.submit"]`. Return submits by default.
+The native TUI’s Goal, reviewed side-chat export, Usage text filters, and custom UTC date range dialogs accept a single-stroke override at `keybinds["dialog.prompt.submit"]`. Return submits by default.
 
 `session_find` opens Find in loaded history in the current Session. Its default is `ctrl+shift+g`; set `keybinds.session_find` in `cli.json` to override it. The command palette also provides **Find in loaded history**.
 

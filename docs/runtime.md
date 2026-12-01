@@ -2,6 +2,12 @@
 
 This document specifies runtime behavior. Exact types and endpoint names remain owned by Schema and Protocol.
 
+## Session memory view
+
+The native TUI offers **Session memory** from the Session command palette. It samples loaded transcript messages when opened and when the user presses `r`. It estimates the bytes of text and primitive values by category, including tool inputs and outputs, attachment references, and shell output. The estimate stops at 50,000 visited values or a nesting depth of 32. It excludes object overhead, shared storage, unloaded messages, and attachment file contents. Only the active Session transcript is counted as resident.
+
+On Linux the dialog displays current RSS for the TUI process. Heap metrics and platform process metrics that the TUI cannot measure are marked unavailable. The separate runtime process does not contribute to this field. Press `q` or Escape to return to the Session.
+
 ## Aggregate server memory diagnostics
 
 The 30-second diagnostic sampler starts only when the server starts with the existing `YCODING_LOG_LEVEL=DEBUG` setting. Setting that variable on a client does not instrument an already-running server. At Info level this diagnostic sampler is disabled; the 60-second runtime telemetry below remains active. A diagnostic run records one sample immediately, then every 30 seconds, up to 120 samples over 59 minutes 30 seconds. Server-scope shutdown cancels the sampler, including its wait for an unresolved JavaScript module load. A late module completion emits no record and reads no memory counter. The Rust sampler uses compiled native readers and joins its owned worker on shutdown. The sampler retains no sample history in memory; records use the existing private append-only log. Earlier runs and other log records are not deleted.

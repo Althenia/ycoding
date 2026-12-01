@@ -939,6 +939,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::Mcp(_)
             | Modal::Service(_)
             | Modal::Chrome(_)
+            | Modal::SessionMemory(_)
             | Modal::Sessions(_)
             | Modal::ConfirmYolo(..)
             | Modal::ConfirmDefaultYolo(..)
@@ -972,6 +973,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         Modal::Service(dialog) => {
             crate::dialog::overlay(&mut frame, crate::services::panel(app, dialog, size))
         }
+        Modal::SessionMemory(memory) => crate::dialog::overlay(&mut frame, memory.panel(size)),
         Modal::Chrome(scroll) => {
             crate::dialog::overlay(&mut frame, crate::dialog::chrome_panel(*scroll, size))
         }
@@ -1127,7 +1129,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     }
     let body = height.saturating_sub(lines.len() + 1);
     match modal {
-        Modal::Usage(usage) => return usage.frame(size, now as f64),
+        Modal::Usage(usage) => return usage.frame(size, now as f64, &app.keymap),
         Modal::Context(scroll) => {
             let diagnostics = app.diagnostics.as_ref().unwrap_or(&Value::Null);
             let info = &app.transcript.info;
@@ -1423,11 +1425,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             .into_iter()
             .map(|choice| choice.title)
             .collect::<Vec<_>>();
-            let title = match stage {
-                crate::model::Stage::List => "Select model",
-                crate::model::Stage::Profile(_) => "Select profile",
-                crate::model::Stage::Variant(..) => "Select variant",
-            };
+            let title = crate::model::title(stage, &app.models, &app.providers);
             picker(
                 &mut lines,
                 &format!("{title}  {}", filter.text()),
@@ -1557,7 +1555,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Workspaces(_)
         | Modal::Sessions(_)
         | Modal::ConfirmYolo(..)
-        | Modal::ConfirmDefaultYolo(..) => {}
+        | Modal::ConfirmDefaultYolo(..)
+        | Modal::SessionMemory(_) => {}
         Modal::Decisions(selected) => {
             let rows = app
                 .decisions
@@ -1808,6 +1807,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             Modal::Decision => "Tab action · Ctrl+G confirm · PgUp/PgDn details · Esc back",
             Modal::Pending(_) => "↑↓ select · s steer · d withdraw · Esc close",
             Modal::Help => "Esc close · Ctrl+C quit",
+            Modal::SessionMemory(_) => "",
             Modal::Context(_) => "↑↓ scroll · Esc back",
         };
         let history = if app.transcript.checkpoint {

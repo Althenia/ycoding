@@ -693,6 +693,7 @@ fn target(app: &mut App, server: &str, id: &str, result: Result<Vec<Value>, Stri
     app.modal = Modal::Service(Box::new(Dialog::Connect(Box::new(Connect {
         integrations: list,
         ids: None,
+        model_origin: None,
         stage: Stage::Authorize(Box::new(begin(
             integration,
             method,
@@ -806,7 +807,10 @@ fn success(app: &mut App) {
         let previous = std::mem::replace(&mut authorize.step, Step::Text(0, Editor::default()));
         authorize.step = Step::Refreshing(Box::new(previous), false);
     } else {
-        app.modal = Modal::None;
+        let integration = wire::field(&authorize.integration, "id")
+            .unwrap_or_default()
+            .to_owned();
+        crate::connect::connected(app, &integration);
     }
     toast(app, Variant::Success, None, message, 5000);
 }
