@@ -386,15 +386,40 @@ impl Desktop {
 
     fn companion_activity(&self, data: Option<&Snapshot>, tab: Tab) -> Div {
         let running = tab == Tab::Running;
+        let heading = div()
+            .scene_probe("companion-activity-heading")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px(px(20.))
+            .pt(px(if running { 16. } else { 12. }))
+            .pb(px(4.))
+            .child(
+                title(if running { "Running work" } else { "Activity" })
+                    .min_w_0()
+                    .truncate(),
+            )
+            .child(
+                self.companion_button(
+                    "refresh-companion-activity",
+                    "Refresh",
+                    None,
+                    Action::Refresh,
+                )
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(32.))
+                .px(px(12.))
+                .py_0()
+                .text_size(px(12.)),
+            );
         let mut body = column()
             .gap_2()
-            .child(title(if running { "Running work" } else { "Activity" }))
-            .child(self.companion_button(
-                "refresh-companion-activity",
-                "Refresh activity",
-                None,
-                Action::Refresh,
-            ));
+            .px(px(20.))
+            .pt(px(if running { 8. } else { 16. }))
+            .pb(px(16.));
         if !running && self.companion.docked {
             body = body.when_some(self.interaction_preview(), |body, preview| {
                 body.child(preview)
@@ -577,7 +602,9 @@ impl Desktop {
             Some(Read::Failed(error)) => body = body.child(status(error, true)),
             _ => body = body.child(status("Reading bridge status…", false)),
         }
-        body.child(view::connection_status(&self.state.connection))
+        column()
+            .child(heading)
+            .child(body.child(view::connection_status(&self.state.connection)))
     }
 
     fn loaded_children(&self, mut body: Div, activity: &crate::workspace::Activity) -> Div {
@@ -978,7 +1005,11 @@ fn surface(
         .child(tabs)
         .child(scroll_panel(
             "companion-tab-content",
-            content.min_w_0().p_3(),
+            content
+                .min_w_0()
+                .when(!matches!(selected, Tab::Activity | Tab::Running), |body| {
+                    body.p_3()
+                }),
         ))
 }
 
