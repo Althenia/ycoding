@@ -38,6 +38,7 @@ pub const USAGE: &str = "\
 Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | --stdio] [--cors <origin>] [--meeting]
        ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>
        ycoding-runtime harness rollback <transaction-id> <before-file> <after-file>
+       ycoding-runtime harness plugin-init <identity> <binary>
 
 Options:
   --hostname <host>  Bind hostname or IP address (default 127.0.0.1)
@@ -237,6 +238,11 @@ pub enum Parsed {
     Help,
     Version(String),
     Paths(String),
+    HarnessPluginInit {
+        roots: Box<config::Roots>,
+        identity: String,
+        binary: PathBuf,
+    },
     HarnessAdopt {
         roots: Box<config::Roots>,
         operation: HarnessOperation,
@@ -265,7 +271,13 @@ pub fn parse_launch(
                     .to_string()
             })
     };
-    let adoption = if args.first().is_some_and(|arg| arg == "harness") {
+    let plugin_init = match args {
+        [group, action, identity, binary] if group == "harness" && action == "plugin-init" => {
+            Some((identity, binary))
+        }
+        _ => None,
+    };
+    let adoption = if plugin_init.is_none() && args.first().is_some_and(|arg| arg == "harness") {
         match args {
             [_, action, scope, path, before, after]
                 if action == "adopt" && matches!(scope.as_str(), "user" | "repository") =>
@@ -295,7 +307,7 @@ pub fn parse_launch(
     } else {
         None
     };
-    let mut position = if adoption.is_some() {
+    let mut position = if adoption.is_some() || plugin_init.is_some() {
         args.len()
     } else {
         usize::from(args.first().is_some_and(|arg| arg == "serve"))
@@ -428,6 +440,13 @@ pub fn parse_launch(
         roots.log = roots.data.join("log");
         roots.repos = roots.data.join("repos");
         roots.bin = roots.cache.join("bin");
+    }
+    if let Some((identity, binary)) = plugin_init {
+        return Ok(Parsed::HarnessPluginInit {
+            roots: Box::new(roots),
+            identity: identity.to_owned(),
+            binary: PathBuf::from(binary),
+        });
     }
     if let Some((operation, before, after)) = adoption {
         return Ok(Parsed::HarnessAdopt {

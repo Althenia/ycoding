@@ -78,6 +78,17 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Parsed::HarnessPluginInit {
+            roots,
+            identity,
+            binary,
+        } => match initialize_plugin(&roots, &identity, &binary) {
+            Ok(()) => ExitCode::from(EXIT_OK),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
         Parsed::HarnessAdopt {
             roots,
             operation,
@@ -95,6 +106,55 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn initialize_plugin(
+    roots: &ycoding_core::resources::config::Roots,
+    identity: &str,
+    binary: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ycoding_core::{
+        extension::rust_plugin::{API_VERSION, Declaration},
+        harness::approvals::Approvals,
+        resources::config,
+        session::harness_config,
+    };
+
+    let configuration = config::Configuration::load(config::LoadOptions {
+        directory: std::env::current_dir()?,
+        roots: roots.clone(),
+        project: true,
+        file: None,
+        content: None,
+        env: std::env::vars().collect(),
+    })?;
+    if !harness_config::resolve(configuration.values("harness"))?
+        .is_some_and(|settings| settings.active())
+    {
+        return Err("plugin initialization requires enabled Harness²".into());
+    }
+    Declaration {
+        identity,
+        api_version: API_VERSION,
+        load_seq: 0,
+        init: "init",
+        config: &[],
+        capabilities: &[],
+        hooks: &[],
+        tools: &[],
+    }
+    .initialize_file(&Approvals::read(&roots.state)?, binary)
+    .map_err(|reason| format!("Rust plugin initialization refused: {reason:?}").into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn initialize_plugin(
+    _: &ycoding_core::resources::config::Roots,
+    _: &str,
+    _: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("native Rust plugin initialization is unavailable on this platform".into())
 }
 
 #[cfg(target_os = "linux")]

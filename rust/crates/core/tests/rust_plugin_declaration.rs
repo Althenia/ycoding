@@ -29,7 +29,11 @@ static OPTIONAL_TOOLS: &[Tool] = &[Tool {
     output: r#"{"type":"object"}"#,
 }];
 
-fn declaration(identity: &'static str, load_seq: i32, hooks: &'static [Hook]) -> Declaration {
+fn declaration(
+    identity: &'static str,
+    load_seq: i32,
+    hooks: &'static [Hook],
+) -> Declaration<'static> {
     Declaration {
         identity,
         api_version: API_VERSION,

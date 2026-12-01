@@ -3,6 +3,9 @@ use super::{families, v5::CapabilityFamily};
 use crate::harness::approvals::Approvals;
 use std::collections::BTreeSet;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 pub const API_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,8 +34,8 @@ pub struct Tool {
     pub output: &'static str,
 }
 
-pub struct Declaration {
-    pub identity: &'static str,
+pub struct Declaration<'identity> {
+    pub identity: &'identity str,
     pub api_version: u32,
     pub load_seq: i32,
     pub init: &'static str,
@@ -45,6 +48,7 @@ pub struct Declaration {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Refusal {
     InvalidDeclaration,
+    InvalidArtifact,
     UnapprovedArtifact,
     ConfinementUnavailable,
 }
@@ -57,7 +61,7 @@ fn identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
-impl Declaration {
+impl Declaration<'_> {
     pub fn validate(&self) -> Result<(), Refusal> {
         let mut config = BTreeSet::new();
         let mut capabilities = BTreeSet::new();
@@ -98,9 +102,28 @@ impl Declaration {
         Ok(())
     }
 
-    /// This is an admission boundary, not a loader. No platform backend provides
-    /// an attested, byte-pinned launch yet, so even approved artifacts fail closed.
+    /// Authorization alone cannot establish confinement or execute a plugin.
     pub fn admit(&self, approvals: &Approvals, artifact: &[u8]) -> Result<(), Refusal> {
+        self.check_approval(approvals, artifact)?;
+        Err(Refusal::ConfinementUnavailable)
+    }
+
+    /// Explicit native initialization. No callback or tool is exposed to the agent.
+    #[cfg(target_os = "linux")]
+    pub fn initialize(&self, approvals: &Approvals, artifact: &[u8]) -> Result<(), Refusal> {
+        linux::initialize(self, approvals, artifact)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn initialize_file(
+        &self,
+        approvals: &Approvals,
+        path: &std::path::Path,
+    ) -> Result<(), Refusal> {
+        linux::initialize_file(self, approvals, path)
+    }
+
+    fn check_approval(&self, approvals: &Approvals, artifact: &[u8]) -> Result<(), Refusal> {
         self.validate()?;
         let capabilities = self
             .capabilities
@@ -110,11 +133,13 @@ impl Declaration {
         if !approvals.permits_plugin(self.identity, self.api_version, artifact, &capabilities) {
             return Err(Refusal::UnapprovedArtifact);
         }
-        Err(Refusal::ConfinementUnavailable)
+        Ok(())
     }
 }
 
-pub fn load_order<'a>(declarations: &'a [Declaration]) -> Result<Vec<&'a Declaration>, Refusal> {
+pub fn load_order<'a>(
+    declarations: &'a [Declaration<'a>],
+) -> Result<Vec<&'a Declaration<'a>>, Refusal> {
     let mut identities = BTreeSet::new();
     for declaration in declarations {
         declaration.validate()?;
@@ -128,10 +153,10 @@ pub fn load_order<'a>(declarations: &'a [Declaration]) -> Result<Vec<&'a Declara
 }
 
 pub fn event_order<'a>(
-    declarations: &'a [Declaration],
+    declarations: &'a [Declaration<'a>],
     family: CapabilityFamily,
     event: &str,
-) -> Result<Vec<(&'a Declaration, &'a Hook)>, Refusal> {
+) -> Result<Vec<(&'a Declaration<'a>, &'a Hook)>, Refusal> {
     let mut ordered: Vec<_> = load_order(declarations)?
         .into_iter()
         .flat_map(|declaration| {
