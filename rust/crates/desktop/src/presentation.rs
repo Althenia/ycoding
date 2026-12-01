@@ -212,6 +212,28 @@ pub fn resolve_theme(id: &str, system_dark: bool) -> (Appearance, Option<&'stati
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellPalette {
+    pub chrome: u32,
+    pub canvas: u32,
+    pub ink: u32,
+    pub divider: u32,
+}
+
+include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));
+
+pub fn shell_palette(theme: &str, system_dark: bool) -> ShellPalette {
+    match resolve_theme(theme, system_dark) {
+        (Appearance::Light, Some("onedark")) => ONEDARK_LIGHT,
+        (Appearance::Dark, Some("onedark")) => ONEDARK_DARK,
+        (Appearance::Dark, Some("onedark-pro")) => ONEDARK_PRO,
+        (Appearance::Light, Some("high-contrast")) => HIGH_CONTRAST_LIGHT,
+        (Appearance::Dark, Some("high-contrast")) => HIGH_CONTRAST_DARK,
+        (Appearance::Light, _) => LIGHT,
+        (Appearance::Dark, _) => DARK,
+    }
+}
+
 pub fn theme_command(args: &str) -> Result<Option<&'static str>, &'static str> {
     let args = args.trim();
     if args.is_empty() {
@@ -355,6 +377,55 @@ mod tests {
             PresentationChange::Thinking(true).unsaved(),
             "The display preference applies to this window but could not be saved."
         );
+    }
+
+    #[test]
+    fn shell_palette_matches_all_desktop_design_roles() {
+        let design = include_str!("../../../../packages/desktop/DESIGN.md");
+        let themes = [
+            ("light", Some("light")),
+            ("dark", None),
+            ("onedark-light", Some("onedark-light")),
+            ("onedark-dark", Some("onedark-dark")),
+            ("onedark-pro", Some("onedark-pro-dark")),
+            ("high-contrast-light", Some("high-contrast-light")),
+            ("high-contrast-dark", Some("high-contrast-dark")),
+        ];
+        for (theme, heading) in themes {
+            let (colors, indentation) = if let Some(heading) = heading {
+                (
+                    design
+                        .split_once(&format!("  {heading}:\n    colors:\n"))
+                        .unwrap()
+                        .1,
+                    "      ",
+                )
+            } else {
+                (design.split_once("colors:\n").unwrap().1, "  ")
+            };
+            let palette = shell_palette(theme, false);
+            assert_eq!(palette, shell_palette(theme, true));
+            for (role, value) in [
+                ("plane-chrome", palette.chrome),
+                ("plane-canvas", palette.canvas),
+                ("ink", palette.ink),
+                ("line-divider", palette.divider),
+            ] {
+                let expected = format!("{indentation}{role}: \"#{value:06x}\"");
+                assert!(
+                    colors
+                        .lines()
+                        .take_while(|line| line.starts_with(indentation))
+                        .any(|line| line == expected),
+                    "{theme} must use the documented {role}"
+                );
+            }
+        }
+        assert_eq!(
+            shell_palette("system", false),
+            shell_palette("light", false)
+        );
+        assert_eq!(shell_palette("system", true), shell_palette("dark", true));
     }
 
     #[test]

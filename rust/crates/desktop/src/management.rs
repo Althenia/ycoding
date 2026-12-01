@@ -1,4 +1,4 @@
-use crate::ui::{DisplayRow, DisplayValue, SystemChange, SystemView};
+use crate::ui::{DisplayRow, DisplayValue, Intent, ModelSource, Service, SystemChange, SystemView};
 
 pub const TITLE: &str = "System and Session tools";
 pub const PLUGINS_NOTE: &str = "Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.";
@@ -15,16 +15,20 @@ pub enum Tab {
     RemotePairing,
     Plugins,
     Dots,
+    Providers,
+    Mcp,
 }
 
 impl Tab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Status,
         Self::AgentsSkills,
         Self::Browser,
         Self::RemotePairing,
         Self::Plugins,
         Self::Dots,
+        Self::Providers,
+        Self::Mcp,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +39,8 @@ impl Tab {
             Self::RemotePairing => "Remote & Pairing",
             Self::Plugins => "Plugins",
             Self::Dots => "Dots",
+            Self::Providers => "Models & Providers",
+            Self::Mcp => "MCP",
         }
     }
 
@@ -46,8 +52,32 @@ impl Tab {
             "remote" | "pair" => Self::RemotePairing,
             "plugins" => Self::Plugins,
             "dots" => Self::Dots,
+            "connect" => Self::Providers,
+            "mcp" | "mcps" => Self::Mcp,
             _ => return None,
         })
+    }
+
+    pub fn service(self) -> Option<Service> {
+        match self {
+            Self::Providers => Some(Service::Providers),
+            Self::Mcp => Some(Service::Mcp),
+            _ => None,
+        }
+    }
+
+    pub fn read_intent(self, revision: u64, source: ModelSource) -> Intent {
+        if self == Self::RemotePairing {
+            Intent::RefreshRemote { revision, source }
+        } else if let Some(service) = self.service() {
+            Intent::ReadService {
+                revision,
+                source,
+                service,
+            }
+        } else {
+            Intent::ReadSystem { revision, source }
+        }
     }
 
     pub fn key(self, key: &str) -> Option<Self> {
@@ -76,6 +106,8 @@ impl Tab {
             Self::RemotePairing => &["Remote"],
             Self::Plugins => &["Plugins"],
             Self::Dots => &["Dots"],
+            Self::Providers => &["Providers"],
+            Self::Mcp => &["MCP servers", "MCP resources", "MCP templates"],
         }
     }
 
@@ -156,6 +188,8 @@ pub fn body_with_remote(
     let note = match tab {
         Tab::Plugins => Some(PLUGINS_NOTE),
         Tab::Dots => Some(DOTS_NOTE),
+        Tab::Providers => Some("Provider discovery is read-only here."),
+        Tab::Mcp => Some("Server and resource discovery is read-only here."),
         _ => None,
     };
     if tab == Tab::RemotePairing
@@ -295,11 +329,12 @@ mod tests {
         assert_eq!(Tab::for_command("pair"), Some(Tab::RemotePairing));
         assert_eq!(Tab::for_command("plugins"), Some(Tab::Plugins));
         assert_eq!(Tab::for_command("browser"), Some(Tab::Browser));
-        assert_eq!(Tab::for_command("mcp"), None);
-        assert_eq!(Tab::Status.key("ArrowLeft"), Some(Tab::Dots));
-        assert_eq!(Tab::Dots.key("ArrowRight"), Some(Tab::Status));
+        assert_eq!(Tab::for_command("connect"), Some(Tab::Providers));
+        assert_eq!(Tab::for_command("mcp"), Some(Tab::Mcp));
+        assert_eq!(Tab::Status.key("ArrowLeft"), Some(Tab::Mcp));
+        assert_eq!(Tab::Mcp.key("ArrowRight"), Some(Tab::Status));
         assert_eq!(Tab::Browser.key("Home"), Some(Tab::Status));
-        assert_eq!(Tab::Browser.key("End"), Some(Tab::Dots));
+        assert_eq!(Tab::Browser.key("End"), Some(Tab::Mcp));
         assert_eq!(Tab::Browser.key("Enter"), None);
         assert_eq!(
             Tab::ALL.map(Tab::label),
@@ -309,7 +344,9 @@ mod tests {
                 "Browser",
                 "Remote & Pairing",
                 "Plugins",
-                "Dots"
+                "Dots",
+                "Models & Providers",
+                "MCP"
             ]
         );
     }
@@ -410,5 +447,38 @@ mod tests {
         let pending = body_with_remote(&view, Tab::RemotePairing, None, false, Some(false));
         assert_eq!(pending.notices, ["Disabling remote access…"]);
         assert_eq!(pending.controls[1].change, SystemChange::RemoteSet(true));
+    }
+
+    #[test]
+    fn settings_services_use_their_own_location_read_and_display_scope() {
+        let source = ModelSource::Directory(Some("/synthetic".into()));
+        for (tab, service) in [
+            (Tab::Providers, Service::Providers),
+            (Tab::Mcp, Service::Mcp),
+        ] {
+            assert_eq!(
+                tab.read_intent(7, source.clone()),
+                Intent::ReadService {
+                    revision: 7,
+                    source: source.clone(),
+                    service,
+                }
+            );
+        }
+        let mut snapshot = view();
+        snapshot.sections.insert(
+            "Providers".into(),
+            DisplayValue::Text("One provider".into()),
+        );
+        snapshot.sections.insert(
+            "MCP servers".into(),
+            DisplayValue::Text("One MCP server".into()),
+        );
+        let provider = body(&snapshot, Tab::Providers, None, false);
+        let mcp = body(&snapshot, Tab::Mcp, None, false);
+        assert_eq!(provider.rows.len(), 1);
+        assert_eq!(provider.rows[0].title, "Providers");
+        assert_eq!(mcp.rows.len(), 1);
+        assert_eq!(mcp.rows[0].title, "MCP servers");
     }
 }

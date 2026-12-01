@@ -210,6 +210,9 @@ struct Desktop {
     profile: Option<String>,
     variant: Option<String>,
     system: Option<management::Tab>,
+    system_opener: Option<FocusHandle>,
+    system_close_focus: FocusHandle,
+    settings_service_focus: [FocusHandle; 2],
     remote_poll: std::time::Instant,
     request: Option<requests::RequestEditor>,
     sent_requests: Vec<RequestKey>,
@@ -454,6 +457,9 @@ impl Desktop {
             profile: None,
             variant: None,
             system: None,
+            system_opener: None,
+            system_close_focus: cx.focus_handle(),
+            settings_service_focus: [cx.focus_handle(), cx.focus_handle()],
             remote_poll: std::time::Instant::now(),
             request: None,
             sent_requests: Vec::new(),
@@ -520,6 +526,7 @@ impl Desktop {
             Intent::ReadSystem { .. } | Intent::ManageSystem { .. }
         ) {
             self.system = None;
+            self.system_opener = None;
         }
         if matches!(
             intent,
@@ -671,6 +678,9 @@ impl Desktop {
         {
             self.draft.directory = Some(chosen.clone());
             self.chosen_folder = None;
+            if let Some(tab) = self.system.filter(|tab| tab.service().is_some()) {
+                self.open_system(tab);
+            }
         }
         if matches!(self.state.chat.requests, Read::Ready(_))
             && !self.inline_child_answer_open()
@@ -705,13 +715,10 @@ impl Desktop {
     }
 
     fn system_source(&self) -> ui::ModelSource {
-        self.state
-            .chat
-            .session
-            .as_ref()
-            .map_or(ui::ModelSource::Directory(None), |s| {
-                ui::ModelSource::Session(s.id.clone())
-            })
+        self.state.chat.session.as_ref().map_or_else(
+            || ui::ModelSource::Directory(self.draft.directory.clone()),
+            |s| ui::ModelSource::Session(s.id.clone()),
+        )
     }
 
     fn update_inputs(&mut self) {
@@ -1494,11 +1501,32 @@ impl Desktop {
                 self.profile = None;
                 self.variant = None;
             }
-            Action::System(tab) => self.open_system(tab),
+            Action::System(tab) => {
+                let opening = self.system.is_none();
+                if opening {
+                    self.system_opener = match (self.state.page, tab) {
+                        (Page::Settings, management::Tab::Providers) => {
+                            Some(self.settings_service_focus[0].clone())
+                        }
+                        (Page::Settings, management::Tab::Mcp) => {
+                            Some(self.settings_service_focus[1].clone())
+                        }
+                        _ => window.focused(cx),
+                    };
+                }
+                self.open_system(tab);
+                if opening && self.system.is_some() {
+                    window.focus(&self.system_close_focus, cx);
+                }
+            }
             Action::CloseSystem => {
                 self.system = None;
                 self.inputs.remove("browser-url");
-                window.focus(&self.focus, cx);
+                let focus = self
+                    .system_opener
+                    .take()
+                    .unwrap_or_else(|| self.focus.clone());
+                window.focus(&focus, cx);
             }
             Action::SystemChange(revision, source, change) => {
                 self.change_system(revision, source, change, window, cx)
@@ -2123,12 +2151,7 @@ impl Desktop {
         if let Some(revision) = self.state.connection.revision() {
             self.system = Some(tab);
             self.remote_poll = std::time::Instant::now() + Duration::from_secs(2);
-            let source = self.system_source();
-            self.write(if tab == management::Tab::RemotePairing {
-                Intent::RefreshRemote { revision, source }
-            } else {
-                Intent::ReadSystem { revision, source }
-            });
+            self.write(tab.read_intent(revision, self.system_source()));
         } else {
             self.notice = Some("Connect to a backend first.".into());
         }
@@ -2278,11 +2301,12 @@ impl Desktop {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let (background, foreground, edge) = if dark {
-            (0x171a20, 0xf1f3f5, 0x424a55)
-        } else {
-            (0xf9fafb, 0x20252c, 0xc9d0d7)
-        };
+        let presentation::ShellPalette {
+            chrome,
+            canvas: background,
+            ink: foreground,
+            divider: edge,
+        } = presentation::shell_palette(self.appearance.theme, dark);
         if self.tools.is_some() {
             return div()
                 .size_full()
@@ -2328,8 +2352,14 @@ impl Desktop {
                 .when_some(state.pin_note.as_ref(), |panel, note| {
                     panel.child(view::safe_text(&note.text))
                 });
-            session_rail_frame(rail, width, edge, foreground, self.sender.clone())
-                .into_any_element()
+            session_rail_frame(
+                rail.bg(rgb(chrome)),
+                width,
+                edge,
+                foreground,
+                self.sender.clone(),
+            )
+            .into_any_element()
         };
         let header = div()
             .flex()
@@ -2508,6 +2538,7 @@ impl Desktop {
                 submit,
                 rail,
                 content,
+                chrome,
             ))
             .into_any_element()
     }

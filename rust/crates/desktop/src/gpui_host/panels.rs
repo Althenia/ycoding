@@ -225,10 +225,34 @@ impl Desktop {
         if let Some(error) = self.shortcuts.error() {
             panel = panel.child(view::safe_text(error));
         }
-        panel.child(title(management::TITLE)).children(
-            management::Tab::ALL
-                .map(|tab| self.button(tab.label(), tab.label(), None, Action::System(tab))),
-        )
+        panel
+            .child(title("Models & Providers"))
+            .child(
+                self.button(
+                    "settings-providers",
+                    "Open providers",
+                    None,
+                    Action::System(management::Tab::Providers),
+                )
+                .track_focus(&self.settings_service_focus[0]),
+            )
+            .child(title("MCP"))
+            .child(
+                self.button(
+                    "settings-mcp",
+                    "Open MCP servers",
+                    None,
+                    Action::System(management::Tab::Mcp),
+                )
+                .track_focus(&self.settings_service_focus[1]),
+            )
+            .child(title(management::TITLE))
+            .children(
+                management::Tab::ALL
+                    .into_iter()
+                    .filter(|tab| tab.service().is_none())
+                    .map(|tab| self.button(tab.label(), tab.label(), None, Action::System(tab))),
+            )
     }
 
     pub(super) fn sessions_panel(&self, state: &State) -> Div {
@@ -721,12 +745,15 @@ impl Desktop {
         cx: &mut App,
     ) -> Div {
         let state = self.state.clone();
-        let mut panel = column().child(title(management::TITLE)).child(self.button(
-            "close-system",
-            "Close system tools",
-            None,
-            Action::CloseSystem,
-        ));
+        let mut panel = column().child(title(management::TITLE)).child(
+            self.button(
+                "close-system",
+                "Close system tools",
+                None,
+                Action::CloseSystem,
+            )
+            .track_focus(&self.system_close_focus),
+        );
         let tabs = div()
             .flex()
             .flex_wrap()
@@ -745,6 +772,14 @@ impl Desktop {
             None,
             Action::System(tab),
         ));
+        if tab.service().is_some() && state.chat.session.is_none() {
+            panel = panel.child(self.button(
+                "service-folder",
+                "Choose working folder",
+                None,
+                Action::ChooseFolder,
+            ));
+        }
         let Some((revision, system)) = state.connection.revision().and_then(|revision| {
             view::visible(&state.system, Some(revision))
                 .filter(|system| system.source == self.system_source())

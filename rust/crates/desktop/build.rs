@@ -1,0 +1,63 @@
+use std::{env, fs, path::PathBuf};
+
+fn main() {
+    let design_path = "../../../packages/desktop/DESIGN.md";
+    println!("cargo:rerun-if-changed={design_path}");
+    let design = fs::read_to_string(design_path).expect("Desktop DESIGN.md is required");
+    let front_matter = design
+        .split("---")
+        .nth(1)
+        .expect("Desktop design front matter");
+    let themes = [
+        ("LIGHT", Some("light")),
+        ("DARK", None),
+        ("ONEDARK_LIGHT", Some("onedark-light")),
+        ("ONEDARK_DARK", Some("onedark-dark")),
+        ("ONEDARK_PRO", Some("onedark-pro-dark")),
+        ("HIGH_CONTRAST_LIGHT", Some("high-contrast-light")),
+        ("HIGH_CONTRAST_DARK", Some("high-contrast-dark")),
+    ];
+    let mut output = String::new();
+    use std::fmt::Write as _;
+    for (name, heading) in themes {
+        let (colors, indentation) = if let Some(heading) = heading {
+            let section = format!("\n  {heading}:\n    colors:\n");
+            (
+                front_matter
+                    .split_once(&section)
+                    .expect("named theme colors")
+                    .1,
+                "      ",
+            )
+        } else {
+            (
+                front_matter
+                    .split_once("colors:\n")
+                    .expect("default dark colors")
+                    .1,
+                "  ",
+            )
+        };
+        writeln!(output, "const {name}: ShellPalette = ShellPalette {{").unwrap();
+        for (field, role) in [
+            ("chrome", "plane-chrome"),
+            ("canvas", "plane-canvas"),
+            ("ink", "ink"),
+            ("divider", "line-divider"),
+        ] {
+            let prefix = format!("{indentation}{role}: \"#");
+            let hex = colors
+                .lines()
+                .take_while(|line| line.starts_with(indentation))
+                .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('"'))
+                .filter(|value| {
+                    value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .unwrap_or_else(|| panic!("Desktop {name} theme lacks valid {role}"));
+            writeln!(output, "    {field}: 0x{hex},").unwrap();
+        }
+        writeln!(output, "}};").unwrap();
+    }
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    fs::write(out_dir.join("shell_palette.rs"), output).expect("write native shell palette");
+}

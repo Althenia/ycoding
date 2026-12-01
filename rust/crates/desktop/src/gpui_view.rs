@@ -63,7 +63,7 @@ pub(crate) fn action_button_with_body(
         .on_click(move |_, _, _| activate())
 }
 
-pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> Stateful<Div> {
     let mut bar = div()
         .id("navigation")
         .role(Role::Group)
@@ -130,6 +130,7 @@ pub fn workspace_shell(
     submit: Rc<dyn Fn(Intent)>,
     rail: AnyElement,
     content: AnyElement,
+    chrome: u32,
 ) -> impl IntoElement {
     div()
         .track_focus(focus)
@@ -151,7 +152,7 @@ pub fn workspace_shell(
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .child(navigation(state, submit.clone()))
+                .child(navigation(state, submit.clone()).bg(rgb(chrome)))
                 .child(rail)
                 .child(
                     div()

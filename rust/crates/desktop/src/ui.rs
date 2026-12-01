@@ -190,6 +190,12 @@ pub struct TeamShell {
     pub pid: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Service {
+    Providers,
+    Mcp,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SystemView {
     pub source: ModelSource,
@@ -849,6 +855,11 @@ pub enum Intent {
     ReadSystem {
         revision: u64,
         source: ModelSource,
+    },
+    ReadService {
+        revision: u64,
+        source: ModelSource,
+        service: Service,
     },
     RefreshRemote {
         revision: u64,

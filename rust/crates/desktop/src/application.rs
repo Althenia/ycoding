@@ -685,6 +685,17 @@ async fn run(
                             Job::System { token, revision, managed: false, outcome }
                         });
                     }
+                    Intent::ReadService { revision, source, service } => {
+                        if workspace.revision() != Some(revision) || lock(&snapshot).system_busy || view.remote_write.is_some() { continue; }
+                        view.system_request = view.system_request.wrapping_add(1);
+                        let token = view.system_request;
+                        update(&snapshot, |state| state.system = ui::Read::Loading);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = read_service(&workspace, revision, source, service).await;
+                            Job::System { token, revision, managed: false, outcome }
+                        });
+                    }
                     Intent::RefreshRemote { revision, source } => {
                         if workspace.revision() != Some(revision) || view.remote_read.is_some() || view.remote_write.is_some() { continue; }
                         let state = lock(&snapshot);
@@ -1705,6 +1716,73 @@ fn remote_data(value: Value) -> Result<Value, WorkspaceError> {
         return Err(INVALID_DATA);
     }
     Ok(pick(data, &["state", "message"]))
+}
+
+async fn read_service(
+    workspace: &Workspace,
+    revision: u64,
+    source: ui::ModelSource,
+    service: ui::Service,
+) -> Result<ui::SystemView, WorkspaceError> {
+    let mut view = ui::SystemView {
+        source: source.clone(),
+        sections: BTreeMap::new(),
+        notices: Vec::new(),
+        pairing: None,
+    };
+    match service {
+        ui::Service::Providers => {
+            let result = workspace.integrations(native_source(source)).await?;
+            if result.revision != revision {
+                return Err(WorkspaceError::Read(
+                    "The connection changed. Refresh providers.",
+                ));
+            }
+            view.sections.insert(
+                "Providers".into(),
+                if result.value.items.is_empty() {
+                    ui::DisplayValue::Text("No providers reported.".into())
+                } else {
+                    display(json!(result.value.items))
+                },
+            );
+        }
+        ui::Service::Mcp => {
+            let result = workspace.mcp_servers(native_source(source)).await?;
+            if result.revision != revision {
+                return Err(WorkspaceError::Read(
+                    "The connection changed. Refresh MCP servers.",
+                ));
+            }
+            let snapshot = result.value;
+            view.sections.insert(
+                "MCP servers".into(),
+                if snapshot.servers.is_empty() {
+                    ui::DisplayValue::Text("No servers reported.".into())
+                } else {
+                    display(json!(snapshot.servers))
+                },
+            );
+            if let Some(resources) = snapshot.resources {
+                view.sections.insert(
+                    "MCP resources".into(),
+                    if resources.is_empty() {
+                        ui::DisplayValue::Text("No resources reported.".into())
+                    } else {
+                        display(json!(resources))
+                    },
+                );
+            }
+            if let Some(templates) = snapshot.templates.filter(|items| !items.is_empty()) {
+                view.sections
+                    .insert("MCP templates".into(), display(json!(templates)));
+            }
+            if snapshot.resources_notice.is_some() {
+                view.notices.push("MCP resources".into());
+            }
+        }
+    }
+    Ok(view)
 }
 
 fn system_view(
@@ -4095,6 +4173,58 @@ mod workspace_page_tests {
     mod workspace_support {
         use crate as ycoding_desktop;
         include!("../tests/workspace_support/mod.rs");
+    }
+
+    #[tokio::test]
+    async fn settings_provider_and_mcp_reads_are_location_scoped_and_disjoint() {
+        use workspace_support::{operation, request_data, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let name = operation(&request).diagnostic_name.as_str();
+                assert!(matches!(
+                    request.scope.target.as_ref(),
+                    Some(ycoding_protocol::v5::scope::Target::Location(_))
+                ));
+                assert_eq!(
+                    request_data(&request),
+                    workspace_support::json_domain(
+                        json!({"query":{"location":{"directory":"/synthetic"}}})
+                    )
+                );
+                let location = json!({"directory":"/synthetic","project":{"id":"global","directory":"/synthetic"}});
+                let data = match name {
+                    "integration.list" | "mcp.list" => json!([]),
+                    "mcp.resource.catalog" => json!({"resources":[],"templates":[]}),
+                    _ => panic!("unexpected service read"),
+                };
+                Ok(success(request, json!({"location":location,"data":data})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let source = ui::ModelSource::Directory(Some("/synthetic".into()));
+        let providers = read_service(&workspace, 2, source.clone(), ui::Service::Providers)
+            .await
+            .unwrap();
+        assert_eq!(providers.sections.keys().collect::<Vec<_>>(), ["Providers"]);
+        assert_eq!(client.calls().len(), 1);
+        let mcp = read_service(&workspace, 2, source, ui::Service::Mcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            mcp.sections.keys().collect::<Vec<_>>(),
+            ["MCP resources", "MCP servers"]
+        );
+        let calls = client.calls();
+        let mut names = calls
+            .iter()
+            .map(|call| operation(call).diagnostic_name.as_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["integration.list", "mcp.list", "mcp.resource.catalog"]
+        );
     }
 
     #[tokio::test]

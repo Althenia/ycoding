@@ -574,6 +574,8 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         "command-session-actions",
         "command-processes",
         "command-plugins",
+        "command-connect",
+        "command-mcp",
         "command-remote",
         "command-browser",
         "command-stash",
@@ -589,18 +591,21 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
     ] {
         assert!(ids.contains(&id), "{id}");
     }
-    for id in [
-        "command-help",
-        "command-mcp",
-        "branch-diff",
-        "check-for-updates",
-    ] {
+    for id in ["command-help", "branch-diff", "check-for-updates"] {
         assert!(!ids.contains(&id), "{id}");
     }
     let effect = |id: &str| {
         let action = list.iter().find(|action| action.id == id).unwrap();
         palette::effect(&action.run, &scope)
     };
+    assert_eq!(
+        effect("command-connect"),
+        Some(Effect::Panel(management::Tab::Providers))
+    );
+    assert_eq!(
+        effect("command-mcp"),
+        Some(Effect::Panel(management::Tab::Mcp))
+    );
     assert_eq!(
         effect("new-chat"),
         Some(Effect::Intent(Box::new(Intent::NewChat)))
