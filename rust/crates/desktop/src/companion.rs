@@ -256,6 +256,33 @@ pub(crate) fn captured_diff_scope<'a>(
     (selection.map(|file| file.path.as_str()), patches)
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn full_diff_navigation_width(
+    view: crate::presentation::DiffView,
+    available: f32,
+) -> f32 {
+    use crate::presentation::DiffView;
+
+    match view {
+        DiffView::Auto => (available * 0.22).max(144.),
+        DiffView::Split => 220.,
+        DiffView::Unified => 240.,
+    }
+    .min(available.max(0.))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn captured_patch_index(
+    files: &[FileChange],
+    selection: Option<&str>,
+    single: bool,
+) -> Option<usize> {
+    let (selected, patches) = captured_diff_scope(files, selection, single);
+    patches
+        .iter()
+        .position(|file| Some(file.path.as_str()) == selected)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
     pub id: String,
@@ -449,6 +476,30 @@ mod tests {
         assert_eq!(selected, Some("a.ts"));
         assert_eq!(patches, &files[..1]);
         assert_eq!(captured_diff_scope(&[], selected, true), (None, &[][..]));
+    }
+
+    #[test]
+    fn full_changes_anchors_the_visible_patch_and_reflows_around_the_file_list() {
+        use crate::presentation::DiffView::{Auto, Split, Unified};
+
+        let files: Vec<FileChange> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-captured-files.json"
+        ))
+        .unwrap();
+        assert_eq!(captured_patch_index(&files, Some("b.ts"), false), Some(1));
+        assert_eq!(captured_patch_index(&files, Some("b.ts"), true), Some(0));
+        assert_eq!(
+            captured_patch_index(&files[..1], Some("b.ts"), false),
+            Some(0)
+        );
+        assert_eq!(captured_patch_index(&[], Some("b.ts"), false), None);
+        assert_eq!(full_diff_navigation_width(Unified, 900.), 240.);
+        assert_eq!(full_diff_navigation_width(Split, 900.), 220.);
+        assert_eq!(full_diff_navigation_width(Auto, 600.), 144.);
+        assert_eq!(full_diff_navigation_width(Auto, 1000.), 220.);
+        let patch_width = |width| width - full_diff_navigation_width(Auto, width);
+        assert!(!Auto.uses_split(patch_width(900.)));
+        assert!(Auto.uses_split(patch_width(1000.)));
     }
 
     #[test]

@@ -37,6 +37,9 @@ pub(super) struct Panel {
     pub focus: FocusHandle,
     toggle: FocusHandle,
     context: FocusHandle,
+    full_toggle: FocusHandle,
+    patch_scroll: ScrollHandle,
+    patch_layout: Option<(f32, presentation::DiffPreferences)>,
     opener: Option<FocusHandle>,
     owner: Option<Owner>,
     running_children: bool,
@@ -63,6 +66,9 @@ impl Panel {
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
             context: cx.focus_handle(),
+            full_toggle: cx.focus_handle().tab_stop(true),
+            patch_scroll: ScrollHandle::new(),
+            patch_layout: None,
             opener: None,
             owner: None,
             running_children: false,
@@ -165,6 +171,39 @@ impl Desktop {
         }
     }
 
+    fn captured_files(&self) -> Option<&[crate::workspace::FileChange]> {
+        if let Some(turn) = &self.companion.turn
+            && let Some(Snapshot {
+                changes: Read::Ready(changes),
+                ..
+            }) = self.companion_data()
+        {
+            return Some(
+                changes
+                    .turns
+                    .iter()
+                    .find(|entry| &entry.id == turn)
+                    .map(|entry| entry.files.as_slice())
+                    .unwrap_or_default(),
+            );
+        }
+        view::visible(&self.state.chat.files, self.state.connection.revision()).map(Vec::as_slice)
+    }
+
+    fn selected_patch_index(&self, single: bool) -> Option<usize> {
+        crate::companion::captured_patch_index(
+            self.captured_files()?,
+            self.companion.path.as_deref(),
+            single,
+        )
+    }
+
+    fn reveal_selected_patch(&self) {
+        if let Some(index) = self.selected_patch_index(self.appearance.diff.single) {
+            self.companion.patch_scroll.scroll_to_top_of_item(index);
+        }
+    }
+
     pub(super) fn sync_companion(&mut self, window: &mut Window, cx: &mut App) {
         let docked = Companion::docked(window.viewport_size().width.into());
         if self.companion.docked != docked {
@@ -184,6 +223,8 @@ impl Desktop {
             self.companion.path = None;
             self.companion.turn = None;
             self.companion.full = false;
+            self.companion.patch_scroll = ScrollHandle::new();
+            self.companion.patch_layout = None;
             self.companion.expanded.clear();
             self.companion.guardrail_details.clear();
             self.read_companion_tab(false);
@@ -284,16 +325,38 @@ impl Desktop {
                 None
             }
             Action::File(path) => {
-                self.companion.path = path;
+                if self.companion_full_changes() {
+                    if path.as_deref().is_some_and(|path| {
+                        self.captured_files()
+                            .is_some_and(|files| files.iter().any(|file| file.path == path))
+                    }) {
+                        self.companion.path = path;
+                        self.reveal_selected_patch();
+                    }
+                } else {
+                    self.companion.path = path;
+                }
                 None
             }
             Action::Turn(turn) => {
                 self.companion.turn = turn;
-                self.companion.path = None;
+                if self.companion_full_changes() {
+                    self.companion
+                        .patch_scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
+                    self.reveal_selected_patch();
+                } else {
+                    self.companion.path = None;
+                }
                 None
             }
             Action::FullChanges => {
                 self.companion.full = !self.companion.full;
+                self.companion.patch_layout = None;
+                if self.companion_full_changes() {
+                    self.reveal_selected_patch();
+                }
+                window.focus(&self.companion.full_toggle, cx);
                 None
             }
             Action::Disclosure(label) => {
@@ -440,11 +503,30 @@ impl Desktop {
     }
 
     pub(super) fn companion_panel(
-        &self,
+        &mut self,
         palette: presentation::ShellPalette,
         available: f32,
     ) -> gpui::Stateful<Div> {
         let tab = self.visible_companion_tab();
+        let full = self.companion_full_changes();
+        if full {
+            let prefs = self.appearance.diff;
+            let layout = (available, prefs);
+            if let Some(previous) = self.companion.patch_layout.replace(layout)
+                && previous != layout
+            {
+                let scroll = &self.companion.patch_scroll;
+                let anchored = self
+                    .selected_patch_index(previous.1.single)
+                    .and_then(|index| scroll.bounds_for_item(index))
+                    .is_some_and(|item| {
+                        (item.top() + scroll.offset().y - scroll.bounds().top()).abs() <= px(1.)
+                    });
+                if previous.1.single != prefs.single || anchored {
+                    self.reveal_selected_patch();
+                }
+            }
+        }
         let data = self.companion_data();
         let content = if self.state.chat.session.is_none() && self.opening_session.is_none() {
             column().child(tab.new_chat_text())
@@ -465,6 +547,7 @@ impl Desktop {
             &self.companion.focus,
             tab,
             self.companion_running(),
+            full,
             palette,
             content,
             Rc::new(move |action| {
@@ -775,17 +858,22 @@ impl Desktop {
         palette: presentation::ShellPalette,
         available: f32,
     ) -> Div {
+        let full = self.companion_full_changes();
         let mut body = column().gap_2().child(title("Captured changes"))
-            .child(self.companion_button("full-companion-changes",if self.companion_full_changes() { "Compact changes view" } else { "Open full changes page" },None,Action::FullChanges))
+            .child(self.companion_button("full-companion-changes",if full { "Compact changes view" } else { "Open full changes page" },None,Action::FullChanges).track_focus(&self.companion.full_toggle))
             .child(self.companion_button("refresh-companion-changes","Refresh changes",None,Action::Refresh))
             .child("Captured changes belong to this Session. Turn filters cover loaded captured inputs.");
-        let full = self.companion_full_changes();
         let prefs = self.appearance.diff;
+        let files_width = crate::companion::full_diff_navigation_width(prefs.view, available - 1.);
         let display = PatchDisplay {
             view: prefs.view,
             wrap: prefs.wrap,
-            // Companion content has two 12-point insets and a 1-point leading border.
-            available: (if full { available } else { available.min(320.) }) - 25.,
+            available: if full {
+                available - 1. - files_width
+            } else {
+                // Compact content has two 12-point insets and a leading border.
+                available.min(320.) - 25.
+            },
             palette,
         };
         let sender = self.sender.clone();
@@ -796,7 +884,8 @@ impl Desktop {
                 let _ = sender.send(super::Action::Presentation(change));
             }),
         ));
-        let mut turn = None;
+        let mut filters = column();
+        let mut missing_turn = false;
         match data.map(|data| &data.changes) {
             Some(Read::Ready(changes)) => {
                 if changes.partial {
@@ -806,7 +895,7 @@ impl Desktop {
                     ));
                 }
                 if !changes.turns.is_empty() {
-                    body = body.child(self.companion_button(
+                    filters = filters.child(self.companion_button(
                         "all-companion-changes",
                         "Entire Session",
                         Some(self.companion.turn.is_none()),
@@ -814,10 +903,7 @@ impl Desktop {
                     ));
                     for entry in &changes.turns {
                         let selected = self.companion.turn.as_ref() == Some(&entry.id);
-                        if selected {
-                            turn = Some(entry);
-                        }
-                        body = body.child(self.companion_button(
+                        filters = filters.child(self.companion_button(
                             format!("companion-turn-{}", entry.id),
                             format!(
                                 "{} · {}",
@@ -829,6 +915,11 @@ impl Desktop {
                         ));
                     }
                 }
+                missing_turn = self
+                    .companion
+                    .turn
+                    .as_ref()
+                    .is_some_and(|id| !changes.turns.iter().any(|entry| &entry.id == id));
             }
             Some(Read::Failed(error)) => {
                 body = body.child(status(
@@ -838,40 +929,52 @@ impl Desktop {
             }
             _ => body = body.child(status("Reading captured turns…", false)),
         }
-        let rows = match &self.state.chat.files {
-            Read::Ready(rows)
-                if self
-                    .companion
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| rows.revision == owner.revision) =>
-            {
-                Some(&rows.value)
-            }
+        match &self.state.chat.files {
+            Read::Ready(rows) if Some(rows.revision) == self.state.connection.revision() => {}
             Read::Failed(error) => {
                 body = body.child(status(error, true));
-                None
             }
             _ => {
                 body = body.child(status("Reading captured changes…", false));
-                None
             }
-        };
-        let (files, empty) = if let Some(turn) = turn {
-            (Some(&turn.files), "No captured changes for this turn.")
+        }
+        let empty = if missing_turn {
+            "This turn is no longer available."
+        } else if self.companion.turn.is_some() {
+            "No captured changes for this turn."
         } else {
-            (rows, "No captured file changes.")
+            "No captured file changes."
         };
-        if let Some(files) = files {
+        if !full {
+            body = body.child(filters);
+            if let Some(files) = self.captured_files() {
+                if files.is_empty() {
+                    body = body.child(empty);
+                }
+                for file in files {
+                    body = self.change_row(
+                        body,
+                        file,
+                        &file.path,
+                        self.companion.path.as_deref(),
+                        Some(display),
+                    );
+                }
+            }
+            return body;
+        }
+        let mut choices = column().child(title("Changed files")).child(filters);
+        let mut patch_groups = Vec::new();
+        if let Some(files) = self.captured_files() {
             if files.is_empty() {
-                body = body.child(empty);
+                choices = choices.child(empty);
             }
             let (selected, patches) = crate::companion::captured_diff_scope(
                 files,
                 self.companion.path.as_deref(),
                 prefs.single,
             );
-            if full && prefs.tree {
+            if prefs.tree {
                 let indexed = files
                     .iter()
                     .map(|file| (file.path.as_str(), file))
@@ -880,36 +983,59 @@ impl Desktop {
                     .iter()
                     .map(|file| file.path.as_str())
                     .collect::<Vec<_>>();
-                body = body.child(self.change_tree(
+                choices = choices.child(self.change_tree(
                     &presentation::diff_file_tree(&paths),
                     &indexed,
                     selected,
                 ));
             } else {
                 for file in files {
-                    let selected = if full {
-                        selected
-                    } else {
-                        self.companion.path.as_deref()
-                    };
-                    body = self.change_row(
-                        body,
-                        file,
-                        &file.path,
-                        selected,
-                        (!full).then_some(display),
-                    );
+                    choices = self.change_row(choices, file, &file.path, selected, None);
                 }
             }
-            if full {
-                for file in patches {
-                    body = body
-                        .child(title(&view::safe_text(&file.path)))
-                        .child(display_patch(&file.path, &file.patch, display));
-                }
+            for file in patches {
+                patch_groups.push(
+                    column()
+                        .child(title(&view::safe_text(&file.path)).px_3())
+                        .child(display_patch(&file.path, &file.patch, display)),
+                );
             }
         }
-        body
+        column()
+            .size_full()
+            .min_h_0()
+            .gap_0()
+            .child(
+                body.flex_none()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(rgb(palette.subtle)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("captured-diff-files")
+                            .scene_probe("captured-diff-files")
+                            .role(Role::Navigation)
+                            .aria_label("Changed files")
+                            .w(px(files_width))
+                            .min_h_0()
+                            .flex_none()
+                            .overflow_y_scroll()
+                            .border_r_1()
+                            .border_color(rgb(palette.subtle))
+                            .child(choices.p_3()),
+                    )
+                    .child(full_patch_region(
+                        &self.companion.patch_scroll,
+                        patch_groups,
+                    )),
+            )
     }
 
     fn change_tree(
@@ -1419,6 +1545,7 @@ fn surface(
     focus: &FocusHandle,
     selected: Tab,
     running: bool,
+    full: bool,
     palette: presentation::ShellPalette,
     content: Div,
     action: Rc<dyn Fn(Action)>,
@@ -1474,6 +1601,27 @@ fn surface(
         .p_0()
         .text_size(px(16.)),
     );
+    let body = if full {
+        div()
+            .id("companion-tab-content")
+            .scene_probe("companion-tab-content")
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(content)
+            .into_any_element()
+    } else {
+        scroll_panel(
+            "companion-tab-content",
+            content
+                .min_w_0()
+                .when(!matches!(selected, Tab::Activity | Tab::Running), |body| {
+                    body.p_3()
+                }),
+        )
+        .into_any_element()
+    };
     column()
         .id("session-companion")
         .scene_probe("companion")
@@ -1484,16 +1632,28 @@ fn surface(
         .min_h_0()
         .bg(rgb(palette.chrome))
         .border_l_1()
-        .border_color(rgb(palette.divider))
+        .border_color(rgb(palette.subtle))
         .child(tabs)
-        .child(scroll_panel(
-            "companion-tab-content",
-            content
-                .min_w_0()
-                .when(!matches!(selected, Tab::Activity | Tab::Running), |body| {
-                    body.p_3()
-                }),
-        ))
+        .child(body)
+}
+
+fn full_patch_region(
+    scroll: &ScrollHandle,
+    groups: impl IntoIterator<Item = Div>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id("captured-diff-patches")
+        .scene_probe("captured-diff-patches")
+        .role(Role::Region)
+        .aria_label("File patches")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .children(groups.into_iter().map(|group| group.flex_none()))
 }
 
 fn changes_display_controls(
@@ -1840,6 +2000,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn full_changes_scrolls_the_patch_to_top_with_the_file_pane_in_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Changes(ScrollHandle);
+
+        impl Render for Changes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .child(
+                        div()
+                            .debug_selector(|| "fixture-files-pane".into())
+                            .w(px(220.))
+                            .flex_none(),
+                    )
+                    .child(full_patch_region(
+                        &self.0,
+                        ["a.ts", "b.ts", "c.ts"].map(|path| {
+                            div()
+                                .debug_selector(move || format!("fixture-patch-{path}"))
+                                .h(px(400.))
+                                .child(path)
+                        }),
+                    ))
+            }
+        }
+
+        let scroll = ScrollHandle::new();
+        let handle = scroll.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Changes(handle));
+        cx.simulate_resize(size(px(680.), px(240.)));
+        let files = cx.debug_bounds("fixture-files-pane").unwrap();
+        cx.update(|window, _| {
+            scroll.scroll_to_top_of_item(1);
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let selected = cx.debug_bounds("fixture-patch-b.ts").unwrap();
+        assert_eq!(selected.top(), scroll.bounds().top());
+        assert_eq!(cx.debug_bounds("fixture-files-pane"), Some(files));
+    }
+
+    #[gpui::test]
     fn automatic_captured_patch_reflows_to_split_columns_at_the_reference_width(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1918,6 +2122,7 @@ mod tests {
                             &self.panel.focus,
                             Tab::Context,
                             self.running,
+                            false,
                             presentation::shell_palette("system", false),
                             column(),
                             Rc::new(move |action| {

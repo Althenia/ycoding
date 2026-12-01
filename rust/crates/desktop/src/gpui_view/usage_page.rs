@@ -559,6 +559,41 @@ fn render(
                 .map(|detail| (&row.label, detail))
         })
     });
+    let details_open = shown_detail.is_some();
+    let scroll = window
+        .use_keyed_state(
+            SharedString::from(format!(
+                "usage-report-scroll-{:?}-{query:?}",
+                state.connection.revision()
+            )),
+            cx,
+            |_, _| gpui::ScrollHandle::new(),
+        )
+        .read(cx)
+        .clone();
+    let row_offsets = usize::from(report.is_some_and(|report| report.status.is_some()))
+        + usize::from(shown_detail.is_some());
+    let row_focus = Rc::new(
+        report
+            .into_iter()
+            .flat_map(|report| report.rows.iter().enumerate())
+            .filter_map(|(index, row)| {
+                let key = &row.detail.as_ref()?.key;
+                let focus = window
+                    .use_keyed_state(
+                        SharedString::from(format!(
+                            "usage-retained-row-{:?}-{query:?}-{key}",
+                            state.connection.revision()
+                        )),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone();
+                Some((index, focus))
+            })
+            .collect::<Vec<_>>(),
+    );
     let controls = div()
         .flex()
         .flex_wrap()
@@ -682,6 +717,7 @@ fn render(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&scroll)
         .gap_2();
     if let Some(report) = report {
         if matches!(query.view, View::Prompts | View::Tasks) {
@@ -867,6 +903,13 @@ fn render(
                     } else if let Some(detail) = &row.detail {
                         let key = detail.key.clone();
                         let selection = selected_detail.clone();
+                        let row_focus = row_focus.clone();
+                        let scroll = scroll.clone();
+                        let position = row_focus
+                            .iter()
+                            .position(|(row, _)| *row == index)
+                            .expect("retained rows have a focus handle");
+                        let focus = row_focus[position].1.clone();
                         action_button_with_context(
                             format!("usage-retained-details-{index}"),
                             safe_text(&row.label),
@@ -879,6 +922,32 @@ fn render(
                                 })
                             }),
                         )
+                        .track_focus(&focus)
+                        .on_key_down(move |event, window, cx| {
+                            if details_open || event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            let page =
+                                scroll
+                                    .bounds_for_item(row_offsets + index)
+                                    .map_or(1, |item| {
+                                        (f32::from(scroll.bounds().size.height)
+                                            / f32::from(item.size.height).max(1.))
+                                            as usize
+                                    });
+                            if let Some(target) = crate::usage::retained_row_target(
+                                position,
+                                row_focus.len(),
+                                page,
+                                &event.keystroke.key,
+                            ) {
+                                let (index, focus) = &row_focus[target];
+                                window.focus(focus, cx);
+                                scroll.scroll_to_item(row_offsets + *index);
+                                window.refresh();
+                                cx.stop_propagation();
+                            }
+                        })
                         .into_any_element()
                     } else {
                         div()
@@ -909,7 +978,6 @@ fn render(
         body = body.child(div().id("usage-status").role(Role::Status).child(label));
     }
 
-    let details_open = shown_detail.is_some();
     div()
         .id("usage-page")
         .role(Role::Group)

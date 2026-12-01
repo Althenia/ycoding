@@ -40,6 +40,26 @@ pub const FILTER_LABELS: [&str; 4] = [
     "Selected effort",
 ];
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn retained_row_target(
+    index: usize,
+    count: usize,
+    page: usize,
+    key: &str,
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let at = match key {
+        "up" => index.saturating_sub(1),
+        "down" => index.saturating_add(1),
+        "home" => 0,
+        "end" => last,
+        "pageup" => index.saturating_sub(page.max(1)),
+        "pagedown" => index.saturating_add(page.max(1)),
+        _ => return None,
+    };
+    Some(at.min(last))
+}
+
 fn cycle(values: &[&'static str], current: &str) -> &'static str {
     values[values
         .iter()
@@ -2660,6 +2680,26 @@ mod tests {
         }
         assert!(report.rows[2].lines.is_empty());
         assert!(present(&query, &json!({"status":"preparing"}), 1_800_000_000_000).preparing);
+    }
+
+    #[test]
+    fn usage_retained_rows_follow_bun_keyboard_selection_order() {
+        let keys = ["Gamma", "Alpha", "Beta", "Delta"];
+        let mut index = 0;
+        for (key, selected) in [
+            ("down", "Alpha"),
+            ("end", "Delta"),
+            ("home", "Gamma"),
+            ("pagedown", "Delta"),
+            ("pageup", "Gamma"),
+            ("up", "Gamma"),
+        ] {
+            index = retained_row_target(index, keys.len(), 4, key).unwrap();
+            assert_eq!(keys[index], selected);
+        }
+        assert_eq!(retained_row_target(0, keys.len(), 2, "pagedown"), Some(2));
+        assert_eq!(retained_row_target(0, 0, 4, "down"), None);
+        assert_eq!(retained_row_target(0, keys.len(), 4, "escape"), None);
     }
 
     #[test]

@@ -3008,14 +3008,26 @@ impl Desktop {
             .on_mouse_up(gpui::MouseButton::Left, move |_, _, _| {
                 let _ = release.send(Action::EndRailDrag);
             })
-            .on_key_down(move |event, _window, cx| {
+            .on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
+                let modifiers = event.keystroke.modifiers;
                 if event.keystroke.key == "escape"
                     && let Some(action) = escape.clone()
+                    && (!matches!(action, Action::CloseSystem)
+                        || root.system != Some(management::Tab::Providers)
+                        || keyboard::provider_dialog_escape(
+                            root.inputs.values().any(Input::is_composing),
+                            [
+                                modifiers.alt,
+                                modifiers.control,
+                                modifiers.platform,
+                                modifiers.shift,
+                            ],
+                        ))
                 {
                     let _ = escape_target.send(action);
                     cx.stop_propagation();
                 }
-            })
+            }))
             .child(gpui_view::workspace_shell(
                 &state,
                 &self.focus,
