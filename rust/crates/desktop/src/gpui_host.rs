@@ -28,6 +28,8 @@ mod interaction;
 mod panels;
 mod requests;
 mod session_tools;
+#[cfg(feature = "visual-fixture")]
+pub mod visual_fixture;
 
 pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<(), String> {
     let application: Rc<dyn Application> = application.into();

@@ -1,0 +1,18 @@
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    let scene = args
+        .next()
+        .and_then(|arg| arg.into_string().ok())
+        .ok_or("usage: visual_scene <streaming|settings|new-chat> <output-directory>")?;
+    let output = args.next().ok_or("missing output directory")?;
+    if args.next().is_some() {
+        return Err("unexpected argument".into());
+    }
+    ycoding_desktop::gpui_host::visual_fixture::capture(&scene, output.into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> Result<(), &'static str> {
+    Err("Visual scene capture requires macOS")
+}

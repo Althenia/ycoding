@@ -3,6 +3,11 @@ name: test
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      desktop_visual_capture:
+        description: Capture synthetic Desktop reference scenes on macOS
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -437,6 +442,29 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke
+
+      - name: Capture synthetic AppKit Desktop scenes
+        id: desktop-visual
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.gpui-rust.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+        run: |
+          outcome=0
+          for scene in streaming settings new-chat; do
+            cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene -- "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
+          done
+          exit "$outcome"
+
+      - name: Upload synthetic Desktop scene captures
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpui-desktop-scenes
+          path: |
+            ${{ runner.temp }}/gpui-scenes/stitch-*.png
+            ${{ runner.temp }}/gpui-scenes/stitch-*.json
+          retention-days: 7
 
       - name: Save Rust dependencies
         if: always() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success'
