@@ -2691,7 +2691,16 @@ impl Desktop {
         let content = column()
             .scene_probe("reading-track")
             .w_full()
-            .max_w(px(1024.))
+            .max_w(px(
+                if state.page == Page::Chat
+                    && state.chat.session.is_some()
+                    && self.pane == Pane::Transcript
+                {
+                    gpui_view::CONVERSATION_OUTER_MAX
+                } else {
+                    1024.
+                },
+            ))
             .mx_auto()
             .px_4()
             .py_2()
@@ -2717,7 +2726,7 @@ impl Desktop {
             let full = self.companion_full_changes();
             companion::layout(
                 content,
-                self.companion_panel(background, edge),
+                self.companion_panel(palette.chrome, edge),
                 self.companion.docked,
                 full,
             )

@@ -277,7 +277,7 @@ pub fn chat(
     open_request: Rc<dyn Fn(RequestKey)>,
     composer: AnyElement,
     scroll: Option<&ScrollHandle>,
-) -> impl IntoElement {
+) -> Div {
     div()
         .flex()
         .flex_col()
