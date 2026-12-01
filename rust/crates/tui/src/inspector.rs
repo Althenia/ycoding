@@ -1,5 +1,6 @@
 use crate::{
     terminal::{Frame, Ink, Key, Line, Terminal},
+    text_selection::Selection,
     wire::{self, field},
 };
 use serde_json::{Value, json};
@@ -200,10 +201,11 @@ enum InspectorAction {
     Return,
     Resume,
     Fit,
+    Copy,
     Close,
 }
 
-fn actions(owner: Owner, ready: bool) -> Vec<(InspectorAction, &'static str)> {
+fn actions(owner: Owner, ready: bool, copy: bool) -> Vec<(InspectorAction, &'static str)> {
     use InspectorAction::*;
     let mut actions = match (owner, ready) {
         (Owner::User, true) => vec![(Return, "Return control"), (Fit, "Fit terminal to pane")],
@@ -211,13 +213,16 @@ fn actions(owner: Owner, ready: bool) -> Vec<(InspectorAction, &'static str)> {
         (Owner::Paused, true) => vec![(Take, "Take control"), (Resume, "Resume agent")],
         (_, false) => Vec::new(),
     };
+    if copy {
+        actions.push((Copy, "Copy selection"));
+    }
     actions.push((Close, "Close view"));
     actions
 }
 
-fn action_at(owner: Owner, ready: bool, column: usize) -> Option<InspectorAction> {
+fn action_at(owner: Owner, ready: bool, copy: bool, column: usize) -> Option<InspectorAction> {
     let mut start = 0;
-    for (action, label) in actions(owner, ready) {
+    for (action, label) in actions(owner, ready, copy) {
         let end = start + label.len();
         if (start..end).contains(&column) {
             return Some(action);
@@ -225,6 +230,70 @@ fn action_at(owner: Owner, ready: bool, column: usize) -> Option<InspectorAction
         start = end + 3;
     }
     None
+}
+
+fn action_row(owner: Owner, ready: bool, copy: bool) -> Line {
+    Line::new(
+        actions(owner, ready, copy)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>()
+            .join(" · "),
+        Ink::Primary,
+    )
+}
+
+#[derive(Default)]
+struct OutputSelection {
+    selected: Option<Selection>,
+    pressed: bool,
+}
+
+impl OutputSelection {
+    fn mouse(&mut self, key: &Key, frame: &Frame, rows: usize, cols: usize) -> bool {
+        if rows == 0 || cols == 0 {
+            return false;
+        }
+        match *key {
+            Key::MouseDown { row, col } if (2..2 + rows).contains(&row) && col < cols => {
+                self.selected = Some(Selection::new(frame.clone(), row, col, false));
+                self.pressed = true;
+                true
+            }
+            Key::MouseDrag { row, col } | Key::Click { row, col } if self.pressed => {
+                if let Some(selected) = &mut self.selected {
+                    selected.update(row.clamp(2, rows + 1), col.min(cols - 1));
+                }
+                if matches!(key, Key::Click { .. }) {
+                    self.pressed = false;
+                    if self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|selected| !selected.dragging)
+                    {
+                        self.selected = None;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn text(&self) -> Option<String> {
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|selection| selection.dragging)?;
+        let text = selected.text();
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn highlight(&self, frame: &mut Frame) {
+        if let Some(selected) = &self.selected {
+            selected.highlight(frame);
+        }
+    }
 }
 
 fn frame(
@@ -272,14 +341,7 @@ fn frame(
     } else {
         "r reconnect · Esc close"
     };
-    lines.push(Line::new(
-        actions(owner_state, ready)
-            .into_iter()
-            .map(|(_, label)| label)
-            .collect::<Vec<_>>()
-            .join(" · "),
-        Ink::Primary,
-    ));
+    lines.push(action_row(owner_state, ready, false));
     lines.push(Line::new(footer, Ink::Subdued));
     lines.truncate(height);
     let (row, col) = screen.cursor_position();
@@ -317,11 +379,13 @@ pub(crate) async fn run(
     let mut status = "Connecting".to_owned();
     let mut reconnect_at = None;
     let mut painted_controls = None;
+    let mut painted_output = None;
+    let mut selection = OutputSelection::default();
     loop {
         if term.paint_due() {
             let size = term.size()?;
             let ready = socket.is_some() && replay.synchronized();
-            term.draw(frame(
+            let mut next = frame(
                 size,
                 emulator.screen(),
                 &info,
@@ -329,13 +393,26 @@ pub(crate) async fn run(
                 binding.owner,
                 ready,
                 replay.ended(),
-            ))?;
-            painted_controls = Some((size, binding, ready));
+            );
+            let copy = selection.text().is_some();
+            if size.1 >= 2
+                && let Some(row) = next.lines.get_mut(size.1 - 2)
+            {
+                *row = action_row(binding.owner, ready, copy);
+            }
+            painted_output = Some(next.clone());
+            selection.highlight(&mut next);
+            term.draw(next)?;
+            painted_controls = Some((size, binding, ready, copy));
         }
         tokio::select! {
             event=async {socket.as_mut().unwrap().next().await}, if socket.is_some()=>{
                 let result=match event {
-                    Ok(bytes)=>replay.frame(&bytes).map(|data| { if let Some(data) = data { emulator.process(data); } }),
+                    Ok(bytes)=>replay.frame(&bytes).map(|data| { if let Some(data) = data {
+                        emulator.process(data);
+                        selection = OutputSelection::default();
+                        painted_output = None;
+                    } }),
                     Err(error)=>{reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));Err(error)},
                 };
                 if let Err(error)=result {status=error.to_string();socket=None;}
@@ -345,6 +422,10 @@ pub(crate) async fn run(
             event=term.event(ticks)=>{
                 let event=event?;
                 let size=term.size()?;
+                if painted_controls.is_some_and(|(painted_size, _, _, _)| painted_size != size) {
+                    selection = OutputSelection::default();
+                    painted_output = None;
+                }
                 let mut keys=event.keys;
                 if event.tick && reconnect_at.is_some_and(|at|tokio::time::Instant::now()>=at) {
                     reconnect_at=None;
@@ -353,12 +434,30 @@ pub(crate) async fn run(
                 for key in keys {
                     let ready = socket.is_some() && replay.synchronized();
                     let control = ready && binding.owner == Owner::User;
+                    let (screen_rows, screen_cols) = emulator.screen().size();
+                    let rows = usize::from(screen_rows).min(size.1.saturating_sub(4));
+                    let cols = usize::from(screen_cols).min(size.0).min(500);
+                    if let Some(painted) = &painted_output
+                        && selection.mouse(&key, painted, rows, cols) {
+                        continue;
+                    }
+                    let copy = selection.text();
                     let action = match key {
                         Key::Click { row, col }
-                            if row + 2 == size.1 && painted_controls == Some((size, binding, ready)) =>
-                            action_at(binding.owner, ready, col),
+                            if row + 2 == size.1
+                                && painted_controls == Some((size, binding, ready, copy.is_some())) =>
+                            action_at(binding.owner, ready, copy.is_some(), col),
                         _ => None,
                     };
+                    if (action == Some(InspectorAction::Copy)
+                        || crate::session::selection_copy_key(&key, cfg!(target_os = "macos")))
+                        && let Some(text) = copy {
+                        status = match term.copy(&text) {
+                            Ok(()) => "Terminal selection copied".into(),
+                            Err(_) => "Unable to copy terminal selection".into(),
+                        };
+                        continue;
+                    }
                     if action == Some(InspectorAction::Close) || (!control && key == Key::Escape) {
                         if binding.owner == Owner::User && !replay.ended()
                             && let Err(error)=attach.control(binding,Control::Pause).await {
@@ -376,7 +475,13 @@ pub(crate) async fn run(
                     let fit = action == Some(InspectorAction::Fit);
                     if control && fit {
                         match attach.fit(binding,size).await {
-                            Ok((next, next_binding)) if next_binding == binding=>{let (rows,cols)=dimensions(&next)?;emulator.screen_mut().set_size(rows,cols);info=next;}
+                            Ok((next, next_binding)) if next_binding == binding=>{
+                                let (rows,cols)=dimensions(&next)?;
+                                emulator.screen_mut().set_size(rows,cols);
+                                selection = OutputSelection::default();
+                                painted_output = None;
+                                info=next;
+                            }
                             Ok(_)=>{socket=None;reconnect_at=Some(tokio::time::Instant::now());}
                             Err(error)=>status=error.to_string(),
                         }
@@ -410,6 +515,8 @@ pub(crate) async fn run(
                             Err(error)=>{status=error.to_string();reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));}
                         }
                     } else if let Key::Wheel{up,..}=key {
+                        selection = OutputSelection::default();
+                        painted_output = None;
                         let pos=emulator.screen().scrollback();
                         emulator.screen_mut().set_scrollback(if up {pos.saturating_add(3)}else{pos.saturating_sub(3)});
                     }
@@ -486,18 +593,50 @@ mod tests {
         let paused = frame(Owner::Paused, true);
         let line = &paused.lines[10].text;
         assert_eq!(line, "Take control · Resume agent · Close view");
-        assert_eq!(action_at(Owner::Paused, true, 0), Some(Take));
-        assert_eq!(action_at(Owner::Paused, true, 12), None);
-        assert_eq!(action_at(Owner::Paused, true, 15), Some(Resume));
-        assert_eq!(action_at(Owner::Paused, true, 30), Some(Close));
+        assert_eq!(action_at(Owner::Paused, true, false, 0), Some(Take));
+        assert_eq!(action_at(Owner::Paused, true, false, 12), None);
+        assert_eq!(action_at(Owner::Paused, true, false, 15), Some(Resume));
+        assert_eq!(action_at(Owner::Paused, true, false, 30), Some(Close));
         assert_eq!(
             frame(Owner::User, true).lines[10].text,
             "Return control · Fit terminal to pane · Close view"
         );
-        assert_eq!(action_at(Owner::User, true, 0), Some(Return));
-        assert_eq!(action_at(Owner::User, true, 17), Some(Fit));
+        assert_eq!(action_at(Owner::User, true, false, 0), Some(Return));
+        assert_eq!(action_at(Owner::User, true, false, 17), Some(Fit));
         assert_eq!(frame(Owner::Agent, false).lines[10].text, "Close view");
-        assert_eq!(action_at(Owner::Agent, false, 15), None);
+        assert_eq!(action_at(Owner::Agent, false, false, 15), None);
+    }
+
+    #[test]
+    fn inspector_selection_copies_only_painted_pty_cells() {
+        let mut emulator = vt100::Parser::new(3, 20, 5);
+        emulator.process("a雪c\r\nnext".as_bytes());
+        let mut visible = super::frame(
+            (80, 8),
+            emulator.screen(),
+            &json!({"title": "No copy"}),
+            "Ready",
+            Owner::User,
+            true,
+            false,
+        );
+        let mut selection = OutputSelection::default();
+        assert!(!selection.mouse(&Key::MouseDown { row: 0, col: 0 }, &visible, 3, 20));
+        assert!(selection.mouse(&Key::MouseDown { row: 2, col: 2 }, &visible, 3, 20));
+        assert!(selection.mouse(&Key::MouseDrag { row: 3, col: 1 }, &visible, 3, 20));
+        assert!(selection.mouse(&Key::Click { row: 3, col: 1 }, &visible, 3, 20));
+        assert_eq!(selection.text().as_deref(), Some("雪c\nne"));
+        selection.highlight(&mut visible);
+        assert!(visible.lines[2].spans.iter().any(|(style, _)| style.background_color == Some(crossterm::style::Color::DarkGrey)));
+
+        let line = action_row(Owner::Agent, true, true);
+        assert_eq!(line.text, "Take control · Copy selection · Close view");
+        assert_eq!(
+            action_at(Owner::Agent, true, true, 15),
+            Some(InspectorAction::Copy)
+        );
+        assert!(!selection.mouse(&Key::Click { row: 6, col: 15 }, &visible, 3, 20));
+        assert_eq!(selection.text().as_deref(), Some("雪c\nne"));
     }
 
     #[test]

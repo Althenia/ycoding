@@ -77,6 +77,7 @@ pub(crate) struct App {
     pub system_light: bool,
     pub modal: Modal,
     pub online: bool,
+    reconnect_overlay_at: Option<Instant>,
     pub fresh: bool,
     pub notice: String,
     pub danger: bool,
@@ -721,7 +722,7 @@ enum Action {
     Suspend,
 }
 
-fn selection_copy_key(key: &Key, macos: bool) -> bool {
+pub(crate) fn selection_copy_key(key: &Key, macos: bool) -> bool {
     matches!(key, Key::Ctrl('c'))
         || matches!(key, Key::Chord(name, mods) if name == "c" && (mods.ctrl || (macos && (mods.command || mods.alt))))
 }
@@ -1242,6 +1243,7 @@ impl App {
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
             online: false,
+            reconnect_overlay_at: None,
             fresh: false,
             notice: "Connecting".into(),
             danger: false,
@@ -1874,6 +1876,23 @@ impl App {
         self.subagents = 0;
     }
 
+    pub(crate) fn reconnect_overlay_age(&self, now: Instant) -> Option<Duration> {
+        if self.online
+            || (self.id.is_some()
+                && !matches!(
+                    self.modal,
+                    Modal::ShellOutput { .. }
+                        | Modal::Projects(_)
+                        | Modal::Usage(_)
+                        | Modal::Context(_)
+                        | Modal::Workspaces(_)
+                ))
+        {
+            return None;
+        }
+        now.checked_duration_since(self.reconnect_overlay_at?)
+    }
+
     fn disconnected(&mut self, reason: &str) {
         self.home_copy_prompt = None;
         crate::drafting::cancel_copy(self);
@@ -1882,6 +1901,11 @@ impl App {
         self.autonomy_defaults = Value::Null;
         self.autonomy_defaults_revision = self.autonomy_defaults_revision.wrapping_add(1);
         self.online = false;
+        let retry_deadline = Instant::now() + RECONNECT;
+        self.reconnect_overlay_at = Some(
+            self.reconnect_overlay_at
+                .map_or(retry_deadline, |pending| pending.min(retry_deadline)),
+        );
         self.fresh = false;
         self.receipt_refreshed = false;
         self.forms_fresh = false;
@@ -4553,6 +4577,7 @@ pub(crate) async fn run(
     let mut terminal = Terminal::open()?;
     let mut app = App::new(location, selection);
     app.apply_settings(crate::settings::Settings::load());
+    app.reconnect_overlay_at = Some(Instant::now() + Duration::from_secs(5));
     app.actions.models = Some(crate::cycle::load());
     let mut ticks = interval(terminal::FRAME_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -4629,6 +4654,7 @@ pub(crate) async fn run(
         app.model_dialog_return = None;
         app.epoch = client.source_epoch().to_owned();
         app.online = true;
+        app.reconnect_overlay_at = None;
         app.fresh = app.id.is_none();
         app.status(
             if app.fresh {
@@ -4678,6 +4704,12 @@ async fn while_waiting<F: Future>(
                 let dimensions=terminal.size()?;
                 app.presentation_time.get_or_insert_with(epoch_millis);
                 for key in event.keys {
+                    if app.reconnect_overlay_age(Instant::now()).is_some() {
+                        if matches!(key, Key::Ctrl('c')) {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
                     match app.edit(key,dimensions) {
                         Action::Quit=>return Ok(None),
                         Action::Copy(text)=>copy_selection(terminal,app,&text),

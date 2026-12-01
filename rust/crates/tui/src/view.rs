@@ -1027,15 +1027,63 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         }
         _ => {}
     }
+    let reconnect = app.reconnect_overlay_age(std::time::Instant::now());
+    if let Some(age) = reconnect {
+        frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
+    }
     if crate::system::mode(app) == "light" {
         crate::theme::apply_light(&mut frame, crate::history::theme(app));
     } else {
         crate::theme::apply(&mut frame, crate::history::theme(app));
     }
-    if let Some(selection) = &app.text_selection {
+    if reconnect.is_none()
+        && let Some(selection) = &app.text_selection
+    {
         selection.highlight(&mut frame);
     }
     frame
+}
+
+fn reconnecting_frame((width, height): (usize, usize), elapsed_ms: u128, animated: bool) -> Frame {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let symbol = if animated {
+        SPINNER[(elapsed_ms / 80 % SPINNER.len() as u128) as usize]
+    } else {
+        "⋯"
+    };
+    let label = format!("{symbol} Waiting for background service...");
+    let left = width.saturating_sub(label.chars().count()) / 2;
+    let mut lines = vec![Line::new("", Ink::Normal); height];
+    if let Some(line) = lines.get_mut(height.saturating_sub(1) / 2) {
+        *line = Line::new(format!("{}{label}", " ".repeat(left)), Ink::Subdued);
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+#[test]
+fn reconnecting_frame_centers_the_bun_label_and_obeys_motion() {
+    let static_frame = reconnecting_frame((62, 9), 160, false);
+    assert_eq!(
+        static_frame.lines[4].text,
+        "             ⋯ Waiting for background service..."
+    );
+    assert_eq!(static_frame.lines[4].ink, Ink::Subdued);
+    assert_eq!(
+        static_frame
+            .lines
+            .iter()
+            .filter(|line| !line.text.is_empty())
+            .count(),
+        1
+    );
+    assert_eq!(static_frame.cursor, None);
+    let moving_frame = reconnecting_frame((62, 9), 160, true);
+    assert!(moving_frame.lines[4].text.trim_start().starts_with("⠹ "));
+    assert!(reconnecting_frame((0, 0), 0, true).lines.is_empty());
 }
 
 pub(crate) fn commands_panel(
