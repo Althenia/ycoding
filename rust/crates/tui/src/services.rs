@@ -24,7 +24,7 @@ const REMOTE_HINT: &str =
 
 pub(crate) struct State {
     pub keep_awake: Option<Value>,
-    pub remote: Value,
+    pub remote: RemoteState,
     pub telemetry: bool,
     pub diagnostics: Vec<Value>,
     pub info: Info,
@@ -34,11 +34,117 @@ impl Default for State {
     fn default() -> Self {
         Self {
             keep_awake: None,
-            remote: json!({"state":"off"}),
+            remote: RemoteState::default(),
             telemetry: false,
             diagnostics: Vec::new(),
             info: Info::detect(),
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RemoteState {
+    status: Value,
+    generation: u64,
+    reading: bool,
+    pending: Option<bool>,
+    read_failure: Option<String>,
+    enabling: bool,
+    reported: Option<String>,
+}
+
+impl RemoteState {
+    fn state(&self) -> &str {
+        wire::field(&self.status, "state").unwrap_or("off")
+    }
+
+    pub(crate) fn refresh(&mut self) -> Vec<Request> {
+        if self.reading || self.pending.is_some() {
+            return Vec::new();
+        }
+        self.reading = true;
+        vec![Request::Remote(self.generation, None)]
+    }
+
+    fn toggle(&mut self) -> Result<Request, String> {
+        if self.pending.is_none()
+            && let Some(error) = &self.read_failure
+        {
+            return Err(error.clone());
+        }
+        let enabled = self
+            .pending
+            .map_or(self.state() == "off", |pending| !pending);
+        self.generation += 1;
+        self.reading = false;
+        self.pending = Some(enabled);
+        self.enabling = enabled;
+        self.reported = None;
+        Ok(Request::Remote(self.generation, Some(enabled)))
+    }
+
+    fn settle(
+        &mut self,
+        generation: u64,
+        requested: Option<bool>,
+        result: Result<Value, String>,
+    ) -> (bool, Option<String>) {
+        if generation != self.generation || requested != self.pending {
+            return (false, None);
+        }
+        self.reading = false;
+        self.pending = None;
+        let next = match result.and_then(|status| {
+            if matches!(
+                wire::field(&status, "state"),
+                Some("off" | "connecting" | "on" | "error")
+            ) {
+                Ok(status)
+            } else {
+                Err("Remote status was unavailable.".into())
+            }
+        }) {
+            Ok(next) => next,
+            Err(message) => {
+                self.status = json!({"state":"error","message":message});
+                self.read_failure = Some(message.clone());
+                if requested.is_some() {
+                    self.enabling = false;
+                    return (false, Some(message));
+                }
+                let report = self.enabling && self.reported.as_ref() != Some(&message);
+                if report {
+                    self.reported = Some(message.clone());
+                }
+                return (false, report.then_some(message));
+            }
+        };
+        self.read_failure = None;
+        self.status = next;
+        let notice = requested == Some(true) && matches!(self.state(), "connecting" | "on");
+        let message = if self.enabling {
+            match self.state() {
+                "error" => Some(
+                    wire::field(&self.status, "message")
+                        .unwrap_or("Remote connection failed. Check the runtime log.")
+                        .to_owned(),
+                ),
+                "connecting" => wire::field(&self.status, "message").map(str::to_owned),
+                "off" => Some(
+                    "Remote connection stayed off. Check the server status before trying again."
+                        .into(),
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.enabling &= self.state() == "connecting";
+        let message = message.filter(|message| self.reported.as_ref() != Some(message));
+        if let Some(message) = &message {
+            self.reported = Some(message.clone());
+        }
+        (notice, message)
     }
 }
 
@@ -154,7 +260,7 @@ pub(crate) enum Pair {
 pub(crate) enum Request {
     KeepAwakeGet,
     KeepAwakeSet(bool),
-    Remote,
+    Remote(u64, Option<bool>),
     Telemetry,
     Diagnostics,
     DotsGet,
@@ -167,7 +273,7 @@ pub(crate) enum Request {
 
 pub(crate) enum Response {
     KeepAwake(Option<bool>, Result<Value, String>),
-    Remote(Result<Value, String>),
+    Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
     Dots(
@@ -186,8 +292,11 @@ pub(crate) enum Next {
     Mcp,
 }
 
-pub(crate) fn startup() -> Vec<Request> {
-    vec![Request::KeepAwakeGet]
+pub(crate) fn startup(app: &mut App) -> Vec<Request> {
+    app.services.remote = RemoteState::default();
+    let mut requests = app.services.remote.refresh();
+    requests.push(Request::KeepAwakeGet);
+    requests
 }
 
 pub(crate) fn open(app: &mut App, command: Command) -> Next {
@@ -195,7 +304,6 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
         Command::Status => (
             Dialog::Status(List::default()),
             vec![
-                Request::Remote,
                 Request::Telemetry,
                 Request::Diagnostics,
                 Request::KeepAwakeGet,
@@ -223,6 +331,21 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
             vec![Request::Connect(crate::connect::Request::Load)],
         ),
         Command::KeepAwake => return keep_awake(app),
+        Command::RemoteToggle => {
+            return match app.services.remote.toggle() {
+                Ok(request) => Next::Requests(vec![request]),
+                Err(message) => {
+                    toast(
+                        app,
+                        Variant::Error,
+                        Some("Remote connection"),
+                        message,
+                        6000,
+                    );
+                    Next::None
+                }
+            };
+        }
         Command::Docs => {
             if let Err(error) = browse(DOCS) {
                 toast(app, Variant::Error, None, error.to_string(), 5000);
@@ -534,7 +657,7 @@ fn status_items(app: &App) -> Vec<Item> {
     let info = &app.services.info;
     let awake = app.services.keep_awake.as_ref();
     let remote = &app.services.remote;
-    let remote_state = remote["state"].as_str().unwrap_or("off");
+    let remote_state = remote.state();
     let mcp = &app.mcp;
     let count = |status: &str| {
         mcp.iter()
@@ -549,7 +672,7 @@ fn status_items(app: &App) -> Vec<Item> {
             .category("Runtime"),
         item("Bun").footer(info.bun.clone()).category("Runtime"),
         Item {
-            description: wire::field(remote, "message").map(str::to_owned),
+            description: wire::field(&remote.status, "message").map(str::to_owned),
             ..item("Remote")
                 .footer(remote_state)
                 .category("Services")
@@ -1392,7 +1515,15 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             Some(enabled),
             data(machine("keepAwake.set", json!({"payload":{"enabled":enabled}})).await),
         ),
-        Request::Remote => Response::Remote(data(machine("remote.get", json!({})).await)),
+        Request::Remote(generation, enabled) => {
+            let result = match enabled {
+                Some(enabled) => {
+                    machine("remote.set", json!({"payload":{"enabled":enabled}})).await
+                }
+                None => machine("remote.get", json!({})).await,
+            };
+            Response::Remote(generation, enabled, data(result))
+        }
         Request::Telemetry => {
             Response::Telemetry(machine("telemetry.consent.get", json!({})).await)
         }
@@ -1482,9 +1613,26 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                 Some(result.unwrap_or_else(|message| json!({"state":"error","message":message})));
         }
         Response::KeepAwake(Some(enabled), result) => settled_awake(app, enabled, result),
-        Response::Remote(result) => {
-            app.services.remote =
-                result.unwrap_or_else(|message| json!({"state":"error","message":message}));
+        Response::Remote(generation, enabled, result) => {
+            let (notice, failure) = app.services.remote.settle(generation, enabled, result);
+            if notice {
+                toast(
+                    app,
+                    Variant::Info,
+                    Some("Remote access"),
+                    "Connecting grants the machine owner access to every existing and future Session on this backend.",
+                    6000,
+                );
+            }
+            if let Some(message) = failure {
+                toast(
+                    app,
+                    Variant::Error,
+                    Some("Remote connection"),
+                    message,
+                    6000,
+                );
+            }
         }
         Response::Telemetry(result) => {
             app.services.telemetry = result.ok().is_some_and(|value| {
@@ -1577,6 +1725,10 @@ fn iso(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
 
+pub(crate) fn remote_palette_status(app: &App) -> String {
+    format!("● {}", app.services.remote.state())
+}
+
 pub(crate) fn palette_status(app: &App) -> String {
     format!("● {}", keep_awake_label(app.services.keep_awake.as_ref()))
 }
@@ -1594,6 +1746,77 @@ mod tests {
     };
 
     const SIZE: (usize, usize) = (110, 50);
+
+    #[test]
+    fn remote_palette_row_uses_the_shared_status_and_one_command() {
+        let mut app = app();
+        let (options, _, commands) = crate::palette::options(&app, SIZE.0);
+        let remote = options
+            .iter()
+            .zip(commands)
+            .filter(|(row, _)| row.category == "Remote")
+            .collect::<Vec<_>>();
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[0].1, Command::RemoteToggle);
+        assert_eq!(remote[0].0.footer, "● off");
+        settle(
+            &mut app,
+            Response::Remote(0, None, Ok(json!({"state":"on"}))),
+        );
+        let (options, _, _) = crate::palette::options(&app, SIZE.0);
+        assert!(
+            options
+                .iter()
+                .any(|row| row.title == "Remote connection" && row.footer == "● on")
+        );
+    }
+
+    #[test]
+    fn remote_second_toggle_fences_the_initial_read_and_pending_enable() {
+        let mut remote = super::RemoteState::default();
+        assert!(matches!(&remote.refresh()[..], [Request::Remote(0, None)]));
+        assert!(matches!(
+            remote.toggle(),
+            Ok(Request::Remote(1, Some(true)))
+        ));
+        assert!(remote.refresh().is_empty());
+        assert!(matches!(
+            remote.toggle(),
+            Ok(Request::Remote(2, Some(false)))
+        ));
+        assert_eq!(
+            remote.settle(0, None, Ok(json!({"state":"on"}))),
+            (false, None)
+        );
+        assert_eq!(
+            remote.settle(1, Some(true), Ok(json!({"state":"on"}))),
+            (false, None)
+        );
+        assert_eq!(
+            remote.settle(2, Some(false), Ok(json!({"state":"off"}))),
+            (false, None)
+        );
+        assert_eq!(remote.state(), "off");
+        assert!(matches!(&remote.refresh()[..], [Request::Remote(2, None)]));
+    }
+
+    #[test]
+    fn remote_read_failure_locks_writes_but_backend_error_can_be_disabled() {
+        let mut remote = super::RemoteState::default();
+        remote.refresh();
+        assert_eq!(remote.settle(0, None, Err("offline".into())), (false, None));
+        assert_eq!(remote.toggle().unwrap_err(), "offline");
+        remote.refresh();
+        remote.settle(
+            0,
+            None,
+            Ok(json!({"state":"error","message":"not enrolled"})),
+        );
+        assert!(matches!(
+            remote.toggle(),
+            Ok(Request::Remote(1, Some(false)))
+        ));
+    }
 
     #[test]
     fn settings_theme_cycles_available_names() {

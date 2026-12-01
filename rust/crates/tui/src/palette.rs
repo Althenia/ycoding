@@ -59,6 +59,7 @@ pub(crate) enum Command {
     Debug,
     Dots,
     KeepAwake,
+    RemoteToggle,
     Docs,
     Timeline,
     Daybreak,
@@ -75,6 +76,8 @@ pub(crate) enum Command {
     Scrollbar,
     Grouping,
     Background,
+    Interrupt,
+    Steer,
     Parent,
     NextChild,
     PreviousChild,
@@ -119,6 +122,7 @@ enum Scope {
     SessionSlash,
     SideChat,
     Running,
+    Interruptible,
     Child,
     Drafted,
     Stashed,
@@ -741,6 +745,22 @@ const ENTRIES: &[Entry] = &[
         Scope::Session,
     ),
     entry(
+        Command::Interrupt,
+        "Interrupt session",
+        "Session",
+        &[],
+        "",
+        Scope::Interruptible,
+    ),
+    entry(
+        Command::Steer,
+        "Send and steer now",
+        "Prompt",
+        &[],
+        "",
+        Scope::Running,
+    ),
+    entry(
         Command::Background,
         "Background blocking tools",
         "Session",
@@ -979,6 +999,14 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
+        Command::RemoteToggle,
+        "Remote connection",
+        "Remote",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
         Command::KeepAwake,
         "Keep machine awake",
         "Machine",
@@ -1018,6 +1046,7 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let session = app.id.is_some();
     let reverted = session && crate::actions::reverted(app);
     let side = session && crate::drafting::side_chat(app);
+    let interruptible = app.interruptible();
     let running = session && app.transcript.running;
     let child = session && !side && wire::field(&app.transcript.info, "parentID").is_some();
     let drafted = !app.draft.text().is_empty();
@@ -1040,6 +1069,7 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
         Scope::SessionSlash => false,
         Scope::SideChat => side,
         Scope::Running => running,
+        Scope::Interruptible => interruptible,
         Scope::Child => child,
         Scope::Drafted => drafted,
         Scope::Stashed => stashed,
@@ -1060,6 +1090,7 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
         Scope::SideChat => side,
         Scope::Home => !session,
         Scope::Running
+        | Scope::Interruptible
         | Scope::Child
         | Scope::Drafted
         | Scope::Stashed
@@ -1111,7 +1142,10 @@ pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>
                 .collect::<Vec<_>>()
                 .join(" "),
             footer: footer(app, entry),
-            status: matches!(entry.command, Command::Sidebar | Command::KeepAwake),
+            status: matches!(
+                entry.command,
+                Command::Sidebar | Command::KeepAwake | Command::RemoteToggle
+            ),
             current: false,
         })
         .collect();
@@ -1127,6 +1161,7 @@ fn footer(app: &App, entry: &Entry) -> String {
     let shown = crate::keymap::footer(app, entry.command, entry.footer);
     match entry.command {
         Command::KeepAwake => crate::services::palette_status(app),
+        Command::RemoteToggle => crate::services::remote_palette_status(app),
         Command::Projects if app.id.is_none() => String::new(),
         Command::Help if shown == app.keymap.led("⌃x ?") => String::new(),
         _ => shown,

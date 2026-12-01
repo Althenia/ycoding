@@ -671,17 +671,23 @@ impl App {
     }
 
     pub(crate) fn refresh_child_answer(&mut self) {
-        if self.child_answer_completed.as_ref().is_some_and(|(epoch, target)| {
-            *epoch != self.epoch
-                || crate::composer::child_question(self, &target.parent, &target.child)
-                    .is_none_or(|question| question.target != *target)
-        }) {
+        if self
+            .child_answer_completed
+            .as_ref()
+            .is_some_and(|(epoch, target)| {
+                *epoch != self.epoch
+                    || crate::composer::child_question(self, &target.parent, &target.child)
+                        .is_none_or(|question| question.target != *target)
+            })
+        {
             self.child_answer_completed = None;
         }
     }
 
     pub(crate) fn child_answer_blocked(&self) -> bool {
-        self.decisions.iter().any(|item| item.blocks_prompt() || item.location.is_some())
+        self.decisions
+            .iter()
+            .any(|item| item.blocks_prompt() || item.location.is_some())
     }
 
     pub(crate) fn answer_question(&self) -> Option<crate::composer::ChildQuestion> {
@@ -1722,7 +1728,9 @@ impl App {
                     self.recall_focus = None;
                     if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
                         match hit {
-                            Hit::Toggle { message, target, .. } if target == "subagent-task" => {
+                            Hit::Toggle {
+                                message, target, ..
+                            } if target == "subagent-task" => {
                                 if let Some(next) = crate::composer::picker_task(self, &message) {
                                     return self.compose(next);
                                 }
@@ -1732,7 +1740,9 @@ impl App {
                                 part,
                                 target,
                             } if target == "child-answer" => {
-                                if (3..9).contains(&col) && let Some(parent) = self.id.clone() {
+                                if (3..9).contains(&col)
+                                    && let Some(parent) = self.id.clone()
+                                {
                                     return self.open_child_answer(&crate::composer::ChildTarget {
                                         parent,
                                         child: message,
@@ -2150,7 +2160,9 @@ impl App {
                     {
                         if let Some(choice) = choices.get(*selected) {
                             match &choice.pick {
-                                Pick::Model(model) => crate::cycle::toggle_favorite(self, model, None),
+                                Pick::Model(model) => {
+                                    crate::cycle::toggle_favorite(self, model, None)
+                                }
                                 Pick::Profile(model, profile) => {
                                     crate::cycle::toggle_favorite(self, model, profile.as_deref());
                                 }
@@ -2580,7 +2592,7 @@ impl App {
             }
             Key::Ctrl('r') => Action::Refresh,
             _ if commands.contains(&"session_interrupt")
-                && self.transcript.running
+                && self.interruptible()
                 && self.can_write() =>
             {
                 self.interrupt = Some(Instant::now());
@@ -2592,21 +2604,9 @@ impl App {
                     .interrupt
                     .take()
                     .is_some_and(|time| time.elapsed() <= Duration::from_secs(5))
-                    && self.transcript.running =>
+                    && self.interruptible() =>
             {
-                if let Some(id) = &self.id {
-                    Action::Control(
-                        Identity::Interrupt(id.clone()),
-                        Call {
-                            operation: "session.interrupt",
-                            scope: Scope::Session(id.clone()),
-                            request: json!({"params":{"sessionID":id}}),
-                        },
-                        "Interrupt",
-                    )
-                } else {
-                    Action::None
-                }
+                self.interrupt_session()
             }
             _ if commands.contains(&"messages_page_up")
                 || commands.contains(&"messages_page_down") =>
@@ -2886,6 +2886,9 @@ impl App {
                     false,
                 )
             }
+            Command::Interrupt => self.interrupt_session(),
+            Command::Steer if self.transcript.running => self.send(Delivery::Steer),
+            Command::Steer => Action::None,
             Command::Models => self.open_models(),
             Command::Agents => self.open_agents(),
             Command::Mcp => {
@@ -2997,6 +3000,7 @@ impl App {
             | Command::Debug
             | Command::Dots
             | Command::KeepAwake
+            | Command::RemoteToggle
             | Command::Docs => {
                 let next = crate::services::open(self, command);
                 self.service(next)
@@ -3281,6 +3285,35 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    pub(crate) fn interruptible(&self) -> bool {
+        self.id.is_some()
+            && (self.transcript.running
+                || self.autonomy["goal"]["status"] == "active"
+                || ["permissions", "guardrails", "answers"]
+                    .iter()
+                    .any(|category| self.autonomy["effective"][*category] == "yolo"))
+    }
+
+    fn interrupt_session(&mut self) -> Action {
+        self.interrupt = None;
+        let Some(id) = self
+            .id
+            .as_ref()
+            .filter(|_| self.interruptible() && self.can_write())
+        else {
+            return Action::None;
+        };
+        Action::Control(
+            Identity::Interrupt(id.clone()),
+            Call {
+                operation: "session.interrupt",
+                scope: Scope::Session(id.clone()),
+                request: json!({"params":{"sessionID":id}}),
+            },
+            "Interrupt",
+        )
     }
 
     fn send(&mut self, delivery: Delivery) -> Action {
@@ -4146,7 +4179,11 @@ async fn connected(
     let mut reading_accounting = false;
     let mut needs_mcp = true;
     let mut reading_mcp = false;
-    service_jobs(&mut jobs, client, &app.location, crate::services::startup());
+    let requests = crate::services::startup(app);
+    service_jobs(&mut jobs, client, &app.location, requests);
+    let mut remote_poll = interval(Duration::from_secs(2));
+    remote_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    remote_poll.tick().await;
     {
         let client = client.clone();
         jobs.spawn(async move {
@@ -4575,6 +4612,10 @@ async fn connected(
                         buffered.push(event);
                     }
                 } else if !apply_event(app,&event,&mut needs_sync) {return Ok(Flow::Lost);}
+            }
+            _=remote_poll.tick()=>{
+                let requests = app.services.remote.refresh();
+                service_jobs(&mut jobs, client, &app.location, requests);
             }
             result=jobs.join_next(), if !jobs.is_empty()=>{
                 let Some(Ok(result))=result else {return Ok(Flow::Lost);};
@@ -5855,7 +5896,64 @@ mod tests {
     }
 
     #[test]
-    fn worker_changed_question_does_not_reuse_prior_answer() {
+    fn parent_answers_inline_and_escape_restores_the_prompt_draft() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_parent".into()),
+        );
+        app.transcript.info = json!({"id":"ses_parent","agent":"build"});
+        app.draft.insert("keep my draft");
+        crate::composer::apply(
+            &mut app,
+            crate::composer::Outcome::Tasks(
+                "ses_parent".into(),
+                true,
+                0,
+                Ok((
+                    json!({"data":[{"sessionID":"ses_child","parentID":"ses_parent","agent":"worker","state":"waiting","question":{"id":"qst_1","text":"Which option?"}}],"summary":{"total":1},"cursor":{}}),
+                    Default::default(),
+                )),
+            ),
+        );
+        let size = (80, 24);
+        let target = crate::composer::parent_question(&app).unwrap().target;
+        let answer_row = view::frame(&app, size)
+            .lines
+            .iter()
+            .position(|line| {
+                matches!(&line.hit,
+                    Some(crate::terminal::Hit::Toggle { target, .. }) if target == "child-answer"
+                )
+            })
+            .expect("the parent question has an Answer action");
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: answer_row,
+                    col: 4
+                },
+                size
+            ),
+            Action::None
+        ));
+        assert!(app.inline_child_answer());
+        app.edit(Key::Paste("/goal literal answer".into()), size);
+        let Action::Control(_, call, _) = app.edit(Key::Enter, (80, 24)) else {
+            panic!("expected exact child answer");
+        };
+        assert_eq!(call.operation, "session.subagent.answer");
+        assert_eq!(call.request["payload"]["text"], "/goal literal answer");
+        assert_eq!(call.request["params"]["questionID"], target.question);
+        assert!(matches!(app.edit(Key::Escape, (80, 24)), Action::None));
+        assert_eq!(app.draft.text(), "keep my draft");
+        assert!(!app.inline_child_answer());
+    }
+
+    #[test]
+    fn worker_changed_question_retains_draft_without_answering_the_new_question() {
         let mut app = App::new(
             Location {
                 directory: "/synthetic".into(),
@@ -5884,7 +5982,8 @@ mod tests {
                 Ok((page("two"), Default::default())),
             ),
         );
-        assert!(app.child_answer.text().is_empty());
+        assert_eq!(app.child_answer.text(), "A");
+        assert!(app.child_answer_stale());
         assert!(matches!(app.edit(Key::Enter, (110, 30)), Action::None));
     }
 
@@ -8439,6 +8538,44 @@ mod tests {
     }
 
     #[test]
+    fn running_palette_interrupts_directly_and_preserves_the_draft() {
+        let mut app = App::new(
+            Location {
+                directory: "/test".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_active".into()),
+        );
+        let size = (80, 24);
+        let (_, _, available) = crate::palette::options(&app, size.0);
+        assert!(!available.contains(&Command::Interrupt));
+        assert!(!available.contains(&Command::Steer));
+        app.autonomy = json!({"goal":{"status":"active"}});
+        let (_, _, available) = crate::palette::options(&app, size.0);
+        assert!(available.contains(&Command::Interrupt));
+        assert!(!available.contains(&Command::Steer));
+        app.autonomy = json!({"effective":{"answers":"yolo"}});
+        assert!(app.interruptible());
+        app.autonomy = Value::Null;
+        app.online = true;
+        app.fresh = true;
+        app.transcript.running = true;
+        app.draft.insert("keep this draft");
+        let (_, _, available) = crate::palette::options(&app, size.0);
+        assert!(available.contains(&Command::Steer));
+        app.edit(Key::Ctrl('p'), size);
+        for c in "Interrupt session".chars() {
+            app.edit(Key::Char(c), size);
+        }
+        assert!(matches!(
+            app.edit(Key::Enter, size),
+            Action::Control(Identity::Interrupt(id), call, _)
+                if id == "ses_active" && call.operation == "session.interrupt"
+        ));
+        assert_eq!(app.draft.text(), "keep this draft");
+    }
+
+    #[test]
     fn palette_filters_clicks_and_preserves_the_composer() {
         let mut app = App::new(
             Location {
@@ -8455,22 +8592,24 @@ mod tests {
         }
         let frame = view::frame(&app, size);
         assert_eq!(frame.lines[5].text.trim(), "switch");
-        assert_eq!(frame.lines[8].text.trim(), "Agent");
-        assert!(frame.lines[10].text.trim().starts_with("Switch agent"));
-        assert!(frame.lines[11].text.trim().starts_with("Switch model"));
-        assert_eq!(frame.lines[13].text.trim(), "System");
-        assert!(frame.lines[15].text.trim().starts_with("Switch theme"));
-        assert_eq!(frame.lines[17].text.trim(), "Session");
-        assert!(frame.lines[19].text.trim().starts_with("Switch session"));
-        assert!(frame.lines[19].text.trim().ends_with("⌃x l"));
+        for title in ["Switch agent", "Switch model", "Switch theme"] {
+            assert!(
+                frame.lines.iter().any(|line| line.text.trim().starts_with(title)),
+                "{title} should match the palette filter"
+            );
+        }
+        let heading = frame.lines.iter().position(|line| line.text.trim() == "Session").unwrap();
+        let target = frame.lines.iter()
+            .position(|line| line.text.trim().starts_with("Switch session")).unwrap();
+        assert!(frame.lines[target].text.trim().ends_with("⌃x l"));
         assert_eq!(frame.cursor, Some((12, 5)));
         assert!(matches!(
-            app.edit(Key::Click { row: 18, col: 8 }, size),
+            app.edit(Key::Click { row: heading, col: 8 }, size),
             Action::None
         ));
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(matches!(
-            app.edit(Key::Click { row: 19, col: 8 }, size),
+            app.edit(Key::Click { row: target, col: 8 }, size),
             Action::List
         ));
         assert!(matches!(app.modal, Modal::Sessions(_)));
