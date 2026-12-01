@@ -8,7 +8,7 @@ use gpui::{
 use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
     ui::{Intent, Read, State},
-    usage::{ActivityDay, Control, FILTER_LABELS, View},
+    usage::{ActivityDay, Control, FILTER_LABELS, QuotaWindow, View},
     view::safe_text,
 };
 
@@ -139,6 +139,51 @@ fn activity_grid(days: &[ActivityDay], window: &Window) -> impl IntoElement {
                 }))
         })))
         .child("Less to more · shade represents tokens per UTC day")
+}
+
+fn quota_windows(windows: &[QuotaWindow], colors: crate::presentation::ShellPalette) -> Div {
+    let mut body = div().flex().flex_col().gap_2();
+    for (index, window) in windows.iter().enumerate() {
+        let group = window
+            .group
+            .as_deref()
+            .filter(|group| index == 0 || windows[index - 1].group.as_deref() != Some(group));
+        body = body
+            .when_some(group, |body, group| body.child(safe_text(group)))
+            .child(
+                div()
+                    .id(format!("usage-quota-window-{index}"))
+                    .role(Role::Group)
+                    .aria_label(safe_text(&window.label))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(safe_text(&window.label))
+                    .when_some(window.saturation(), |row, label| row.child(label))
+                    .when_some(window.percent, |row, percent| {
+                        row.child(
+                            div()
+                                .debug_selector(|| format!("usage-quota-track-{index}"))
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .bg(rgb(colors.hover))
+                                .child(
+                                    div()
+                                        .debug_selector(|| format!("usage-quota-fill-{index}"))
+                                        .h_full()
+                                        .w(gpui::relative(percent as f32 / 100.))
+                                        .bg(rgb(colors.focus)),
+                                ),
+                        )
+                    })
+                    .when(!window.details.is_empty(), |row| {
+                        row.child(safe_text(&window.details.join(" · ")))
+                    }),
+            );
+    }
+    body
 }
 
 fn render(
@@ -371,6 +416,11 @@ fn render(
                 ));
             }
         }
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let colors = crate::presentation::shell_palette("system", dark);
         body = body.children(report.rows.iter().enumerate().map(|(index, row)| {
             let heading = if let Some(target) = &row.incident {
                 let selected = query
@@ -402,6 +452,14 @@ fn render(
                 .child(heading)
                 .when(!row.lines.is_empty(), |element| {
                     element.child(safe_text(&row.lines.join(" · ")))
+                })
+                .when(!row.quota_windows.is_empty(), |element| {
+                    element
+                        .p_2()
+                        .border_1()
+                        .border_color(rgb(colors.subtle))
+                        .rounded_sm()
+                        .child(quota_windows(&row.quota_windows, colors))
                 })
         }));
     } else {
@@ -435,4 +493,42 @@ fn render(
         })
         .child(body)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn quota_track_uses_reported_fraction_and_omits_unreported_fill(cx: &mut gpui::TestAppContext) {
+        struct Quotas;
+        impl Render for Quotas {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let windows = [
+                    QuotaWindow {
+                        label: "Week".into(),
+                        group: None,
+                        details: vec![],
+                        percent: Some(60.),
+                    },
+                    QuotaWindow {
+                        label: "Month".into(),
+                        group: None,
+                        details: vec!["Unlimited".into()],
+                        percent: None,
+                    },
+                ];
+                div().w(px(200.)).child(quota_windows(
+                    &windows,
+                    crate::presentation::shell_palette("light", false),
+                ))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Quotas);
+        let track = cx.debug_bounds("usage-quota-track-0").unwrap();
+        let fill = cx.debug_bounds("usage-quota-fill-0").unwrap();
+        assert_eq!(track.size.width, px(200.));
+        assert!((f32::from(fill.size.width) - 120.).abs() < 1.);
+        assert!(cx.debug_bounds("usage-quota-fill-1").is_none());
+    }
 }

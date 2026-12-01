@@ -226,6 +226,29 @@ pub struct Row {
     pub label: String,
     pub lines: Vec<String>,
     pub incident: Option<IncidentTarget>,
+    pub quota_windows: Vec<QuotaWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaWindow {
+    pub label: String,
+    pub group: Option<String>,
+    pub details: Vec<String>,
+    pub percent: Option<f64>,
+}
+
+impl QuotaWindow {
+    pub fn saturation(&self) -> Option<String> {
+        let percent = self.percent?;
+        let severity = if percent >= 85. {
+            " · Danger"
+        } else if percent >= 60. {
+            " · Warning"
+        } else {
+            ""
+        };
+        Some(format!("{percent}% used{severity}"))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -686,6 +709,7 @@ fn row(label: impl Into<String>, lines: Vec<String>) -> Row {
         label: label.into(),
         lines,
         incident: None,
+        quota_windows: Vec::new(),
     }
 }
 
@@ -844,6 +868,50 @@ fn metrics(value: &Value) -> Vec<String> {
         ],
     ));
     lines
+}
+
+fn quota_window(window: &Value) -> Option<QuotaWindow> {
+    let label = text(window, "label")?.into();
+    let group = text(window, "group").map(str::to_owned);
+    let mut details = Vec::new();
+    let mut percent = None;
+    if window["unlimited"] == true {
+        details.push("Unlimited".into());
+    } else {
+        let unit = text(window, "unit");
+        let used = window["used"].as_f64();
+        let limit = window["limit"].as_f64();
+        percent = match (used, limit, unit) {
+            (Some(used), Some(limit), _) if limit > 0. => Some(100. * used / limit),
+            (Some(used), None, Some("percent")) => Some(used),
+            _ => None,
+        }
+        .map(|value| (value.clamp(0., 100.) * 10.).round() / 10.);
+        details.extend(record(
+            window,
+            &[
+                ("used", "Used"),
+                ("limit", "Limit"),
+                ("remaining", "Remaining"),
+                ("unit", "Unit"),
+            ],
+        ));
+        if used.is_none() || (limit.is_none() && unit != Some("percent")) {
+            details.push("Usage or limit unreported".into());
+        }
+    }
+    if let Some(reset) = window["resetAt"].as_u64() {
+        details.push(format!("Reset {}", utc_timestamp(reset)));
+    }
+    if let Some(reset) = window["nextRefillAt"].as_u64() {
+        details.push(format!("Next refill {}", utc_timestamp(reset)));
+    }
+    Some(QuotaWindow {
+        label,
+        group,
+        details,
+        percent,
+    })
 }
 
 fn quota_snapshots(quota: &Value) -> Vec<&Value> {
@@ -1016,40 +1084,23 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 else {
                     continue;
                 };
-                let mut lines = record(
-                    provider,
-                    &[
-                        ("profile", "Profile"),
-                        ("status", "Status"),
-                        ("source", "Source"),
-                        ("stability", "Stability"),
-                        ("message", "Status detail"),
-                    ],
-                );
-                for window in entries(&provider["windows"]) {
-                    if let Some(label) = text(window, "label") {
-                        lines.push(label.into());
-                    }
-                    lines.extend(record(
-                        window,
+                let mut provider_row = row(
+                    label,
+                    record(
+                        provider,
                         &[
-                            ("used", "Used"),
-                            ("limit", "Limit"),
-                            ("remaining", "Remaining"),
-                            ("unit", "Unit"),
+                            ("profile", "Profile"),
+                            ("status", "Status"),
+                            ("source", "Source"),
+                            ("stability", "Stability"),
+                            ("message", "Status detail"),
                         ],
-                    ));
-                    if let Some(reset) = window["resetAt"].as_u64() {
-                        lines.push(format!("Reset {}", utc_timestamp(reset)));
-                    }
-                    if let Some(reset) = window["nextRefillAt"].as_u64() {
-                        lines.push(format!("Next refill {}", utc_timestamp(reset)));
-                    }
-                    if window["unlimited"] == true {
-                        lines.push("Unlimited".into());
-                    }
-                }
-                report.rows.push(row(label, lines));
+                    ),
+                );
+                provider_row.quota_windows = entries(&provider["windows"])
+                    .filter_map(quota_window)
+                    .collect();
+                report.rows.push(provider_row);
             }
             let forecast = &quota["forecast"];
             for rate in entries(&forecast["localRates"]) {
@@ -1195,6 +1246,67 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_keeps_provider_windows_and_bun_saturation_thresholds() {
+        let query = Query {
+            view: View::Usage,
+            ..Query::default()
+        };
+        let report = present(
+            &query,
+            &serde_json::json!({
+                "status": "ready",
+                "quota": {
+                    "status": "ready",
+                    "providers": [{
+                        "providerID": "synthetic",
+                        "label": "Synthetic provider",
+                        "profile": "primary",
+                        "status": "ready",
+                        "windows": [
+                            {"label":"5h","group":"Chat","used":59.9,"unit":"percent"},
+                            {"label":"Week","group":"Chat","used":84.9,"unit":"percent"},
+                            {"label":"Month","used":85,"limit":100,"unit":"requests"},
+                            {"label":"Over","used":250,"limit":100,"unit":"requests"},
+                            {"label":"Below","used":-5,"unit":"percent"},
+                            {"label":"Unknown","used":3,"unit":"tokens"},
+                            {"label":"Unlimited","unlimited":true,"used":85,"unit":"percent"}
+                        ]
+                    }]
+                }
+            }),
+            0,
+        );
+        let provider = &report.rows[0];
+        assert_eq!(provider.label, "Synthetic provider");
+        assert!(provider.lines.iter().any(|line| line == "Profile primary"));
+        let windows = &provider.quota_windows;
+        assert_eq!(windows[0].group.as_deref(), Some("Chat"));
+        assert_eq!(windows[1].group.as_deref(), Some("Chat"));
+        assert_eq!(
+            windows
+                .iter()
+                .map(QuotaWindow::saturation)
+                .collect::<Vec<_>>(),
+            [
+                Some("59.9% used".into()),
+                Some("84.9% used · Warning".into()),
+                Some("85% used · Danger".into()),
+                Some("100% used · Danger".into()),
+                Some("0% used".into()),
+                None,
+                None,
+            ]
+        );
+        assert!(
+            windows[5]
+                .details
+                .iter()
+                .any(|line| line.contains("unreported"))
+        );
+        assert_eq!(windows[6].details, ["Unlimited"]);
+    }
 
     #[test]
     fn usage_routes_request_exactly_the_report_slots_each_view_consumes() {
