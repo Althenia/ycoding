@@ -685,6 +685,17 @@ impl Desktop {
             .child(self.companion_button("full-companion-changes",if self.companion_full_changes() { "Compact changes view" } else { "Open full changes page" },None,Action::FullChanges))
             .child(self.companion_button("refresh-companion-changes","Refresh changes",None,Action::Refresh))
             .child("Captured changes belong to this Session. Turn filters cover loaded captured inputs.");
+        let full = self.companion_full_changes();
+        let prefs = self.appearance.diff;
+        if full {
+            let sender = self.sender.clone();
+            body = body.child(changes_display_controls(
+                prefs,
+                Rc::new(move |change| {
+                    let _ = sender.send(super::Action::Presentation(change));
+                }),
+            ));
+        }
         let mut turn = None;
         match data.map(|data| &data.changes) {
             Some(Read::Ready(changes)) => {
@@ -746,59 +757,92 @@ impl Desktop {
                 None
             }
         };
-        if let Some(turn) = turn {
-            if turn.files.is_empty() {
-                body = body.child("No captured changes for this turn.");
+        let (files, empty) = if let Some(turn) = turn {
+            (Some(&turn.files), "No captured changes for this turn.")
+        } else {
+            (rows, "No captured file changes.")
+        };
+        if let Some(files) = files {
+            if files.is_empty() {
+                body = body.child(empty);
             }
-            for file in &turn.files {
-                body = self.change_row(
-                    body,
-                    &file.path,
-                    file.additions,
-                    file.deletions,
-                    &file.patch,
-                );
-            }
-        } else if let Some(rows) = rows {
-            if rows.is_empty() {
-                body = body.child("No captured file changes.");
-            }
-            for file in rows {
-                body = self.change_row(
-                    body,
-                    &file.path,
-                    file.additions,
-                    file.deletions,
-                    &file.patch,
-                );
+            if full && prefs.tree {
+                let indexed = files
+                    .iter()
+                    .map(|file| (file.path.as_str(), file))
+                    .collect::<HashMap<_, _>>();
+                let paths = files
+                    .iter()
+                    .map(|file| file.path.as_str())
+                    .collect::<Vec<_>>();
+                body = body.child(self.change_tree(
+                    &presentation::diff_file_tree(&paths),
+                    &indexed,
+                    prefs.wrap,
+                ));
+            } else {
+                for file in files {
+                    body = self.change_row(body, file, &file.path, !full || prefs.wrap);
+                }
             }
         }
         body
     }
 
+    fn change_tree(
+        &self,
+        nodes: &[presentation::DiffFileNode],
+        files: &HashMap<&str, &crate::workspace::FileChange>,
+        wrap: bool,
+    ) -> Div {
+        let mut rows = column();
+        for node in nodes {
+            if let Some(path) = node.path.as_deref()
+                && let Some(file) = files.get(path)
+            {
+                rows = self.change_row(rows, file, &node.name, wrap);
+            }
+            if !node.children.is_empty() {
+                if node.path.is_none() {
+                    rows = rows.child(format!("{}/", view::safe_text(&node.name)));
+                }
+                rows = rows.child(self.change_tree(&node.children, files, wrap).pl_3());
+            }
+        }
+        rows
+    }
+
     fn change_row(
         &self,
         body: Div,
-        path: &str,
-        additions: u64,
-        deletions: u64,
-        patch: &str,
+        file: &crate::workspace::FileChange,
+        label: &str,
+        wrap: bool,
     ) -> Div {
-        let selected = self.companion.path.as_deref() == Some(path);
-        body.child(self.companion_button(
-            format!("companion-file-{path}"),
-            format!("{} · +{additions} −{deletions}", view::safe_text(path)),
-            Some(selected),
-            Action::File((!selected).then(|| path.into())),
-        ))
-        .when(selected, |body| {
-            body.child(
-                div()
-                    .font_family("JetBrains Mono")
-                    .w_full()
-                    .min_w_0()
-                    .child(view::safe_text(patch)),
+        let path = &file.path;
+        let selected = self.companion.path.as_deref() == Some(path.as_str());
+        let label = format!(
+            "{} · +{} −{}",
+            view::safe_text(label),
+            file.additions,
+            file.deletions
+        );
+        body.child(
+            self.companion_button(
+                format!("companion-file-{path}"),
+                label,
+                Some(selected),
+                Action::File((!selected).then(|| path.clone())),
             )
+            .aria_label(format!(
+                "{} · +{} −{}",
+                view::safe_text(path),
+                file.additions,
+                file.deletions
+            )),
+        )
+        .when(selected, |body| {
+            body.child(captured_patch(path, &file.patch, wrap))
         })
     }
 
@@ -1013,6 +1057,67 @@ fn surface(
         ))
 }
 
+fn changes_display_controls(
+    prefs: presentation::DiffPreferences,
+    submit: Rc<dyn Fn(PresentationChange)>,
+) -> impl IntoElement {
+    let mut controls = div()
+        .id("captured-diff-display")
+        .role(Role::Group)
+        .aria_label("Diff display controls")
+        .flex()
+        .flex_wrap()
+        .gap_1();
+    for (id, label, selected, next) in [
+        (
+            "captured-diff-wrap",
+            "Wrap diff lines",
+            prefs.wrap,
+            presentation::DiffPreferences {
+                wrap: !prefs.wrap,
+                ..prefs
+            },
+        ),
+        (
+            "captured-diff-tree",
+            "Show file tree",
+            prefs.tree,
+            presentation::DiffPreferences {
+                tree: !prefs.tree,
+                ..prefs
+            },
+        ),
+    ] {
+        let submit = submit.clone();
+        controls = controls.child(gpui_view::action_button(
+            id.into(),
+            label.into(),
+            label.into(),
+            Some(selected),
+            Rc::new(move || submit(PresentationChange::Diff(next))),
+        ));
+    }
+    controls
+}
+
+fn captured_patch(path: &str, patch: &str, wrap: bool) -> gpui::Stateful<Div> {
+    let patch = view::safe_text(patch);
+    div()
+        .debug_selector(|| format!("captured-patch-{path}"))
+        .id(format!("captured-patch-{path}"))
+        .w_full()
+        .min_w_0()
+        .font_family("JetBrains Mono")
+        .when(!wrap, |region| region.flex().overflow_x_scroll())
+        .child(
+            div()
+                .debug_selector(|| format!("captured-patch-text-{path}"))
+                .min_w_0()
+                .when(!wrap, |text| text.flex_none().whitespace_nowrap())
+                .child(patch),
+        )
+}
+
 fn status(value: &str, error: bool) -> gpui::Stateful<Div> {
     div()
         .id("companion-status")
@@ -1050,6 +1155,82 @@ fn snapshot_value(value: &DisplayValue) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn captured_diff_controls_keep_other_preferences_and_accept_keyboard_and_pointer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Controls {
+            prefs: presentation::DiffPreferences,
+            changes: Rc<RefCell<Vec<PresentationChange>>>,
+        }
+
+        impl Render for Controls {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let changes = self.changes.clone();
+                changes_display_controls(
+                    self.prefs,
+                    Rc::new(move |change| changes.borrow_mut().push(change)),
+                )
+            }
+        }
+
+        let prefs = presentation::DiffPreferences {
+            view: presentation::DiffView::Split,
+            single: false,
+            ..Default::default()
+        };
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let observed = changes.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Controls {
+            prefs,
+            changes: observed,
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        let tree = cx.debug_bounds("captured-diff-tree").unwrap();
+        cx.simulate_click(tree.center(), Default::default());
+        assert_eq!(
+            &*changes.borrow(),
+            &[
+                PresentationChange::Diff(presentation::DiffPreferences {
+                    wrap: false,
+                    ..prefs
+                }),
+                PresentationChange::Diff(presentation::DiffPreferences {
+                    tree: false,
+                    ..prefs
+                }),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn unwrapped_captured_diff_keeps_its_width_inside_the_reading_pane(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Patch;
+
+        impl Render for Patch {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let patch = "+ added words ".repeat(30);
+                column()
+                    .w(px(200.))
+                    .child(captured_patch("wrapped", &patch, true))
+                    .child(captured_patch("unwrapped", &patch, false))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Patch);
+        let wrapped = cx.debug_bounds("captured-patch-wrapped").unwrap();
+        let unwrapped = cx.debug_bounds("captured-patch-unwrapped").unwrap();
+        let wrapped_text = cx.debug_bounds("captured-patch-text-wrapped").unwrap();
+        let unwrapped_text = cx.debug_bounds("captured-patch-text-unwrapped").unwrap();
+        assert_eq!(wrapped.size.width, px(200.));
+        assert_eq!(unwrapped.size.width, wrapped.size.width);
+        assert!(unwrapped_text.size.width > unwrapped.size.width);
+        assert!(wrapped_text.size.height > unwrapped_text.size.height);
+    }
 
     #[gpui::test]
     fn companion_tabs_and_close_are_keyboard_reachable_with_or_without_running_work(
