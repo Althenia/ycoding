@@ -525,43 +525,17 @@ impl Desktop {
 
         let query = self.field_text("service-provider-search").to_lowercase();
         let (built_in, custom) = provider_registry(system);
-        let matches_custom_label =
-            provider_matches(CUSTOM_PROVIDER_LABEL, "custom-openai-endpoint", &query);
-        let show_custom = matches_custom_label
-            || custom
-                .iter()
-                .any(|row| provider_matches(row.name, row.id, &query));
-        let mut registry = column()
-            .w(gpui::relative(0.33))
-            .flex_none()
-            .pr_3()
-            .scene_probe("provider-registry");
-        let mut matched = false;
-        for row in built_in
-            .iter()
-            .filter(|row| provider_matches(row.name, row.id, &query))
-        {
-            matched = true;
-            registry = registry.child(self.provider_row(row));
-        }
-        if show_custom {
-            registry = registry.child(
-                self.button(
-                    "custom-provider",
-                    CUSTOM_PROVIDER_LABEL,
-                    Some(self.services.custom_providers),
-                    Action::ServiceForm(Form::CustomProviders),
-                )
-                .w_full(),
-            );
-        } else if !matched {
-            registry = registry.child("No providers match this search.");
-        }
-
-        let selected = built_in
-            .iter()
-            .chain(&custom)
-            .find(|row| self.services.provider.as_deref() == Some(row.id));
+        let matches_custom_label = custom_label_matches(&query);
+        let provider = self.services.provider.as_deref();
+        let registry = provider_registry_panel(
+            &built_in,
+            &custom,
+            &query,
+            provider,
+            self.services.custom_providers,
+            &self.sender,
+        );
+        let selected = selected_provider(&built_in, &custom, provider);
         if selected.is_none() {
             self.services.secure = None;
         }
@@ -572,7 +546,11 @@ impl Desktop {
                 .iter()
                 .filter(|row| matches_custom_label || provider_matches(row.name, row.id, &query))
             {
-                panel = panel.child(self.provider_row(row));
+                panel = panel.child(provider_row(
+                    row,
+                    self.services.provider.as_deref(),
+                    &self.sender,
+                ));
             }
         }
         if let Some(entry) = selected {
@@ -746,39 +724,7 @@ impl Desktop {
                     )),
             );
         }
-        result.child(
-            div()
-                .flex()
-                .items_start()
-                .gap_4()
-                .min_w_0()
-                .scene_probe("provider-discovery")
-                .child(registry)
-                .child(panel.flex_1().scene_probe("provider-detail")),
-        )
-    }
-
-    fn provider_row(&self, row: &management::ProviderEntry<'_>) -> gpui::Stateful<Div> {
-        let body = column()
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(view::safe_text(row.name)),
-            )
-            .child(div().text_size(px(12.)).child(view::safe_text(row.id)));
-        let sender = self.sender.clone();
-        let id = row.id.to_owned();
-        gpui_view::action_button_with_body(
-            format!("provider-{id}"),
-            body,
-            view::safe_text(&format!("{} {id}", row.name)),
-            Some(self.services.provider.as_deref() == Some(row.id)),
-            Rc::new(move || {
-                let _ = sender.send(Action::ServiceForm(Form::Provider(id.clone())));
-            }),
-        )
-        .w_full()
-        .min_w_0()
+        result.child(provider_layout(registry, panel))
     }
 
     pub(super) fn mcp_forms(
@@ -872,5 +818,222 @@ impl Desktop {
                 Action::ServiceForm(Form::McpDisabled(!self.services.disabled_mcp)),
             ))
             .child(self.service_button("mcp-add", "Add MCP server", Form::AddMcp, enabled))
+    }
+}
+
+fn custom_label_matches(query: &str) -> bool {
+    provider_matches(CUSTOM_PROVIDER_LABEL, "custom-openai-endpoint", query)
+}
+
+fn selected_provider<'a, 'b>(
+    built_in: &'a [management::ProviderEntry<'b>],
+    custom: &'a [management::ProviderEntry<'b>],
+    selected: Option<&str>,
+) -> Option<&'a management::ProviderEntry<'b>> {
+    built_in
+        .iter()
+        .chain(custom)
+        .find(|row| selected == Some(row.id))
+}
+
+fn provider_registry_panel(
+    built_in: &[management::ProviderEntry<'_>],
+    custom: &[management::ProviderEntry<'_>],
+    query: &str,
+    selected: Option<&str>,
+    custom_open: bool,
+    sender: &UnboundedSender<Action>,
+) -> Div {
+    let mut registry = column()
+        .w(gpui::relative(0.33))
+        .flex_none()
+        .pr_3()
+        .scene_probe("provider-registry")
+        .debug_selector(|| "provider-registry".into());
+    let mut matched = false;
+    for row in built_in
+        .iter()
+        .filter(|row| provider_matches(row.name, row.id, query))
+    {
+        matched = true;
+        registry = registry.child(provider_row(row, selected, sender));
+    }
+    if custom_label_matches(query)
+        || custom
+            .iter()
+            .any(|row| provider_matches(row.name, row.id, query))
+    {
+        let sender = sender.clone();
+        registry = registry.child(
+            gpui_view::action_button(
+                "custom-provider".into(),
+                CUSTOM_PROVIDER_LABEL.into(),
+                CUSTOM_PROVIDER_LABEL.into(),
+                Some(custom_open),
+                Rc::new(move || {
+                    let _ = sender.send(Action::ServiceForm(Form::CustomProviders));
+                }),
+            )
+            .w_full()
+            .min_w_0(),
+        );
+    } else if !matched {
+        registry = registry.child("No providers match this search.");
+    }
+    registry
+}
+
+fn provider_layout(registry: Div, detail: Div) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_4()
+        .min_w_0()
+        .scene_probe("provider-discovery")
+        .debug_selector(|| "provider-discovery".into())
+        .child(registry)
+        .child(
+            detail
+                .flex_1()
+                .scene_probe("provider-detail")
+                .debug_selector(|| "provider-detail".into()),
+        )
+}
+
+fn provider_row(
+    row: &management::ProviderEntry<'_>,
+    selected: Option<&str>,
+    sender: &UnboundedSender<Action>,
+) -> gpui::Stateful<Div> {
+    let body = column()
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(view::safe_text(row.name)),
+        )
+        .child(div().text_size(px(12.)).child(view::safe_text(row.id)));
+    let sender = sender.clone();
+    let id = row.id.to_owned();
+    gpui_view::action_button_with_body(
+        format!("provider-{id}"),
+        body,
+        view::safe_text(&format!("{} {id}", row.name)),
+        Some(selected == Some(row.id)),
+        Rc::new(move || {
+            let _ = sender.send(Action::ServiceForm(Form::Provider(id.clone())));
+        }),
+    )
+    .w_full()
+    .min_w_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct ProviderFixture {
+        system: ui::SystemView,
+        search: String,
+        selected: Option<String>,
+        sender: UnboundedSender<Action>,
+    }
+
+    impl Render for ProviderFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (built_in, custom) = provider_registry(&self.system);
+            let selected = self.selected.as_deref();
+            let registry = provider_registry_panel(
+                &built_in,
+                &custom,
+                &self.search,
+                selected,
+                false,
+                &self.sender,
+            );
+            let detail = selected_provider(&built_in, &custom, selected).map_or_else(
+                || column().child("Choose a provider"),
+                |provider| {
+                    let id = format!("selected-{}", provider.id);
+                    column().child(
+                        div()
+                            .debug_selector(|| id)
+                            .child(view::safe_text(provider.name)),
+                    )
+                },
+            );
+            provider_layout(registry, detail).w_full()
+        }
+    }
+
+    #[gpui::test]
+    fn provider_discovery_keeps_columns_and_selection_at_narrow_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let provider = |id: &str, name: &str| {
+            DisplayValue::Fields(BTreeMap::from([
+                ("id".into(), DisplayValue::Text(id.into())),
+                ("name".into(), DisplayValue::Text(name.into())),
+            ]))
+        };
+        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, _| ProviderFixture {
+            system: ui::SystemView {
+                source: ui::ModelSource::Directory(None),
+                sections: BTreeMap::from([(
+                    "Providers".into(),
+                    DisplayValue::List(vec![
+                        provider("openrouter", "Router"),
+                        provider("custom-east", "East compatibility gateway"),
+                        provider("openai", "OpenAI"),
+                    ]),
+                )]),
+                notices: Vec::new(),
+                pairing: None,
+            },
+            search: String::new(),
+            selected: None,
+            sender,
+        });
+        for width in [860., 360.] {
+            cx.simulate_resize(size(px(width), px(600.)));
+            let layout = cx.debug_bounds("provider-discovery").unwrap();
+            let registry = cx.debug_bounds("provider-registry").unwrap();
+            let detail = cx.debug_bounds("provider-detail").unwrap();
+            assert_eq!(registry.top(), detail.top());
+            assert!(registry.right() < detail.left());
+            assert!(detail.size.width > registry.size.width);
+            assert!(detail.right() <= layout.right());
+            for id in ["provider-openai", "provider-openrouter", "custom-provider"] {
+                let choice = cx.debug_bounds(id).unwrap();
+                assert!(choice.left() >= registry.left());
+                assert!(choice.right() <= registry.right());
+            }
+        }
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        let Ok(Action::ServiceForm(Form::Provider(id))) = actions.try_recv() else {
+            panic!("keyboard must activate the first registry row");
+        };
+        assert_eq!(id, "openai");
+        cx.update(|_, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture.selected = Some(id);
+                fixture.search = "east".into();
+                cx.notify();
+            });
+        });
+
+        assert!(cx.debug_bounds("provider-openai").is_none());
+        assert!(cx.debug_bounds("provider-openrouter").is_none());
+        assert!(cx.debug_bounds("selected-openai").is_some());
+        let custom = cx.debug_bounds("custom-provider").unwrap();
+        cx.simulate_click(custom.center(), Default::default());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::ServiceForm(Form::CustomProviders))
+        ));
+        assert!(actions.try_recv().is_err());
     }
 }
