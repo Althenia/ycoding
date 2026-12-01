@@ -3492,6 +3492,18 @@ impl App {
                 self.draft.select_word(forward);
                 return true;
             }
+            let down = commands.contains(&"input_select_down");
+            if down || commands.contains(&"input_select_up") {
+                self.draft
+                    .select_vertical(view::composer_width(self, size), down);
+                return true;
+            }
+            let visual_end = commands.contains(&"input_select_visual_line_end");
+            if visual_end || commands.contains(&"input_select_visual_line_home") {
+                self.draft
+                    .select_visual_edge(view::composer_width(self, size), visual_end);
+                return true;
+            }
             if let Some(edge) = [
                 ("input_select_line_home", SelectionEdge::LineStart),
                 ("input_select_line_end", SelectionEdge::LineEnd),
@@ -8807,6 +8819,50 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn composer_visual_selection_uses_decoded_strokes_and_rendered_width() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (14, 24);
+        let press = |app: &mut App, bytes: &[u8]| {
+            for key in crate::terminal::decode_input(bytes) {
+                app.edit(key, size);
+            }
+        };
+        app.draft.replace("abcdefghi\nZ\n12345678");
+        press(&mut app, b"\x1b[H\x1b[C\x1b[C\x1b[1;2B");
+        assert_eq!(app.draft.cursor(), 9);
+        press(&mut app, b"\x1b[1;2B");
+        assert_eq!(app.draft.cursor(), 11);
+        press(&mut app, b"\x1b[1;2B");
+        assert_eq!(app.draft.cursor(), 14);
+        press(&mut app, b"\x1b[1;2A");
+        assert_eq!(app.draft.cursor(), 11);
+
+        app.draft.replace("abcdefghij");
+        press(&mut app, b"\x1b[H\x1b[C\x1b[C\x1b[101;4u");
+        assert_eq!(app.draft.cursor(), 7);
+        assert_eq!(app.draft.selected_columns(0, 8, 5), Some(2..8));
+        press(&mut app, b"\x1b[97;4u");
+        assert_eq!(app.draft.cursor(), 0);
+        assert_eq!(app.draft.selected_columns(0, 8, 5), Some(0..3));
+
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "input_select_visual_line_end": "<leader>j"
+        }})));
+        app.edit(Key::Escape, size);
+        press(&mut app, b"\x1b[101;4u");
+        assert_eq!(app.draft.cursor(), 0);
+        press(&mut app, b"\x18j");
+        assert_eq!(app.draft.cursor(), 7);
+        assert_eq!(app.draft.selected_columns(0, 8, 5), Some(0..8));
     }
 
     #[test]

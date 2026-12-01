@@ -45,6 +45,7 @@ pub(crate) struct Editor {
     pub pasted: bool,
     history: Option<EditHistory>,
     selection_anchor: Option<usize>,
+    selection_column: Option<(usize, usize)>,
 }
 
 impl Clone for Editor {
@@ -54,6 +55,7 @@ impl Clone for Editor {
             pasted: self.pasted,
             history: self.history.as_ref().map(|_| EditHistory::default()),
             selection_anchor: None,
+            selection_column: None,
         }
     }
 }
@@ -158,6 +160,7 @@ impl Editor {
     }
 
     pub fn clear_selection(&mut self) -> bool {
+        self.selection_column = None;
         self.selection_anchor.take().is_some()
     }
 
@@ -195,13 +198,65 @@ impl Editor {
         self.extend_selection(cursor, target);
     }
 
+    pub fn select_visual_edge(&mut self, width: usize, end: bool) {
+        let text = self.buffer.visible();
+        let cursor = self.buffer.visible_cursor();
+        let rows = visual_rows(&text, width.max(1));
+        let row = rows[visual_row_at(&rows, cursor)];
+        let target = if end {
+            row.offset(&text, row.cells)
+        } else {
+            row.start
+        };
+        let target = self.snap_visual_target(target, !end);
+        self.extend_selection(cursor, target);
+    }
+
+    pub fn select_vertical(&mut self, width: usize, down: bool) {
+        let width = width.max(1);
+        let text = self.buffer.visible();
+        let cursor = self.buffer.visible_cursor();
+        let rows = visual_rows(&text, width);
+        let current = visual_row_at(&rows, cursor);
+        let target = if down {
+            rows.get(current + 1)
+        } else {
+            current.checked_sub(1).and_then(|index| rows.get(index))
+        };
+        let Some(target) = target else { return };
+        let col = self
+            .selection_column
+            .filter(|&(wrap, _)| wrap == width)
+            .map_or_else(
+                || {
+                    let row = rows[current];
+                    terminal::cell_width(&terminal::safe_multiline(&text[row.start..cursor]))
+                        .min(row.cells)
+                },
+                |(_, col)| col,
+            );
+        let offset = self.snap_visual_target(target.offset(&text, col), down);
+        self.extend_selection(cursor, offset);
+        self.selection_column = Some((width, col));
+    }
+
+    fn snap_visual_target(&self, target: usize, to_end: bool) -> usize {
+        self.buffer
+            .tokens
+            .iter()
+            .find(|token| token.start < target && target < token.end)
+            .map_or(target, |token| if to_end { token.end } else { token.start })
+    }
+
     fn extend_selection(&mut self, cursor: usize, target: usize) {
+        self.selection_column = None;
         let anchor = self.selection_anchor.unwrap_or(cursor);
         self.selection_anchor = (target != anchor).then_some(anchor);
         self.buffer.place(target);
     }
 
     pub fn select_all(&mut self) {
+        self.selection_column = None;
         let end = self.buffer.visible().len();
         self.selection_anchor = (end > 0).then_some(0);
         self.buffer.place(end);
@@ -781,6 +836,83 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VisualRow {
+    start: usize,
+    end: usize,
+    cells: usize,
+    soft_wrap: bool,
+}
+
+impl VisualRow {
+    fn offset(self, text: &str, column: usize) -> usize {
+        // At a soft wrap the insertion gap belongs to the next row. A cell
+        // selection stays on this row instead, including wide graphemes.
+        let max = self.cells.saturating_sub(usize::from(self.soft_wrap));
+        let column = column.min(max);
+        let mut cells = 0;
+        for (offset, grapheme) in text[self.start..self.end].grapheme_indices(true) {
+            let length = terminal::cell_width(&terminal::safe_multiline(grapheme)).min(self.cells);
+            if cells + length > column {
+                return self.start + offset;
+            }
+            cells += length;
+        }
+        self.end
+    }
+}
+
+fn visual_row_at(rows: &[VisualRow], cursor: usize) -> usize {
+    rows.partition_point(|row| row.start <= cursor)
+        .saturating_sub(1)
+}
+
+fn visual_rows(text: &str, width: usize) -> Vec<VisualRow> {
+    let mut rows = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let end = line_start + line.len();
+        let mut start = line_start;
+        let mut cells = 0;
+        for (offset, grapheme) in line.grapheme_indices(true) {
+            let at = line_start + offset;
+            let length = terminal::cell_width(&terminal::safe_multiline(grapheme));
+            if cells + length > width && start < at {
+                rows.push(VisualRow {
+                    start,
+                    end: at,
+                    cells,
+                    soft_wrap: true,
+                });
+                start = at;
+                cells = 0;
+            }
+            if length > width {
+                let after = at + grapheme.len();
+                rows.push(VisualRow {
+                    start: at,
+                    end: after,
+                    cells: 1,
+                    soft_wrap: after < end,
+                });
+                start = after;
+            } else {
+                cells += length;
+            }
+        }
+        if start < end || line.is_empty() {
+            rows.push(VisualRow {
+                start,
+                end,
+                cells,
+                soft_wrap: false,
+            });
+        }
+        line_start = end + 1;
+    }
+    rows
+}
+
 fn visual_position(text: &str, cursor: usize, width: usize) -> (usize, usize) {
     let before = terminal::wrap(&text[..cursor], width);
     let row = before.len().saturating_sub(1);
@@ -795,6 +927,48 @@ fn visual_position(text: &str, cursor: usize, width: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_and_visual_selection_match_bun_rendered_row_targets() {
+        let text = "ab雪cdxy\nZ\n12345678";
+        let mut editor = Editor::tracked();
+        editor.replace(text);
+        editor.buffer.place(2);
+        for (down, cursor, selected) in [
+            (true, 8, "雪cdxy"),
+            (true, 11, "雪cdxy\nZ"),
+            (true, 14, "雪cdxy\nZ\n123"),
+            (false, 11, "雪cdxy\nZ"),
+            (false, 8, "雪cdxy"),
+        ] {
+            editor.select_vertical(5, down);
+            assert_eq!(editor.cursor(), cursor);
+            assert_eq!(&text[editor.selected_range().unwrap()], selected);
+        }
+        editor.select_vertical(5, false);
+        assert_eq!(editor.cursor(), 2);
+        assert!(editor.selected_range().is_none());
+        editor.select_visual_edge(5, true);
+        assert_eq!(editor.cursor(), 5);
+        assert_eq!(&text[editor.selected_range().unwrap()], "雪c");
+        editor.select_visual_edge(5, false);
+        assert_eq!(editor.cursor(), 0);
+        assert_eq!(&text[editor.selected_range().unwrap()], "ab雪");
+
+        editor.replace("ab ");
+        editor.attach(vec![clipboard::File {
+            name: "staged.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        editor.insert("tail");
+        editor.move_to_start();
+        editor.select_vertical(5, true);
+        editor.edit(Key::Backspace);
+        assert!(editor.attachments().is_empty());
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.attachments()[0].bytes, [1, 2, 3]);
+    }
 
     #[test]
     fn word_selection_reuses_bun_breaks_and_contracts_at_the_anchor() {
