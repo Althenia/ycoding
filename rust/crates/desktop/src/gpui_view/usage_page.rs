@@ -440,6 +440,7 @@ fn quota_cards(
                     };
                     card.child(
                         div()
+                            .id("usage-quota-status")
                             .role(Role::Status)
                             .flex()
                             .items_center()
