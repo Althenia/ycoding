@@ -752,14 +752,25 @@ impl Desktop {
         }) else {
             return panel.child(view::unavailable(&state.system, management::TITLE));
         };
-        let body = management::body(
+        let body = management::body_with_remote(
             system,
             tab,
             state.chat.session.as_ref().map(|row| row.id.as_str()),
             state.system_busy,
+            state.remote_pending,
         );
-        for note in body.notices.into_iter().chain(body.note.map(str::to_owned)) {
-            panel = panel.child(note);
+        for (index, note) in body
+            .notices
+            .into_iter()
+            .chain(body.note.map(str::to_owned))
+            .enumerate()
+        {
+            panel = panel.child(
+                div()
+                    .id(format!("system-notice-{index}"))
+                    .role(Role::Status)
+                    .child(note),
+            );
         }
         for row in body.rows {
             panel = panel
@@ -784,8 +795,13 @@ impl Desktop {
                     cx,
                 ));
             }
+            let id = if matches!(&control.change, ui::SystemChange::RemoteSet(_)) {
+                "remote-connection".to_owned()
+            } else {
+                control.label.clone()
+            };
             panel = panel.child(self.button(
-                control.label.clone(),
+                id,
                 control.label,
                 None,
                 Action::SystemChange(revision, system.source.clone(), control.change),

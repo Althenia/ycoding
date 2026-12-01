@@ -104,7 +104,17 @@ pub struct Body {
 }
 
 pub fn body(view: &SystemView, tab: Tab, session: Option<&str>, busy: bool) -> Body {
-    let notices = view
+    body_with_remote(view, tab, session, busy, None)
+}
+
+pub fn body_with_remote(
+    view: &SystemView,
+    tab: Tab,
+    session: Option<&str>,
+    busy: bool,
+    pending: Option<bool>,
+) -> Body {
+    let mut notices: Vec<_> = view
         .notices
         .iter()
         .filter(|name| tab.owns(name))
@@ -148,15 +158,39 @@ pub fn body(view: &SystemView, tab: Tab, session: Option<&str>, busy: bool) -> B
         Tab::Dots => Some(DOTS_NOTE),
         _ => None,
     };
+    if tab == Tab::RemotePairing
+        && let Some(enabled) = pending
+    {
+        notices.push(
+            if enabled {
+                "Enabling remote access…"
+            } else {
+                "Disabling remote access…"
+            }
+            .into(),
+        );
+    }
     Body {
         notices,
         rows,
         note,
-        controls: controls(view, tab, session.is_some() && !busy, busy),
+        controls: controls(
+            view,
+            tab,
+            session.is_some() && !busy && pending.is_none(),
+            busy,
+            pending,
+        ),
     }
 }
 
-fn controls(view: &SystemView, tab: Tab, session: bool, busy: bool) -> Vec<Control> {
+fn controls(
+    view: &SystemView,
+    tab: Tab,
+    session: bool,
+    busy: bool,
+    pending: Option<bool>,
+) -> Vec<Control> {
     let control = |label: &str, change: SystemChange, enabled: bool| Control {
         label: label.into(),
         change,
@@ -179,13 +213,24 @@ fn controls(view: &SystemView, tab: Tab, session: bool, busy: bool) -> Vec<Contr
         ],
         Tab::RemotePairing => {
             let mut controls = vec![control("Pair browser", SystemChange::BrowserStart, session)];
-            if let Some(change) = remote_change(view) {
-                controls.push(control("Remote connection", change, !busy));
+            if let Some(SystemChange::RemoteSet(enabled)) = remote_action(view, pending) {
+                let label = if enabled {
+                    "Enable remote access"
+                } else {
+                    "Disable remote access"
+                };
+                controls.push(control(label, SystemChange::RemoteSet(enabled), !busy));
             }
             controls
         }
         _ => Vec::new(),
     }
+}
+
+pub fn remote_action(view: &SystemView, pending: Option<bool>) -> Option<SystemChange> {
+    pending
+        .map(|enabled| SystemChange::RemoteSet(!enabled))
+        .or_else(|| remote_change(view))
 }
 
 pub fn remote_change(view: &SystemView) -> Option<SystemChange> {
@@ -317,7 +362,7 @@ mod tests {
                 .iter()
                 .map(|control| (control.label.as_str(), control.enabled))
                 .collect::<Vec<_>>(),
-            vec![("Pair browser", false), ("Remote connection", true)]
+            vec![("Pair browser", false), ("Enable remote access", true)]
         );
         assert_eq!(remote.controls[1].change, SystemChange::RemoteSet(true));
         assert_eq!(
@@ -352,5 +397,18 @@ mod tests {
             remote.rows.last().unwrap().details,
             DisplayValue::Text("Pairing secret issued · expires 9".into())
         );
+    }
+
+    #[test]
+    fn remote_offer_reverses_pending_preference_without_waiting_for_reported_state() {
+        let view = view();
+        let pending = body_with_remote(&view, Tab::RemotePairing, Some("ses_a"), false, Some(true));
+        assert_eq!(pending.notices, ["Enabling remote access…"]);
+        assert_eq!(pending.controls[1].change, SystemChange::RemoteSet(false));
+        assert!(pending.controls[1].enabled);
+        assert!(!pending.controls[0].enabled);
+        let pending = body_with_remote(&view, Tab::RemotePairing, None, false, Some(false));
+        assert_eq!(pending.notices, ["Disabling remote access…"]);
+        assert_eq!(pending.controls[1].change, SystemChange::RemoteSet(true));
     }
 }

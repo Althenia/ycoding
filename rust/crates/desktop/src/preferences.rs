@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -187,6 +187,10 @@ fn write_atomic(path: &Path, bytes: &[u8], prefix: &str) -> Result<(), ()> {
 }
 
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    read_with_limit(path, PREFERENCES_BYTES)
+}
+
+fn read_with_limit(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, ()> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -203,13 +207,65 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
         return Err(());
     }
     let mut bytes = Vec::new();
-    file.take(PREFERENCES_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| ())?;
-    if bytes.len() as u64 > PREFERENCES_BYTES {
+    if bytes.len() as u64 > limit {
         return Err(());
     }
     Ok(Some(bytes))
+}
+
+const RECENT_MODELS_BYTES: u64 = 512 * 1024;
+type ModelUsage = Vec<(u64, crate::ui::ModelChoice)>;
+
+pub(crate) fn recent_models_path(preferences: &Path, selection: &Selection) -> PathBuf {
+    let scope = match selection {
+        Selection::Own => "own",
+        Selection::Shared(None) => "managed",
+        Selection::Shared(Some(origin)) => origin.url().as_str(),
+    };
+    let digest = ring::digest::digest(&ring::digest::SHA256, scope.as_bytes());
+    let mut key = String::new();
+    use std::fmt::Write as _;
+    for byte in digest.as_ref() {
+        let _ = write!(key, "{byte:02x}");
+    }
+    preferences.with_file_name(format!("recent-models-{key}.json"))
+}
+
+pub(crate) fn load_recent_models(path: &Path) -> Result<ModelUsage, ()> {
+    let Some(bytes) = read_with_limit(path, RECENT_MODELS_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let entries: ModelUsage = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    for (_, model) in &entries {
+        let valid = |value: &str, limit| !value.is_empty() && value.len() <= limit;
+        if !valid(&model.identity.provider_id, 1024)
+            || !valid(&model.identity.id, 1024)
+            || !model.profile.as_deref().is_none_or(|name| valid(name, 256))
+            || !model.variant.as_deref().is_none_or(|id| valid(id, 1024))
+        {
+            return Err(());
+        }
+    }
+    let mut recent = Vec::new();
+    crate::model_picker::record_usage(&mut recent, entries);
+    Ok(recent)
+}
+
+pub(crate) fn save_recent_models(
+    path: &Path,
+    recent: &[(u64, crate::ui::ModelChoice)],
+) -> Result<(), ()> {
+    let mut saved = load_recent_models(path)?;
+    crate::model_picker::record_usage(&mut saved, recent.iter().cloned());
+    let mut bytes = serde_json::to_vec(&saved).map_err(|_| ())?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > RECENT_MODELS_BYTES {
+        return Err(());
+    }
+    write_atomic(path, &bytes, "recent-models")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -367,6 +423,59 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_model_preferences_restore_usage_and_isolate_backends() {
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-recent-model-test-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(directory);
+        let preferences = fixture.0.join("backend-preferences.json");
+        let own = recent_models_path(&preferences, &Selection::Own);
+        let shared = |origin: &str| {
+            recent_models_path(
+                &preferences,
+                &Selection::Shared(SharedOrigin::parse(origin).unwrap()),
+            )
+        };
+        let remote = shared("https://example.com");
+        assert_eq!(remote, shared("https://EXAMPLE.com:443/"));
+        assert_ne!(remote, shared("https://other.example.com"));
+        assert_ne!(own, remote);
+        assert_ne!(own, shared(""));
+        let choice = |profile: Option<&str>| crate::ui::ModelChoice {
+            identity: crate::ui::ModelIdentity {
+                id: "model".into(),
+                provider_id: "provider".into(),
+            },
+            profile: profile.map(str::to_owned),
+            variant: Some("high".into()),
+        };
+        assert!(load_recent_models(&remote).unwrap().is_empty());
+        save_recent_models(&remote, &[(1, choice(None)), (2, choice(Some("Work")))]).unwrap();
+        save_recent_models(&remote, &[(3, choice(None))]).unwrap();
+        assert_eq!(
+            load_recent_models(&remote).unwrap(),
+            [(3, choice(None)), (2, choice(Some("Work")))],
+        );
+        assert!(load_recent_models(&own).unwrap().is_empty());
+        assert!(!preferences.exists());
+
+        fs::write(&remote, b"broken").unwrap();
+        assert!(load_recent_models(&remote).is_err());
+        assert!(save_recent_models(&remote, &[(4, choice(None))]).is_err());
+        assert_eq!(fs::read(&remote).unwrap(), b"broken");
+    }
 
     #[test]
     fn attention_preferences_default_persist_and_preserve_unreadable_data() {

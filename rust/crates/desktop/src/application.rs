@@ -164,7 +164,9 @@ struct View {
     composer_request: u64,
     file_request: u64,
     system_request: u64,
-    remote_read: Option<u64>,
+    remote_read: Option<(u64, u64)>,
+    remote_epoch: u64,
+    remote_write: Option<RemoteWrite>,
     attachment_request: u64,
     pending_input_request: u64,
     child_answer_attempt: u64,
@@ -216,6 +218,13 @@ impl Reads {
         self.directories |= other.directories;
         self.transcript_history |= other.transcript_history;
     }
+}
+
+#[derive(Clone, Copy)]
+struct RemoteWrite {
+    revision: u64,
+    token: u64,
+    enabled: bool,
 }
 
 enum Job {
@@ -304,10 +313,12 @@ enum Job {
     },
     Remote {
         token: u64,
+        epoch: u64,
         revision: u64,
         source: ui::ModelSource,
         outcome: Result<Value, WorkspaceError>,
     },
+    RemoteChanged(RemoteWrite, Result<Value, WorkspaceError>),
     System {
         token: u64,
         revision: u64,
@@ -358,6 +369,7 @@ async fn run(
     let mut pending_reads = Reads::default();
     let mut read_id = 0u64;
     let mut cursor = None;
+    let mut recent_models_path = None;
     let mut preferences = match Preferences::load(&preferences_path) {
         Ok(preferences) => {
             update(&snapshot, |state| {
@@ -663,7 +675,7 @@ async fn run(
                         jobs.spawn(async move { Job::Sibling { revision, session_id, forward, outcome: workspace.subagent_ids(&parent).await } });
                     }
                     Intent::ReadSystem { revision, source } => {
-                        if workspace.revision() != Some(revision) || lock(&snapshot).system_busy { continue; }
+                        if workspace.revision() != Some(revision) || lock(&snapshot).system_busy || view.remote_write.is_some() { continue; }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
                         update(&snapshot, |state| state.system = ui::Read::Loading);
@@ -674,20 +686,31 @@ async fn run(
                         });
                     }
                     Intent::RefreshRemote { revision, source } => {
-                        if workspace.revision() != Some(revision) || view.remote_read.is_some() { continue; }
+                        if workspace.revision() != Some(revision) || view.remote_read.is_some() || view.remote_write.is_some() { continue; }
                         let state = lock(&snapshot);
-                        if state.system_busy || !crate::view::visible(&state.system, Some(revision)).is_some_and(|system| system.source == source) { continue; }
+                        if state.system_busy { continue; }
+                        let current = crate::view::visible(&state.system, Some(revision))
+                            .is_some_and(|system| system.source == source);
                         drop(state);
+                        if !current {
+                            view.system_request = view.system_request.wrapping_add(1);
+                            update(&snapshot, |state| state.system = ui::Read::Loading);
+                        }
                         let token = view.system_request;
-                        view.remote_read = Some(token);
+                        let epoch = view.remote_epoch;
+                        view.remote_read = Some((token, epoch));
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome = workspace.remote_status(revision).await;
-                            Job::Remote { token, revision, source, outcome }
+                            Job::Remote { token, epoch, revision, source, outcome }
                         });
                     }
                     Intent::ManageSystem { revision, source, change } => {
-                        if lock(&snapshot).system_busy || workspace.revision() != Some(revision) { continue; }
+                        if let ui::SystemChange::RemoteSet(enabled) = change {
+                            request_remote_change(&workspace, &mut view, &snapshot, &mut jobs, revision, &source, enabled);
+                            continue;
+                        }
+                        if lock(&snapshot).system_busy || view.remote_write.is_some() || workspace.revision() != Some(revision) { continue; }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
                         update(&snapshot, |state| state.system_busy = true);
@@ -917,13 +940,25 @@ async fn run(
                         }
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
+                        view.remote_read = None;
+                        view.remote_write = None;
+                        view.remote_epoch = view.remote_epoch.wrapping_add(1);
                         cursor = None;
                         pending_reads = Reads::default();
                         update(&snapshot, |state| { state.attention_events.clear(); state.session_tool = None; state.inspector = None; });
+                        recent_models_path = None;
                         mark_connection(&snapshot,state);
                     }
                     Notice::Ready { ready, .. } if workspace.revision() == Some(ready.revision) => {
                         connection_ready(&mut view, &snapshot, ready.revision, ready.version, ready.pid, ui_mode(ready.mode));
+                        let path = preferences::recent_models_path(&preferences_path, &preferences.selection());
+                        if let Ok(value) = preferences::load_recent_models(&path) {
+                            recent_models_path = Some(path);
+                            update(&snapshot, |state| state.recent_models = Some(ui::AtRevision {
+                                revision: ready.revision,
+                                value,
+                            }));
+                        }
                         pending_reads = Reads::ALL;
                     }
                     Notice::Event { revision, event } if workspace.revision() == Some(revision) => {
@@ -1027,13 +1062,20 @@ async fn run(
                             Err(error) => update(&snapshot, |state| state.notice = Some(error.to_string())),
                         }
                     }
-                    Some(Ok(Job::Remote { token, revision, source, outcome })) => {
+                    Some(Ok(Job::Remote { token, epoch, revision, source, outcome })) => {
+                        if view.remote_read != Some((token, epoch)) { continue; }
                         view.remote_read = None;
-                        if view.system_request != token || workspace.revision() != Some(revision) { continue; }
+                        if view.system_request != token || view.remote_epoch != epoch || workspace.revision() != Some(revision) { continue; }
                         update(&snapshot, |state| {
-                            if let ui::Read::Ready(current) = &mut state.system
-                                && current.revision == revision && current.value.source == source
+                            if !crate::view::visible(&state.system, Some(revision))
+                                .is_some_and(|system| system.source == source)
                             {
+                                state.system = ui::Read::Ready(ui::AtRevision { revision, value: ui::SystemView {
+                                    source,
+                                    sections: BTreeMap::new(), notices: Vec::new(), pairing: None,
+                                }});
+                            }
+                            if let ui::Read::Ready(current) = &mut state.system {
                                 let system = &mut current.value;
                                 system.notices.retain(|name| name != "Remote");
                                 match outcome {
@@ -1047,6 +1089,11 @@ async fn run(
                                 }
                             }
                         });
+                    }
+                    Some(Ok(Job::RemoteChanged(write, outcome))) => {
+                        if let Some(enabled) = settle_remote_change(&workspace, &mut view, &snapshot, write, outcome) {
+                            begin_remote_change(&workspace, &mut view, &mut jobs, write.revision, enabled);
+                        }
                     }
                     Some(Ok(Job::System { token,revision,managed,outcome })) => {
                         let current = token == view.system_request && workspace.revision() == Some(revision);
@@ -1229,8 +1276,16 @@ async fn run(
             view.active_reads = request.reads;
             let id = read_id;
             let (workspace, snapshot) = (workspace.clone(), snapshot.clone());
+            let recent_models_path = recent_models_path.clone();
             view.refresh = Some(jobs.spawn(async move {
-                refresh_with_usage(workspace, snapshot, request, usage_force_refresh).await;
+                refresh_with_usage(
+                    workspace,
+                    snapshot,
+                    request,
+                    usage_force_refresh,
+                    recent_models_path.as_deref(),
+                )
+                .await;
                 Job::Refresh(id)
             }));
         }
@@ -1544,8 +1599,112 @@ fn finish_attachment(
     });
 }
 
+fn request_remote_change(
+    workspace: &Workspace,
+    view: &mut View,
+    snapshot: &Snapshot,
+    jobs: &mut JoinSet<Job>,
+    revision: u64,
+    source: &ui::ModelSource,
+    enabled: bool,
+) {
+    let current = {
+        let state = lock(snapshot);
+        !state.system_busy
+            && crate::view::visible(&state.system, Some(revision))
+                .filter(|system| &system.source == source)
+                .and_then(|system| crate::management::remote_action(system, state.remote_pending))
+                == Some(ui::SystemChange::RemoteSet(enabled))
+    };
+    if workspace.revision() != Some(revision) || !current {
+        return;
+    }
+    update(snapshot, |state| state.remote_pending = Some(enabled));
+    if view.remote_write.is_none() {
+        begin_remote_change(workspace, view, jobs, revision, enabled);
+    }
+}
+
+fn begin_remote_change(
+    workspace: &Workspace,
+    view: &mut View,
+    jobs: &mut JoinSet<Job>,
+    revision: u64,
+    enabled: bool,
+) {
+    view.remote_epoch = view.remote_epoch.wrapping_add(1);
+    view.remote_read = None;
+    let write = RemoteWrite {
+        revision,
+        token: view.remote_epoch,
+        enabled,
+    };
+    view.remote_write = Some(write);
+    let workspace = workspace.clone();
+    jobs.spawn(async move {
+        Job::RemoteChanged(write, workspace.set_remote_status(revision, enabled).await)
+    });
+}
+
+fn settle_remote_change(
+    workspace: &Workspace,
+    view: &mut View,
+    snapshot: &Snapshot,
+    write: RemoteWrite,
+    outcome: Result<Value, WorkspaceError>,
+) -> Option<bool> {
+    if !view
+        .remote_write
+        .is_some_and(|active| active.token == write.token)
+        || workspace.revision() != Some(write.revision)
+    {
+        return None;
+    }
+    view.remote_write = None;
+    let pending = lock(snapshot).remote_pending;
+    if let Some(enabled) = pending.filter(|enabled| *enabled != write.enabled) {
+        return Some(enabled);
+    }
+    update(snapshot, |state| {
+        state.remote_pending = None;
+        if let ui::Read::Ready(system) = &mut state.system
+            && system.revision == write.revision
+        {
+            system.value.notices.retain(|name| name != "Remote");
+            match outcome {
+                Ok(status) => {
+                    state.notice = match (write.enabled, status["state"].as_str()) {
+                        (true, Some("off")) => Some("Remote access stayed off. Check the server status before trying again.".into()),
+                        (false, Some("connecting" | "on")) => Some("Remote access is still active. Refresh status before trying again.".into()),
+                        _ => None,
+                    };
+                    system
+                        .value
+                        .sections
+                        .insert("Remote".into(), display(status));
+                }
+                Err(error) => {
+                    state.notice = Some(error.to_string());
+                    if !matches!(error, WorkspaceError::NotSent(_)) {
+                        system.value.sections.remove("Remote");
+                        system.value.notices.push("Remote".into());
+                    }
+                }
+            }
+        }
+    });
+    None
+}
+
 fn remote_data(value: Value) -> Result<Value, WorkspaceError> {
-    Ok(pick(field(&value, "data")?, &["state", "message"]))
+    let data = field(&value, "data")?;
+    if !matches!(
+        data["state"].as_str(),
+        Some("off" | "connecting" | "on" | "error")
+    ) {
+        return Err(INVALID_DATA);
+    }
+    Ok(pick(data, &["state", "message"]))
 }
 
 fn system_view(
@@ -1741,6 +1900,8 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.chat = ui::Chat::default();
         state.attachment = None;
         state.workspace = ui::Read::Unavailable;
+        state.system = ui::Read::Unavailable;
+        state.remote_pending = None;
         state.usage = ui::Read::Unavailable;
         state.usage_clear_confirm = None;
         state.usage_clear_pending = false;
@@ -1828,7 +1989,7 @@ struct Refresh {
 
 #[cfg(test)]
 async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
-    refresh_with_usage(workspace, snapshot, request, false).await;
+    refresh_with_usage(workspace, snapshot, request, false, None).await;
 }
 
 async fn refresh_with_usage(
@@ -1836,6 +1997,7 @@ async fn refresh_with_usage(
     snapshot: Snapshot,
     request: Refresh,
     usage_force_refresh: bool,
+    recent_models_path: Option<&std::path::Path>,
 ) {
     let append = request.cursor.is_some();
     let previous = if append {
@@ -1911,6 +2073,7 @@ async fn refresh_with_usage(
                 workspace.running_at(&lease, id).await
             }
         );
+        let mut changed_recent = None;
         publish(&workspace, &snapshot, request.revision, |state| {
             if state
                 .chat
@@ -1956,6 +2119,7 @@ async fn refresh_with_usage(
                     recent.revision = request.revision;
                     recent.value.clear();
                 }
+                let prior = recent.value.clone();
                 crate::model_picker::record_usage(
                     &mut recent.value,
                     transcript
@@ -1964,6 +2128,9 @@ async fn refresh_with_usage(
                         .into_iter()
                         .map(|(at, choice)| (at, ui_model_choice(choice))),
                 );
+                if recent.value != prior && recent_models_path.is_some() {
+                    changed_recent = Some(recent.value.clone());
+                }
                 state.chat.context = match transcript.data.context {
                     Ok(report) => ui::Read::Ready(ui::AtRevision {
                         revision: request.revision,
@@ -2001,6 +2168,9 @@ async fn refresh_with_usage(
             state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
             state.chat.files = to_read(files, |files| files.data);
         });
+        if let (Some(path), Some(recent)) = (recent_models_path, changed_recent) {
+            let _ = preferences::save_recent_models(path, &recent);
+        }
     };
     let transcript_history = async {
         let Some(id) = request
@@ -3430,6 +3600,23 @@ impl Workspace {
         Ok(lease.at(snapshot))
     }
 
+    async fn set_remote_status(
+        &self,
+        revision: Revision,
+        enabled: bool,
+    ) -> Result<Value, WorkspaceError> {
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                "remote.set",
+                machine(),
+                json!({"payload":{"enabled":enabled}}),
+            )
+            .await?;
+        remote_data(response).map_err(not_confirmed)
+    }
+
     async fn remote_status(&self, revision: Revision) -> Result<Value, WorkspaceError> {
         let lease = self.lease(Some(revision), false)?;
         remote_data(
@@ -3564,13 +3751,7 @@ impl Workspace {
                 ));
             }
             SystemChange::RemoteSet(enabled) => {
-                self.mutate(
-                    &lease,
-                    "remote.set",
-                    machine(),
-                    json!({"payload":{"enabled":enabled}}),
-                )
-                .await?;
+                self.set_remote_status(revision, enabled).await?;
             }
             operation => {
                 let Source::Session(id) = &source else {
@@ -3917,6 +4098,94 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
+    async fn remote_enable_then_disable_suppresses_old_status_and_settles_in_order() {
+        use workspace_support::{get, operation, request_data, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "remote.set");
+                let input = request_data(&request);
+                let enabled = get(get(&input, "payload"), "enabled")
+                    == &workspace_support::json_domain(json!(true));
+                let state = if enabled { "connecting" } else { "off" };
+                Ok(success(request, json!({"data":{"state":state}})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        let source = ui::ModelSource::Directory(None);
+        let remote = || json!({"state":"off"});
+        update(&snapshot, |state| {
+            state.system = ui::Read::Ready(ui::AtRevision {
+                revision: 2,
+                value: ui::SystemView {
+                    source: source.clone(),
+                    sections: BTreeMap::from([("Remote".into(), display(remote()))]),
+                    notices: Vec::new(),
+                    pairing: None,
+                },
+            });
+        });
+
+        let mut view = View {
+            remote_read: Some((0, 0)),
+            ..View::default()
+        };
+        let mut jobs = JoinSet::new();
+        request_remote_change(
+            &workspace, &mut view, &snapshot, &mut jobs, 2, &source, true,
+        );
+        assert_eq!(view.remote_read, None);
+        assert_eq!(lock(&snapshot).remote_pending, Some(true));
+        request_remote_change(
+            &workspace, &mut view, &snapshot, &mut jobs, 2, &source, false,
+        );
+        assert_eq!(jobs.len(), 1);
+        let Job::RemoteChanged(enable, enabled) = jobs.join_next().await.unwrap().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            settle_remote_change(&workspace, &mut view, &snapshot, enable, enabled),
+            Some(false)
+        );
+        assert_eq!(lock(&snapshot).remote_pending, Some(false));
+        assert_eq!(
+            crate::view::visible(&lock(&snapshot).system, Some(2))
+                .unwrap()
+                .sections["Remote"],
+            display(remote())
+        );
+
+        begin_remote_change(&workspace, &mut view, &mut jobs, 2, false);
+        let Job::RemoteChanged(disable, disabled) = jobs.join_next().await.unwrap().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            settle_remote_change(&workspace, &mut view, &snapshot, disable, disabled),
+            None
+        );
+        assert_eq!(lock(&snapshot).remote_pending, None);
+        assert_eq!(
+            crate::view::visible(&lock(&snapshot).system, Some(2))
+                .unwrap()
+                .sections["Remote"],
+            display(remote())
+        );
+        let calls = client.calls();
+        let inputs = calls
+            .iter()
+            .map(|call| request_data(call))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inputs,
+            [
+                workspace_support::json_domain(json!({"payload":{"enabled":true}})),
+                workspace_support::json_domain(json!({"payload":{"enabled":false}}))
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn usage_page_reads_composed_dashboard_with_refresh_once() {
         use workspace_support::{operation, request_data, success};
         let client = workspace_support::Script::new(|request| {
@@ -3968,6 +4237,7 @@ mod workspace_page_tests {
                 page: ui::Page::Usage,
             },
             true,
+            None,
         )
         .await;
         assert_eq!(client.calls().len(), 2);

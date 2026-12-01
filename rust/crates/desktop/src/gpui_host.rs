@@ -2107,9 +2107,9 @@ impl Desktop {
     fn poll_remote(&mut self) {
         let now = std::time::Instant::now();
         if self.system == Some(management::Tab::RemotePairing)
+            && self.state.remote_pending.is_none()
             && now >= self.remote_poll
             && let Some(revision) = self.state.connection.revision()
-            && self.system_current(revision, &self.system_source())
         {
             self.remote_poll = now + Duration::from_secs(2);
             let _ = self.application.submit(Intent::RefreshRemote {
@@ -2123,9 +2123,11 @@ impl Desktop {
         if let Some(revision) = self.state.connection.revision() {
             self.system = Some(tab);
             self.remote_poll = std::time::Instant::now() + Duration::from_secs(2);
-            self.write(Intent::ReadSystem {
-                revision,
-                source: self.system_source(),
+            let source = self.system_source();
+            self.write(if tab == management::Tab::RemotePairing {
+                Intent::RefreshRemote { revision, source }
+            } else {
+                Intent::ReadSystem { revision, source }
             });
         } else {
             self.notice = Some("Connect to a backend first.".into());
@@ -2168,10 +2170,13 @@ impl Desktop {
             move |root, _, _| {
                 if root.system_current(revision, &source)
                     && (!matches!(change, ui::SystemChange::RemoteSet(_))
-                        || view::visible(&root.state.system, Some(revision))
-                            .and_then(management::remote_change)
-                            .as_ref()
-                            == Some(&change))
+                        || root.system == Some(management::Tab::RemotePairing)
+                            && view::visible(&root.state.system, Some(revision))
+                                .and_then(|view| {
+                                    management::remote_action(view, root.state.remote_pending)
+                                })
+                                .as_ref()
+                                == Some(&change))
                 {
                     root.write(Intent::ManageSystem {
                         revision,

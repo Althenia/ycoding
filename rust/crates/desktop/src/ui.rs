@@ -111,6 +111,7 @@ pub struct State {
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
     pub system: Read<AtRevision<SystemView>>,
     pub system_busy: bool,
+    pub remote_pending: Option<bool>,
     pub project_busy: bool,
     pub attachment: Option<AttachmentExport>,
     pub session_tool: Option<crate::session_tools::Progress>,
@@ -424,7 +425,8 @@ pub enum ModelSource {
     Directory(Option<String>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelIdentity {
     pub id: String,
     pub provider_id: String,
@@ -456,7 +458,8 @@ pub struct ModelCatalog {
     pub running: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     pub identity: ModelIdentity,
     pub profile: Option<String>,
