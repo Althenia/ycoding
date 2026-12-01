@@ -369,9 +369,16 @@ impl Keymap {
     }
 
     pub(crate) fn child_answer_uses_leader(&self) -> bool {
-        ["input_submit", "prompt_submit", "input_newline"]
-            .into_iter()
-            .any(|name| self.sequences(name).iter().any(|sequence| sequence.leader))
+        [
+            "input_submit",
+            "prompt_submit",
+            "input_newline",
+            "input_word_forward",
+            "input_word_backward",
+            "input_delete_word_forward",
+        ]
+        .into_iter()
+        .any(|name| self.sequences(name).iter().any(|sequence| sequence.leader))
     }
 
     pub(crate) fn prediction_hint(&self, hide_right: bool) -> String {

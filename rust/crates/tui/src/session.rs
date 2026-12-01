@@ -829,6 +829,8 @@ impl App {
     }
 
     fn edit_child_answer(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
+        use crate::composer_editor::DraftEdit;
+
         if self.child_answer_blocked() && self.child_answer_owner.is_some() && *key == Key::Enter {
             self.modal = Modal::Decisions(0);
             return Some(Action::None);
@@ -866,17 +868,24 @@ impl App {
         let newline = commands.contains(&"input_newline");
         let submit =
             !newline && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit"));
-        if leader && !(newline || submit) && !self.inline_child_answer() {
+        let word_edit = [
+            ("input_word_forward", DraftEdit::Forward),
+            ("input_word_backward", DraftEdit::Backward),
+            ("input_delete_word_forward", DraftEdit::DeleteForward),
+        ]
+        .into_iter()
+        .find_map(|(name, edit)| commands.contains(&name).then_some(edit));
+        let bound = newline || submit || word_edit.is_some();
+        if leader && !bound && !self.inline_child_answer() {
             return None;
         }
         if leader {
             self.leader = None;
-            if !(newline || submit) {
+            if !bound {
                 return Some(Action::None);
             }
         }
-        if !newline
-            && !submit
+        if !bound
             && !matches!(
                 key,
                 Key::Enter
@@ -904,15 +913,14 @@ impl App {
             self.activate_child_answer(question);
         }
         if !submit {
-            let edit = if newline {
-                Key::Newline
-            } else if matches!(key, Key::Enter | Key::Newline) {
-                return Some(Action::None);
-            } else {
-                key.clone()
-            };
             let before = self.child_answer.text();
-            self.child_answer.edit(edit);
+            if newline {
+                self.child_answer.edit(Key::Newline);
+            } else if let Some(edit) = word_edit {
+                self.child_answer.edit_bound(edit);
+            } else if !matches!(key, Key::Enter | Key::Newline) {
+                self.child_answer.edit(key.clone());
+            }
             if self.child_answer.text() != before {
                 self.child_answer_revision += 1;
             }
@@ -7519,7 +7527,10 @@ mod tests {
         app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
             "input_submit": "ctrl+o",
             "prompt_submit": "<leader>s",
-            "input_newline": "ctrl+g,<leader>j"
+            "input_newline": "ctrl+g,<leader>j",
+            "input_word_forward": "ctrl+l",
+            "input_word_backward": "ctrl+t,<leader>w",
+            "input_delete_word_forward": "ctrl+y"
         }})));
         assert!(matches!(
             app.edit(
@@ -7540,6 +7551,17 @@ mod tests {
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
         assert!(matches!(app.edit(Key::Ctrl('j'), size), Action::None));
         assert_eq!(app.child_answer.text(), "first");
+        app.edit(Key::Paste(" spare".into()), size);
+        assert!(matches!(app.edit(Key::Ctrl('t'), size), Action::None));
+        assert_eq!(app.child_answer.cursor(), "first ".len());
+        assert!(matches!(app.edit(Key::Ctrl('l'), size), Action::None));
+        assert_eq!(app.child_answer.cursor(), "first spare".len());
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('w'), size), Action::None));
+        assert_eq!(app.child_answer.cursor(), "first ".len());
+        assert!(matches!(app.edit(Key::Ctrl('y'), size), Action::None));
+        assert_eq!(app.child_answer.text(), "first ");
+        assert!(matches!(app.edit(Key::Backspace, size), Action::None));
         for key in [
             Key::Ctrl('g'),
             Key::Char('b'),
