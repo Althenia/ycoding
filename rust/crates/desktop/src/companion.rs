@@ -81,8 +81,82 @@ pub struct Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
+    pub policy: Result<SessionPolicy, String>,
     pub guardrails: Result<GuardrailHistory, String>,
     pub sections: Vec<Section>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionPolicy {
+    pub goal: Option<(String, String)>,
+    pub permissions: String,
+    pub guardrails: String,
+    pub answers: String,
+    pub deferred: bool,
+}
+
+impl SessionPolicy {
+    pub(crate) fn reported(
+        value: &serde_json::Value,
+    ) -> Result<Self, crate::workspace::WorkspaceError> {
+        use crate::workspace::{boolean, field, text};
+        let effective = field(value, "effective")?;
+        let mode = |key| {
+            let mode = text(effective, key)?;
+            matches!(mode, "manual" | "auto" | "yolo")
+                .then(|| mode.to_owned())
+                .ok_or(crate::workspace::INVALID_DATA)
+        };
+        let goal = match value.get("goal") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(goal) => Some((text(goal, "text")?.into(), text(goal, "status")?.into())),
+        };
+        Ok(Self {
+            goal,
+            permissions: mode("permissions")?,
+            guardrails: mode("guardrails")?,
+            answers: mode("answers")?,
+            deferred: boolean(effective, "deferred")?,
+        })
+    }
+
+    pub(crate) fn labels(policy: Option<&Self>) -> (String, &'static str, String) {
+        let Some(policy) = policy else {
+            return (
+                "Goal · Unknown".into(),
+                "Unknown",
+                "Approval mode unknown".into(),
+            );
+        };
+        let approval =
+            if policy.permissions != policy.guardrails || policy.guardrails != policy.answers {
+                "Mixed"
+            } else {
+                match policy.permissions.as_str() {
+                    "manual" => "Always Ask",
+                    "auto" => "Auto",
+                    _ => "YOLO",
+                }
+            };
+        let goal = policy.goal.as_ref().map_or("Off", |(_, status)| {
+            if status == "active" {
+                "Active"
+            } else {
+                status.as_str()
+            }
+        });
+        (
+            format!("Goal · {goal}"),
+            approval,
+            format!(
+                "Approval: {approval} · Permissions {}, guardrails {}, answers {} · Defer {}",
+                policy.permissions,
+                policy.guardrails,
+                policy.answers,
+                if policy.deferred { "on" } else { "off" }
+            ),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -456,6 +530,26 @@ pub(crate) fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn context_policy_footer_matches_exact_bun_labels() {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-policy-journey.json"
+        ))
+        .unwrap();
+        for fixture in rows {
+            let input = &fixture["input"];
+            let policy = (!input.is_null()).then(|| SessionPolicy::reported(input).unwrap());
+            let (goal, approval, detail) = SessionPolicy::labels(policy.as_ref());
+            assert_eq!(Some(goal.as_str()), fixture["goal"].as_str());
+            assert_eq!(Some(approval), fixture["approval"].as_str());
+            assert_eq!(Some(detail.as_str()), fixture["detail"].as_str());
+        }
+        assert!(
+            SessionPolicy::reported(&serde_json::json!({"effective":{"permissions":"manual"}}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn full_changes_keeps_file_selection_and_applies_selected_only() {

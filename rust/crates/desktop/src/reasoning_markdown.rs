@@ -22,6 +22,19 @@ pub(crate) enum Block {
     },
 }
 
+pub(crate) fn language_label(language: &str) -> &'static str {
+    match language.trim().to_ascii_lowercase().as_str() {
+        "md" | "markdown" => "Markdown",
+        "ts" | "tsx" | "typescript" => "TypeScript",
+        "js" | "jsx" | "javascript" | "mjs" | "cjs" => "JavaScript",
+        "rs" | "rust" => "Rust",
+        "py" | "python" => "Python",
+        "json" | "jsonc" => "JSON",
+        "sh" | "bash" | "shell" | "zsh" => "Bash",
+        _ => "Code",
+    }
+}
+
 #[derive(Default)]
 struct Text {
     value: String,
@@ -150,6 +163,25 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_fence_language_labels_match_bun_aliases() {
+        for (language, label) in [
+            ("TS", "TypeScript"),
+            ("tsx", "TypeScript"),
+            ("mjs", "JavaScript"),
+            ("rs", "Rust"),
+            ("PY", "Python"),
+            ("jsonc", "JSON"),
+            ("zsh", "Bash"),
+            ("md", "Markdown"),
+            ("unknown", "Code"),
+            ("text", "Code"),
+            ("", "Code"),
+        ] {
+            assert_eq!(language_label(language), label);
+        }
+    }
 
     #[test]
     fn reasoning_markdown_keeps_selectable_text_and_exact_fenced_code() {

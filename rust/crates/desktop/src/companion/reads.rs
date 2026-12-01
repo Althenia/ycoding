@@ -250,13 +250,14 @@ async fn context(
         }
         Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }}))
     };
-    let (todos, diagnostics, usage, tasks, compact, guardrails) = tokio::join!(
+    let (todos, diagnostics, usage, tasks, compact, guardrails, policy) = tokio::join!(
         load("session.todo.list"),
         load("session.diagnostics"),
         load("session.usage"),
         costs,
         load("session.compaction.list"),
-        load("session.guardrail.status")
+        load("session.guardrail.status"),
+        load("session.autonomy.get")
     );
     let mut sections = vec![
         section("Session usage", usage),
@@ -268,6 +269,9 @@ async fn context(
     }
     sections.push(section("Compaction history", compact));
     Ok(Context {
+        policy: policy
+            .and_then(|value| SessionPolicy::reported(&value))
+            .map_err(|error| error.to_string()),
         guardrails: guardrails
             .map(|data| GuardrailHistory::reported(&sanitize(&data)))
             .map_err(|error| error.to_string()),

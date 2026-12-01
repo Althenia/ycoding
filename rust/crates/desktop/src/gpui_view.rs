@@ -1047,50 +1047,100 @@ fn reasoning_evidence(id: &str, source: &str) -> Div {
                 markdown: spans,
             }
             .into_any_element(),
-            Block::Code { language, text } => {
-                let copy: SharedString = text.into();
-                let clipboard = copy.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .gap_1()
-                    .child(div().flex().items_center().gap_2().child(language).child(
-                        action_button_with_context(
-                            format!("{id}-copy"),
-                            "Copy code",
-                            "Copy code".into(),
-                            None,
-                            Rc::new(move |cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    clipboard.to_string(),
-                                ));
-                            }),
-                        ),
-                    ))
-                    .child(
-                        div()
-                            .id(format!("{id}-code"))
-                            .flex()
-                            .overflow_x_scroll()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .whitespace_nowrap()
-                                    .font_family("JetBrains Mono")
-                                    .child(TranscriptText {
-                                        id: id.into(),
-                                        text: copy,
-                                        markdown: Vec::new(),
-                                    }),
-                            ),
-                    )
-                    .into_any_element()
+            Block::Code { language, text } => ReasoningCode {
+                id: id.into(),
+                language: crate::reasoning_markdown::language_label(&language),
+                text: text.into(),
             }
+            .into_any_element(),
         });
     }
     body
+}
+
+#[derive(IntoElement)]
+struct ReasoningCode {
+    id: SharedString,
+    language: &'static str,
+    text: SharedString,
+}
+
+#[derive(Default)]
+struct ReasoningCodeState {
+    wrapped: bool,
+    copy_sequence: u64,
+    receipt: Option<(SharedString, bool)>,
+}
+
+impl RenderOnce for ReasoningCode {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(format!("{}-controls", self.id), cx, |_, _| {
+            ReasoningCodeState::default()
+        });
+        let controls = state.read(cx);
+        let wrapped = controls.wrapped;
+        let copy_label = match &controls.receipt {
+            Some((content, true)) if content == &self.text => "Copied",
+            Some((content, false)) if content == &self.text => "Copy failed",
+            _ => "Copy code",
+        };
+        let wrap_state = state.clone();
+        let clipboard = self.text.clone();
+        let code_region = format!("{}-code", self.id);
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div().flex().flex_wrap().items_center().gap_2().child(self.language)
+                    .child(action_button_with_context(
+                        format!("{}-wrap", self.id), "Wrap lines", "Wrap lines".into(), Some(wrapped),
+                        Rc::new(move |cx| wrap_state.update(cx, |state, cx| {
+                            state.wrapped = !state.wrapped;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(action_button_with_context(
+                        format!("{}-copy", self.id), copy_label, copy_label.into(), None,
+                        Rc::new(move |cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(clipboard.to_string()));
+                            let copied = cx.read_from_clipboard().is_some_and(|item| {
+                                matches!(item.entries(), [gpui::ClipboardEntry::String(entry)] if entry.text().as_str() == &*clipboard)
+                            });
+                            let sequence = state.update(cx, |state, cx| {
+                                state.copy_sequence = state.copy_sequence.wrapping_add(1);
+                                state.receipt = Some((clipboard.clone(), copied));
+                                cx.notify();
+                                state.copy_sequence
+                            });
+                            if copied {
+                                let state = state.downgrade();
+                                cx.spawn(async move |cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
+                                    let _ = state.update(cx, |state, cx| {
+                                        if state.copy_sequence == sequence {
+                                            state.receipt = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }).detach();
+                            }
+                        }),
+                    )),
+            )
+            .child(
+                div().debug_selector(|| code_region.clone()).id(code_region)
+                    .w_full().flex().min_w_0()
+                    .when(!wrapped, |body| body.overflow_x_scroll())
+                    .child(
+                        div().font_family("JetBrains Mono")
+                            .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
+                            .when(wrapped, |text| text.flex_1().min_w_0().whitespace_normal())
+                            .child(TranscriptText { id: self.id, text: self.text, markdown: Vec::new() }),
+                    ),
+            )
+    }
 }
 
 #[derive(IntoElement)]
@@ -1292,6 +1342,50 @@ mod conversation_layout_tests {
         );
         cx.simulate_click(summary.center(), Default::default());
         assert!(cx.debug_bounds("reasoning-fixture-evidence").is_none());
+    }
+
+    #[gpui::test]
+    fn reasoning_code_wrap_reflows_one_block_and_copies_the_unchanged_source(
+        cx: &mut TestAppContext,
+    ) {
+        struct Fixture(SharedString);
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .children(["first", "second"].map(|id| ReasoningCode {
+                        id: id.into(),
+                        language: "TypeScript",
+                        text: self.0.clone(),
+                    }))
+            }
+        }
+
+        let text = format!(
+            "const answer: number = 42 // {}\n\nfunction cursor() {{\n  return \"retained\"\n}}",
+            "retained".repeat(18)
+        );
+        let source = text.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(source.into()));
+        cx.simulate_resize(size(px(320.), px(600.)));
+        let first = cx.debug_bounds("first-code").unwrap();
+        let second = cx.debug_bounds("second-code").unwrap();
+        let wrap = cx.debug_bounds("first-wrap").unwrap();
+        cx.simulate_click(wrap.center(), Default::default());
+        assert!(cx.debug_bounds("first-code").unwrap().size.height > first.size.height);
+        assert_eq!(
+            cx.debug_bounds("second-code").unwrap().size.height,
+            second.size.height
+        );
+        let copy = cx.debug_bounds("first-copy").unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text())),
+            Some(text),
+        );
     }
 
     #[gpui::test]

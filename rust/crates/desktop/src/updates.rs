@@ -1,6 +1,8 @@
 //! Read-only discovery of published native Desktop releases.
 
 #[cfg(all(test, unix))]
+mod staging;
+#[cfg(all(test, unix))]
 mod transaction;
 
 use serde::Deserialize;
@@ -85,6 +87,33 @@ fn eligible(release: &Release) -> Option<(&str, bool)> {
     (major != "0" || numeric(minor, "13").is_ge()).then_some((version, combined))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct ReleaseAssets {
+    archive_name: String,
+    archive_url: String,
+    checksums_url: String,
+}
+
+fn release_assets(release: &Release) -> Option<ReleaseAssets> {
+    let (version, combined) = eligible(release)?;
+    let archive_name = format!("YCoding-Desktop-v{version}-darwin-arm64.zip");
+    let prefix = if combined { "" } else { "desktop-" };
+    let checksums_name = format!("ycoding-{prefix}{version}-checksums.txt");
+    let asset_url = |name: &str| {
+        let expected = format!("{DOWNLOAD_BASE}/{}/{name}", release.tag_name);
+        release
+            .assets
+            .iter()
+            .any(|asset| asset.name == name && asset.browser_download_url == expected)
+            .then_some(expected)
+    };
+    Some(ReleaseAssets {
+        archive_url: asset_url(&archive_name)?,
+        checksums_url: asset_url(&checksums_name)?,
+        archive_name,
+    })
+}
+
 fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
     if !crate::resources::valid_version(current) {
         return Err(Error::InvalidCurrentVersion);
@@ -101,7 +130,7 @@ fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
         .into_iter()
         .filter_map(|entry| serde_json::from_value::<Release>(entry).ok())
         .collect::<Vec<_>>();
-    let (release, version, combined) = releases
+    let (release, version, _) = releases
         .iter()
         .filter_map(|entry| eligible(entry).map(|(version, combined)| (entry, version, combined)))
         .max_by(|(_, left, left_combined), (_, right, right_combined)| {
@@ -109,16 +138,6 @@ fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
         })
         .ok_or(Error::NoRelease)?;
 
-    let archive = format!("YCoding-Desktop-v{version}-darwin-arm64.zip");
-    let prefix = if combined { "" } else { "desktop-" };
-    let checksums = format!("ycoding-{prefix}{version}-checksums.txt");
-    let owns_asset = |name: &str| {
-        let expected = format!("{DOWNLOAD_BASE}/{}/{name}", release.tag_name);
-        release
-            .assets
-            .iter()
-            .any(|asset| asset.name == name && asset.browser_download_url == expected)
-    };
     let compare_current = compare_cores(version, current);
     let prerelease_current = current
         .split('+')
@@ -134,7 +153,7 @@ fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
         available: compare_current.is_gt() || compare_current.is_eq() && prerelease_current,
         release_url: format!("{RELEASE_PAGE}/{}", release.tag_name),
         notes: preview,
-        desktop_artifacts_listed: owns_asset(&archive) && owns_asset(&checksums),
+        desktop_artifacts_listed: release_assets(release).is_some(),
     })
 }
 

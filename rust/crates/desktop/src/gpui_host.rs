@@ -1677,6 +1677,13 @@ impl Desktop {
                 }
             }
             Action::Presentation(change) => {
+                if self
+                    .appearance_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.closing)
+                {
+                    return;
+                }
                 let (next, notice) = settings::save_presentation(
                     &self.layout_path.with_file_name("settings.json"),
                     self.appearance,

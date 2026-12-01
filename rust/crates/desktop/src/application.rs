@@ -1447,6 +1447,15 @@ async fn run(
                                 state.session_action.note = Some(outcome.err().map_or_else(|| SESSION_ACTION_UNCONFIRMED.to_owned(), |error| error.to_string()));
                             }
                         });
+                        if confirmed && change == ui::SessionManage::Defer {
+                            let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
+                                matches!(&data.context, ui::Read::Ready(_)).then(|| data.owner.clone())
+                            });
+                            if let Some(owner) = owner {
+                                start_companion(&workspace, &snapshot, &mut view, &mut jobs,
+                                    companion::Request { owner, query: companion::Query::Context });
+                            }
+                        }
                         if confirmed && change == ui::SessionManage::Delete {
                             view.cancel_refresh(&mut pending_reads);
                             view.selected = None;
@@ -6149,6 +6158,66 @@ mod workspace_page_tests {
         assert!(matches!(&lock(&snapshot).usage, ui::Read::Ready(report)
             if report.value.guidance_clear.is_none()
             && report.value.incident_details[1].lines.starts_with(&["No guidance for this model".into()])));
+    }
+
+    #[tokio::test]
+    async fn context_review_deferral_uses_current_session_without_changing_approval_categories() {
+        use workspace_support::{json_domain, operation, success};
+
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let op = operation(&request);
+                let (deferred, input) = match op.diagnostic_name.as_str() {
+                    "session.autonomy.get" => (false, json!({"params":{"sessionID":"ses_policy"}})),
+                    "session.autonomy.set" => (
+                        true,
+                        json!({"params":{"sessionID":"ses_policy"},"payload":{"defer":true}}),
+                    ),
+                    other => panic!("unexpected operation {other}"),
+                };
+                assert_eq!(
+                    request.payload,
+                    ycoding_protocol::domain_json::encode(
+                        &op.request_type,
+                        &json_domain(input),
+                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                    )
+                    .unwrap()
+                );
+                if let Some(ycoding_protocol::v5::scope::Target::Session(session)) =
+                    request.scope.target.as_ref()
+                {
+                    assert_eq!(session, "ses_policy");
+                } else {
+                    panic!("lost Session scope");
+                }
+                Ok(success(
+                    request,
+                    json!({"data":{
+                        "mode":"normal","permissions":"manual","guardrails":"auto","answers":"manual",
+                        "effective":{"permissions":"manual","guardrails":"auto","answers":"manual",
+                            "inherited":{},"deferred":deferred,"guardrailsEnabled":true}
+                    }}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        assert!(
+            workspace
+                .manage_session(1, "ses_policy", SessionChange::Defer)
+                .await
+                .is_err()
+        );
+        assert!(client.calls().is_empty());
+        workspace
+            .manage_session(2, "ses_policy", SessionChange::Defer)
+            .await
+            .unwrap();
+        let calls = client.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(operation(&calls[0]).diagnostic_name, "session.autonomy.get");
+        assert_eq!(operation(&calls[1]).diagnostic_name, "session.autonomy.set");
     }
 
     #[tokio::test]

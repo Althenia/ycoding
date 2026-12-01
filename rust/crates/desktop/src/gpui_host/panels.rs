@@ -1398,7 +1398,10 @@ pub(super) struct AppearanceDialog {
     close: FocusHandle,
     motion: FocusHandle,
     animate_open: bool,
+    pub(super) closing: bool,
 }
+
+const APPEARANCE_EXIT: Duration = Duration::from_millis(140);
 
 impl AppearanceDialog {
     fn open(
@@ -1413,6 +1416,7 @@ impl AppearanceDialog {
             close: cx.focus_handle().tab_stop(true),
             motion: cx.focus_handle().tab_stop(true),
             animate_open: appearance.animations && !cx.reduce_motion(),
+            closing: false,
         };
         let selected = palette::THEMES
             .iter()
@@ -1437,7 +1441,32 @@ impl Desktop {
         self.appearance_dialog = Some(AppearanceDialog::open(opener, self.appearance, window, cx));
     }
 
-    pub(super) fn close_appearance(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn close_appearance(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        let Some(dialog) = &mut self.appearance_dialog else {
+            return;
+        };
+        if dialog.closing {
+            return;
+        }
+        if !self.appearance.animations || cx.reduce_motion() {
+            self.finish_appearance_close(window, cx);
+            return;
+        }
+        dialog.closing = true;
+        cx.spawn_in(window, async move |root, cx| {
+            cx.background_executor().timer(APPEARANCE_EXIT).await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if let Some(desktop) = &mut root.0 {
+                    desktop.finish_appearance_close(window, cx);
+                    desktop.update_inputs();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_appearance_close(&mut self, window: &mut Window, cx: &mut App) {
         if let Some(dialog) = self.appearance_dialog.take() {
             dialog.restore_focus(&self.focus, window, cx);
         }
@@ -1557,7 +1586,15 @@ pub(super) fn appearance_panel(
             )
         })
         .child(div().flex_none().child(selected));
-    let modal = if dialog.animate_open && appearance.animations {
+    let modal = if dialog.closing {
+        modal
+            .with_animation(
+                "appearance-exit",
+                gpui::Animation::new(APPEARANCE_EXIT),
+                |modal, progress| modal.top(px(8. * progress)).opacity(1. - progress),
+            )
+            .into_any_element()
+    } else if dialog.animate_open && appearance.animations {
         modal
             .with_animation(
                 "appearance-enter",
@@ -1569,6 +1606,27 @@ pub(super) fn appearance_panel(
     } else {
         modal.into_any_element()
     };
+    let backdrop = div()
+        .id("appearance-backdrop")
+        .debug_selector(|| "appearance-backdrop".into())
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui::rgba((colors.terminal << 8) | 140))
+        .on_click(move |_, _, _| {
+            let _ = backdrop.send(Action::CloseAppearance);
+        });
+    let backdrop = if dialog.closing {
+        backdrop
+            .with_animation(
+                "appearance-backdrop-exit",
+                gpui::Animation::new(APPEARANCE_EXIT),
+                |backdrop, progress| backdrop.opacity(1. - progress),
+            )
+            .into_any_element()
+    } else {
+        backdrop.into_any_element()
+    };
     div()
         .relative()
         .size_full()
@@ -1577,18 +1635,7 @@ pub(super) fn appearance_panel(
         .justify_center()
         .p_6()
         .text_color(rgb(colors.ink))
-        .child(
-            div()
-                .id("appearance-backdrop")
-                .debug_selector(|| "appearance-backdrop".into())
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(gpui::rgba((colors.terminal << 8) | 140))
-                .on_click(move |_, _, _| {
-                    let _ = backdrop.send(Action::CloseAppearance);
-                }),
-        )
+        .child(backdrop)
         .child(modal)
 }
 
@@ -2015,6 +2062,7 @@ mod appearance_tests {
                 close: cx.focus_handle().tab_stop(true),
                 motion: cx.focus_handle().tab_stop(true),
                 animate_open: false,
+                closing: false,
             },
             appearance: presentation::Presentation {
                 theme: "light",

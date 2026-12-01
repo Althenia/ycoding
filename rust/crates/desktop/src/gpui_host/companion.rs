@@ -1,7 +1,9 @@
 use super::*;
 use crate::companion::patch::{self, Cell, Kind, Row};
 use crate::{
-    companion::{Companion, ContextLevel, Owner, Query, Request, Section, Snapshot, Tab},
+    companion::{
+        Companion, ContextLevel, Owner, Query, Request, Section, SessionPolicy, Snapshot, Tab,
+    },
     ui::DisplayValue,
 };
 
@@ -29,6 +31,7 @@ pub(super) enum Action {
     FullChanges,
     Disclosure(&'static str),
     GuardrailDetails(usize),
+    ToggleReviewDeferral(Owner),
 }
 
 pub(super) struct Panel {
@@ -364,6 +367,16 @@ impl Desktop {
                     self.companion.expanded.retain(|item| *item != label);
                 } else {
                     self.companion.expanded.push(label);
+                }
+                None
+            }
+            Action::ToggleReviewDeferral(owner) => {
+                if was_open
+                    && previous == Tab::Context
+                    && Owner::current(&self.state).as_ref() == Some(&owner)
+                    && self.current_companion_policy().is_some()
+                {
+                    self.manage_session(ui::SessionManage::Defer, false, window, cx);
                 }
                 None
             }
@@ -1184,6 +1197,7 @@ impl Desktop {
             None,
             super::Action::Intent(Intent::Show(Page::Usage)),
         ));
+        body = self.companion_policy_footer(body);
         if let Some(rows) = transcript.map(|data| &data.retained) {
             const LABEL: &str = "Retained transcript messages";
             let open = self.companion.expanded.contains(&LABEL);
@@ -1212,6 +1226,75 @@ impl Desktop {
                 }
                 body = body.child(retained);
             }
+        }
+        body
+    }
+
+    fn current_companion_policy(&self) -> Option<&SessionPolicy> {
+        let Read::Ready(context) = &self.companion_data()?.context else {
+            return None;
+        };
+        context.policy.as_ref().ok()
+    }
+
+    fn companion_policy_footer(&self, body: Div) -> Div {
+        const TITLE: &str = "Session policy";
+        let open = self.companion.expanded.contains(&TITLE);
+        let policy = self.current_companion_policy();
+        let (goal, approval, detail) = SessionPolicy::labels(policy);
+        let sender = self.sender.clone();
+        let footer = div()
+            .id("companion-policy-footer")
+            .role(Role::Group)
+            .aria_label(TITLE)
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(self.companion_button(
+                "companion-policy-goal",
+                goal,
+                Some(open),
+                Action::Disclosure(TITLE),
+            ))
+            .child(gpui_view::action_button(
+                "companion-policy-approval".into(),
+                approval.into(),
+                detail.clone(),
+                Some(open),
+                Rc::new(move || {
+                    let _ = sender.send(super::Action::Companion(Action::Disclosure(TITLE)));
+                }),
+            ));
+        let mut body = body.child(footer);
+        if open {
+            let mut panel = column().gap_1().child(title(TITLE));
+            if let Some(policy) = policy {
+                panel = panel.child(detail);
+                if let Some((goal, _)) = &policy.goal {
+                    panel = panel.child(view::safe_text(goal));
+                }
+                if let Some(owner) = &self.companion.owner
+                    && view::manage_session(&self.state, ui::SessionManage::Defer).is_ok()
+                {
+                    panel = panel.child(self.companion_button(
+                        "companion-policy-defer",
+                        "Toggle review deferral",
+                        Some(policy.deferred),
+                        Action::ToggleReviewDeferral(owner.clone()),
+                    ));
+                }
+            } else {
+                let label = self
+                    .companion_data()
+                    .and_then(|data| match &data.context {
+                        Read::Ready(context) => context.policy.as_ref().err().map(String::as_str),
+                        Read::Failed(error) => Some(error.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("Reading Session policy…");
+                panel = panel.child(view::safe_text(label));
+            }
+            body = body.child(panel);
         }
         body
     }
