@@ -390,6 +390,115 @@ fn frame(
     }
 }
 
+fn metadata_footer(loading: bool) -> &'static str {
+    if loading {
+        "Esc Close view"
+    } else {
+        "r Retry · Esc Close view"
+    }
+}
+
+fn metadata_key(key: Key, (width, height): (usize, usize), loading: bool) -> Key {
+    let Key::Click { row, col } = key else {
+        return key;
+    };
+    let footer = metadata_footer(loading);
+    let left = width.saturating_sub(crate::terminal::cell_width(footer)) / 2;
+    if row == height.saturating_sub(3) / 2 + 2 {
+        let close = left
+            + if loading {
+                0
+            } else {
+                crate::terminal::cell_width("r Retry · ")
+            };
+        if (close..left + crate::terminal::cell_width(footer)).contains(&col) {
+            return Key::Escape;
+        }
+        if !loading && (left..left + crate::terminal::cell_width("r Retry")).contains(&col) {
+            return Key::Char('r');
+        }
+    }
+    key
+}
+
+fn metadata_frame((width, height): (usize, usize), loading: bool) -> Frame {
+    let mut lines = (0..height)
+        .map(|_| Line::new("", Ink::Normal))
+        .collect::<Vec<_>>();
+    let top = height.saturating_sub(3) / 2;
+    for (offset, text) in [
+        if loading {
+            "Loading Session terminal…"
+        } else {
+            "Unable to load Session terminal"
+        },
+        "",
+        metadata_footer(loading),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(line) = lines.get_mut(top + offset) {
+            let left = width.saturating_sub(crate::terminal::cell_width(text)) / 2;
+            *line = Line::new(format!("{}{text}", " ".repeat(left)), Ink::Subdued);
+        }
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+async fn load_metadata(
+    term: &mut Terminal,
+    ticks: &mut Interval,
+    attach: &Attachment<'_>,
+) -> io::Result<Option<(Value, Binding)>> {
+    let read = || Box::pin(attach.info("pty.get", attach.target.info_request()));
+    let mut pending = Some(read());
+    let mut painted = None;
+    loop {
+        if term.paint_due() {
+            let size = term.size()?;
+            let loading = pending.is_some();
+            term.draw(metadata_frame(size, loading))?;
+            painted = Some((size, loading));
+        }
+        tokio::select! {
+            result = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+                pending = None;
+                if let Ok((info, binding)) = result
+                    && dimensions(&info).is_ok()
+                {
+                    return Ok(Some((info, binding)));
+                }
+            }
+            event = term.event(ticks) => {
+                let size = term.size()?;
+                for key in event?.keys {
+                    let loading = pending.is_some();
+                    if matches!(key, Key::Click { .. }) && painted != Some((size, loading)) {
+                        continue;
+                    }
+                    match metadata_key(key, size, loading) {
+                        Key::Escape => return Ok(None),
+                        Key::Char('r') if pending.is_none() => pending = Some(read()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn connection_result<T>(result: io::Result<T>) -> (Option<T>, &'static str) {
+    match result {
+        Ok(socket) => (Some(socket), "Connecting"),
+        Err(_) => (None, "Unable to connect to terminal"),
+    }
+}
+
 pub(crate) async fn run(
     term: &mut Terminal,
     ticks: &mut Interval,
@@ -407,11 +516,14 @@ pub(crate) async fn run(
         },
     };
     let mut events = crate::projects::subscribe(client).await;
-    let (mut info, mut binding) = attach.info("pty.get", attach.target.info_request()).await?;
+    let Some((mut info, mut binding)) = load_metadata(term, ticks, &attach).await? else {
+        return Ok(());
+    };
     let (rows, cols) = dimensions(&info)?;
     let mut emulator = vt100::Parser::new(rows, cols, 2000);
     let mut replay = Replay::new(binding.generation);
-    let mut socket = Some(attach.connect(binding, 0).await?);
+    let mut socket: Option<Socket> = None;
+    let mut connecting = Some(Box::pin(attach.connect(binding, 0)));
     let mut status = "Connecting".to_owned();
     let mut reconnect_at = None;
     let mut exited = field(&info, "status") == Some("exited");
@@ -465,6 +577,7 @@ pub(crate) async fn run(
                         }
                         if binding != next_binding {
                             socket = None;
+                            connecting = None;
                             reconnect_at = Some(tokio::time::Instant::now());
                             status = "Terminal control changed · reconnecting".into();
                         }
@@ -480,6 +593,7 @@ pub(crate) async fn run(
                     PtyLifecycle::Deleted if !unavailable => {
                         unavailable = true;
                         socket = None;
+                        connecting = None;
                         exit_read = None;
                         reconnect_at = None;
                         info = Value::Null;
@@ -501,6 +615,15 @@ pub(crate) async fn run(
                     info = next;
                 }
             }
+            opened = async { connecting.as_mut().unwrap().await }, if connecting.is_some() => {
+                connecting = None;
+                let (next, label) = connection_result(opened);
+                socket = next;
+                status = label.into();
+                if socket.is_none() && !exited && !unavailable {
+                    reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                }
+            }
             event=async {socket.as_mut().unwrap().next().await}, if socket.is_some()=>{
                 let result=match event {
                     Ok(bytes)=>replay.frame(&bytes).map(|data| { if let Some(data) = data {
@@ -508,7 +631,7 @@ pub(crate) async fn run(
                         selection = OutputSelection::default();
                         painted_output = None;
                     } }),
-                    Err(error)=>{reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));Err(error)},
+                    Err(_)=>{reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));Err(io::Error::other("Unable to connect to terminal"))},
                 };
                 if let Err(error)=result {status=error.to_string();socket=None;}
                 else if replay.ended() {status="Terminal ended".into();socket=None;}
@@ -524,7 +647,7 @@ pub(crate) async fn run(
                 let mut keys=event.keys;
                 if event.tick && reconnect_at.is_some_and(|at|tokio::time::Instant::now()>=at) {
                     reconnect_at=None;
-                    if socket.is_none() && !replay.ended() && !exited && !unavailable {keys.push(Key::Char('r'));}
+                    if socket.is_none() && connecting.is_none() && !replay.ended() && !exited && !unavailable {keys.push(Key::Char('r'));}
                 }
                 for key in keys {
                     let ready = socket.is_some() && replay.synchronized() && !exited && !unavailable;
@@ -591,7 +714,7 @@ pub(crate) async fn run(
                             Key::Char('t') if ready=>Some(Control::Take),
                             Key::Char('a') if binding.owner == Owner::Paused && ready=>Some(Control::Agent),
                             Key::Ctrl(']') if control=>Some(Control::Pause),
-                            Key::Char('r') if !replay.ended() && !exited && !unavailable=>None,
+                            Key::Char('r') if connecting.is_none() && !replay.ended() && !exited && !unavailable=>None,
                             _=>continue,
                         };
                         socket=None;
@@ -601,13 +724,14 @@ pub(crate) async fn run(
                                 let (rows,cols)=dimensions(&next)?;
                                 emulator.screen_mut().set_size(rows,cols);
                                 info=next; binding=next_binding; replay.reconnect();
-                                match attach.connect(binding,replay.offset()).await {
-                                    Ok(next)=>{socket=Some(next);status="Connecting".into();}
-                                    Err(error)=>{status=error.to_string();reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));},
-                                }
+                                status = "Connecting".into();
+                                connecting = Some(Box::pin(attach.connect(binding,replay.offset())));
                             }
                             Ok(_)=>{status="Terminal generation changed · close and reopen".into();}
-                            Err(error)=>{status=error.to_string();reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));}
+                            Err(_)=>{
+                                status = if action.is_some() { "Unable to change terminal control" } else { "Unable to connect to terminal" }.into();
+                                reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));
+                            }
                         }
                     } else if let Key::Wheel{up,..}=key {
                         selection = OutputSelection::default();
@@ -667,6 +791,98 @@ mod tests {
                 ),)
                 .is_err()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn inspector_safe_retry_surfaces_render_through_a_real_pty() {
+        use std::{fs::File, io::Read, os::fd::FromRawFd};
+        let size = (80, 12);
+        let render = |screen: Frame| {
+            let (mut master, mut slave) = (-1, -1);
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let (mut master, slave) =
+                unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+            let reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Err(error) = master.read_to_end(&mut bytes) {
+                    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+                }
+                bytes
+            });
+            let backend = ratatui_crossterm::CrosstermBackend::new(slave);
+            let mut writer = ratatui::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 12)),
+                },
+            )
+            .unwrap();
+            writer
+                .draw(|frame| crate::terminal::render_screen(frame, &screen, false))
+                .unwrap();
+            drop(writer);
+            let mut emulator = vt100::Parser::new(12, 80, 0);
+            emulator.process(&reader.join().unwrap());
+            emulator.screen().contents()
+        };
+        let metadata = render(metadata_frame(size, false));
+        assert!(metadata.contains("Unable to load Session terminal"));
+        assert!(metadata.contains("r Retry · Esc Close view"));
+        let footer_row = (size.1 - 3) / 2 + 2;
+        let left = (size.0 - crate::terminal::cell_width(metadata_footer(false))) / 2;
+        assert_eq!(
+            metadata_key(
+                Key::Click {
+                    row: footer_row,
+                    col: left
+                },
+                size,
+                false
+            ),
+            Key::Char('r')
+        );
+        assert_eq!(
+            metadata_key(
+                Key::Click {
+                    row: footer_row,
+                    col: left + 11
+                },
+                size,
+                false
+            ),
+            Key::Escape
+        );
+
+        let (socket, label) =
+            connection_result::<()>(Err(io::Error::other("private path and ticket=hidden")));
+        assert!(socket.is_none());
+        let emulator = vt100::Parser::new(3, 20, 0);
+        let connection = render(super::frame(
+            size,
+            emulator.screen(),
+            &json!({"title":"Retained terminal"}),
+            label,
+            Owner::User,
+            false,
+            false,
+        ));
+        assert!(connection.contains("Retained terminal"));
+        assert!(connection.contains("Unable to connect to terminal"));
+        assert!(connection.contains("r reconnect"));
+        assert!(!connection.contains("ticket=hidden"));
+        assert!(!connection.contains("Fit terminal to pane"));
     }
 
     #[test]
