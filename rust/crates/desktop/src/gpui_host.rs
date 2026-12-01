@@ -3111,7 +3111,9 @@ impl Desktop {
         let mut composer = column()
             .scene_probe("composer-dock")
             .flex_none()
-            .bg(rgb(palette.raised))
+            .when(state.chat.session.is_some(), |dock| {
+                dock.bg(rgb(palette.raised))
+            })
             .border_t_1()
             .border_color(rgb(palette.divider))
             .pt_2();
