@@ -227,6 +227,7 @@ struct Desktop {
     requested_backend_settings: Option<(u64, ui::ModelSource)>,
     system: Option<management::Tab>,
     revealed_pairing: Option<(u64, ui::ModelSource, ui::Pairing)>,
+    pairing_copy: Option<((u64, ui::ModelSource, ui::Pairing), management::PairingCopy)>,
     services: services::Editor,
     system_opener: Option<FocusHandle>,
     system_close_focus: FocusHandle,
@@ -420,14 +421,10 @@ impl Desktop {
                             }
                             root.poll_remote();
                             root.service_tick();
-                            if root
-                                .revealed_pairing
-                                .as_ref()
-                                .is_some_and(|(_, _, pairing)| {
-                                    !pairing.active_at(management::now_ms())
-                                })
-                            {
-                                root.revealed_pairing = None;
+                            if root.pairing_identity().is_some_and(|(_, _, pairing)| {
+                                !pairing.active_at(management::now_ms())
+                            }) {
+                                root.clear_pairing_disclosure();
                                 cx.notify();
                             }
                         }
@@ -497,6 +494,7 @@ impl Desktop {
             requested_backend_settings: None,
             system: None,
             revealed_pairing: None,
+            pairing_copy: None,
             services: Default::default(),
             system_opener: None,
             system_close_focus: cx.focus_handle(),
@@ -577,7 +575,7 @@ impl Desktop {
                 self.reset_service_form();
             }
             self.system = None;
-            self.revealed_pairing = None;
+            self.clear_pairing_disclosure();
             self.system_opener = None;
         }
         if matches!(
@@ -691,15 +689,14 @@ impl Desktop {
             .flatten();
         self.state = snapshot;
         if self
-            .revealed_pairing
-            .as_ref()
+            .pairing_identity()
             .is_some_and(|(revision, source, pairing)| {
                 &self.system_source() != source
                     || view::pairing(&self.state, *revision, source) != Some(pairing)
                     || !pairing.active_at(management::now_ms())
             })
         {
-            self.revealed_pairing = None;
+            self.clear_pairing_disclosure();
         }
         if let Some(result) = child_result {
             self.settle_child_answer(result, window, cx);
@@ -1753,7 +1750,7 @@ impl Desktop {
             }
             Action::CloseSystem => {
                 self.system = None;
-                self.revealed_pairing = None;
+                self.clear_pairing_disclosure();
                 self.inputs.remove("browser-url");
                 self.reset_service_form();
                 let focus = self
@@ -1783,8 +1780,11 @@ impl Desktop {
                     return;
                 };
                 if copy {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(pairing.secret.clone()));
-                    self.notice = Some("Pairing secret copied.".into());
+                    let outcome = management::PairingCopy::write(
+                        &pairing.secret,
+                        appkit::copy_pairing_secret,
+                    );
+                    self.pairing_copy = Some(((revision, source, pairing.clone()), outcome));
                 } else {
                     let reveal = !self.pairing_revealed(revision, &source, pairing);
                     self.revealed_pairing = reveal.then(|| (revision, source, pairing.clone()));
@@ -2394,7 +2394,7 @@ impl Desktop {
         if let Some(revision) = self.state.connection.revision() {
             if self.system != Some(tab) {
                 self.reset_service_form();
-                self.revealed_pairing = None;
+                self.clear_pairing_disclosure();
             }
             self.system = Some(tab);
             self.remote_poll = std::time::Instant::now() + Duration::from_secs(2);
@@ -2402,6 +2402,28 @@ impl Desktop {
         } else {
             self.notice = Some("Connect to a backend first.".into());
         }
+    }
+
+    fn clear_pairing_disclosure(&mut self) {
+        self.revealed_pairing = None;
+        self.pairing_copy = None;
+    }
+
+    fn pairing_identity(&self) -> Option<&(u64, ui::ModelSource, ui::Pairing)> {
+        self.revealed_pairing
+            .as_ref()
+            .or_else(|| self.pairing_copy.as_ref().map(|(owner, _)| owner))
+    }
+
+    fn pairing_copy_feedback(
+        &self,
+        revision: u64,
+        source: &ui::ModelSource,
+        pairing: &ui::Pairing,
+    ) -> Option<management::PairingCopy> {
+        let ((held_revision, held_source, held_pairing), outcome) = self.pairing_copy.as_ref()?;
+        (*held_revision == revision && held_source == source && held_pairing == pairing)
+            .then_some(*outcome)
     }
 
     fn pairing_revealed(
@@ -2483,7 +2505,7 @@ impl Desktop {
                 };
                 if root.system_current(revision, &source) && exact {
                     if change == ui::SystemChange::BrowserStart {
-                        root.revealed_pairing = None;
+                        root.clear_pairing_disclosure();
                     }
                     root.write(Intent::ManageSystem {
                         revision,

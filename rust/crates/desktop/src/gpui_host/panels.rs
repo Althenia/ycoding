@@ -1096,6 +1096,19 @@ impl Desktop {
                     None,
                     Action::Pairing(revision, system.source.clone(), pairing.clone(), true),
                 ));
+            if let Some(feedback) = self.pairing_copy_feedback(revision, &system.source, pairing) {
+                let role = if feedback == management::PairingCopy::Copied {
+                    Role::Status
+                } else {
+                    Role::Alert
+                };
+                panel = panel.child(
+                    div()
+                        .id("pairing-copy-feedback")
+                        .role(role)
+                        .child(feedback.label()),
+                );
+            }
         }
         panel
     }

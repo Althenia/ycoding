@@ -82,6 +82,38 @@ fn rust_string(string: Id) -> String {
     String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(bytes, len) }).into_owned()
 }
 
+pub(crate) fn copy_pairing_secret(text: &str) -> bool {
+    let board = msg!(class(c"NSPasteboard"), c"generalPasteboard"; Id);
+    write_pairing_secret(board, text)
+}
+
+fn write_pairing_secret(board: Id, text: &str) -> bool {
+    if board.is_null() {
+        return false;
+    }
+    let content = ns(text);
+    let kind = ns("public.utf8-plain-text");
+    if content.is_null() || kind.is_null() {
+        return false;
+    }
+    let _ = msg!(board, c"clearContents"; isize);
+    msg!(board, c"setString:forType:", content => Id, kind => Id; Bool) != (false as Bool)
+}
+
+#[cfg(all(test, feature = "visual-fixture"))]
+#[test]
+fn pairing_copy_round_trips_exact_text_on_a_private_appkit_pasteboard() {
+    let board = msg!(class(c"NSPasteboard"), c"pasteboardWithUniqueName"; Id);
+    assert!(!board.is_null());
+    let sample = "fixture-only pairing value ✓";
+    let copied = write_pairing_secret(board, sample);
+    let observed =
+        rust_string(msg!(board, c"stringForType:", ns("public.utf8-plain-text") => Id; Id));
+    msg!(board, c"releaseGlobally");
+    assert!(copied && observed == sample);
+    assert!(!write_pairing_secret(NIL, sample));
+}
+
 pub(crate) fn uuid(prefix: &str) -> String {
     let mut bytes = [0u8; 16];
     unsafe {

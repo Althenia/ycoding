@@ -324,6 +324,29 @@ pub fn remote_action(view: &SystemView, pending: Option<bool>) -> Option<SystemC
         .or_else(|| remote_change(view))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairingCopy {
+    Copied,
+    Failed,
+}
+
+impl PairingCopy {
+    pub fn write(secret: &str, write: impl FnOnce(&str) -> bool) -> Self {
+        if write(secret) {
+            Self::Copied
+        } else {
+            Self::Failed
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copied => "Pairing secret copied",
+            Self::Failed => "The pairing secret could not be copied.",
+        }
+    }
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -884,6 +907,23 @@ mod tests {
         assert!(!body(&snapshot, Tab::Dots, None, true).controls[0].enabled);
         snapshot.sections.remove("Dots");
         assert_eq!(dots_change(&snapshot), None);
+    }
+
+    #[test]
+    fn pairing_copy_reports_each_write_without_retaining_a_previous_success() {
+        let sample = "synthetic pairing";
+        for (write_succeeds, expected) in [
+            (false, PairingCopy::Failed),
+            (true, PairingCopy::Copied),
+            (false, PairingCopy::Failed),
+        ] {
+            let observed = PairingCopy::write(sample, |text| {
+                assert_eq!(text, sample);
+                write_succeeds
+            });
+            assert_eq!(observed, expected);
+            assert!(!observed.label().contains(sample));
+        }
     }
 
     #[test]
