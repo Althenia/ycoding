@@ -456,6 +456,35 @@ jobs:
         run: |
           cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
 
+      - name: Verify AppKit Editor keyboard and focus
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" --editor-focus 1000x600
+
+      - name: Verify AppKit Plugins failure and recovery
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" --plugins-recovery 1000x600
+
+      - name: Verify AppKit Incident guidance
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" --usage-journey 1000x600
+
+      - name: Capture the matched AppKit Companion dock
+        id: desktop-companion-capture
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" 1181x645
+
       - name: Capture synthetic AppKit Desktop scenes
         id: desktop-visual
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
@@ -476,26 +505,16 @@ jobs:
           for scene in streaming settings new-chat; do
             "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" 1440x645 || outcome=1
           done
-          for viewport in 1180x645 1181x645; do
-            "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
-          done
+          "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" 1180x645 || outcome=1
           for viewport in 1000x600 1440x645; do
             for scene in context-meter context-breakdown; do
               "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
             done
           done
-          for journey in editor-focus plugins-recovery usage-journey; do
-            if "$fixture" "--$journey" 1000x600; then
-              echo "AppKit journey passed: $journey"
-            else
-              echo "::error::AppKit journey failed: $journey"
-              outcome=1
-            fi
-          done
           exit "$outcome"
 
       - name: Upload synthetic Desktop scene captures
-        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual.outcome != 'skipped' }}
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && (steps.desktop-visual.outcome != 'skipped' || steps.desktop-companion-capture.outcome != 'skipped') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gpui-desktop-scenes
