@@ -35,7 +35,7 @@ impl Render for Shell {
             gpui_view::session_rail(&self.state, false, RailFilter::All, submit, Rc::new(|_| {}))
                 .into_any_element(),
             content,
-            ycoding_desktop::presentation::shell_palette("dark", true).chrome,
+            ycoding_desktop::presentation::shell_palette("dark", true),
         )
     }
 }

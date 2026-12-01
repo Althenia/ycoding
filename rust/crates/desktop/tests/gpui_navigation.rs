@@ -1,5 +1,5 @@
 #![cfg(target_os = "macos")]
-use gpui::{Context, TestAppContext, Window, prelude::*};
+use gpui::{Context, TestAppContext, Window, prelude::*, px};
 use std::{cell::RefCell, rc::Rc};
 use ycoding_desktop::{
     gpui_view,
@@ -61,4 +61,18 @@ fn activity_bar_tabs_visit_the_six_destinations_in_order(cx: &mut TestAppContext
             Intent::Show(ui::Page::Settings)
         ]
     ));
+}
+
+#[gpui::test]
+fn activity_destinations_keep_the_reference_hit_area(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let (_, cx) = cx.add_window_view(move |_, _| Navigation {
+        state: ui::State::default(),
+        actions,
+    });
+    for selector in ["activity-destination-Chat", "activity-destination-Settings"] {
+        let bounds = cx.debug_bounds(selector).expect("visible destination");
+        assert_eq!(bounds.size.width, px(72.));
+        assert!(bounds.size.height >= px(56.));
+    }
 }

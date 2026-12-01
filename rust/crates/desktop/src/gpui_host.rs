@@ -23,6 +23,8 @@ use crate::{
     },
 };
 
+use crate::gpui_view::SceneProbe as _;
+
 mod companion;
 mod interaction;
 mod panels;
@@ -87,6 +89,8 @@ struct Root(Option<Desktop>);
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "visual-fixture")]
+        visual_fixture::start_frame();
         self.0.as_mut().map_or_else(
             || div().into_any_element(),
             |root| root.render(window, cx).into_any_element(),
@@ -158,6 +162,8 @@ enum Action {
     ApplyModel,
     DefaultModel,
     ServiceForm(services::Form),
+    BackendSettingsRefresh,
+    BackendSettingsChange(ui::BackendSettingsChange),
     System(management::Tab),
     CloseSystem,
     SystemChange(u64, ui::ModelSource, ui::SystemChange),
@@ -213,6 +219,7 @@ struct Desktop {
     model_return_focus: Option<FocusHandle>,
     profile: Option<String>,
     variant: Option<String>,
+    requested_backend_settings: Option<(u64, ui::ModelSource)>,
     system: Option<management::Tab>,
     services: services::Editor,
     system_opener: Option<FocusHandle>,
@@ -462,6 +469,7 @@ impl Desktop {
             model_return_focus: None,
             profile: None,
             variant: None,
+            requested_backend_settings: None,
             system: None,
             services: Default::default(),
             system_opener: None,
@@ -714,9 +722,124 @@ impl Desktop {
                 window.focus(&self.focus, cx);
             }
         }
+        self.sync_backend_settings(false);
         self.focus_worker_answer(window, cx);
         self.refresh_tools(window, cx);
         true
+    }
+
+    fn sync_backend_settings(&mut self, force: bool) {
+        let Some(revision) = self
+            .state
+            .connection
+            .revision()
+            .filter(|_| self.state.page == Page::Settings)
+        else {
+            self.requested_backend_settings = None;
+            return;
+        };
+        if self.state.backend_settings_busy {
+            return;
+        }
+        let source = self.system_source();
+        if !force
+            && self
+                .requested_backend_settings
+                .as_ref()
+                .is_some_and(|(current, owner)| *current == revision && owner == &source)
+        {
+            return;
+        }
+        if self.write(Intent::ReadBackendSettings {
+            revision,
+            source: source.clone(),
+        }) {
+            self.requested_backend_settings = Some((revision, source));
+        }
+    }
+
+    fn backend_settings_current(
+        &self,
+        revision: u64,
+        source: &ui::ModelSource,
+        change: &ui::BackendSettingsChange,
+    ) -> bool {
+        self.state.page == Page::Settings
+            && self.system.is_none()
+            && self.state.connection.revision() == Some(revision)
+            && self.system_source() == *source
+            && !self.state.backend_settings_busy
+            && !self.state.backend_settings_review
+            && view::visible(&self.state.backend_settings, Some(revision)).is_some_and(|current| {
+                &current.source == source && settings::allows_backend_change(current, change)
+            })
+    }
+
+    fn confirm_backend_settings(
+        &mut self,
+        change: ui::BackendSettingsChange,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        use ui::BackendSettingsChange;
+        let Some(revision) = self.state.connection.revision() else {
+            return;
+        };
+        let source = self.system_source();
+        if !self.backend_settings_current(revision, &source, &change) {
+            self.notice =
+                Some("Refresh the current backend settings before making a change.".into());
+            return;
+        }
+        let message = match &change {
+            BackendSettingsChange::KeepAwake(true) => {
+                "Enable manual keep awake on this backend?".to_owned()
+            }
+            BackendSettingsChange::KeepAwake(false) => {
+                "Disable manual keep awake on this backend?".to_owned()
+            }
+            BackendSettingsChange::Telemetry(true) => {
+                "Allow the backend to retain latency diagnostics?".to_owned()
+            }
+            BackendSettingsChange::Telemetry(false) => {
+                "Stop retaining latency diagnostics on this backend?".to_owned()
+            }
+            BackendSettingsChange::RemovePermission(id) => {
+                let item = view::visible(&self.state.backend_settings, Some(revision)).and_then(
+                    |current| {
+                        if let Read::Ready(items) = &current.saved_permissions {
+                            items.iter().find(|item| &item.id == id)
+                        } else {
+                            None
+                        }
+                    },
+                );
+                let Some(item) = item else {
+                    return;
+                };
+                format!(
+                    "Remove the saved permission for {} on {}?",
+                    view::safe_text(&item.action),
+                    view::safe_text(&item.resource)
+                )
+            }
+        };
+        self.prompt(
+            "Confirm backend settings change",
+            &message,
+            &["Cancel", "Confirm"],
+            window,
+            cx,
+            move |root, _, _| {
+                if root.backend_settings_current(revision, &source, &change) {
+                    root.write(Intent::ChangeBackendSettings {
+                        revision,
+                        source,
+                        change,
+                    });
+                }
+            },
+        );
     }
 
     fn model_source(&self) -> ui::ModelSource {
@@ -1513,6 +1636,10 @@ impl Desktop {
                 self.profile = None;
                 self.variant = None;
             }
+            Action::BackendSettingsRefresh => self.sync_backend_settings(true),
+            Action::BackendSettingsChange(change) => {
+                self.confirm_backend_settings(change, window, cx)
+            }
             Action::ServiceForm(form) => self.handle_service_form(form, window, cx),
             Action::System(tab) => {
                 let opening = self.system.is_none();
@@ -1549,7 +1676,9 @@ impl Desktop {
                 if source != self.system_source() {
                     return;
                 }
-                let Some(pairing) = view::pairing(&self.state, revision, &source) else {
+                let Some(pairing) = view::pairing(&self.state, revision, &source)
+                    .filter(|pairing| pairing.active_at(management::now_ms()))
+                else {
                     self.notice =
                         Some("Refresh pairing before revealing or copying its secret.".into());
                     return;
@@ -2208,16 +2337,24 @@ impl Desktop {
             window,
             cx,
             move |root, _, _| {
-                if root.system_current(revision, &source)
-                    && (!matches!(change, ui::SystemChange::RemoteSet(_))
-                        || root.system == Some(management::Tab::RemotePairing)
-                            && view::visible(&root.state.system, Some(revision))
+                let current = view::visible(&root.state.system, Some(revision));
+                let exact = match &change {
+                    ui::SystemChange::RemoteSet(_) => {
+                        root.system == Some(management::Tab::RemotePairing)
+                            && current
                                 .and_then(|view| {
                                     management::remote_action(view, root.state.remote_pending)
                                 })
                                 .as_ref()
-                                == Some(&change))
-                {
+                                == Some(&change)
+                    }
+                    ui::SystemChange::DotsSet { .. } => {
+                        root.system == Some(management::Tab::Dots)
+                            && current.and_then(management::dots_change).as_ref() == Some(&change)
+                    }
+                    _ => true,
+                };
+                if root.system_current(revision, &source) && exact {
                     root.write(Intent::ManageSystem {
                         revision,
                         source,
@@ -2242,6 +2379,7 @@ fn title(text: &str) -> Div {
 fn scroll_panel(id: &'static str, body: impl IntoElement) -> impl IntoElement {
     div()
         .id(id)
+        .scene_probe(id)
         .flex_1()
         .min_h_0()
         .min_w_0()
@@ -2257,6 +2395,7 @@ fn session_rail_frame(
     tx: UnboundedSender<Action>,
 ) -> impl IntoElement {
     rail.id("session-list-frame")
+        .scene_probe("session-list")
         .debug_selector(|| "session-list-frame".into())
         .relative()
         .w(px(f32::from(width)))
@@ -2268,6 +2407,7 @@ fn session_rail_frame(
         .child(
             div()
                 .id("resize-session-list")
+                .scene_probe("resize-session-list")
                 .debug_selector(|| "resize-session-list".into())
                 .absolute()
                 .top_0()
@@ -2318,12 +2458,14 @@ impl Desktop {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
+        let palette = presentation::shell_palette(self.appearance.theme, dark);
         let presentation::ShellPalette {
             chrome,
             canvas: background,
             ink: foreground,
             divider: edge,
-        } = presentation::shell_palette(self.appearance.theme, dark);
+            ..
+        } = palette;
         if self.tools.is_some() {
             return div()
                 .size_full()
@@ -2379,6 +2521,7 @@ impl Desktop {
             .into_any_element()
         };
         let header = div()
+            .scene_probe("main-header")
             .flex()
             .items_center()
             .gap_2()
@@ -2470,6 +2613,7 @@ impl Desktop {
             }
         };
         let content = column()
+            .scene_probe("reading-track")
             .w_full()
             .max_w(px(1024.))
             .mx_auto()
@@ -2555,7 +2699,7 @@ impl Desktop {
                 submit,
                 rail,
                 content,
-                chrome,
+                palette,
             ))
             .into_any_element()
     }
@@ -2730,6 +2874,7 @@ impl Desktop {
         let state = &self.state;
         let revision = state.connection.revision();
         let mut composer = column()
+            .scene_probe("composer-dock")
             .flex_none()
             .border_t_1()
             .border_color(rgb(edge))
@@ -2833,6 +2978,7 @@ fn composer_on_page(state: &State) -> bool {
 
 fn composer_frame(input: impl IntoElement, edge: u32) -> impl IntoElement {
     div()
+        .scene_probe("composer-input")
         .debug_selector(|| "composer input".into())
         .h(px(44.))
         .flex_none()
@@ -2844,6 +2990,7 @@ fn composer_frame(input: impl IntoElement, edge: u32) -> impl IntoElement {
 fn disabled(label: &str) -> impl IntoElement {
     div()
         .id(format!("disabled-{label}"))
+        .scene_probe(&format!("disabled-{label}"))
         .role(Role::Button)
         .aria_label(format!("{label}, unavailable"))
         .px_2()

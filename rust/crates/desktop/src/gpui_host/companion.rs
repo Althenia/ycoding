@@ -914,6 +914,7 @@ fn surface(
     action: Rc<dyn Fn(Action)>,
 ) -> gpui::Stateful<Div> {
     let mut tabs = div()
+        .scene_probe("companion-tabs")
         .flex()
         .flex_wrap()
         .gap_1()
@@ -941,6 +942,7 @@ fn surface(
     ));
     column()
         .id("session-companion")
+        .scene_probe("companion")
         .role(Role::Group)
         .aria_label("Session companion")
         .track_focus(focus)

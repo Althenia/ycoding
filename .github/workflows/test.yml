@@ -4,13 +4,17 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      macos_only:
+        description: Run the existing macOS acceptance job independently
+        type: boolean
+        default: false
       desktop_visual_capture:
         description: Capture synthetic Desktop reference scenes on macOS
         type: boolean
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.macos_only && '-macos-only' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -104,7 +108,7 @@ jobs:
   source:
     name: source verification (linux)
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -173,7 +177,7 @@ jobs:
   desktop:
     name: desktop frontend verification
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -202,7 +206,7 @@ jobs:
   build:
     name: native and Node builds (${{ matrix.settings.name }})
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -270,7 +274,7 @@ jobs:
   native-windows:
     name: native runtime build (windows)
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -326,7 +330,7 @@ jobs:
   native-clients:
     name: native client verification (linux)
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -453,6 +457,9 @@ jobs:
           outcome=0
           for scene in streaming settings new-chat; do
             cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene -- "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
+          done
+          for viewport in 1000x600 1180x900 1181x900; do
+            cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene -- streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
           done
           exit "$outcome"
 

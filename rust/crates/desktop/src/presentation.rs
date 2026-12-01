@@ -218,6 +218,12 @@ pub struct ShellPalette {
     pub canvas: u32,
     pub ink: u32,
     pub divider: u32,
+    pub subtle: u32,
+    pub secondary_ink: u32,
+    pub hover: u32,
+    pub current: u32,
+    pub current_ink: u32,
+    pub focus: u32,
 }
 
 include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));
@@ -410,6 +416,12 @@ mod tests {
                 ("plane-canvas", palette.canvas),
                 ("ink", palette.ink),
                 ("line-divider", palette.divider),
+                ("line-subtle", palette.subtle),
+                ("ink-secondary", palette.secondary_ink),
+                ("plane-hover", palette.hover),
+                ("green-tonal", palette.current),
+                ("green-ink", palette.current_ink),
+                ("focus", palette.focus),
             ] {
                 let expected = format!("{indentation}{role}: \"#{value:06x}\"");
                 assert!(

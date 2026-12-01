@@ -88,6 +88,10 @@ pub struct AtRevision<T> {
 pub struct State {
     pub connection: Connection,
     pub settings: Settings,
+    pub backend_settings: Read<AtRevision<BackendSettings>>,
+    pub backend_settings_busy: bool,
+    pub backend_settings_review: bool,
+    pub backend_settings_notice: Option<String>,
     pub page: Page,
     pub sessions: Read<AtRevision<SessionPage>>,
     pub chat: Chat,
@@ -303,6 +307,43 @@ impl std::fmt::Debug for ServiceChange {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct BackendSettings {
+    pub source: ModelSource,
+    pub keep_awake: Read<KeepAwake>,
+    pub telemetry: Read<Option<bool>>,
+    pub samples: Read<Vec<LatencySample>>,
+    pub saved_permissions: Read<Vec<SavedPermission>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeepAwake {
+    pub state: String,
+    pub manual: Option<bool>,
+    pub defer_hold: Option<bool>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LatencySample {
+    pub kind: String,
+    pub duration_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedPermission {
+    pub id: String,
+    pub action: String,
+    pub resource: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BackendSettingsChange {
+    KeepAwake(bool),
+    Telemetry(bool),
+    RemovePermission(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct SystemView {
     pub source: ModelSource,
     pub sections: BTreeMap<String, DisplayValue>,
@@ -310,19 +351,39 @@ pub struct SystemView {
     pub pairing: Option<Pairing>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Pairing {
     pub secret: String,
     pub expires_at: u64,
+}
+
+impl Pairing {
+    pub fn active_at(&self, now_ms: u64) -> bool {
+        self.expires_at > now_ms
+    }
+}
+
+impl std::fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pairing")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SystemChange {
     BrowserStart,
     BrowserForget,
-    IsolatedBrowserStart { url: String },
+    IsolatedBrowserStart {
+        url: String,
+    },
     IsolatedBrowserStop,
     RemoteSet(bool),
+    DotsSet {
+        enabled: bool,
+        expected_revision: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -957,6 +1018,15 @@ pub enum Intent {
         session_id: String,
         parent_id: Option<String>,
         forward: bool,
+    },
+    ReadBackendSettings {
+        revision: u64,
+        source: ModelSource,
+    },
+    ChangeBackendSettings {
+        revision: u64,
+        source: ModelSource,
+        change: BackendSettingsChange,
     },
     ReadSystem {
         revision: u64,

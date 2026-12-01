@@ -14,6 +14,26 @@ pub use crate::view::RequestKey;
 
 pub(crate) const ACTIVITY_RAIL_WIDTH: f32 = 80.;
 
+pub(crate) trait SceneProbe: ParentElement + Sized {
+    fn scene_probe(self, _name: &str) -> Self {
+        #[cfg(feature = "visual-fixture")]
+        if crate::gpui_host::visual_fixture::probing() {
+            let name = _name.to_owned();
+            return self.child(
+                gpui::canvas(
+                    move |bounds, _, _| crate::gpui_host::visual_fixture::record(&name, bounds),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        self
+    }
+}
+
+impl<T: ParentElement> SceneProbe for T {}
+
 pub(crate) fn action_button(
     id: String,
     text: String,
@@ -33,6 +53,7 @@ pub(crate) fn action_button_with_body(
 ) -> Stateful<Div> {
     let keyboard = activate.clone();
     div()
+        .scene_probe(&id)
         .id(id)
         .role(Role::Button)
         .aria_label(label)
@@ -64,28 +85,81 @@ pub(crate) fn action_button_with_body(
 }
 
 pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> Stateful<Div> {
+    navigation_with_palette(
+        state,
+        submit,
+        crate::presentation::shell_palette("dark", true),
+    )
+}
+
+fn navigation_with_palette(
+    state: &ui::State,
+    submit: Rc<dyn Fn(Intent)>,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
     let mut bar = div()
         .id("navigation")
+        .scene_probe("activity-rail")
         .role(Role::Group)
         .aria_label("Navigation")
         .flex()
         .flex_col()
         .flex_none()
+        .items_center()
         .w(gpui::px(ACTIVITY_RAIL_WIDTH))
-        .gap_2();
+        .gap_1()
+        .py_2()
+        .border_r_1()
+        .border_color(rgb(palette.subtle))
+        .bg(rgb(palette.chrome));
     for page in crate::view::ACTIVITY_DESTINATIONS {
         let name = crate::view::PageLabel::label(page);
         let navigate = submit.clone();
         if page == ui::Page::Settings {
             bar = bar.child(div().flex_1());
         }
-        bar = bar.child(action_button(
-            format!("navigation-{name}"),
-            name.into(),
-            name.into(),
-            Some(state.page == page),
-            Rc::new(move || navigate(Intent::Show(page))),
-        ));
+        let current = state.page == page;
+        bar = bar.child(
+            action_button(
+                format!("navigation-{name}"),
+                name.into(),
+                name.into(),
+                Some(current),
+                Rc::new(move || navigate(Intent::Show(page))),
+            )
+            .debug_selector(|| format!("activity-destination-{name}"))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(gpui::px(72.))
+            .min_h(gpui::px(56.))
+            .rounded(gpui::px(6.))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .text_size(gpui::px(12.))
+            .text_color(rgb(palette.secondary_ink))
+            .when(!current, |button| {
+                button.hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
+            })
+            .focus_visible(move |style| style.border_color(rgb(palette.focus)))
+            .when(current, |button| {
+                button
+                    .bg(rgb(palette.current))
+                    .text_color(rgb(palette.current_ink))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_2()
+                            .bottom_2()
+                            .w(gpui::px(2.))
+                            .rounded_full()
+                            .bg(rgb(palette.current_ink)),
+                    )
+            }),
+        );
     }
     bar
 }
@@ -130,7 +204,7 @@ pub fn workspace_shell(
     submit: Rc<dyn Fn(Intent)>,
     rail: AnyElement,
     content: AnyElement,
-    chrome: u32,
+    palette: crate::presentation::ShellPalette,
 ) -> impl IntoElement {
     div()
         .track_focus(focus)
@@ -152,7 +226,7 @@ pub fn workspace_shell(
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .child(navigation(state, submit.clone()).bg(rgb(chrome)))
+                .child(navigation_with_palette(state, submit.clone(), palette))
                 .child(rail)
                 .child(
                     div()
@@ -565,6 +639,7 @@ pub fn transcript(
 ) -> impl IntoElement {
     let mut panel = div()
         .id("transcript")
+        .scene_probe("transcript-scroll")
         .role(Role::Group)
         .aria_label("Transcript")
         .flex()

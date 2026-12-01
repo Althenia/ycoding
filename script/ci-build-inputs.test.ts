@@ -166,6 +166,10 @@ function workflowJobs(name: string) {
 
 test("keeps the normal source and Desktop checks successful on a skip and exposes real build failures", () => {
   const jobs = workflowJobs("test")
+  const workflow = yamlFields(Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/test.yml"), "utf8")))
+  const dispatch = yamlFields(yamlFields(workflow.on).workflow_dispatch)
+  expect(yamlFields(yamlFields(dispatch.inputs).macos_only).default).toBe(false)
+  expect(yamlFields(workflow.concurrency).group).toContain("inputs.macos_only && '-macos-only'")
   expect(jobs.source?.name).toBe("source verification (linux)")
   expect(jobs.desktop?.name).toBe("desktop frontend verification")
   for (const [job, target, commands] of [
@@ -178,7 +182,9 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
   ] as const) {
     const check = jobs[job]!
     expect(check.needs).toBe("build-inputs")
-    expect(check.if).toBe("${{ !cancelled() }}")
+    expect(check.if).toBe(job === "native-desktop-macos"
+      ? "${{ !cancelled() }}"
+      : "${{ !cancelled() && !inputs.macos_only }}")
     for (const command of commands) {
       const build = check.steps.find((step) => step.run === command)
       expect(build?.if).toMatch(new RegExp(`^(?:always\\(\\) && )?needs\\.build-inputs\\.outputs\\.${target} != 'false'$`))

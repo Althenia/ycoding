@@ -44,6 +44,12 @@ fn main() {
             ("canvas", "plane-canvas"),
             ("ink", "ink"),
             ("divider", "line-divider"),
+            ("subtle", "line-subtle"),
+            ("secondary_ink", "ink-secondary"),
+            ("hover", "plane-hover"),
+            ("current", "green-tonal"),
+            ("current_ink", "green-ink"),
+            ("focus", "focus"),
         ] {
             let prefix = format!("{indentation}{role}: \"#");
             let hex = colors

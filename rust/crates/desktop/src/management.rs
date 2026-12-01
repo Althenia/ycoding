@@ -99,7 +99,7 @@ impl Tab {
     fn sections(self) -> &'static [&'static str] {
         match self {
             Self::Status => &["Connection", "Server URLs"],
-            Self::AgentsSkills => &["Skills", "Session skills"],
+            Self::AgentsSkills => &["Agents", "Skills", "Session skills"],
             Self::Browser => &[
                 "Paired browser",
                 "Paired browser tabs",
@@ -258,6 +258,16 @@ fn controls(
             }
             controls
         }
+        Tab::Dots => dots_change(view)
+            .into_iter()
+            .map(|change| {
+                let label = match change {
+                    SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access",
+                    _ => "Disable Dots access",
+                };
+                control(label, change, !busy)
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -266,6 +276,39 @@ pub fn remote_action(view: &SystemView, pending: Option<bool>) -> Option<SystemC
     pending
         .map(|enabled| SystemChange::RemoteSet(!enabled))
         .or_else(|| remote_change(view))
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |duration| {
+            duration.as_millis().try_into().unwrap_or(u64::MAX)
+        })
+}
+
+pub fn dots_change(view: &SystemView) -> Option<SystemChange> {
+    let status = view.sections.get("Dots")?;
+    let access = property(status, "access")?;
+    let (Some(DisplayValue::Flag(enabled)), Some(DisplayValue::Number(revision))) =
+        (property(access, "enabled"), property(access, "revision"))
+    else {
+        return None;
+    };
+    if !(0.0..=9_007_199_254_740_991.0).contains(revision) || revision.fract() != 0.0 {
+        return None;
+    }
+    if !enabled
+        && matches!(
+            property(status, "configuration").and_then(|value| property(value, "ready")),
+            Some(DisplayValue::Flag(false))
+        )
+    {
+        return None;
+    }
+    Some(SystemChange::DotsSet {
+        enabled: !enabled,
+        expected_revision: *revision as u64,
+    })
 }
 
 pub fn remote_change(view: &SystemView) -> Option<SystemChange> {
@@ -389,6 +432,8 @@ pub fn prompt(change: &SystemChange) -> String {
         SystemChange::RemoteSet(true) => {
             "Enable remote access? Connecting grants the machine owner access to every existing and future Session on this backend.".into()
         }
+        SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access for this backend?".into(),
+        SystemChange::DotsSet { enabled: false, .. } => "Disable Dots access for this backend?".into(),
         SystemChange::RemoteSet(false) => "Disable remote access?".into(),
         SystemChange::BrowserStart => "Start browser pairing for this Session?".into(),
         SystemChange::BrowserForget => "Forget the paired browser for this Session?".into(),
@@ -582,5 +627,49 @@ mod tests {
         assert_eq!(provider.rows[0].title, "Providers");
         assert_eq!(mcp.rows.len(), 1);
         assert_eq!(mcp.rows[0].title, "MCP servers");
+    }
+
+    #[test]
+    fn dots_access_offer_pins_the_exact_reported_revision() {
+        let mut snapshot = view();
+        snapshot.sections.insert(
+            "Dots".into(),
+            DisplayValue::Fields(BTreeMap::from([(
+                "access".into(),
+                DisplayValue::Fields(BTreeMap::from([
+                    ("enabled".into(), DisplayValue::Flag(false)),
+                    ("revision".into(), DisplayValue::Number(17.0)),
+                ])),
+            )])),
+        );
+        let expected = SystemChange::DotsSet {
+            enabled: true,
+            expected_revision: 17,
+        };
+        assert_eq!(dots_change(&snapshot), Some(expected.clone()));
+        let visible = body(&snapshot, Tab::Dots, None, false);
+        assert_eq!(
+            (
+                visible.controls[0].change.clone(),
+                visible.controls[0].enabled
+            ),
+            (expected, true)
+        );
+        assert!(!body(&snapshot, Tab::Dots, None, true).controls[0].enabled);
+        snapshot.sections.remove("Dots");
+        assert_eq!(dots_change(&snapshot), None);
+    }
+
+    #[test]
+    fn pairing_expiration_and_debug_do_not_disclose_the_secret() {
+        let sample = "synthetic-pairing-placeholder";
+        let pairing = Pairing {
+            expires_at: 500,
+            secret: sample.into(),
+        };
+        assert!(pairing.active_at(499));
+        assert!(!pairing.active_at(500));
+        assert!(!pairing.active_at(501));
+        assert!(!format!("{pairing:?}").contains(sample));
     }
 }

@@ -1,9 +1,52 @@
 use super::*;
 use crate::{companion as model, workspace};
-use std::fs;
+use std::{collections::BTreeMap, fs};
 
-const WIDTH: f32 = 1440.;
-const HEIGHT: f32 = 900.;
+const REFERENCE: (u16, u16) = (1440, 900);
+
+type Geometry = BTreeMap<String, [f32; 4]>;
+thread_local! {
+    static GEOMETRY: RefCell<Option<Geometry>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn probing() -> bool {
+    GEOMETRY.with(|geometry| geometry.borrow().is_some())
+}
+
+pub(super) fn start_frame() {
+    GEOMETRY.with(|geometry| {
+        if let Some(bounds) = geometry.borrow_mut().as_mut() {
+            bounds.clear();
+        }
+    });
+}
+
+pub(crate) fn record(name: &str, bounds: Bounds<gpui::Pixels>) {
+    GEOMETRY.with(|geometry| {
+        if let Some(bounds_by_name) = geometry.borrow_mut().as_mut() {
+            bounds_by_name.insert(
+                name.to_owned(),
+                [
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                ],
+            );
+        }
+    });
+}
+
+pub fn parse_viewport(value: &str) -> Result<(u16, u16), String> {
+    let invalid = || "viewport must be WIDTHxHEIGHT within 1000×600 and 2560×1600".to_owned();
+    let (width, height) = value.split_once('x').ok_or_else(invalid)?;
+    let width = width.parse().map_err(|_| invalid())?;
+    let height = height.parse().map_err(|_| invalid())?;
+    if !(1000..=2560).contains(&width) || !(600..=1600).contains(&height) {
+        return Err(invalid());
+    }
+    Ok((width, height))
+}
 const SESSION_ID: &str = "ses_test";
 const SESSION_TITLE: &str = "Refactor session pagination";
 const DIRECTORY: &str = "/synthetic/repo";
@@ -168,8 +211,19 @@ impl Application for Fixture {
     fn shutdown(&self) {}
 }
 
-pub fn capture(scene_name: &str, output: PathBuf) -> Result<(), String> {
+pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
     let scene = Scene::parse(scene_name)?;
+    let requested = viewport
+        .map(parse_viewport)
+        .transpose()?
+        .unwrap_or(REFERENCE);
+    let (width, height) = requested;
+    let window_size = size(px(f32::from(width)), px(f32::from(height)));
+    let stem = if requested == REFERENCE {
+        format!("stitch-{scene_name}")
+    } else {
+        format!("stitch-{scene_name}-{width}x{height}")
+    };
     let scene_name = scene_name.to_owned();
     fs::create_dir_all(&output).map_err(|error| error.to_string())?;
     let outcome = Rc::new(RefCell::new(Err(
@@ -177,9 +231,10 @@ pub fn capture(scene_name: &str, output: PathBuf) -> Result<(), String> {
     )));
     let result = outcome.clone();
     gpui_platform::application().run(move |cx| {
+        GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         cx.set_quit_mode(QuitMode::Explicit);
         let app: Rc<dyn Application> = Rc::new(Fixture(Arc::new(scene.state())));
-        let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
+        let bounds = Bounds::centered(None, window_size, cx);
         let layout = output.join("fixture-preferences").join("layout.json");
         let init = result.clone();
         let window = match cx.open_window(
@@ -193,7 +248,7 @@ pub fn capture(scene_name: &str, output: PathBuf) -> Result<(), String> {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    window.resize(size(px(WIDTH), px(HEIGHT)));
+                    window.resize(window_size);
                     match Desktop::new(app, layout, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {
@@ -202,7 +257,7 @@ pub fn capture(scene_name: &str, output: PathBuf) -> Result<(), String> {
                                 ..Default::default()
                             };
                             desktop.layout = Layout {
-                                list_width: Some(280),
+                                list_width: None,
                                 list_collapsed: false,
                             };
                             desktop.companion.state.open = false;
@@ -237,37 +292,37 @@ pub fn capture(scene_name: &str, output: PathBuf) -> Result<(), String> {
                 .timer(Duration::from_millis(750))
                 .await;
             let capture = window.update(cx, |root, window, _| {
-                if root.0.is_none() {
-                    return None;
-                }
+                let desktop = root.0.as_ref()?;
+                let docked = (scene == Scene::Streaming).then_some(desktop.companion.docked);
                 let viewport = window.viewport_size();
                 let scale = window.scale_factor();
                 Some(
                     window
                         .render_to_image()
-                        .map(|image| (viewport, scale, image)),
+                        .map(|image| (viewport, scale, docked, image)),
                 )
             });
             if let Ok(Some(capture)) = capture {
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
-                    |(viewport, scale, image)| {
+                    |(viewport, scale, docked, image)| {
+                        let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
                         let manifest = serde_json::json!({
                             "scene": scene_name,
                             "appearance": "dark",
                             "animations": false,
                             "viewport": [f32::from(viewport.width), f32::from(viewport.height)],
+                            "requestedViewport": [width, height],
+                            "companionDocked": docked,
+                            "geometry": geometry,
                             "backingScale": scale,
                             "rasterSize": [image.width(), image.height()],
                             "capture": "metal-content",
                         });
                         image
-                            .save(output.join(format!("stitch-{scene_name}.png")))
+                            .save(output.join(format!("{stem}.png")))
                             .map_err(|error| error.to_string())?;
-                        fs::write(
-                            output.join(format!("stitch-{scene_name}.json")),
-                            manifest.to_string(),
-                        )
-                        .map_err(|error| error.to_string())?;
+                        fs::write(output.join(format!("{stem}.json")), manifest.to_string())
+                            .map_err(|error| error.to_string())?;
                         Ok(())
                     },
                 );

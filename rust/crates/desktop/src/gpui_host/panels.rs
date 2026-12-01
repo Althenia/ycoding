@@ -67,6 +67,12 @@ impl Desktop {
                 Action::Intent(Intent::Disconnect),
             ));
         }
+        let mode = state.connection.mode.unwrap_or(state.settings.mode);
+        panel = panel.child(match mode {
+            Mode::Own => "Closing Desktop stops its private backend.",
+            Mode::Shared => "Closing Desktop leaves its shared backend running.",
+        });
+        panel = panel.child(self.backend_settings_panel(&state));
         panel = panel.child(title("Appearance"));
         let mut themes = div().flex().flex_wrap().gap_1();
         for (theme, name, _) in palette::THEMES {
@@ -85,13 +91,25 @@ impl Desktop {
                 Some(self.appearance.animations),
                 Action::Presentation(PresentationChange::Animations(!self.appearance.animations)),
             ))
+            .child(title("Session display"))
             .child(self.button(
                 "thinking",
                 "Show reasoning",
                 Some(self.appearance.thinking),
                 Action::Presentation(PresentationChange::Thinking(!self.appearance.thinking)),
             ));
-        use crate::presentation::CompanionLaunch;
+        use crate::presentation::{CompanionLaunch, Grouping};
+        for (grouping, label) in [
+            (Grouping::Auto, "Group consecutive tool calls"),
+            (Grouping::Separate, "Show each tool call separately"),
+        ] {
+            panel = panel.child(self.button(
+                label,
+                label,
+                Some(self.appearance.grouping == grouping),
+                Action::Presentation(PresentationChange::Grouping(grouping)),
+            ));
+        }
         panel = panel.child(title("Session companion at launch"));
         for (choice, label) in [
             (
@@ -253,6 +271,162 @@ impl Desktop {
                     .filter(|tab| tab.service().is_none())
                     .map(|tab| self.button(tab.label(), tab.label(), None, Action::System(tab))),
             )
+    }
+
+    fn backend_settings_panel(&self, state: &State) -> Div {
+        use ui::BackendSettingsChange;
+        let mut panel = column()
+            .gap_1()
+            .child(title("Backend settings"))
+            .child(self.button(
+                "refresh-backend-settings",
+                "Refresh backend settings",
+                None,
+                Action::BackendSettingsRefresh,
+            ));
+        if let Some(notice) = &state.backend_settings_notice {
+            panel = panel.child(
+                div()
+                    .id("backend-settings-status")
+                    .role(Role::Status)
+                    .child(view::safe_text(notice)),
+            );
+        }
+        if state.backend_settings_busy {
+            panel = panel.child(
+                div()
+                    .id("backend-settings-working")
+                    .role(Role::Status)
+                    .child("Applying change…"),
+            );
+        }
+
+        let Some(current) = view::visible(&state.backend_settings, state.connection.revision())
+            .filter(|settings| settings.source == self.system_source())
+        else {
+            return panel.child(view::unavailable(
+                &state.backend_settings,
+                "Backend settings",
+            ));
+        };
+
+        let enabled = !state.backend_settings_busy && !state.backend_settings_review;
+        panel = panel.child(title("Keep machine awake"));
+        panel = match &current.keep_awake {
+            Read::Ready(value) => {
+                let state = match value.manual {
+                    Some(true) => "Manual keep awake is on.",
+                    Some(false) => "Manual keep awake is off.",
+                    None if value.state == "unsupported" => {
+                        "Keep awake is unsupported on this machine."
+                    }
+                    None => "Keep awake is unavailable.",
+                };
+                let mut region = column().child(state);
+                if let Some(message) = &value.message {
+                    region = region.child(view::safe_text(message));
+                }
+                if value.defer_hold == Some(true) {
+                    region = region.child("A Session deferral is keeping the machine awake.");
+                }
+                if enabled
+                    && let Some(manual) = value.manual
+                    && matches!(value.state.as_str(), "on" | "off")
+                {
+                    region = region.child(self.button(
+                        "manual-keep-awake",
+                        "Manual keep awake",
+                        Some(manual),
+                        Action::BackendSettingsChange(BackendSettingsChange::KeepAwake(!manual)),
+                    ));
+                }
+                panel.child(region)
+            }
+            Read::Failed(error) => panel.child(view::safe_text(error)),
+            _ => panel,
+        };
+        panel = panel.child(title("Latency diagnostics"));
+        panel = match &current.telemetry {
+            Read::Ready(consent) => {
+                let mut region = column().child(match consent {
+                    Some(true) => "Retention enabled",
+                    Some(false) => "Retention disabled",
+                    None => "Consent undecided",
+                });
+                if enabled {
+                    for (allow, label) in [
+                        (true, "Allow latency diagnostics"),
+                        (false, "Do not allow latency diagnostics"),
+                    ] {
+                        if *consent != Some(allow) {
+                            region = region.child(self.button(
+                                label,
+                                label,
+                                None,
+                                Action::BackendSettingsChange(BackendSettingsChange::Telemetry(
+                                    allow,
+                                )),
+                            ));
+                        }
+                    }
+                }
+                panel.child(region)
+            }
+            Read::Failed(error) => panel.child(view::safe_text(error)),
+            _ => panel,
+        };
+        match &current.samples {
+            Read::Ready(samples) if samples.is_empty() => {
+                panel = panel.child("No latency samples reported.")
+            }
+            Read::Ready(samples) => {
+                for sample in samples {
+                    let kind = view::safe_text(&sample.kind);
+                    panel = panel.child(
+                        sample
+                            .duration_ms
+                            .map_or_else(|| kind.clone(), |ms| format!("{kind} · {ms:.1} ms")),
+                    );
+                }
+            }
+            Read::Failed(error) => panel = panel.child(view::safe_text(error)),
+            _ => {}
+        }
+        panel = panel.child(title("Saved permissions"));
+        if state.chat.session.is_none() {
+            panel = panel.child(self.button(
+                "permission-folder",
+                "Choose working folder",
+                None,
+                Action::ChooseFolder,
+            ));
+        }
+        match &current.saved_permissions {
+            Read::Ready(items) if items.is_empty() => panel.child("No saved permissions."),
+            Read::Ready(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let label = format!(
+                        "{} · {}",
+                        view::safe_text(&item.action),
+                        view::safe_text(&item.resource)
+                    );
+                    panel = panel.child(label);
+                    if enabled {
+                        panel = panel.child(self.button(
+                            format!("permission-remove-{index}"),
+                            "Remove saved permission",
+                            None,
+                            Action::BackendSettingsChange(BackendSettingsChange::RemovePermission(
+                                item.id.clone(),
+                            )),
+                        ));
+                    }
+                }
+                panel
+            }
+            Read::Failed(error) => panel.child(view::safe_text(error)),
+            _ => panel,
+        }
     }
 
     pub(super) fn sessions_panel(&self, state: &State) -> Div {
@@ -868,7 +1042,25 @@ impl Desktop {
                 Action::SystemChange(revision, system.source.clone(), control.change),
             ));
         }
-        if system.pairing.is_some()
+        if matches!(
+            tab,
+            management::Tab::Browser | management::Tab::RemotePairing
+        ) && system
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| !pairing.active_at(management::now_ms()))
+        {
+            panel = panel.child(
+                div()
+                    .id("pairing-expired")
+                    .role(Role::Status)
+                    .child("Pair again to issue a new secret."),
+            );
+        }
+        if system
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| pairing.active_at(management::now_ms()))
             && matches!(
                 tab,
                 management::Tab::Browser | management::Tab::RemotePairing

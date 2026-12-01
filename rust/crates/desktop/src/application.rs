@@ -164,6 +164,7 @@ struct View {
     composer_request: u64,
     file_request: u64,
     system_request: u64,
+    backend_settings_request: u64,
     remote_read: Option<(u64, u64)>,
     remote_epoch: u64,
     remote_write: Option<RemoteWrite>,
@@ -317,6 +318,17 @@ enum Job {
         revision: u64,
         source: ui::ModelSource,
         outcome: Result<Value, WorkspaceError>,
+    },
+    BackendSettingsRead {
+        token: u64,
+        revision: u64,
+        outcome: Result<ui::AtRevision<ui::BackendSettings>, WorkspaceError>,
+    },
+    BackendSettingsChanged {
+        token: u64,
+        revision: u64,
+        outcome:
+            Result<Result<ui::AtRevision<ui::BackendSettings>, WorkspaceError>, WorkspaceError>,
     },
     ServiceChanged {
         token: u64,
@@ -679,6 +691,45 @@ async fn run(
                         let workspace = workspace.clone();
                         jobs.spawn(async move { Job::Sibling { revision, session_id, forward, outcome: workspace.subagent_ids(&parent).await } });
                     }
+                    Intent::ReadBackendSettings { revision, source } => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        let state = lock(&snapshot);
+                        if state.page != ui::Page::Settings || state.backend_settings_busy { continue; }
+                        drop(state);
+                        view.backend_settings_request = view.backend_settings_request.wrapping_add(1);
+                        let token = view.backend_settings_request;
+                        update(&snapshot, |state| {
+                            state.backend_settings = ui::Read::Loading;
+                            state.backend_settings_notice = None;
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            Job::BackendSettingsRead { token, revision, outcome: crate::settings::backend(&workspace, revision, source).await }
+                        });
+                    }
+                    Intent::ChangeBackendSettings { revision, source, change } => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        let state = lock(&snapshot);
+                        if state.page != ui::Page::Settings || state.backend_settings_busy
+                            || state.backend_settings_review || !crate::view::visible(&state.backend_settings, Some(revision))
+                                .is_some_and(|settings| settings.source == source && crate::settings::allows_backend_change(settings, &change))
+                        { continue; }
+                        drop(state);
+                        view.backend_settings_request = view.backend_settings_request.wrapping_add(1);
+                        let token = view.backend_settings_request;
+                        update(&snapshot, |state| {
+                            state.backend_settings_busy = true;
+                            state.backend_settings_notice = None;
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = match crate::settings::apply_backend_change(&workspace, revision, &source, change).await {
+                                Ok(()) => Ok(crate::settings::backend(&workspace, revision, source).await),
+                                Err(error) => Err(error),
+                            };
+                            Job::BackendSettingsChanged { token, revision, outcome }
+                        });
+                    }
                     Intent::ReadSystem { revision, source } => {
                         if workspace.revision() != Some(revision) || lock(&snapshot).system_busy || view.remote_write.is_some() { continue; }
                         view.system_request = view.system_request.wrapping_add(1);
@@ -761,6 +812,14 @@ async fn run(
                             continue;
                         }
                         if lock(&snapshot).system_busy || view.remote_write.is_some() || workspace.revision() != Some(revision) { continue; }
+                        if matches!(change, ui::SystemChange::DotsSet { .. })
+                            && !crate::view::visible(&lock(&snapshot).system, Some(revision))
+                                .filter(|system| system.source == source)
+                                .and_then(crate::management::dots_change)
+                                .is_some_and(|current| current == change)
+                        {
+                            continue;
+                        }
                         view.system_request = view.system_request.wrapping_add(1);
                         let token = view.system_request;
                         update(&snapshot, |state| state.system_busy = true);
@@ -771,6 +830,7 @@ async fn run(
                                 ui::SystemChange::BrowserForget => SystemChange::BrowserForget,
                                 ui::SystemChange::IsolatedBrowserStart { url } => SystemChange::IsolatedBrowserStart { url },
                                 ui::SystemChange::IsolatedBrowserStop => SystemChange::IsolatedBrowserStop,
+                                ui::SystemChange::DotsSet { enabled, expected_revision } => SystemChange::DotsSet { enabled, expected_revision },
                                 ui::SystemChange::RemoteSet(enabled) => SystemChange::RemoteSet(enabled),
                             };
                             let outcome = workspace.manage_system(revision, native_source(source.clone()), native).await.map(|result| system_view(source, result.value.snapshot, result.value.pairing));
@@ -1136,6 +1196,36 @@ async fn run(
                                         system.sections.remove("Remote");
                                         system.notices.push("Remote".into());
                                     }
+                                }
+                            }
+                        });
+                    }
+                    Some(Ok(Job::BackendSettingsRead { token, revision, outcome })) => {
+                        if token != view.backend_settings_request || workspace.revision() != Some(revision) { continue; }
+                        update(&snapshot, |state| {
+                            state.backend_settings_review = outcome.is_err();
+                            state.backend_settings = match outcome {
+                                Ok(settings) => ui::Read::Ready(settings),
+                                Err(error) => ui::Read::Failed(error.to_string()),
+                            };
+                        });
+                    }
+                    Some(Ok(Job::BackendSettingsChanged { token, revision, outcome })) => {
+                        if token != view.backend_settings_request || workspace.revision() != Some(revision) { continue; }
+                        update(&snapshot, |state| {
+                            state.backend_settings_busy = false;
+                            match outcome {
+                                Ok(Ok(settings)) => {
+                                    state.backend_settings = ui::Read::Ready(settings);
+                                    state.backend_settings_notice = Some("Settings change confirmed.".into());
+                                }
+                                Ok(Err(_)) => {
+                                    state.backend_settings_review = true;
+                                    state.backend_settings_notice = Some("Settings change confirmed. Refresh to read the new settings.".into());
+                                }
+                                Err(error) => {
+                                    state.backend_settings_review = matches!(error, WorkspaceError::NotConfirmed(_));
+                                    state.backend_settings_notice = Some(error.to_string());
                                 }
                             }
                         });
@@ -2231,6 +2321,10 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.chat = ui::Chat::default();
         state.attachment = None;
         state.workspace = ui::Read::Unavailable;
+        state.backend_settings = ui::Read::Unavailable;
+        state.backend_settings_busy = false;
+        state.backend_settings_review = false;
+        state.backend_settings_notice = None;
         state.system = ui::Read::Unavailable;
         state.system_busy = false;
         state.service_attempt = None;
@@ -3108,8 +3202,14 @@ pub struct VcsDiffSnapshot {
 pub enum SystemChange {
     BrowserStart,
     BrowserForget,
-    IsolatedBrowserStart { url: String },
+    IsolatedBrowserStart {
+        url: String,
+    },
     IsolatedBrowserStop,
+    DotsSet {
+        enabled: bool,
+        expected_revision: u64,
+    },
     RemoteSet(bool),
     PluginActivate,
     PluginDeactivate,
@@ -3938,6 +4038,32 @@ impl Workspace {
         Ok(lease.at(snapshot))
     }
 
+    async fn set_dots_access(
+        &self,
+        lease: &workspace::Lease,
+        enabled: bool,
+        expected_revision: u64,
+    ) -> Result<(), WorkspaceError> {
+        let response = self
+            .mutate(
+                lease,
+                "dots.set",
+                machine(),
+                json!({"payload":{"enabled":enabled,"expectedRevision":expected_revision}}),
+            )
+            .await?;
+        let access = field(field(&response, "data").map_err(not_confirmed)?, "access")
+            .map_err(not_confirmed)?;
+        if access["enabled"].as_bool() != Some(enabled)
+            || access["revision"].as_u64() != expected_revision.checked_add(1)
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "Dots access could not be confirmed. Refresh status.",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn system_snapshot(
         &self,
         source: Source,
@@ -4005,7 +4131,8 @@ impl Workspace {
         match self.source_at(lease, source).await {
             Ok((directory, workspace)) => {
                 let (scope, query) = location_request(&directory, workspace.as_deref());
-                let (skills, plugins) = tokio::join!(
+                let (agents, skills, plugins) = tokio::join!(
+                    self.read(lease, "agent.list", scope.clone(), json!({"query":query})),
                     self.read(lease, "skill.list", scope.clone(), json!({"query":query})),
                     self.read(lease, "plugin.list", scope, json!({"query":query}))
                 );
@@ -4022,6 +4149,10 @@ impl Workspace {
                     ))
                 };
                 snapshot.section(
+                    "Agents",
+                    list(agents, &["name", "description", "mode", "hidden"]),
+                );
+                snapshot.section(
                     "Skills",
                     list(
                         skills,
@@ -4030,7 +4161,7 @@ impl Workspace {
                 );
                 snapshot.section("Plugins", list(plugins, &["id"]));
             }
-            Err(_) => snapshot.notices.extend(["Skills", "Plugins"]),
+            Err(_) => snapshot.notices.extend(["Agents", "Skills", "Plugins"]),
         }
         if let Source::Session(id) = source {
             validate_session(id)?;
@@ -4096,6 +4227,13 @@ impl Workspace {
                 return Err(WorkspaceError::NotSent(
                     "Manage plugins through backend configuration; native Protocol only supports discovery.",
                 ));
+            }
+            SystemChange::DotsSet {
+                enabled,
+                expected_revision,
+            } => {
+                self.set_dots_access(&lease, enabled, expected_revision)
+                    .await?;
             }
             SystemChange::RemoteSet(enabled) => {
                 self.set_remote_status(revision, enabled).await?;
@@ -4442,6 +4580,120 @@ mod workspace_page_tests {
     mod workspace_support {
         use crate as ycoding_desktop;
         include!("../tests/workspace_support/mod.rs");
+    }
+
+    #[tokio::test]
+    async fn backend_settings_scope_consent_and_saved_permission_mutations() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use workspace_support::{json_domain, operation, success};
+        let local = "/synthetic";
+        let agreed = Arc::new(AtomicBool::new(false));
+        let removed = Arc::new(AtomicBool::new(false));
+        let client = workspace_support::Script::new(move |request| {
+            let agreed = agreed.clone();
+            let removed = removed.clone();
+            Box::pin(async move {
+                let descriptor = operation(&request);
+                let name = descriptor.diagnostic_name.as_str();
+                let location_scoped = name.starts_with("permission.saved.");
+                assert_eq!(
+                    matches!(
+                        request.scope.target.as_ref(),
+                        Some(ycoding_protocol::v5::scope::Target::Location(_))
+                    ),
+                    location_scoped
+                );
+                let (input, data) = match name {
+                    "keepAwake.get" => (
+                        json!({}),
+                        json!({"state":"on","manual":false,"deferHold":true}),
+                    ),
+                    "keepAwake.set" => (
+                        json!({"payload":{"enabled":true}}),
+                        json!({"state":"on","manual":true,"deferHold":true}),
+                    ),
+                    "telemetry.consent.get" => {
+                        let enabled = agreed.load(Ordering::Relaxed);
+                        (
+                            json!({}),
+                            json!({"noticeVersion":1,"consent":{"enabled":enabled,"noticeVersion":1,"decidedAt":1}}),
+                        )
+                    }
+                    "telemetry.consent.set" => {
+                        agreed.store(true, Ordering::Relaxed);
+                        (
+                            json!({"payload":{"enabled":true,"noticeVersion":1}}),
+                            json!({"enabled":true,"noticeVersion":1,"decidedAt":2}),
+                        )
+                    }
+                    "telemetry.list" => {
+                        assert!(agreed.load(Ordering::Relaxed));
+                        (
+                            json!({"query":{"limit":10}}),
+                            json!({"data":[],"cursor":{}}),
+                        )
+                    }
+                    "permission.saved.list" => {
+                        let items = if removed.load(Ordering::Relaxed) {
+                            json!([])
+                        } else {
+                            json!([{"id":"per_saved","projectID":"global","action":"edit","resource":"src/**"}])
+                        };
+                        (json!({"query":{}}), items)
+                    }
+                    "permission.saved.remove" => {
+                        removed.store(true, Ordering::Relaxed);
+                        (json!({"params":{"id":"per_saved"}}), json!({}))
+                    }
+                    _ => panic!("unexpected Settings operation"),
+                };
+                let expected = ycoding_protocol::domain_json::encode(
+                    &descriptor.request_type,
+                    &json_domain(input),
+                    1_048_576,
+                )
+                .unwrap();
+                assert_eq!(request.payload, expected, "{name}");
+                Ok(success(request, json!({"data":data})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let source = ui::ModelSource::Directory(Some(local.into()));
+        let initial = crate::settings::backend(&workspace, 2, source.clone())
+            .await
+            .unwrap()
+            .value;
+        assert!(matches!(initial.samples, ui::Read::Unavailable));
+        assert_eq!(client.calls().len(), 3);
+        let awake = ui::BackendSettingsChange::KeepAwake(true);
+        assert!(crate::settings::allows_backend_change(&initial, &awake));
+        crate::settings::apply_backend_change(&workspace, 2, &source, awake)
+            .await
+            .unwrap();
+        let share = ui::BackendSettingsChange::Telemetry(true);
+        assert!(crate::settings::allows_backend_change(&initial, &share));
+        crate::settings::apply_backend_change(&workspace, 2, &source, share)
+            .await
+            .unwrap();
+        assert!(!crate::settings::allows_backend_change(
+            &initial,
+            &ui::BackendSettingsChange::RemovePermission("per_other".into())
+        ));
+        let remove = ui::BackendSettingsChange::RemovePermission("per_saved".into());
+        assert!(crate::settings::allows_backend_change(&initial, &remove));
+        crate::settings::apply_backend_change(&workspace, 2, &source, remove)
+            .await
+            .unwrap();
+
+        let updated = crate::settings::backend(&workspace, 2, source)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(updated.telemetry, ui::Read::Ready(Some(true)));
+        assert_eq!(updated.samples, ui::Read::Ready(Vec::new()));
+        assert_eq!(updated.saved_permissions, ui::Read::Ready(Vec::new()));
+        assert_eq!(client.calls().len(), 10);
     }
 
     #[tokio::test]
