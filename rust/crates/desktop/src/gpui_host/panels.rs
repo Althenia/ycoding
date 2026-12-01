@@ -1561,9 +1561,18 @@ fn plugins_panel(inventory: management::PluginInventory<'_>) -> Div {
         } else {
             Role::Status
         };
+        let probe = match inventory {
+            management::PluginInventory::Missing => "plugin-inventory-missing",
+            management::PluginInventory::Empty => "plugin-inventory-empty",
+            management::PluginInventory::Failed => "plugin-inventory-failed",
+            management::PluginInventory::Loaded(_) => {
+                unreachable!("reported inventory has no message")
+            }
+        };
         panel = panel.child(
             div()
                 .id("plugin-inventory-status")
+                .scene_probe(probe)
                 .debug_selector(|| "plugin-inventory-status".into())
                 .role(role)
                 .child(message),
@@ -1574,6 +1583,7 @@ fn plugins_panel(inventory: management::PluginInventory<'_>) -> Div {
                 column()
                     .gap_1()
                     .p_2()
+                    .scene_probe(&format!("plugin-inventory-row-{index}"))
                     .debug_selector(move || format!("plugin-inventory-row-{index}"))
                     .child(title("Id"))
                     .child(view::safe_text(id)),

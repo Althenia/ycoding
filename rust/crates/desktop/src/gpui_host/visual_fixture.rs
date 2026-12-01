@@ -2,6 +2,12 @@ use super::*;
 use crate::{companion as model, workspace};
 use std::{collections::BTreeMap, fs};
 
+mod usage_journey;
+pub use usage_journey::usage_journey;
+
+mod plugins;
+pub use plugins::plugins_recovery;
+
 const REFERENCE: (u16, u16) = (1440, 900);
 
 type Geometry = BTreeMap<String, [f32; 4]>;
@@ -485,11 +491,12 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
 
 /// Opt-in AppKit acceptance fixture for the production composer IDE toggle.
 pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
-    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
-    use objc2::{
-        class, msg_send,
-        runtime::{AnyObject, Bool},
+    use gpui::{
+        KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent,
+        PlatformInput,
     };
+    const FOCUS_DRAFT: &str = "Draft 🧪 stays staged.";
+    const FOCUS_SELECTION: (usize, usize) = (6, 2);
 
     struct EditorFixture {
         state: RefCell<Arc<State>>,
@@ -525,19 +532,17 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
         fn shutdown(&self) {}
     }
 
-    fn composer_has_native_focus(input: &Input) -> bool {
-        let native = input.native_window().cast::<AnyObject>();
-        if native.is_null() {
-            return false;
-        }
-        unsafe {
-            let responder: *mut AnyObject = msg_send![native, firstResponder];
-            if responder.is_null() {
-                return false;
-            }
-            let is_text: Bool = msg_send![responder, isKindOfClass: class!(NSTextView)];
-            is_text.as_bool()
-        }
+    fn press(key: &str, window: &mut Window, cx: &mut App) {
+        let keystroke = Keystroke::parse(key).expect("known fixture key");
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
     }
 
     let (width, height) = viewport
@@ -560,10 +565,11 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
     let owner =
         crate::editor_context::Owner::current(&state, None).ok_or("missing fixture owner")?;
     let mut selection = crate::editor_context::Report::new(owner.clone(), 1);
-    selection.update("IDE connected", Some(serde_json::json!({
-        "filePath":format!("{DIRECTORY}/example.rs"),
-        "ranges":[{"text":"example","selection":{"start":{"line":1,"character":0},"end":{"line":1,"character":7}}}]
-    })));
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/editor-focus-journey.json"
+    ))
+    .map_err(|error| error.to_string())?;
+    selection.update("IDE connected", Some(fixture["selection"].clone()));
     state.editor_context = Some(selection);
     let fixture = Rc::new(EditorFixture {
         state: RefCell::new(Arc::new(state)),
@@ -589,7 +595,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                 cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
                     Ok(mut desktop) => {
                         desktop.companion.state.open = false;
-                        desktop.draft.edit(DRAFT.into());
+                        desktop.draft.edit(FOCUS_DRAFT.into());
                         desktop.draft_sync = true;
                         desktop.update_inputs();
                         Root(Some(desktop))
@@ -631,7 +637,10 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                     match phase {
                         0 => {
                             let [left, top, width, height] = chip?;
-                            if !desktop.composer.set_selection(5, 7) {
+                            if !desktop
+                                .composer
+                                .set_selection(FOCUS_SELECTION.0, FOCUS_SELECTION.1)
+                            {
                                 return Some(Err(
                                     "could not seed the native composer selection".into()
                                 ));
@@ -679,28 +688,68 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                                 .as_ref()
                                 .is_some_and(|report| report.excluded())
                                 || !desktop.composer.focus_handle(cx).is_focused(window)
-                                || !composer_has_native_focus(&desktop.composer)
+                                || !desktop.composer.is_native_first_responder()
                             {
                                 return None;
                             }
-                            if desktop.composer.text() != DRAFT
-                                || desktop.composer.selection() != (5, 7)
+                            if desktop.composer.text() != FOCUS_DRAFT
+                                || desktop.composer.selection() != FOCUS_SELECTION
                             {
                                 return Some(Err(
                                     "IDE click changed the native draft or selection".into(),
                                 ));
                             }
+                            phase = 2;
+                            None
+                        }
+                        2 => {
+                            if desktop.editor_context_focus.is_focused(window) {
+                                press("space", window, cx);
+                                phase = 3;
+                            } else {
+                                press("tab", window, cx);
+                            }
+                            None
+                        }
+                        3 => {
+                            let toggles = fixture.toggles.borrow();
+                            if toggles.len() == 1 {
+                                return None;
+                            }
+                            if toggles.as_slice() != [owner.clone(), owner.clone()] {
+                                return Some(Err(
+                                    "IDE keyboard action submitted an unexpected owner".into(),
+                                ));
+                            }
+                            if !desktop
+                                .state
+                                .editor_context
+                                .as_ref()
+                                .is_some_and(|report| !report.excluded())
+                                || !desktop.composer.focus_handle(cx).is_focused(window)
+                                || !desktop.composer.is_native_first_responder()
+                            {
+                                return None;
+                            }
+                            if desktop.composer.text() != FOCUS_DRAFT
+                                || desktop.composer.selection() != FOCUS_SELECTION
+                            {
+                                return Some(Err(
+                                    "IDE keyboard action changed the native draft or selection"
+                                        .into(),
+                                ));
+                            }
                             let mut state = fixture.state.borrow_mut();
                             Arc::make_mut(&mut *state).chat.selected_session =
                                 Some("ses_changed".into());
-                            phase = 2;
+                            phase = 4;
                             None
                         }
                         _ if desktop.state.chat.selected_session.as_deref()
                             == Some("ses_changed")
                             && chip.is_none() =>
                         {
-                            Some(if fixture.toggles.borrow().len() == 1 {
+                            Some(if fixture.toggles.borrow().len() == 2 {
                                 Ok(())
                             } else {
                                 Err("a stale IDE chip submitted another toggle".into())
@@ -731,7 +780,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
     let checked = outcome.replace(Ok(()));
     if checked.is_ok() {
         println!(
-            "IDE chip toggled the exact owner, restored native composer focus, and retained the draft."
+            "IDE chip click and Tab then Space toggled the exact owner, restored the native composer, and retained its UTF-16 selection."
         );
     }
     checked

@@ -477,6 +477,8 @@ jobs:
             done
           done
           "$fixture" --editor-focus 1000x600 || outcome=1
+          "$fixture" --plugins-recovery 1000x600 || outcome=1
+          "$fixture" --usage-journey 1000x600 || outcome=1
           exit "$outcome"
 
       - name: Upload synthetic Desktop scene captures

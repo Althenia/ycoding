@@ -1587,6 +1587,50 @@ fn speed_trend(history: &Value) -> Option<String> {
     )
 }
 
+#[cfg(all(target_os = "macos", feature = "visual-fixture"))]
+pub(crate) fn appkit_incident_fixture(query: &Query, fixture: &Value, cleared: bool) -> Report {
+    let (Some(detail), Some(target)) = (query.incident_detail, &query.incident) else {
+        return present(query, &fixture["report"], 0);
+    };
+    let mut report = Report {
+        incident_details: vec![row(target.label(), Vec::new())],
+        ..Report::default()
+    };
+    match detail {
+        IncidentDetail::Recent => {
+            let lines: Vec<_> = entries(&fixture["recent"]["items"])
+                .map(incident_summary)
+                .collect();
+            let lines = if lines.is_empty() {
+                vec!["No recent incidents.".into()]
+            } else {
+                lines
+            };
+            report.incident_details.push(row("Recent incidents", lines));
+        }
+        IncidentDetail::Guidance => {
+            let guidance = &fixture[if cleared {
+                "clearedGuidance"
+            } else {
+                "guidance"
+            }];
+            let text = text(guidance, "text").unwrap_or("No guidance for this model");
+            report
+                .incident_details
+                .push(row("Guidance", vec![text.into()]));
+            let location = &fixture["guidanceQuery"]["location"];
+            if !cleared && let Some(directory) = location["directory"].as_str() {
+                report.guidance_clear = Some(GuidanceClear {
+                    target: target.clone(),
+                    directory: directory.into(),
+                    workspace: location["workspace"].as_str().map(str::to_owned),
+                });
+            }
+        }
+    }
+    report
+}
+
 fn present(query: &Query, value: &Value, now: u64) -> Report {
     let mut report = Report::default();
     if query.view == View::Incidents {

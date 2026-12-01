@@ -487,6 +487,15 @@ impl Input {
         let window: *mut AnyObject = unsafe { msg_send![&*self.editor, window] };
         window.cast()
     }
+    #[cfg(feature = "visual-fixture")]
+    pub(crate) fn is_native_first_responder(&self) -> bool {
+        let window = self.native_window().cast::<AnyObject>();
+        if window.is_null() {
+            return false;
+        }
+        let responder: *const AnyObject = unsafe { msg_send![window, firstResponder] };
+        std::ptr::eq(responder, &*self.editor)
+    }
     pub fn text(&self) -> String {
         let value: *mut AnyObject = unsafe { msg_send![&*self.editor, string] };
         string(value)
