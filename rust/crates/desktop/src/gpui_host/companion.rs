@@ -7,6 +7,9 @@ use crate::{
     ui::DisplayValue,
 };
 
+pub(super) const GOAL_FIELD: &str = "companion-policy-goal-draft";
+const POLICY_TITLE: &str = "Session policy";
+
 #[derive(Clone, Copy)]
 struct PatchDisplay {
     view: presentation::DiffView,
@@ -32,6 +35,7 @@ pub(super) enum Action {
     Disclosure(&'static str),
     GuardrailDetails(usize),
     ChangePolicy(Owner, ui::SessionManage),
+    ResetGoalDraft,
 }
 
 pub(super) struct Panel {
@@ -53,6 +57,7 @@ pub(super) struct Panel {
     full: bool,
     expanded: Vec<&'static str>,
     guardrail_details: Vec<usize>,
+    goal_baseline: Option<(String, String)>,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
 }
 
@@ -82,6 +87,7 @@ impl Panel {
             full: false,
             expanded: Vec::new(),
             guardrail_details: Vec::new(),
+            goal_baseline: None,
             preview: None,
         }
     }
@@ -126,6 +132,22 @@ impl Desktop {
         self.companion.state.open
             && self.visible_companion_tab() == Tab::Changes
             && self.companion.full
+    }
+
+    fn reset_goal_draft(&mut self) {
+        self.inputs.remove(GOAL_FIELD);
+        self.companion.goal_baseline = None;
+    }
+
+    fn policy_goal_draft_matches(&self, change: &ui::SessionManage) -> bool {
+        if let ui::SessionManage::SetGoal { text, previous } = change {
+            self.inputs.contains_key(GOAL_FIELD)
+                && self.companion.expanded.contains(&POLICY_TITLE)
+                && self.field_text(GOAL_FIELD).trim() == text
+                && &self.companion.goal_baseline == previous
+        } else {
+            true
+        }
     }
 
     fn read_companion(&mut self, query: Query) {
@@ -229,6 +251,7 @@ impl Desktop {
             self.companion.patch_scroll = ScrollHandle::new();
             self.companion.patch_layout = None;
             self.companion.expanded.clear();
+            self.reset_goal_draft();
             self.companion.guardrail_details.clear();
             self.read_companion_tab(false);
         }
@@ -365,17 +388,26 @@ impl Desktop {
             Action::Disclosure(label) => {
                 if self.companion.expanded.contains(&label) {
                     self.companion.expanded.retain(|item| *item != label);
+                    if label == POLICY_TITLE {
+                        self.reset_goal_draft();
+                    }
                 } else {
                     self.companion.expanded.push(label);
                 }
                 None
             }
+            Action::ResetGoalDraft => {
+                self.reset_goal_draft();
+                None
+            }
             Action::ChangePolicy(owner, change) => {
                 if was_open
                     && previous == Tab::Context
+                    && self.policy_goal_draft_matches(&change)
                     && let Some(intent) =
                         crate::companion::policy_intent(&self.state, &owner, change.clone())
                 {
+                    let resets_goal = matches!(&change, ui::SessionManage::StopGoal { .. });
                     self.prompt(
                         "Confirm Session action",
                         &change.prompt(),
@@ -385,11 +417,14 @@ impl Desktop {
                         move |root, _, _| {
                             if root.companion.state.open
                                 && root.visible_companion_tab() == Tab::Context
+                                && root.policy_goal_draft_matches(&change)
                                 && crate::companion::policy_intent(&root.state, &owner, change)
                                     .as_ref()
                                     == Some(&intent)
+                                && root.write(intent)
+                                && resets_goal
                             {
-                                root.write(intent);
+                                root.reset_goal_draft();
                             }
                         },
                     );
@@ -415,6 +450,7 @@ impl Desktop {
         let open = self.companion.state.open;
         let tab = self.visible_companion_tab();
         if (was_open && !open) || tab != previous {
+            self.reset_goal_draft();
             self.hide_companion_preview();
         }
         if open && (!was_open || tab != previous) {
@@ -535,6 +571,8 @@ impl Desktop {
         &mut self,
         palette: presentation::ShellPalette,
         available: f32,
+        window: &mut Window,
+        cx: &mut App,
     ) -> gpui::Stateful<Div> {
         let tab = self.visible_companion_tab();
         let full = self.companion_full_changes();
@@ -556,6 +594,29 @@ impl Desktop {
                 }
             }
         }
+        let goal_field = if tab == Tab::Context
+            && !self.state.session_action.busy
+            && self.companion.expanded.contains(&POLICY_TITLE)
+            && let Some(policy) = self.current_companion_policy()
+        {
+            let goal = policy.goal.clone();
+            if !self.inputs.contains_key(GOAL_FIELD)
+                || goal.as_ref().is_some_and(|(text, status)| {
+                    status == "active" && self.field_text(GOAL_FIELD).trim() == text
+                })
+            {
+                self.companion.goal_baseline = goal;
+            }
+            let initial = self
+                .companion
+                .goal_baseline
+                .as_ref()
+                .map_or("", |goal| goal.0.as_str())
+                .to_owned();
+            Some(self.field(GOAL_FIELD, "Goal", &initial, None, window, cx))
+        } else {
+            None
+        };
         let data = self.companion_data();
         let content = if self.state.chat.session.is_none() && self.opening_session.is_none() {
             column().child(tab.new_chat_text())
@@ -568,7 +629,7 @@ impl Desktop {
             match tab {
                 Tab::Activity | Tab::Running => self.companion_activity(data, tab),
                 Tab::Changes => self.companion_changes(data, palette, available),
-                Tab::Context => self.companion_context(data, palette),
+                Tab::Context => self.companion_context(data, palette, goal_field),
             }
         };
         let sender = self.sender.clone();
@@ -1129,6 +1190,7 @@ impl Desktop {
         &self,
         data: Option<&Snapshot>,
         palette: presentation::ShellPalette,
+        goal_field: Option<AnyElement>,
     ) -> Div {
         let transcript = view::visible(
             &self.state.chat.context_transcript,
@@ -1213,7 +1275,7 @@ impl Desktop {
             None,
             super::Action::Intent(Intent::Show(Page::Usage)),
         ));
-        body = self.companion_policy_footer(body);
+        body = self.companion_policy_footer(body, goal_field);
         if let Some(rows) = transcript.map(|data| &data.retained) {
             const LABEL: &str = "Retained transcript messages";
             let open = self.companion.expanded.contains(&LABEL);
@@ -1253,16 +1315,15 @@ impl Desktop {
         context.policy.as_ref().ok()
     }
 
-    fn companion_policy_footer(&self, body: Div) -> Div {
-        const TITLE: &str = "Session policy";
-        let open = self.companion.expanded.contains(&TITLE);
+    fn companion_policy_footer(&self, body: Div, goal_field: Option<AnyElement>) -> Div {
+        let open = self.companion.expanded.contains(&POLICY_TITLE);
         let policy = self.current_companion_policy();
         let (goal, approval, detail) = SessionPolicy::labels(policy);
         let sender = self.sender.clone();
         let footer = div()
             .id("companion-policy-footer")
             .role(Role::Group)
-            .aria_label(TITLE)
+            .aria_label(POLICY_TITLE)
             .flex()
             .flex_wrap()
             .gap_1()
@@ -1270,7 +1331,7 @@ impl Desktop {
                 "companion-policy-goal",
                 goal,
                 Some(open),
-                Action::Disclosure(TITLE),
+                Action::Disclosure(POLICY_TITLE),
             ))
             .child(gpui_view::action_button(
                 "companion-policy-approval".into(),
@@ -1278,12 +1339,12 @@ impl Desktop {
                 detail.clone(),
                 Some(open),
                 Rc::new(move || {
-                    let _ = sender.send(super::Action::Companion(Action::Disclosure(TITLE)));
+                    let _ = sender.send(super::Action::Companion(Action::Disclosure(POLICY_TITLE)));
                 }),
             ));
         let mut body = body.child(footer);
         if open {
-            let mut panel = column().gap_1().child(title(TITLE));
+            let mut panel = column().gap_1().child(title(POLICY_TITLE));
             if let Some(policy) = policy {
                 panel = panel.child(detail);
                 if let Some((goal, _)) = &policy.goal {
@@ -1306,6 +1367,30 @@ impl Desktop {
                             Some(policy.deferred),
                             Action::ChangePolicy(owner.clone(), deferral),
                         ));
+                    }
+                    if let Some(field) = goal_field {
+                        panel = panel.child(title("Goal")).child(field);
+                        let change = ui::SessionManage::SetGoal {
+                            text: self.field_text(GOAL_FIELD).trim().to_owned(),
+                            previous: self.companion.goal_baseline.clone(),
+                        };
+                        if crate::companion::policy_intent(&self.state, owner, change.clone())
+                            .is_some()
+                        {
+                            panel = panel.child(self.companion_button(
+                                "companion-policy-set-goal",
+                                "Set goal",
+                                None,
+                                Action::ChangePolicy(owner.clone(), change),
+                            ));
+                        } else if policy.goal != self.companion.goal_baseline {
+                            panel = panel.child(self.companion_button(
+                                "companion-policy-reload-goal",
+                                "Reload goal",
+                                None,
+                                Action::ResetGoalDraft,
+                            ));
+                        }
                     }
                     if let Some((text, status)) = &policy.goal {
                         let stop = ui::SessionManage::StopGoal {

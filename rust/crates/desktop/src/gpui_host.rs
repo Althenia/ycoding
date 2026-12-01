@@ -1194,14 +1194,15 @@ impl Desktop {
                 window,
                 cx,
                 label,
-                id == "request-field-child",
+                matches!(id.as_str(), "request-field-child" | companion::GOAL_FIELD),
                 Rc::new(move |event| match event {
                     InputEvent::Changed(_) => sender.send(Action::Changed(field.clone())).is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Enter,
                         shift,
                     } => {
-                        if field == "request-field-child" && shift {
+                        if field == companion::GOAL_FIELD || field == "request-field-child" && shift
+                        {
                             return false;
                         }
                         if field == "palette" {
@@ -1288,11 +1289,13 @@ impl Desktop {
         div()
             .flex_none()
             .w_full()
-            .h(px(if id == "request-field-child" {
-                44.
-            } else {
-                29.
-            }))
+            .h(px(
+                if matches!(id, "request-field-child" | companion::GOAL_FIELD) {
+                    44.
+                } else {
+                    29.
+                },
+            ))
             .when(self.appearance_dialog.is_none(), |field| {
                 field.child(self.inputs[id].view())
             })
@@ -2962,7 +2965,7 @@ impl Desktop {
                 - rail_width;
             companion::layout(
                 content,
-                self.companion_panel(palette, available),
+                self.companion_panel(palette, available, window, cx),
                 self.companion.docked,
                 full,
             )

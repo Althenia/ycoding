@@ -58,6 +58,9 @@ pub(crate) fn policy_intent(
                     .as_ref()
                     .is_some_and(|goal| &goal.0 == text && &goal.1 == status)
         }
+        crate::ui::SessionManage::SetGoal { text, previous } => {
+            !text.is_empty() && text.trim() == text && &policy.goal == previous
+        }
         _ => false,
     };
     if !matches_report {

@@ -570,8 +570,17 @@ pub enum SessionManage {
     Unarchive,
     Background,
     Defer,
-    SetDeferral { expected: bool },
-    StopGoal { text: String, status: String },
+    SetDeferral {
+        expected: bool,
+    },
+    StopGoal {
+        text: String,
+        status: String,
+    },
+    SetGoal {
+        text: String,
+        previous: Option<(String, String)>,
+    },
     Delete,
     Compact,
     Redo,
@@ -625,6 +634,7 @@ impl SessionManage {
             Self::Background => "background",
             Self::Defer | Self::SetDeferral { .. } => "defer",
             Self::StopGoal { .. } => "stop goal",
+            Self::SetGoal { .. } => "set goal",
             Self::Delete => "delete",
             Self::Compact => "compact",
             Self::Redo | Self::RedoAt(_) => "redo",
@@ -638,13 +648,14 @@ impl SessionManage {
     pub(crate) fn changes_policy(&self) -> bool {
         matches!(
             self,
-            Self::Defer | Self::SetDeferral { .. } | Self::StopGoal { .. }
+            Self::Defer | Self::SetDeferral { .. } | Self::StopGoal { .. } | Self::SetGoal { .. }
         )
     }
 
     pub fn prompt(&self) -> String {
         match self {
             Self::StopGoal { .. } => "Stop the Session goal? Its text will be retained.".into(),
+            Self::SetGoal { .. } => "Replace the Session goal with this text?".into(),
             Self::SetDeferral { expected: true } => "Disable deferral of unresolved decisions?".into(),
             Self::SetDeferral { expected: false } => "Enable persistent deferral of unresolved decisions?".into(),
             Self::Delete => "Permanently delete this Session and its descendants?".into(),

@@ -1398,11 +1398,46 @@ pub(super) struct AppearanceDialog {
     close: FocusHandle,
     motion: FocusHandle,
     scroll: ScrollHandle,
+    targets: AppearanceTargets,
     animate_open: bool,
     pub(super) closing: bool,
 }
 
 const APPEARANCE_EXIT: Duration = Duration::from_millis(140);
+const APPEARANCE_SCROLL_TARGETS: usize = palette::THEMES.len() + 1;
+type AppearanceTargets =
+    Rc<RefCell<[Option<gpui::Bounds<gpui::Pixels>>; APPEARANCE_SCROLL_TARGETS]>>;
+
+fn reveal_appearance_target(
+    scroll: &ScrollHandle,
+    targets: &AppearanceTargets,
+    index: usize,
+) -> bool {
+    let Some(target) = targets.borrow()[index] else {
+        return false;
+    };
+    let viewport = scroll.bounds();
+    let delta = if target.top() < viewport.top() {
+        viewport.top() - target.top()
+    } else if target.bottom() > viewport.bottom() {
+        viewport.bottom() - target.bottom()
+    } else {
+        return true;
+    };
+    let mut offset = scroll.offset();
+    offset.y += delta;
+    scroll.set_offset(offset);
+    true
+}
+
+fn appearance_target_probe(targets: AppearanceTargets, index: usize) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, _, _| targets.borrow_mut()[index] = Some(bounds),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
 
 impl AppearanceDialog {
     fn open(
@@ -1417,6 +1452,7 @@ impl AppearanceDialog {
             close: cx.focus_handle().tab_stop(true),
             motion: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
+            targets: Default::default(),
             animate_open: appearance.animations && !cx.reduce_motion(),
             closing: false,
         };
@@ -1425,6 +1461,19 @@ impl AppearanceDialog {
             .position(|(id, _, _)| *id == appearance.theme)
             .unwrap_or(0);
         window.focus(&dialog.themes[selected], cx);
+        let scroll = dialog.scroll.clone();
+        let targets = dialog.targets.clone();
+        let focused = dialog.themes[selected].clone();
+        window.on_next_frame(move |window, _| {
+            if focused.is_focused(window) && !reveal_appearance_target(&scroll, &targets, selected)
+            {
+                window.on_next_frame(move |window, _| {
+                    if focused.is_focused(window) {
+                        reveal_appearance_target(&scroll, &targets, selected);
+                    }
+                });
+            }
+        });
         dialog
     }
 
@@ -1497,6 +1546,7 @@ pub(super) fn appearance_panel(
     let keyboard = sender.clone();
     let backdrop = sender.clone();
     let scroll = dialog.scroll.clone();
+    let targets = dialog.targets.clone();
     let focus_order: Vec<_> = std::iter::once(&dialog.close)
         .chain(&dialog.themes)
         .chain(std::iter::once(&dialog.motion))
@@ -1522,7 +1572,12 @@ pub(super) fn appearance_panel(
         }),
     )
     .debug_selector(|| "appearance-animations".into())
-    .track_focus(&dialog.motion);
+    .track_focus(&dialog.motion)
+    .relative()
+    .child(appearance_target_probe(
+        dialog.targets.clone(),
+        APPEARANCE_SCROLL_TARGETS - 1,
+    ));
     let close = gpui_view::action_button(
         "appearance-close".into(),
         "Close".into(),
@@ -1575,10 +1630,8 @@ pub(super) fn appearance_panel(
                         (None, false) => 0,
                     };
                     window.focus(&focus_order[next], cx);
-                    if next == focus_order.len() - 1 {
-                        scroll.scroll_to_bottom();
-                    } else if next <= 1 {
-                        scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    if let Some(index) = next.checked_sub(1) {
+                        reveal_appearance_target(&scroll, &targets, index);
                     }
                 }
                 _ => return,
@@ -1617,6 +1670,7 @@ pub(super) fn appearance_panel(
                             appearance.theme,
                             sender,
                             &dialog.themes,
+                            Some(&dialog.targets),
                         ))
                         .when_some(notice, |body, notice| {
                             body.child(
@@ -1688,9 +1742,12 @@ fn color_scheme_choices(
     selected: &str,
     sender: mpsc::UnboundedSender<Action>,
     focus: &[FocusHandle; palette::THEMES.len()],
+    targets: Option<&AppearanceTargets>,
 ) -> Div {
     let mut choices = div().flex().flex_wrap().gap_2();
-    for ((theme, name, description), focus) in palette::THEMES.into_iter().zip(focus) {
+    for (index, ((theme, name, description), focus)) in
+        palette::THEMES.into_iter().zip(focus).enumerate()
+    {
         let mut preview = div().flex().gap_1();
         for &system_dark in if theme == "system" {
             &[false, true][..]
@@ -1745,6 +1802,10 @@ fn color_scheme_choices(
             )
             .debug_selector(|| format!("color-scheme-{theme}"))
             .track_focus(focus)
+            .relative()
+            .when_some(targets, |button, targets| {
+                button.child(appearance_target_probe(targets.clone(), index))
+            })
             .w(px(220.))
             .max_w_full(),
         );
@@ -1971,7 +2032,7 @@ mod appearance_tests {
 
         impl Render for Appearance {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                color_scheme_choices("system", self.sender.clone(), &self.focus)
+                color_scheme_choices("system", self.sender.clone(), &self.focus, None)
             }
         }
 
@@ -2107,6 +2168,7 @@ mod appearance_tests {
                 close: cx.focus_handle().tab_stop(true),
                 motion: cx.focus_handle().tab_stop(true),
                 scroll: ScrollHandle::new(),
+                targets: Default::default(),
                 animate_open: false,
                 closing: false,
             },
@@ -2139,6 +2201,17 @@ mod appearance_tests {
         ));
         cx.simulate_keystrokes("escape");
         assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| window.focus(&fixture.dialog.close, cx))
+        });
+        cx.simulate_keystrokes("shift-tab");
+        let body = cx.debug_bounds("appearance-themes").unwrap();
+        let motion_center = cx.debug_bounds("appearance-animations").unwrap().center();
+        assert!(motion_center.y >= body.top() && motion_center.y < body.bottom());
+        cx.simulate_keystrokes("shift-tab");
+        let last_theme = format!("color-scheme-{}", palette::THEMES.last().unwrap().0);
+        let theme_center = cx.debug_bounds(&last_theme).unwrap().center();
+        assert!(theme_center.y >= body.top() && theme_center.y < body.bottom());
         cx.update(|_, cx| {
             fixture.update(cx, |fixture, cx| {
                 fixture.dialog.scroll.scroll_to_bottom();
