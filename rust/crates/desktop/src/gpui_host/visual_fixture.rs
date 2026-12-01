@@ -621,6 +621,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
+                let mut queued_key = None;
                 let step = window.update(cx, |root, window, cx| {
                     let Some(desktop) = root.0.as_mut() else {
                         return Some(Err("IDE focus fixture desktop did not initialize".into()));
@@ -704,10 +705,10 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                         }
                         2 => {
                             if desktop.editor_context_focus.is_focused(window) {
-                                press("space", window, cx);
+                                queued_key = Some("space");
                                 phase = 3;
                             } else {
-                                press("tab", window, cx);
+                                queued_key = Some("tab");
                             }
                             None
                         }
@@ -764,7 +765,21 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                         cx.update(|cx| cx.quit());
                         return;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if let Some(key) = queued_key {
+                            // A key handler can update Root synchronously. Release the
+                            // typed Root borrow before dispatching native input.
+                            let handle = gpui::AnyWindowHandle::from(window);
+                            if let Err(error) =
+                                handle.update(cx, |_, window, cx| press(key, window, cx))
+                            {
+                                *result.borrow_mut() =
+                                    Err(format!("dispatch IDE focus fixture key: {error}"));
+                                cx.update(|cx| cx.quit());
+                                return;
+                            }
+                        }
+                    }
                     Err(error) => {
                         *result.borrow_mut() = Err(format!("update IDE focus fixture: {error}"));
                         cx.update(|cx| cx.quit());
