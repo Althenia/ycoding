@@ -322,17 +322,22 @@ impl Workspaces {
         current: &str,
     ) -> Outcome {
         if let Some(dirty) = &mut self.dirty_copy {
-            if let Some(confirmed) = dirty.confirmation.key(key)
+            let confirmation = match key {
+                Key::Left => dirty.confirmation.key(&Key::Up),
+                Key::Right => dirty.confirmation.key(&Key::Down),
+                _ => dirty.confirmation.key(key),
+            };
+            if let Some(confirmed) = confirmation
                 && let Some(dirty) = self.dirty_copy.take()
+                && confirmed
+                && self.deletable(&dirty.project, &dirty.directory, current)
             {
-                if confirmed && self.deletable(&dirty.project, &dirty.directory, current) {
-                    self.pending_delete = Some((
-                        dirty.project.clone(),
-                        dirty.directory.clone(),
-                        Write::ForceDeleteCopy,
-                    ));
-                    return Outcome::ForceDeleteCopy(dirty.project, dirty.directory);
-                }
+                self.pending_delete = Some((
+                    dirty.project.clone(),
+                    dirty.directory.clone(),
+                    Write::ForceDeleteCopy,
+                ));
+                return Outcome::ForceDeleteCopy(dirty.project, dirty.directory);
             }
             return Outcome::None;
         }
@@ -1367,6 +1372,10 @@ mod tests {
                 .iter()
                 .any(|line| line.text.contains("notes.txt"))
         );
+        assert!(matches!(
+            state.key(&Key::Left, 80, "/srv/app"),
+            Outcome::None
+        ));
         assert!(matches!(
             state.key(&Key::Enter, 80, "/srv/app"),
             Outcome::None
