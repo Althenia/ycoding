@@ -241,8 +241,8 @@ impl Engine {
             .prober
             .baseline(&run.task, &base.harness, left)
             .await?;
-        run.spent.tokens += baseline.tokens;
-        run.spent.latency_ms += baseline.latency_ms;
+        run.spent.tokens = run.spent.tokens.saturating_add(baseline.tokens);
+        run.spent.latency_ms = run.spent.latency_ms.saturating_add(baseline.latency_ms);
         let insufficient = self.insufficient(&baseline);
         self.emit(
             &run.task.session,
@@ -273,7 +273,8 @@ impl Engine {
             return Ok(Round::Stopped(Stage::Propose, "no-candidates"));
         }
         let (probed, executions) = self.probe(run, &replay, candidates).await;
-        if executions.is_empty() {
+        if probed.is_empty() {
+            run.probes.extend(executions);
             return Ok(Round::Stopped(Stage::Probe, "no-probe-results"));
         }
         let proposal = self
@@ -352,8 +353,8 @@ impl Engine {
                     ),
                     Ok(execution) => (
                         format!("mismatched-execution: {}", execution.candidate),
-                        0,
-                        0,
+                        execution.tokens,
+                        execution.latency_ms,
                     ),
                     Err(error) => (format!("error: {error}"), 0, 0),
                 };
@@ -367,16 +368,21 @@ impl Engine {
                         latency_ms,
                     },
                 );
-                if let Ok(execution) = result
-                    && execution.candidate == candidate.id
-                {
-                    run.spent.tokens += execution.tokens;
+                if let Ok(execution) = result {
+                    run.spent.tokens = run.spent.tokens.saturating_add(execution.tokens);
                     slowest = slowest.max(execution.latency_ms);
-                    probed.push(candidate.clone());
-                    executions.push(execution);
+                    if execution.candidate == candidate.id {
+                        if matches!(execution.outcome, Outcome::Completed)
+                            && execution.tokens <= share.tokens
+                            && execution.latency_ms <= share.latency_ms
+                        {
+                            probed.push(candidate.clone());
+                        }
+                        executions.push(execution);
+                    }
                 }
             }
-            run.spent.latency_ms += slowest;
+            run.spent.latency_ms = run.spent.latency_ms.saturating_add(slowest);
         }
         (probed, executions)
     }
