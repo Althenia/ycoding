@@ -1803,6 +1803,7 @@ impl Factory {
             let harness = ycoding_core::session::harness_config::resolve(prepared.disk.values("harness"))
                 .map_err(|_| unavailable("harness configuration"))?
                 .filter(|harness| harness.settings.mode != ycoding_core::harness::Mode::Disabled);
+            let repository_resources = repository_resource_path(roots, repository.as_ref())?;
             let attachments = Arc::new(
                 attachment_store::Store::new(roots.data.clone())
                     .map_err(|_| unavailable("managed attachments"))?,
@@ -2036,6 +2037,7 @@ impl Factory {
                 home: roots.home.clone(),
                 directory: directory.clone(),
                 references: (*references).clone(),
+                repository_resources,
             });
             let agents = services.agents.clone();
             agents.publish(post.agents(&resources.agents)?);
@@ -2533,9 +2535,27 @@ fn harness_versions(
         &repository.worktree,
     )
     .map_err(|_| unavailable("harness repository key"))?;
-    Ok(Some(ycoding_core::harness::FileVersions::new(
-        roots.data.join("harness").join(key),
-    )))
+    Ok(Some(
+        ycoding_core::harness::FileVersions::new(roots.state.join("harness").join(&key))
+            .with_previous_directory(roots.data.join("harness").join(key)),
+    ))
+}
+
+fn repository_resource_path(
+    roots: &config::Roots,
+    repository: Option<&git::Repository>,
+) -> Result<Option<std::path::PathBuf>, Failure> {
+    repository
+        .map(|repository| {
+            ycoding_core::platform::worktree::repository_key(
+                repository,
+                "repository resources",
+                &repository.worktree,
+            )
+            .map(|key| roots.config.join("repos").join(key))
+            .map_err(|_| unavailable("repository resource key"))
+        })
+        .transpose()
 }
 
 impl Factory {
@@ -3739,6 +3759,7 @@ struct ConfigurationStage {
     home: std::path::PathBuf,
     directory: std::path::PathBuf,
     references: reference::Service,
+    repository_resources: Option<std::path::PathBuf>,
 }
 
 impl ConfigurationStage {
@@ -3768,6 +3789,11 @@ impl ConfigurationStage {
     fn skills(&self, transformed: &skill::Service) -> Result<skill::Service, Failure> {
         let mut configured = transformed.clone();
         configured.event_source = Default::default();
+        if let Some(root) = &self.repository_resources {
+            configured
+                .directory_source(&root.join("skills"))
+                .map_err(|_| unavailable("repository skill configuration"))?;
+        }
         configured
             .configure(&self.disk.entries, &self.directory, &self.home)
             .map_err(|_| unavailable("skill configuration"))?;

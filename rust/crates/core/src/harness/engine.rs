@@ -1,8 +1,8 @@
 use super::{
     Basis, Budget, Candidate, Ceiling, Completion, Composition, Controller, Detail, Edit, Error,
     Event, Events, Execution, Experience, Experiences, Mode, Observation, Outcome, Pending,
-    Prepared, Prober, Proposer, Reflection, Replay, Settings, Stage, Strategy, Task, Version,
-    VersionId, Versions, rules, service::effective,
+    Prepared, PriorEvidence, Prober, Proposer, Reflection, Replay, Settings, Stage, Strategy, Task,
+    Version, VersionId, Versions, rules, service::effective,
 };
 use crate::resources::memory::format::sha256;
 use std::{
@@ -50,6 +50,14 @@ struct Run {
 }
 
 impl Run {
+    fn prior(&self) -> PriorEvidence<'_> {
+        PriorEvidence {
+            probes: &self.probes,
+            composition: self.composition.as_ref(),
+            lessons: &self.lessons,
+        }
+    }
+
     fn left(&self) -> Budget {
         Budget {
             tokens: self.budget.tokens.saturating_sub(self.spent.tokens),
@@ -118,10 +126,12 @@ impl Engine {
     }
 
     async fn run(&self, task: Task, ceiling: Ceiling) -> Result<Prepared, Error> {
-        let origin = self.parts.versions.current().await?;
+        let head = self.parts.versions.current().await?;
         if self.settings.mode == Mode::Disabled {
-            return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", origin, &[]));
+            return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", head, &[]));
         }
+        // The repository head is lineage, while each task starts on the configured baseline.
+        let origin = rules::genesis();
         let budget = effective(&self.settings);
         if exhausted(&budget) {
             return Err(Error::Budget("no tokens or latency are allowed".into()));
@@ -160,8 +170,8 @@ impl Engine {
                     let harness = rules::admit(&run.ceiling, &working.harness, &edits)?;
                     adopted.extend(edits);
                     working = Version {
-                        id: rules::identify(Some(&origin.id), &harness),
-                        parent: Some(origin.id.clone()),
+                        id: rules::identify(Some(&head.id), &harness),
+                        parent: Some(head.id.clone()),
                         harness,
                         edits: adopted.clone(),
                         created_at: (self.clock)(),
@@ -191,19 +201,14 @@ impl Engine {
                 &lessons,
             ));
         }
-        match self
-            .parts
-            .versions
-            .publish(working.clone(), &origin.id)
-            .await
-        {
+        match self.parts.versions.publish(working.clone(), &head.id).await {
             Ok(()) => {
                 self.emit(
                     &task.session,
                     Stage::Adopt,
                     Detail::Adopted {
                         version: working.id.clone(),
-                        parent: origin.id,
+                        parent: head.id,
                     },
                 );
                 Ok(Prepared {
@@ -214,17 +219,14 @@ impl Engine {
                     lessons,
                 })
             }
-            Err(Error::Conflict(reason)) => {
-                let current = self.parts.versions.current().await?;
-                Ok(self.skipped(
-                    Some(run),
-                    &task,
-                    Stage::Adopt,
-                    format!("conflict: {reason}"),
-                    current,
-                    &lessons,
-                ))
-            }
+            Err(Error::Conflict(reason)) => Ok(self.skipped(
+                Some(run),
+                &task,
+                Stage::Adopt,
+                format!("conflict: {reason}"),
+                origin,
+                &lessons,
+            )),
             Err(error) => Err(error),
         }
     }
@@ -257,13 +259,7 @@ impl Engine {
         let proposed = self
             .parts
             .proposer
-            .propose(
-                &run.task,
-                base,
-                &baseline,
-                &run.lessons,
-                self.settings.steps,
-            )
+            .propose(&run.task, base, &baseline, run.prior(), self.settings.steps)
             .await?;
         let candidates = screen(proposed, base, &run.ceiling, self.settings.steps);
         self.emit(
@@ -280,12 +276,19 @@ impl Engine {
         if executions.is_empty() {
             return Ok(Round::Stopped(Stage::Probe, "no-probe-results"));
         }
-        run.probes.extend(executions.iter().cloned());
         let proposal = self
             .parts
             .proposer
-            .compose(&run.task, base, &baseline, &executions, &probed)
+            .compose(
+                &run.task,
+                base,
+                &baseline,
+                &executions,
+                &probed,
+                run.prior(),
+            )
             .await?;
+        run.probes.extend(executions);
         let (kept, dropped) = judge(&proposal, &probed, &run.ceiling, &base.harness);
         self.emit(
             &run.task.session,

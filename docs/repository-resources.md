@@ -256,6 +256,8 @@ MCP prompts also appear as commands. A configured or Markdown command with the s
 
 ## Skills
 
+For Git Locations, the native runtime also discovers skills in `<global config>/repos/<repo_id>/skills/`. Existing configured skill sources, including `<global config>/skills/`, override matching IDs from this directory. The skill's location identifies its winning source, and the catalog applies configured skill capabilities.
+
 Skills are reusable instruction bundles discovered from local directories or configured HTTP(S) sources.
 
 ### Sources

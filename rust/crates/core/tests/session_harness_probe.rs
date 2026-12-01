@@ -320,7 +320,7 @@ async fn propose_returns_well_formed_candidates_up_to_the_count() {
     let baseline = execution("baseline", Outcome::Completed, "a reply");
     let task = task(INJECTION, &[]);
     let candidates = proposer
-        .propose(&task, &base, &baseline, &[], 2)
+        .propose(&task, &base, &baseline, Default::default(), 2)
         .await
         .unwrap();
     assert_eq!(candidates.len(), 2);
@@ -338,14 +338,20 @@ async fn propose_returns_well_formed_candidates_up_to_the_count() {
         rules::apply(&base.harness, &candidates[1].edits)
     );
     let domain = proposer
-        .propose(&self::task("x", &["rust"]), &base, &baseline, &[], 8)
+        .propose(
+            &self::task("x", &["rust"]),
+            &base,
+            &baseline,
+            Default::default(),
+            8,
+        )
         .await
         .unwrap();
     assert_eq!(domain.len(), 3);
     assert!(domain.iter().all(|c| c.origin == Origin::Domain));
     assert_eq!(
         proposer
-            .propose(&task, &base, &baseline, &[], 0)
+            .propose(&task, &base, &baseline, Default::default(), 0)
             .await
             .unwrap(),
         vec![]
@@ -369,7 +375,7 @@ async fn propose_quotes_untrusted_text_and_survives_malformed_output() {
     for _ in 0..4 {
         assert!(
             proposer
-                .propose(&task, &base, &baseline, &[], 3)
+                .propose(&task, &base, &baseline, Default::default(), 3)
                 .await
                 .unwrap()
                 .is_empty()
@@ -431,7 +437,14 @@ async fn compose_binds_evidence_only_to_an_exact_edit_index() {
     let (base, candidates, probes) = compose_inputs();
     let baseline = execution("baseline", Outcome::Completed, "no checks suggested");
     let composition = proposer
-        .compose(&task("fix", &[]), &base, &baseline, &probes, &candidates)
+        .compose(
+            &task("fix", &[]),
+            &base,
+            &baseline,
+            &probes,
+            &candidates,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(composition.kept, candidates[0].edits);
@@ -467,6 +480,7 @@ async fn compose_keeps_only_edits_with_evidence_and_a_completed_probe() {
             &baseline,
             &probes,
             &candidates,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -510,14 +524,28 @@ async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() 
     let baseline = execution("baseline", Outcome::Completed, "reply");
     let task = task("fix", &[]);
     let judged = proposer
-        .compose(&task, &base, &baseline, &probes, &candidates)
+        .compose(
+            &task,
+            &base,
+            &baseline,
+            &probes,
+            &candidates,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(judged.kept.is_empty() && judged.contrasts.is_empty());
     assert_eq!(judged.dropped.len(), 3);
     for _ in 0..2 {
         let nothing = proposer
-            .compose(&task, &base, &baseline, &probes, &candidates)
+            .compose(
+                &task,
+                &base,
+                &baseline,
+                &probes,
+                &candidates,
+                Default::default(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -530,7 +558,14 @@ async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() 
         );
     }
     let dropped = proposer
-        .compose(&task, &base, &baseline, &probes, &candidates)
+        .compose(
+            &task,
+            &base,
+            &baseline,
+            &probes,
+            &candidates,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(dropped.kept.is_empty());
@@ -546,7 +581,7 @@ async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() 
     );
     assert_eq!(
         proposer
-            .compose(&task, &base, &baseline, &[], &[])
+            .compose(&task, &base, &baseline, &[], &[], Default::default())
             .await
             .unwrap()
             .kept,

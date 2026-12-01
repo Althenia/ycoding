@@ -12,8 +12,8 @@ use ycoding_core::{
         Applicability, Basis, Budget, Candidate, Ceiling, Change, Completion, Component,
         Composition, Contrast, Controller, Detail, Edit, Engine, Error, Event, Events, Evidence,
         Execution, Experience, Experiences, FileVersions, Harness, MemoryExperiences, Mode,
-        Observation, Op, Origin, Outcome, Parts, Pending, Prober, Proposer, Replay, Settings,
-        Signal, Stage, Strategy, Task, Version, VersionId, Versions, rules,
+        Observation, Op, Origin, Outcome, Parts, Pending, PriorEvidence, Prober, Proposer, Replay,
+        Settings, Signal, Stage, Strategy, Task, Version, VersionId, Versions, rules,
     },
     resources::memory::{
         Limits, Options, Repository, Scope, Service,
@@ -91,6 +91,7 @@ struct Proposing {
     composition: Option<Composition>,
     reflection: Vec<Experience>,
     proposed: Mutex<Vec<(usize, usize)>>,
+    earlier_probes: Mutex<Vec<usize>>,
     reflected: AtomicUsize,
 }
 
@@ -100,10 +101,14 @@ impl Proposer for Proposing {
         _task: &Task,
         base: &Version,
         _baseline: &Execution,
-        lessons: &[Experience],
+        prior: PriorEvidence<'_>,
         count: usize,
     ) -> Pending<'_, Vec<Candidate>> {
-        self.proposed.lock().unwrap().push((count, lessons.len()));
+        self.proposed
+            .lock()
+            .unwrap()
+            .push((count, prior.lessons.len()));
+        self.earlier_probes.lock().unwrap().push(prior.probes.len());
         let candidates = (self.candidates)(base);
         Box::pin(async move { Ok(candidates) })
     }
@@ -114,6 +119,7 @@ impl Proposer for Proposing {
         _baseline: &Execution,
         _probes: &[Execution],
         candidates: &[Candidate],
+        _prior: PriorEvidence<'_>,
     ) -> Pending<'_, Composition> {
         let composition = self.composition.clone().unwrap_or_else(|| {
             let edits = candidates
@@ -349,6 +355,7 @@ impl Setup {
             composition: self.composition,
             reflection: self.reflection,
             proposed: Mutex::default(),
+            earlier_probes: Mutex::default(),
             reflected: AtomicUsize::new(0),
         });
         let probing = Arc::new(Probing {
@@ -663,10 +670,10 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
             task: &Task,
             base: &Version,
             baseline: &Execution,
-            lessons: &[Experience],
+            prior: PriorEvidence<'_>,
             count: usize,
         ) -> Pending<'_, Vec<Candidate>> {
-            self.0.propose(task, base, baseline, lessons, count)
+            self.0.propose(task, base, baseline, prior, count)
         }
         fn compose(
             &self,
@@ -675,6 +682,7 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
             _baseline: &Execution,
             _probes: &[Execution],
             candidates: &[Candidate],
+            _prior: PriorEvidence<'_>,
         ) -> Pending<'_, Composition> {
             let probed = candidates[0].edits.clone();
             let unprobed = edit(Component::Memory, "unprobed", "x");
@@ -704,6 +712,7 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
         composition: None,
         reflection: vec![],
         proposed: Mutex::default(),
+        earlier_probes: Mutex::default(),
         reflected: AtomicUsize::new(0),
     }));
     let engine = Engine::new(
@@ -962,7 +971,7 @@ async fn probes_run_concurrently_inside_the_token_budget() {
 }
 
 #[tokio::test]
-async fn a_rival_publication_wins_and_the_session_continues_on_it() {
+async fn a_rival_publication_wins_and_the_session_keeps_its_baseline() {
     let rival_harness = Harness {
         items: [(
             Component::Memory,
@@ -986,7 +995,7 @@ async fn a_rival_publication_wins_and_the_session_continues_on_it() {
     setup.rival = Some(rival.clone());
     let rig = setup.rig();
     let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
-    assert_eq!(prepared.version, rival);
+    assert_eq!(prepared.version, genesis);
     assert!(prepared.adopted.is_empty());
     assert!(matches!(
         rig.events.details().last(),
@@ -1056,6 +1065,7 @@ async fn sequential_mode_builds_on_each_round_and_publishes_once() {
     let genesis = rules::genesis();
     let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
     assert_eq!(rig.probing.baselines.load(Ordering::SeqCst), 2);
+    assert_eq!(*rig.proposing.earlier_probes.lock().unwrap(), [0, 1]);
     assert_eq!(prepared.version.parent, Some(genesis.id.clone()));
     assert_eq!(prepared.adopted.len(), 2);
     assert_eq!(prepared.version.edits, prepared.adopted);
@@ -1073,6 +1083,35 @@ async fn sequential_mode_builds_on_each_round_and_publishes_once() {
         .filter(|detail| matches!(detail, Detail::Adopted { .. }))
         .count();
     assert_eq!(adoptions, 1);
+}
+
+#[tokio::test]
+async fn the_next_task_does_not_inherit_a_published_execution_harness() {
+    let rig = Setup::new(Box::new({
+        let calls = AtomicUsize::new(0);
+        move |base| {
+            assert_eq!(*base, rules::genesis());
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![candidate(
+                    "first-task",
+                    base,
+                    vec![edit(Component::SystemPrompt, "first", "one")],
+                )]
+            } else {
+                vec![]
+            }
+        }
+    }))
+    .rig();
+    let first = rig.engine.prepare(task(), ceiling()).await.unwrap();
+    assert!(!first.adopted.is_empty());
+    let next = Task {
+        session: session::Id::new("ses_next").unwrap(),
+        ..task()
+    };
+    let second = rig.engine.prepare(next, ceiling()).await.unwrap();
+    assert_eq!(second.version, rules::genesis());
+    assert_eq!(rig.engine.current().await.unwrap(), first.version);
 }
 
 #[tokio::test]

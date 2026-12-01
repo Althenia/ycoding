@@ -14,6 +14,7 @@ const VERSIONS: &str = "versions";
 
 pub struct FileVersions {
     directory: PathBuf,
+    previous_directory: Option<PathBuf>,
     guard: Mutex<()>,
 }
 
@@ -21,16 +22,31 @@ impl FileVersions {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            previous_directory: None,
             guard: Mutex::new(()),
         }
     }
 
+    pub fn with_previous_directory(mut self, directory: PathBuf) -> Self {
+        self.previous_directory = Some(directory);
+        self
+    }
+
     fn current_id(&self) -> Result<VersionId, Error> {
-        match fs::read_to_string(self.directory.join(CURRENT)) {
-            Ok(text) => valid(text.trim()).map(|id| VersionId(id.to_owned())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(rules::genesis().id),
-            Err(error) => Err(unavailable(error)),
+        self.read(Path::new(CURRENT))?
+            .map(|text| valid(text.trim()).map(|id| VersionId(id.to_owned())))
+            .unwrap_or_else(|| Ok(rules::genesis().id))
+    }
+
+    fn read(&self, path: &Path) -> Result<Option<String>, Error> {
+        for directory in std::iter::once(&self.directory).chain(self.previous_directory.iter()) {
+            match fs::read_to_string(directory.join(path)) {
+                Ok(text) => return Ok(Some(text)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(unavailable(error)),
+            }
         }
+        Ok(None)
     }
 
     fn load(&self, id: &VersionId) -> Result<Option<Version>, Error> {
@@ -38,8 +54,8 @@ impl FileVersions {
             return Ok(Some(rules::genesis()));
         }
         let id = valid(&id.0)?;
-        match fs::read_to_string(self.directory.join(VERSIONS).join(format!("{id}.json"))) {
-            Ok(text) => {
+        match self.read(&Path::new(VERSIONS).join(format!("{id}.json")))? {
+            Some(text) => {
                 let version = decode(&text)?;
                 if version.id.0 != id {
                     return Err(Error::Invalid(format!(
@@ -53,8 +69,7 @@ impl FileVersions {
                 }
                 Ok(Some(version))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(unavailable(error)),
+            None => Ok(None),
         }
     }
 

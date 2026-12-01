@@ -6,7 +6,7 @@ The harness module (`rust/crates/core/src/harness`) lets a session adapt its own
 
 A `Harness` maps each `Component` to a list of `Item`s (a key and its content). A `Version` is an immutable snapshot with a content-addressed id (`hv_` plus 32 hex characters of the SHA-256 of the parent id and the canonical harness), its parent, the edits that produced it, a creation time and the session that adopted it. The empty harness is the root version and always exists.
 
-Versions live under `<YCoding data directory>/harness/<repo_id>`. The repository ID is `repo_` followed by the lowercase hexadecimal SHA-256 of the canonical Git common-directory path. Linked worktrees share the same ID and version store. The runtime does not read or migrate state from the unscoped `harness` directory.
+The runtime writes versions under `<YCoding state directory>/harness/<repo_id>`. The repository ID is `repo_` followed by the lowercase hexadecimal SHA-256 of the canonical Git common-directory path. Linked worktrees share the same ID and version store. For revisions created in the data directory, the runtime reads a missing pointer or version from `<YCoding data directory>/harness/<repo_id>`. It ignores unscoped harness state.
 
 `FileVersions` stores one JSON file per version plus a `current` pointer. Both a direct version read and a read through `current` reject a stored version if its embedded ID differs from the requested ID or if its parent and harness do not reproduce that ID. A store without a `current` pointer starts at the empty root version; a pointer to a missing version is an error.
 
@@ -25,12 +25,14 @@ Versions live under `<YCoding data directory>/harness/<repo_id>`. The repository
 
 ## Round
 
+Task adaptation and reflection are separate loops. Every task starts with the ordinary runtime resources and an empty set of generated edits. A prior published version is used for lineage and conflict detection. The task can reuse evidence-backed lessons through the proposal and composition inputs.
+
 1. **Baseline.** `Prober::baseline` runs the task on the base harness and returns an `Execution` (outcome, tokens, latency, signal counts) plus a `Replay` the probes reuse.
-2. **Propose.** `Proposer::propose` receives the task, the base version, the baseline and the recalled experiences, and returns at most `steps` candidates. The engine truncates anything beyond that, drops candidates for another base, duplicate ids and empty edit lists, and recomputes each candidate's harness from its edits.
+2. **Propose.** The proposer receives the task, the base version, the current baseline, recalled lessons with evidence and recent earlier probe results. It can propose separate invariant and domain edits within `steps`. The scope describes where an edit applies. The same authorization ceiling applies to both. The engine drops candidates beyond the limit, candidates for another base, duplicates and empty edits, then recomputes each candidate's harness from its edits.
 3. **Authorize.** Every candidate edit is checked against the `Ceiling` before it is probed (see below). A candidate with any rejected edit is dropped whole.
 4. **Probe.** In `sequential` mode, the engine waits for each probe to finish before starting the next. In `parallel` mode and when `adaptive` mode runs probes, candidates run in chunks of up to `max_concurrency`. The engine divides the remaining token budget equally among the probes in each chunk. It starts the chunk only if each probe can receive at least one token and latency budget remains. Tokens add up across probes, and latency adds the slowest probe per chunk.
 5. **Compose.** `Proposer::compose` selects the edits to keep. The engine keeps an edit only when it appears in a probed candidate, has a contrast with non-empty `better` evidence and a non-empty observation, and passes authorization again against the running harness. The composed harness must also fit `max_items`. Everything else lands in `dropped` with a reason.
-6. **Adopt.** The kept edits become a child version published against the version read at the start. If the harness is unchanged nothing is published.
+6. **Adopt.** The kept edits become a child version published against the repository head read at the start. The task uses its baseline if there are no changes or another task publishes first. A sequential round receives the preceding round's revision and prior probe and composition evidence.
 
 ## Authorization
 
@@ -42,6 +44,8 @@ The `Ceiling` describes what a session may change; no edit can exceed it.
 - Removing an item that does not exist is invalid.
 
 ## Experiences
+
+After the task settles, the reflection loop records scoped lessons from the execution and composition. Later tasks can recall those lessons and revisit their applicability to the new baseline. See [Harness², §§2.2–2.3](https://arxiv.org/html/2610.14224v1#S2.SS2).
 
 `Proposer::reflect` turns a completed task into `Experience` records: a cue, a lesson, evidence, a confidence, the applicability (domains, components, agents) and the harness change it concerns. `Strategy` keeps successes and failures apart and `Basis` keeps observed facts apart from assumptions.
 

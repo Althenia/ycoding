@@ -21,8 +21,8 @@ pub use probe::{
     Budget, Candidate, Completion, Composition, Contrast, Execution, Outcome, Replay, Signal, Task,
 };
 pub use service::{
-    Controller, Error, Events, Experiences, Pending, Prepared, Prober, Proposer, Reflection,
-    Versions,
+    Controller, Error, Events, Experiences, Pending, Prepared, PriorEvidence, Prober, Proposer,
+    Reflection, Versions,
 };
 pub use settings::Settings;
 pub use store::FileVersions;

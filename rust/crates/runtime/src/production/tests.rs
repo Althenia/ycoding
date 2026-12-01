@@ -57,11 +57,15 @@ async fn harness_versions_use_the_xdg_repository_path() {
     ));
     fs::create_dir(&root).unwrap();
     let root = DataDir(root);
-    let xdg = root.0.join("custom-data");
+    let data = root.0.join("custom-data");
+    let state = root.0.join("custom-state");
     let roots = config::Roots::runtime(
         &root.0.join("home"),
         &root.0,
-        &BTreeMap::from([("XDG_DATA_HOME".into(), xdg.to_str().unwrap().into())]),
+        &BTreeMap::from([
+            ("XDG_DATA_HOME".into(), data.to_str().unwrap().into()),
+            ("XDG_STATE_HOME".into(), state.to_str().unwrap().into()),
+        ]),
     )
     .unwrap();
     let repository = |checkout: &str, git_dir: &str, common_dir: &str| {
@@ -95,7 +99,8 @@ async fn harness_versions_use_the_xdg_repository_path() {
             ..genesis.clone()
         }
     };
-    let harness_root = xdg.join("ycoding/harness");
+    let harness_root = data.join("ycoding/harness");
+    let state_root = state.join("ycoding/harness");
     let unscoped = FileVersions::new(&harness_root);
     let unscoped_version = child("unscoped");
     unscoped
@@ -103,12 +108,20 @@ async fn harness_versions_use_the_xdg_repository_path() {
         .await
         .unwrap();
 
+    let destination = worktree::managed_destination(&roots.data, &primary, "probe").unwrap();
+    let key = destination.parent().unwrap().file_name().unwrap();
+    let legacy = FileVersions::new(harness_root.join(key));
+    let previous = child("previous");
+    legacy.publish(previous.clone(), &genesis.id).await.unwrap();
+
     let store = harness_versions(&roots, Some(&primary)).unwrap().unwrap();
-    assert_eq!(store.current().await.unwrap(), genesis);
+    assert_eq!(store.current().await.unwrap(), previous);
     assert!(store.get(&unscoped_version.id).await.unwrap().is_none());
-    let scoped_version = child("scoped");
+    let mut scoped_version = child("scoped");
+    scoped_version.parent = Some(previous.id.clone());
+    scoped_version.id = rules::identify(scoped_version.parent.as_ref(), &scoped_version.harness);
     store
-        .publish(scoped_version.clone(), &genesis.id)
+        .publish(scoped_version.clone(), &previous.id)
         .await
         .unwrap();
 
@@ -119,13 +132,81 @@ async fn harness_versions_use_the_xdg_repository_path() {
     assert!(other_store.get(&scoped_version.id).await.unwrap().is_none());
     assert!(harness_versions(&roots, None).unwrap().is_none());
 
-    let destination = worktree::managed_destination(&roots.data, &primary, "probe").unwrap();
-    let key = destination.parent().unwrap().file_name().unwrap();
     assert_eq!(
-        fs::read_to_string(harness_root.join(key).join("current")).unwrap(),
+        fs::read_to_string(state_root.join(key).join("current")).unwrap(),
         scoped_version.id.0
     );
+    assert_eq!(
+        linked_store.get(&previous.id).await.unwrap(),
+        Some(previous.clone())
+    );
+    assert_eq!(legacy.current().await.unwrap(), previous);
     assert_eq!(unscoped.current().await.unwrap(), unscoped_version);
+}
+
+#[tokio::test]
+async fn repository_skill_layers_keep_configured_and_noncolliding_skills() {
+    let fixture = fixture("{}", "{}");
+    let roots = &fixture.factory.options.roots;
+    let directory = roots.home.join("project");
+    let git_directory = directory.join(".git");
+    std::fs::create_dir_all(&git_directory).unwrap();
+    let repository = git::Repository {
+        worktree: directory.clone(),
+        git_directory: git_directory.clone(),
+        common_directory: git_directory,
+    };
+    let repository_resources = repository_resource_path(roots, Some(&repository))
+        .unwrap()
+        .unwrap();
+    for (root, names) in [
+        (&repository_resources, ["shared", "repo-only"]),
+        (&roots.config, ["shared", "config-only"]),
+    ] {
+        for name in names {
+            let skill = root.join("skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name}\n---\n{name}\n"),
+            )
+            .unwrap();
+        }
+    }
+    let disk = config::Configuration::load(config::LoadOptions {
+        directory: directory.clone(),
+        roots: roots.clone(),
+        project: true,
+        file: None,
+        content: None,
+        env: BTreeMap::new(),
+    })
+    .unwrap();
+    let stage = ConfigurationStage {
+        disk: Arc::new(disk),
+        directory,
+        home: roots.home.clone(),
+        references: reference::Service::from_infos(vec![]),
+        repository_resources: Some(repository_resources.clone()),
+    };
+    let skills = stage
+        .skills(&skill::Service::new(&roots.cache))
+        .unwrap()
+        .list()
+        .await
+        .unwrap();
+    assert_eq!(skills.len(), 3);
+    for (name, root) in [
+        ("shared", &roots.config),
+        ("repo-only", &repository_resources),
+        ("config-only", &roots.config),
+    ] {
+        let winner = skills.iter().find(|skill| skill.id == name.into()).unwrap();
+        assert_eq!(
+            winner.location.as_lossless().as_str(),
+            root.join("skills").join(name).join("SKILL.md").to_str()
+        );
+    }
 }
 
 #[test]
