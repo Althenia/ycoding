@@ -297,8 +297,9 @@ impl BrowserControl {
 pub(crate) enum BrowserStatus {
     Loading,
     Controlling(BrowserControl),
+    Stopping,
     Reported {
-        label: &'static str,
+        state: isolated_browser::State,
         control: Option<BrowserControl>,
         reason: Option<String>,
         target: Option<String>,
@@ -321,13 +322,6 @@ impl BrowserStatus {
                 "Browser status belongs to another Session. Refresh to check again.".into(),
             );
         }
-        let label = match status.state {
-            isolated_browser::State::Unavailable => "Unavailable",
-            isolated_browser::State::Starting => "Starting",
-            isolated_browser::State::Ready => "Ready",
-            isolated_browser::State::Paused => "Paused",
-            isolated_browser::State::Stopped => "Stopped",
-        };
         let control = match status.state {
             isolated_browser::State::Ready
                 if status.tab.as_ref().is_some_and(|tab| {
@@ -348,7 +342,7 @@ impl BrowserStatus {
             ))
         });
         Self::Reported {
-            label,
+            state: status.state,
             control,
             reason: status.reason.and_then(|reason| reason.to_utf8().ok()),
             target,
@@ -357,6 +351,21 @@ impl BrowserStatus {
 }
 
 impl IsolatedBrowser {
+    fn can_stop(&self, app: &App) -> bool {
+        self.origin.current(app)
+            && matches!(
+                self.status,
+                BrowserStatus::Reported { state, .. } if state != isolated_browser::State::Stopped
+            )
+    }
+
+    fn pending(&self) -> bool {
+        matches!(
+            self.status,
+            BrowserStatus::Controlling(_) | BrowserStatus::Stopping
+        )
+    }
+
     fn control(&self, app: &App) -> Option<BrowserControl> {
         if let BrowserStatus::Reported { control, .. } = self.status
             && self.origin.current(app)
@@ -383,13 +392,24 @@ impl IsolatedBrowser {
             match &self.status {
                 BrowserStatus::Loading => ("Loading", None, None),
                 BrowserStatus::Controlling(action) => (action.pending_label(), None, None),
+                BrowserStatus::Stopping => ("Stopping", None, None),
                 BrowserStatus::Failed(message) => ("Status unknown", Some(message.as_str()), None),
                 BrowserStatus::Reported {
-                    label,
+                    state,
                     reason,
                     target,
                     ..
-                } => (*label, reason.as_deref(), target.as_deref()),
+                } => (
+                    match state {
+                        isolated_browser::State::Unavailable => "Unavailable",
+                        isolated_browser::State::Starting => "Starting",
+                        isolated_browser::State::Ready => "Ready",
+                        isolated_browser::State::Paused => "Paused",
+                        isolated_browser::State::Stopped => "Stopped",
+                    },
+                    reason.as_deref(),
+                    target.as_deref(),
+                ),
             }
         };
         let wrap =
@@ -412,19 +432,30 @@ impl IsolatedBrowser {
             .into_iter()
             .flat_map(wrap)
             .map(|text| line(text, ERROR, false));
+        let mut shortcuts = Vec::new();
+        match self.control(app) {
+            Some(BrowserControl::Pause) => shortcuts.push("p pause"),
+            Some(BrowserControl::Resume) => shortcuts.push("p resume"),
+            None => {}
+        }
+        if self.can_stop(app) {
+            shortcuts.push("x stop");
+        }
+        if !self.pending() {
+            shortcuts.push("r refresh");
+        }
+        shortcuts.push("esc close");
+        let footer: Vec<_> = wrap(&shortcuts.join(" · "))
+            .into_iter()
+            .map(|text| line(text, SUBDUED, false))
+            .collect();
         lines.extend(
             notices
                 .chain(reason)
                 .chain(target)
-                .take(height.saturating_sub(3)),
+                .take(height.saturating_sub(2 + footer.len())),
         );
-        let footer = match self.control(app) {
-            Some(BrowserControl::Pause) => "p pause · r refresh · esc close",
-            Some(BrowserControl::Resume) => "p resume · r refresh · esc close",
-            None if matches!(self.status, BrowserStatus::Controlling(_)) => "esc close",
-            None => "r refresh · esc close",
-        };
-        lines.push(line(footer.into(), SUBDUED, false));
+        lines.extend(footer);
         Panel {
             x,
             y,
@@ -469,6 +500,7 @@ pub(crate) enum Request {
     KeepAwakeGet,
     IsolatedBrowser(BrowserOrigin),
     IsolatedBrowserControl(BrowserOrigin, BrowserControl),
+    IsolatedBrowserStop(BrowserOrigin),
     KeepAwakeSet(bool),
     Remote(u64, Option<bool>),
     Telemetry,
@@ -485,6 +517,7 @@ pub(crate) enum Response {
     KeepAwake(Option<bool>, Result<Value, String>),
     IsolatedBrowser(BrowserOrigin, BrowserStatus),
     IsolatedBrowserControl(BrowserOrigin, Result<BrowserStatus, String>),
+    IsolatedBrowserStop(BrowserOrigin, Result<(), String>),
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
@@ -1277,17 +1310,15 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
     match dialog {
         Dialog::IsolatedBrowser(browser) => match key {
             Key::Escape => (false, Next::None),
-            Key::Char('r') if !matches!(browser.status, BrowserStatus::Controlling(_)) => {
-                match BrowserOrigin::capture(app) {
-                    Some(origin) => {
-                        browser.origin = origin.clone();
-                        browser.status = BrowserStatus::Loading;
-                        browser.notice = None;
-                        (true, Next::Requests(vec![Request::IsolatedBrowser(origin)]))
-                    }
-                    None => (false, Next::None),
+            Key::Char('r') if !browser.pending() => match BrowserOrigin::capture(app) {
+                Some(origin) => {
+                    browser.origin = origin.clone();
+                    browser.status = BrowserStatus::Loading;
+                    browser.notice = None;
+                    (true, Next::Requests(vec![Request::IsolatedBrowser(origin)]))
                 }
-            }
+                None => (false, Next::None),
+            },
             Key::Char('p') => {
                 let Some(control) = browser.control(app) else {
                     return (true, Next::None);
@@ -1301,6 +1332,18 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                 (
                     true,
                     Next::Requests(vec![Request::IsolatedBrowserControl(origin, control)]),
+                )
+            }
+            Key::Char('x') if browser.can_stop(app) => {
+                let Some(origin) = BrowserOrigin::capture(app) else {
+                    return (true, Next::None);
+                };
+                browser.origin = origin.clone();
+                browser.status = BrowserStatus::Stopping;
+                browser.notice = None;
+                (
+                    true,
+                    Next::Requests(vec![Request::IsolatedBrowserStop(origin)]),
                 )
             }
             _ => (true, Next::None),
@@ -1777,6 +1820,20 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
                 .map(|status| BrowserStatus::read(&origin.session, Ok(status)));
             Response::IsolatedBrowserControl(origin, result)
         }
+        Request::IsolatedBrowserStop(origin) => {
+            let result = timeout(
+                BROWSER_CONTROL_TIMEOUT,
+                client.call(
+                    "isolatedBrowser.stop",
+                    Scope::Session(origin.session.clone()),
+                    wire::encode(isolated_browser_stop_payload(&origin.session)),
+                ),
+            )
+            .await
+            .map_err(|_| "Isolated browser stop timed out.".to_owned())
+            .and_then(|reply| reply.map(|_| ()).map_err(crate::actions::failure));
+            Response::IsolatedBrowserStop(origin, result)
+        }
         Request::KeepAwakeGet => {
             Response::KeepAwake(None, data(machine("keepAwake.get", json!({})).await))
         }
@@ -1879,6 +1936,10 @@ async fn isolated_browser_status(
     decode_isolated_browser_status(result)
 }
 
+fn isolated_browser_stop_payload(session: &str) -> Value {
+    json!({"params": {"sessionID": session}})
+}
+
 fn isolated_browser_control_payload(session: &str, control: BrowserControl) -> Value {
     json!({"params": {"sessionID": session}, "payload": {"action": control.action()}})
 }
@@ -1952,6 +2013,20 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
                         return Some(Request::IsolatedBrowser(origin));
                     }
                 }
+            }
+        }
+        Response::IsolatedBrowserStop(origin, result) => {
+            if origin.current(app)
+                && let Modal::Service(dialog) = &mut app.modal
+                && let Dialog::IsolatedBrowser(browser) = dialog.as_mut()
+                && browser.origin == origin
+                && matches!(browser.status, BrowserStatus::Stopping)
+            {
+                browser.status = BrowserStatus::Loading;
+                browser.notice = result
+                    .is_err()
+                    .then_some("Stop result was uncertain. Checking current status.");
+                return Some(Request::IsolatedBrowser(origin));
             }
         }
         Response::KeepAwake(None, result) => {
@@ -2280,7 +2355,7 @@ mod tests {
         let screen = render(&app, size);
         assert!(screen.contains("Unavailable"));
         assert!(screen.contains("Isolated browser requires macOS arm64"));
-        for control in ['s', 'p', 'x'] {
+        for control in ['s', 'p'] {
             assert!(matches!(
                 key(&mut app, Key::Char(control), size),
                 Next::None
@@ -2438,6 +2513,106 @@ mod tests {
             .is_none()
         );
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn isolated_browser_stop_uses_the_exact_session_and_refreshes_once() {
+        use super::isolated_browser_stop_payload;
+
+        let mut app = app();
+        let size = (42, 19);
+        let session = "ses_palette_keyboard";
+        let press_stop = |app: &mut App| {
+            let Next::Requests(requests) = key(app, Key::Char('x'), size) else {
+                panic!("expected browser stop request");
+            };
+            let [Request::IsolatedBrowserStop(origin)] = requests.as_slice() else {
+                panic!("expected exactly one browser stop request");
+            };
+            assert_eq!(origin.session, session);
+            assert_eq!(origin.location, app.location);
+            assert_eq!(
+                isolated_browser_stop_payload(&origin.session),
+                json!({"params": {"sessionID": session}})
+            );
+            origin.clone()
+        };
+        let fixture = |state| json!({"data": {"mode": "isolated", "state": state}});
+        let mut origin = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+        assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+        settle(&mut app, browser_read_result(origin, fixture("stopped")));
+        assert!(!render(&app, size).contains("x stop"));
+        assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+
+        origin = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        settle(
+            &mut app,
+            browser_read_result(
+                origin,
+                json!({"data": {
+                    "mode": "isolated", "state": "ready", "tab": {
+                        "id": "btab_fixture", "sessionID": "ses_foreign", "title": "Foreign tab",
+                        "page": {"origin": "https://example.test", "path": "/page"},
+                        "status": "shared", "generation": 1, "documentGeneration": 1,
+                        "observationRevision": 0
+                    }
+                }}),
+            ),
+        );
+        assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+
+        origin = isolated_browser_request(key(&mut app, Key::Char('r'), size));
+        settle(
+            &mut app,
+            browser_read_result(
+                origin,
+                json!({"data": {
+                    "mode": "isolated", "state": "unavailable", "reason": "selected-tab conflict"
+                }}),
+            ),
+        );
+        assert!(render(&app, size).contains("x stop"));
+        let stop = press_stop(&mut app);
+        assert!(render(&app, size).contains("Stopping"));
+        for ch in ['x', 'p', 'r'] {
+            assert!(matches!(key(&mut app, Key::Char(ch), size), Next::None));
+        }
+        let stopped = || Response::IsolatedBrowserStop(stop.clone(), Ok(()));
+        assert!(matches!(
+            settle(&mut app, stopped()),
+            Some(Request::IsolatedBrowser(actual)) if actual == stop
+        ));
+        assert!(settle(&mut app, stopped()).is_none());
+        assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+
+        settle(
+            &mut app,
+            browser_read_result(stop.clone(), fixture("ready")),
+        );
+        let uncertain = press_stop(&mut app);
+        assert!(matches!(
+            settle(
+                &mut app,
+                Response::IsolatedBrowserStop(uncertain.clone(), Err("lost reply".into()))
+            ),
+            Some(Request::IsolatedBrowser(actual)) if actual == uncertain
+        ));
+        assert!(render(&app, size).contains("Stop result was uncertain"));
+        assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+
+        settle(
+            &mut app,
+            browser_read_result(uncertain, fixture("starting")),
+        );
+        let late = press_stop(&mut app);
+        app.press(Key::Escape, size);
+        let replacement = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+        assert!(settle(&mut app, Response::IsolatedBrowserStop(late, Ok(()))).is_none());
+        settle(
+            &mut app,
+            browser_read_result(replacement, fixture("stopped")),
+        );
+        assert!(render(&app, size).contains("Stopped"));
     }
 
     fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {
