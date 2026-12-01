@@ -33,10 +33,10 @@ impl Owner {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn review_deferral_intent(
+pub(crate) fn policy_intent(
     state: &State,
     owner: &Owner,
-    expected: bool,
+    change: crate::ui::SessionManage,
 ) -> Option<crate::ui::Intent> {
     if Owner::current(state).as_ref() != Some(owner) {
         return None;
@@ -48,10 +48,22 @@ pub(crate) fn review_deferral_intent(
     let Read::Ready(context) = &data.context else {
         return None;
     };
-    if context.policy.as_ref().ok()?.deferred != expected {
+    let policy = context.policy.as_ref().ok()?;
+    let matches_report = match &change {
+        crate::ui::SessionManage::SetDeferral { expected } => policy.deferred == *expected,
+        crate::ui::SessionManage::StopGoal { text, status } => {
+            status != "stopped"
+                && policy
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| &goal.0 == text && &goal.1 == status)
+        }
+        _ => false,
+    };
+    if !matches_report {
         return None;
     }
-    crate::view::manage_session(state, crate::ui::SessionManage::SetDeferral { expected }).ok()
+    crate::view::manage_session(state, change).ok()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -776,7 +788,7 @@ mod tests {
         let mut data = Snapshot::new(owner.clone());
         data.context = Read::Ready(Context {
             policy: Ok(SessionPolicy {
-                goal: None,
+                goal: Some(("Keep this goal".into(), "active".into())),
                 permissions: "manual".into(),
                 guardrails: "manual".into(),
                 answers: "manual".into(),
@@ -787,11 +799,25 @@ mod tests {
         });
         state.companion = Some(data);
         assert!(matches!(
-            review_deferral_intent(&state, &owner, false),
+            policy_intent(&state, &owner, ui::SessionManage::SetDeferral { expected: false }),
             Some(ui::Intent::ManageSession { revision: 7, session_id, change: ui::SessionManage::SetDeferral { expected: false } })
                 if session_id == "session"
         ));
-        assert!(review_deferral_intent(&state, &owner, true).is_none());
+        assert!(
+            policy_intent(
+                &state,
+                &owner,
+                ui::SessionManage::SetDeferral { expected: true }
+            )
+            .is_none()
+        );
+        let stop = |text: &str, status: &str| ui::SessionManage::StopGoal {
+            text: text.into(),
+            status: status.into(),
+        };
+        assert!(policy_intent(&state, &owner, stop("Keep this goal", "active")).is_some());
+        assert!(policy_intent(&state, &owner, stop("Changed goal", "active")).is_none());
+        assert!(policy_intent(&state, &owner, stop("Keep this goal", "stopped")).is_none());
         let previous = Owner {
             session: "previous".into(),
             ..owner.clone()
@@ -799,7 +825,14 @@ mod tests {
         assert!(!previous.can_retry_context_report(&state));
         state.connection.generation += 1;
         assert!(!owner.can_retry_context_report(&state));
-        assert!(review_deferral_intent(&state, &owner, false).is_none());
+        assert!(
+            policy_intent(
+                &state,
+                &owner,
+                ui::SessionManage::SetDeferral { expected: false }
+            )
+            .is_none()
+        );
         let owner = Owner::current(&state).expect("reconnected Session");
         for report in [
             Read::Loading,

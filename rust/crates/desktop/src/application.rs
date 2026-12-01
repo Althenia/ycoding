@@ -1084,6 +1084,7 @@ async fn run(
                                 ui::SessionManage::Background => SessionChange::Background,
                                 ui::SessionManage::Defer => SessionChange::Defer,
                                 ui::SessionManage::SetDeferral { expected } => SessionChange::SetDeferral { expected },
+                                ui::SessionManage::StopGoal { text, status } => SessionChange::StopGoal { text, status },
                                 ui::SessionManage::Delete => SessionChange::Delete,
                                 ui::SessionManage::Compact => SessionChange::Compact,
                                 ui::SessionManage::RedoAt(id) => SessionChange::Redo(id),
@@ -1442,13 +1443,19 @@ async fn run(
                             if confirmed {
                                 state.session_action.completed = state.session_action.started;
                                 if change == ui::SessionManage::Compact { state.notice = Some(COMPACTION_REQUESTED.into()); }
-                                if change.changes_deferral() { state.notice = Some("Review deferral updated.".into()); }
+                                if change.changes_policy() {
+                                    state.notice = Some(if matches!(change, ui::SessionManage::StopGoal { .. }) {
+                                        "Session goal stopped."
+                                    } else {
+                                        "Review deferral updated."
+                                    }.into());
+                                }
                             } else if owner {
                                 state.session_action.uncertain = Some(session_id.clone());
                                 state.session_action.note = Some(outcome.err().map_or_else(|| SESSION_ACTION_UNCONFIRMED.to_owned(), |error| error.to_string()));
                             }
                         });
-                        if owner && workspace.revision() == Some(revision) && change.changes_deferral() {
+                        if owner && workspace.revision() == Some(revision) && change.changes_policy() {
                             let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
                                 matches!(&data.context, ui::Read::Ready(_)).then(|| data.owner.clone())
                             });
@@ -3329,6 +3336,14 @@ async fn plain_rows(
     }
 }
 
+fn stopped_goal_fields(response: &Value) -> Result<(&str, &str), WorkspaceError> {
+    let goal = field(field(response, "data")?, "goal")?;
+    Ok((
+        workspace::text(goal, "text")?,
+        workspace::text(goal, "status")?,
+    ))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionChange {
     Rename(String),
@@ -3341,6 +3356,7 @@ pub enum SessionChange {
     Background,
     Defer,
     SetDeferral { expected: bool },
+    StopGoal { text: String, status: String },
     Compact,
     Redo(String),
     CancelSubagent(String),
@@ -3650,6 +3666,39 @@ impl Workspace {
                 if deferred(&response).map_err(not_confirmed)? != defer {
                     return Err(WorkspaceError::NotConfirmed(
                         "The backend reported a different review deferral state. Refresh the Session.",
+                    ));
+                }
+                return Ok(lease.at(None));
+            }
+            SessionChange::StopGoal { text, status } => {
+                let current = self
+                    .read(
+                        &lease,
+                        "session.autonomy.get",
+                        session_scope(id),
+                        session_params(id),
+                    )
+                    .await
+                    .map_err(not_sent)?;
+                let goal = stopped_goal_fields(&current).map_err(not_sent)?;
+                if status == "stopped" || goal != (text.as_str(), status.as_str()) {
+                    return Err(WorkspaceError::NotSent(
+                        "The Session goal changed. Refresh the Session before trying again.",
+                    ));
+                }
+                let response = self
+                    .mutate(
+                        &lease,
+                        "session.autonomy.set",
+                        session_scope(id),
+                        json!({"params":params,"payload":{"goal":null}}),
+                    )
+                    .await?;
+                if stopped_goal_fields(&response).map_err(not_confirmed)?
+                    != (text.as_str(), "stopped")
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "The backend did not confirm the retained stopped goal. Refresh the Session.",
                     ));
                 }
                 return Ok(lease.at(None));
@@ -6317,6 +6366,84 @@ mod workspace_page_tests {
         assert_eq!(operation(&calls[0]).diagnostic_name, "session.autonomy.get");
         assert_eq!(operation(&calls[1]).diagnostic_name, "session.autonomy.get");
         assert_eq!(operation(&calls[2]).diagnostic_name, "session.autonomy.set");
+    }
+
+    #[tokio::test]
+    async fn context_stop_goal_keeps_original_text_and_rejects_stale_or_unconfirmed_results() {
+        use workspace_support::{json_domain, operation, request_data, success};
+        for retained in [true, false] {
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    let op = operation(&request);
+                    let (text, status) = match op.diagnostic_name.as_str() {
+                        "session.autonomy.get" => {
+                            assert_eq!(
+                                request_data(&request),
+                                json_domain(json!({"params":{"sessionID":"ses_policy"}}))
+                            );
+                            ("Keep this goal", "active")
+                        }
+                        "session.autonomy.set" => {
+                            assert_eq!(
+                                request_data(&request),
+                                json_domain(
+                                    json!({"params":{"sessionID":"ses_policy"},"payload":{"goal":null}})
+                                )
+                            );
+                            (
+                                if retained {
+                                    "Keep this goal"
+                                } else {
+                                    "Different text"
+                                },
+                                "stopped",
+                            )
+                        }
+                        other => panic!("unexpected operation {other}"),
+                    };
+                    assert!(matches!(request.scope.target.as_ref(),
+                        Some(ycoding_protocol::v5::scope::Target::Session(id)) if id == "ses_policy"));
+                    Ok(success(
+                        request,
+                        json!({"data":{
+                            "mode":"normal","permissions":"manual","guardrails":"auto","answers":"manual",
+                            "goal":{"text":text,"status":status,"iteration":0,"noProgress":0,"maxNoProgress":3},
+                            "effective":{"permissions":"manual","guardrails":"auto","answers":"manual",
+                                "inherited":{},"deferred":false,"guardrailsEnabled":true}
+                        }}),
+                    ))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(2, client.clone()).unwrap();
+            let stop = |text: &str| SessionChange::StopGoal {
+                text: text.into(),
+                status: "active".into(),
+            };
+            assert!(
+                workspace
+                    .manage_session(1, "ses_policy", stop("Keep this goal"))
+                    .await
+                    .is_err()
+            );
+            assert!(client.calls().is_empty());
+            assert!(matches!(
+                workspace
+                    .manage_session(2, "ses_policy", stop("Old goal"))
+                    .await,
+                Err(WorkspaceError::NotSent(_))
+            ));
+            assert_eq!(client.calls().len(), 1);
+            let result = workspace
+                .manage_session(2, "ses_policy", stop("Keep this goal"))
+                .await;
+            if retained {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));
+            }
+            assert_eq!(client.calls().len(), 3);
+        }
     }
 
     #[tokio::test]

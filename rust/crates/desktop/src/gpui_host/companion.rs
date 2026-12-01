@@ -31,7 +31,7 @@ pub(super) enum Action {
     FullChanges,
     Disclosure(&'static str),
     GuardrailDetails(usize),
-    ToggleReviewDeferral(Owner, bool),
+    ChangePolicy(Owner, ui::SessionManage),
 }
 
 pub(super) struct Panel {
@@ -370,27 +370,23 @@ impl Desktop {
                 }
                 None
             }
-            Action::ToggleReviewDeferral(owner, expected) => {
+            Action::ChangePolicy(owner, change) => {
                 if was_open
                     && previous == Tab::Context
                     && let Some(intent) =
-                        crate::companion::review_deferral_intent(&self.state, &owner, expected)
+                        crate::companion::policy_intent(&self.state, &owner, change.clone())
                 {
                     self.prompt(
                         "Confirm Session action",
-                        &ui::SessionManage::SetDeferral { expected }.prompt(),
+                        &change.prompt(),
                         &["Cancel", "Confirm"],
                         window,
                         cx,
                         move |root, _, _| {
                             if root.companion.state.open
                                 && root.visible_companion_tab() == Tab::Context
-                                && crate::companion::review_deferral_intent(
-                                    &root.state,
-                                    &owner,
-                                    expected,
-                                )
-                                .as_ref()
+                                && crate::companion::policy_intent(&root.state, &owner, change)
+                                    .as_ref()
                                     == Some(&intent)
                             {
                                 root.write(intent);
@@ -1293,20 +1289,40 @@ impl Desktop {
                 if let Some((goal, _)) = &policy.goal {
                     panel = panel.child(view::safe_text(goal));
                 }
-                if let Some(owner) = &self.companion.owner
-                    && crate::companion::review_deferral_intent(&self.state, owner, policy.deferred)
+                if let Some(owner) = &self.companion.owner {
+                    let deferral = ui::SessionManage::SetDeferral {
+                        expected: policy.deferred,
+                    };
+                    if crate::companion::policy_intent(&self.state, owner, deferral.clone())
                         .is_some()
-                {
-                    panel = panel.child(self.companion_button(
-                        "companion-policy-defer",
-                        if policy.deferred {
-                            "Defer on"
-                        } else {
-                            "Defer off"
-                        },
-                        Some(policy.deferred),
-                        Action::ToggleReviewDeferral(owner.clone(), policy.deferred),
-                    ));
+                    {
+                        panel = panel.child(self.companion_button(
+                            "companion-policy-defer",
+                            if policy.deferred {
+                                "Defer on"
+                            } else {
+                                "Defer off"
+                            },
+                            Some(policy.deferred),
+                            Action::ChangePolicy(owner.clone(), deferral),
+                        ));
+                    }
+                    if let Some((text, status)) = &policy.goal {
+                        let stop = ui::SessionManage::StopGoal {
+                            text: text.clone(),
+                            status: status.clone(),
+                        };
+                        if crate::companion::policy_intent(&self.state, owner, stop.clone())
+                            .is_some()
+                        {
+                            panel = panel.child(self.companion_button(
+                                "companion-policy-stop-goal",
+                                "Stop goal",
+                                None,
+                                Action::ChangePolicy(owner.clone(), stop),
+                            ));
+                        }
+                    }
                 }
             } else {
                 let label = self
