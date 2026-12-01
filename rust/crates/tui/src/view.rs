@@ -1323,9 +1323,9 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             } else {
                 app.draft.view(width.saturating_sub(2), composer_rows)
             };
-            let editor = app.editor_selection.as_ref().filter(|_| {
-                app.settings.editor_context() && !crate::composer::worker(app) && answer.is_none()
-            });
+            let editor = app
+                .offered_editor_selection()
+                .filter(|_| !crate::composer::worker(app) && answer.is_none());
             let chat = body.saturating_sub(draft.len() + usize::from(editor.is_some()));
             let all = transcript(app, width);
             let start = transcript_start(app, &all, chat);
@@ -2501,9 +2501,10 @@ pub(crate) fn session_frame(
     lines.push(chrome::rule(main, chrome::rule_color(&app.autonomy)));
     if app.clipboard_notice.is_some() {
         lines.push(clipboard_notice(app, main));
-    } else if let Some(editor) = app.editor_selection.as_ref().filter(|_| {
-        app.settings.editor_context() && !crate::composer::worker(app) && answer.is_none()
-    }) {
+    } else if let Some(editor) = app
+        .offered_editor_selection()
+        .filter(|_| !crate::composer::worker(app) && answer.is_none())
+    {
         lines.push(chrome::body(
             &format!(
                 "Editor: {} · {}",

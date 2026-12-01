@@ -28,6 +28,35 @@ const YOLO_RISK: &str = "Each YOLO category disables its blockers. With all cate
 
 type AttentionInitial = tokio::sync::watch::Receiver<Option<Result<Value, String>>>;
 
+struct EditorSelectionIdentity {
+    location: Location,
+    session: Option<String>,
+    selection: Value,
+}
+
+impl EditorSelectionIdentity {
+    fn new(app: &App, selection: &Value) -> Self {
+        Self {
+            location: app.location.clone(),
+            session: app.id.clone(),
+            selection: json!({
+                "filePath": selection["filePath"],
+                "ranges": selection["ranges"],
+            }),
+        }
+    }
+
+    fn matches(&self, app: &App, selection: &Value) -> bool {
+        self.location == app.location
+            && self.session == app.id
+            && same_editor_selection(&self.selection, selection)
+    }
+}
+
+fn same_editor_selection(left: &Value, right: &Value) -> bool {
+    left["filePath"] == right["filePath"] && left["ranges"] == right["ranges"]
+}
+
 pub(crate) struct App {
     pub location: Location,
     pub id: Option<String>,
@@ -35,9 +64,10 @@ pub(crate) struct App {
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     presentation_time: Option<u64>,
     pub recall: crate::recall::Recall,
-    pub editor_selection: Option<Value>,
+    editor_selection: Option<Value>,
+    dismissed_editor_selection: Option<EditorSelectionIdentity>,
     pub editor_sent: bool,
-    editor_uncertain: bool,
+    editor_uncertain: Option<EditorSelectionIdentity>,
     editor_loading: bool,
     editor_connected: bool,
     pub draft: Editor,
@@ -454,6 +484,7 @@ struct ChildAnswerOwner {
 enum Mutation {
     Create(Identity),
     Admitted,
+    EditorContext(Value),
     Woken,
     Control(Identity, &'static str),
     ChildAnswer {
@@ -683,6 +714,10 @@ enum Action {
 }
 
 impl App {
+    pub(crate) fn skills_epoch(&self) -> &str {
+        &self.epoch
+    }
+
     pub(crate) fn child_answer_submitted(&self) -> bool {
         self.answer_question()
             .is_some_and(|question| self.child_answer_done(&question.target))
@@ -1118,8 +1153,9 @@ impl App {
             presentation_time: None,
             recall: crate::recall::Recall::default(),
             editor_selection: None,
+            dismissed_editor_selection: None,
             editor_sent: false,
-            editor_uncertain: false,
+            editor_uncertain: None,
             editor_loading: false,
             editor_connected: false,
             draft: Editor::default(),
@@ -1434,6 +1470,58 @@ impl App {
         }
     }
 
+    pub(crate) fn offered_editor_selection(&self) -> Option<&Value> {
+        if !self.settings.editor_context() {
+            return None;
+        }
+        self.editor_selection.as_ref().filter(|selection| {
+            !self
+                .dismissed_editor_selection
+                .as_ref()
+                .is_some_and(|dismissed| dismissed.matches(self, selection))
+        })
+    }
+
+    pub(crate) fn can_clear_editor_selection(&self) -> bool {
+        self.busy.is_none() && self.offered_editor_selection().is_some()
+    }
+
+    fn clear_editor_selection(&mut self) {
+        if self.busy.is_none()
+            && let Some(selection) = self.offered_editor_selection()
+        {
+            let identity = EditorSelectionIdentity::new(self, selection);
+            if self
+                .editor_uncertain
+                .as_ref()
+                .is_some_and(|uncertain| uncertain.matches(self, selection))
+            {
+                self.editor_uncertain = None;
+            }
+            self.dismissed_editor_selection = Some(identity);
+        }
+    }
+
+    fn editor_selection_uncertain(&self) -> bool {
+        self.offered_editor_selection().is_some_and(|selection| {
+            self.editor_uncertain
+                .as_ref()
+                .is_some_and(|uncertain| uncertain.matches(self, selection))
+        })
+    }
+
+    fn update_editor_selection(&mut self, selection: Option<Value>) {
+        let unchanged = match (&self.editor_selection, &selection) {
+            (Some(previous), Some(selection)) => same_editor_selection(previous, selection),
+            (None, None) => true,
+            _ => false,
+        };
+        self.editor_selection = selection;
+        if !unchanged {
+            self.editor_sent = false;
+        }
+    }
+
     fn switch(&mut self, id: String) {
         if self.id.as_ref() == Some(&id) {
             self.modal = Modal::None;
@@ -1619,6 +1707,8 @@ impl App {
         if let Some(Mutation::Control(identity, _) | Mutation::Create(identity)) = operation {
             self.uncertain.insert(identity);
             self.auto_prompt = None;
+        } else if let Some(Mutation::EditorContext(selection)) = operation {
+            self.editor_uncertain = Some(EditorSelectionIdentity::new(self, &selection));
         } else if let Some(Mutation::ChildAnswer { owner, .. }) = operation {
             self.uncertain
                 .insert(Identity::ChildAnswer(owner.question.target));
@@ -2874,6 +2964,9 @@ impl App {
                 "session_child_first" if leader && idle => {
                     self.run(Command::Subagents, dimensions.0)
                 }
+                "session_skill_conflict_resolve" if session && idle && self.fresh => {
+                    crate::skills::open_conflict(self).map_or(Action::None, Action::Skills)
+                }
                 "session_rename" if session && idle && self.fresh => {
                     self.run(Command::Rename, dimensions.0)
                 }
@@ -3246,6 +3339,10 @@ impl App {
                 Action::None
             }
             Command::RetryChanges => Action::Changes,
+            Command::ClearEditorSelection => {
+                self.clear_editor_selection();
+                Action::None
+            }
             Command::RetrySend => {
                 if self.can_retry_send() {
                     Action::RetrySend
@@ -4057,6 +4154,7 @@ pub(crate) async fn run(
                 app.selection = Selection::Home;
             }
         }
+        crate::skills::reset(&mut app);
         app.epoch = client.source_epoch().to_owned();
         app.online = true;
         app.fresh = app.id.is_none();
@@ -4388,11 +4486,7 @@ fn admit(
     let Some(session) = app.id.clone() else {
         return Ok(());
     };
-    if app.editor_uncertain
-        && prompt.command.is_none()
-        && prompt.skill.is_none()
-        && app.settings.editor_context()
-    {
+    if app.editor_selection_uncertain() && prompt.command.is_none() && prompt.skill.is_none() {
         app.status(
             "Editor context was not confirmed; change or clear the selection before sending",
             true,
@@ -4443,7 +4537,7 @@ fn admit(
             let client = client.clone();
             let target = session.clone();
             let selection = app.editor_selection.clone().unwrap_or_default();
-            app.busy = Some(Mutation::Admitted);
+            app.busy = Some(Mutation::EditorContext(selection.clone()));
             jobs.spawn(async move {
                 let result = wire::read(&client, call.operation, call.scope, call.request).await;
                 Reply::EditorSent(target, epoch, selection, prompt, result)
@@ -4513,11 +4607,9 @@ fn prompt_action(app: &App, prompt: Prompt) -> PromptAction {
     if !prompt.editor_done
         && prompt.skill.is_none()
         && prompt.command.is_none()
-        && app.settings.editor_context()
         && !app.editor_sent
         && let Some(text) = app
-            .editor_selection
-            .as_ref()
+            .offered_editor_selection()
             .and_then(ycoding_client::editor::context)
     {
         return PromptAction::Editor(text, prompt);
@@ -4539,14 +4631,18 @@ fn editor_settled(
     app.busy = None;
     match result {
         Ok(_) => {
-            if app.editor_selection.as_ref() == Some(selection) {
+            if app
+                .editor_selection
+                .as_ref()
+                .is_some_and(|latest| same_editor_selection(latest, selection))
+            {
                 app.editor_sent = true;
             }
             prompt.editor_done = true;
             Some(prompt)
         }
         Err(error) => {
-            app.editor_uncertain = true;
+            app.editor_uncertain = Some(EditorSelectionIdentity::new(app, selection));
             app.status(
                 format!("Editor context was not confirmed: {error} · draft retained"),
                 true,
@@ -4678,7 +4774,6 @@ async fn connected(
             directory.clone_from(&app.location.directory);
             app.editor_selection = None;
             app.editor_sent = false;
-            app.editor_uncertain = false;
             app.editor_connected = false;
             true
         });
@@ -4966,12 +5061,12 @@ async fn connected(
                 if event["method"]=="editor.disconnected" {
                     app.editor_connected=false;
                     if app.editor_selection.as_ref().is_some_and(|selection| selection["source"]=="websocket") {
-                        app.editor_selection=None;app.editor_sent=false;app.editor_uncertain=false;
+                        app.update_editor_selection(None);
                     }
                 }
                 if event["method"]=="at_mentioned" && let (Some(path),Some(start),Some(end))=(event["params"]["filePath"].as_str(),event["params"]["lineStart"].as_u64(),event["params"]["lineEnd"].as_u64()) {app.draft.reference(path,&app.location.directory,start,end);}
-                if app.settings.editor_context() && event["method"]=="selection_changed" && let Some(selection)=ycoding_client::editor_socket::selection(&event["params"]) && app.editor_selection.as_ref()!=Some(&selection) {
-                    app.editor_selection=Some(selection);app.editor_sent=false;app.editor_uncertain=false;
+                if app.settings.editor_context() && event["method"]=="selection_changed" && let Some(selection)=ycoding_client::editor_socket::selection(&event["params"]) {
+                    app.update_editor_selection(Some(selection));
                 }
             }
             (kind, event)=async {match &mut app.modal {
@@ -5136,7 +5231,7 @@ async fn connected(
                     },
                     Reply::Editor(directory,result)=>{
                         app.editor_loading=false;
-                        if !app.editor_connected && app.location.directory==directory && let Ok(selection)=result && selection!=app.editor_selection {app.editor_selection=selection;app.editor_sent=false;app.editor_uncertain=false;}
+                        if !app.editor_connected && app.location.directory==directory && let Ok(selection)=result {app.update_editor_selection(selection);}
                     },
                     Reply::EditorSocketClosed=>{},
                     Reply::AttentionInitial=>{},
@@ -5441,7 +5536,7 @@ async fn connected(
                                 needs_sync|=app.id.is_some();
                                 app.status(format!("{label} {}",error.description()),true);
                             }
-                            (Mutation::ChildAnswer { .. }, _) => unreachable!(),
+                            (Mutation::ChildAnswer { .. } | Mutation::EditorContext(_), _) => unreachable!(),
                         }
                     }
                 }
@@ -6255,6 +6350,85 @@ mod tests {
             };
             assert_eq!(operations, expected);
         }
+    }
+
+    #[test]
+    fn clear_editor_context_suppresses_the_exact_scoped_selection_without_replaying_a_send() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: Some("wrk_one".into()),
+            },
+            Selection::Exact("ses_original".into()),
+        );
+        assert!(app.keymap.display("prompt_editor_context_clear").is_empty());
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "prompt": {"editor":true},
+            "keybinds": {"prompt_editor_context_clear":"f8"}
+        })));
+        let size = (110, 30);
+        let selection = json!({
+            "filePath":"/repo/example.rs", "source":"websocket",
+            "ranges":[{"text":"first","selection":{"start":{"line":1,"character":1},"end":{"line":1,"character":5}}}]
+        });
+        app.update_editor_selection(Some(selection.clone()));
+        app.draft.insert("Keep this draft");
+        let prompt = || Prompt::from_draft(&app.draft, Delivery::Queue, &[], &[]).unwrap();
+        assert!(matches!(
+            prompt_action(&app, prompt()),
+            PromptAction::Editor(_, _)
+        ));
+        assert!(
+            crate::palette::options(&app, size.0)
+                .2
+                .contains(&Command::ClearEditorSelection)
+        );
+        app.busy = Some(Mutation::EditorContext(selection.clone()));
+        assert!(matches!(
+            app.edit(Key::Function(8, false), size),
+            Action::None
+        ));
+        assert!(app.offered_editor_selection().is_some());
+        assert_eq!(app.busy, Some(Mutation::EditorContext(selection.clone())));
+        app.disconnected("Synthetic link dropped");
+        assert!(app.editor_selection_uncertain());
+        let mut poll = selection.clone();
+        poll["source"] = json!("zed");
+        app.update_editor_selection(None);
+        assert!(!app.editor_selection_uncertain());
+        app.update_editor_selection(Some(poll.clone()));
+        assert!(app.editor_selection_uncertain());
+        assert!(matches!(
+            app.edit(Key::Function(8, false), size),
+            Action::None
+        ));
+        assert!(!app.editor_selection_uncertain());
+        assert!(app.offered_editor_selection().is_none());
+        assert!(
+            !crate::palette::options(&app, size.0)
+                .2
+                .contains(&Command::ClearEditorSelection)
+        );
+        app.update_editor_selection(None);
+        app.update_editor_selection(Some(poll));
+        assert!(app.offered_editor_selection().is_none());
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Queue, &[], &[]).unwrap();
+        assert!(matches!(
+            prompt_action(&app, prompt),
+            PromptAction::Normal(_)
+        ));
+        assert_eq!(app.draft.text(), "Keep this draft");
+
+        app.location.workspace_id = Some("wrk_other".into());
+        assert!(app.offered_editor_selection().is_some());
+        app.location.workspace_id = Some("wrk_one".into());
+        app.id = Some("ses_other".into());
+        assert!(app.offered_editor_selection().is_some());
+        app.id = Some("ses_original".into());
+        let mut changed = selection;
+        changed["ranges"][0]["text"] = json!("different");
+        app.update_editor_selection(Some(changed));
+        assert!(app.offered_editor_selection().is_some());
     }
 
     #[test]

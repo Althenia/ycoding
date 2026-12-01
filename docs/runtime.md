@@ -1331,7 +1331,7 @@ Core derives skill status by reading sequence pages of skill activations, comple
 
 Clients invoke the durable operation with `POST /api/session/:sessionID/skill/resolve` and JSON payload `{ winner, loser }`. Success returns no content. A missing active conflict returns the stable public `SkillConflictNotFoundError` response without exposing the internal Core error or either skill identifier.
 
-The TUI provides a session-skills dialog, expandable skill content, conflict details, and transcript rows for loaded skills. A completed skill's `Loaded` badge uses the skill accent color; inactive or unavailable state remains visually subdued.
+The TUI provides a session-skills dialog, expandable skill content, conflict details, and transcript rows for loaded skills. A completed skill's `Loaded` badge uses the skill accent color; inactive or unavailable state remains visually subdued. The native Resolve skill conflict shortcut opens the current Session’s active skill pair for an explicit choice. The chooser refreshes the same Session after resolution and requires a fresh read before retrying an uncertain result.
 
 Opening skill details retains the dialog's selection and controller. Content paging uses the modal keymap's navigation bindings, and closing or replacing the dialog disposes its content and restores the invoking focus.
 

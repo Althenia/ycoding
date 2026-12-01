@@ -45,6 +45,7 @@ pub(crate) enum Command {
     Projects,
     Workspaces,
     Editor,
+    ClearEditorSelection,
     Skills,
     Btw,
     BtwSend,
@@ -125,6 +126,7 @@ enum Scope {
     Interruptible,
     Child,
     Drafted,
+    EditorSelection,
     Stashed,
     Older,
     HistoryError,
@@ -1031,6 +1033,14 @@ const ENTRIES: &[Entry] = &[
         Scope::Stashed,
     ),
     entry(
+        Command::ClearEditorSelection,
+        "Remove editor context",
+        "Prompt",
+        &[],
+        "",
+        Scope::EditorSelection,
+    ),
+    entry(
         Command::StashList,
         "Stash list",
         "Prompt",
@@ -1072,6 +1082,7 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
         Scope::Interruptible => interruptible,
         Scope::Child => child,
         Scope::Drafted => drafted,
+        Scope::EditorSelection => app.can_clear_editor_selection(),
         Scope::Stashed => stashed,
         Scope::Home => !session,
     })
@@ -1093,6 +1104,7 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
         | Scope::Interruptible
         | Scope::Child
         | Scope::Drafted
+        | Scope::EditorSelection
         | Scope::Stashed
         | Scope::Older
         | Scope::HistoryError

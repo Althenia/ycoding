@@ -24,6 +24,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 #[derive(Default)]
 pub(crate) struct State {
     dialog: Option<Dialog>,
+    serial: u64,
 }
 
 #[derive(Default)]
@@ -33,6 +34,10 @@ struct Dialog {
     error: Option<String>,
     scopes: Vec<(String, String)>,
     detail: Option<Detail>,
+    resolving: bool,
+    pending: bool,
+    choice: usize,
+    owner: Option<(String, String, Location)>,
 }
 
 struct Detail {
@@ -45,21 +50,75 @@ struct Detail {
 pub(crate) struct Op {
     session: String,
     location: Location,
+    serial: u64,
+    epoch: String,
+    resolution: Option<[String; 2]>,
 }
 
 pub(crate) struct Outcome {
     session: String,
     skills: Result<Vec<Value>, String>,
     scopes: Vec<(String, String)>,
+    serial: u64,
+    epoch: String,
+    resolution: Option<&'static str>,
 }
 
 pub(crate) fn open(app: &mut App) -> Option<Op> {
+    open_mode(app, false)
+}
+
+pub(crate) fn open_conflict(app: &mut App) -> Option<Op> {
+    open_mode(app, true)
+}
+
+fn open_mode(app: &mut App, resolving: bool) -> Option<Op> {
+    let op = request(app, None)?;
+    app.skills.dialog = Some(Dialog {
+        resolving,
+        owner: Some((op.session.clone(), op.epoch.clone(), op.location.clone())),
+        ..Dialog::default()
+    });
+    Some(op)
+}
+
+fn request(app: &mut App, resolution: Option<[String; 2]>) -> Option<Op> {
     let session = app.id.clone()?;
-    app.skills.dialog = Some(Dialog::default());
+    app.skills.serial = app.skills.serial.wrapping_add(1);
     Some(Op {
         session,
         location: app.location.clone(),
+        serial: app.skills.serial,
+        epoch: app.skills_epoch().to_owned(),
+        resolution,
     })
+}
+
+fn conflict(skills: &[Value]) -> Option<[&Value; 2]> {
+    for winner in skills.iter().filter(|skill| active(skill)) {
+        let Some(id) = field(winner, "id") else {
+            continue;
+        };
+        for entry in winner["conflicts"].as_array().into_iter().flatten() {
+            if entry["type"] != "skill" {
+                continue;
+            }
+            let Some(other) = field(entry, "id").filter(|other| *other != id) else {
+                continue;
+            };
+            if let Some(loser) = skills
+                .iter()
+                .find(|skill| active(skill) && field(skill, "id") == Some(other))
+            {
+                return Some([winner, loser]);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn reset(app: &mut App) {
+    app.skills.dialog = None;
 }
 
 pub(crate) fn engaged(app: &App) -> bool {
@@ -68,6 +127,9 @@ pub(crate) fn engaged(app: &App) -> bool {
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
     let state = app.skills.dialog.as_mut()?;
+    if state.resolving {
+        return conflict_key(app, key, size);
+    }
     if matches!(key, Key::Wheel { .. } | Key::Click { .. }) {
         return None;
     }
@@ -91,11 +153,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
         match key {
             Key::Escape => app.skills.dialog = None,
             Key::Char('r') if state.error.is_some() => {
-                *state = Dialog::default();
-                return Some(Op {
-                    session: app.id.clone()?,
-                    location: app.location.clone(),
-                });
+                return open_mode(app, false);
             }
             _ => {}
         }
@@ -117,6 +175,68 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
         dialog::Outcome::None => {}
     }
     None
+}
+
+fn conflict_key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
+    let owned =
+        app.skills
+            .dialog
+            .as_ref()?
+            .owner
+            .as_ref()
+            .is_some_and(|(session, epoch, location)| {
+                app.id.as_ref() == Some(session)
+                    && app.skills_epoch() == epoch
+                    && &app.location == location
+            });
+    if !owned {
+        reset(app);
+        return None;
+    }
+    let state = app.skills.dialog.as_mut()?;
+    if state.pending {
+        return None;
+    }
+    if key == Key::Escape {
+        app.skills.dialog = None;
+        return None;
+    }
+    if !app.online || !app.fresh {
+        return None;
+    }
+    if key == Key::Char('r') {
+        return open_mode(app, true);
+    }
+    let pair = conflict(state.skills.as_deref().filter(|_| state.error.is_none())?)?;
+    let index = match key {
+        Key::Up | Key::Left => {
+            state.choice = 0;
+            return None;
+        }
+        Key::Down | Key::Right => {
+            state.choice = 1;
+            return None;
+        }
+        Key::Enter => state.choice,
+        Key::Click { row, col } => {
+            let panel = conflict_panel(state, size);
+            if col < panel.x || col >= panel.x + panel.width {
+                return None;
+            }
+            match row.checked_sub(panel.y)? {
+                4 | 5 => 0,
+                6 | 7 => 1,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let selected = [
+        field(pair[index], "id")?.to_owned(),
+        field(pair[1 - index], "id")?.to_owned(),
+    ];
+    state.pending = true;
+    request(app, Some(selected))
 }
 
 fn conflicted(skill: &Value) -> bool {
@@ -182,6 +302,47 @@ fn scroll_height(size: (usize, usize)) -> usize {
 }
 
 pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
+    let mut resolution = None;
+    if let Some(pair) = &op.resolution {
+        let result = tokio::time::timeout(
+            wire::READ_TIMEOUT,
+            client.call(
+                "session.resolveSkillConflict",
+                Scope::Session(op.session.clone()),
+                wire::encode(resolution_request(&op.session, pair)),
+            ),
+        )
+        .await;
+        resolution = match result {
+            Ok(Ok(value))
+                if wire::decode(value.clone()).is_ok_and(|result| {
+                    result["data"]
+                        .as_object()
+                        .is_some_and(|body| body.is_empty())
+                }) =>
+            {
+                Some("Skill conflict resolved")
+            }
+            Ok(Err(ycoding_client::Error::Server { type_name, .. }))
+                if type_name == "ycoding.v5.SkillConflictNotFoundError" =>
+            {
+                Some("Skill conflict was already resolved")
+            }
+            _ => {
+                return Outcome {
+                    session: op.session,
+                    serial: op.serial,
+                    epoch: op.epoch,
+                    skills: Err(
+                        "Could not confirm resolution. Press r to refresh before trying again."
+                            .into(),
+                    ),
+                    scopes: Vec::new(),
+                    resolution: None,
+                };
+            }
+        };
+    }
     let skills = wire::read(
         client,
         "session.skills",
@@ -200,6 +361,9 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     Outcome {
         session: op.session,
+        serial: op.serial,
+        epoch: op.epoch,
+        resolution,
         skills: skills
             .map_err(|error| error.to_string())
             .and_then(|mut value| {
@@ -212,6 +376,10 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
             .map(|value| scopes(&value, home.as_deref(), directory.as_deref()))
             .unwrap_or_default(),
     }
+}
+
+fn resolution_request(session: &str, [winner, loser]: &[String; 2]) -> Value {
+    json!({"params":{"sessionID":session},"payload":{"winner":winner,"loser":loser}})
 }
 
 fn scopes(value: &Value, home: Option<&Path>, config: Option<&Path>) -> Vec<(String, String)> {
@@ -240,12 +408,19 @@ fn scopes(value: &Value, home: Option<&Path>, config: Option<&Path>) -> Vec<(Str
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) {
-    if app.id.as_ref() != Some(&outcome.session) {
+    if app.id.as_ref() != Some(&outcome.session)
+        || app.skills.serial != outcome.serial
+        || app.skills_epoch() != outcome.epoch
+    {
         return;
     }
     let Some(state) = app.skills.dialog.as_mut() else {
         return;
     };
+    state.pending = false;
+    if outcome.resolution.is_some() {
+        state.resolving = false;
+    }
     match outcome.skills {
         Ok(skills) => {
             state.skills = Some(skills);
@@ -257,6 +432,9 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
         }
     }
     state.scopes = outcome.scopes;
+    if let Some(message) = outcome.resolution {
+        crate::actions::toast(app, crate::actions::Variant::Info, None, message, 3000);
+    }
 }
 
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
@@ -267,6 +445,9 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
 }
 
 fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
+    if state.resolving {
+        return conflict_panel(state, size);
+    }
     if let Some(detail) = &state.detail {
         return details(detail, size);
     }
@@ -419,6 +600,60 @@ fn option_row(
         }
     }
     line
+}
+
+fn conflict_panel(state: &Dialog, size: (usize, usize)) -> Panel {
+    let title = "Choose a skill to keep";
+    let quiet = style(SUBDUED, dialog::PANEL, false);
+    if state.pending {
+        return locked(
+            title,
+            vec![("Resolving skill conflict…".into(), quiet)],
+            size,
+        );
+    }
+    if let Some(error) = &state.error {
+        return locked(
+            title,
+            vec![(error.clone(), style(ERROR, dialog::PANEL, false))],
+            size,
+        );
+    }
+    let Some(skills) = &state.skills else {
+        return locked(title, vec![("Loading session skills…".into(), quiet)], size);
+    };
+    let Some(pair) = conflict(skills) else {
+        return locked(
+            title,
+            vec![("No active skill conflict".into(), quiet)],
+            size,
+        );
+    };
+    let mut panel = locked(title, Vec::new(), size);
+    let width = panel.width;
+    panel.lines.truncate(4);
+    for (index, skill) in pair.into_iter().enumerate() {
+        let selected = index == state.choice;
+        let (fg, bg) = if selected {
+            (FOCUSED_TEXT, FOCUSED)
+        } else {
+            (TEXT, dialog::PANEL)
+        };
+        let label = format!(
+            "   {} {}",
+            if selected { "›" } else { " " },
+            terminal::safe(text(&skill["name"]))
+        );
+        let id = format!("     {}", terminal::safe(text(&skill["id"])));
+        for text in [label, id] {
+            panel.lines.push(row(
+                width,
+                vec![(0, format!("{text:<width$}"), style(fg, bg, false))],
+            ));
+        }
+    }
+    panel.lines.truncate(size.1.saturating_sub(panel.y));
+    panel
 }
 
 fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) -> Panel {
@@ -585,6 +820,9 @@ mod tests {
                 session: "ses_palette_keyboard".into(),
                 skills: Ok(list),
                 scopes: Vec::new(),
+                serial: 1,
+                epoch: String::new(),
+                resolution: None,
             },
         );
         app
@@ -633,6 +871,9 @@ mod tests {
                 session: "ses_palette_keyboard".into(),
                 skills: Err("session.skills was not available".into()),
                 scopes: Vec::new(),
+                serial: 1,
+                epoch: String::new(),
+                resolution: None,
             },
         );
         let mut frame = Frame {
@@ -654,8 +895,92 @@ mod tests {
             Some(Op {
                 session: "ses_palette_keyboard".into(),
                 location: app.location.clone(),
+                serial: 2,
+                epoch: String::new(),
+                resolution: None,
             })
         );
+    }
+
+    fn conflicting_skills() -> Vec<Value> {
+        let mut list = skills();
+        list[0]["conflicts"] = json!([
+            {"type":"instruction","id":"local"},
+            {"type":"skill","id":"notes"},
+            {"type":"skill","id":"deploy"}
+        ]);
+        list
+    }
+
+    fn settle_fixture(app: &mut App, serial: u64, skills: Result<Vec<Value>, String>) {
+        apply(
+            app,
+            Outcome {
+                session: "ses_palette_keyboard".into(),
+                skills,
+                scopes: Vec::new(),
+                serial,
+                epoch: String::new(),
+                resolution: None,
+            },
+        );
+    }
+
+    #[test]
+    fn named_skill_conflict_chooser_dispatches_only_the_selected_active_pair() {
+        let mut app = sample();
+        let size = (80, 24);
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('i'), size);
+        assert!(engaged(&app));
+        settle_fixture(&mut app, 1, Ok(conflicting_skills()));
+        let frame = crate::view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|row| row.text.contains("Choose a skill to keep"))
+        );
+        assert!(key(&mut app, Key::Down, size).is_none());
+        let select = key(&mut app, Key::Enter, size).unwrap();
+        let pair = select.resolution.unwrap();
+        assert_eq!(pair, ["deploy", "review"]);
+        assert_eq!(
+            resolution_request(&select.session, &pair),
+            json!({"params":{"sessionID":"ses_palette_keyboard"},"payload":{"winner":"deploy","loser":"review"}})
+        );
+        assert!(key(&mut app, Key::Enter, size).is_none());
+        settle_fixture(&mut app, 1, Ok(conflicting_skills()));
+        assert!(key(&mut app, Key::Enter, size).is_none());
+        settle_fixture(
+            &mut app,
+            2,
+            Err("Could not confirm resolution. Press r to refresh.".into()),
+        );
+        assert!(key(&mut app, Key::Enter, size).is_none());
+        assert!(
+            key(&mut app, Key::Char('r'), size)
+                .unwrap()
+                .resolution
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn skill_conflict_cancellation_and_changed_owner_cannot_dispatch() {
+        let size = (110, 50);
+        let mut app = sample();
+        open_conflict(&mut app);
+        settle_fixture(&mut app, 1, Ok(skills()));
+        assert!(key(&mut app, Key::Enter, size).is_none());
+        assert!(key(&mut app, Key::Escape, size).is_none());
+        assert!(!engaged(&app));
+
+        open_conflict(&mut app);
+        settle_fixture(&mut app, 2, Ok(conflicting_skills()));
+        app.id = Some("ses_other".into());
+        assert!(key(&mut app, Key::Enter, size).is_none());
+        assert!(!engaged(&app));
     }
 
     #[test]

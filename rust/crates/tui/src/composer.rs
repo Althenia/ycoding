@@ -655,13 +655,19 @@ fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
             Next::None
         }
         Key::Enter => entry.map_or(Next::None, |entry| Next::Switch(entry.id.to_owned())),
-        Key::Char('p') => entry.map_or(Next::None, |entry| {
-            Next::Op(Op::Pin {
-                parent: parent.clone(),
-                child: entry.id.to_owned(),
-                pinned: !entry.pinned,
+        _ if app
+            .keymap
+            .commands(false, key)
+            .contains(&"session_task_pin_toggle") =>
+        {
+            entry.map_or(Next::None, |entry| {
+                Next::Op(Op::Pin {
+                    parent: parent.clone(),
+                    child: entry.id.to_owned(),
+                    pinned: !entry.pinned,
+                })
             })
-        }),
+        }
         Key::Char('C') => match entry.and_then(|entry| entry.recovery.map(|item| (entry, item))) {
             Some((entry, item)) if !app.composer.recovery.contains_key(item) => {
                 let op = Op::Recover {
@@ -1317,10 +1323,11 @@ pub(crate) fn panel(
     rows.push(tabs(app, tab));
     rows.push(Vec::new());
     let answer = app.keymap.display(ANSWER);
+    let pin = app.keymap.display("session_task_pin_toggle");
     let hints = match tab {
         Tab::Projects => unreachable!("project panel returned above"),
         Tab::Subagents => {
-            let (body, hints, task_rows) = subagents(app, inner, now, &answer);
+            let (body, hints, task_rows) = subagents(app, inner, now, &answer, &pin);
             let offset = scroll_offset(body.0.len(), body.1, viewport, top);
             for (row, id) in task_rows {
                 if let Some(row) = (row + top)
@@ -1458,6 +1465,7 @@ fn subagents<'a>(
     width: usize,
     now: u64,
     answer: &'a str,
+    pin: &'a str,
 ) -> ((Vec<Spans>, usize), Hints<'a>, TaskRows) {
     let entries = entries(app);
     let parent = parent(app);
@@ -1592,7 +1600,9 @@ fn subagents<'a>(
         if cancellable(entry.state) {
             hints.push(("⌃x k", "cancel", 4));
         }
-        hints.push(("p", if entry.pinned { "unpin" } else { "pin" }, 3));
+        if !pin.is_empty() {
+            hints.push((pin, if entry.pinned { "unpin" } else { "pin" }, 3));
+        }
         if !answer.is_empty() && matches!(picker_answer(app), Some(Next::Answer(_))) {
             hints.insert(1, (answer, "answer", 3));
         }
@@ -2411,6 +2421,20 @@ mod tests {
                 pinned: true,
             }))
         );
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "session_task_pin_toggle": "t",
+        }})));
+        assert_eq!(app.react(Key::Char('p'), SIZE), Some(Next::None));
+        app.draft.clear();
+        assert_eq!(
+            app.react(Key::Char('t'), SIZE),
+            Some(Next::Op(Op::Pin {
+                parent: "ses_palette_keyboard".into(),
+                child: "ses_c".into(),
+                pinned: true,
+            }))
+        );
+        assert!(text(&app, SIZE).iter().any(|line| line.contains("t pin")));
         app.react(Key::Ctrl('x'), SIZE);
         assert_eq!(
             app.react(Key::Char('k'), SIZE),

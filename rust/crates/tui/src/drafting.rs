@@ -533,7 +533,11 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             directories,
             error,
         } => {
-            if key == Key::Ctrl('r') {
+            if app
+                .keymap
+                .commands(false, &key)
+                .contains(&"dialog.move_session.refresh")
+            {
                 app.drafting.generation += 1;
                 return Next::Op(Op::Directories {
                     project: project.clone(),
@@ -1469,17 +1473,22 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                 let key = |enabled: bool| if enabled { TEXT } else { SUBDUED };
                 let blank = dialog::row(panel.width, Vec::new());
                 panel.lines.push(blank.clone());
-                panel.lines.push(dialog::row(
-                    panel.width,
-                    vec![
-                        (6, "ctrl+m".into(), style(TEXT, PANEL, false)),
-                        (13, "new".into(), style(SUBDUED, PANEL, false)),
-                        (18, "ctrl+d".into(), style(key(deletable), PANEL, false)),
-                        (25, "delete".into(), style(SUBDUED, PANEL, false)),
-                        (33, "ctrl+r".into(), style(TEXT, PANEL, false)),
-                        (40, "refresh".into(), style(SUBDUED, PANEL, false)),
-                    ],
-                ));
+                let mut hints = vec![
+                    (6, "ctrl+m".into(), style(TEXT, PANEL, false)),
+                    (13, "new".into(), style(SUBDUED, PANEL, false)),
+                    (18, "ctrl+d".into(), style(key(deletable), PANEL, false)),
+                    (25, "delete".into(), style(SUBDUED, PANEL, false)),
+                ];
+                let refresh = app
+                    .keymap
+                    .display("dialog.move_session.refresh")
+                    .replace('⌃', "ctrl+");
+                if !refresh.is_empty() {
+                    let label = 34 + crate::terminal::cell_width(&refresh);
+                    hints.push((33, refresh, style(TEXT, PANEL, false)));
+                    hints.push((label, "refresh".into(), style(SUBDUED, PANEL, false)));
+                }
+                panel.lines.push(dialog::row(panel.width, hints));
                 panel.lines.push(blank.clone());
                 panel.lines.push(blank);
                 panel
@@ -2125,6 +2134,37 @@ mod tests {
         assert_eq!(app.draft.text(), "/release ");
         failures.extend(check("skills-selected", &app, SIZE));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn move_refresh_uses_the_configured_stroke_without_selecting_a_destination() {
+        let mut app = app();
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "dialog.move_session.refresh": "ctrl+y",
+        }})));
+        typed(&mut app, "/move", SIZE);
+        assert!(matches!(
+            enter(&mut app, SIZE),
+            Some(Op::Directories { .. })
+        ));
+        let generation = app.drafting.generation;
+        apply(
+            &mut app,
+            Outcome::Directories(
+                generation,
+                None,
+                Ok(vec![json!({"directory":"/tmp/ycoding/palette-keyboard"})]),
+            ),
+        );
+        assert_eq!(app.drafting_key(Key::Ctrl('r'), SIZE), None);
+        assert_eq!(app.drafting.generation, generation);
+        assert!(matches!(
+            app.drafting_key(Key::Ctrl('y'), SIZE),
+            Some(Op::Directories { generation: next, .. }) if next == generation + 1
+        ));
+        assert!(matches!(app.drafting.dialog, Some(Dialog::Move { .. })));
+        app.drafting_key(Key::Escape, SIZE);
+        assert_eq!(app.drafting_key(Key::Ctrl('y'), SIZE), None);
     }
 
     #[test]
