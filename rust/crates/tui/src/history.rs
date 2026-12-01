@@ -501,7 +501,7 @@ fn result_options(path: &str) -> Vec<SelectOption> {
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     if let Some(diff) = app.history.diff.as_mut() {
-        return match diff.key(&key, size) {
+        return match diff.bound_key(&key, size, &app.keymap) {
             crate::diff::Outcome::None => Next::None,
             crate::diff::Outcome::Close => {
                 app.history.diff = None;
@@ -915,7 +915,7 @@ pub(crate) fn copied(app: &mut App, clip: &Clip, result: std::io::Result<()>) {
 
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     if let Some(diff) = &app.history.diff {
-        *frame = diff.render(size, theme(app));
+        *frame = diff.render_with_keys(size, theme(app), &app.keymap);
         return;
     }
     let Some(dialog) = &app.history.dialog else {

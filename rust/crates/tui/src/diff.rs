@@ -256,6 +256,20 @@ impl Diff {
         }
     }
 
+    pub(crate) fn bound_key(
+        &mut self,
+        key: &Key,
+        size: (usize, usize),
+        keymap: &crate::keymap::Keymap,
+    ) -> Outcome {
+        if self.source_choice.is_some() {
+            return self.key(key, size);
+        }
+        keymap
+            .diff_key(key)
+            .map_or(Outcome::None, |key| self.key(&key, size))
+    }
+
     pub(crate) fn key(&mut self, key: &Key, size: (usize, usize)) -> Outcome {
         if let Some(selected) = self.source_choice {
             return self.source_key(key, size, selected);
@@ -638,7 +652,17 @@ impl Diff {
             .collect()
     }
 
-    pub(crate) fn render(&self, (width, height): (usize, usize), theme: &str) -> Frame {
+    #[cfg(test)]
+    pub(crate) fn render(&self, size: (usize, usize), theme: &str) -> Frame {
+        self.render_with_keys(size, theme, &crate::keymap::Keymap::default())
+    }
+
+    pub(crate) fn render_with_keys(
+        &self,
+        (width, height): (usize, usize),
+        theme: &str,
+        keymap: &crate::keymap::Keymap,
+    ) -> Frame {
         let tree = self.tree_visible(width);
         let mut lines = Vec::new();
         let label = if self.mode == "branch" {
@@ -837,12 +861,13 @@ impl Diff {
             width,
             vec![(0, rule("┴"), style(BORDER, BACKGROUND, false))],
         ));
+        let display = |name| keymap.display(name);
         let hints = [
             if !self.tree_visible {
-                ("b", "show file tree")
+                (display("diff_toggle_file_tree"), "show file tree")
             } else {
                 (
-                    "tab",
+                    display("diff_switch_focus"),
                     if tree && self.tree_focused {
                         "focus patches"
                     } else {
@@ -850,24 +875,28 @@ impl Diff {
                     },
                 )
             },
-            ("n", "next file"),
-            ("]", "next hunk"),
-            ("[", "previous hunk"),
-            ("p", "previous file"),
-            ("d", "switch source"),
-            ("m", "mark reviewed"),
-            ("?", "all"),
+            (display("diff_next_file"), "next file"),
+            (display("diff_next_hunk"), "next hunk"),
+            (display("diff_previous_hunk"), "previous hunk"),
+            (display("diff_previous_file"), "previous file"),
+            (display("diff_switch_source"), "switch source"),
+            ("m".into(), "mark reviewed"),
+            ("?".into(), "all"),
         ];
         let mut cells = Vec::new();
         let mut at = 1;
         for (key, title) in hints {
-            let span = key.len() + 1 + title.len();
+            if key.is_empty() {
+                continue;
+            }
+            let key_width = crate::terminal::cell_width(&key);
+            let span = key_width + 1 + title.len();
             if at + span > width {
                 break;
             }
-            cells.push((at, key.to_owned(), style(TEXT, BACKGROUND, false)));
+            cells.push((at, key, style(TEXT, BACKGROUND, false)));
             cells.push((
-                at + key.len() + 1,
+                at + key_width + 1,
                 title.to_owned(),
                 style(SUBDUED, BACKGROUND, false),
             ));

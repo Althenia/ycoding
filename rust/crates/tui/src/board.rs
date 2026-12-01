@@ -1,6 +1,6 @@
 use crate::{
     terminal::{self, Frame, Ink, Key, Line},
-    wire,
+    wire::{self, field},
 };
 use serde_json::{Value, json};
 use ycoding_client::{Client, Scope, Subscription};
@@ -88,66 +88,11 @@ impl Board {
     }
 
     pub(crate) fn event(&mut self, event: &Value) {
-        let Some(id) = event_session(event).as_str() else {
+        let Some((kind, inserted)) = apply_event(&mut self.data, event) else {
             return;
         };
-        if !self.data["nodes"]
-            .as_array()
-            .is_some_and(|nodes| nodes.iter().any(|node| node["sessionID"] == id))
-        {
-            return;
-        }
-        let kind = event["type"].as_str().unwrap_or("");
-        if kind == "coordination.subagent.request.blocked"
-            && let (Some(event_id), Some(agent), Some(reason), Some(nodes)) = (
-                event["id"].as_str(),
-                event["data"]["agent"].as_str(),
-                event["data"]["reason"].as_str(),
-                self.data["nodes"].as_array_mut(),
-            )
-            && !nodes.iter().any(|node| node["sessionID"] == event_id)
-        {
-            let index = nodes
-                .iter()
-                .position(|node| node["sessionID"] == id)
-                .map_or(nodes.len(), |index| index + 1);
-            let detail = event["data"]["message"].as_str().map_or_else(
-                || reason.to_owned(),
-                |message| format!("{reason} · {message}"),
-            );
-            nodes.insert(index,json!({"sessionID":event_id,"parentSessionID":id,"title":agent,"role":"subagent","state":"blocked","detail":detail}));
-            if index <= self.selected {
-                self.selected += 1;
-            }
-        }
-        let state = match kind {
-            "session.execution.started" => Some("running"),
-            "session.execution.succeeded" | "session.execution.interrupted" => Some("idle"),
-            "session.execution.failed" => Some("failed"),
-            "permission.asked" | "guardrail.asked" | "question.asked" | "form.created" => {
-                Some("waiting")
-            }
-            "session.task.updated" => match event["data"]["change"]["type"].as_str() {
-                Some("started" | "resumed" | "question_answered" | "question_timed_out") => {
-                    Some("running")
-                }
-                Some("question_asked") => Some("waiting"),
-                Some("supervising") => Some("supervising"),
-                Some("cancel_requested") => Some("cancelling"),
-                Some("cancelled") => Some("cancelled"),
-                Some("completed") => Some("completed"),
-                Some("failed") => Some("failed"),
-                Some("lost") => Some("lost"),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(state) = state
-            && let Some(node) = self.data["nodes"]
-                .as_array_mut()
-                .and_then(|nodes| nodes.iter_mut().find(|node| node["sessionID"] == id))
-        {
-            node["state"] = json!(state);
+        if inserted.is_some_and(|index| index <= self.selected) {
+            self.selected += 1;
         }
         if !matches!(
             kind,
@@ -325,6 +270,86 @@ impl Board {
     }
 }
 
+pub(crate) fn apply_event<'a>(
+    board: &mut Value,
+    event: &'a Value,
+) -> Option<(&'a str, Option<usize>)> {
+    let id = event_session(event).as_str()?;
+    if !board["nodes"]
+        .as_array()
+        .is_some_and(|nodes| nodes.iter().any(|node| node["sessionID"] == id))
+    {
+        return None;
+    }
+    let kind = event["type"].as_str().unwrap_or("");
+    let mut inserted = None;
+    if kind == "coordination.subagent.request.blocked"
+        && let (Some(event_id), Some(agent), Some(reason), Some(nodes)) = (
+            event["id"].as_str(),
+            event["data"]["agent"].as_str(),
+            event["data"]["reason"].as_str(),
+            board["nodes"].as_array_mut(),
+        )
+        && !nodes.iter().any(|node| node["sessionID"] == event_id)
+    {
+        let index = nodes
+            .iter()
+            .position(|node| node["sessionID"] == id)
+            .map_or(nodes.len(), |index| {
+                let siblings = nodes[index + 1..]
+                    .iter()
+                    .take_while(|node| node["state"] == "blocked" && node["parentSessionID"] == id)
+                    .count();
+                index + 1 + siblings
+            });
+        let detail = event["data"]["message"].as_str().map_or_else(
+            || reason.to_owned(),
+            |message| format!("{reason} · {message}"),
+        );
+        nodes.insert(index,json!({"sessionID":event_id,"parentSessionID":id,"title":agent,"role":"subagent","state":"blocked","detail":detail}));
+        inserted = Some(index);
+    }
+    let state = match kind {
+        "session.execution.started" => Some("running"),
+        "session.execution.succeeded" | "session.execution.interrupted" => Some("idle"),
+        "session.execution.failed" => Some("failed"),
+        "permission.asked" | "guardrail.asked" | "question.asked" | "form.created" => {
+            Some("waiting")
+        }
+        "session.task.updated" => match event["data"]["change"]["type"].as_str() {
+            Some("started" | "resumed" | "question_answered" | "question_timed_out") => {
+                Some("running")
+            }
+            Some("question_asked") => Some("waiting"),
+            Some("supervising") => Some("supervising"),
+            Some("cancel_requested") => Some("cancelling"),
+            Some("cancelled") => Some("cancelled"),
+            Some("completed") => Some("completed"),
+            Some("failed") => Some("failed"),
+            Some("lost") => Some("lost"),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(state) = state
+        && let Some(node) = board["nodes"]
+            .as_array_mut()
+            .and_then(|nodes| nodes.iter_mut().find(|node| node["sessionID"] == id))
+    {
+        node["state"] = json!(state);
+        if let Some(question) = field(&event["data"]["change"]["question"], "text")
+            && state == "waiting"
+        {
+            node["detail"] = json!(question);
+        } else if state != "waiting"
+            && let Some(node) = node.as_object_mut()
+        {
+            node.remove("detail");
+        }
+    }
+    Some((kind, inserted))
+}
+
 fn event_session(event: &Value) -> &Value {
     let data = &event["data"];
     data.get("sessionID").unwrap_or(&data["form"]["sessionID"])
@@ -336,6 +361,213 @@ fn window_start(length: usize, selected: usize, viewport: usize) -> usize {
         .min(length.saturating_sub(viewport))
 }
 
+pub(crate) async fn read_snapshot(client: &Client, group: &str) -> Result<Value, String> {
+    wire::read(
+        client,
+        "coordination.board",
+        Scope::Machine,
+        json!({"params":{"groupID":group}}),
+    )
+    .await
+    .map(|value| value["data"].clone())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) struct RailSwarm {
+    pub group: String,
+    pub master: String,
+    pub owner: String,
+    pub data: Value,
+    pub dirty: bool,
+    pub read: Option<u64>,
+}
+
+impl RailSwarm {
+    pub(crate) fn new(group: String, master: String, owner: String) -> Self {
+        Self {
+            group,
+            master,
+            owner,
+            data: Value::Null,
+            dirty: true,
+            read: None,
+        }
+    }
+
+    pub(crate) fn settle(&mut self, result: Result<Value, String>) {
+        self.read = None;
+        if self.dirty {
+            return;
+        }
+        let Ok(mut board) = result else {
+            self.data = Value::Null;
+            return;
+        };
+        let valid = board["groupID"] == self.group
+            && board["nodes"].as_array().is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|node| node["sessionID"] == self.master && node["role"] == "master")
+                    && nodes.iter().any(|node| node["sessionID"] == self.owner)
+            });
+        if !valid {
+            self.data = Value::Null;
+            return;
+        }
+        if let Some(nodes) = board["nodes"].as_array_mut() {
+            let current = nodes
+                .iter()
+                .filter_map(|node| field(node, "sessionID"))
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>();
+            nodes.extend(
+                self.data["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| {
+                        item["state"] == "blocked"
+                            && field(item, "parentSessionID")
+                                .is_some_and(|parent| current.contains(parent))
+                    })
+                    .cloned(),
+            );
+        }
+        self.data = board;
+    }
+
+    pub(crate) fn event(&mut self, event: &Value) {
+        let kind = field(event, "type").unwrap_or("");
+        let settling = matches!(
+            kind,
+            "permission.replied"
+                | "permission.cancelled"
+                | "guardrail.replied"
+                | "guardrail.cancelled"
+                | "question.replied"
+                | "question.rejected"
+                | "question.timed_out"
+                | "form.replied"
+                | "form.cancelled"
+                | "form.timed_out"
+        );
+        let known = apply_event(&mut self.data, event).is_some();
+        if known
+            && (settling
+                || (self.read.is_some()
+                    && matches!(
+                        kind,
+                        "session.execution.started"
+                            | "session.execution.succeeded"
+                            | "session.execution.interrupted"
+                            | "session.execution.failed"
+                            | "session.task.updated"
+                            | "coordination.subagent.request.blocked"
+                            | "permission.asked"
+                            | "guardrail.asked"
+                            | "question.asked"
+                            | "form.created"
+                    )))
+        {
+            self.dirty = true;
+        }
+        let change = field(&event["data"]["change"], "type");
+        if (kind == "session.task.updated"
+            && change == Some("launched")
+            && field(&event["data"]["change"], "parentID")
+                .is_some_and(|parent| parent == self.owner || contains_node(&self.data, parent)))
+            || (kind == "session.deleted"
+                && event_session(event)
+                    .as_str()
+                    .is_some_and(|session| contains_node(&self.data, session)))
+        {
+            self.dirty = true;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RailRow<'a> {
+    pub id: &'a str,
+    pub depth: usize,
+    pub title: &'a str,
+    pub role: &'a str,
+    pub state: &'a str,
+    pub bucket: &'static str,
+    pub detail: Option<&'a str>,
+}
+
+pub(crate) const SWARM_BUCKETS: [&str; 6] = [
+    "running", "waiting", "idle", "failed", "blocked", "finished",
+];
+
+fn contains_node(board: &Value, id: &str) -> bool {
+    board["nodes"]
+        .as_array()
+        .is_some_and(|nodes| nodes.iter().any(|node| node["sessionID"] == id))
+}
+
+pub(crate) fn rail_rows(board: &Value) -> Vec<RailRow<'_>> {
+    use std::collections::{HashMap, HashSet};
+    let Some(nodes) = board["nodes"].as_array() else {
+        return Vec::new();
+    };
+    let known = nodes
+        .iter()
+        .filter_map(|node| field(node, "sessionID"))
+        .collect::<HashSet<_>>();
+    let mut children = HashMap::<Option<&str>, Vec<&Value>>::new();
+    for node in nodes {
+        let parent = field(node, "parentSessionID").filter(|id| known.contains(id));
+        children.entry(parent).or_default().push(node);
+    }
+    for siblings in children.values_mut() {
+        siblings.sort_by_key(|node| node["state"] == "blocked");
+    }
+    let mut stack = children
+        .remove(&None)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .map(|node| (node, 0usize))
+        .collect::<Vec<_>>();
+    let mut visited = HashSet::new();
+    let mut rows = Vec::new();
+    while let Some((node, depth)) = stack.pop() {
+        let Some(id) = field(node, "sessionID").filter(|id| !id.is_empty() && visited.insert(*id))
+        else {
+            continue;
+        };
+        let state = field(node, "state").unwrap_or("");
+        let bucket = match state {
+            "starting" | "running" | "supervising" | "cancelling" => "running",
+            "waiting" => "waiting",
+            "failed" | "lost" => "failed",
+            "completed" | "cancelled" => "finished",
+            "blocked" => "blocked",
+            _ => "idle",
+        };
+        rows.push(RailRow {
+            id,
+            depth,
+            title: field(node, "title").unwrap_or(id),
+            role: field(node, "role").unwrap_or(""),
+            state,
+            bucket,
+            detail: field(node, "detail"),
+        });
+        stack.extend(
+            children
+                .remove(&Some(id))
+                .unwrap_or_default()
+                .into_iter()
+                .rev()
+                .map(|child| (child, depth + 1)),
+        );
+    }
+    rows
+}
+
 pub(crate) async fn load(client: &Client, session: &str) -> Result<(Value, Subscription), String> {
     let groups = wire::read(client, "coordination.list", Scope::Machine, json!({}))
         .await
@@ -344,15 +576,8 @@ pub(crate) async fn load(client: &Client, session: &str) -> Result<(Value, Subsc
         let Some(id) = group["id"].as_str() else {
             continue;
         };
-        let board = wire::read(
-            client,
-            "coordination.board",
-            Scope::Machine,
-            json!({"params":{"groupID":id}}),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if board["data"]["nodes"]
+        let board = read_snapshot(client, id).await?;
+        if board["nodes"]
             .as_array()
             .is_some_and(|nodes| nodes.iter().any(|node| node["sessionID"] == session))
         {
@@ -364,7 +589,7 @@ pub(crate) async fn load(client: &Client, session: &str) -> Result<(Value, Subsc
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            return Ok((board["data"].clone(), events));
+            return Ok((board, events));
         }
     }
     Err("No swarm board for this Session".into())
@@ -374,6 +599,52 @@ pub(crate) async fn load(client: &Client, session: &str) -> Result<(Value, Subsc
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn swarm_rail_snapshot_checks_scope_and_rehydrates_ordered_blockers() {
+        let board = json!({"groupID":"proj_swarm","nodes":[
+            {"sessionID":"ses_member","parentSessionID":"ses_master","title":"Member","role":"member","state":"idle"},
+            {"sessionID":"ses_worker","parentSessionID":"ses_member","title":"Worker","role":"subagent","state":"waiting"},
+            {"sessionID":"ses_master","title":"Lead","role":"master","state":"running"}
+        ]});
+        let mut swarm = RailSwarm::new(
+            "proj_swarm".into(),
+            "ses_master".into(),
+            "ses_member".into(),
+        );
+        swarm.dirty = false;
+        let mut wrong = board.clone();
+        wrong["groupID"] = json!("proj_other");
+        swarm.settle(Ok(wrong));
+        assert!(rail_rows(&swarm.data).is_empty());
+        swarm.settle(Ok(board.clone()));
+        swarm.event(&json!({"id":"evt_blocked","type":"coordination.subagent.request.blocked","data":{
+            "sessionID":"ses_member","agent":"general","reason":"capacity","message":"Slots full"
+        }}));
+        let rows = rail_rows(&swarm.data);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.depth, row.bucket))
+                .collect::<Vec<_>>(),
+            [
+                ("ses_master", 0, "running"),
+                ("ses_member", 1, "idle"),
+                ("ses_worker", 2, "waiting"),
+                ("evt_blocked", 2, "blocked"),
+            ]
+        );
+        assert_eq!(rows[3].detail, Some("capacity · Slots full"));
+        swarm.read = Some(5);
+        swarm.event(&json!({"type":"session.task.updated","data":{
+            "sessionID":"ses_worker","change":{"type":"completed"}
+        }}));
+        assert!(swarm.dirty);
+        swarm.settle(Ok(board.clone()));
+        assert_eq!(rail_rows(&swarm.data)[2].state, "completed");
+        swarm.dirty = false;
+        swarm.settle(Ok(board));
+        assert_eq!(rail_rows(&swarm.data)[3].id, "evt_blocked");
+    }
 
     #[test]
     fn board_buffer_keeps_active_region_and_close_visible_without_color() {

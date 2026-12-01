@@ -62,6 +62,7 @@ pub(crate) struct App {
     pub mcp: Vec<Value>,
     pub todos: Vec<Value>,
     pub rail: crate::rail::State,
+    pub(crate) rail_swarm: Option<crate::board::RailSwarm>,
     pub slash: Option<usize>,
     pub diagnostics: Option<Value>,
     pub usage: Option<Value>,
@@ -485,6 +486,7 @@ enum Reply {
     Accounting(String, Option<Value>, Option<Value>),
     Projects(Result<crate::projects::Snapshot, String>),
     Board(String, Result<(Value, Subscription), String>),
+    RailSwarm(u64, String, String, String, Result<Value, String>),
     Recall(String, io::Result<crate::recall::Recall>),
     Editor(String, Result<Option<Value>, String>),
     EditorSent(String, String, Value, Prompt, io::Result<Value>),
@@ -1120,6 +1122,7 @@ impl App {
             mcp: Vec::new(),
             todos: Vec::new(),
             rail: crate::rail::State::default(),
+            rail_swarm: None,
             slash: None,
             diagnostics: None,
             usage: None,
@@ -1406,6 +1409,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.rail_swarm = None;
         self.autonomy = Value::Null;
         self.todos.clear();
         self.terminals.clear();
@@ -1727,6 +1731,7 @@ impl App {
                                 Action::None
                             }
                             crate::rail::Target::Child(id) => Action::Switch(id),
+                            crate::rail::Target::Inactive => Action::None,
                             crate::rail::Target::TaskPage { older } => {
                                 crate::composer::rail_task_page(self, older)
                                     .map_or(Action::None, Action::Composer)
@@ -1906,10 +1911,6 @@ impl App {
                 Key::Char('k') if matches!(&self.modal, Modal::ShellOutput {shell,..} if shell.status()=="running") => {
                     Action::VerifyKill
                 }
-                Key::Char('e') if matches!(self.modal, Modal::None) => {
-                    self.run(Command::Editor, dimensions.0)
-                }
-                Key::Char('s') => self.run(Command::Status, dimensions.0),
                 Key::Char('U') => {
                     let (usage, requests) = crate::usage::Usage::open();
                     self.modal = Modal::Usage(Box::new(usage));
@@ -1918,15 +1919,6 @@ impl App {
                 Key::Char('r') => {
                     self.modal = Modal::Decisions(0);
                     Action::None
-                }
-                Key::Char('g') if self.id.is_some() && matches!(self.modal, Modal::None) => {
-                    self.run(Command::Timeline, dimensions.0)
-                }
-                Key::Char('x') if self.id.is_some() && matches!(self.modal, Modal::None) => {
-                    self.run(Command::Export, dimensions.0)
-                }
-                Key::Char('t') if matches!(self.modal, Modal::None) => {
-                    self.run(Command::Themes, dimensions.0)
                 }
                 _ => Action::None,
             };
@@ -2700,6 +2692,7 @@ impl App {
                 "agent_list" => self.open_agents(),
                 "session_list" => self.run(Command::Sessions, dimensions.0),
                 "help_show" => self.run(Command::Help, dimensions.0),
+                "status_view" if idle || leader => self.run(Command::Status, dimensions.0),
                 "session_new" if idle => Action::Landing,
                 "session_queued_prompts" if session => self.run(Command::Pending, dimensions.0),
                 "app_exit" if leader && idle => Action::Quit,
@@ -4251,12 +4244,33 @@ async fn connected(
         }
     }
     app.attention.reconnect();
+    app.rail_swarm = None;
+    let mut swarm_read = 0u64;
     let mut attention_settings = app.settings.attention().clone();
     {
         let client = client.clone();
         jobs.spawn(async move { Reply::AttentionProjects(crate::projects::load(&client).await) });
     }
     loop {
+        if let Some(swarm) = &mut app.rail_swarm
+            && swarm.dirty
+            && swarm.read.is_none()
+        {
+            swarm.dirty = false;
+            swarm_read = swarm_read.wrapping_add(1);
+            let read = swarm_read;
+            swarm.read = Some(read);
+            let (group, master, owner) = (
+                swarm.group.clone(),
+                swarm.master.clone(),
+                swarm.owner.clone(),
+            );
+            let client = client.clone();
+            jobs.spawn(async move {
+                let result = crate::board::read_snapshot(&client, &group).await;
+                Reply::RailSwarm(read, group, master, owner, result)
+            });
+        }
         if attention_settings != *app.settings.attention() {
             attention_settings = app.settings.attention().clone();
             app.attention.available();
@@ -4589,6 +4603,9 @@ async fn connected(
                 let event=match event {Ok(Some(value))=>wire::decode(value),_=>return Ok(Flow::Lost)};
                 let Ok(event)=event else {return Ok(Flow::Lost);};
                 if wire::field(&event,"sourceEpoch").is_some_and(|source|source!=app.epoch) {return Ok(Flow::Lost);}
+                if let Some(swarm) = &mut app.rail_swarm {
+                    swarm.event(&event);
+                }
                 if matches!(wire::field(&event,"type"),Some("vcs.branch.updated" | "agent.updated" | "command.updated" | "skill.updated")) {
                     needs_chrome = true;
                 }
@@ -4725,7 +4742,33 @@ async fn connected(
                     },
                     Reply::EditorSocketClosed=>{},
                     Reply::AttentionInitial=>{},
+                    Reply::RailSwarm(read, group, master, owner, result)=>{
+                        if let Some(swarm)=&mut app.rail_swarm
+                            && swarm.read==Some(read) && swarm.group==group && swarm.master==master && swarm.owner==owner
+                        {
+                            swarm.settle(result);
+                        }
+                    }
                     Reply::AttentionProjects(result)=>{
+                        if let Ok(snapshot)=&result {
+                            let current=app.id.as_deref().and_then(|owner| {
+                                snapshot.projects.iter().find(|project| {
+                                    project.master.session==owner || project.members.iter().any(|member| member.session==owner)
+                                }).map(|project|(owner,project))
+                            });
+                            match current {
+                                None=>app.rail_swarm=None,
+                                Some((owner,project))=>{
+                                    if let Some(swarm)=&mut app.rail_swarm
+                                        && swarm.group==project.id && swarm.master==project.master.session && swarm.owner==owner
+                                    {
+                                        swarm.dirty=true;
+                                    } else {
+                                        app.rail_swarm=Some(crate::board::RailSwarm::new(project.id.clone(),project.master.session.clone(),owner.to_owned()));
+                                    }
+                                }
+                            }
+                        }
                         app.attention.masters=result.ok().map(|snapshot|snapshot.projects.into_iter().map(|project|project.master.session).collect());
                         for state in app.attention.states.values_mut() {state.masters=app.attention.masters.clone();}
                     },
@@ -6858,6 +6901,72 @@ mod tests {
     }
 
     #[test]
+    fn inline_swarm_renders_without_direct_tasks_and_cannot_open_a_blocker() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_master".into()),
+        );
+        app.transcript.info = json!({"id":"ses_master","title":"Lead"});
+        let mut swarm = crate::board::RailSwarm::new(
+            "proj_swarm".into(),
+            "ses_master".into(),
+            "ses_master".into(),
+        );
+        swarm.dirty = false;
+        swarm.settle(Ok(json!({"groupID":"proj_swarm","nodes":[
+            {"sessionID":"ses_master","title":"Lead","role":"master","state":"idle"},
+            {"sessionID":"ses_member","parentSessionID":"ses_master","title":"Member","role":"member","state":"waiting"},
+        ]})));
+        swarm.event(
+            &json!({"id":"evt_blocked","type":"coordination.subagent.request.blocked","data":{
+                "sessionID":"ses_member","agent":"Reviewer","reason":"capacity"
+            }}),
+        );
+        app.rail_swarm = Some(swarm);
+        for size in [(150, 50), (80, 24)] {
+            app.rail.open = true;
+            let size_col = size.0 - 8;
+            let mut open = None;
+            let mut blocked = None;
+            for scroll in 0..20 {
+                app.rail.scroll = scroll;
+                let frame = view::frame(&app, size);
+                if let Some(row) = frame
+                    .lines
+                    .iter()
+                    .position(|line| line.text.contains("Reviewer"))
+                {
+                    blocked = Some((row, scroll));
+                }
+                if let Some(row) = (0..size.1).find(|row| {
+                    view::rail_hit(&app, size, *row, size_col)
+                        == Some(crate::rail::Target::Child("ses_member".into()))
+                }) {
+                    open = Some((row, scroll));
+                }
+            }
+            let (row, scroll) = open.expect("member has a navigation target");
+            app.rail.scroll = scroll;
+            assert!(
+                matches!(app.edit(Key::Click { row, col: size_col }, size), Action::Switch(id) if id == "ses_member")
+            );
+            let (row, scroll) = blocked.expect("blocker has a visible row");
+            app.rail.scroll = scroll;
+            assert_eq!(
+                view::rail_hit(&app, size, row, size_col),
+                Some(crate::rail::Target::Inactive)
+            );
+            assert!(matches!(
+                app.edit(Key::Click { row, col: size_col }, size),
+                Action::None
+            ));
+        }
+    }
+
+    #[test]
     fn subagent_rail_clicks_open_the_exact_child_and_page_the_resident_parent() {
         let mut app = App::new(
             Location {
@@ -8687,6 +8796,149 @@ mod tests {
             app.edit(key, (110, 50));
         }
         assert_eq!(app.draft.text(), "first ");
+    }
+
+    #[test]
+    fn diff_route_uses_named_keys_and_keeps_the_source_prompt_separate() {
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "keybinds": {
+                "diff_close": "x",
+                "diff_toggle_file_tree": "f",
+                "diff_switch_source": "g"
+            }
+        })));
+        let size = (110, 50);
+        app.draft.insert("/diff");
+        assert!(matches!(app.edit(Key::Enter, size), Action::History(_)));
+        assert!(crate::history::engaged(&app));
+        let tree = app.settings.diff_viewer().0;
+        app.edit(Key::Char('b'), size);
+        assert_eq!(app.settings.diff_viewer().0, tree);
+        app.edit(Key::Char('f'), size);
+        assert_ne!(app.settings.diff_viewer().0, tree);
+        app.edit(Key::Char('d'), size);
+        let frame = view::frame(&app, size);
+        assert!(
+            !frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Switch source"))
+        );
+        app.edit(Key::Char('g'), size);
+        let frame = view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Switch source"))
+        );
+        app.edit(Key::Escape, size);
+        assert!(crate::history::engaged(&app));
+        app.edit(Key::Char('q'), size);
+        assert!(crate::history::engaged(&app));
+        app.edit(Key::Char('x'), size);
+        assert!(!crate::history::engaged(&app));
+    }
+
+    #[test]
+    fn session_picker_uses_configured_keys_and_keeps_mutation_confirmations() {
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "keybinds": {
+                "session_archive": "ctrl+e",
+                "session_delete": "ctrl+w",
+                "session_pin_toggle": "ctrl+g"
+            }
+        })));
+        app.list = vec![json!({"id":"ses_fixture","title":"Fixture","time":{"updated":1}})];
+        let size = (110, 50);
+        app.edit(Key::Ctrl('x'), size);
+        app.edit(Key::Char('l'), size);
+        assert!(matches!(app.modal, Modal::Sessions(_)));
+        assert!(matches!(app.edit(Key::Ctrl('f'), size), Action::None));
+        assert!(
+            matches!(app.edit(Key::Ctrl('g'), size), Action::Manage(crate::switcher::Op::Pin(id)) if id == "ses_fixture")
+        );
+        assert!(matches!(app.edit(Key::Ctrl('a'), size), Action::None));
+        app.edit(Key::Ctrl('e'), size);
+        assert!(
+            matches!(app.edit(Key::Enter, size), Action::Manage(crate::switcher::Op::Archive(id)) if id == "ses_fixture")
+        );
+        assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::None));
+        assert!(matches!(app.edit(Key::Ctrl('w'), size), Action::None));
+        let frame = view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Press ctrl+w again"))
+        );
+        assert!(
+            matches!(app.edit(Key::Ctrl('w'), size), Action::Manage(crate::switcher::Op::Delete(id)) if id == "ses_fixture")
+        );
+    }
+
+    #[test]
+    fn configured_frontend_shortcuts_dispatch_only_their_scoped_actions() {
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "keybinds": {
+                "editor_open": "<leader>j",
+                "theme_list": "<leader>y",
+                "status_view": "none",
+                "debug_view": "<leader>z",
+                "session_timeline": "<leader>i",
+                "session_export": "<leader>k",
+                "session_copy": "<leader>O"
+            }
+        })));
+        let size = (110, 50);
+        let chord = |app: &mut App, key| {
+            assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+            app.edit(Key::Char(key), size)
+        };
+        app.draft.insert("keep this draft");
+        assert!(matches!(chord(&mut app, 'e'), Action::None));
+        assert!(matches!(chord(&mut app, 's'), Action::None));
+        assert!(matches!(chord(&mut app, 'j'), Action::Editor));
+        assert!(matches!(chord(&mut app, 'z'), Action::Service(_)));
+        assert!(matches!(&app.modal, Modal::Service(dialog)
+            if matches!(dialog.as_ref(), crate::services::Dialog::Debug { .. })));
+        app.edit(Key::Escape, size);
+        assert!(!crate::history::engaged(&app));
+        chord(&mut app, 'y');
+        assert!(crate::history::engaged(&app));
+        app.edit(Key::Escape, size);
+        chord(&mut app, 'i');
+        chord(&mut app, 'k');
+        assert!(!crate::history::engaged(&app));
+        app.id = Some("ses_fixture".into());
+        assert!(matches!(chord(&mut app, 'O'), Action::History(_)));
+        chord(&mut app, 'i');
+        assert!(crate::history::engaged(&app));
+        app.edit(Key::Escape, size);
+        chord(&mut app, 'k');
+        assert!(crate::history::engaged(&app));
+        assert_eq!(app.draft.text(), "keep this draft");
     }
 
     #[test]

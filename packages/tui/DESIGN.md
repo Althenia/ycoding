@@ -264,7 +264,7 @@ Use the prompt's existing placeholder area and `text.subdued` ink for a complete
 
 The default "ycoding" dark theme (users can switch among ~30 built-in themes, including `one-dark`, `one-dark-pro`, and `high-contrast`, so designs must rely on roles, not exact hues):
 
-On the Subagents rail, clicking a displayed task opens its Session. Clicking older or newer pages the same parent's resident tasks without opening the composer or changing its draft.
+On the Subagents rail, clicking a displayed task opens its Session. Clicking older or newer pages the same parent's resident tasks without opening the composer or changing its draft. A reported Project Swarm adds its depth-first roster with role and state labels, warning ink for waiting, failed and blocked rows, and bounded blocker details. A blocked request cannot open a Session. The existing rail scroll viewport bounds the roster.
 
 The Select theme dialog opens with the saved theme visible in the existing keyboard selection band. Moving the selection previews that theme. Escape restores the saved theme.
 
@@ -343,6 +343,7 @@ Retain external peer messages with escaped info-colored attribution and ordinary
 - **Current marker**: the current item shows a `●` or the word `current` in subdued text.
 - **Status glyphs**: `✓` connected/ok (success), `○` disabled/missing (subdued), `⋯` pending (info), `✗` error (error), `!` failed (error), `?` awaiting input (warning), `..` in flight (subdued).
 - **Action footer**: `title shortcut` pairs such as `new ctrl+n  delete ctrl+d  refresh ctrl+r`; disabled actions are dimmed; destructive actions need a second press to confirm.
+- **Session picker and diff actions**: show effective shortcuts for configurable visible actions. Keep Session archive and delete confirmation independent of navigation. The diff source chooser owns its keys while it is open.
 - **Workspaces actions**: show the effective configured open, delete, forget, refresh and back shortcuts in the existing footer and retry prompts. Use the selected workspace for actions and keep mutation confirmations intact.
 - **Spinner**: a 1-cell animated braille/dot glyph next to a title while loading.
 - **Inline empty/error state**: 2–3 lines of text inside the list area (bold coloured heading + subdued explanation + recovery hint). Never a separate illustration.

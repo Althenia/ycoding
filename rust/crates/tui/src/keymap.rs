@@ -100,6 +100,37 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("workspaces.delete", "ctrl+d"),
     ("workspaces.forget", "ctrl+x"),
     ("workspaces.refresh", "ctrl+r"),
+    ("docs_open", "none"),
+    ("diff_open", "none"),
+    ("editor_open", "<leader>e"),
+    ("theme_list", "<leader>t"),
+    ("status_view", "<leader>s"),
+    ("debug_view", "none"),
+    ("session_export", "<leader>x"),
+    ("session_copy", "none"),
+    ("session_move", "none"),
+    ("session_timeline", "<leader>g"),
+    ("provider_connect", "none"),
+    ("variant_list", "<leader>v"),
+    ("display_thinking", "none"),
+    ("prompt_skills", "none"),
+    ("session_delete", "ctrl+d"),
+    ("session_archive", "ctrl+a"),
+    ("session_pin_toggle", "ctrl+f"),
+    ("diff_close", "escape,q"),
+    ("diff_toggle", "enter,space"),
+    ("diff_expand", "right"),
+    ("diff_expand_all", "E"),
+    ("diff_collapse", "left"),
+    ("diff_switch_focus", "tab"),
+    ("diff_next_hunk", "]"),
+    ("diff_previous_hunk", "["),
+    ("diff_next_file", "n"),
+    ("diff_previous_file", "p"),
+    ("diff_toggle_file_tree", "b"),
+    ("diff_single_patch", "s"),
+    ("diff_switch_source", "d"),
+    ("diff_toggle_view", "v"),
 ];
 
 const COMMANDS: &[(&str, Command)] = &[
@@ -169,6 +200,20 @@ const COMMANDS: &[(&str, Command)] = &[
     ("app_toggle_file_context", Command::FileContext),
     ("app_toggle_diffwrap", Command::DiffWrap),
     ("app_toggle_paste_summary", Command::PasteSummary),
+    ("docs_open", Command::Docs),
+    ("diff_open", Command::Diff),
+    ("editor_open", Command::Editor),
+    ("theme_list", Command::Themes),
+    ("status_view", Command::Status),
+    ("debug_view", Command::Debug),
+    ("session_export", Command::Export),
+    ("session_copy", Command::Copy),
+    ("session_move", Command::Move),
+    ("session_timeline", Command::Timeline),
+    ("provider_connect", Command::Connect),
+    ("variant_list", Command::Variants),
+    ("display_thinking", Command::Thinking),
+    ("prompt_skills", Command::Skills),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,6 +329,39 @@ impl Keymap {
                 _ => return None,
             })
         })
+    }
+
+    pub(crate) fn diff_key(&self, key: &Key) -> Option<Key> {
+        if let Some(mapped) = self.commands(false, key).into_iter().find_map(|name| {
+            Some(match name {
+                "diff_close" => Key::Escape,
+                "diff_toggle" => Key::Enter,
+                "diff_expand" => Key::Right,
+                "diff_expand_all" => Key::Char('E'),
+                "diff_collapse" => Key::Left,
+                "diff_switch_focus" => Key::Tab,
+                "diff_next_hunk" => Key::Char(']'),
+                "diff_previous_hunk" => Key::Char('['),
+                "diff_next_file" => Key::Char('n'),
+                "diff_previous_file" => Key::Char('p'),
+                "diff_toggle_file_tree" => Key::Char('b'),
+                "diff_single_patch" => Key::Char('s'),
+                "diff_switch_source" => Key::Char('d'),
+                "diff_toggle_view" => Key::Char('v'),
+                _ => return None,
+            })
+        }) {
+            return Some(mapped);
+        }
+        match key {
+            Key::Escape
+            | Key::Enter
+            | Key::Left
+            | Key::Right
+            | Key::Tab
+            | Key::Char('q' | ' ' | 'E' | '[' | ']' | 'n' | 'p' | 'b' | 's' | 'd' | 'v') => None,
+            _ => Some(key.clone()),
+        }
     }
 
     pub(crate) fn display(&self, name: &str) -> String {
@@ -567,7 +645,10 @@ mod tests {
             keys.commands(false, &Key::Ctrl('p')),
             ["command_list", "dialog.select.prev"]
         );
-        assert_eq!(keys.commands(false, &Key::Tab), ["agent_cycle"]);
+        assert_eq!(
+            keys.commands(false, &Key::Tab),
+            ["agent_cycle", "diff_switch_focus"]
+        );
         assert_eq!(
             keys.commands(false, &Key::Function(2, true)),
             ["model_cycle_recent_reverse"]
@@ -581,7 +662,7 @@ mod tests {
             keys.commands(false, &Key::Down),
             ["session_child_first", "dialog.select.next"]
         );
-        assert!(keys.commands(false, &Key::Char('q')).is_empty());
+        assert_eq!(keys.commands(false, &Key::Char('q')), ["diff_close"]);
         assert_eq!(keys.display("session_child_first"), "↓, ⌃x ↓");
         assert_eq!(keys.display("app_exit"), "⌃c, ⌃d, ⌃x q");
         assert_eq!(keys.display("model_cycle_recent_reverse"), "shift+f2");
@@ -675,9 +756,14 @@ mod tests {
         assert_eq!(keys.commands(true, &Key::Char('N')), ["session_new"]);
         assert_eq!(
             keys.commands(false, &Key::Escape),
-            ["session_list", "session_interrupt", "workspaces.back"]
+            [
+                "session_list",
+                "session_interrupt",
+                "workspaces.back",
+                "diff_close"
+            ]
         );
-        assert!(keys.commands(false, &Key::Tab).is_empty());
+        assert_eq!(keys.commands(false, &Key::Tab), ["diff_switch_focus"]);
         assert!(keys.commands(false, &Key::Ctrl('t')).is_empty());
         assert_eq!(keys.display("command_list"), "⌃k, ⌃a shift+k");
         assert_eq!(keys.display("session_list"), "escape");

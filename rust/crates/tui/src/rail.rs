@@ -176,6 +176,7 @@ pub(crate) enum Target {
     Section(Section),
     Child(String),
     TaskPage { older: bool },
+    Inactive,
 }
 
 pub(crate) struct Rendered {
@@ -363,31 +364,51 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
 }
 
 fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
-    let Some(page) = app
+    let page = app
         .composer
         .page
         .as_ref()
-        .filter(|page| app.id.as_deref() == Some(page.parent.as_str()))
-    else {
-        return;
-    };
+        .filter(|page| app.id.as_deref() == Some(page.parent.as_str()));
+    let mut swarm = app
+        .rail_swarm
+        .as_ref()
+        .filter(|swarm| app.id.as_deref() == Some(swarm.owner.as_str()))
+        .map_or_else(Vec::new, |swarm| crate::board::rail_rows(&swarm.data));
+    if swarm.len() < 2 {
+        swarm.clear();
+    }
     let count = |key: &str, test: &dyn Fn(&Value) -> bool| {
-        page.summary[key]
-            .as_u64()
-            .unwrap_or_else(|| page.tasks.iter().filter(|task| test(task)).count() as u64)
+        page.map_or(0, |page| {
+            page.summary[key]
+                .as_u64()
+                .unwrap_or_else(|| page.tasks.iter().filter(|task| test(task)).count() as u64)
+        })
     };
     let question =
         |task: &Value| field(&task["question"], "text").is_some_and(|text| !text.trim().is_empty());
     let total = count("total", &|_| true);
-    if page.tasks.is_empty() && total == 0 {
+    if page.is_none_or(|page| page.tasks.is_empty()) && total == 0 && swarm.is_empty() {
         return;
     }
-    let waiting = count("waiting", &question);
+    let waiting = count("waiting", &question)
+        + swarm.iter().filter(|node| node.bucket == "waiting").count() as u64;
     let running = count("running", &|task| task["state"] == "running");
-    let mut summary = format!("{running}/{total} running");
-    if waiting > 0 {
-        summary.push_str(&format!(" · {waiting} waiting"));
-    }
+    let summary = if swarm.is_empty() {
+        let mut summary = format!("{running}/{total} running");
+        if waiting > 0 {
+            summary.push_str(&format!(" · {waiting} waiting"));
+        }
+        summary
+    } else {
+        crate::board::SWARM_BUCKETS
+            .into_iter()
+            .filter_map(|bucket| {
+                let count = swarm.iter().filter(|node| node.bucket == bucket).count();
+                (count > 0).then(|| format!("{count} {bucket}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
     let attention = waiting > 0;
     builder.banner(
         Section::Subagents,
@@ -400,6 +421,50 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
         return;
     }
     builder.blank();
+    if let Some(page) = page {
+        subagent_tasks(builder, page, total, &question);
+    }
+    if !swarm.is_empty() {
+        let width = builder.cols.saturating_sub(6);
+        builder.text("Swarm", SUBDUED, true, width);
+        for node in swarm {
+            let indent = node.depth.saturating_mul(2).min(width.saturating_sub(12));
+            let label = truncate_graphemes(&crate::terminal::safe(node.title), 80);
+            let state = format!("{} · {}", node.role, node.state);
+            let warning = matches!(node.bucket, "waiting" | "failed" | "blocked");
+            let target = if node.bucket == "blocked" || app.id.as_deref() == Some(node.id) {
+                Target::Inactive
+            } else {
+                Target::Child(node.id.into())
+            };
+            builder.targets.push((builder.rows.len(), target));
+            builder.row_between(
+                &label,
+                &state,
+                if warning { WARNING } else { INFO },
+                3 + indent,
+                builder.cols.saturating_sub(3),
+            );
+            if let Some(detail) = node.detail {
+                let detail = truncate_graphemes(&crate::terminal::safe(detail), 120);
+                for part in words(&detail, width.saturating_sub(indent)) {
+                    let mut canvas = Canvas::new(builder.cols);
+                    canvas.put(3 + indent, &part, WARNING, false);
+                    builder.targets.push((builder.rows.len(), Target::Inactive));
+                    builder.rows.push(canvas);
+                }
+            }
+        }
+    }
+    builder.blank();
+}
+
+fn subagent_tasks(
+    builder: &mut Builder,
+    page: &crate::composer::Page,
+    total: u64,
+    question: &impl Fn(&Value) -> bool,
+) {
     let pinned = page
         .tasks
         .iter()
@@ -479,7 +544,6 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
             .push((builder.rows.len(), Target::TaskPage { older: false }));
         builder.row("newer", "top", TEXT);
     }
-    builder.blank();
 }
 
 fn goal(builder: &mut Builder, autonomy: &Value, expanded: bool) {
