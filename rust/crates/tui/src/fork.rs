@@ -15,7 +15,7 @@ pub(crate) enum Choice {
 }
 
 pub(crate) enum Picker {
-    Choosing(Select, Choice),
+    Choosing(Box<Select>, Choice),
     Forking,
 }
 

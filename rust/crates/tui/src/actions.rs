@@ -286,7 +286,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         }
         Command::Fork => {
             app.actions.fork = Some(crate::fork::Picker::Choosing(
-                dialog::Select::default(),
+                Box::default(),
                 crate::fork::Choice::Latest,
             ));
             Next::None
