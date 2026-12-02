@@ -285,6 +285,10 @@ pub struct ShellPalette {
     pub sky_graphic: u32,
     pub teal_graphic: u32,
     pub violet_graphic: u32,
+    pub code_comment: u32,
+    pub code_number: u32,
+    pub code_property: u32,
+    pub code_string: u32,
 }
 
 include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));

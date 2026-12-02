@@ -828,6 +828,7 @@ fn transcript_rows(
                         ),
                         evidence: vec![text],
                         reasoning: true,
+                        theme: presentation.theme,
                         initially_open: presentation.thinking,
                     });
                 }
@@ -841,6 +842,7 @@ fn transcript_rows(
                         summary,
                         evidence,
                         reasoning: false,
+                        theme: presentation.theme,
                         initially_open: false,
                     });
                 }
@@ -928,6 +930,7 @@ fn transcript_rows(
                     summary,
                     evidence,
                     reasoning: false,
+                    theme: presentation.theme,
                     initially_open: false,
                 });
             }
@@ -964,6 +967,7 @@ struct TranscriptDisclosure {
     summary: String,
     evidence: Vec<String>,
     reasoning: bool,
+    theme: &'static str,
     initially_open: bool,
 }
 
@@ -1034,7 +1038,7 @@ impl RenderOnce for TranscriptDisclosure {
                     .children(self.evidence.into_iter().enumerate().map(|(index, text)| {
                         let id = format!("{}-evidence-{index}", self.id);
                         if self.reasoning {
-                            reasoning_evidence(&id, &text).into_any_element()
+                            reasoning_evidence(&id, &text, self.theme).into_any_element()
                         } else {
                             TranscriptText {
                                 id: id.into(),
@@ -1084,7 +1088,7 @@ fn reasoning_icon() -> impl IntoElement {
     .flex_none()
 }
 
-fn reasoning_evidence(id: &str, source: &str) -> Div {
+fn reasoning_evidence(id: &str, source: &str, theme: &'static str) -> Div {
     use crate::reasoning_markdown::Block;
 
     let mut body = div().flex().flex_col().min_w_0().gap_2();
@@ -1118,6 +1122,7 @@ fn reasoning_evidence(id: &str, source: &str) -> Div {
                 ReasoningCode {
                     id: id.into(),
                     language: crate::reasoning_markdown::language_label(&language),
+                    theme,
                     text: text.into(),
                 },
             ),
@@ -1206,6 +1211,7 @@ fn reasoning_table(
 struct ReasoningCode {
     id: SharedString,
     language: &'static str,
+    theme: &'static str,
     text: SharedString,
 }
 
@@ -1236,6 +1242,35 @@ impl RenderOnce for ReasoningCode {
             Some((content, true)) if content == &self.text => "Copied",
             Some((content, false)) if content == &self.text => "Copy failed",
             _ => "Copy code",
+        };
+        let markdown = if self.language == "JSON" {
+            use crate::reasoning_markdown::{JsonSyntax, Style, json_fence_spans};
+            let system_dark = matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            );
+            let palette = crate::presentation::shell_palette(self.theme, system_dark);
+            json_fence_spans(&self.text)
+                .into_iter()
+                .map(|(range, role)| {
+                    let color = role.map(|role| match role {
+                        JsonSyntax::Comment => palette.code_comment,
+                        JsonSyntax::Property => palette.code_property,
+                        JsonSyntax::String => palette.code_string,
+                        JsonSyntax::Number | JsonSyntax::Literal => palette.code_number,
+                    });
+                    (
+                        range,
+                        Style {
+                            color,
+                            italic: role == Some(JsonSyntax::Comment),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
         let wrap_state = state.clone();
         let clipboard = self.text.clone();
@@ -1311,7 +1346,7 @@ impl RenderOnce for ReasoningCode {
                         div().font_family("JetBrains Mono")
                             .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
                             .when(wrapped, |text| text.flex_1().min_w_0().whitespace_normal())
-                            .child(TranscriptText { id: self.id, text: self.text, markdown: Vec::new(), links: Vec::new() }),
+                            .child(TranscriptText { id: self.id, text: self.text, markdown, links: Vec::new() }),
                     ),
             )
     }
@@ -1385,6 +1420,7 @@ impl RenderOnce for TranscriptText {
             let mut highlights = Vec::new();
             for (span, style) in &self.markdown {
                 let base = HighlightStyle {
+                    color: style.color.map(|color| rgb(color).into()),
                     font_weight: style.strong.then_some(gpui::FontWeight::SEMIBOLD),
                     font_style: style.italic.then_some(gpui::FontStyle::Italic),
                     underline: style.link.then_some(gpui::UnderlineStyle {
@@ -1574,8 +1610,13 @@ mod conversation_layout_tests {
                     .child(reasoning_evidence(
                         "quoted",
                         ">> ```js\n>>   const x = 1;\n>> ```",
+                        "dark",
                     ))
-                    .child(reasoning_evidence("plain", "```js\n  const x = 1;\n```"))
+                    .child(reasoning_evidence(
+                        "plain",
+                        "```js\n  const x = 1;\n```",
+                        "dark",
+                    ))
             }
         }
 
@@ -1589,9 +1630,10 @@ mod conversation_layout_tests {
         assert_eq!(
             cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
             Some("  const x = 1;".into())
+        );
     }
 
-    #[test]
+    #[gpui::test]
     fn reasoning_safe_links_activate_in_tab_order(cx: &mut TestAppContext) {
         struct Fixture;
         impl Render for Fixture {
@@ -1599,6 +1641,7 @@ mod conversation_layout_tests {
                 reasoning_evidence(
                     "links",
                     "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+                    "dark",
                 )
             }
         }
@@ -1634,6 +1677,7 @@ mod conversation_layout_tests {
                     summary: "Thinking".into(),
                     evidence: vec![fixture["source"].as_str().unwrap().into()],
                     reasoning: true,
+                    theme: "dark",
                     initially_open: false,
                 }
             }
@@ -1668,6 +1712,7 @@ mod conversation_layout_tests {
                     .children(["first", "second"].map(|id| ReasoningCode {
                         id: id.into(),
                         language: "TypeScript",
+                        theme: "dark",
                         text: self.0.clone(),
                     }))
             }
