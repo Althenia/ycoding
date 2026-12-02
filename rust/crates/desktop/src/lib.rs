@@ -30,6 +30,7 @@ pub mod preferences;
 pub mod presentation;
 #[cfg(any(target_os = "macos", test))]
 mod reasoning_markdown;
+#[cfg(any(target_os = "macos", test))]
 mod reasoning_syntax;
 pub mod resources;
 #[cfg(test)]

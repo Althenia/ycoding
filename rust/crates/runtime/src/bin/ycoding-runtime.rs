@@ -5,6 +5,7 @@ use ycoding_runtime::launch::{
 };
 
 mod antigravity_catalog;
+mod harness_report;
 mod resources_stdio;
 
 fn main() -> ExitCode {
@@ -86,6 +87,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Parsed::HarnessReport(path) => match harness_report::run(&path) {
+            Ok(()) => ExitCode::from(EXIT_OK),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
         Parsed::HarnessPluginInit {
             roots,
             identity,
@@ -176,7 +184,7 @@ fn adopt_resource(
     use ycoding_core::{
         harness::{
             approvals::Scope,
-            resources::{Proposal, apply, rollback_committed},
+            resources::{Proposal, apply, rollback_committed, validate},
         },
         platform::{git, worktree},
         resources::config,
@@ -217,22 +225,29 @@ fn adopt_resource(
     let before = read(before)?;
     let after = read(after)?;
     match operation {
-        HarnessOperation::Adopt { scope, path } => {
+        HarnessOperation::Adopt {
+            scope,
+            path,
+            validate_only,
+        } => {
             let scope = match scope.as_str() {
                 "user" => Scope::User,
                 "repository" => Scope::Repository,
                 _ => return Err("invalid resource scope".into()),
             };
-            let applied = apply(
-                roots,
-                Proposal {
-                    repository: &repository,
-                    scope,
-                    path: &path,
-                    before: &before,
-                    after: &after,
-                },
-            )?;
+            let proposal = Proposal {
+                repository: &repository,
+                scope,
+                path: &path,
+                before: &before,
+                after: &after,
+            };
+            if validate_only {
+                validate(roots, proposal)?;
+                println!("valid");
+                return Ok(());
+            }
+            let applied = apply(roots, proposal)?;
             let transaction = applied.transaction_id().to_owned();
             applied.commit()?;
             println!("{transaction}");

@@ -780,7 +780,8 @@ impl Diff {
                 if first {
                     continue;
                 }
-                let text = || line.get(1..).unwrap_or_default().to_owned();
+                // The pinned DiffRenderable paints each tab as two cells.
+                let text = || line.get(1..).unwrap_or_default().replace('\t', "  ");
                 match line.as_bytes().first() {
                     Some(b'+') => {
                         if split {
@@ -826,7 +827,7 @@ impl Diff {
             0
         };
         let room = width - start;
-        let half = room / 2;
+        let half = room.div_ceil(2);
         let lines = |(number, _, text): &DiffLine, columns| {
             wrap_count(text, patch_text_width(*number, columns))
         };
@@ -838,7 +839,7 @@ impl Diff {
                     Row::Split(old, new) => old
                         .as_ref()
                         .map_or(1, |line| lines(line, half))
-                        .max(new.as_ref().map_or(1, |line| lines(line, room - half - 1))),
+                        .max(new.as_ref().map_or(1, |line| lines(line, room - half))),
                     _ => 1,
                 };
                 (0..count).map(move |part| (at, part))
@@ -1012,7 +1013,7 @@ impl Diff {
                             );
                         }
                         Some(Row::Split(old, new)) => {
-                            let center = left + room / 2;
+                            let center = left + room.div_ceil(2);
                             if let Some((number, sign, text)) = old {
                                 patch_line(
                                     &mut cells,
@@ -1023,13 +1024,12 @@ impl Diff {
                                     continuation,
                                 );
                             }
-                            cells.push((center, "│".into(), style(BORDER, BACKGROUND, false)));
                             if let Some((number, sign, text)) = new {
                                 let runs =
                                     place.and_then(|(index, _)| painted_right[*index].as_deref());
                                 patch_line(
                                     &mut cells,
-                                    center + 1,
+                                    center,
                                     width,
                                     (*number, *sign, text),
                                     runs,
@@ -1142,7 +1142,7 @@ fn patch_text_width(number: u64, width: usize) -> usize {
 }
 
 fn wrap_count(text: &str, width: usize) -> usize {
-    let text = terminal::safe(&text.replace('\t', "    "));
+    let text = terminal::safe(text);
     let mut rows = 1;
     let mut used = 0;
     for grapheme in text.graphemes(true) {
@@ -1166,7 +1166,7 @@ fn wrap_runs<'a, T: Copy + PartialEq>(
     let mut rows = vec![Vec::<(String, T)>::new()];
     let mut used = 0;
     for (text, style) in runs {
-        let text = terminal::safe(&text.replace('\t', "    "));
+        let text = terminal::safe(text);
         for grapheme in text.graphemes(true) {
             let cells = terminal::cell_width(grapheme);
             if cells > width {
@@ -1720,6 +1720,36 @@ mod tests {
         assert!(text(&diff.render(wide, DEFAULT)).iter().all(|line| {
             !(line.contains("7 - const previous") && line.contains("9 + const next"))
         }));
+    }
+
+    #[test]
+    fn working_diff_tab_cells_match_pinned_bun_in_both_views() {
+        let mut diff = Diff::new();
+        diff.loaded(Ok(json!({"data": [{
+            "file": "app.ts",
+            "patch": "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-\texport const value\t= 'old'\n+\texport const value\t= 'new'\n",
+            "additions": 1, "deletions": 1, "status": "modified"
+        }]})));
+        for (width, added_column) in [(145, 90), (146, 91), (88, 34)] {
+            let lines = text(&diff.render((width, 24), DEFAULT));
+            assert_eq!(diff.split(width), width != 88);
+            let locate = |sample| {
+                lines
+                    .iter()
+                    .enumerate()
+                    .find_map(|(row, line)| {
+                        line.find(sample)
+                            .map(|byte| (row, terminal::cell_width(&line[..byte])))
+                    })
+                    .unwrap_or_else(|| panic!("{width}: missing {sample:?} in {lines:#?}"))
+            };
+            let (old_row, old_column) = locate("1 -   export const value  = 'old'");
+            let (new_row, new_column) = locate("1 +   export const value  = 'new'");
+            assert_eq!(old_column, 34);
+            assert_eq!(new_column, added_column);
+            assert_eq!(old_row == new_row, width != 88);
+            assert_eq!(lines[old_row].matches('│').count(), 1);
+        }
     }
 
     #[test]

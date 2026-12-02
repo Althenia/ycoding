@@ -1248,7 +1248,7 @@ mod tests {
                 keys,
             );
             state.forgetting = None;
-            app.modal = crate::session::Modal::Workspaces(state);
+            app.modal = crate::session::Modal::Workspaces(Box::new(state));
             app
         };
         let mut missing = open(&vec![Key::Down; 4]);
@@ -1344,7 +1344,7 @@ mod tests {
             crate::launch::Selection::Home,
         );
         let state = run(110, Some(Ok(inventory())), &[Key::Down, Key::Down]);
-        app.modal = crate::session::Modal::Workspaces(state);
+        app.modal = crate::session::Modal::Workspaces(Box::new(state));
         let attempt = |app: &mut crate::session::App| {
             let crate::session::Modal::Workspaces(state) = &mut app.modal else {
                 panic!()

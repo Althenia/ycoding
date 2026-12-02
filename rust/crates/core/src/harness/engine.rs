@@ -32,6 +32,7 @@ pub struct Engine {
     compositions: Mutex<HashMap<session::Id, Composition>>,
     verify_composition: bool,
     operator_state: Option<std::path::PathBuf>,
+    comparisons: Option<std::path::PathBuf>,
     #[cfg(target_os = "linux")]
     canonical: Option<(crate::resources::config::Roots, String)>,
 }
@@ -44,6 +45,8 @@ struct Spent {
 
 struct Run {
     task: Task,
+    comparison_task: Option<String>,
+    round: u8,
     ceiling: Ceiling,
     lessons: Vec<Experience>,
     budget: Budget,
@@ -97,6 +100,7 @@ impl Engine {
             compositions: Mutex::new(HashMap::new()),
             verify_composition: false,
             operator_state: None,
+            comparisons: None,
             #[cfg(target_os = "linux")]
             canonical: None,
         }
@@ -110,6 +114,26 @@ impl Engine {
     pub fn with_operator_approvals(mut self, state: std::path::PathBuf) -> Self {
         self.operator_state = Some(state);
         self
+    }
+
+    pub fn with_comparison_directory(mut self, directory: std::path::PathBuf) -> Self {
+        self.comparisons = Some(directory);
+        self
+    }
+
+    fn record_comparison(
+        &self,
+        run: &Run,
+        phase: &str,
+        baseline: &Execution,
+        probes: Vec<(String, Result<Execution, &'static str>)>,
+    ) {
+        if let (Some(directory), Some(task)) = (&self.comparisons, &run.comparison_task)
+            && super::comparison::write(directory, task, run.round, phase, baseline, probes)
+                .is_err()
+        {
+            tracing::warn!("Harness comparison record could not be written");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -186,6 +210,11 @@ impl Engine {
             .unwrap_or_default();
         let mut run = Run {
             task,
+            comparison_task: self
+                .comparisons
+                .as_ref()
+                .and_then(|_| crate::platform::identifier("harness-task-").ok()),
+            round: 0,
             ceiling,
             lessons,
             budget,
@@ -226,7 +255,8 @@ impl Engine {
         }
         let mut adopted: Vec<Edit> = Vec::new();
         let mut stopped = (Stage::Compose, "no-improvement");
-        for _ in 0..rounds {
+        for round in 1..=rounds {
+            run.round = round;
             match self.round(&mut run, &working).await? {
                 Round::Stopped(stage, reason) => {
                     stopped = (stage, reason);
@@ -244,7 +274,7 @@ impl Engine {
                         {
                             #[cfg(target_os = "linux")]
                             if let Some((roots, repository, before)) = &canonical {
-                                let result = super::resources::apply(
+                                let result = super::resources::validate(
                                     roots,
                                     super::resources::Proposal {
                                         repository,
@@ -253,23 +283,9 @@ impl Engine {
                                         before: before.as_bytes(),
                                         after: after.as_bytes(),
                                     },
-                                )
-                                .and_then(super::resources::Applied::commit);
+                                );
                                 let reason = match result {
-                                    Ok(()) => {
-                                        self.emit(
-                                            &run.task.session,
-                                            Stage::Adopt,
-                                            Detail::CanonicalAdopted,
-                                        );
-                                        return Ok(Prepared {
-                                            version: origin,
-                                            adopted: vec![],
-                                            baseline: run.baseline,
-                                            probes: run.probes,
-                                            lessons: run.lessons,
-                                        });
-                                    }
+                                    Ok(()) => "canonical-awaiting-operator",
                                     Err(Error::Denied(_)) => "canonical-approval-required",
                                     Err(Error::Conflict(_)) => "canonical-conflict",
                                     Err(_) => "canonical-unavailable",
@@ -391,6 +407,7 @@ impl Engine {
         );
         run.baseline.get_or_insert_with(|| baseline.clone());
         if self.settings.mode == Mode::Adaptive && !insufficient {
+            self.record_comparison(run, "candidate", &baseline, vec![]);
             return Ok(Round::Stopped(Stage::Baseline, "baseline-sufficient"));
         }
         let proposed = self
@@ -407,9 +424,12 @@ impl Engine {
             },
         );
         if candidates.is_empty() {
+            self.record_comparison(run, "candidate", &baseline, vec![]);
             return Ok(Round::Stopped(Stage::Propose, "no-candidates"));
         }
-        let (probed, executions) = self.probe(run, &replay, candidates).await;
+        let (probed, executions) = self
+            .probe(run, &baseline, "candidate", &replay, candidates)
+            .await;
         if probed.is_empty() {
             run.probes.extend(executions);
             return Ok(Round::Stopped(Stage::Probe, "no-probe-results"));
@@ -478,7 +498,9 @@ impl Engine {
             harness,
             edits: edits.to_vec(),
         };
-        let (probed, executions) = self.probe(run, replay, vec![candidate]).await;
+        let (probed, executions) = self
+            .probe(run, baseline, "verification", replay, vec![candidate])
+            .await;
         let verified = if probed.is_empty() {
             false
         } else {
@@ -502,6 +524,8 @@ impl Engine {
     async fn probe(
         &self,
         run: &mut Run,
+        baseline: &Execution,
+        phase: &str,
         replay: &Replay,
         candidates: Vec<Candidate>,
     ) -> (Vec<Candidate>, Vec<Execution>) {
@@ -512,6 +536,7 @@ impl Engine {
         };
         let mut probed = Vec::new();
         let mut executions = Vec::new();
+        let mut receipts = Vec::new();
         for chunk in candidates.chunks(concurrency) {
             let left = run.left();
             let share = Budget {
@@ -519,7 +544,12 @@ impl Engine {
                 ..left
             };
             if share.tokens == 0 || left.latency_ms == 0 {
-                break;
+                receipts.extend(
+                    chunk
+                        .iter()
+                        .map(|candidate| (candidate.id.clone(), Err("not-probed-budget"))),
+                );
+                continue;
             }
             let results = join_all(
                 chunk
@@ -553,6 +583,16 @@ impl Engine {
                         latency_ms,
                     },
                 );
+                if self.comparisons.is_some() {
+                    let measured = match &result {
+                        Ok(execution) if execution.candidate != candidate.id => {
+                            Err("mismatched-execution")
+                        }
+                        Ok(execution) => Ok(execution.clone()),
+                        Err(_) => Err("probe-failed"),
+                    };
+                    receipts.push((candidate.id.clone(), measured));
+                }
                 if let Ok(execution) = result {
                     run.spent.tokens = run.spent.tokens.saturating_add(execution.tokens);
                     slowest = slowest.max(execution.latency_ms);
@@ -569,6 +609,7 @@ impl Engine {
             }
             run.spent.latency_ms = run.spent.latency_ms.saturating_add(slowest);
         }
+        self.record_comparison(run, phase, baseline, receipts);
         (probed, executions)
     }
 

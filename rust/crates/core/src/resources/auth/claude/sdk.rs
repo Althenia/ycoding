@@ -392,12 +392,7 @@ impl AgentAttempt {
             None => SessionSlot::default(),
         };
         let mut slot = slot.lock().await;
-        let mut process = if let Some(session) = slot.take() {
-            if session.fingerprint != fingerprint {
-                return Err(AiError::invalid(
-                    "Claude Code session settings changed during continuation",
-                ));
-            }
+        let resume = if let Some(session) = slot.take() {
             if !history.starts_with(&session.history) {
                 return Err(AiError::invalid(
                     "Claude Code session history prefix changed during continuation",
@@ -411,15 +406,39 @@ impl AgentAttempt {
                     "Claude Code previous assistant step differs from the host transcript",
                 ));
             }
-            let mut process = session.process;
-            let turn = if session.tools_pending {
-                if tail.is_empty() || tail.iter().any(|entry| entry["role"] != "tool") {
-                    return Err(incompatible());
+            if session.fingerprint != fingerprint {
+                let mut previous = session.fingerprint.clone();
+                let mut next = fingerprint.clone();
+                for settings in [&mut previous, &mut next] {
+                    if let Some(settings) = settings["sdk"].as_object_mut() {
+                        for name in ["system", "tools", "outputTokens"] {
+                            settings.remove(name);
+                        }
+                    }
                 }
-                json!({ "results": tail.iter().flat_map(|entry| entry["results"].as_array().into_iter().flatten()).collect::<Vec<_>>() })
+                if session.tools_pending || previous != next || user_prompt(tail).is_none() {
+                    return Err(AiError::invalid(
+                        "Claude Code session settings changed during continuation",
+                    ));
+                }
+                // A fresh user turn can use new startup settings on the same bound route.
+                // Dropping the old process retires its tool bridge before the new launch.
+                None
             } else {
-                json!({ "prompt": user_prompt(tail).ok_or_else(incompatible)? })
-            };
+                let turn = if session.tools_pending {
+                    if tail.is_empty() || tail.iter().any(|entry| entry["role"] != "tool") {
+                        return Err(incompatible());
+                    }
+                    json!({ "results": tail.iter().flat_map(|entry| entry["results"].as_array().into_iter().flatten()).collect::<Vec<_>>() })
+                } else {
+                    json!({ "prompt": user_prompt(tail).ok_or_else(incompatible)? })
+                };
+                Some((session.process, turn))
+            }
+        } else {
+            None
+        };
+        let mut process = if let Some((mut process, turn)) = resume {
             process.send(turn).await.map_err(cli_error)?;
             process
         } else {
