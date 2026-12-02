@@ -2382,6 +2382,25 @@ impl App {
         };
         // Only consume wheel and button events in the body of the active surface.
         let key = match key {
+            Key::Wheel { up, row, col }
+                if matches!(
+                    self.modal,
+                    Modal::Commands(_)
+                        | Modal::Agents(_)
+                        | Modal::Models { .. }
+                        | Modal::Sessions(_)
+                ) =>
+            {
+                let Some(panel) = view::picker_panel(self, dimensions) else {
+                    return Action::None;
+                };
+                if !(panel.x..panel.x + panel.width).contains(&col)
+                    || !(panel.y..panel.y + panel.lines.len()).contains(&row)
+                {
+                    return Action::None;
+                }
+                if up { Key::Up } else { Key::Down }
+            }
             Key::Wheel { .. } | Key::Click { .. }
                 if matches!(
                     self.modal,
@@ -12272,6 +12291,70 @@ mod tests {
         assert_eq!(selected(&app), 0);
         assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::List));
         assert_eq!(app.draft.text(), "keep the draft");
+    }
+
+    #[test]
+    fn picker_wheel_uses_the_painted_overlay_at_wide_and_narrow_sizes() {
+        let selected = |app: &App| match &app.modal {
+            Modal::Commands(select) | Modal::Agents(select) | Modal::Sessions(select) => {
+                select.selected
+            }
+            Modal::Models { selected, .. } => *selected,
+            _ => panic!("expected picker"),
+        };
+        for size in [(80, 24), (140, 55)] {
+            for picker in 0..4 {
+                let mut app = App::new(
+                    Location {
+                        directory: "/repo".into(),
+                        workspace_id: None,
+                    },
+                    Selection::Home,
+                );
+                app.models = vec![
+                    json!({"providerID":"acme","id":"one","enabled":true}),
+                    json!({"providerID":"acme","id":"two","enabled":true}),
+                ];
+                app.agents = vec![
+                    json!({"id":"one","mode":"primary","hidden":false}),
+                    json!({"id":"two","mode":"primary","hidden":false}),
+                ];
+                app.list = vec![
+                    json!({"id":"ses_one","title":"One","location":{"directory":"/repo"}}),
+                    json!({"id":"ses_two","title":"Two","location":{"directory":"/repo"}}),
+                ];
+                match picker {
+                    0 => app.modal = Modal::Commands(Default::default()),
+                    1 => app.modal = Modal::Agents(Default::default()),
+                    2 => app.modal = Modal::Sessions(Default::default()),
+                    _ => {
+                        app.open_models();
+                    }
+                }
+                let panel = view::picker_panel(&app, size).unwrap();
+                let initial = selected(&app);
+                for (row, col) in [(panel.y + 2, 0), (panel.y.saturating_sub(1), panel.x)] {
+                    app.edit(
+                        Key::Wheel {
+                            up: false,
+                            row,
+                            col,
+                        },
+                        size,
+                    );
+                    assert_eq!(selected(&app), initial, "picker {picker} at {size:?}");
+                }
+                app.edit(
+                    Key::Wheel {
+                        up: false,
+                        row: panel.y + 2,
+                        col: panel.x,
+                    },
+                    size,
+                );
+                assert_ne!(selected(&app), initial, "picker {picker} at {size:?}");
+            }
+        }
     }
 
     #[test]

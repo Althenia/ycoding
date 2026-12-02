@@ -1616,18 +1616,11 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
     if let Some(compact) = compact {
         crate::dialog::overlay(&mut frame, compact.panel);
     }
+    if let Some(panel) = picker_panel(app, size) {
+        crate::dialog::overlay(&mut frame, panel);
+        return frame;
+    }
     match &app.modal {
-        Modal::Commands(select) => {
-            crate::dialog::overlay(&mut frame, commands_panel(app, select, size))
-        }
-        Modal::Agents(select) => {
-            crate::dialog::overlay(&mut frame, agents_panel(app, select, size))
-        }
-        Modal::Models { .. } => {
-            if let Some(panel) = crate::model::panel(app, size) {
-                crate::dialog::overlay(&mut frame, panel);
-            }
-        }
         Modal::Mcp(state) => {
             crate::dialog::overlay(&mut frame, crate::mcp::panel(&app.mcp, state, size))
         }
@@ -1638,15 +1631,22 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
         Modal::Chrome(scroll) => {
             crate::dialog::overlay(&mut frame, crate::dialog::chrome_panel(*scroll, size))
         }
-        Modal::Sessions(select) => {
-            crate::dialog::overlay(&mut frame, crate::switcher::panel(app, select, size))
-        }
         Modal::ConfirmYolo(_, _, confirm) | Modal::ConfirmDefaultYolo(_, confirm) => {
             confirm.overlay(&mut frame, size)
         }
         _ => {}
     }
     frame
+}
+
+pub(crate) fn picker_panel(app: &App, size: (usize, usize)) -> Option<crate::dialog::Panel> {
+    match &app.modal {
+        Modal::Commands(select) => Some(commands_panel(app, select, size)),
+        Modal::Agents(select) => Some(agents_panel(app, select, size)),
+        Modal::Models { .. } => crate::model::panel(app, size),
+        Modal::Sessions(select) => Some(crate::switcher::panel(app, select, size)),
+        _ => None,
+    }
 }
 
 fn reconnecting_frame((width, height): (usize, usize), elapsed_ms: u128, animated: bool) -> Frame {
