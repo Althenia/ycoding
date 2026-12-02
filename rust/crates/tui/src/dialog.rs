@@ -269,6 +269,191 @@ pub(crate) struct Panel {
     pub cursor: Option<(usize, usize)>,
 }
 
+pub(crate) struct CompactOption {
+    pub title: String,
+    pub description: Option<String>,
+    pub value: Option<(String, Color)>,
+    pub detail: Option<String>,
+}
+
+impl From<String> for CompactOption {
+    fn from(title: String) -> Self {
+        Self {
+            title,
+            description: None,
+            value: None,
+            detail: None,
+        }
+    }
+}
+
+pub(crate) struct CompactPanel {
+    pub panel: Panel,
+    /// The option index on each selectable panel row, excluding inline details.
+    pub options: Vec<(usize, usize)>,
+    pub close_row: usize,
+}
+
+pub(crate) fn compact_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
+    let (x, _, width, _) = palette_geometry(size);
+    let y = ((size.1 as f64 / 4.0).round() as usize).min(size.1.saturating_sub(4));
+    (x, y, width, size.1.saturating_sub(y))
+}
+
+pub(crate) fn compact_panel(
+    title: &str,
+    options: &[CompactOption],
+    selected: usize,
+    empty: &str,
+    footer: &[String],
+    size: (usize, usize),
+) -> CompactPanel {
+    let (x, y, width, height) = compact_geometry(size);
+    let right = width.saturating_sub(INSET_RIGHT + 1);
+    let blank = || row(width, Vec::new());
+    let mut lines = Vec::new();
+    let mut hits = Vec::new();
+    let header_pad = 2.min(height.saturating_sub(2));
+    lines.resize_with(header_pad, blank);
+    if lines.len() < height {
+        let esc = right.saturating_sub(3);
+        let title = clip(&terminal::safe(title), esc.saturating_sub(4));
+        lines.push(row(
+            width,
+            vec![
+                (3, title, style(TEXT, PANEL, true)),
+                (esc, "esc".into(), style(SUBDUED, PANEL, false)),
+            ],
+        ));
+    }
+
+    let room = height.saturating_sub(lines.len());
+    let minimum_options = usize::from(room > 0);
+    let footer_rows = footer.len().min(room.saturating_sub(minimum_options));
+    let complete_rows = options.len().max(1);
+    let whitespace = room.saturating_sub(complete_rows + footer_rows).min(3);
+    let option_rows = room.saturating_sub(footer_rows + whitespace);
+    let first = if selected < options.len() {
+        selected.saturating_sub(option_rows.saturating_sub(1))
+    } else {
+        0
+    };
+    if options.is_empty() && option_rows > 0 {
+        lines.push(row(
+            width,
+            vec![(
+                6,
+                clip(&terminal::safe(empty), right.saturating_sub(6)),
+                style(SUBDUED, PANEL, false),
+            )],
+        ));
+    } else {
+        let end = first.saturating_add(option_rows).min(options.len());
+        let detail_width = right.saturating_sub(6);
+        let details = options[first..end]
+            .iter()
+            .map(|option| {
+                option
+                    .detail
+                    .as_ref()
+                    .map(|detail| terminal::wrap(&terminal::safe(detail), detail_width.max(1)))
+            })
+            .collect::<Vec<_>>();
+        for (relative, option) in options[first..end].iter().enumerate() {
+            let index = first + relative;
+            let active = selected == index;
+            hits.push((lines.len(), index));
+            lines.push(compact_option(width, right, option, active));
+            if let Some(details) = &details[relative] {
+                let budget = height.saturating_sub(
+                    lines.len() + footer_rows + (end - index - 1) + usize::from(whitespace > 0),
+                );
+                for detail in details.iter().take(budget) {
+                    lines.push(row(
+                        width,
+                        vec![(
+                            6,
+                            clip(detail, detail_width),
+                            style(crate::chrome::WARNING, PANEL, false),
+                        )],
+                    ));
+                }
+            }
+        }
+    }
+
+    if footer_rows > 0 && whitespace > 0 {
+        lines.push(blank());
+    }
+    for text in footer.iter().take(footer_rows) {
+        lines.push(row(
+            width,
+            vec![(
+                6,
+                clip(text, right.saturating_sub(6)),
+                style(SUBDUED, PANEL, false),
+            )],
+        ));
+    }
+    let trailing = whitespace.saturating_sub(usize::from(footer_rows > 0));
+    let padding = trailing.min(height.saturating_sub(lines.len()));
+    lines.resize_with(lines.len() + padding, blank);
+    CompactPanel {
+        panel: Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor: None,
+        },
+        options: hits,
+        close_row: header_pad,
+    }
+}
+
+fn compact_option(width: usize, right: usize, option: &CompactOption, active: bool) -> Line {
+    let (fg, bg) = if active {
+        (FOCUSED_TEXT, FOCUSED)
+    } else {
+        (TEXT, PANEL)
+    };
+    let value = option.value.as_ref().map(|(text, ink)| {
+        (
+            terminal::trim_cells(text, right.saturating_sub(10)),
+            if active { fg } else { *ink },
+        )
+    });
+    let end = value.as_ref().map_or(right, |(text, _)| {
+        right.saturating_sub(terminal::cell_width(text))
+    });
+    let text_end = end.saturating_sub(usize::from(value.is_some()));
+    let title = clip(&terminal::safe(&option.title), text_end.saturating_sub(6));
+    let next = 6 + terminal::cell_width(&title);
+    let mut cells = Vec::new();
+    if active {
+        cells.push((3, "●".into(), style(fg, bg, false)));
+    }
+    cells.push((6, title, style(fg, bg, false)));
+    if let Some(description) = &option.description {
+        let ink = if active { fg } else { SUBDUED };
+        let desc = clip(
+            &format!(" {}", terminal::safe(description)),
+            text_end.saturating_sub(next),
+        );
+        cells.push((next, desc, style(ink, bg, false)));
+    }
+    if let Some((text, ink)) = value {
+        cells.push((end, text, style(ink, bg, false)));
+    }
+    let mut line = row(width, cells);
+    if active {
+        for (style, _) in &mut line.spans {
+            style.background_color = Some(FOCUSED);
+        }
+    }
+    line
+}
+
 pub(crate) fn palette_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
     let (width, height) = size;
     if width < 100 {

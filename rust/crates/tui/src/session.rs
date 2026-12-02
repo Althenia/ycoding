@@ -76,6 +76,7 @@ pub(crate) struct App {
     pub text_selection: Option<crate::text_selection::Selection>,
     pub system_light: bool,
     pub modal: Modal,
+    pub(crate) legacy_help_scroll: usize,
     frontend_package_cache: Option<std::path::PathBuf>,
     frontend_manifests: Vec<crate::frontend_extensions::Manifest>,
     frontend_route: Option<(usize, usize)>,
@@ -1247,6 +1248,7 @@ impl App {
             text_selection: None,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
+            legacy_help_scroll: 0,
             frontend_package_cache: None,
             frontend_manifests: Vec::new(),
             frontend_route: None,
@@ -2284,6 +2286,60 @@ impl App {
         {
             return action;
         }
+        let bounded = view::legacy_dialog_geometry(self, dimensions);
+        let key = match (bounded, key) {
+            (Some((x, y, width, height)), Key::Wheel { up, row, col }) => {
+                if !(x..x + width).contains(&col) || !(y..y + height).contains(&row) {
+                    return Action::None;
+                }
+                match (&self.modal, up) {
+                    (Modal::Decision, true) => Key::PageUp,
+                    (Modal::Decision, false) => Key::PageDown,
+                    (_, true) => Key::Up,
+                    (_, false) => Key::Down,
+                }
+            }
+            (Some((x, y, width, height)), Key::Click { row, col }) => {
+                if !(x..x + width).contains(&col)
+                    || !(y..y + height).contains(&row)
+                    || view::legacy_dialog_close_hit(self, dimensions, row, col)
+                {
+                    Key::Escape
+                } else if let Some(index) = view::legacy_dialog_index(self, dimensions, row, col) {
+                    match &mut self.modal {
+                        Modal::Approval(selected) => {
+                            *selected = index;
+                            return Action::None;
+                        }
+                        Modal::Pending(selected) => {
+                            *selected = index;
+                            self.pending_target = self
+                                .transcript
+                                .pending
+                                .get(index)
+                                .and_then(|item| wire::field(item, "id"))
+                                .map(str::to_owned);
+                            return Action::None;
+                        }
+                        Modal::Terminals(selected)
+                        | Modal::Attachments(selected)
+                        | Modal::Shells(selected)
+                        | Modal::Decisions(selected)
+                        | Modal::Changes {
+                            selected,
+                            detail: None,
+                        } => {
+                            *selected = index;
+                            Key::Enter
+                        }
+                        _ => return Action::None,
+                    }
+                } else {
+                    return Action::None;
+                }
+            }
+            (_, key) => key,
+        };
         // Only consume wheel and button events in the body of the active surface.
         let key = match key {
             Key::Wheel { up, row, col } if (2..dimensions.1.saturating_sub(1)).contains(&row) => {
@@ -3202,9 +3258,22 @@ impl App {
                 return Action::None;
             }
             Modal::Help => {
-                if key == Key::Escape {
-                    self.modal = Modal::None;
-                }
+                let limit = view::legacy_help_scroll_limit(self, dimensions);
+                let offset = self.legacy_help_scroll.min(limit);
+                let page = bounded.map_or(1, |(_, _, _, height)| height.saturating_sub(4).max(1));
+                self.legacy_help_scroll = match key {
+                    Key::Escape => {
+                        self.modal = Modal::None;
+                        0
+                    }
+                    Key::Up => offset.saturating_sub(1),
+                    Key::Down => offset.saturating_add(1).min(limit),
+                    Key::PageUp => offset.saturating_sub(page),
+                    Key::PageDown => offset.saturating_add(page).min(limit),
+                    Key::Home => 0,
+                    Key::End => limit,
+                    _ => offset,
+                };
                 return Action::None;
             }
             Modal::SessionMemory(memory) => {
@@ -3985,6 +4054,7 @@ impl App {
                 Action::None
             }
             Command::Help => {
+                self.legacy_help_scroll = 0;
                 self.modal = Modal::Help;
                 Action::None
             }
@@ -11289,6 +11359,68 @@ mod tests {
             app.home_autonomy,
             json!({"permissions":"yolo","guardrails":"yolo","answers":"yolo"})
         );
+    }
+
+    #[test]
+    fn bounded_autonomous_dialog_routes_pointer_and_wheel_without_changing_draft() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.draft.insert("kept draft");
+
+        for size in [(120, 36), (80, 20), (60, 12)] {
+            app.modal = Modal::Approval(0);
+            let (x, y, width, height) = view::legacy_dialog_geometry(&app, size).unwrap();
+            let col = x + 1;
+            let row = (y..y + height)
+                .find(|row| view::legacy_dialog_index(&app, size, *row, col) == Some(1))
+                .expect("second approval row is visible");
+            assert!(matches!(
+                app.edit(Key::Click { row, col }, size),
+                Action::None
+            ));
+            assert!(matches!(app.modal, Modal::Approval(1)));
+            app.edit(
+                Key::Wheel {
+                    up: false,
+                    row: 0,
+                    col: 0,
+                },
+                size,
+            );
+            assert!(matches!(app.modal, Modal::Approval(1)));
+            app.edit(
+                Key::Wheel {
+                    up: false,
+                    row,
+                    col,
+                },
+                size,
+            );
+            assert!(matches!(app.modal, Modal::Approval(2)));
+            let (close_row, close_col) = (y..y + height)
+                .flat_map(|row| (x..x + width).map(move |col| (row, col)))
+                .find(|(row, col)| view::legacy_dialog_close_hit(&app, size, *row, *col))
+                .expect("the rendered close control is clickable");
+            app.edit(
+                Key::Click {
+                    row: close_row,
+                    col: close_col,
+                },
+                size,
+            );
+            assert!(matches!(app.modal, Modal::None));
+            app.modal = Modal::Approval(0);
+            app.edit(Key::Click { row: 0, col: 0 }, size);
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(app.draft.text(), "kept draft");
+        }
     }
 
     #[test]
