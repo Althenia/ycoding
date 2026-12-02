@@ -1479,16 +1479,17 @@ async fn reflection_never_writes_verification_into_the_okf_concept() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn verified_canonical_adoption_changes_only_exactly_approved_user_instructions() {
-    use ycoding_core::{
-        harness::{CANONICAL_AGENTS, resources::rollback_committed},
-        resources::{config::Roots, instruction_discovery},
-    };
+async fn verified_canonical_proposal_waits_for_operator_without_mutation() {
+    use ycoding_core::{harness::CANONICAL_AGENTS, resources::config::Roots};
     const BEFORE: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const AFTER: &str = "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282";
     let repo = format!("repo_{}", "a".repeat(64));
     for (grant, conflict, expected) in [
-        (Some(("user", AFTER)), false, None),
+        (
+            Some(("user", AFTER)),
+            false,
+            Some("canonical-awaiting-operator"),
+        ),
         (None, false, Some("canonical-approval-required")),
         (
             Some(("repository", AFTER)),
@@ -1555,7 +1556,8 @@ async fn verified_canonical_adoption_changes_only_exactly_approved_user_instruct
         rig.engine = rig
             .engine
             .with_composition_verification()
-            .with_canonical_agents(roots.clone(), repo.clone());
+            .with_canonical_agents(roots.clone(), repo.clone())
+            .with_comparison_directory(dir.0.join("comparisons"));
         let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
         assert!(
             prepared
@@ -1563,53 +1565,39 @@ async fn verified_canonical_adoption_changes_only_exactly_approved_user_instruct
                 .iter()
                 .any(|probe| probe.candidate.starts_with("verify-"))
         );
+        let files = fs::read_dir(dir.0.join("comparisons"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        for file in files {
+            let text = fs::read_to_string(file.path()).unwrap();
+            let record: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(record["pairs"].as_array().unwrap().len(), 1);
+            assert_eq!(record["measurement"], "native-dry-run");
+            assert_eq!(
+                record["pairs"][0]["candidateID"].as_str().unwrap().len(),
+                64
+            );
+            assert!(!text.contains("replace-source"));
+        }
         assert!(prepared.adopted.is_empty());
         assert_eq!(prepared.version, rules::genesis());
-        if let Some(reason) = expected {
-            assert_eq!(
-                rig.events.details().last(),
-                Some(&Detail::Skipped(reason.into()))
-            );
-            assert_eq!(
-                fs::read_to_string(&source).unwrap(),
-                if conflict { "owner edit" } else { "abc" }
-            );
-        } else {
-            assert_eq!(rig.events.details().last(), Some(&Detail::CanonicalAdopted));
-            let options = instruction_discovery::Options {
-                directory: dir.0.clone(),
-                project_root: dir.0.clone(),
-                global_config: roots.config.clone(),
-                project: false,
-                max_bytes: None,
-            };
-            assert!(
-                instruction_discovery::observe(&options)
-                    .render(None, &options)
-                    .unwrap()
-                    .contains("xyz")
-            );
-            let journal = roots
+        assert_eq!(
+            rig.events.details().last(),
+            Some(&Detail::Skipped(expected.unwrap().into()))
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            if conflict { "owner edit" } else { "abc" }
+        );
+        assert!(
+            !roots
                 .data
                 .join("repositories")
                 .join(&repo)
-                .join("harness/adoptions");
-            let entry = fs::read_dir(journal)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
-            write_grant("user", AFTER, BEFORE);
-            rollback_committed(
-                &roots,
-                &repo,
-                entry.file_stem().unwrap().to_str().unwrap(),
-                b"abc",
-                b"xyz",
-            )
-            .unwrap();
-            assert_eq!(fs::read_to_string(&source).unwrap(), "abc");
-        }
+                .join("harness/adoptions")
+                .exists()
+        );
     }
 }

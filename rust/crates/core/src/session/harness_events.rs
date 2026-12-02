@@ -111,6 +111,7 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
                 | "no-change"
                 | "conflict"
                 | "canonical-approval-required"
+                | "canonical-awaiting-operator"
                 | "canonical-conflict"
                 | "canonical-unavailable"
                 | "canonical-unsupported") => known,
