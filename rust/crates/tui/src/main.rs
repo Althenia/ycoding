@@ -17,6 +17,8 @@ mod browse;
 mod chrome;
 mod clipboard;
 #[cfg(unix)]
+mod completion;
+#[cfg(unix)]
 mod composer;
 #[cfg(unix)]
 mod composer_editor;

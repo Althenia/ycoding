@@ -19,20 +19,28 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("openrouter", "OpenRouter"),
 ];
 const CUSTOM: &str = "Custom OpenAI-compatible Endpoint";
+const GOOGLE: &str = "google";
+const GOOGLE_KEY: &str = "API key (Google AI API key)";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct Connect {
     pub integrations: Vec<Value>,
     pub ids: Option<Vec<String>>,
+    pub catalog_failed: bool,
     pub stage: Stage,
     pub model_origin: Option<u64>,
 }
 
 pub(crate) enum Stage {
     List(List),
-    Antigravity {
+    AntigravityMethods {
         services: List,
+        methods: List,
+    },
+    AntigravitySubscription {
+        services: List,
+        methods: List,
         status: List,
         catalog: catalog::State,
     },
@@ -183,8 +191,20 @@ fn catalog(connect: &Connect) -> Vec<&Value> {
 
 enum Service<'a> {
     Integration(&'a Value),
-    Antigravity,
+    Antigravity(Option<&'a Value>),
     Custom,
+}
+
+fn google(connect: &Connect) -> Option<&Value> {
+    if !connect.ids.as_ref()?.iter().any(|id| id == GOOGLE) {
+        return None;
+    }
+    connect.integrations.iter().find(|value| {
+        value["id"] == GOOGLE
+            && value["methods"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method["type"] == "key"))
+    })
 }
 
 fn services(connect: &Connect) -> Vec<Service<'_>> {
@@ -192,7 +212,7 @@ fn services(connect: &Connect) -> Vec<Service<'_>> {
         .into_iter()
         .map(Service::Integration)
         .collect();
-    services.extend([Service::Antigravity, Service::Custom]);
+    services.extend([Service::Antigravity(google(connect)), Service::Custom]);
     services
 }
 
@@ -202,10 +222,18 @@ fn list_items(services: &[Service<'_>]) -> Vec<Item> {
         .map(|service| {
             let integration = match service {
                 Service::Integration(integration) => integration,
-                Service::Antigravity => {
+                Service::Antigravity(google) => {
+                    let linked = google.map(summary).filter(|labels| !labels.is_empty());
                     let mut row = item("Antigravity")
-                        .footer("Local models")
-                        .state(Some(Glyph::Disabled));
+                        .footer(linked.as_ref().map_or_else(
+                            || "Subscription or API key".into(),
+                            |labels| format!("Linked · {labels}"),
+                        ))
+                        .state(Some(if linked.is_some() {
+                            Glyph::Connected
+                        } else {
+                            Glyph::Disabled
+                        }));
                     row.keywords = "Google agy headless subagent".into();
                     return row;
                 }
@@ -233,6 +261,21 @@ fn list_items(services: &[Service<'_>]) -> Vec<Item> {
             row
         })
         .collect()
+}
+
+fn antigravity_methods(connect: &Connect) -> [Item; 2] {
+    let subscription = item("Subscription (Headless CLI)");
+    let key = item(GOOGLE_KEY);
+    let key = if google(connect).is_some() {
+        key
+    } else if connect.catalog_failed {
+        key.describe("Could not load Google profiles. Reopen Connect to retry.")
+    } else if connect.ids.is_none() {
+        key.describe("Waiting for the backend provider catalog")
+    } else {
+        key.describe("Google Gemini is unavailable in the backend provider catalog")
+    };
+    [subscription, key]
 }
 
 fn method_items(integration: &Value) -> Vec<Item> {
@@ -417,17 +460,13 @@ fn advance(
                 Outcome::Submit(index) => {
                     let integration = match services[index] {
                         Service::Integration(integration) => integration.clone(),
-                        Service::Antigravity => {
-                            let request = Arc::new(());
+                        Service::Antigravity(_) => {
                             return (
-                                Some(Stage::Antigravity {
+                                Some(Stage::AntigravityMethods {
                                     services: list,
-                                    status: List::default(),
-                                    catalog: catalog::State::Loading(request.clone()),
+                                    methods: List::default(),
                                 }),
-                                Next::Requests(vec![crate::services::Request::Connect(
-                                    Request::Antigravity(request),
-                                )]),
+                                Next::None,
                             );
                         }
                         Service::Custom => {
@@ -453,17 +492,68 @@ fn advance(
                 Outcome::None => (Some(Stage::List(list)), Next::None),
             }
         }
-        Stage::Antigravity {
+        Stage::AntigravityMethods {
             services,
+            mut methods,
+        } => {
+            let items = antigravity_methods(connect);
+            match methods.key(key, &spec("Connect Antigravity", &items), size) {
+                Outcome::Close => (Some(Stage::List(services)), Next::None),
+                Outcome::Submit(0) => {
+                    let request = Arc::new(());
+                    (
+                        Some(Stage::AntigravitySubscription {
+                            services,
+                            methods,
+                            status: List::default(),
+                            catalog: catalog::State::Loading(request.clone()),
+                        }),
+                        Next::Requests(vec![crate::services::Request::Connect(
+                            Request::Antigravity(request),
+                        )]),
+                    )
+                }
+                Outcome::Submit(1) => {
+                    let Some(integration) = google(connect) else {
+                        return (
+                            Some(Stage::AntigravityMethods { services, methods }),
+                            Next::None,
+                        );
+                    };
+                    let mut integration = integration.clone();
+                    integration["methods"] = json!([{"type": "key", "label": GOOGLE_KEY}]);
+                    if !credentials(&integration).is_empty() {
+                        (
+                            Some(Stage::Manage(integration, List::default())),
+                            Next::None,
+                        )
+                    } else {
+                        let choices = self::methods(&integration);
+                        (open(integration, choices), Next::None)
+                    }
+                }
+                _ => (
+                    Some(Stage::AntigravityMethods { services, methods }),
+                    Next::None,
+                ),
+            }
+        }
+        Stage::AntigravitySubscription {
+            services,
+            methods,
             mut status,
             catalog,
         } => {
             let items = catalog.items();
             match status.key(key, &catalog.spec(&items), size) {
-                Outcome::Close | Outcome::Submit(0) => (Some(Stage::List(services)), Next::None),
+                Outcome::Close | Outcome::Submit(0) => (
+                    Some(Stage::AntigravityMethods { services, methods }),
+                    Next::None,
+                ),
                 _ => (
-                    Some(Stage::Antigravity {
+                    Some(Stage::AntigravitySubscription {
                         services,
+                        methods,
                         status,
                         catalog,
                     }),
@@ -708,7 +798,11 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             let items = list_items(&services(connect));
             crate::listing::panel(&spec("Connect a service", &items), list, size)
         }
-        Stage::Antigravity {
+        Stage::AntigravityMethods { methods, .. } => {
+            let items = antigravity_methods(connect);
+            crate::listing::panel(&spec("Connect Antigravity", &items), methods, size)
+        }
+        Stage::AntigravitySubscription {
             status, catalog, ..
         } => {
             let items = catalog.items();
@@ -834,7 +928,7 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
 pub(crate) fn settle(app: &mut App, response: Response) {
     match response {
         Response::Antigravity(request, result) => {
-            if let Some(Stage::Antigravity { catalog, .. }) =
+            if let Some(Stage::AntigravitySubscription { catalog, .. }) =
                 current(app).map(|connect| &mut connect.stage)
                 && matches!(catalog, catalog::State::Loading(active) if Arc::ptr_eq(active, &request))
             {
@@ -845,9 +939,15 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             if let Some(connect) = current(app) {
                 connect.integrations = integrations;
                 connect.ids = Some(ids);
+                connect.catalog_failed = false;
             }
         }
-        Response::Loaded(Err(message)) => toast(app, Variant::Error, None, message, 5000),
+        Response::Loaded(Err(message)) => {
+            if let Some(connect) = current(app) {
+                connect.catalog_failed = true;
+            }
+            toast(app, Variant::Error, None, message, 5000);
+        }
         Response::Key(integration, name, origin, Ok(())) => {
             if !key_response_owned(app, &integration, origin) {
                 return;

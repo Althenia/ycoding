@@ -3665,7 +3665,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_status_is_discoverable_without_account_actions() {
+    fn antigravity_subscription_catalog_settles_without_a_profile() {
         for size in [(40, 24), SIZE] {
             let mut app = opened(Command::Connect, size);
             settle(&mut app, integrations());
@@ -3692,11 +3692,12 @@ mod tests {
                 size,
             );
             let frame = render(&app, size);
-            assert!(
-                frame.contains("Antigravity") && frame.contains("Local models"),
-                "{frame}"
-            );
+            assert!(frame.contains("Antigravity"), "{frame}");
             assert!(!frame.contains("legacy-personal"));
+            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            let frame = render(&app, size);
+            assert!(frame.contains("Subscription (Headless CLI)"), "{frame}");
+            assert!(frame.contains("API key (Google AI API key)"), "{frame}");
             let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
                 panic!("expected local catalog lookup");
             };
@@ -3707,7 +3708,6 @@ mod tests {
             let frame = render(&app, size);
             for text in [
                 "Antigravity CLI",
-                "selected account",
                 "isolation",
                 "Loading local models",
                 "Local CLI configuration",
@@ -3718,18 +3718,16 @@ mod tests {
             assert!(!frame.contains("Add profile") && !frame.contains("API key"));
             use crate::connect::{
                 Response::Antigravity,
-                catalog::{Failure, Model, Result, decode},
+                catalog::{Failure, Result, decode},
             };
             settle(
                 &mut app,
                 Response::Connect(Antigravity(
                     ticket.clone(),
-                    Result::Ready {
-                        models: vec![Model {
-                            slug: "fixture-high".into(),
-                            label: "Fixture High".into(),
-                        }],
-                    },
+                    decode(json!({"status": "ready", "models": [
+                        {"slug": "fixture-high", "label": "Fixture High"}
+                    ]}))
+                    .unwrap(),
                 )),
             );
             let frame = render(&app, size);
@@ -3741,7 +3739,7 @@ mod tests {
             assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             assert!(render(&app, size).contains("Fixture High"));
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
-            assert!(render(&app, size).contains("agy"));
+            assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
                 panic!("expected reload")
             };
@@ -3763,21 +3761,41 @@ mod tests {
             );
             assert!(render(&app, size).contains("agy was not found"));
             assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
-            assert!(render(&app, size).contains("Connect a service"));
+            assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             for (wire, visible) in [
+                (
+                    json!({"status": "unavailable", "reason": "home_directory"}),
+                    "terminal home",
+                ),
                 (
                     json!({"status": "unavailable", "reason": "timeout"}),
                     "timed out",
+                ),
+                (
+                    json!({"status": "unavailable", "reason": "output_limit"}),
+                    "much output",
                 ),
                 (
                     json!({"status": "unavailable", "reason": "invalid_listing"}),
                     "unrecognized",
                 ),
                 (
+                    json!({"status": "unavailable", "reason": "process_error"}),
+                    "could not start",
+                ),
+                (
+                    json!({"status": "unavailable", "reason": "cli_failure"}),
+                    "agy models exited",
+                ),
+                (
                     json!({"status": "unavailable", "reason": "fixture-sensitive-diagnostic"}),
                     "usable model list",
                 ),
                 (json!({"status": "unavailable"}), "usable model list"),
+                (
+                    json!({"status": "ready", "models": []}),
+                    "No models reported by agy",
+                ),
             ] {
                 let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
                     panic!("expected another local lookup");
@@ -3797,9 +3815,60 @@ mod tests {
                     "{frame}"
                 );
                 assert!(!frame.contains("fixture-sensitive-diagnostic"));
+                assert!(!frame.contains("Loading local models"));
                 assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             }
         }
+    }
+
+    #[test]
+    fn antigravity_api_key_uses_named_google_profiles() {
+        let mut app = opened(Command::Connect, SIZE);
+        let Response::Connect(crate::connect::Response::Loaded(Ok((mut entries, mut ids)))) =
+            integrations()
+        else {
+            panic!("expected integrations");
+        };
+        entries.push(json!({"id": "google", "name": "Google", "methods": [{"type": "key"}],
+            "connections": [{"type": "credential", "id": "cred_google", "label": "Existing", "active": true, "kind": "key", "status": "connected"}]}));
+        ids.push("google".into());
+        settle(
+            &mut app,
+            Response::Connect(crate::connect::Response::Loaded(Ok((entries, ids)))),
+        );
+        keys(
+            &mut app,
+            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        assert!(matches!(key(&mut app, Key::Down, SIZE), Next::None));
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        let frame = render(&app, SIZE);
+        assert!(
+            frame.contains("Default profile") && frame.contains("Existing"),
+            "{frame}"
+        );
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        keys(
+            &mut app,
+            &"Second".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        keys(
+            &mut app,
+            &"fixture".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        let frame = render(&app, SIZE);
+        assert!(!frame.contains("fixture"), "{frame}");
+        let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+            panic!("expected Google API key submission");
+        };
+        assert!(matches!(requests.as_slice(),
+            [Request::Connect(crate::connect::Request::Key { integration, label: Some(label), credential: None, .. })]
+            if integration == "google" && label == "Second"));
     }
 
     #[test]

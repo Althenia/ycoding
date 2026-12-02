@@ -56,7 +56,10 @@ impl Catalog {
         let builtins = routing::BUILTIN_PROVIDER_IDS
             .iter()
             .map(|id| provider::Id((*id).into()))
-            .filter(|id| self.provider_permitted(id));
+            .filter(|id| {
+                self.provider_permitted(id)
+                    && (id.0.as_str() != Some("google") || self.provider_runnable(id))
+            });
         let custom = self
             .compatible_endpoints
             .iter()
@@ -331,7 +334,7 @@ impl Catalog {
                 .is_some_and(|package| self.package_runnable(&model.provider_id, package))
     }
     fn package_runnable(&self, id: &provider::Id, package: &provider::Package) -> bool {
-        use routing::ProviderFamily::{Anthropic, Compatible, OpenAI, OpenRouter};
+        use routing::ProviderFamily::{Anthropic, Compatible, Google, OpenAI, OpenRouter};
         if id.0.as_str() == Some("anthropic")
             && package.as_str() == Some(auth::claude::sdk::PACKAGE)
         {
@@ -340,7 +343,8 @@ impl Catalog {
         match (id.0.as_str(), routing::family(package)) {
             (Some("openai"), Ok(OpenAI))
             | (Some("anthropic"), Ok(Anthropic))
-            | (Some("openrouter"), Ok(OpenRouter)) => true,
+            | (Some("openrouter"), Ok(OpenRouter))
+            | (Some("google"), Ok(Google)) => true,
             (_, Ok(Compatible)) => self.compatible_endpoints.contains(id),
             _ => false,
         }
@@ -956,15 +960,16 @@ pub(crate) fn credential_matches_model(model: &model::Info, credential: &credent
                 .ok()
                 .is_some_and(|value| auth::claude::credential_source(&value).is_some());
     }
-    model
-        .package
-        .as_ref()
-        .and_then(|package| routing::family(package).ok())
-        != Some(routing::ProviderFamily::Compatible)
-        || matches!(
-            credential.secret().domain(),
-            Ok(ycoding_schema::credential::Value::Key(_))
-        )
+    !matches!(
+        model
+            .package
+            .as_ref()
+            .and_then(|package| routing::family(package).ok()),
+        Some(routing::ProviderFamily::Compatible | routing::ProviderFamily::Google)
+    ) || matches!(
+        credential.secret().domain(),
+        Ok(ycoding_schema::credential::Value::Key(_))
+    )
 }
 
 fn selection_ref(value: &JsonValue) -> Result<model::Ref, models_dev::Error> {

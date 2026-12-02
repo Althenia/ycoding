@@ -89,6 +89,7 @@ pub(crate) struct Token {
     pub payload: String,
     pub file: Option<Arc<crate::clipboard::File>>,
     pub reference: Option<(String, String)>,
+    pub completion: Option<crate::completion::Kind>,
 }
 
 #[derive(Clone, Default)]
@@ -325,6 +326,7 @@ impl Buffer {
             payload: payload.into(),
             file: None,
             reference: None,
+            completion: None,
         });
         self.tokens.sort_by_key(|token| token.start);
         self.ranges();

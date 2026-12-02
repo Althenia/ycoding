@@ -74,6 +74,7 @@ pub(crate) struct App {
     pub draft: Editor,
     prediction: crate::prediction::State,
     prompt_history: Option<String>,
+    history_draft: Option<Editor>,
     pub text_selection: Option<crate::text_selection::Selection>,
     pub system_light: bool,
     pub modal: Modal,
@@ -109,6 +110,9 @@ pub(crate) struct App {
     pub(crate) rail_swarm: Option<crate::board::RailSwarm>,
     rail_blockers: crate::board::BlockedHistory,
     pub slash: Option<usize>,
+    pub(crate) completion: Option<crate::completion::State>,
+    completion_serial: u64,
+    completion_job: Option<tokio::task::AbortHandle>,
     pub diagnostics: Option<Value>,
     pub usage: Option<Value>,
     pub preferred_models: BTreeMap<Option<String>, Value>,
@@ -131,7 +135,7 @@ pub(crate) struct App {
     scroll_intervals: std::collections::VecDeque<f64>,
     pub changes: Vec<Value>,
     pub expanded_changes: BTreeSet<crate::terminal::Hit>,
-    recall_focus: Option<crate::terminal::Hit>,
+    activity_focus: Option<crate::terminal::Hit>,
     pub child_answer: Editor,
     child_answer_owner: Option<ChildAnswerOwner>,
     child_answer_completed: Option<(String, crate::composer::ChildTarget)>,
@@ -265,6 +269,8 @@ struct Prompt {
     files: Arc<[crate::clipboard::File]>,
     mentions: Vec<Value>,
     uploaded: Vec<Value>,
+    agents: Vec<Value>,
+    skills: Vec<Value>,
     stage_files: bool,
     editor_done: bool,
 }
@@ -306,6 +312,9 @@ impl Prompt {
             None
         };
         let mentions = draft.attachment_mentions();
+        let agents = draft.completed_agents();
+        let skills =
+            crate::completion::skill_metadata(&draft_text, skills, draft.completed_skills());
         let mut uploaded = draft.references();
         let stage_files = !files.is_empty()
             && match crate::attachment::inline(&draft_text, &uploaded, &files, &mentions) {
@@ -324,6 +333,8 @@ impl Prompt {
             files: files.into(),
             mentions,
             uploaded,
+            agents,
+            skills,
             stage_files,
             editor_done: false,
         })
@@ -376,7 +387,8 @@ impl Submission {
         self.prompt
             .files
             .iter()
-            .map(|file| json!({"name":file.name,"mime":file.mime}))
+            .zip(&self.prompt.mentions)
+            .map(|(file, mention)| json!({"name":file.name,"mime":file.mime,"mention":mention}))
             .collect()
     }
 
@@ -416,6 +428,12 @@ impl Submission {
             payload["text"] = json!(self.prompt.text);
             if !self.prompt.uploaded.is_empty() {
                 payload["files"] = json!(self.prompt.uploaded);
+            }
+            if !self.prompt.agents.is_empty() {
+                payload["agents"] = json!(self.prompt.agents);
+            }
+            if !self.prompt.skills.is_empty() {
+                payload["metadata"] = json!({"skills":self.prompt.skills});
             }
             "session.prompt"
         };
@@ -540,6 +558,14 @@ enum Reply {
     VerifyKill(u64, shell::Shell, io::Result<Value>),
     Write(Mutation, Result<Value, Settlement>),
     Chrome(Chrome),
+    Completion(
+        Location,
+        u64,
+        (
+            Result<Vec<crate::completion::Entry>, String>,
+            Vec<crate::completion::Entry>,
+        ),
+    ),
     Accounting(String, Option<Value>, Option<Value>),
     Projects(Result<crate::projects::Snapshot, String>),
     Board(String, Result<(Value, Subscription), String>),
@@ -831,7 +857,7 @@ impl App {
             self.activate_child_answer(question);
             self.composer.tab = None;
             self.slash = None;
-            self.recall_focus = None;
+            self.activity_focus = None;
             self.leader = None;
         }
         Action::None
@@ -1044,7 +1070,7 @@ impl App {
 
     fn draft_focused(&self) -> bool {
         matches!(self.modal, Modal::None)
-            && self.recall_focus.is_none()
+            && self.activity_focus.is_none()
             && !crate::find::engaged(self)
             && !crate::composer::worker(self)
             && crate::composer::visible(self).is_none()
@@ -1070,6 +1096,7 @@ impl App {
         {
             self.draft.clear();
             self.prompt_history = None;
+            self.history_draft = None;
         }
         if submission.prompt.stage_files {
             submission.state = SendState::Uploading;
@@ -1247,6 +1274,7 @@ impl App {
             draft: Editor::tracked(),
             prediction: crate::prediction::State::default(),
             prompt_history: None,
+            history_draft: None,
             text_selection: None,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
@@ -1282,6 +1310,9 @@ impl App {
             rail_swarm: None,
             rail_blockers: crate::board::BlockedHistory::default(),
             slash: None,
+            completion: None,
+            completion_serial: 0,
+            completion_job: None,
             diagnostics: None,
             usage: None,
             preferred_models: BTreeMap::new(),
@@ -1304,7 +1335,7 @@ impl App {
             scroll_intervals: std::collections::VecDeque::new(),
             changes: Vec::new(),
             expanded_changes: BTreeSet::new(),
-            recall_focus: None,
+            activity_focus: None,
             child_answer: Editor::tracked(),
             child_answer_owner: None,
             child_answer_completed: None,
@@ -1902,6 +1933,11 @@ impl App {
         crate::drafting::cancel_removal(self);
         self.prediction.clear();
         self.prompt_history = None;
+        self.history_draft = None;
+        self.completion = None;
+        if let Some(job) = self.completion_job.take() {
+            job.abort();
+        }
         self.rail_swarm = None;
         self.inline_projects = None;
         self.autonomy = Value::Null;
@@ -1911,7 +1947,7 @@ impl App {
         self.shell_notice.clear();
         self.changes.clear();
         self.expanded_changes.clear();
-        self.recall_focus = None;
+        self.activity_focus = None;
         self.clear_child_answer();
         self.child_answer_completed = None;
         self.changes_status.clear();
@@ -2106,6 +2142,9 @@ impl App {
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
         let had_draft = !self.draft.text().is_empty();
         let action = self.edit_at(key, dimensions, Instant::now());
+        if self.completion.is_some() {
+            self.sync_slash(false);
+        }
         if had_draft || !self.draft.text().is_empty() {
             self.dismiss_prediction();
         }
@@ -2169,7 +2208,7 @@ impl App {
         }
         let key = if key.is_newline_stroke()
             && (!matches!(self.modal, Modal::None)
-                || self.recall_focus.is_some()
+                || self.activity_focus.is_some()
                 || crate::actions::engaged(self)
                 || crate::drafting::engaged(self)
                 || crate::history::engaged(self)
@@ -2181,16 +2220,24 @@ impl App {
         } else {
             key
         };
-        if matches!(self.modal, Modal::None) && self.recall_focus.is_some() {
+        if matches!(self.modal, Modal::None)
+            && self.activity_focus.is_some()
+            && !crate::actions::engaged(self)
+            && !crate::drafting::engaged(self)
+            && !crate::history::engaged(self)
+            && !crate::navigate::engaged(self)
+            && !crate::skills::engaged(self)
+            && crate::composer::visible(self).is_none()
+        {
             if matches!(key, Key::Enter | Key::Char(' ')) {
-                let hit = self.recall_focus.clone().unwrap();
+                let hit = self.activity_focus.clone().unwrap();
                 if !self.expanded_changes.remove(&hit) {
                     self.expanded_changes.insert(hit);
                 }
                 return Action::None;
             }
             if matches!(key, Key::Escape) {
-                self.recall_focus = None;
+                self.activity_focus = None;
                 return Action::None;
             }
             if matches!(
@@ -2230,25 +2277,52 @@ impl App {
                     || crate::history::engaged(self)
                     || crate::navigate::engaged(self)
                     || crate::skills::engaged(self);
-                if dialog || (row >= 3 && row < 3 + view::chat_rows(self, dimensions)) {
+                if dialog {
                     self.text_selection = Some(crate::text_selection::Selection::new(
                         view::frame(self, dimensions),
                         row,
                         col,
-                        dialog,
+                        true,
                     ));
+                } else if row >= 3 && row < 3 + view::chat_rows(self, dimensions) {
+                    let columns = view::transcript_columns(self, dimensions);
+                    if columns.contains(&col) {
+                        self.text_selection = Some(crate::text_selection::Selection::within(
+                            view::frame(self, dimensions),
+                            row,
+                            col,
+                            false,
+                            columns,
+                        ));
+                    }
                 }
                 return Action::None;
             }
             Key::MouseDrag { row, col } => {
+                let last = 3 + view::chat_rows(self, dimensions).saturating_sub(1);
                 if let Some(selection) = &mut self.text_selection {
-                    selection.update(row, col);
+                    selection.update(
+                        if selection.dialog {
+                            row
+                        } else {
+                            row.clamp(3, last.max(3))
+                        },
+                        col,
+                    );
                 }
                 return Action::None;
             }
             Key::Click { row, col } => {
                 if let Some(mut selection) = self.text_selection.take() {
-                    selection.update(row, col);
+                    let last = 3 + view::chat_rows(self, dimensions).saturating_sub(1);
+                    selection.update(
+                        if selection.dialog {
+                            row
+                        } else {
+                            row.clamp(3, last.max(3))
+                        },
+                        col,
+                    );
                     if selection.dragging {
                         let text = selection.text();
                         if selection.dialog && self.settings.copy_on_select() && !text.is_empty() {
@@ -2507,7 +2581,7 @@ impl App {
                     if let Some((draft_row, draft_col, width, height)) =
                         view::composer_hit(self, dimensions, row, col)
                     {
-                        self.recall_focus = None;
+                        self.activity_focus = None;
                         self.draft.place_cursor(draft_row, draft_col, width, height);
                         self.sync_slash(true);
                         return Action::None;
@@ -2527,7 +2601,7 @@ impl App {
                         };
                     }
                     let frame = view::frame(self, dimensions);
-                    self.recall_focus = None;
+                    self.activity_focus = None;
                     if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
                         match hit {
                             Hit::Toggle { target, .. } if target == "project-member-actions" => {
@@ -2573,10 +2647,8 @@ impl App {
                                 }
                             }
                             Hit::Change { .. } | Hit::Toggle { .. } => {
-                                self.recall_focus = match &hit {
-                                    Hit::Toggle { target, .. } if target == "recall" => {
-                                        Some(hit.clone())
-                                    }
+                                self.activity_focus = match &hit {
+                                    Hit::Toggle { .. } => Some(hit.clone()),
                                     _ => None,
                                 };
                                 if !self.expanded_changes.remove(&hit) {
@@ -2724,7 +2796,7 @@ impl App {
             if self.clipboard_binding(&commands) {
                 return self.read_clipboard();
             }
-            if self.edit_prompt_history(&commands)
+            if self.edit_prompt_history(&commands, dimensions)
                 || self.edit_prompt_binding(&commands, dimensions)
             {
                 return Action::None;
@@ -2794,7 +2866,7 @@ impl App {
         {
             return Action::None;
         }
-        if self.edit_prompt_history(&commands) {
+        if self.edit_prompt_history(&commands, dimensions) {
             return Action::None;
         }
         if matches!(self.modal, Modal::None)
@@ -2809,6 +2881,15 @@ impl App {
             && let Some(next) = crate::composer::key(self, &key)
         {
             return self.compose(next);
+        }
+        if matches!(self.modal, Modal::None)
+            && self.activity_focus.is_none()
+            && !crate::find::engaged(self)
+            && crate::composer::worker(self)
+            && commands.contains(&"session_parent")
+            && let Some(parent) = wire::field(&self.transcript.info, "parentID")
+        {
+            return Action::Switch(parent.to_owned());
         }
         if matches!(self.modal, Modal::None)
             && self.draft.text().is_empty()
@@ -3709,10 +3790,11 @@ impl App {
         }
     }
 
-    fn edit_prompt_history(&mut self, commands: &[&str]) -> bool {
+    fn edit_prompt_history(&mut self, commands: &[&str], dimensions: (usize, usize)) -> bool {
         if !matches!(self.modal, Modal::None)
             || self.slash.is_some()
-            || self.recall_focus.is_some()
+            || self.completion.is_some()
+            || self.activity_focus.is_some()
             || crate::composer::visible(self).is_some()
             || crate::composer::worker(self)
             || self.clipboard_pending
@@ -3726,7 +3808,11 @@ impl App {
         } else {
             return false;
         };
-        if crate::composer::prompt_moves(&mut self.draft, &direction) {
+        let width = view::composer_width(self, dimensions);
+        if self
+            .draft
+            .move_history_vertical(width, direction == Key::Down)
+        {
             return true;
         }
         let text = self.draft.text();
@@ -3753,12 +3839,12 @@ impl App {
             .prompt_history
             .as_deref()
             .and_then(|id| entries.iter().position(|(entry_id, _)| *entry_id == id));
-        if !text.is_empty() && current.is_none_or(|index| entries[index].1 != text) {
+        if current.is_some_and(|index| entries[index].1 != text) {
             return false;
         }
         if matches!(direction, Key::Down) && current == Some(0) {
             self.prompt_history = None;
-            self.draft.clear();
+            self.draft = self.history_draft.take().unwrap_or_else(Editor::tracked);
             return true;
         }
         let index = match direction {
@@ -3768,6 +3854,9 @@ impl App {
         let Some((id, text)) = index.and_then(|index| entries.get(index)) else {
             return false;
         };
+        if current.is_none() {
+            self.history_draft = Some(self.draft.clone());
+        }
         self.prompt_history = Some((*id).to_owned());
         self.draft.replace(text);
         if matches!(direction, Key::Up) {
@@ -3783,7 +3872,7 @@ impl App {
         }
         if !crate::find::engaged(self)
             && crate::composer::visible(self).is_none()
-            && self.recall_focus.is_none()
+            && self.activity_focus.is_none()
         {
             if commands.contains(&"input_select_all") {
                 self.draft.select_all();
@@ -3933,6 +4022,53 @@ impl App {
     }
 
     fn autocomplete_key(&mut self, commands: &[&str], width: usize) -> Option<Action> {
+        if matches!(self.modal, Modal::None) && self.completion.is_some() {
+            if commands.contains(&"prompt.autocomplete.hide") {
+                self.completion = None;
+                if let Some(job) = self.completion_job.take() {
+                    job.abort();
+                }
+                return Some(Action::None);
+            }
+            let state = self.completion.as_mut()?;
+            let entries = state.entries(&self.agents, &self.skill_catalog);
+            let count = entries.len();
+            if commands.contains(&"prompt.autocomplete.prev") {
+                if count > 0 {
+                    state.selected = state.selected.checked_sub(1).unwrap_or(count - 1);
+                }
+                return Some(Action::None);
+            }
+            if commands.contains(&"prompt.autocomplete.next") {
+                if count > 0 {
+                    state.selected = (state.selected + 1) % count;
+                }
+                return Some(Action::None);
+            }
+            if commands.contains(&"prompt.autocomplete.select")
+                || commands.contains(&"prompt.autocomplete.complete")
+            {
+                if let Some(entry) = entries.get(state.selected.min(count.saturating_sub(1))) {
+                    let drill = commands.contains(&"prompt.autocomplete.complete")
+                        && matches!(
+                            entry.kind,
+                            crate::completion::Kind::File {
+                                directory: true,
+                                ..
+                            }
+                        );
+                    self.draft.complete(state.trigger.start, &entry.kind, drill);
+                    self.completion = None;
+                    if let Some(job) = self.completion_job.take() {
+                        job.abort();
+                    }
+                    if drill {
+                        self.sync_slash(true);
+                    }
+                }
+                return Some(Action::None);
+            }
+        }
         let selected = self.slash.filter(|_| matches!(self.modal, Modal::None))?;
         if commands.contains(&"prompt.autocomplete.hide") {
             self.hide_slash();
@@ -3988,6 +4124,35 @@ impl App {
 
     fn sync_slash(&mut self, changed: bool) {
         let cursor = self.draft.cursor();
+        if self.slash.is_none() && (changed || self.completion.is_some()) {
+            let (text, cursor) = self.draft.visible_cursor();
+            let next = crate::completion::trigger(&text, cursor);
+            self.completion = match (self.completion.take(), next) {
+                (Some(state), Some(trigger)) if state.trigger == trigger => Some(state),
+                (_, Some(trigger)) => {
+                    if let Some(job) = self.completion_job.take() {
+                        job.abort();
+                    }
+                    self.completion_serial = self.completion_serial.wrapping_add(1);
+                    Some(crate::completion::State {
+                        trigger,
+                        selected: 0,
+                        files: Vec::new(),
+                        references: Vec::new(),
+                        pending: false,
+                        failed: false,
+                        settled: false,
+                        serial: self.completion_serial,
+                    })
+                }
+                _ => {
+                    if let Some(job) = self.completion_job.take() {
+                        job.abort();
+                    }
+                    None
+                }
+            };
+        }
         let before = &self.draft.text()[..cursor];
         if self.slash.is_some() {
             if cursor == 0
@@ -4006,6 +4171,32 @@ impl App {
             && !before.contains(char::is_whitespace)
         {
             self.slash = Some(0);
+        }
+    }
+
+    fn completion_settled(
+        &mut self,
+        location: Location,
+        serial: u64,
+        result: Result<Vec<crate::completion::Entry>, String>,
+        references: Vec<crate::completion::Entry>,
+    ) {
+        if self.location != location {
+            return;
+        }
+        let Some(state) = self
+            .completion
+            .as_mut()
+            .filter(|state| state.serial == serial)
+        else {
+            return;
+        };
+        state.pending = false;
+        state.settled = true;
+        state.references = references;
+        match result {
+            Ok(files) => state.files = files,
+            Err(_) => state.failed = true,
         }
     }
 
@@ -5842,6 +6033,21 @@ async fn connected(
             needs_chrome = false;
             reading_chrome = true;
         }
+        if let Some(state) = &mut app.completion
+            && state.trigger.mode == crate::completion::Mode::Mention
+            && !state.pending
+            && !state.settled
+        {
+            state.pending = true;
+            let serial = state.serial;
+            let query = state.trigger.query.clone();
+            let location = app.location.clone();
+            let client = client.clone();
+            app.completion_job = Some(jobs.spawn(async move {
+                let result = crate::completion::files(&client, &location, &query).await;
+                Reply::Completion(location, serial, result)
+            }));
+        }
         if let Modal::ShellOutput { shell, cursor, .. } = &app.modal
             && loading_shell != Some(app.shell_serial)
             && Instant::now() >= next_output
@@ -6110,6 +6316,7 @@ async fn connected(
                         if let Some(commands) = data.commands { app.commands = commands; }
                         if let Some(skills) = data.skills { app.skill_catalog = skills; }
                     }
+                    Reply::Completion(location, serial, (result, references))=>app.completion_settled(location,serial,result,references),
                     Reply::Projects(result)=>if let Modal::Projects(state)=&mut app.modal {
                         state.scheduled=false;
                         state.apply(result,epoch_millis());
@@ -6909,6 +7116,10 @@ mod tests {
             epoch: app.epoch.clone(),
             admitted: None,
         };
+        assert_eq!(
+            submission.files()[0]["mention"],
+            submission.prompt.mentions[0]
+        );
         app.begin_submission(submission, true);
         let admitted = image_admission(&app);
         app.busy = None;
@@ -8170,6 +8381,113 @@ mod tests {
                 .iter()
                 .any(|line| line.text.contains("Back to main"))
         );
+    }
+
+    #[test]
+    fn worker_parent_binding_respects_remapping_and_root_history() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_child".into()),
+        );
+        app.transcript.info = json!({"id":"ses_child","parentID":"ses_parent","agent":"worker"});
+        assert!(matches!(app.edit(Key::Up, (80, 24)), Action::Switch(id) if id == "ses_parent"));
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"keybinds":{"session_parent":"ctrl+y"}}),
+        ));
+        assert!(!matches!(app.edit(Key::Up, (80, 24)), Action::Switch(_)));
+        assert!(
+            matches!(app.edit(Key::Ctrl('y'), (80, 24)), Action::Switch(id) if id == "ses_parent")
+        );
+    }
+
+    #[test]
+    fn thought_disclosure_click_space_and_escape_keep_composer_focus_safe() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"session":{"thinking":"hide"}}),
+        ));
+        app.transcript.messages = vec![
+            json!({"id":"msg", "type":"assistant", "time":{"completed":10}, "content":[{"id":"reason","type":"reasoning","text":"**Investigating**\n\nActual reasoning.","time":{"created":1,"completed":5}}]}),
+        ];
+        let frame = view::frame(&app, (100, 30));
+        let (row, hit) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| match &line.hit {
+                Some(hit @ terminal::Hit::Toggle { target, .. }) if target == "thought" => {
+                    Some((row, hit.clone()))
+                }
+                _ => None,
+            })
+            .expect("thought row");
+        app.edit(Key::Click { row, col: 8 }, (100, 30));
+        assert_eq!(app.activity_focus.as_ref(), Some(&hit));
+        assert!(app.expanded_changes.contains(&hit));
+        app.edit(Key::Char(' '), (100, 30));
+        assert!(!app.expanded_changes.contains(&hit));
+        app.edit(Key::Escape, (100, 30));
+        assert!(app.activity_focus.is_none());
+        app.edit(Key::Char('x'), (100, 30));
+        assert_eq!(app.draft.text(), "x");
+    }
+
+    #[test]
+    fn transcript_mouse_drag_stays_within_visible_chat_plane() {
+        let mut app = crate::browse::sample();
+        let size = (120, 36);
+        let columns = view::transcript_columns(&app, size);
+        let frame = view::frame(&app, size);
+        let row = (3..3 + view::chat_rows(&app, size))
+            .find(|row| {
+                frame
+                    .lines
+                    .get(*row)
+                    .is_some_and(|line| !line.text.trim().is_empty())
+            })
+            .unwrap();
+        app.edit(
+            Key::MouseDown {
+                row,
+                col: columns.start.saturating_sub(1),
+            },
+            size,
+        );
+        assert!(app.text_selection.is_none());
+        app.edit(
+            Key::MouseDown {
+                row,
+                col: columns.start,
+            },
+            size,
+        );
+        app.edit(
+            Key::MouseDrag {
+                row: size.1 - 1,
+                col: size.0 - 1,
+            },
+            size,
+        );
+        let selected = app.text_selection.as_ref().unwrap().text();
+        let allowed = frame.lines[3..3 + view::chat_rows(&app, size)]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!selected.is_empty());
+        for line in selected.lines() {
+            assert!(allowed.contains(line), "{line:?}");
+        }
+        assert!(!selected.contains("commands"));
     }
 
     #[test]
@@ -9634,7 +9952,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_history_recalls_loaded_text_without_replacing_an_unsent_draft() {
+    fn prompt_history_restores_an_unsent_draft_with_attachments() {
         let mut app = App::new(
             Location {
                 directory: "/repo".into(),
@@ -9672,6 +9990,9 @@ mod tests {
         let files = app.draft.attachments();
         app.edit(Key::Up, size);
         app.edit(Key::Up, size);
+        assert_eq!(app.draft.text(), "latest");
+        app.edit(Key::Down, size);
+        app.edit(Key::Down, size);
         assert_eq!(app.draft.text(), draft);
         assert_eq!(app.draft.attachments(), files);
         app.draft.clear();
@@ -9695,6 +10016,123 @@ mod tests {
         app.edit(Key::Ctrl('y'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn selected_completions_reach_prompt_admission_and_cancel_preserves_text() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.skill_catalog = vec![json!({"id":"review","name":"Review"})];
+        app.agents = vec![json!({"id":"helper","name":"Helper","mode":"subagent"})];
+        for ch in "$rev".chars() {
+            app.edit(Key::Char(ch), (80, 24));
+        }
+        app.edit(Key::Enter, (80, 24));
+        for ch in "@help".chars() {
+            app.edit(Key::Char(ch), (80, 24));
+        }
+        app.edit(Key::Enter, (80, 24));
+        let prompt =
+            Prompt::from_draft(&app.draft, Delivery::Queue, &[], &app.skill_catalog).unwrap();
+        let submission = Submission {
+            id: "msg_test".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: "test".into(),
+            admitted: None,
+        };
+        let payload = submission.admission("ses_test").request["payload"].clone();
+        assert_eq!(
+            payload["metadata"]["skills"],
+            json!([{"id":"review","name":"Review"}])
+        );
+        assert_eq!(payload["agents"][0]["name"], "helper");
+        assert_eq!(payload["agents"][0]["mention"]["text"], "@helper");
+        app.draft.clear();
+        for ch in "$rev".chars() {
+            app.edit(Key::Char(ch), (80, 24));
+        }
+        app.edit(Key::Escape, (80, 24));
+        assert_eq!(app.draft.text(), "$rev");
+        assert!(app.completion.is_none());
+    }
+
+    #[test]
+    fn completion_rejects_obsolete_results_and_settles_empty_search() {
+        let location = Location {
+            directory: "/repo".into(),
+            workspace_id: None,
+        };
+        let mut app = App::new(location.clone(), Selection::Exact("ses_test".into()));
+        for ch in "@one".chars() {
+            app.edit(Key::Char(ch), (80, 24));
+        }
+        let old = app.completion.as_ref().unwrap().serial;
+        app.edit(Key::Char('x'), (80, 24));
+        let current = app.completion.as_ref().unwrap().serial;
+        let file = crate::completion::Entry {
+            display: "stale".into(),
+            description: String::new(),
+            kind: crate::completion::Kind::File {
+                uri: "file:///repo/stale".into(),
+                name: "stale".into(),
+                description: None,
+                directory: false,
+            },
+        };
+        app.completion_settled(location.clone(), old, Ok(vec![file]), vec![]);
+        assert!(app.completion.as_ref().unwrap().files.is_empty());
+        app.completion_settled(location, current, Ok(vec![]), vec![]);
+        let state = app.completion.as_ref().unwrap();
+        assert!(state.settled && !state.pending && !state.failed && state.files.is_empty());
+        app.edit(Key::Escape, (80, 24));
+        assert!(app.completion.is_none());
+    }
+
+    #[test]
+    fn directory_tab_drills_and_file_selection_sends_uri_metadata() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        for ch in "@sr".chars() {
+            app.edit(Key::Char(ch), (80, 24));
+        }
+        app.completion.as_mut().unwrap().files = vec![crate::completion::Entry {
+            display: "src/".into(),
+            description: String::new(),
+            kind: crate::completion::Kind::File {
+                uri: "file:///repo/src/".into(),
+                name: "src/".into(),
+                description: None,
+                directory: true,
+            },
+        }];
+        app.edit(Key::Tab, (80, 24));
+        assert_eq!(app.draft.text(), "@src/");
+        assert!(app.draft.references().is_empty());
+        app.completion.as_mut().unwrap().files = vec![crate::completion::Entry {
+            display: "src/a.rs".into(),
+            description: String::new(),
+            kind: crate::completion::Kind::File {
+                uri: "file:///repo/src/a.rs".into(),
+                name: "src/a.rs".into(),
+                description: None,
+                directory: false,
+            },
+        }];
+        app.edit(Key::Enter, (80, 24));
+        assert_eq!(app.draft.text(), "@src/a.rs ");
+        assert_eq!(app.draft.references()[0]["uri"], "file:///repo/src/a.rs");
+        assert_eq!(app.draft.references()[0]["mention"]["text"], "@src/a.rs");
     }
 
     #[test]
@@ -11427,6 +11865,8 @@ mod tests {
                 files: Arc::new([]),
                 mentions: Vec::new(),
                 uploaded: Vec::new(),
+                agents: Vec::new(),
+                skills: Vec::new(),
                 stage_files: false,
                 editor_done: false,
             },
@@ -12517,6 +12957,9 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("Captured changes 1 file"))
             .unwrap();
+        let frame = view::frame(&app, (100, 30));
+        assert!(frame.lines[row - 1].text.trim().is_empty());
+        assert!(frame.lines[row - 1].hit.is_none());
         assert!(matches!(
             app.edit(Key::Click { row, col: 12 }, (100, 30)),
             Action::None

@@ -16,6 +16,7 @@ pub(crate) enum State {
 
 pub(crate) enum Result {
     Ready { models: Vec<Model> },
+    Empty,
     Missing,
     Unavailable(Failure),
     RuntimeUnavailable,
@@ -52,18 +53,19 @@ pub(crate) struct Model {
 
 impl State {
     pub fn items(&self) -> Vec<Item> {
+        let limitation = "Headless execution blocked: account identity and isolation unverified.";
         let message = match self {
             Self::Loading(_) => "Loading local models…",
             Self::Settled(Result::Missing) => "agy was not found on an absolute PATH entry.",
             Self::Settled(Result::Unavailable(reason)) => reason.message(),
+            Self::Settled(Result::Empty) => {
+                "No models reported by agy. Check the account and retry."
+            }
             Self::Settled(Result::RuntimeUnavailable) => {
-                "The bundled runtime could not check the local CLI."
+                "The bundled runtime could not start or answer. Check the local YCoding installation."
             }
             Self::Settled(Result::Ready { models }) => {
-                let mut items = vec![item("Back").details(vec![
-                    "Subagent unavailable".into(),
-                    "Account and isolation unverified".into(),
-                ])];
+                let mut items = vec![item("Back").details(vec![limitation.into()])];
                 items.extend(models.iter().map(|model| {
                     let mut row = item(&model.label).details(vec![model.slug.clone()]);
                     row.keywords.clone_from(&model.slug);
@@ -72,11 +74,7 @@ impl State {
                 return items;
             }
         };
-        vec![item("Back").details(vec![
-            message.into(),
-            "Subagent unavailable in YCoding.".into(),
-            "YCoding cannot verify the selected account or effective isolation.".into(),
-        ])]
+        vec![item("Back").details(vec![message.into(), limitation.into()])]
     }
 
     pub fn spec<'a>(&self, items: &'a [Item]) -> Spec<'a> {
@@ -135,7 +133,7 @@ pub(crate) fn decode(value: Value) -> Option<Result> {
         "ready" => {
             let models = value["models"].as_array()?;
             if models.is_empty() {
-                return None;
+                return Some(Result::Empty);
             }
             let models = models
                 .iter()
@@ -159,5 +157,21 @@ pub(crate) fn decode(value: Value) -> Option<Result> {
             _ => Failure::Unknown,
         })),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn local_catalog_requires_a_valid_model_list_but_allows_empty() {
+        assert!(matches!(
+            decode(json!({"status": "ready", "models": []})),
+            Some(Result::Empty)
+        ));
+        assert!(decode(json!({"status": "ready"})).is_none());
+        assert!(decode(json!({"status": "ready", "models": [{"label": "No slug"}]})).is_none());
     }
 }

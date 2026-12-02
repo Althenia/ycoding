@@ -109,6 +109,7 @@ async fn cli_preflight_checks_only_the_directory_from_the_stored_credential() {
     let reply = serde_json::json!({
         "configDirectory": root.join(A),
         "authMethod": "claude.ai",
+        "loggedIn": true,
     });
     std::fs::write(
         &executable,
@@ -347,6 +348,20 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     let logged_out = select().await.unwrap_err();
     assert!(format!("{logged_out:?}").contains("not signed in"));
     std::fs::remove_file(profile.join("signed-out")).unwrap();
+    for receipt in [
+        r#"{}"#,
+        r#"{"apiProvider":"firstParty","subscriptionType":"unrecognized"}"#,
+        r#"{"apiProvider":"firstParty","subscriptionType":"Claude API"}"#,
+        r#"{"apiProvider":"firstParty","tokenSource":"CLAUDE_CODE_OAUTH_TOKEN","subscriptionType":"Claude Pro"}"#,
+        r#"{"apiProvider":"firstParty","subscriptionType":"Claude Pro","apiKeySource":"apiKeyHelper"}"#,
+        r#"{"apiProvider":"gateway","tokenSource":"claude.ai"}"#,
+    ] {
+        std::fs::write(profile.join("account-receipt"), receipt).unwrap();
+        let error = select().await.unwrap_err();
+        assert!(format!("{error:?}").contains("did not report the capabilities"));
+        assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
+    }
+    std::fs::remove_file(profile.join("account-receipt")).unwrap();
     std::fs::write(profile.join("version"), "2.1.267").unwrap();
     let incompatible = select().await.unwrap_err();
     assert!(format!("{incompatible:?}").contains("did not report the capabilities"));

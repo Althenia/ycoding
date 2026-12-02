@@ -34,6 +34,17 @@ const URL: Color = crate::theme::semantic(15);
 const CODE_BLOCK: Color = crate::theme::semantic(17);
 const RULE: Color = crate::theme::semantic(18);
 
+pub(crate) fn activity_border(width: usize) -> Line {
+    let mut canvas = Canvas::new(width);
+    canvas.put(
+        0,
+        &"─".repeat(width.saturating_sub(ORIGIN + 2)),
+        BORDER,
+        false,
+    );
+    canvas.line()
+}
+
 type Glyph = (String, Color, bool);
 
 #[derive(Default)]
@@ -537,9 +548,13 @@ impl Frame<'_> {
     }
 
     fn activity(&mut self, marker: (&str, Color), label: &[Glyph], status: &[Glyph]) {
-        let mut border = self.canvas();
-        border.put(0, &"─".repeat(self.span()), BORDER, false);
-        self.lines.push(border.line());
+        if self.fill.is_none() {
+            self.lines.push(activity_border(self.width + 4));
+        } else {
+            let mut border = self.canvas();
+            border.put(0, &"─".repeat(self.span()), BORDER, false);
+            self.lines.push(border.line());
+        }
         let mut row = self.canvas();
         row.put(0, marker.0, marker.1, false);
         if marker.0 == ".." {
@@ -654,6 +669,7 @@ pub(crate) fn user(
     receipt: &Receipt,
     root: bool,
     width: usize,
+    theme: &str,
 ) -> Vec<Line> {
     let none = BTreeSet::new();
     let mut frame = Frame {
@@ -711,7 +727,58 @@ pub(crate) fn user(
         .unwrap_or(1)
         .max(1);
     let inner = longest.min(cap);
-    let rows = wrap_text(text, TEXT, false, inner);
+    let mut source = text.to_owned();
+    let mut mentions = Vec::new();
+    for file in files {
+        let mention = &file["mention"];
+        let (Some(start), Some(end), Some(label)) = (
+            mention["start"].as_u64(),
+            mention["end"].as_u64(),
+            mention["text"].as_str(),
+        ) else {
+            continue;
+        };
+        let byte = |offset| {
+            text.char_indices()
+                .map(|(index, _)| index)
+                .chain([text.len()])
+                .find(|&index| text[..index].encode_utf16().count() == offset)
+        };
+        let (Some(start), Some(end)) = (byte(start as usize), byte(end as usize)) else {
+            continue;
+        };
+        if start >= end || text.get(start..end) != Some(label) {
+            continue;
+        }
+        mentions.push((start, end, label.to_owned()));
+    }
+    mentions.sort_by_key(|item| item.0);
+    mentions.dedup_by(|a, b| a.0 < b.1);
+    let mut markers = Vec::new();
+    for (start, end, label) in mentions.into_iter().rev() {
+        let Some(marker) = ('\u{e000}'..='\u{f8ff}').find(|ch| {
+            !source.contains(*ch) && !markers.iter().any(|(existing, _)| existing == ch)
+        }) else {
+            continue;
+        };
+        source.replace_range(start..end, &marker.to_string());
+        markers.push((marker, label));
+    }
+    let rows = markdown(&source, inner, theme)
+        .into_iter()
+        .flat_map(|row| {
+            let expanded = row
+                .into_iter()
+                .flat_map(|glyph| {
+                    markers
+                        .iter()
+                        .find(|(marker, _)| glyph.0 == marker.to_string())
+                        .map_or_else(|| vec![glyph], |(_, label)| glyphs(label, INFO, false))
+                })
+                .collect::<Vec<_>>();
+            wrap(&expanded, inner)
+        })
+        .collect::<Vec<_>>();
     let right = frame.span().saturating_sub(1);
     let left = (right + 1).saturating_sub(inner + 4);
     let edge = |canvas: &mut Canvas, open: &str, close: &str| {
@@ -1395,6 +1462,11 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
             },
             String::new(),
         )
+    } else if kind == "skill" {
+        let name = field(&input, "name")
+            .or_else(|| field(&input, "id"))
+            .unwrap_or_default();
+        (format!("Skill \"{}\"", safe_detail(name)), String::new())
     } else if kind == "subagent" {
         (
             "subagent".to_owned(),
@@ -1417,6 +1489,17 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
     };
     let summary = if background {
         Some("background".to_owned())
+    } else if kind == "skill" && status == "completed" {
+        Some(
+            if field(&input, "resource").is_some() {
+                "Resource read"
+            } else if part["state"]["structured"]["alreadyActive"] == true {
+                "Already present"
+            } else {
+                "Loaded"
+            }
+            .to_owned(),
+        )
     } else {
         result.as_ref().map(Outcome::status)
     };
@@ -2058,7 +2141,7 @@ fn tool(frame: &mut Frame, part: &Value, base: &str) {
     if status == "completed" && !patches.is_empty() {
         return file_changes(frame, patches, base, id);
     }
-    if status == "error" || matches!(kind, "generic" | "shell" | "subagent") {
+    if status == "error" || matches!(kind, "generic" | "shell" | "subagent" | "skill") {
         return activity_tool(frame, part);
     }
     let path = format_path(field(&input, "path").unwrap_or_default(), base);
@@ -2233,6 +2316,39 @@ fn tool(frame: &mut Frame, part: &Value, base: &str) {
         };
         let error = kind == "execute" && state["structured"]["error"] == true;
         tool_output(frame, &output, error, id);
+    }
+}
+
+fn tool_details(frame: &mut Frame, part: &Value, start: usize) {
+    let Some(output) = output_of(part).filter(|output| !output.trim().is_empty()) else {
+        return;
+    };
+    let Some(id) = field(part, "id") else { return };
+    let Some(index) = (start..frame.lines.len().saturating_sub(1))
+        .find(|&index| frame.lines[index].text.trim_start().starts_with('─'))
+    else {
+        return;
+    };
+    if frame.lines[index + 1].hit.is_some() {
+        return;
+    }
+    let expanded = frame.toggled(id, "tool-detail");
+    let hit = frame.hit(id, "tool-detail");
+    let row = &mut frame.lines[index + 1];
+    if expanded || field(part, "name") == Some("skill") {
+        let mut cells = terminal::cells(row, terminal::cell_width(&row.text));
+        if let Some(cell) = cells.get_mut(ORIGIN + 4) {
+            cell.1 = if expanded { "-" } else { "+" }.into();
+        }
+        row.text = cells.iter().map(|(_, text)| text.as_str()).collect();
+        row.spans = cells;
+    }
+    row.hit = Some(hit);
+    if expanded {
+        frame.blank();
+        for row in wrap_text(&output, SUBDUED, false, frame.span().saturating_sub(7)) {
+            frame.row(7, &row);
+        }
     }
 }
 
@@ -2415,22 +2531,30 @@ fn explored(frame: &mut Frame, parts: &[&Value], completed: bool, ungrouped: Opt
             if matches == 1 { "match" } else { "matches" }
         );
         let lifecycle = part_lifecycle(part, Some(&summary), frame.now);
-        return frame.activity(
+        let start = frame.lines.len();
+        frame.activity(
             (lifecycle.marker(), lifecycle.color),
             &glyphs(&format!("grep \"{pattern}\""), TEXT, false),
             &lifecycle.status(),
         );
+        tool_details(frame, part, start);
+        return;
     }
     if let Some(base) = ungrouped {
         for part in parts {
+            let start = frame.lines.len();
             tool(frame, part, base);
+            tool_details(frame, part, start);
         }
         return;
     }
     let lifecycle = group_lifecycle(parts, frame.now);
     let active = matches!(lifecycle.label, "pending" | "running");
+    let id = field(parts[0], "id").unwrap_or("explore");
+    let expanded = frame.toggled(id, "explore");
     let label = format!(
-        "{} — {} {}",
+        "{} {} — {} {}",
+        if expanded { "-" } else { "+" },
         if active { "Exploring" } else { "Explored" },
         parts.len(),
         if parts.len() == 1 {
@@ -2450,6 +2574,20 @@ fn explored(frame: &mut Frame, parts: &[&Value], completed: bool, ungrouped: Opt
         &glyphs(&label, fg, false),
         &lifecycle.status(),
     );
+    if let Some(row) = frame.lines.last_mut() {
+        row.hit = Some(Hit::Toggle {
+            message: frame.message.into(),
+            part: id.into(),
+            target: "explore".into(),
+        });
+    }
+    if expanded {
+        for part in parts {
+            let start = frame.lines.len();
+            tool(frame, part, ungrouped.unwrap_or(""));
+            tool_details(frame, part, start);
+        }
+    }
 }
 
 fn reasoning(frame: &mut Frame, part: &Value, message: &Value) {
@@ -2514,7 +2652,7 @@ fn reasoning_title(part: &Value) -> Option<String> {
         .map(|(title, _)| title.trim().to_owned())
 }
 
-fn thought(frame: &mut Frame, parts: &[&Value], message: &Value) {
+fn thought(frame: &mut Frame, parts: &[&Value], message: &Value, key: &str) {
     let done = |part: &Value| {
         part["time"]["completed"].is_number() || message["time"]["completed"].is_number()
     };
@@ -2553,7 +2691,36 @@ fn thought(frame: &mut Frame, parts: &[&Value], message: &Value) {
     } else {
         ("..", INFO)
     };
+    let contents = parts
+        .iter()
+        .filter_map(|part| field(part, "text"))
+        .map(|text| text.replace("[REDACTED]", ""))
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>();
+    let expanded = frame.toggled(key, "thought");
+    let label = if contents.is_empty() || !expanded {
+        label
+    } else {
+        format!("- {label}")
+    };
     frame.activity(marker, &glyphs(&label, SUBDUED, false), &status);
+    if !contents.is_empty() {
+        if let Some(row) = frame.lines.last_mut() {
+            row.hit = Some(Hit::Toggle {
+                message: frame.message.into(),
+                part: key.into(),
+                target: "thought".into(),
+            });
+        }
+        if expanded {
+            for content in contents {
+                frame.blank();
+                for row in concealed(&content, frame.span().saturating_sub(9)) {
+                    frame.row(9, &row);
+                }
+            }
+        }
+    }
 }
 
 fn model_name(app: &App, model: &Value) -> String {
@@ -2805,7 +2972,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         complete(&mut rows);
     }
     let base = context.app.location.directory.as_str();
-    for row in rows {
+    for (row_index, row) in rows.into_iter().enumerate() {
         match row {
             Row::Text(part, index) => {
                 frame.blank();
@@ -2845,7 +3012,12 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             Row::Reasoning(parts) => {
                 frame.blank();
                 if context.app.settings.thinking_hidden() {
-                    thought(&mut frame, &parts, message);
+                    thought(
+                        &mut frame,
+                        &parts,
+                        message,
+                        &format!("reasoning:{row_index}"),
+                    );
                     continue;
                 }
                 for part in parts {
@@ -2869,7 +3041,9 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                     continue;
                 }
                 frame.blank();
+                let start = frame.lines.len();
                 tool(&mut frame, part, base);
+                tool_details(&mut frame, part, start);
             }
         }
     }
@@ -2886,7 +3060,7 @@ pub(crate) fn history(label: &str, width: usize) -> Line {
     canvas.line()
 }
 
-fn internal(message: &Value) -> bool {
+pub(crate) fn internal(message: &Value) -> bool {
     let metadata = &message["metadata"];
     if matches!(
         field(metadata, "contextSource"),
@@ -3330,6 +3504,164 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_markdown_and_attachment_mentions_are_rendered() {
+        let text = "**bold** [Image 1] and [Image 1]";
+        let files = [
+            serde_json::json!({"name":"clipboard.png","mention":{"start":9,"end":18,"text":"[Image 1]"}}),
+        ];
+        let receipt = super::Receipt {
+            label: "✓✓".into(),
+            color: super::INFO,
+            retry: false,
+        };
+        let rows = super::user(text, &files, &receipt, true, 100, "ycoding");
+        let line = rows.iter().find(|line| line.text.contains("bold")).unwrap();
+        assert!(!line.text.contains("**"));
+        let highlights = line
+            .spans
+            .iter()
+            .filter(|(style, text)| {
+                style.foreground_color == Some(super::INFO) && text.contains("Image")
+            })
+            .count();
+        assert_eq!(highlights, 1);
+        let cells = super::terminal::cells(line, line.text.chars().count());
+        let locations = cells
+            .windows(9)
+            .filter(|window| {
+                window
+                    .iter()
+                    .map(|cell| cell.1.as_str())
+                    .collect::<String>()
+                    == "[Image 1]"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(locations.len(), 2);
+        assert!(
+            locations[0]
+                .iter()
+                .all(|cell| cell.0.foreground_color == Some(super::INFO))
+        );
+        assert!(
+            locations[1]
+                .iter()
+                .all(|cell| cell.0.foreground_color != Some(super::INFO))
+        );
+    }
+
+    #[test]
+    fn image_only_and_wrapped_unicode_mentions_keep_cell_ink() {
+        for (text, start) in [
+            ("[Image 1]", 0),
+            ("😀 repeated wrapping text [Image 1] end", 26),
+        ] {
+            let files = [
+                json!({"name":"clipboard.png","mention":{"start":start,"end":start+9,"text":"[Image 1]"}}),
+            ];
+            let receipt = super::Receipt {
+                label: "✓✓".into(),
+                color: super::INFO,
+                retry: false,
+            };
+            let rows = super::user(text, &files, &receipt, true, 50, "ycoding");
+            let highlighted = rows
+                .iter()
+                .flat_map(|line| super::terminal::cells(line, 80))
+                .filter(|(style, _)| style.foreground_color == Some(super::INFO))
+                .map(|(_, text)| text)
+                .collect::<String>();
+            assert!(highlighted.contains("[Image 1]"), "{highlighted:?}");
+            assert!(rows.iter().any(|line| line.text.contains("clipboard.png")));
+        }
+    }
+
+    #[test]
+    fn activity_disclosures_keep_real_content_and_skill_status() {
+        let message = json!({"id":"msg", "time":{"completed":10}});
+        let reasoning = json!({"text":"**Inspecting view merge**\n\nThe real reasoning.","time":{"created":1,"completed":5}});
+        let parts = vec![&reasoning];
+        let mut toggled = std::collections::BTreeSet::new();
+        toggled.insert(super::Hit::Toggle {
+            message: "msg".into(),
+            part: "r".into(),
+            target: "thought".into(),
+        });
+        let mut frame = super::Frame {
+            width: 80,
+            lines: vec![],
+            now: 10,
+            still: true,
+            badge: None,
+            message: "msg",
+            toggled: &toggled,
+            shells: &[],
+            fill: None,
+            clipped: false,
+            diff_preference: None,
+        };
+        super::thought(&mut frame, &parts, &message, "r");
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("The real reasoning"))
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.hit.is_some() && line.text.contains("Thought"))
+        );
+        for (status, expected) in [
+            ("completed", "Loaded"),
+            ("running", "running"),
+            ("error", "failed"),
+        ] {
+            let part = json!({"id":"call", "name":"skill", "state":{"status":status,"input":{"id":"rust-developer"},"error":{"message":"denied"},"content":[{"type":"text","text":"Skill content"}]},"time":{"created":1,"completed":10}});
+            let start = frame.lines.len();
+            super::tool(&mut frame, &part, "");
+            super::tool_details(&mut frame, &part, start);
+            let text = frame.lines[start..]
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>();
+            assert!(text.contains("Skill \"rust-developer\""), "{text}");
+            assert!(text.contains(expected), "{text}");
+            assert!(frame.lines[start..].iter().any(|line| line.hit.is_some()));
+        }
+        let first = json!({"id":"read-1","name":"read","state":{"status":"completed","input":{"path":"one.rs"},"content":[{"type":"text","text":"First result"}]}});
+        let second = json!({"id":"grep-2","name":"grep","state":{"status":"completed","input":{"pattern":"needle"},"content":[{"type":"text","text":"Second result"}]}});
+        let mut expanded = std::collections::BTreeSet::new();
+        expanded.insert(super::Hit::Toggle {
+            message: "msg".into(),
+            part: "read-1".into(),
+            target: "explore".into(),
+        });
+        let mut group = super::Frame {
+            width: 80,
+            lines: vec![],
+            now: 10,
+            still: true,
+            badge: None,
+            message: "msg",
+            toggled: &expanded,
+            shells: &[],
+            fill: None,
+            clipped: false,
+            diff_preference: None,
+        };
+        super::explored(&mut group, &[&first, &second], true, None);
+        assert!(
+            group
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Explored") && line.hit.is_some())
+        );
+        assert!(group.lines.iter().any(|line| line.text.contains("one.rs")));
+        assert!(group.lines.iter().any(|line| line.text.contains("needle")));
+    }
+
     #[test]
     fn markdown_cache_reuses_unchanged_parts_and_invalidates_inputs() {
         let mut cache = super::MarkdownCache::default();

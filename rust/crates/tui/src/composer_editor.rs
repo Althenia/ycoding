@@ -331,11 +331,41 @@ impl Editor {
         (start < end).then_some(start..end)
     }
 
+    pub(crate) fn clipboard_columns(
+        &self,
+        row: usize,
+        width: usize,
+        height: usize,
+    ) -> Vec<Range<usize>> {
+        let text = self.buffer.visible();
+        let rows = visual_rows(&text, width.max(1));
+        let caret_row = visual_row_at(&rows, self.buffer.visible_cursor());
+        let Some(row) = rows.get(caret_row.saturating_sub(height.saturating_sub(1)) + row) else {
+            return Vec::new();
+        };
+        self.buffer
+            .tokens
+            .iter()
+            .filter(|token| {
+                token.file.is_some() || (token.reference.is_none() && token.completion.is_none())
+            })
+            .filter_map(|token| {
+                let start = row.column(&text, token.start);
+                let end = row.column(&text, token.end);
+                (start < end).then_some(start..end)
+            })
+            .collect()
+    }
+
     pub fn text(&self) -> String {
         self.buffer.text()
     }
     pub fn cursor(&self) -> usize {
         self.buffer.cursor()
+    }
+
+    pub(crate) fn visible_cursor(&self) -> (String, usize) {
+        (self.buffer.visible(), self.buffer.visible_cursor())
     }
 
     pub fn move_to_start(&mut self) {
@@ -509,8 +539,87 @@ impl Editor {
         self.buffer.tokens.iter().filter_map(|token| token.reference.as_ref().map(|(uri, name)| {
             let start = self.token_offset(token.start);
             let end = start + token.payload.len();
-            serde_json::json!({"uri":uri,"name":name,"mention":{"start":text[..start].encode_utf16().count(),"end":text[..end].encode_utf16().count(),"text":token.payload}})
+            let mut value = serde_json::json!({"uri":uri,"name":name,"mention":{"start":text[..start].encode_utf16().count(),"end":text[..end].encode_utf16().count(),"text":token.payload}});
+            if let Some(crate::completion::Kind::File { description: Some(description), .. }) = token.completion.as_ref() {
+                value["description"] = serde_json::json!(description);
+            }
+            value
         })).collect()
+    }
+
+    pub(crate) fn complete(&mut self, start: usize, kind: &crate::completion::Kind, drill: bool) {
+        use crate::completion::Kind;
+        let cursor = self.buffer.visible_cursor();
+        let visible = self.buffer.visible();
+        if start > cursor || !visible.is_char_boundary(start) {
+            return;
+        }
+        let label = match kind {
+            Kind::File {
+                name,
+                directory: true,
+                ..
+            } if drill => crate::completion::expand_directory(name),
+            Kind::File { name, .. } => format!("@{name}"),
+            Kind::Agent { id } => format!("@{id}"),
+            Kind::Skill { id, .. } => format!("${id}"),
+        };
+        let space = !drill && !visible[cursor..].starts_with(' ');
+        if self
+            .text()
+            .len()
+            .saturating_sub(cursor - start)
+            .saturating_add(label.len() + usize::from(space))
+            > 65_536
+        {
+            return;
+        }
+        self.clear_selection();
+        let before = self.before_edit();
+        self.buffer.replace(start, cursor, "");
+        if drill {
+            self.buffer.replace(start, start, &label);
+        } else {
+            self.buffer.insert_token(start, &label, &label);
+            if let Some(token) = self
+                .buffer
+                .tokens
+                .iter_mut()
+                .find(|token| token.start == start)
+            {
+                token.completion = Some(kind.clone());
+                if let Kind::File { uri, name, .. } = kind {
+                    token.reference = Some((uri.clone(), name.clone()));
+                }
+            }
+            if space {
+                self.insert_text(" ");
+            }
+        }
+        self.after_edit(before);
+    }
+
+    pub(crate) fn completed_agents(&self) -> Vec<serde_json::Value> {
+        let text = self.text();
+        self.buffer.tokens.iter().filter_map(|token| {
+            let crate::completion::Kind::Agent { id } = token.completion.as_ref()? else { return None };
+            let start = self.token_offset(token.start);
+            let end = start + token.payload.len();
+            Some(serde_json::json!({"name":id,"mention":{"start":text[..start].encode_utf16().count(),"end":text[..end].encode_utf16().count(),"text":token.payload}}))
+        }).collect()
+    }
+
+    pub(crate) fn completed_skills(&self) -> Vec<serde_json::Value> {
+        self.buffer
+            .tokens
+            .iter()
+            .filter_map(|token| {
+                let crate::completion::Kind::Skill { id, name } = token.completion.as_ref()? else {
+                    return None;
+                };
+                Some(serde_json::json!({"id":id,"name":name}))
+            })
+            .collect()
     }
 
     pub(crate) fn place_cursor(&mut self, row: usize, col: usize, width: usize, height: usize) {
@@ -563,6 +672,28 @@ impl Editor {
             .find(|token| token.start < target && target < token.end)
             .map_or(target, |token| if end { token.start } else { token.end });
         self.buffer.place(target);
+    }
+
+    pub(crate) fn move_history_vertical(&mut self, width: usize, down: bool) -> bool {
+        let text = self.buffer.visible();
+        let cursor = self.buffer.visible_cursor();
+        if (down && cursor == text.len()) || (!down && cursor == 0) {
+            return false;
+        }
+        let rows = visual_rows(&text, width.max(1));
+        let current = visual_row_at(&rows, cursor);
+        let target = if down {
+            rows.get(current + 1)
+        } else {
+            current.checked_sub(1).and_then(|at| rows.get(at))
+        };
+        let offset = target.map_or(if down { text.len() } else { 0 }, |row| {
+            row.offset(&text, rows[current].column(&text, cursor))
+        });
+        let offset = self.snap_visual_target(offset, down);
+        self.clear_selection();
+        self.buffer.place(offset);
+        true
     }
 
     pub fn edit_bound(&mut self, action: DraftEdit) {
@@ -1188,5 +1319,38 @@ mod tests {
         assert_eq!(editor.cursor(), text.len());
         let expected = "😀\nsecond\nthird".encode_utf16().count();
         assert_eq!(editor.references()[0]["mention"]["start"], expected);
+    }
+
+    #[test]
+    fn clipboard_columns_follow_wrapping_without_marking_reference_tokens() {
+        let mut editor = Editor::tracked();
+        editor.insert("ab ");
+        editor.attach(vec![clipboard::File {
+            name: "image.png".into(),
+            mime: "image/png",
+            bytes: vec![1],
+        }]);
+        editor.reference("/repo/a.rs", "/repo", 1, 1);
+        editor.move_to_start();
+        assert_eq!(editor.clipboard_columns(0, 5, 8), vec![3..4]);
+        assert_eq!(editor.clipboard_columns(1, 5, 8), vec![0..5]);
+        assert_eq!(editor.clipboard_columns(2, 5, 8), vec![0..2]);
+        assert!(editor.clipboard_columns(3, 5, 8).is_empty());
+    }
+
+    #[test]
+    fn history_keys_move_through_visual_rows_before_history_boundary() {
+        let mut editor = Editor::tracked();
+        editor.insert("abcdefghi");
+        assert!(editor.move_history_vertical(5, false));
+        assert_eq!(editor.cursor(), 4);
+        assert!(editor.move_history_vertical(5, false));
+        assert_eq!(editor.cursor(), 0);
+        assert!(!editor.move_history_vertical(5, false));
+        assert!(editor.move_history_vertical(5, true));
+        assert_eq!(editor.cursor(), 5);
+        assert!(editor.move_history_vertical(5, true));
+        assert_eq!(editor.cursor(), 9);
+        assert!(!editor.move_history_vertical(5, true));
     }
 }

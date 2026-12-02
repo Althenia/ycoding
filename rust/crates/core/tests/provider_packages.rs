@@ -152,6 +152,60 @@ fn every_native_family_identity_is_accepted_at_provider_and_model_level_with_bot
 }
 
 #[test]
+fn google_api_key_integration_routes_catalog_models_without_antigravity() {
+    use ycoding_core::ycoding_schema::{credential, integration, provider};
+
+    let source = parse_json(include_str!(
+        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+    ))
+    .unwrap();
+    let mut catalog = catalog::Catalog::new(catalog::models_dev::normalize(&source).unwrap());
+    let google = provider::Id("google".into());
+    assert!(catalog.integrations().iter().any(|mapping| {
+        mapping.provider_id == google && mapping.integration_id.as_lossless() == &google.0
+    }));
+    let mut draft = ycoding_core::resources::auth::integration::Draft::default();
+    draft.register_endpoints(&catalog);
+    assert!(matches!(
+        draft.methods(&google.0).first(),
+        Some(integration::Method::Key(_))
+    ));
+    assert!(draft.methods(&"antigravity".into()).is_empty());
+    let model = catalog
+        .get(&google, &"gemini-2.5-flash".into(), None, &[])
+        .unwrap();
+    assert!(catalog.provider_runnable(&google));
+    let key = credential::Value::Key(credential::Key {
+        key: "fixture-google-key".into(),
+        metadata: None,
+    });
+    let route = model::from_catalog_model(&model, Some(&key)).unwrap().route;
+    assert_eq!(route.id.as_str(), "gemini");
+    assert_eq!(
+        route.endpoint.base_url,
+        "https://generativelanguage.googleapis.com/v1beta"
+    );
+    let headers = route
+        .auth
+        .apply(ycoding_ai::auth::Input {
+            method: "POST",
+            url: &route.endpoint.base_url,
+            body: "{}",
+            headers: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(headers["x-goog-api-key"], "fixture-google-key");
+    catalog.set_denied(google.clone(), true);
+    assert!(!catalog.provider_runnable(&google));
+    assert!(
+        catalog
+            .integrations()
+            .iter()
+            .all(|mapping| mapping.provider_id != google)
+    );
+}
+
+#[test]
 fn explicit_packages_are_metadata_while_obsolete_executable_keys_remain_rejected() {
     for declaration in [
         r#"{"providers":{"fixture":{"package":"@example/unknown"}}}"#,

@@ -21,6 +21,7 @@ if (args[0] === "--version") {
   process.exitCode = loggedIn ? 0 : 1;
 } else {
   assert.ok(args.includes("--print"));
+  assert.ok(!args.includes("--bare"));
   assert.ok(args.includes("--no-session-persistence"));
   assert.ok(args.includes("--strict-mcp-config"));
   assert.ok(args.includes("--disable-slash-commands"));
@@ -90,7 +91,7 @@ if (args[0] === "--version") {
         subtype: "success", request_id: message.request_id, response: {
           commands: [], agents: [], output_style: "default", available_output_styles: [],
           claude_code_version: localValue("observed-version", version), hooks_applied: true, hook_on_failure_supported: true,
-          account: { tokenSource: "claude.ai" },
+          account: JSON.parse(localValue("account-receipt", '{"apiProvider":"firstParty","subscriptionType":"Claude Pro"}')),
           models: [
             { value: "default", displayName: "Default" },
             { value: "fixture", displayName: suffix, resolvedModel: resolved,

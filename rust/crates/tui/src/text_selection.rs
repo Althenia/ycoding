@@ -1,5 +1,6 @@
 use crate::terminal::{self, Frame};
 use crossterm::style::Color;
+use std::ops::Range;
 
 pub(crate) struct Selection {
     frame: Frame,
@@ -7,16 +8,29 @@ pub(crate) struct Selection {
     end: (usize, usize),
     pub(crate) dragging: bool,
     pub(crate) dialog: bool,
+    columns: Range<usize>,
 }
 
 impl Selection {
     pub(crate) fn new(frame: Frame, row: usize, col: usize, dialog: bool) -> Self {
+        let columns = 0..frame.width;
+        Self::within(frame, row, col, dialog, columns)
+    }
+
+    pub(crate) fn within(
+        frame: Frame,
+        row: usize,
+        col: usize,
+        dialog: bool,
+        columns: Range<usize>,
+    ) -> Self {
         Self {
             frame,
             start: (row, col),
             end: (row, col),
             dragging: false,
             dialog,
+            columns,
         }
     }
 
@@ -37,6 +51,49 @@ impl Selection {
         }
     }
 
+    fn row_bounds(
+        &self,
+        row: usize,
+        cells: &[(crossterm::style::ContentStyle, String)],
+    ) -> Range<usize> {
+        let (start, end) = self.bounds();
+        let mut first = if row == start.0 {
+            start.1
+        } else {
+            self.columns.start
+        }
+        .max(self.columns.start)
+        .min(cells.len());
+        let mut last = if row == end.0 {
+            end.1.saturating_add(1)
+        } else {
+            self.columns.end
+        }
+        .min(self.columns.end)
+        .min(cells.len());
+        if !self.dialog {
+            while first < last
+                && cells[first].1.chars().all(char::is_whitespace)
+                && !cells[first].1.is_empty()
+            {
+                first += 1;
+            }
+            while last > first
+                && cells[last - 1].1.chars().all(char::is_whitespace)
+                && !cells[last - 1].1.is_empty()
+            {
+                last -= 1;
+            }
+        }
+        while first > self.columns.start && first < cells.len() && cells[first].1.is_empty() {
+            first -= 1;
+        }
+        while last < self.columns.end.min(cells.len()) && cells[last].1.is_empty() {
+            last += 1;
+        }
+        first..last.max(first)
+    }
+
     pub(crate) fn text(&self) -> String {
         let (start, end) = self.bounds();
         self.frame
@@ -46,22 +103,8 @@ impl Selection {
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
             .map(|(row, line)| {
                 let cells = terminal::cells(line, self.frame.width);
-                let mut first = if row == start.0 {
-                    start.1.min(cells.len())
-                } else {
-                    0
-                };
-                let mut last = if row == end.0 {
-                    end.1.saturating_add(1).min(cells.len())
-                } else {
-                    cells.len()
-                };
-                while first > 0 && first < cells.len() && cells[first].1.is_empty() {
-                    first -= 1;
-                }
-                while last < cells.len() && cells[last].1.is_empty() {
-                    last += 1;
-                }
+                let range = self.row_bounds(row, &cells);
+                let (first, last) = (range.start, range.end);
                 let text = if first < last {
                     cells[first..last]
                         .iter()
@@ -88,27 +131,47 @@ impl Selection {
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
         {
             let mut cells = terminal::cells(line, frame.width);
-            let mut first = if row == start.0 {
-                start.1.min(cells.len())
-            } else {
-                0
-            };
-            let mut last = if row == end.0 {
-                end.1.saturating_add(1).min(cells.len())
-            } else {
-                cells.len()
-            };
-            while first > 0 && first < cells.len() && cells[first].1.is_empty() {
-                first -= 1;
-            }
-            while last < cells.len() && cells[last].1.is_empty() {
-                last += 1;
-            }
-            for (style, _) in cells.iter_mut().take(last).skip(first) {
+            let range = self.row_bounds(row, &cells);
+            for (style, _) in cells.iter_mut().take(range.end).skip(range.start) {
                 style.background_color = Some(Color::DarkGrey);
                 style.foreground_color = Some(Color::White);
             }
             line.spans = cells;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::{Ink, Line};
+
+    #[test]
+    fn selection_stays_in_content_and_copies_visible_glyphs() {
+        let frame = Frame {
+            width: 22,
+            lines: vec![
+                Line::new("   first line  RAIL", Ink::Normal),
+                Line::new("   wide 界 e\u{301}   RAIL", Ink::Normal),
+                Line::new("   last row    RAIL", Ink::Normal),
+            ],
+            cursor: None,
+        };
+        let mut selection = Selection::within(frame.clone(), 0, 3, false, 3..15);
+        selection.update(2, 30);
+        assert_eq!(selection.text(), "first line\nwide 界 e\u{301}\nlast row");
+        let mut painted = frame.clone();
+        selection.highlight(&mut painted);
+        for line in &painted.lines {
+            let cells = terminal::cells(line, painted.width);
+            assert_ne!(cells[0].0.background_color, Some(Color::DarkGrey));
+            assert_ne!(cells[15].0.background_color, Some(Color::DarkGrey));
+        }
+        assert_eq!(
+            terminal::cells(&painted.lines[1], painted.width)[8]
+                .0
+                .background_color,
+            Some(Color::DarkGrey)
+        );
     }
 }

@@ -1209,8 +1209,7 @@ YCoding reads the `ycoding` configuration namespace only. Copy required MCP defi
 
 ## Providers and models
 
-Connect menus list **OpenAI** (`openai`), **Claude** (`anthropic`), **OpenRouter** (`openrouter`), and **Custom OpenAI-compatible Endpoint**, in
-that order. Configure a custom endpoint with its own provider ID, an OpenAI-compatible package,
+The Rust TUI's **Connect a service** menu lists **OpenAI** (`openai`), **Anthropic** (`anthropic`), **OpenRouter** (`openrouter`), **Antigravity**, and **Custom OpenAI-compatible Endpoint**. Configure a custom endpoint with its own provider ID, an OpenAI-compatible package,
 and an explicit `settings.baseURL`. Desktop and Web can connect profiles for endpoints already
 configured on the machine; add a new endpoint in the machine’s configuration or terminal `/connect`.
 A compatible endpoint can use an API key, or no credential if the endpoint allows it. An explicit
@@ -1239,7 +1238,10 @@ behavior. The dialog highlights the selected catalog source and API type with a 
 
 ### Provider profiles
 
-In the Rust TUI, open **Connect a service** and select **Antigravity** to browse models reported by the official CLI on the terminal host. The bundled runtime runs only `agy models` from the local home directory using absolute entries on the terminal PATH. The catalog shows local CLI configuration, with no verified saved profile association. Reopen the dialog to refresh the listing. The dialog distinguishes lookup timeouts, unrecognized listings, excessive output, and local process failures using fixed messages. YCoding cannot link an Antigravity profile or run the CLI as a subagent because the headless CLI uses cached credentials and provides no documented way to verify the exact selected account and effective isolation. The official CLI supports standalone headless use. See [Subagents](./runtime.md#subagents) for preflight behavior.
+In the Rust TUI, choose **Antigravity** in **Connect a service**:
+
+- **Subscription (Headless CLI)** lists each model's exact CLI slug. The bundled runtime finds `agy` on an absolute PATH entry and runs only `agy models` from the terminal host's home directory without a Gemini API key. This uses the CLI's existing login and creates no YCoding profile. The dialog distinguishes an empty list, a missing CLI or home directory, a timeout, oversized output, an unrecognized listing, a process error, and a CLI exit failure or diagnostics. It shows fixed messages without copying CLI diagnostics. Return to the method and select it again to refresh. YCoding does not send prompts through `agy`: the CLI does not attest which account it uses, and its terminal sandbox does not cover startup hooks or every tool. Transient settings do not suppress the separate global hook and plugin configuration. See Google's [CLI installation](https://antigravity.google/docs/cli/install) and [headless CLI reference](https://antigravity.google/docs/cli/headless) for standalone use.
+- **API key (Google AI API key)** opens the backend's Google Gemini integration when it is available in the provider catalog. Name and manage API-key profiles as you would for other providers. Select a model from the `google` provider to use the key through YCoding's Gemini adapter, with YCoding's normal permissions and guardrails. This route does not run `agy`, change its settings, or use its cached login or model slugs.
 
 A provider may hold several named profiles: multiple accounts or multiple API keys for the same
 provider. A profile is the stored credential's user-facing name. Connecting asks for that name
@@ -1533,9 +1535,9 @@ On macOS and Linux, enable CLI execution by setting the SDK package directory in
 | `YCODING_CLAUDE_EXECUTABLE` | Optional absolute path to the installed Claude Code executable |
 | `YCODING_CLAUDE_AGENT_SDK` | Installed `@anthropic-ai/claude-agent-sdk` package directory |
 
-YCoding runs the CLI in the saved profile directory. It verifies that directory with `claude auth status`, then initializes the SDK without a prompt to discover models and any per-model effort levels the CLI reports. A request rechecks the saved account generation, CLI version, model, and requested effort before submission. Missing or changed capabilities fail the request. The CLI route uses neither API-key credentials nor API catalog entries.
+YCoding verifies `claude auth status` reports a signed-in Claude subscription in the exact saved profile directory. It then starts the SDK without a prompt and reads the reported model IDs and effort levels. It uses Claude Code's [subscription-capable headless mode](https://code.claude.com/docs/en/headless), which does not pass `--bare`. A request rechecks the saved account generation, CLI version, model, and requested effort before submission. A failed account or capability check stops the request without using the default CLI account, an API key, or API catalog entries.
 
-For a session, select the named Claude Code profile in the model picker. The runtime verifies the target before recording the switch. It streams replies from the headless CLI and exposes the tools YCoding provides for the request through the Agent SDK's in-process MCP server. YCoding executes those tools and applies its normal permissions and guardrails. Only the selected profile and model can complete the request.
+For a session, select the named Claude Code profile in the model picker. The runtime verifies the target before recording the switch. It streams replies from the headless CLI with Claude Code auto memory disabled. The Agent SDK's in-process MCP server exposes the tools YCoding provides for the request. YCoding executes those tools and applies its normal permissions and guardrails. Only the selected profile and model can complete the request.
 
 The live CLI process carries follow-up turns and pending tool results. YCoding checks the history prefix and the tool-call IDs before reusing that process. Restarting the runtime or switching from another provider starts a new CLI process with the previous committed conversation labeled as history. A fresh user turn also starts a new process on the same bound route when its system prompt, tool declarations, or output budget changes. A pending tool step cannot resume into a different process. Cancelling a running turn closes the local process. The CLI route accepts text and the supported token limit. Direct attachment content, API HTTP overrides, custom sampling parameters, and enforced tool-choice modes are unavailable on this route.
 
