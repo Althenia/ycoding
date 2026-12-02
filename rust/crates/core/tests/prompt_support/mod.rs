@@ -170,6 +170,10 @@ pub async fn world() -> PromptWorld {
         .unwrap(),
     );
     let context = Context {
+        system_prompt_paths: Some(generate::SystemPromptPaths {
+            configuration: roots.config.clone(),
+            repository: None,
+        }),
         configuration,
         registry: registry.clone(),
         skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(

@@ -228,14 +228,14 @@ impl Service {
     }
 }
 pub(crate) const SYSTEM_PROMPT_SEEDS: &[(&str, &str)] = &[
-    ("base.txt", include_str!("system_prompt/base.txt")),
-    ("codex.txt", include_str!("system_prompt/codex.txt")),
-    ("gpt.txt", include_str!("system_prompt/gpt.txt")),
-    ("gemini.txt", include_str!("system_prompt/gemini.txt")),
-    ("anthropic.txt", include_str!("system_prompt/anthropic.txt")),
-    ("kimi.txt", include_str!("system_prompt/kimi.txt")),
-    ("trinity.txt", include_str!("system_prompt/trinity.txt")),
-    ("meta.txt", include_str!("system_prompt/meta.txt")),
+    ("base.md", include_str!("system_prompt/base.md")),
+    ("codex.md", include_str!("system_prompt/codex.md")),
+    ("gpt.md", include_str!("system_prompt/gpt.md")),
+    ("gemini.md", include_str!("system_prompt/gemini.md")),
+    ("anthropic.md", include_str!("system_prompt/anthropic.md")),
+    ("kimi.md", include_str!("system_prompt/kimi.md")),
+    ("trinity.md", include_str!("system_prompt/trinity.md")),
+    ("meta.md", include_str!("system_prompt/meta.md")),
 ];
 
 #[derive(Clone)]
@@ -266,7 +266,7 @@ pub fn system_with_paths(
     let base = match agent.system.as_ref().filter(|system| !system.is_empty()) {
         Some(system) => system.clone(),
         None => {
-            let name = family_prompt(catalog, selection, saved).unwrap_or("base.txt");
+            let name = family_prompt(catalog, selection, saved).unwrap_or("base.md");
             if let Some(paths) = paths {
                 crate::resources::agent::prompts::load(
                     &paths.configuration,
@@ -316,31 +316,31 @@ fn family_prompt(
             "ycoding.system-prompt.openai",
             (key.contains("gpt") || key.contains("o1") || key.contains("o3")).then_some(
                 if key.contains("gpt") && key.contains("codex") {
-                    "codex.txt"
+                    "codex.md"
                 } else {
-                    "gpt.txt"
+                    "gpt.md"
                 },
             ),
         ),
         (
             "ycoding.system-prompt.google",
-            key.contains("gemini-").then_some("gemini.txt"),
+            key.contains("gemini-").then_some("gemini.md"),
         ),
         (
             "ycoding.system-prompt.anthropic",
-            key.contains("claude").then_some("anthropic.txt"),
+            key.contains("claude").then_some("anthropic.md"),
         ),
         (
             "ycoding.system-prompt.kimi",
-            key.contains("kimi").then_some("kimi.txt"),
+            key.contains("kimi").then_some("kimi.md"),
         ),
         (
             "ycoding.system-prompt.arcee",
-            key.contains("trinity").then_some("trinity.txt"),
+            key.contains("trinity").then_some("trinity.md"),
         ),
         (
             "ycoding.system-prompt.meta",
-            key.contains("muse-spark").then_some("meta.txt"),
+            key.contains("muse-spark").then_some("meta.md"),
         ),
     ]
     .into_iter()

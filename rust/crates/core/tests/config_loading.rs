@@ -105,20 +105,25 @@ fn first_boot_creates_only_the_canonical_config_resources() {
     assert_eq!(roots.state, fixture.0.join("state/ycoding"));
     let configuration = roots.config.join("ycoding.jsonc");
     assert_eq!(fs::read_to_string(&configuration).unwrap(), "{}\n");
-    for name in ["agents", "commands", "guardrails", "plugins", "skills"] {
+    for name in ["commands", "guardrails", "plugins", "skills"] {
         assert_eq!(fs::read_dir(roots.config.join(name)).unwrap().count(), 0);
     }
     let prompts = roots.config.join("prompts");
-    for name in [
-        "project.md",
-        "main.md",
-        "notice.md",
-        "child.md",
-        "god.md",
-        "occam.md",
-    ] {
+    for name in ["project.md", "main.md", "notice.md", "child.md", "base.md"] {
         assert!(fs::metadata(prompts.join(name)).unwrap().len() > 0);
     }
+    for name in ["god.md", "occam.md", "decision.md"] {
+        assert!(roots.config.join("agents/builtin").join(name).is_file());
+        assert!(!prompts.join(name).exists());
+    }
+    assert!(
+        ycoding_core::resources::discovery::scan(
+            &roots.config,
+            ycoding_core::resources::discovery::Kind::Agent
+        )
+        .unwrap()
+        .is_empty()
+    );
     let default = Configuration::load(options.clone()).unwrap();
     assert!(default.latest("harness").is_none());
     assert!(!roots.data.join("repositories").exists());
@@ -154,6 +159,126 @@ fn first_boot_creates_only_the_canonical_config_resources() {
         .unwrap()
         .unwrap();
     assert!(!settings.active());
+}
+
+#[test]
+fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
+    use ycoding_core::resources::discovery::markdown;
+
+    let fixture = Fixture::new();
+    let roots = Roots::development(&fixture.0.join("development")).unwrap();
+    let prompts = roots.config.join("prompts");
+    fs::create_dir_all(&prompts).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&prompts, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let old_provider = "---\nThis delimiter belongs to the provider prompt.\r\n\r\n";
+    let old_role = "---\ndescription: Legacy agent metadata\n---\nCustom role body.\n";
+    let canonical_codex =
+        "---\nid: codex\ndescription: Custom Codex prompt\n---\n  Existing canonical body.\n";
+    fs::write(prompts.join("base.txt"), old_provider).unwrap();
+    fs::write(prompts.join("god.md"), old_role).unwrap();
+    fs::write(prompts.join("codex.txt"), "Legacy Codex body").unwrap();
+    fs::write(prompts.join("codex.md"), canonical_codex).unwrap();
+
+    for _ in 0..2 {
+        roots.initialize().unwrap();
+        let body = |path| {
+            markdown::parse(&fs::read_to_string(path).unwrap())
+                .unwrap()
+                .content
+        };
+        assert_eq!(body(prompts.join("base.md")), old_provider);
+        assert_eq!(
+            body(roots.config.join("agents/builtin/god.md")),
+            "Custom role body.\n"
+        );
+        assert_eq!(
+            fs::read_to_string(prompts.join("codex.md")).unwrap(),
+            canonical_codex
+        );
+        assert_eq!(
+            fs::read_to_string(prompts.join("base.txt")).unwrap(),
+            old_provider
+        );
+        assert_eq!(
+            fs::read_to_string(prompts.join("god.md")).unwrap(),
+            old_role
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&prompts).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+    }
+    let repository = roots.config.join("repos/repo_fixture");
+    fs::create_dir_all(repository.join("prompts")).unwrap();
+    fs::write(repository.join("prompts/gpt.txt"), "Repository provider.\n").unwrap();
+    let repository_body = "  Repository decision role.\r\n\n";
+    fs::write(repository.join("prompts/decision.md"), repository_body).unwrap();
+    roots.migrate_repository_prompts(&repository).unwrap();
+    let migrated = repository.join("prompts/gpt.md");
+    assert_eq!(
+        markdown::parse(&fs::read_to_string(&migrated).unwrap())
+            .unwrap()
+            .content,
+        "Repository provider.\n"
+    );
+    fs::remove_file(&migrated).unwrap();
+    roots.migrate_repository_prompts(&repository).unwrap();
+    assert!(!migrated.exists());
+
+    let global_role = roots.config.join("agents/builtin/decision.md");
+    fs::write(
+        &global_role,
+        "---\nid: decision\n---\nGlobal decision role.\n",
+    )
+    .unwrap();
+    let resolve = || {
+        ycoding_core::resources::agent::builtin::catalog_with_repository(
+            &roots,
+            ycoding_schema::session_scope::Scope::Bound,
+            Some(&repository),
+        )
+    };
+    let decision = |agents: Vec<ycoding_schema::agent::Info>| {
+        agents
+            .into_iter()
+            .find(|agent| agent.id == "decision".into())
+            .unwrap()
+            .system
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    };
+    assert_eq!(decision(resolve().unwrap()), "Global decision role.\n");
+    fs::remove_file(global_role).unwrap();
+    assert_eq!(decision(resolve().unwrap()), repository_body);
+    let repository_role = repository.join("agents/builtin/decision.md");
+    fs::write(
+        &repository_role,
+        "---\nid: unrelated\n---\nInvalid identity.\n",
+    )
+    .unwrap();
+    let error = resolve().unwrap_err().to_string();
+    assert!(error.contains("resource id must match") && error.contains("decision.md"));
+    assert_eq!(
+        fs::read_to_string(repository.join("prompts/decision.md")).unwrap(),
+        repository_body
+    );
+
+    fs::remove_file(prompts.join("base.md")).unwrap();
+    roots.initialize().unwrap();
+    assert!(
+        !fs::read_to_string(prompts.join("base.md"))
+            .unwrap()
+            .contains(old_provider)
+    );
 }
 
 #[test]

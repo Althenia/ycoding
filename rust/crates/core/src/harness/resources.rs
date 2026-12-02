@@ -415,7 +415,7 @@ mod tests {
                     "repositoryId": repo, "scope": "user", "path": "AGENTS.md",
                     "beforeSha256": sha256(b"original"), "afterSha256": sha256(b"adopted")
                 }, {
-                    "repositoryId": repo, "scope": "repository", "path": "prompts/gpt.txt",
+                    "repositoryId": repo, "scope": "repository", "path": "prompts/gpt.md",
                     "beforeSha256": sha256(b"repository prompt"),
                     "afterSha256": sha256(b"revised repository prompt")
                 }]
@@ -425,15 +425,15 @@ mod tests {
         .unwrap();
         let repository = roots.config.join("repos").join(&repo).join("prompts");
         fs::create_dir_all(&repository).unwrap();
-        let repository_prompt = repository.join("gpt.txt");
+        let repository_prompt = repository.join("gpt.md");
         fs::write(&repository_prompt, "repository prompt").unwrap();
-        let configured_prompt = fs::read(roots.config.join("prompts/gpt.txt")).unwrap();
+        let configured_prompt = fs::read(roots.config.join("prompts/gpt.md")).unwrap();
         apply(
             &roots,
             Proposal {
                 repository: &repo,
                 scope: Scope::Repository,
-                path: "prompts/gpt.txt",
+                path: "prompts/gpt.md",
                 before: b"repository prompt",
                 after: b"revised repository prompt",
             },
@@ -446,7 +446,7 @@ mod tests {
             b"revised repository prompt"
         );
         assert_eq!(
-            fs::read(roots.config.join("prompts/gpt.txt")).unwrap(),
+            fs::read(roots.config.join("prompts/gpt.md")).unwrap(),
             configured_prompt
         );
 

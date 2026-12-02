@@ -1402,6 +1402,11 @@ impl Factory {
             .discover(&location_directory)
             .map_err(|_| unavailable("Location repository"))?;
         let repository_resources = repository_resource_path(roots, repository.as_ref())?;
+        if let Some(resources) = &repository_resources {
+            roots
+                .migrate_repository_prompts(resources)
+                .map_err(global_configuration_error)?;
+        }
         let builtin_agents = self.builtin_agents_at(repository_resources.as_deref())?;
         let configuration = self.configuration_with_agents(&disk, builtin_agents.clone())?;
         let skills = skill::Service::from_entries(

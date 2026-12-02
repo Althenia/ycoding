@@ -78,6 +78,15 @@ fn walk(
         }
         if metadata.is_file() && kind != Kind::Skill && path.extension().is_some_and(|e| e == "md")
         {
+            if kind == Kind::Agent
+                && ancestors.len() == 2
+                && directory.ends_with("agents/builtin")
+                && super::super::agent::prompts::ROLE_SEEDS
+                    .iter()
+                    .any(|(name, _)| path.file_name().is_some_and(|file| file == *name))
+            {
+                continue;
+            }
             files.push(path);
         }
     }
