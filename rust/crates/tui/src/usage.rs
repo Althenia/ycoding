@@ -509,7 +509,7 @@ pub(crate) struct Usage {
     range: Range,
     range_error: Option<String>,
     dialog: Option<Dialog>,
-    prompt_leader: Option<Instant>,
+    dialog_leader: Option<Instant>,
     selected: Option<String>,
     report: Report,
     report_token: u64,
@@ -578,7 +578,7 @@ impl Usage {
             range: Range::All,
             range_error: None,
             dialog: None,
-            prompt_leader: None,
+            dialog_leader: None,
             selected: None,
             report: Report::default(),
             report_token: 0,
@@ -973,29 +973,46 @@ impl Usage {
         self.report.preparing = false;
     }
 
-    pub(crate) fn prompt_open(&self) -> bool {
-        matches!(self.dialog, Some(Dialog::Filter(..) | Dialog::Custom(_)))
+    pub(crate) fn configurable_dialog_open(&self) -> bool {
+        matches!(
+            self.dialog,
+            Some(Dialog::Filter(..) | Dialog::Custom(_) | Dialog::Group(_) | Dialog::Range(_))
+        )
     }
 
-    pub(crate) fn prompt_key(
+    pub(crate) fn configurable_dialog_key(
         &mut self,
         key: Key,
         keymap: &Keymap,
         timeout: Duration,
     ) -> Vec<Request> {
-        if key != Key::Escape && keymap.uses_leader(DIALOG_PROMPT_SUBMIT) && keymap.leader(&key) {
-            self.prompt_leader = Some(Instant::now());
+        if matches!(key, Key::Click { .. }) {
+            self.dialog_leader = None;
+            return self.key(key, keymap).unwrap_or_default();
+        }
+        let select = matches!(self.dialog, Some(Dialog::Group(_) | Dialog::Range(_)));
+        let uses_leader = if select {
+            keymap.select_uses_leader()
+        } else {
+            keymap.uses_leader(DIALOG_PROMPT_SUBMIT)
+        };
+        if key != Key::Escape && uses_leader && keymap.leader(&key) {
+            self.dialog_leader = Some(Instant::now());
             return Vec::new();
         }
         let prefixed = self
-            .prompt_leader
+            .dialog_leader
             .take()
             .is_some_and(|started| started.elapsed() <= timeout);
-        if prefixed && key != Key::Escape && !keymap.dialog_prompt_submit(&key, true) {
-            return Vec::new();
-        }
-        if matches!(key, Key::Click { .. }) {
-            return self.key(key, keymap).unwrap_or_default();
+        if prefixed && key != Key::Escape {
+            let matches = if select {
+                keymap.select_in_scope(true, &key).is_some()
+            } else {
+                keymap.dialog_prompt_submit(&key, true)
+            };
+            if !matches {
+                return Vec::new();
+            }
         }
         self.dialog_key(key, keymap, prefixed)
     }
@@ -1233,7 +1250,7 @@ impl Usage {
                 let options = self.group_options();
                 let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
                 let viewport = crate::dialog::dialog_viewport(self.size.get(), &list);
-                match select.bound_key(key, keymap, &list, viewport) {
+                match select.bound_key_in_scope(key, keymap, &list, viewport, prefixed) {
                     crate::dialog::Outcome::Close => Vec::new(),
                     crate::dialog::Outcome::Submit(index) => self.select_group(index),
                     crate::dialog::Outcome::None => {
@@ -1247,7 +1264,7 @@ impl Usage {
                     return Vec::new();
                 }
                 let last = RANGES.len() - 1;
-                let selected = match keymap.select(&key) {
+                let selected = match keymap.select_in_scope(prefixed, &key) {
                     Some(SelectAction::Submit) => return self.select_range(selected),
                     Some(SelectAction::Previous) => selected.checked_sub(1).unwrap_or(last),
                     Some(SelectAction::Next) => (selected + 1) % RANGES.len(),
@@ -5509,6 +5526,59 @@ mod tests {
             panic!("expected Usage")
         };
         let click = dialog_option(usage, "All retained history", &app.keymap);
+        assert!(matches!(app.usage(click, size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["from"].is_null()));
+    }
+
+    #[test]
+    fn usage_group_and_range_consume_only_their_mapped_leader_actions() {
+        use crate::{
+            launch::Selection,
+            session::{App, Modal},
+            settings::Settings,
+        };
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(json!({"keybinds":{
+            "dialog.select.next":"<leader>j",
+            "dialog.select.submit":"<leader>g"
+        }})));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+
+        let chord = |app: &mut App, key| {
+            assert!(app.usage(Key::Ctrl('x'), size).unwrap().is_empty());
+            app.usage(Key::Char(key), size).unwrap()
+        };
+        assert!(app.usage(Key::Char('b'), size).unwrap().is_empty());
+        assert!(app.usage(Key::Down, size).unwrap().is_empty());
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(chord(&mut app, 'q').is_empty());
+        assert!(chord(&mut app, 'j').is_empty());
+        assert!(matches!(chord(&mut app, 'g').as_slice(),
+            [Request::Report { query, .. }] if query["group"] == "provider"));
+
+        assert!(app.usage(Key::Char('f'), size).unwrap().is_empty());
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(chord(&mut app, 'j').is_empty());
+        assert!(matches!(chord(&mut app, 'g').as_slice(),
+            [Request::Report { query, .. }] if query["from"].is_number()));
+
+        app.usage(Key::Char('f'), size);
+        crate::view::frame(&app, size);
+        let Modal::Usage(usage) = &app.modal else {
+            panic!("expected Usage")
+        };
+        let click = dialog_option(usage, "All retained history", &app.keymap);
+        app.usage(Key::Ctrl('x'), size);
         assert!(matches!(app.usage(click, size).unwrap().as_slice(),
             [Request::Report { query, .. }] if query["from"].is_null()));
     }

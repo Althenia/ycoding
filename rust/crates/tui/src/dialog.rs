@@ -181,8 +181,19 @@ impl Select {
         view: &View,
         viewport: usize,
     ) -> Outcome {
+        self.bound_key_in_scope(key, keymap, view, viewport, false)
+    }
+
+    pub fn bound_key_in_scope(
+        &mut self,
+        key: Key,
+        keymap: &Keymap,
+        view: &View,
+        viewport: usize,
+        prefixed: bool,
+    ) -> Outcome {
         let count = view.order.len();
-        let delta = match keymap.select(&key) {
+        let delta = match keymap.select_in_scope(prefixed, &key) {
             None if matches!(key, Key::Escape) => return Outcome::Close,
             Some(SelectAction::Submit) => {
                 return view

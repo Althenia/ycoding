@@ -431,18 +431,28 @@ impl Keymap {
         self.display(DIALOG_PROMPT_SUBMIT).replace("enter", "Enter")
     }
 
-    pub(crate) fn select(&self, key: &Key) -> Option<SelectAction> {
-        self.commands(false, key).into_iter().find_map(|name| {
-            Some(match name {
-                "dialog.select.prev" => SelectAction::Previous,
-                "dialog.select.next" => SelectAction::Next,
-                "dialog.select.page_up" => SelectAction::PageUp,
-                "dialog.select.page_down" => SelectAction::PageDown,
-                "dialog.select.home" => SelectAction::Home,
-                "dialog.select.end" => SelectAction::End,
-                "dialog.select.submit" => SelectAction::Submit,
-                _ => return None,
-            })
+    const SELECT_ACTIONS: [(&'static str, SelectAction); 7] = [
+        ("dialog.select.prev", SelectAction::Previous),
+        ("dialog.select.next", SelectAction::Next),
+        ("dialog.select.page_up", SelectAction::PageUp),
+        ("dialog.select.page_down", SelectAction::PageDown),
+        ("dialog.select.home", SelectAction::Home),
+        ("dialog.select.end", SelectAction::End),
+        ("dialog.select.submit", SelectAction::Submit),
+    ];
+
+    pub(crate) fn select_uses_leader(&self) -> bool {
+        Self::SELECT_ACTIONS
+            .iter()
+            .any(|(name, _)| self.uses_leader(name))
+    }
+
+    pub(crate) fn select_in_scope(&self, prefixed: bool, key: &Key) -> Option<SelectAction> {
+        self.commands(prefixed, key).into_iter().find_map(|name| {
+            Self::SELECT_ACTIONS
+                .iter()
+                .find(|(control, _)| *control == name)
+                .map(|(_, action)| *action)
         })
     }
 

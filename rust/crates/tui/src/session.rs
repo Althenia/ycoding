@@ -2683,9 +2683,9 @@ impl App {
             return Action::None;
         }
         if let Modal::Usage(usage) = &mut self.modal
-            && usage.prompt_open()
+            && usage.configurable_dialog_open()
         {
-            return Action::Usage(usage.prompt_key(
+            return Action::Usage(usage.configurable_dialog_key(
                 key,
                 &self.keymap,
                 self.settings.leader_timeout(),
