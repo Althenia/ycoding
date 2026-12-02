@@ -588,7 +588,7 @@ pub(crate) fn provider_registry(
 ) -> (Vec<ProviderEntry<'_>>, Vec<ProviderEntry<'_>>) {
     let built_ins = [
         ("openai", "OpenAI"),
-        ("anthropic", "Claude"),
+        ("anthropic", "Anthropic"),
         ("openrouter", "OpenRouter"),
     ];
     let offered = rows(view.sections.get("Providers"));
@@ -620,7 +620,8 @@ pub(crate) fn provider_registry(
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn provider_matches(name: &str, id: &str, lowercase_query: &str) -> bool {
-    format!("{name} {id}")
+    let alias = if id == "anthropic" { "Claude " } else { "" };
+    format!("{alias}{name} {id}")
         .to_lowercase()
         .contains(lowercase_query)
 }
@@ -820,7 +821,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("openai", "OpenAI"),
-                ("anthropic", "Claude"),
+                ("anthropic", "Anthropic"),
                 ("openrouter", "OpenRouter")
             ],
         );
