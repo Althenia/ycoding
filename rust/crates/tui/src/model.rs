@@ -55,7 +55,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
         .into_iter()
         .map(|choice| {
             let (title, description) = match choice.category.as_str() {
-                "Recent" if !choice.catalog => (choice.title, choice.description),
+                "Recent" | "Favorites" if !choice.catalog => (choice.title, choice.description),
                 _ if choice.catalog && (grouped || compact) => (
                     choice.heading_title.unwrap_or(choice.title),
                     compact.then(|| choice.category.clone()),
@@ -214,6 +214,33 @@ pub(crate) fn hit(
     picker.select.hit(&picker.view, row, picker.viewport)
 }
 
+pub(crate) fn choose_catalog_model(
+    model: Value,
+    current: &Value,
+    preference: Option<&crate::cycle::Preference>,
+) -> Result<Value, Stage> {
+    let sole_route = {
+        let mut named = profiles(&model)
+            .filter_map(|profile| Some((field(profile, "name")?, profile["active"] == true)));
+        let first = named.next();
+        match (model["enabled"] == true, first, named.next()) {
+            (true, None, _) => Some(None),
+            (false, Some((name, true)), None) => Some(Some(name.to_owned())),
+            _ => None,
+        }
+    };
+    let Some(profile) = sole_route else {
+        return Err(Stage::Profile(model));
+    };
+    if current["providerID"] == model["providerID"]
+        && current["id"] == model["id"]
+        && current["profile"].as_str() != profile.as_deref()
+    {
+        return Err(Stage::Profile(model));
+    }
+    advance(model, profile, current, preference)
+}
+
 pub(crate) fn advance(
     model: Value,
     profile: Option<String>,
@@ -333,16 +360,14 @@ fn row_metadata(pick: &Pick, stage: &Stage, width: usize, title: &str) -> String
     } else {
         &context
     };
-    let account = safe(profile.unwrap_or_else(|| {
-        if matches!(pick, Pick::Model(_))
-            && model["enabled"] != true
-            && profiles(model).next().is_some()
-        {
-            "choose profile"
+    if matches!(pick, Pick::Model(_)) {
+        return if context == "Unavailable" || context == "—" {
+            String::new()
         } else {
-            "provider default"
-        }
-    }));
+            trim_cells(context, budget)
+        };
+    }
+    let account = safe(profile.unwrap_or("provider default"));
     let account_budget = budget.saturating_sub(cell_width(context) + 3);
     if account_budget < 4 {
         trim_cells(context, budget)
@@ -415,12 +440,19 @@ pub(crate) async fn refresh_provider_catalog(
     Ok(ProviderCatalog { models, providers })
 }
 
-fn provider_name<'a>(providers: &'a [Value], provider: &'a str) -> &'a str {
-    providers
+fn provider_name(providers: &[Value], provider: &str) -> String {
+    let label = providers
         .iter()
         .find(|entry| field(entry, "id") == Some(provider))
-        .and_then(|entry| field(entry, "name"))
-        .unwrap_or(provider)
+        .map_or_else(
+            || crate::connect::name(&json!({"id": provider})),
+            crate::connect::name,
+        );
+    if label.is_empty() {
+        provider.to_owned()
+    } else {
+        label
+    }
 }
 
 fn catalog_rows(
@@ -429,11 +461,13 @@ fn catalog_rows(
     providers: &[Value],
     searching: bool,
 ) -> Vec<OptionRow> {
+    let mut identities = std::collections::HashSet::new();
     let mut catalog = models
         .iter()
         .filter(|model| model["status"] != "deprecated")
         .filter(|model| model["enabled"] == true || profiles(model).next().is_some())
         .filter_map(|model| Some((field(model, "providerID")?, field(model, "id")?, model)))
+        .filter(|(provider, id, _)| identities.insert((*provider, *id)))
         .collect::<Vec<_>>();
     let mut names = std::collections::HashMap::new();
     for (provider, id, model) in &catalog {
@@ -458,54 +492,46 @@ fn catalog_rows(
         )
     });
     let mut rows = Vec::new();
+    let mut shown = std::collections::HashSet::new();
     if !searching && let Some(preference) = preference {
         for (category, entries) in [
-            ("Favorites", &preference.favorite),
             ("Recent", &preference.recent),
+            ("Favorites", &preference.favorite),
         ] {
-            let mut seen = std::collections::HashSet::new();
             for entry in entries {
                 let Some(&(provider, id, model)) = catalog.iter().find(|&&(provider, id, _)| {
                     entry["providerID"] == provider && entry["modelID"] == id
                 }) else {
                     continue;
                 };
-                let profile = field(entry, "profile");
-                if !seen.insert((provider, id, profile))
-                    || profile.is_some_and(|name| {
-                        !profiles(model).any(|item| field(item, "name") == Some(name))
-                    })
-                    || (category == "Recent" && profile.is_none() && model["enabled"] != true)
-                {
+                if !shown.insert((provider, id)) {
                     continue;
                 }
-                let pick = if category == "Favorites" && profile.is_none() {
-                    Pick::Model(model.clone())
-                } else {
-                    Pick::Profile(model.clone(), profile.map(str::to_owned))
-                };
                 let title = model_title(provider, id, model);
-                let provider_name = provider_name(providers, provider);
-                let profile_label = profile.unwrap_or("provider default");
-                let (title, description) = if category == "Favorites" {
-                    (format!("{provider_name}/{title}"), profile_label.to_owned())
+                let display = provider_name(providers, provider);
+                let mut row = if category == "Favorites" {
+                    OptionRow::new(format!("{display}/{title}"), Pick::Model(model.clone()))
                 } else {
-                    (title, provider_name.to_owned())
+                    let mut row = OptionRow::new(title, Pick::Model(model.clone()));
+                    row.description = Some(display);
+                    row
                 };
-                let mut row = OptionRow::new(title, pick);
                 row.category = category.into();
-                row.description = Some(description);
+                row.keywords = format!("{provider} {id}");
                 rows.push(row);
             }
         }
     }
     for (provider, id, model) in catalog {
+        if !shown.insert((provider, id)) {
+            continue;
+        }
         let name = provider_name(providers, provider);
         let title = model_title(provider, id, model);
         let mut row = OptionRow::new(format!("{name}/{title}"), Pick::Model(model.clone()));
-        row.category = if matches!(name, "Recent" | "Favorites")
+        row.category = if matches!(name.as_str(), "Recent" | "Favorites")
             || providers.iter().any(|entry| {
-                field(entry, "id") != Some(provider) && field(entry, "name") == Some(name)
+                field(entry, "id") != Some(provider) && field(entry, "name") == Some(name.as_str())
             }) {
             format!("{name} ({provider})")
         } else {
@@ -515,17 +541,6 @@ fn catalog_rows(
         row.catalog = true;
         row.heading_title = Some(title.clone());
         rows.push(row);
-        if searching {
-            for profile in profiles(model).filter_map(|entry| field(entry, "name")) {
-                let mut row = OptionRow::new(
-                    format!("{name}/{title}"),
-                    Pick::Profile(model.clone(), Some(profile.into())),
-                );
-                row.description = Some(profile.into());
-                row.keywords = format!("{provider} {id}");
-                rows.push(row);
-            }
-        }
     }
     rows
 }
@@ -677,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_model_rows_preserve_account_identity_and_also_appear_in_all_models() {
+    fn catalog_shows_one_model_across_recent_favorites_all_and_search() {
         let size = (120, 48);
         let mut app = routed_picker();
         let rows = rendered_picker(&app, size);
@@ -686,100 +701,95 @@ mod tests {
             .iter()
             .position(|row| row.trim() == "All Models")
             .unwrap();
-        let west = rows
+        let canonical = rows
             .iter()
-            .position(|row| row.contains("Canonical") && row.contains("team-west"))
+            .position(|row| row.contains("Canonical"))
             .unwrap();
-        let east = rows
-            .iter()
-            .position(|row| row.contains("Canonical") && row.contains("team-east"))
-            .unwrap();
-        assert!(recent < west && west < east && east < all, "{rows:?}");
-        assert!(rows[west].contains("Acme") && rows[east].contains("Acme"));
-        assert!(rows[all + 1..].iter().any(|row| row.contains("Canonical")));
-        app.press(Key::Paste("team-east".into()), size);
-        app.press(Key::Enter, size);
-        let selected = app.preferred_models.get(&app.id).unwrap();
+        assert!(recent < canonical && canonical < all, "{rows:?}");
         assert_eq!(
-            selected,
-            &json!({"providerID":"acme","id":"canonical","profile":"team-east"})
+            rows.iter().filter(|row| row.contains("Canonical")).count(),
+            1
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("team-east") || row.contains("team-west"))
         );
 
-        let mut app = routed_picker();
-        app.press(Key::Down, size);
+        app.press(Key::Paste("canonical".into()), size);
+        let rows = rendered_picker(&app, size);
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("Canonical")).count(),
+            1
+        );
         app.press(Key::Enter, size);
-        assert_eq!(app.preferred_models[&app.id]["profile"], "team-east");
+        let rows = rendered_picker(&app, size);
+        assert!(rows.iter().any(|row| row.contains("Select profile")));
+        assert!(rows.iter().any(|row| row.contains("team-west")));
+        assert!(!app.preferred_models.contains_key(&app.id));
+        app.press(Key::Paste("team-east".into()), size);
+        app.press(Key::Enter, size);
+        assert_eq!(
+            app.preferred_models[&app.id],
+            json!({"providerID":"acme","id":"canonical","profile":"team-east"})
+        );
     }
 
     #[test]
-    fn model_rows_place_capacity_and_account_in_the_same_full_width_highlight() {
-        let mut app = routed_picker();
-        let wide = (120, 42);
-        let rows = rendered_picker(&app, wide);
-        let west = rows
-            .iter()
-            .position(|row| row.contains("Unavailable · team-west"))
-            .unwrap();
-        let east = rows
-            .iter()
-            .position(|row| row.contains("123K · team-east"))
-            .unwrap();
-        assert!(rows[west].contains("Canonical Acme"));
-        assert!(rows[east].contains("Canonical Acme"));
-        let grouped = rows
-            .iter()
-            .find(|row| row.contains("Fallback") && row.contains("1M · provider default"))
-            .unwrap();
-        assert!(!grouped.contains("Other/Fallback"), "{grouped}");
-        assert!(
-            rows.iter()
-                .all(|row| !row.contains("Context window:") && !row.contains("Account profile:"))
-        );
-        let panel = panel(&app, wide).unwrap();
-        let right = panel.x + panel.width - 1 - crate::dialog::INSET_RIGHT;
-        assert_eq!(rows[west].trim_end().chars().count(), right);
-        assert_eq!(rows[east].trim_end().chars().count(), right);
-        let buffer = picker_buffer(&app, wide);
-        let active = buffer.cell((panel.x as u16, west as u16)).unwrap().bg;
-        let inactive = buffer.cell((panel.x as u16, east as u16)).unwrap().bg;
-        assert_ne!(active, inactive);
-        assert!(
-            (panel.x..panel.x + panel.width)
-                .all(|col| { buffer.cell((col as u16, west as u16)).unwrap().bg == active })
-        );
-        assert_eq!(hit(&app, wide, east, right), Some(1));
-        app.press(
-            Key::Click {
-                col: right,
-                row: east,
-            },
-            wide,
-        );
-        assert_eq!(app.preferred_models[&app.id]["profile"], "team-east");
+    fn first_stage_model_rows_keep_context_and_full_width_mouse_targets() {
+        for size in [(120, 42), (36, 12)] {
+            let mut app = routed_picker();
+            let rows = rendered_picker(&app, size);
+            let (row, rendered) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.contains("Canon"))
+                .unwrap();
+            assert!(rendered.contains("123K"));
+            assert!(!rendered.contains("provider default") && !rendered.contains("team-"));
+            let panel = panel(&app, size).unwrap();
+            let right = panel.x + panel.width - 1 - crate::dialog::INSET_RIGHT;
+            let buffer = picker_buffer(&app, size);
+            let active = buffer.cell((panel.x as u16, row as u16)).unwrap().bg;
+            assert!(
+                (panel.x..panel.x + panel.width)
+                    .all(|col| { buffer.cell((col as u16, row as u16)).unwrap().bg == active })
+            );
+            assert_eq!(hit(&app, size, row, right), Some(0));
+            app.press(Key::Click { col: right, row }, size);
+            assert!(matches!(
+                &app.modal,
+                Modal::Models {
+                    stage: Stage::Profile(_),
+                    ..
+                }
+            ));
+        }
+    }
 
-        let narrow = (36, 12);
-        let mut app = routed_picker();
-        let text = rendered_picker(&app, narrow);
+    #[test]
+    fn catalog_identity_keeps_real_service_variants_distinct() {
+        let models = ["base", "fast", "flex", "pro"]
+            .map(|id| json!({"providerID":"p","id":id,"name":"Same title","enabled":true}));
+        let rows = options(&models, &Stage::List, "same", None, &[]);
+        assert_eq!(rows.len(), 4);
         assert!(
-            text.iter()
-                .any(|row| row.contains("Canon") && row.contains("— · team-west")),
-            "{text:?}"
+            ["base", "fast", "flex", "pro"]
+                .iter()
+                .all(|id| rows.iter().any(|row| row.title.ends_with(id)))
         );
-        assert!(
-            text.iter()
-                .any(|row| row.contains("Canon") && row.contains("123K · team-e")),
-            "{text:?}"
-        );
-        app.press(Key::Down, narrow);
-        app.press(Key::Ctrl('f'), narrow);
+        let named = json!({"providerID":"p","id":"m","enabled":false,"profiles":[{"name":"only","active":true}]});
         assert_eq!(
-            app.actions.models.as_ref().unwrap().favorite[0]["modelID"],
-            "canonical"
+            choose_catalog_model(named.clone(), &Value::Null, None)
+                .ok()
+                .unwrap()["profile"],
+            "only"
         );
-        assert_eq!(
-            app.actions.models.as_ref().unwrap().favorite[0]["profile"],
-            "team-east"
-        );
+        let stale = json!({"providerID":"p","id":"m","profile":"missing"});
+        assert!(matches!(
+            choose_catalog_model(named, &stale, None),
+            Err(Stage::Profile(_))
+        ));
     }
 
     #[test]
