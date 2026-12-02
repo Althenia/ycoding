@@ -18,6 +18,7 @@ pub mod gpui_host;
 pub mod gpui_input;
 #[cfg(target_os = "macos")]
 pub mod gpui_view;
+mod history;
 pub mod inspector;
 pub mod interaction;
 pub mod keyboard;

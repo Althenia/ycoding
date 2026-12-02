@@ -738,17 +738,60 @@ fn transcript_rows(
         .w_full()
         .min_w_0();
     let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
-    let messages = match &state.chat.transcript {
-        Read::Unavailable => return panel.child("Transcript unavailable."),
-        Read::Loading => return panel.child("Loading transcript…"),
-        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
-        Read::Ready(messages)
-            if reconnecting || state.connection.revision() == Some(messages.revision) =>
-        {
-            messages
+    let paged = crate::history::History::current(state);
+    let (message_revision, rows) = if let Some(history) = paged {
+        (history.revision, history.page.messages.as_slice())
+    } else {
+        match &state.chat.transcript {
+            Read::Unavailable => return panel.child("Transcript unavailable."),
+            Read::Loading => return panel.child("Loading transcript…"),
+            Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
+            Read::Ready(messages)
+                if reconnecting || state.connection.revision() == Some(messages.revision) =>
+            {
+                (messages.revision, messages.value.as_slice())
+            }
+            Read::Ready(_) => return panel.child("Transcript unavailable."),
         }
-        Read::Ready(_) => return panel.child("Transcript unavailable."),
     };
+    if let Some(history) = paged {
+        if let Some(error) = &history.error {
+            panel = panel.child(
+                div()
+                    .id("older-history-error")
+                    .role(Role::Alert)
+                    .child(crate::view::safe_text(error)),
+            );
+        }
+        if history.page.before.is_some() {
+            let submit = submit.clone();
+            let revision = history.revision;
+            let session_id = history.session.clone();
+            let loading = history.loading;
+            let label = if loading {
+                "Reading older history…"
+            } else {
+                "Load older messages"
+            };
+            panel = panel.child(
+                action_button(
+                    "load-older-messages".into(),
+                    label.into(),
+                    label.into(),
+                    None,
+                    Rc::new(move || {
+                        if !loading {
+                            submit(Intent::LoadOlderHistory {
+                                revision,
+                                session_id: session_id.clone(),
+                            });
+                        }
+                    }),
+                )
+                .when(loading, |button| button.opacity(0.6)),
+            );
+        }
+    }
     let history = state.chat.transcript_history.as_ref().filter(|history| {
         state.page == ui::Page::Chat
             && state.connection.revision() == Some(history.revision)
@@ -765,10 +808,10 @@ fn transcript_rows(
             _ => None,
         })
         .unwrap_or_default();
-    if messages.value.is_empty() && records.is_empty() {
+    if rows.is_empty() && records.is_empty() {
         panel = panel.child("No messages in this Session.");
     }
-    let mut placements = transcript_notice::placements(&messages.value, records).into_iter();
+    let mut placements = transcript_notice::placements(rows, records).into_iter();
     let scope = history.map(|history| {
         (
             history.revision,
@@ -777,7 +820,7 @@ fn transcript_rows(
         )
     });
     let captured = crate::captured_origin::current(state);
-    for message in &messages.value {
+    for message in rows {
         if let Some(scope) = scope
             && let Some(items) = placements.next()
         {
@@ -787,7 +830,7 @@ fn transcript_rows(
                     .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
             );
         }
-        let selector = format!("transcript-{}-{}", messages.revision, message.id);
+        let selector = format!("transcript-{}-{}", message_revision, message.id);
         let mut row = div()
             .debug_selector(|| selector)
             .flex()
@@ -802,7 +845,7 @@ fn transcript_rows(
             match block {
                 TranscriptBlock::Text { index, text } => {
                     row = row.child(TranscriptText {
-                        id: format!("transcript-{}-{}-{index}", messages.revision, message.id)
+                        id: format!("transcript-{}-{}-{index}", message_revision, message.id)
                             .into(),
                         text: text.into(),
                         markdown: Vec::new(),
@@ -820,8 +863,7 @@ fn transcript_rows(
                         "Thought"
                     };
                     row = row.child(TranscriptDisclosure {
-                        id: format!("reasoning-{}-{}-{index}", messages.revision, message.id)
-                            .into(),
+                        id: format!("reasoning-{}-{}-{index}", message_revision, message.id).into(),
                         summary: seconds.map_or_else(
                             || label.into(),
                             |seconds| format!("{label} · {seconds}s"),
@@ -838,7 +880,7 @@ fn transcript_rows(
                     evidence,
                 } => {
                     row = row.child(TranscriptDisclosure {
-                        id: format!("tools-{}-{}-{index}", messages.revision, message.id).into(),
+                        id: format!("tools-{}-{}-{index}", message_revision, message.id).into(),
                         summary,
                         evidence,
                         reasoning: false,
@@ -859,7 +901,7 @@ fn transcript_rows(
                         let session_id = session.id.clone();
                         let message_id = message.id.clone();
                         let digest = digest.clone();
-                        let revision = messages.revision;
+                        let revision = message_revision;
                         let label = format!("Save attachment: {}", crate::view::safe_text(name));
                         row = row.child(action_button(
                             format!("save-{message_id}-{digest}"),

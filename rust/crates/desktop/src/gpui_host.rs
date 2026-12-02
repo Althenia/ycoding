@@ -680,6 +680,21 @@ impl Desktop {
             self.profile = None;
             self.variant = None;
         }
+        let prepend = crate::history::History::current(&self.state)
+            .zip(crate::history::History::current(&snapshot))
+            .filter(|(old, new)| {
+                new.matches(&old.session, old.revision, old.generation)
+                    && old.page.epoch == new.page.epoch
+                    && old.prepends != new.prepends
+            })
+            .map(|(_, history)| {
+                (
+                    history.session.clone(),
+                    history.revision,
+                    history.generation,
+                    history.prepends,
+                )
+            });
         let scope_changed = self.state.connection.revision() != revision
             || self.state.chat.session.as_ref().map(|row| &row.id)
                 != snapshot.chat.session.as_ref().map(|row| &row.id);
@@ -700,7 +715,8 @@ impl Desktop {
             }
         } else {
             self.retained_transcript = None;
-            if self.state.chat.transcript != snapshot.chat.transcript
+            if prepend.is_none()
+                && self.state.chat.transcript != snapshot.chat.transcript
                 && self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
             {
                 self.scroll.scroll_to_bottom();
@@ -710,6 +726,31 @@ impl Desktop {
             != snapshot.chat.child_answer_result)
             .then(|| snapshot.chat.child_answer_result.clone())
             .flatten();
+        if let Some((session, revision, generation, receipt)) = prepend
+            && self.pane == Pane::Transcript
+            && snapshot.page == Page::Chat
+        {
+            let scroll = self.scroll.clone();
+            let application = self.application.clone();
+            let prior_maximum = scroll.max_offset().y;
+            let prior_offset = scroll.offset();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let state = application.snapshot();
+                    if state.page == Page::Chat
+                        && scroll.offset() == prior_offset
+                        && crate::history::History::current(&state).is_some_and(|history| {
+                            history.matches(&session, revision, generation)
+                                && history.prepends == receipt
+                        })
+                    {
+                        let mut offset = prior_offset;
+                        offset.y -= (scroll.max_offset().y - prior_maximum).max(px(0.));
+                        scroll.set_offset(offset);
+                    }
+                });
+            });
+        }
         self.state = snapshot;
         if self
             .suppressed_pairing
@@ -3206,15 +3247,15 @@ impl Desktop {
         });
         if self.find {
             let query = self.field_text("find");
-            let filtered = view::visible(
-                &visible.as_ref().unwrap_or(&state).chat.transcript,
-                revision,
-            )
-            .map(|messages| {
-                let mut messages = messages.clone();
-                view::filter_transcript(&mut messages, &query);
-                messages
-            });
+            let display = visible.as_ref().unwrap_or(&state);
+            let filtered = crate::history::History::current(display)
+                .map(|history| &history.page.messages)
+                .or_else(|| view::visible(&display.chat.transcript, revision))
+                .map(|messages| {
+                    let mut messages = messages.clone();
+                    view::filter_transcript(&mut messages, &query);
+                    messages
+                });
             let field = self.field("find", "Find in conversation", "", None, window, cx);
             body = body.child(
                 div()
@@ -3234,6 +3275,7 @@ impl Desktop {
                 let mut filtered = (*state).clone();
                 if !query.trim().is_empty() {
                     filtered.chat.transcript_history = None;
+                    filtered.chat.older_history = None;
                 }
                 filtered.chat.transcript = Read::Ready(ui::AtRevision {
                     revision,

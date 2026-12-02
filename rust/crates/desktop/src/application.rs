@@ -164,6 +164,7 @@ fn update(snapshot: &Snapshot, update: impl FnOnce(&mut ui::State)) {
 
 #[derive(Default)]
 struct View {
+    history_request: u64,
     selected: Option<String>,
     search: String,
     refresh: Option<AbortHandle>,
@@ -333,6 +334,10 @@ enum Job {
         source: ui::ModelSource,
         outcome: Result<Value, WorkspaceError>,
     },
+    OlderHistory(
+        crate::history::Request,
+        Result<crate::history::Page, String>,
+    ),
     UpdateChecked(Result<ui::DesktopUpdate, crate::updates::Error>),
     UpdateInstalled(Result<PathBuf, String>),
     BackendSettingsRead {
@@ -752,6 +757,36 @@ async fn run(
                         let parent = parent_id.unwrap_or_else(|| session_id.clone());
                         let workspace = workspace.clone();
                         jobs.spawn(async move { Job::Sibling { revision, session_id, forward, outcome: workspace.subagent_ids(&parent).await } });
+                    }
+                    Intent::LoadOlderHistory { revision, session_id } => {
+                        if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(&session_id) {
+                            continue;
+                        }
+                        let mut request = None;
+                        let serial = view.history_request.wrapping_add(1);
+                        update(&snapshot, |state| {
+                            let generation = state.connection.generation;
+                            if state.page == ui::Page::Chat
+                                && let Some(history) = &mut state.chat.older_history
+                                && history.matches(&session_id, revision, generation)
+                                && let Some(cursor) = history.start()
+                            {
+                                request = Some(crate::history::Request {
+                                    session: session_id, revision, generation, cursor,
+                                    epoch: history.page.epoch.clone(), serial,
+                                });
+                            }
+                        });
+                        let Some(request) = request else {
+                            continue;
+                        };
+                        view.history_request = serial;
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace.history_page(revision, &request.session, Some(&request.cursor))
+                                .await.map_err(|error| error.to_string());
+                            Job::OlderHistory(request, outcome)
+                        });
                     }
                     Intent::CheckForUpdates => {
                         let switching = lock(&snapshot).page != ui::Page::Settings;
@@ -1372,6 +1407,18 @@ async fn run(
                                         system.notices.push("Remote".into());
                                     }
                                 }
+                            }
+                        });
+                    }
+                    Some(Ok(Job::OlderHistory(request, outcome))) if request.serial == view.history_request
+                        && workspace.revision() == Some(request.revision)
+                        && view.selected.as_deref() == Some(&request.session) => {
+                        update(&snapshot, |state| {
+                            if state.connection.generation == request.generation
+                                && let Some(history) = &mut state.chat.older_history
+                                && history.matches(&request.session, request.revision, request.generation)
+                            {
+                                history.finish(&request.epoch, &request.cursor, outcome);
                             }
                         });
                     }
@@ -2884,7 +2931,8 @@ async fn refresh_with_usage(
             state.chat.files = ui::Read::Loading;
             state.chat.revert = ui::Read::Loading;
         });
-        let (session, transcript, pending, inputs, files, running) = tokio::join!(
+        let generation = lock(&snapshot).connection.generation;
+        let (session, transcript, pending, inputs, files, running, latest) = tokio::join!(
             async {
                 let lease = workspace.lease(Some(request.revision), false)?;
                 workspace.session_at(&lease, id).await
@@ -2896,7 +2944,8 @@ async fn refresh_with_usage(
             async {
                 let lease = workspace.lease(Some(request.revision), false)?;
                 workspace.running_at(&lease, id).await
-            }
+            },
+            workspace.history_page(request.revision, id, None),
         );
         let mut changed_recent = None;
         publish(&workspace, &snapshot, request.revision, |state| {
@@ -2907,6 +2956,24 @@ async fn refresh_with_usage(
                 .is_some_and(|session| session.id != id)
             {
                 return;
+            }
+            if state.connection.generation == generation
+                && state.chat.selected_session.as_deref() == Some(id)
+                && let Ok(page) = latest
+            {
+                match &mut state.chat.older_history {
+                    Some(history) if history.matches(id, request.revision, generation) => {
+                        history.refresh(page)
+                    }
+                    _ => {
+                        state.chat.older_history = Some(crate::history::History::new(
+                            id,
+                            request.revision,
+                            generation,
+                            page,
+                        ))
+                    }
+                }
             }
             let model = session
                 .as_ref()
@@ -2980,15 +3047,7 @@ async fn refresh_with_usage(
                     .data
                     .messages
                     .into_iter()
-                    .map(|message| ui::Message {
-                        id: message.id,
-                        created: message.created,
-                        streaming: message.streaming,
-                        author: message.author,
-                        text: message.text,
-                        from_user: message.from_user,
-                        parts: message.parts,
-                    })
+                    .map(Into::into)
                     .collect()
             });
             if let ui::Read::Failed(error) = &state.chat.transcript {
@@ -7254,6 +7313,62 @@ mod workspace_page_tests {
         .await;
         assert!(lock(&snapshot).chat.session.is_none());
         assert!(lock(&snapshot).notice.is_some());
+    }
+
+    #[tokio::test]
+    async fn history_page_reads_the_exact_session_and_opaque_cursor() {
+        for owner in ["ses_example", "ses_other"] {
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    assert_eq!(
+                        workspace_support::operation(&request).diagnostic_name,
+                        "session.snapshot"
+                    );
+                    let payload = workspace_support::request_data(&request);
+                    let params = workspace_support::get(&payload, "params");
+                    let query = workspace_support::get(&payload, "query");
+                    assert_eq!(
+                        workspace_support::get(params, "sessionID"),
+                        &workspace_support::json_domain(json!("ses_example"))
+                    );
+                    assert_eq!(
+                        workspace_support::get(query, "limit"),
+                        &workspace_support::json_domain(json!(100))
+                    );
+                    assert_eq!(
+                        workspace_support::get(query, "before"),
+                        &workspace_support::json_domain(json!("opaque cursor"))
+                    );
+                    Ok(workspace_support::success(
+                        request,
+                        json!({
+                            "data": {
+                                "sourceEpoch":"fixture-epoch",
+                                "watermark":{"type":"log.synced","aggregateID":owner,"seq":5},
+                                "session":{"id":owner,"projectID":"prj_example","scope":"bound","cost":0,
+                                    "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":1},"title":"History","location":{"directory":"/synthetic"}},
+                                "messages":[{"id":"msg_old","type":"user","text":"older text","time":{"created":1}}],
+                                "before":"next opaque cursor"
+                            }
+                        }),
+                    ))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let result = workspace
+                .history_page(1, "ses_example", Some("opaque cursor"))
+                .await;
+            if owner == "ses_example" {
+                let page = result.unwrap();
+                assert_eq!(page.messages[0].text, "older text");
+                assert_eq!(page.before.as_deref(), Some("next opaque cursor"));
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(client.calls().len(), 1);
+        }
     }
 
     #[tokio::test]

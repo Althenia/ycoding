@@ -819,6 +819,7 @@ pub struct Chat {
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
     pub context_transcript: Read<AtRevision<crate::companion::ContextTranscript>>,
     pub transcript_history: Option<TranscriptHistory>,
+    pub(crate) older_history: Option<crate::history::History>,
     pub captured_origins: Read<std::sync::Arc<crate::captured_origin::CapturedOrigins>>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
     pub child_answer_result: Option<ChildAnswerResult>,
@@ -1390,6 +1391,10 @@ pub enum Intent {
         session_id: String,
         parent_id: Option<String>,
         forward: bool,
+    },
+    LoadOlderHistory {
+        revision: u64,
+        session_id: String,
     },
     CheckForUpdates,
     InstallDesktopUpdate(String),

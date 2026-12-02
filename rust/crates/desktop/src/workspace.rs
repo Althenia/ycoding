@@ -122,6 +122,146 @@ pub struct Message {
     pub parts: Vec<MessagePart>,
 }
 
+impl From<Message> for crate::ui::Message {
+    fn from(message: Message) -> Self {
+        Self {
+            id: message.id,
+            created: message.created,
+            streaming: message.streaming,
+            author: message.author,
+            text: message.text,
+            from_user: message.from_user,
+            parts: message.parts,
+        }
+    }
+}
+
+fn project_transcript(items: &[Value]) -> Result<Transcript, WorkspaceError> {
+    let mut messages = Vec::new();
+    let mut model_usage = Vec::new();
+    let context = crate::companion::context_report(items);
+    for message in items {
+        let id = text(message, "id")?.to_owned();
+        let role = text(message, "type")?;
+        let (author, text, from_user, parts) = match role {
+            "user" => {
+                let body = text(message, "text")?.to_owned();
+                let mut parts = vec![MessagePart::Text(body.clone())];
+                if let Some(files) = message.get("files") {
+                    for file in array(files)? {
+                        parts.push(MessagePart::Attachment {
+                            name: file
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Attachment")
+                                .into(),
+                            mime: text(file, "mime")?.into(),
+                            digest: text(field(file, "content")?, "digest")?.into(),
+                            bytes: optional_integer(field(file, "content")?, "bytes")?
+                                .ok_or(INVALID_DATA)?,
+                        });
+                    }
+                }
+                ("You".to_owned(), body, true, parts)
+            }
+            "assistant" => {
+                let mut parts = Vec::new();
+                let mut text_parts = Vec::new();
+                for item in array(field(message, "content")?)? {
+                    match text(item, "type")? {
+                        "text" => {
+                            let value = text(item, "text")?.to_owned();
+                            text_parts.push(value.clone());
+                            parts.push(MessagePart::Text(value));
+                        }
+                        "reasoning" => {
+                            parts.push(MessagePart::Reasoning(crate::ui::ReasoningPart {
+                                text: text(item, "text")?.to_owned(),
+                                created: item["time"]["created"].as_u64(),
+                                completed: item["time"]["completed"].as_u64(),
+                            }));
+                        }
+                        "tool" => {
+                            let state = field(item, "state")?;
+                            let mut content = Vec::new();
+                            if let Some(items) = state.get("content") {
+                                for value in array(items)? {
+                                    match value.get("type").and_then(Value::as_str) {
+                                        Some("text") => content.push(text(value, "text")?.into()),
+                                        Some("file") => content.push(format!(
+                                            "Attachment: {} ({})",
+                                            value
+                                                .get("name")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("Attachment"),
+                                            text(value, "mime")?
+                                        )),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if let Some(message) = state
+                                .get("error")
+                                .and_then(|error| error.get("message"))
+                                .and_then(Value::as_str)
+                            {
+                                content.push(message.into());
+                            }
+                            parts.push(MessagePart::Tool {
+                                id: text(item, "id")?.into(),
+                                name: text(item, "name")?.into(),
+                                status: text(state, "status")?.into(),
+                                input: crate::view::safe_text(
+                                    &sanitize(field(state, "input")?).to_string(),
+                                ),
+                                content,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(choice) = message
+                    .get("model")
+                    .and_then(|model| model_choice(model).ok())
+                    && let Ok(created) =
+                        field(message, "time").and_then(|time| integer(time, "created"))
+                {
+                    model_usage.push((created, choice));
+                }
+                if parts.is_empty() {
+                    continue;
+                }
+                (
+                    text(message, "agent")?.to_owned(),
+                    text_parts.join("\n"),
+                    false,
+                    parts,
+                )
+            }
+            _ => continue,
+        };
+        let time = field(message, "time")?;
+        messages.push(Message {
+            id,
+            created: integer(time, "created")?,
+            streaming: role == "assistant" && time.get("completed").is_none_or(Value::is_null),
+            author,
+            text,
+            from_user,
+            parts,
+        });
+    }
+    Ok(Transcript {
+        messages,
+        context_transcript: crate::companion::ContextTranscript {
+            retained: crate::companion::retained_messages(items),
+            cache: crate::companion::step_cache(items),
+        },
+        model_usage,
+        context,
+    })
+}
+
 pub(crate) struct Transcript {
     pub messages: Vec<Message>,
     pub context_transcript: crate::companion::ContextTranscript,
@@ -740,135 +880,88 @@ impl Workspace {
                 session_params(id),
             )
             .await?;
-        let mut messages = Vec::new();
-        let mut model_usage = Vec::new();
         let items = array(field(field(&value, "data")?, "data")?)?;
-        let context = crate::companion::context_report(items);
-        for message in items {
-            let id = text(message, "id")?.to_owned();
-            let role = text(message, "type")?;
-            let (author, text, from_user, parts) = match role {
-                "user" => {
-                    let body = text(message, "text")?.to_owned();
-                    let mut parts = vec![MessagePart::Text(body.clone())];
-                    if let Some(files) = message.get("files") {
-                        for file in array(files)? {
-                            parts.push(MessagePart::Attachment {
-                                name: file
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Attachment")
-                                    .into(),
-                                mime: text(file, "mime")?.into(),
-                                digest: text(field(file, "content")?, "digest")?.into(),
-                                bytes: optional_integer(field(file, "content")?, "bytes")?
-                                    .ok_or(INVALID_DATA)?,
-                            });
-                        }
-                    }
-                    ("You".to_owned(), body, true, parts)
-                }
-                "assistant" => {
-                    let mut parts = Vec::new();
-                    let mut text_parts = Vec::new();
-                    for item in array(field(message, "content")?)? {
-                        match text(item, "type")? {
-                            "text" => {
-                                let value = text(item, "text")?.to_owned();
-                                text_parts.push(value.clone());
-                                parts.push(MessagePart::Text(value));
-                            }
-                            "reasoning" => {
-                                parts.push(MessagePart::Reasoning(crate::ui::ReasoningPart {
-                                    text: text(item, "text")?.to_owned(),
-                                    created: item["time"]["created"].as_u64(),
-                                    completed: item["time"]["completed"].as_u64(),
-                                }));
-                            }
-                            "tool" => {
-                                let state = field(item, "state")?;
-                                let mut content = Vec::new();
-                                if let Some(items) = state.get("content") {
-                                    for value in array(items)? {
-                                        match value.get("type").and_then(Value::as_str) {
-                                            Some("text") => {
-                                                content.push(text(value, "text")?.into())
-                                            }
-                                            Some("file") => content.push(format!(
-                                                "Attachment: {} ({})",
-                                                value
-                                                    .get("name")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or("Attachment"),
-                                                text(value, "mime")?
-                                            )),
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                if let Some(message) = state
-                                    .get("error")
-                                    .and_then(|error| error.get("message"))
-                                    .and_then(Value::as_str)
-                                {
-                                    content.push(message.into());
-                                }
-                                parts.push(MessagePart::Tool {
-                                    id: text(item, "id")?.into(),
-                                    name: text(item, "name")?.into(),
-                                    status: text(state, "status")?.into(),
-                                    input: crate::view::safe_text(
-                                        &sanitize(field(state, "input")?).to_string(),
-                                    ),
-                                    content,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(choice) = message
-                        .get("model")
-                        .and_then(|model| model_choice(model).ok())
-                        && let Ok(created) =
-                            field(message, "time").and_then(|time| integer(time, "created"))
-                    {
-                        model_usage.push((created, choice));
-                    }
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    (
-                        text(message, "agent")?.to_owned(),
-                        text_parts.join("\n"),
-                        false,
-                        parts,
-                    )
-                }
-                _ => continue,
-            };
-            let time = field(message, "time")?;
-            messages.push(Message {
-                id,
-                created: integer(time, "created")?,
-                streaming: role == "assistant" && time.get("completed").is_none_or(Value::is_null),
-                author,
-                text,
-                from_user,
-                parts,
-            });
-        }
         Ok(lease.at(SessionData {
             session_id: id.into(),
-            data: Transcript {
-                messages,
-                context_transcript: crate::companion::ContextTranscript {
-                    retained: crate::companion::retained_messages(items),
-                    cache: crate::companion::step_cache(items),
-                },
-                model_usage,
-                context,
-            },
+            data: project_transcript(items)?,
         }))
+    }
+
+    pub(crate) async fn history_page(
+        &self,
+        revision: u64,
+        id: &str,
+        before: Option<&str>,
+    ) -> Result<crate::history::Page, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let mut query = json!({"limit": 100});
+        if let Some(before) = before {
+            query["before"] = json!(before);
+        }
+        let reply = self
+            .read(
+                &lease,
+                "session.snapshot",
+                session_scope(id),
+                json!({"params":{"sessionID":id},"query":query}),
+            )
+            .await?;
+        self.lease(Some(revision), false)?;
+        let page = field(&reply, "data")?;
+        let watermark = field(page, "watermark")?;
+        if text(field(page, "session")?, "id")? != id || text(watermark, "aggregateID")? != id {
+            return Err(INVALID_DATA);
+        }
+        let epoch = text(page, "sourceEpoch")?;
+        if epoch.is_empty() {
+            return Err(INVALID_DATA);
+        }
+        let items = array(field(page, "messages")?)?;
+        let mut ids = std::collections::HashSet::new();
+        for item in items {
+            if !ids.insert(text(item, "id")?) {
+                return Err(INVALID_DATA);
+            }
+        }
+        let before_cursor = page
+            .get("before")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or(INVALID_DATA)
+            })
+            .transpose()?
+            .map(str::to_owned);
+        if before.is_some() && before_cursor.as_deref() == before {
+            return Err(INVALID_DATA);
+        }
+        let mut checkpoint = false;
+        let mut boundary = None;
+        for item in items {
+            if item["type"] == "compaction" && item["status"] == "completed" {
+                checkpoint = true;
+                if let Some(id) = item["boundary"]["messageID"].as_str() {
+                    boundary = Some(id.into());
+                }
+            }
+            checkpoint |= item["type"] == "synthetic"
+                && item["metadata"].get("compactionCheckpoint").is_some();
+        }
+        Ok(crate::history::Page {
+            epoch: epoch.into(),
+            watermark: optional_integer(watermark, "seq")?,
+            before: before_cursor,
+            checkpoint,
+            boundary,
+            messages: project_transcript(items)?
+                .messages
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        })
     }
 
     pub(crate) async fn transcript_history(
