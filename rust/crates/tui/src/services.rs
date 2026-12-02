@@ -3693,27 +3693,90 @@ mod tests {
             );
             let frame = render(&app, size);
             assert!(
-                frame.contains("Antigravity") && frame.contains("CLI unavailable"),
+                frame.contains("Antigravity") && frame.contains("Local models"),
                 "{frame}"
             );
             assert!(!frame.contains("legacy-personal"));
-            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
+                panic!("expected local catalog lookup");
+            };
+            let [Request::Connect(crate::connect::Request::Antigravity(ticket))] = &requests[..]
+            else {
+                panic!("expected only local catalog lookup");
+            };
             let frame = render(&app, size);
             for text in [
                 "Antigravity CLI",
                 "selected account",
                 "isolation",
-                "headless use",
+                "Loading local models",
+                "Local CLI configuration",
                 "Back",
             ] {
                 assert!(frame.contains(text), "missing {text}: {frame}");
             }
             assert!(!frame.contains("Add profile") && !frame.contains("API key"));
+            use crate::connect::{
+                Response::Antigravity,
+                catalog::{Model, Result},
+            };
+            settle(
+                &mut app,
+                Response::Connect(Antigravity(
+                    ticket.clone(),
+                    Result::Ready {
+                        models: vec![Model {
+                            slug: "fixture-high".into(),
+                            label: "Fixture High".into(),
+                        }],
+                    },
+                )),
+            );
+            let frame = render(&app, size);
+            assert!(
+                frame.contains("Fixture High") && frame.contains("fixture-high"),
+                "{frame}"
+            );
+            assert!(matches!(key(&mut app, Key::Down, size), Next::None));
+            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            assert!(render(&app, size).contains("Fixture High"));
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             assert!(render(&app, size).contains("agy"));
-            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
+                panic!("expected reload")
+            };
+            let [Request::Connect(crate::connect::Request::Antigravity(current))] = &requests[..]
+            else {
+                panic!("expected catalog reload")
+            };
+            settle(
+                &mut app,
+                Response::Connect(Antigravity(ticket.clone(), Result::Unavailable)),
+            );
+            assert!(render(&app, size).contains("Loading local models"));
+            settle(
+                &mut app,
+                Response::Connect(Antigravity(current.clone(), Result::Missing)),
+            );
+            assert!(render(&app, size).contains("agy was not found"));
             assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             assert!(render(&app, size).contains("Connect a service"));
+            let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
+                panic!("expected another local lookup");
+            };
+            let [Request::Connect(crate::connect::Request::Antigravity(current))] = &requests[..]
+            else {
+                panic!("expected catalog lookup");
+            };
+            settle(
+                &mut app,
+                Response::Connect(Antigravity(current.clone(), Result::Unavailable)),
+            );
+            let frame = render(&app, size);
+            assert!(
+                frame.contains("usable model list") && frame.contains("Local CLI configuration"),
+                "{frame}"
+            );
         }
     }
 

@@ -57,23 +57,31 @@ fn main() {
             ("sky_graphic", "sky-graphic"),
             ("teal_graphic", "teal-graphic"),
             ("violet_graphic", "violet-graphic"),
+            ("code_comment", "code-comment"),
+            ("code_type", "code-type"),
+            ("code_meta", "code-meta"),
+            ("code_keyword", "code-keyword"),
+            ("code_function", "code-function"),
+            ("code_number", "code-number"),
+            ("code_property", "code-property"),
+            ("code_string", "code-string"),
         ] {
-            let prefix = format!("{indentation}{role}: \"#");
-            let hex = colors
-                .lines()
-                .take_while(|line| line.starts_with(indentation))
-                .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('"'))
-                .or_else(|| {
-                    if role == "terminal-bg" {
-                        default_colors
-                            .lines()
-                            .take_while(|line| line.starts_with("  "))
-                            .find_map(|line| {
-                                line.strip_prefix("  terminal-bg: \"#")?.strip_suffix('"')
-                            })
-                    } else {
-                        None
+            let read = |colors: &str, indentation: &str| -> Option<String> {
+                let prefix = format!("{indentation}{role}: \"#");
+                colors
+                    .lines()
+                    .take_while(|line| line.starts_with(indentation))
+                    .find_map(|line| Some(line.strip_prefix(&prefix)?.strip_suffix('"')?.into()))
+            };
+            let hex = read(colors, indentation)
+                .or_else(|| match role {
+                    "terminal-bg" => read(default_colors, "  "),
+                    role if role.starts_with("code-") && name.ends_with("LIGHT") => {
+                        let light = front_matter.split_once("\n  light:\n    colors:\n")?.1;
+                        read(light, "      ")
                     }
+                    role if role.starts_with("code-") => read(default_colors, "  "),
+                    _ => None,
                 })
                 .filter(|value| {
                     value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit())

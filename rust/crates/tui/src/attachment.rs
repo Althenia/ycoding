@@ -46,7 +46,7 @@ pub(crate) fn list(messages: &[Value]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn asset(value: Domain) -> io::Result<Vec<u8>> {
+fn asset(value: Domain, expected_digest: &str) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::other("Invalid attachment response");
     let Domain::Object(fields) = value else {
         return Err(invalid());
@@ -68,6 +68,16 @@ fn asset(value: Domain) -> io::Result<Vec<u8>> {
     if metadata.and_then(|value| value["data"]["bytes"].as_u64()) != Some(bytes.len() as u64) {
         return Err(invalid());
     }
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if digest != expected_digest {
+        return Err(io::Error::other(
+            "Attachment content does not match its identifier",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -84,7 +94,7 @@ pub(crate) async fn read(client: &Client, session: &str, digest: &str) -> io::Re
     .await
     .map_err(|_| io::Error::other("Attachment read timed out"))?
     .map_err(|error| io::Error::other(error.to_string()))?;
-    asset(value)
+    asset(value, digest)
 }
 
 pub(crate) fn save(bytes: &[u8]) -> io::Result<PathBuf> {
@@ -109,21 +119,23 @@ pub(crate) fn save(bytes: &[u8]) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     #[test]
-    fn attachment_asset_checks_its_declared_length() {
-        let response = |size| {
+    fn attachment_asset_checks_length_and_requested_digest() {
+        let response = |size, bytes| {
             Domain::Object(vec![
                 (
                     "metadata".encode_utf16().collect(),
                     wire::encode(json!({"data":{"mime":"image/png","bytes":size}})),
                 ),
-                (
-                    "bytes".encode_utf16().collect(),
-                    Domain::Bytes(vec![1, 2, 3]),
-                ),
+                ("bytes".encode_utf16().collect(), Domain::Bytes(bytes)),
             ])
         };
-        assert_eq!(asset(response(3)).unwrap(), vec![1, 2, 3]);
-        assert!(asset(response(4)).is_err());
+        let digest = "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81";
+        assert_eq!(
+            asset(response(3, vec![1, 2, 3]), digest).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(asset(response(4, vec![1, 2, 3]), digest).is_err());
+        assert!(asset(response(3, vec![1, 2, 4]), digest).is_err());
     }
 
     #[test]

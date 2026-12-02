@@ -828,6 +828,7 @@ fn transcript_rows(
                         ),
                         evidence: vec![text],
                         reasoning: true,
+                        theme: presentation.theme,
                         initially_open: presentation.thinking,
                     });
                 }
@@ -841,6 +842,7 @@ fn transcript_rows(
                         summary,
                         evidence,
                         reasoning: false,
+                        theme: presentation.theme,
                         initially_open: false,
                     });
                 }
@@ -928,6 +930,7 @@ fn transcript_rows(
                     summary,
                     evidence,
                     reasoning: false,
+                    theme: presentation.theme,
                     initially_open: false,
                 });
             }
@@ -964,6 +967,7 @@ struct TranscriptDisclosure {
     summary: String,
     evidence: Vec<String>,
     reasoning: bool,
+    theme: &'static str,
     initially_open: bool,
 }
 
@@ -1034,7 +1038,7 @@ impl RenderOnce for TranscriptDisclosure {
                     .children(self.evidence.into_iter().enumerate().map(|(index, text)| {
                         let id = format!("{}-evidence-{index}", self.id);
                         if self.reasoning {
-                            reasoning_evidence(&id, &text).into_any_element()
+                            reasoning_evidence(&id, &text, self.theme).into_any_element()
                         } else {
                             TranscriptText {
                                 id: id.into(),
@@ -1084,7 +1088,7 @@ fn reasoning_icon() -> impl IntoElement {
     .flex_none()
 }
 
-fn reasoning_evidence(id: &str, source: &str) -> Div {
+fn reasoning_evidence(id: &str, source: &str, theme: &'static str) -> Div {
     use crate::reasoning_markdown::Block;
 
     let mut body = div().flex().flex_col().min_w_0().gap_2();
@@ -1102,19 +1106,41 @@ fn reasoning_evidence(id: &str, source: &str) -> Div {
             }
             .into_any_element(),
             Block::Table {
+                quote_depth,
                 alignment,
                 header,
                 rows,
-            } => reasoning_table(&id, &alignment, header, rows).into_any_element(),
-            Block::Code { language, text } => ReasoningCode {
-                id: id.into(),
-                language: crate::reasoning_markdown::language_label(&language),
-                text: text.into(),
+            } => {
+                quoted_reasoning_block(quote_depth, reasoning_table(&id, &alignment, header, rows))
             }
-            .into_any_element(),
+            Block::Code {
+                language,
+                text,
+                quote_depth,
+            } => quoted_reasoning_block(
+                quote_depth,
+                ReasoningCode {
+                    id: id.into(),
+                    language: crate::reasoning_markdown::language_label(&language),
+                    theme,
+                    text: text.into(),
+                },
+            ),
         });
     }
     body
+}
+
+fn quoted_reasoning_block(depth: usize, content: impl IntoElement) -> AnyElement {
+    if depth == 0 {
+        return content.into_any_element();
+    }
+    div()
+        .flex()
+        .min_w_0()
+        .child(div().flex_none().child("│ ".repeat(depth)))
+        .child(div().flex_1().min_w_0().child(content))
+        .into_any_element()
 }
 
 fn reasoning_table(
@@ -1185,11 +1211,13 @@ fn reasoning_table(
 struct ReasoningCode {
     id: SharedString,
     language: &'static str,
+    theme: &'static str,
     text: SharedString,
 }
 
-#[derive(Default)]
 struct ReasoningCodeState {
+    viewport_focus: FocusHandle,
+    scroll: ScrollHandle,
     wrapped: bool,
     copy_sequence: u64,
     receipt: Option<(SharedString, bool)>,
@@ -1197,16 +1225,30 @@ struct ReasoningCodeState {
 
 impl RenderOnce for ReasoningCode {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(format!("{}-controls", self.id), cx, |_, _| {
-            ReasoningCodeState::default()
+        let state = window.use_keyed_state(format!("{}-controls", self.id), cx, |_, cx| {
+            ReasoningCodeState {
+                viewport_focus: cx.focus_handle().tab_stop(true),
+                scroll: ScrollHandle::new(),
+                wrapped: false,
+                copy_sequence: 0,
+                receipt: None,
+            }
         });
         let controls = state.read(cx);
         let wrapped = controls.wrapped;
+        let viewport_focus = controls.viewport_focus.clone();
+        let scroll = controls.scroll.clone();
         let copy_label = match &controls.receipt {
             Some((content, true)) if content == &self.text => "Copied",
             Some((content, false)) if content == &self.text => "Copy failed",
             _ => "Copy code",
         };
+        let system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let palette = crate::presentation::shell_palette(self.theme, system_dark);
+        let markdown = crate::reasoning_syntax::styled_spans(self.language, &self.text, &palette);
         let wrap_state = state.clone();
         let clipboard = self.text.clone();
         let code_region = format!("{}-code", self.id);
@@ -1255,12 +1297,33 @@ impl RenderOnce for ReasoningCode {
             .child(
                 div().debug_selector(|| code_region.clone()).id(code_region)
                     .w_full().flex().min_w_0()
-                    .when(!wrapped, |body| body.overflow_x_scroll())
+                    .track_focus(&viewport_focus)
+                    .focus_visible(|body| body.underline())
+                    .when(!wrapped, |body| body.overflow_x_scroll().track_scroll(&scroll))
+                    .on_key_down(move |event, window, cx| {
+                        if wrapped || !viewport_focus.is_focused(window)
+                            || event.keystroke.modifiers != gpui::Modifiers::default()
+                        {
+                            return;
+                        }
+                        let mut offset = scroll.offset();
+                        let Some(target) = crate::reasoning_markdown::code_scroll_target(
+                            &event.keystroke.key,
+                            offset.x.into(),
+                            scroll.max_offset().x.into(),
+                        ) else {
+                            return;
+                        };
+                        offset.x = px(target);
+                        scroll.set_offset(offset);
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
                     .child(
                         div().font_family("JetBrains Mono")
                             .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
                             .when(wrapped, |text| text.flex_1().min_w_0().whitespace_normal())
-                            .child(TranscriptText { id: self.id, text: self.text, markdown: Vec::new(), links: Vec::new() }),
+                            .child(TranscriptText { id: self.id, text: self.text, markdown, links: Vec::new() }),
                     ),
             )
     }
@@ -1301,20 +1364,40 @@ impl RenderOnce for TranscriptText {
         let state = selection.read(cx);
         let focus = state.focus.clone();
         let range = state.range(&self.text);
-        let selected = (focus.is_focused(window) && !range.is_empty()).then_some((
-            range,
-            HighlightStyle {
-                color: Some(rgb(0xffffff).into()),
-                background_color: Some(rgb(0x2459a8).into()),
-                ..Default::default()
-            },
-        ));
+        let link_targets = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                let label = link.label(&self.text)?;
+                let id = format!("{}-link-{}-{}", self.id, link.range.start, link.target);
+                let handle = window
+                    .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true));
+                Some((id, handle.read(cx).clone(), label.to_owned(), link))
+            })
+            .collect::<Vec<_>>();
+        let focused_link = link_targets
+            .iter()
+            .find(|(_, handle, _, _)| handle.is_focused(window));
+        let selected_range = focused_link
+            .map(|(_, _, _, link)| link.range.clone())
+            .or_else(|| (focus.is_focused(window) && !range.is_empty()).then_some(range));
+        let selected = selected_range.map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(rgb(0xffffff).into()),
+                    background_color: Some(rgb(0x2459a8).into()),
+                    ..Default::default()
+                },
+            )
+        });
         let text = if self.markdown.is_empty() {
             StyledText::new(self.text.clone()).with_highlights(selected)
         } else {
             let mut highlights = Vec::new();
             for (span, style) in &self.markdown {
                 let base = HighlightStyle {
+                    color: style.color.map(|color| rgb(color).into()),
                     font_weight: style.strong.then_some(gpui::FontWeight::SEMIBOLD),
                     font_style: style.italic.then_some(gpui::FontStyle::Italic),
                     underline: style.link.then_some(gpui::UnderlineStyle {
@@ -1360,12 +1443,36 @@ impl RenderOnce for TranscriptText {
                 .with_font_family_overrides(mono)
         };
         let layout = text.layout().clone();
+        let keyboard_links = link_targets
+            .into_iter()
+            .map(|(id, focus, label, link)| {
+                let target = link.target.clone();
+                div()
+                    .id(id)
+                    .absolute()
+                    .size(px(1.))
+                    .track_focus(&focus)
+                    .role(Role::Link)
+                    .aria_label(label)
+                    .on_key_down(move |event, _, cx| {
+                        if event.keystroke.key == "enter"
+                            && !event.is_held
+                            && event.keystroke.modifiers == gpui::Modifiers::default()
+                        {
+                            cx.open_url(target.as_str());
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            .collect::<Vec<_>>();
         div()
+            .relative()
             .debug_selector(|| self.id.to_string())
             .id(self.id)
             .track_focus(&focus)
             .cursor_text()
             .child(text)
+            .children(keyboard_links)
             .when(!self.links.is_empty(), |element| {
                 let layout = layout.clone();
                 let selection = selection.clone();
@@ -1469,6 +1576,71 @@ mod conversation_layout_tests {
     use gpui::{Context, TestAppContext, px, size};
 
     #[gpui::test]
+    fn quoted_reasoning_fences_are_inset_and_copy_exact_code(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(reasoning_evidence(
+                        "quoted",
+                        ">> ```js\n>>   const x = 1;\n>> ```",
+                        "dark",
+                    ))
+                    .child(reasoning_evidence(
+                        "plain",
+                        "```js\n  const x = 1;\n```",
+                        "dark",
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.simulate_resize(size(px(320.), px(600.)));
+        let quoted = cx.debug_bounds("quoted-0-code").unwrap();
+        let plain = cx.debug_bounds("plain-0-code").unwrap();
+        assert!(quoted.origin.x > plain.origin.x);
+        let copy = cx.debug_bounds("quoted-0-copy").unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("  const x = 1;".into())
+        );
+    }
+
+    #[gpui::test]
+    fn reasoning_safe_links_activate_in_tab_order(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                reasoning_evidence(
+                    "links",
+                    "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+                    "dark",
+                )
+            }
+        }
+        let platform = cx.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(platform.opened_url(), None);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            platform.opened_url().as_deref(),
+            Some("https://example.test/a")
+        );
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            platform.opened_url().as_deref(),
+            Some("mailto:user@example.test")
+        );
+    }
+
+    #[gpui::test]
     fn reasoning_disclosure_opens_from_keyboard_and_closes_with_pointer(cx: &mut TestAppContext) {
         struct Fixture;
         impl Render for Fixture {
@@ -1482,6 +1654,7 @@ mod conversation_layout_tests {
                     summary: "Thinking".into(),
                     evidence: vec![fixture["source"].as_str().unwrap().into()],
                     reasoning: true,
+                    theme: "dark",
                     initially_open: false,
                 }
             }
@@ -1516,6 +1689,7 @@ mod conversation_layout_tests {
                     .children(["first", "second"].map(|id| ReasoningCode {
                         id: id.into(),
                         language: "TypeScript",
+                        theme: "dark",
                         text: self.0.clone(),
                     }))
             }
@@ -1530,6 +1704,18 @@ mod conversation_layout_tests {
         cx.simulate_resize(size(px(320.), px(600.)));
         let first = cx.debug_bounds("first-code").unwrap();
         let second = cx.debug_bounds("second-code").unwrap();
+        let first_text_x = cx.debug_bounds("first").unwrap().origin.x;
+        let second_text_x = cx.debug_bounds("second").unwrap().origin.x;
+        cx.update(|window, cx| {
+            for _ in 0..3 {
+                window.focus_next(cx);
+            }
+        });
+        cx.simulate_keystrokes("right");
+        assert!(cx.debug_bounds("first").unwrap().origin.x < first_text_x);
+        assert_eq!(cx.debug_bounds("second").unwrap().origin.x, second_text_x);
+        cx.simulate_keystrokes("home");
+        assert_eq!(cx.debug_bounds("first").unwrap().origin.x, first_text_x);
         let wrap = cx.debug_bounds("first-wrap").unwrap();
         cx.simulate_click(wrap.center(), Default::default());
         assert!(cx.debug_bounds("first-code").unwrap().size.height > first.size.height);

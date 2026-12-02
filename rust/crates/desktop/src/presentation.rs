@@ -5,6 +5,30 @@ pub const COMPANION_DOCK_MIN_WIDTH: f64 = 1181.0;
 pub const THEME_UNLISTED: &str = "Choose a listed theme from Appearance.";
 
 #[cfg(any(target_os = "macos", test))]
+pub(crate) struct AppearanceMotion {
+    pub scale: f32,
+    pub offset_y: f32,
+    pub opacity: f32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn appearance_motion(progress: f32, exiting: bool) -> AppearanceMotion {
+    let progress = progress.clamp(0., 1.);
+    let displaced = if exiting { progress } else { 1. - progress };
+    const PRESS_SCALE: f32 = 0.985;
+    AppearanceMotion {
+        scale: 1. - (1. - PRESS_SCALE) * displaced,
+        offset_y: 8. * displaced,
+        opacity: if exiting { 1. - progress } else { 1. },
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn appearance_swipe_dismisses(dx: f32, dy: f32) -> bool {
+    dy > 64. && dx.abs() < dy / 2.
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn appearance_easing(time: f32, exiting: bool) -> f32 {
     if time <= 0. || time >= 1. {
         return time.clamp(0., 1.);
@@ -261,6 +285,14 @@ pub struct ShellPalette {
     pub sky_graphic: u32,
     pub teal_graphic: u32,
     pub violet_graphic: u32,
+    pub code_comment: u32,
+    pub code_type: u32,
+    pub code_meta: u32,
+    pub code_keyword: u32,
+    pub code_function: u32,
+    pub code_number: u32,
+    pub code_property: u32,
+    pub code_string: u32,
 }
 
 include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));
@@ -351,6 +383,32 @@ fn build_tree(entries: &[(&str, Vec<&str>)]) -> Vec<DiffFileNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_motion_interpolates_the_pinned_scale_and_translation() {
+        let start = appearance_motion(0., false);
+        let open = appearance_motion(1., false);
+        let exit = appearance_motion(1., true);
+        assert_eq!(
+            (start.scale, start.offset_y, start.opacity),
+            (0.985, 8., 1.)
+        );
+        assert_eq!((open.scale, open.offset_y, open.opacity), (1., 0., 1.));
+        assert_eq!((exit.scale, exit.offset_y, exit.opacity), (0.985, 8., 0.));
+        let mid = appearance_motion(0.5, true);
+        assert!((mid.scale - 0.9925).abs() < 0.000_01);
+        assert_eq!((mid.offset_y, mid.opacity), (4., 0.5));
+    }
+
+    #[test]
+    fn appearance_swipe_requires_a_downward_mostly_vertical_drag() {
+        assert!(appearance_swipe_dismisses(0., 65.));
+        assert!(appearance_swipe_dismisses(-30., 70.));
+        assert!(!appearance_swipe_dismisses(0., 64.));
+        assert!(!appearance_swipe_dismisses(0., -100.));
+        assert!(!appearance_swipe_dismisses(40., 80.));
+        assert!(!appearance_swipe_dismisses(-41., 80.));
+    }
 
     #[test]
     fn appearance_motion_matches_desktop_cubic_bezier_tokens() {

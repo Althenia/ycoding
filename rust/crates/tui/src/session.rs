@@ -3095,20 +3095,13 @@ impl App {
                             choices.into_iter().nth(*selected).map(|choice| choice.pick)
                         {
                             let selection = match choice {
-                                Pick::Model(m)
-                                    if m["profiles"].as_array().is_some_and(|p| !p.is_empty()) =>
-                                {
-                                    *stage = Stage::Profile(m);
-                                    None
-                                }
-                                Pick::Model(m) | Pick::Profile(m, None) => {
+                                Pick::Model(model) => {
                                     let current = self
                                         .preferred_models
                                         .get(&self.id)
                                         .unwrap_or(&self.transcript.info["model"]);
-                                    match crate::model::advance(
-                                        m,
-                                        None,
+                                    match crate::model::choose_catalog_model(
+                                        model,
                                         current,
                                         self.actions.models.as_ref(),
                                     ) {
@@ -3119,14 +3112,14 @@ impl App {
                                         }
                                     }
                                 }
-                                Pick::Profile(m, Some(profile)) => {
+                                Pick::Profile(model, profile) => {
                                     let current = self
                                         .preferred_models
                                         .get(&self.id)
                                         .unwrap_or(&self.transcript.info["model"]);
                                     match crate::model::advance(
-                                        m,
-                                        Some(profile),
+                                        model,
+                                        profile,
                                         current,
                                         self.actions.models.as_ref(),
                                     ) {

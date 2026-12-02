@@ -56,6 +56,15 @@ test("reads the device catalog while rejecting malformed entries", () => {
 test("reads file-finder entries without inventing unsafe missing fields", () => {
   expect(readFileFind({ files: [{ path: "src/a.ts", uri: "file:///work/src/a.ts", kind: "file" }, { path: "bad" }] }))
     .toEqual([{ path: "src/a.ts", uri: "file:///work/src/a.ts", kind: "file" }])
+  expect(readFileFind({ data: [
+    { path: "src", uri: "file:///work/src", type: "directory" },
+    { path: "src/b.ts", uri: "file:///work/src/b.ts", type: "file" },
+    { path: "missing-uri", type: "file" },
+  ] })).toEqual([
+    { path: "src", uri: "file:///work/src", kind: "directory" },
+    { path: "src/b.ts", uri: "file:///work/src/b.ts", kind: "file" },
+  ])
+  expect(readFileFind({ data: [] })).toEqual([])
   expect(readFileFind({ files: "wrong" })).toBeUndefined()
 })
 

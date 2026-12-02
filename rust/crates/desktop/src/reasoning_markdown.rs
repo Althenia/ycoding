@@ -11,6 +11,7 @@ pub(crate) struct Style {
     pub struck: bool,
     pub monospace: bool,
     pub link: bool,
+    pub color: Option<u32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -23,8 +24,10 @@ pub(crate) enum Block {
     Code {
         language: String,
         text: String,
+        quote_depth: usize,
     },
     Table {
+        quote_depth: usize,
         alignment: Vec<Alignment>,
         header: Vec<Text>,
         rows: Vec<Vec<Text>>,
@@ -32,7 +35,13 @@ pub(crate) enum Block {
 }
 
 pub(crate) fn language_label(language: &str) -> &'static str {
-    match language.trim().to_ascii_lowercase().as_str() {
+    match language
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "md" | "markdown" => "Markdown",
         "ts" | "tsx" | "typescript" => "TypeScript",
         "js" | "jsx" | "javascript" | "mjs" | "cjs" => "JavaScript",
@@ -44,10 +53,127 @@ pub(crate) fn language_label(language: &str) -> &'static str {
     }
 }
 
+pub(crate) fn code_scroll_target(key: &str, offset: f32, maximum: f32) -> Option<f32> {
+    let target = match key {
+        "left" => offset + 40.,
+        "right" => offset - 40.,
+        "home" => 0.,
+        "end" => -maximum,
+        _ => return None,
+    };
+    Some(target.clamp(-maximum, 0.))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JsonSyntax {
+    Comment,
+    Property,
+    String,
+    Number,
+    Literal,
+}
+
+pub(crate) fn json_fence_spans(text: &str) -> Vec<(Range<usize>, Option<JsonSyntax>)> {
+    use JsonSyntax::*;
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let styled = if rest.starts_with("//") {
+            Some((rest.find('\n').unwrap_or(rest.len()), Comment))
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            Some((body.find("*/").map_or(rest.len(), |end| end + 4), Comment))
+        } else if let Some(body) = rest.strip_prefix('"') {
+            let mut end = 1;
+            let mut escaped = false;
+            for ch in body.chars() {
+                if matches!(ch, '\n' | '\r') {
+                    break;
+                }
+                end += ch.len_utf8();
+                if ch == '"' && !escaped {
+                    break;
+                }
+                escaped = ch == '\\' && !escaped;
+            }
+            let role = if rest[end..].trim_start().starts_with(':') {
+                Property
+            } else {
+                String
+            };
+            Some((end, role))
+        } else if let Some(literal) = ["true", "false", "null"].into_iter().find(|literal| {
+            let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            rest.starts_with(literal)
+                && (offset == 0 || !word(text.as_bytes()[offset - 1]))
+                && !rest
+                    .as_bytes()
+                    .get(literal.len())
+                    .copied()
+                    .is_some_and(word)
+        }) {
+            Some((literal.len(), Literal))
+        } else {
+            json_number_length(rest.as_bytes()).map(|end| (end, Number))
+        };
+        if let Some((length, role)) = styled {
+            if start < offset {
+                spans.push((start..offset, None));
+            }
+            spans.push((offset..offset + length, Some(role)));
+            offset += length;
+            start = offset;
+        } else {
+            offset += rest.chars().next().expect("nonempty suffix").len_utf8();
+        }
+    }
+    if start < offset {
+        spans.push((start..offset, None));
+    }
+    spans
+}
+
+fn json_number_length(bytes: &[u8]) -> Option<usize> {
+    let digits = |offset: usize| {
+        bytes[offset..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let sign = usize::from(bytes.first() == Some(&b'-'));
+    let whole = digits(sign);
+    if whole == 0 {
+        return None;
+    }
+    let mut end = sign + whole;
+    if bytes.get(end) == Some(&b'.') {
+        let fraction = digits(end + 1);
+        if fraction > 0 {
+            end += 1 + fraction;
+        }
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let start = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(start);
+        if exponent > 0 {
+            end = start + exponent;
+        }
+    }
+    Some(end)
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Link {
     pub range: Range<usize>,
     pub target: url::Url,
+}
+
+impl Link {
+    pub(crate) fn label<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.range.clone())
+            .filter(|label| !label.trim().is_empty())
+    }
 }
 
 fn allowed_target(raw: &str) -> Option<url::Url> {
@@ -134,7 +260,11 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                     if text.ends_with('\n') {
                         text.pop();
                     }
-                    blocks.push(Block::Code { language, text });
+                    blocks.push(Block::Code {
+                        language,
+                        text,
+                        quote_depth,
+                    });
                 }
                 Event::Text(text) => source.push_str(&text),
                 _ => {}
@@ -146,6 +276,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             italic: italic > 0,
             struck: struck > 0,
             monospace: false,
+            color: None,
             link: active_link
                 .as_ref()
                 .is_some_and(|(_, target)| target.is_some())
@@ -192,6 +323,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                 }) = table.take()
                 {
                     blocks.push(Block::Table {
+                        quote_depth,
                         alignment,
                         header,
                         rows,
@@ -344,6 +476,7 @@ mod tests {
         let [
             Block::Text { text: before, .. },
             Block::Table {
+                quote_depth: 0,
                 alignment,
                 header,
                 rows,
@@ -403,6 +536,80 @@ mod tests {
     }
 
     #[test]
+    fn nested_quote_preserves_fences_and_table_cells_without_changing_copy_text() {
+        let blocks = parse(
+            ">> ```js\n>>   const x = 1;\n>> \n>> ```\n>\n> | Left | Right |\n> | --- | --- |\n> | 1 | 2 |\n\nAfter",
+        );
+        let [
+            Block::Code {
+                quote_depth: 2,
+                language,
+                text,
+            },
+            Block::Table {
+                quote_depth: 1,
+                header,
+                rows,
+                ..
+            },
+            Block::Text { text: after, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected reasoning blocks {blocks:?}");
+        };
+        assert_eq!(language, "js");
+        assert_eq!(text, "  const x = 1;\n");
+        assert_eq!(header[0].value, "Left");
+        assert_eq!(rows[0][1].value, "2");
+        assert_eq!(after, "After");
+    }
+
+    #[test]
+    fn fenced_code_keyboard_scroll_stays_in_the_measured_range() {
+        assert_eq!(code_scroll_target("right", 0., 100.), Some(-40.));
+        assert_eq!(code_scroll_target("right", -90., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("left", -20., 100.), Some(0.));
+        assert_eq!(code_scroll_target("end", 0., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("home", -100., 100.), Some(0.));
+        assert_eq!(code_scroll_target("right", 0., 0.), Some(0.));
+        assert_eq!(code_scroll_target("tab", 0., 100.), None);
+    }
+
+    #[test]
+    fn json_fence_matches_bun_roles_and_preserves_all_source_bytes() {
+        use JsonSyntax::*;
+        let text = r#"// note
+{"naïve":"🧪\"","n":-1.25e+3,"ok":true,"none":null}
+/* tail"#;
+        let spans = json_fence_spans(text);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|(range, _)| &text[range.clone()])
+                .collect::<std::string::String>(),
+            text
+        );
+        assert_eq!(
+            spans
+                .into_iter()
+                .filter_map(|(range, role)| Some((&text[range], role?)))
+                .collect::<Vec<_>>(),
+            [
+                ("// note", Comment),
+                (r#""naïve""#, Property),
+                (r#""🧪\"""#, String),
+                (r#""n""#, Property),
+                ("-1.25e+3", Number),
+                (r#""ok""#, Property),
+                ("true", Literal),
+                (r#""none""#, Property),
+                ("null", Literal),
+                ("/* tail", Comment),
+            ]
+        );
+    }
+
+    #[test]
     fn reasoning_fence_language_labels_match_bun_aliases() {
         for (language, label) in [
             ("TS", "TypeScript"),
@@ -419,6 +626,24 @@ mod tests {
         ] {
             assert_eq!(language_label(language), label);
         }
+    }
+
+    #[test]
+    fn keyboard_labels_preserve_unicode_and_exclude_unsafe_link_targets() {
+        let blocks = parse(
+            "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+        );
+        let [Block::Text { text, links, .. }] = blocks.as_slice() else {
+            panic!("expected one reasoning paragraph");
+        };
+        assert_eq!(
+            links
+                .iter()
+                .filter_map(|link| link.label(text))
+                .collect::<Vec<_>>(),
+            ["🧪 source", "✉ mail"]
+        );
+        assert_eq!(links[0].label("short"), None);
     }
 
     #[test]
@@ -458,6 +683,7 @@ mod tests {
             Block::Code {
                 language,
                 text: code,
+                quote_depth: 0,
             },
             Block::Text { text: html, .. },
         ] = blocks.as_slice()
