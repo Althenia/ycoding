@@ -535,7 +535,7 @@ fn catalog_rows(
             }) {
             format!("{name} ({provider})")
         } else {
-            name.into()
+            name
         };
         row.keywords = format!("{provider} {id}");
         row.catalog = true;
