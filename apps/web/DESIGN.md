@@ -878,7 +878,7 @@ Use `src/ui/icon.tsx` for named currentColor SVG actions, with names for control
 
 ## Components
 
-Transcript file attachments use the existing file chip as a named download action. Keep the filename and size visible, and show read failures alongside the attachment. Download uses the active Session and device.
+Transcript file attachments use the existing file chip as a named download action. Keep the filename and size visible, and show read failures alongside the attachment. Download uses the active Session and device. In the Team conversation preview, the file chip opens the owning child Session, where the download action is available.
 
 | Surface | Owner and treatment |
 | --- | --- |
