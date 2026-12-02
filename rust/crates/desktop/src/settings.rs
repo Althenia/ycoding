@@ -389,6 +389,7 @@ mod tests {
                 text: "draft".into(),
                 directory: Some("/srv".into()),
                 created_at: 3,
+                pastes: Vec::new(),
                 picks: Vec::new(),
             },
         );

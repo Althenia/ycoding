@@ -271,6 +271,7 @@ pub(crate) struct DesktopDraft {
     pub(crate) revert: Option<String>,
     pub(crate) restored: Option<Arc<crate::session_tools::UndoDraft>>,
     pub(crate) images: Arc<[crate::ui::DraftImage]>,
+    pub(crate) pastes: Arc<[crate::paste::PastedText]>,
 }
 
 #[derive(Clone)]
@@ -1168,16 +1169,35 @@ impl Workspace {
         {
             restored.append_context(&draft.text, &mut files, &mut agents);
         }
+        let expanded = crate::paste::Expanded::new(
+            &draft.text,
+            progress
+                .desktop
+                .as_ref()
+                .map_or(&[][..], |desktop| &desktop.pastes[..]),
+        );
+        for entry in files.iter_mut().chain(&mut agents) {
+            expanded.shift_mention(&mut entry["mention"]);
+        }
         let images = progress
             .desktop
             .as_ref()
             .map_or(&[][..], |desktop| &desktop.images[..]);
-        if images.iter().any(|image| {
-            image_mention(&draft.text, &image.marker).is_none()
-                || image.png.is_empty()
-                || image.png.len() > crate::ui::DraftImage::MAX_BYTES
-        }) || images.iter().map(|image| image.png.len()).sum::<usize>()
-            > crate::ui::DraftImage::MAX_TOTAL_BYTES
+        let image_mentions = images
+            .iter()
+            .map(|image| {
+                let mut mention = image_mention(&draft.text, &image.marker).ok_or(
+                    WorkspaceError::NotSent("The draft image is missing its text marker."),
+                )?;
+                expanded.shift_mention(&mut mention);
+                Ok(mention)
+            })
+            .collect::<Result<Vec<_>, WorkspaceError>>()?;
+        if images
+            .iter()
+            .any(|image| image.png.is_empty() || image.png.len() > crate::ui::DraftImage::MAX_BYTES)
+            || images.iter().map(|image| image.png.len()).sum::<usize>()
+                > crate::ui::DraftImage::MAX_TOTAL_BYTES
         {
             return Err(WorkspaceError::NotSent(
                 "The draft images or their text markers are invalid.",
@@ -1292,6 +1312,12 @@ impl Workspace {
         }
         let (operation, mut payload) = match &progress.slash_action {
             Some(crate::slash::SlashAction::Backend { name, args }) => {
+                let expanded_command =
+                    crate::slash::composer_slash(&expanded.text, &[name.as_str()]);
+                let args = match &expanded_command {
+                    crate::slash::SlashAction::Backend { args, .. } => args,
+                    _ => args,
+                };
                 let mut payload = json!({"id":draft.message_id,"command":name});
                 if !args.is_empty() {
                     payload["arguments"] = json!(args);
@@ -1300,7 +1326,7 @@ impl Workspace {
             }
             _ => (
                 "session.prompt",
-                json!({"id":draft.message_id,"text":draft.text}),
+                json!({"id":draft.message_id,"text":expanded.text}),
             ),
         };
         // Keep acknowledged staging alive across an explicit retry. Re-uploading all
@@ -1329,9 +1355,7 @@ impl Workspace {
                     value
                 }
             };
-            file["mention"] = image_mention(&draft.text, &image.marker).ok_or(
-                WorkspaceError::NotSent("The draft image is missing its text marker."),
-            )?;
+            file["mention"] = image_mentions[index].clone();
             files.push(file);
         }
         if !files.is_empty() {
@@ -1447,7 +1471,7 @@ impl Workspace {
         if images.is_empty() {
             return Ok(lease.at(draft.session_id.clone()));
         }
-        if !image_receipt_matches(data, &draft.text, images) {
+        if !image_receipt_matches(data, &expanded.text, images, &image_mentions) {
             return Err(WorkspaceError::NotConfirmed(
                 "The backend did not confirm the draft text and managed image attachments.",
             ));
@@ -2509,13 +2533,18 @@ fn image_mention(text: &str, marker: &str) -> Option<Value> {
     Some(json!({"start":start,"end":start + marker.len(),"text":marker}))
 }
 
-fn image_receipt_matches(data: &Value, text: &str, images: &[crate::ui::DraftImage]) -> bool {
+fn image_receipt_matches(
+    data: &Value,
+    text: &str,
+    images: &[crate::ui::DraftImage],
+    mentions: &[Value],
+) -> bool {
     let receipt = &data["data"];
     data["type"] == "user"
         && data["delivery"] == "steer"
         && receipt["text"].as_str() == Some(text)
         && receipt["files"].as_array().is_some_and(|files| {
-            images.iter().all(|image| {
+            images.iter().zip(mentions).all(|(image, mention)| {
                 let name = image_marker_name(&image.marker);
                 files.iter().any(|file| {
                     let content = &file["content"];
@@ -2523,7 +2552,7 @@ fn image_receipt_matches(data: &Value, text: &str, images: &[crate::ui::DraftIma
                         && file["mime"]
                             .as_str()
                             .is_some_and(|mime| mime.starts_with("image/"))
-                        && image_mention(text, &image.marker).as_ref() == file.get("mention")
+                        && Some(mention) == file.get("mention")
                         && content["type"] == "managed"
                         && content["digest"]
                             .as_str()

@@ -1402,6 +1402,21 @@ fn session_display_choices(
     let mut panel = column().child(title("Session display"));
     for (name, options) in [
         (
+            "Large pastes",
+            [
+                (
+                    "paste-compact",
+                    "Compact placeholder",
+                    PresentationChange::CompactPaste(true),
+                ),
+                (
+                    "paste-full",
+                    "Full text",
+                    PresentationChange::CompactPaste(false),
+                ),
+            ],
+        ),
+        (
             "Reasoning",
             [
                 (
