@@ -83,6 +83,7 @@ mod projects;
 mod rail;
 #[cfg(unix)]
 mod recall;
+mod review_dialog;
 #[cfg(unix)]
 mod services;
 #[cfg(unix)]

@@ -83,6 +83,7 @@ struct Fixture {
     prune_proof: bool,
     active_child: bool,
     follow_live: bool,
+    review_form: bool,
 }
 
 impl Fixture {
@@ -96,6 +97,20 @@ impl Fixture {
         let log = self.logs.get(id);
         if self.stall == Some(name) {
             return None;
+        }
+        if self.review_form {
+            let directory = &request["query"]["location"]["directory"];
+            let location =
+                json!({"directory":directory, "project":{"id":"global","directory":directory}});
+            return Some(Ok(match name {
+                "location.get" => json!({"data":location}),
+                "form.request.list" => json!({"location":location, "data":[{
+                    "id":"frm_terminal","sessionID":"global","title":"Choose a label",
+                    "fields":[{"key":"label","title":"Label","type":"string","required":true}]
+                }]}),
+                "session.form.reply" => json!({"data":{}}),
+                _ => return None,
+            }));
         }
         Some(Ok(match name {
             "decision.list" => {
@@ -390,6 +405,8 @@ async fn run(
         assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
         stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{document}",document.len()).as_bytes()).await.unwrap();
     };
+    #[cfg(unix)]
+    let pending_seen = tokio::sync::Notify::new();
     let requests = RefCell::new(Vec::new());
     let peer = async {
         let incoming = listener.accept().await.unwrap();
@@ -457,6 +474,10 @@ async fn run(
                             peer.end(id.into());
                         }
                     } else if let Some(answer) = fixture.handle(name, &value, &mut sends) {
+                        #[cfg(unix)]
+                        if fixture.review_form && name == "session.form.reply" {
+                            pending_seen.notified().await;
+                        }
                         peer.reply(&request, operation, answer);
                     }
                 } else if matches!(action, Decision::Closed(_)) {
@@ -467,6 +488,10 @@ async fn run(
         }
     };
     let command = async {
+        #[cfg(unix)]
+        if fixture.review_form {
+            return review_terminal::interact(address, &pending_seen).await;
+        }
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
             .env_remove("YCODING_PASSWORD")
             .arg(format!("--server=http://{address}"))
@@ -1106,3 +1131,7 @@ async fn decision_follow_observes_typed_live_log_and_reply_before_cancellation()
     assert_eq!(saved["pending"], json!([]));
     assert_eq!(saved["terminalSeen"].as_array().unwrap().len(), 1);
 }
+
+#[cfg(unix)]
+#[path = "decision_cli/review_terminal.rs"]
+mod review_terminal;

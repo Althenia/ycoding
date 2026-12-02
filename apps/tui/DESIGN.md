@@ -87,6 +87,10 @@ Model search rows show the model name first and the provider as a subdued suffix
 
 The terminal design rules in this document remain the surface contract. References below to TypeScript, OpenTUI, Bun commands and removed package paths are historical evidence from the former implementation, not current source locations or executable checks. The current renderer and its tests live in `apps/tui/src`; select the Rust tests for the changed behavior and run `cargo test --locked -p ycoding-tui --bin ycoding-tui <test-name> -- --exact` from the repository root. Rust source and test names establish current implementation coverage; historical references do not.
 
+## Native decision dialog
+
+The pending decision editor shares one centered, square-cornered panel across live and deferred requests. Cap it at 98 columns and 26 rows with a one-cell outer margin when space permits. Use the dialog inset, warning title, primary text for the request and subdued labels for operation, scope and identifiers. Keep full multiline resources, provenance and identifiers in a paged details area. Keep answers, available decisions and the keyboard legend outside that area. On short screens reduce spacing and show a window of choices around the current selection. The marker and primary selection colors identify the chosen action. Tab and Shift+Tab cycle actions, and a click selects its row. Only Ctrl+G confirms. Esc returns to the originating request. Page Up, Page Down and the wheel move through details without changing a decision. Keep validation and submission feedback in the dialog.
+
 ## Scrap debug screen
 
 The command palette exposes **Open scrap screen** in **Debug**. Scrap occupies the terminal canvas and ends with a one-cell elevated footer using subdued text. At standard widths the footer displays `~/code/ycoding` on the left and `esc home` on the right, each inset one cell. At narrow widths keep the return hint visible first. Escape returns to Home. The palette hides Scrap when the last matching built-in directive in `cli.json` disables `ycoding.scrap`.

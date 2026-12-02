@@ -230,8 +230,9 @@ pub(crate) struct DecisionDraft {
     pub request: decision::Pending,
     pub answer: Editor,
     pub selected: Option<usize>,
-    pub scroll: usize,
+    pub scroll: crate::review_dialog::Scroll,
     pub structured: Option<decision::Structured>,
+    feedback: Option<(String, bool)>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -2646,7 +2647,13 @@ impl App {
         {
             return action;
         }
-        let bounded = view::legacy_dialog_geometry(self, dimensions);
+        let bounded = if matches!(self.modal, Modal::Decision)
+            && !matches!(key, Key::Wheel { .. } | Key::Click { .. })
+        {
+            None
+        } else {
+            view::legacy_dialog_geometry(self, dimensions)
+        };
         let key = match (bounded, key) {
             (Some((x, y, width, height)), Key::Wheel { up, row, col }) => {
                 if !(x..x + width).contains(&col) || !(y..y + height).contains(&row) {
@@ -2667,7 +2674,13 @@ impl App {
                     Key::Escape
                 } else if let Some(index) = view::legacy_dialog_index(self, dimensions, row, col) {
                     match &mut self.modal {
-                        Modal::Decision => Key::Tab,
+                        Modal::Decision => {
+                            if let Some(draft) = self.decision_draft.as_mut() {
+                                draft.selected = Some(index);
+                                draft.feedback = None;
+                            }
+                            return Action::None;
+                        }
                         Modal::Approval(selected) => {
                             *selected = index;
                             return Action::None;
@@ -3785,17 +3798,18 @@ impl App {
                     }
                     Key::Enter => {
                         if let Some(request) = self.decisions.get(*selected).cloned() {
-                            if !self
-                                .decision_draft
-                                .as_ref()
-                                .is_some_and(|draft| draft.request.identity == request.identity)
-                            {
+                            if !self.decision_draft.as_ref().is_some_and(|draft| {
+                                draft.request.identity == request.identity
+                                    && draft.request.location == request.location
+                                    && draft.request.same_content(&request)
+                            }) {
                                 self.decision_draft = Some(DecisionDraft {
                                     structured: request.structured(),
+                                    feedback: None,
                                     request,
                                     answer: Editor::default(),
                                     selected: None,
-                                    scroll: 0,
+                                    scroll: crate::review_dialog::Scroll::Row(0),
                                 });
                             }
                             self.modal = Modal::Decision;
@@ -3806,7 +3820,7 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::Decision => return self.edit_decision(key, dimensions.1),
+            Modal::Decision => return self.edit_decision(key, dimensions),
             Modal::Pending(selected) => {
                 match key {
                     Key::Escape => self.modal = Modal::None,
@@ -4940,13 +4954,60 @@ impl App {
         self.modal = Modal::Pending(0);
     }
 
-    fn edit_decision(&mut self, key: Key, height: usize) -> Action {
+    pub(crate) fn review_feedback<'a>(&self, draft: &'a DecisionDraft) -> Option<(&'a str, bool)> {
+        let identity = Identity::Decision(draft.request.identity.clone());
+        if matches!(&self.busy, Some(Mutation::Control(active, _)) if *active == identity) {
+            return Some(("Submitting decision…", false));
+        }
+        if self.uncertain.contains(&identity) {
+            return Some((
+                "Decision outcome uncertain. This request will not be repeated.",
+                true,
+            ));
+        }
+        if let Some((message, danger)) = &draft.feedback {
+            return Some((message, *danger));
+        }
+        if !self.online || !self.fresh || (draft.request.location.is_some() && !self.forms_fresh) {
+            return Some(("Waiting for current request state", false));
+        }
+        if !self.decisions.iter().any(|item| {
+            item.identity == draft.request.identity && item.same_content(&draft.request)
+        }) {
+            return Some(("Request is no longer current", true));
+        }
+        None
+    }
+
+    fn decision_notice(&mut self, text: impl Into<String>, danger: bool) {
+        let text = text.into();
+        if let Some(draft) = &mut self.decision_draft {
+            draft.feedback = Some((text.clone(), danger));
+        }
+        self.status(text, danger);
+    }
+
+    fn edit_decision(&mut self, key: Key, size: (usize, usize)) -> Action {
+        if matches!(key, Key::PageUp | Key::PageDown) {
+            let offset = crate::review_dialog::layout(self, size).page_offset(key == Key::PageDown);
+            if let Some(draft) = &mut self.decision_draft {
+                draft.scroll = crate::review_dialog::Scroll::Row(offset);
+            }
+            return Action::None;
+        }
         let Some(draft) = self.decision_draft.as_mut() else {
             self.modal = Modal::None;
             return Action::None;
         };
         match key {
-            Key::Escape => self.modal = Modal::Decisions(0),
+            Key::Escape => {
+                let index = self
+                    .decisions
+                    .iter()
+                    .position(|item| item.identity == draft.request.identity)
+                    .unwrap_or(0);
+                self.modal = Modal::Decisions(index);
+            }
             Key::Ctrl('o') => {
                 let current = self.decisions.iter().any(|current| {
                     current.identity == draft.request.identity
@@ -4961,16 +5022,22 @@ impl App {
                 {
                     return Action::OpenUrl(url);
                 }
-                self.status("No current external link is available", true);
+                self.decision_notice("No current external link is available", true);
             }
-            Key::PageUp => draft.scroll = draft.scroll.saturating_sub((height / 4).max(1)),
-            Key::PageDown => draft.scroll = draft.scroll.saturating_add((height / 4).max(1)),
-            Key::Tab => {
-                draft.selected = Some(
-                    draft
-                        .selected
-                        .map_or(0, |i| (i + 1) % draft.request.actions.len()),
-                )
+            Key::Tab | Key::BackTab => {
+                let count = draft.request.actions.len();
+                if count > 0 {
+                    draft.selected = Some(if key == Key::BackTab {
+                        draft
+                            .selected
+                            .unwrap_or(0)
+                            .checked_sub(1)
+                            .unwrap_or(count - 1)
+                    } else {
+                        draft.selected.map_or(0, |index| (index + 1) % count)
+                    });
+                    draft.feedback = None;
+                }
             }
             Key::Ctrl('g') => {
                 let identity = draft.request.identity.clone();
@@ -4979,15 +5046,18 @@ impl App {
                     .iter()
                     .find(|entry| entry.identity == identity)
                 else {
-                    self.status("That request is not pending in the current view", true);
+                    self.decision_notice("That request is not pending in the current view", true);
                     return Action::None;
                 };
                 if current.location.is_some() && !self.forms_fresh {
-                    self.status("Waiting for fresh Location Forms; nothing was sent", false);
+                    self.decision_notice(
+                        "Waiting for fresh Location Forms; nothing was sent",
+                        false,
+                    );
                     return Action::None;
                 }
                 if !current.same_content(&draft.request) {
-                    self.status("The request changed; reopen it before answering", true);
+                    self.decision_notice("The request changed; reopen it before answering", true);
                     return Action::None;
                 }
                 let action = draft.selected.and_then(|i| draft.request.actions.get(i));
@@ -4996,7 +5066,7 @@ impl App {
                     .iter()
                     .position(|candidate| Some(candidate) == action)
                 else {
-                    self.status("Choose an action with Tab before confirming", true);
+                    self.decision_notice("Choose an action with Tab before confirming", true);
                     return Action::None;
                 };
                 let answer = if current.actions[selected] == "Reply" {
@@ -5004,7 +5074,7 @@ impl App {
                         Some(structured) => match structured.answer() {
                             Ok(answer) => answer,
                             Err(error) => {
-                                self.status(error.to_string(), true);
+                                self.decision_notice(error.to_string(), true);
                                 return Action::None;
                             }
                         },
@@ -5016,25 +5086,29 @@ impl App {
                 return match current.control(selected, &answer) {
                     Ok(call) => Action::Control(Identity::Decision(identity), call, "Decision"),
                     Err(error) => {
-                        self.status(error.to_string(), true);
+                        self.decision_notice(error.to_string(), true);
                         Action::None
                     }
                 };
             }
-            key if draft.structured.is_some() => {
+            key => {
                 if let Some(structured) = &mut draft.structured {
-                    if matches!(key, Key::Ctrl('n' | 'p')) {
-                        draft.scroll = 0;
+                    match key {
+                        Key::Ctrl('n' | 'p') => draft.scroll = crate::review_dialog::Scroll::Row(0),
+                        Key::Up | Key::Down => {
+                            draft.scroll = crate::review_dialog::Scroll::FocusedOption
+                        }
+                        _ => {}
                     }
+                    draft.feedback = None;
                     structured.key(key);
+                } else if draft.request.plain_answer {
+                    draft.feedback = None;
+                    draft
+                        .answer
+                        .edit(if key == Key::Enter { Key::Newline } else { key });
                 }
             }
-            key if draft.request.input_hint.is_some() => {
-                draft
-                    .answer
-                    .edit(if key == Key::Enter { Key::Newline } else { key })
-            }
-            _ => {}
         }
         Action::None
     }
@@ -5183,6 +5257,8 @@ impl App {
         {
             if !draft.request.same_content(current) {
                 draft.structured = current.structured();
+                draft.scroll = crate::review_dialog::Scroll::Row(0);
+                draft.feedback = None;
                 draft.answer.clear();
                 draft.selected = None;
             }
@@ -7065,6 +7141,12 @@ async fn connected(
                             }
                             (Mutation::Control(identity,label),Err(error))=>{
                                 if matches!(&identity,Identity::Model(..)|Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
+                                if let Identity::Decision(id) = &identity
+                                    && let Some(draft) = &mut app.decision_draft
+                                    && &draft.request.identity == id
+                                {
+                                    draft.feedback = Some((format!("{label} {}", error.description()), true));
+                                }
                                 if matches!(error,Settlement::Unknown) {app.uncertain.insert(identity);}
                                 needs_sync|=app.id.is_some();
                                 app.status(format!("{label} {}",error.description()),true);
@@ -7422,6 +7504,8 @@ fn create_identity(location: &Location) -> Identity {
 
 #[cfg(test)]
 mod oracle;
+#[cfg(test)]
+mod review_dialog_tests;
 
 #[cfg(test)]
 mod tests {
@@ -12662,10 +12746,11 @@ mod tests {
         app.modal = Modal::Decision;
         app.decision_draft = Some(DecisionDraft {
             structured: request.structured(),
+            feedback: None,
             request,
             answer: Editor::default(),
             selected: None,
-            scroll: 0,
+            scroll: crate::review_dialog::Scroll::Row(0),
         });
         assert!(
             matches!(app.edit(Key::Ctrl('o'),(100,30)),Action::OpenUrl(url) if url=="https://example.test/authorize")
@@ -12676,10 +12761,11 @@ mod tests {
         app.decisions = vec![request.clone()];
         app.decision_draft = Some(DecisionDraft {
             structured: request.structured(),
+            feedback: None,
             request,
             answer: Editor::default(),
             selected: None,
-            scroll: 0,
+            scroll: crate::review_dialog::Scroll::Row(0),
         });
         assert!(matches!(app.edit(Key::Ctrl('o'), (100, 30)), Action::None));
     }
