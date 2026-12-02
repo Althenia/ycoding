@@ -233,7 +233,7 @@ pub(crate) fn choose_catalog_model(
         return Err(Stage::Profile(model));
     };
     if current["providerID"] == model["providerID"]
-        && current["id"] == model["id"]
+        && (current["id"] == model["id"] || current["profile"].is_string())
         && current["profile"].as_str() != profile.as_deref()
     {
         return Err(Stage::Profile(model));
@@ -788,6 +788,11 @@ mod tests {
         let stale = json!({"providerID":"p","id":"m","profile":"missing"});
         assert!(matches!(
             choose_catalog_model(named, &stale, None),
+            Err(Stage::Profile(_))
+        ));
+        let default_only = json!({"providerID":"p","id":"another","enabled":true});
+        assert!(matches!(
+            choose_catalog_model(default_only, &stale, None),
             Err(Stage::Profile(_))
         ));
     }
