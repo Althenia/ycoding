@@ -130,6 +130,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const [dotsConnection, setDotsConnection] = createSignal<HTMLElement>()
   let closeSessionsSheet: (() => void) | undefined
   let navTrigger: HTMLButtonElement | undefined
+  let workspaceNavTrigger: HTMLButtonElement | undefined
   let drawer: HTMLDivElement | undefined
   let drawerTop = 0
   const closeNav = () => {
@@ -299,8 +300,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const conversationHidden = () => view() !== "/remote/session" || !ownsSessionRoute() || routeError() !== undefined || (officeShown() && selected())
   const openNewSession = (source?: "sessions") => {
     if (!canCreateSession()) return
+    const opener = navOpen() ? navTrigger : undefined
     closeNav()
-    void navigate({ to: "/remote", search: { ...(source === undefined ? {} : { ...(state().selectedWorkspaceID === undefined ? {} : { workspace_id: state().selectedWorkspaceID }), source }), device_id: state().activeDeviceID } })
+    void navigate({ to: "/remote", search: { ...(source === undefined ? {} : { ...(state().selectedWorkspaceID === undefined ? {} : { workspace_id: state().selectedWorkspaceID }), source }), device_id: state().activeDeviceID } }).then(() => {
+      if (opener && !opener.isConnected && view() === "/remote" && document.activeElement === document.body) {
+        workspaceNavTrigger?.focus({ preventScroll: true })
+      }
+    })
   }
   const newChatShortcut = (event: KeyboardEvent) => {
     if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.isComposing) return
@@ -593,6 +599,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             <SessionPanel project={sessionProject} onSelectSession={openSession} />
           </>} activityBar={<SharedActivityBar label="Remote workspace" items={activityItems()} onNavigate={(item) => void navigate({ href: item.href })} />} railNavigation={view() !== "/remote/session" && state().activeSessionID !== undefined ? <ResumeSession view={view()} /> : undefined} topHeader={<><Show when={view() !== "/remote/session"}><RemoteHeader
           navExpanded={navOpen() && !navClosing()}
+          navTriggerRef={(element) => { workspaceNavTrigger = element }}
           onOpenNav={openSessionsNavigation}
           onOpenSession={openSession}
           onOpenUsage={openUsage}
@@ -878,6 +885,7 @@ const noSessionTitle = "No session selected"
 
 function RemoteHeader(props: {
   readonly navExpanded: boolean
+  readonly navTriggerRef: (element: HTMLButtonElement) => void
   readonly onOpenNav: (trigger: HTMLButtonElement) => void
   readonly onOpenSession: (sessionID: string) => void
   readonly onOpenUsage: (deviceID: string) => void
@@ -908,6 +916,7 @@ function RemoteHeader(props: {
     <header class="app-header" data-toast-clearance>
       <div class="app-header__inner">
         <button
+          ref={props.navTriggerRef}
           type="button"
           class="button button--ghost button--icon app-header__menu"
           aria-label="Open sessions"

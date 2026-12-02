@@ -142,7 +142,7 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`document.querySelector('.telemetry-consent')?.innerText ?? ''`)).toContain("Nothing leaves your machine.")
       await page.evaluate(`document.querySelectorAll('.telemetry-consent button')[0].click()`)
       for (let attempt = 0; attempt < 30 && await page.evaluate(`document.querySelector('.telemetry-consent') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
-      expect(await page.evaluate(`window.requestLog.find(request => request.operation === 'machine.telemetry.consent.set')?.input`)).toEqual({ enabled: true, noticeVersion: 1 })
+      expect(await page.evaluate(`window.requestLog.find(request => request.operation === 'telemetry.consent.set')?.input`)).toEqual({ enabled: true, noticeVersion: 1 })
       expect(await page.evaluate(`document.querySelector('.telemetry-consent') === null`)).toBe(true)
     } finally { await page.close() }
 
@@ -150,7 +150,7 @@ describe("remote shell layout", () => {
     try {
       await second.evaluate(`document.querySelectorAll('.telemetry-consent button')[1].click()`)
       for (let attempt = 0; attempt < 30 && await second.evaluate(`document.querySelector('.telemetry-consent') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
-      expect(await second.evaluate(`window.requestLog.find(request => request.operation === 'machine.telemetry.consent.set')?.input`)).toEqual({ enabled: false, noticeVersion: 1 })
+      expect(await second.evaluate(`window.requestLog.find(request => request.operation === 'telemetry.consent.set')?.input`)).toEqual({ enabled: false, noticeVersion: 1 })
       expect(await second.evaluate(`document.querySelector('.telemetry-consent') === null`)).toBe(true)
     } finally { await second.close() }
   }, 20_000)
