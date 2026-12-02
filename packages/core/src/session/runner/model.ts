@@ -246,7 +246,7 @@ export const fromCatalogModel = (
   _connection?: IntegrationConnection.Info,
   snapshot?: Integration.Snapshot,
 ): Effect.Effect<Model, UnsupportedPackageError | ReconnectRequiredError | Provider.RetiredError> => {
-  const retiredID = [model.providerID, snapshot?.credential?.integrationID].find((id) => id !== undefined && Provider.isRetiredID(id))
+  const retiredID = [model.providerID, snapshot?.credential?.integrationID].find((id) => id !== undefined && Provider.isRetiredRouteID(id))
   if (retiredID !== undefined) return Effect.fail(new Provider.RetiredError({ providerID: retiredID }))
   const packageName = Provider.packageName(model.package)
   const source = packageName === "@ai-sdk/anthropic" ? claudeCodeCredentialSource(credential) : undefined
@@ -512,7 +512,7 @@ export const resolve = (
     ),
   )
 
-export const supported = (model: CatalogModel.Info) => !Provider.isRetiredID(model.providerID) && Boolean(model.package)
+export const supported = (model: CatalogModel.Info) => !Provider.isRetiredRouteID(model.providerID) && Boolean(model.package)
 
 export const selection = Effect.fn("SessionRunnerModel.selection")(function* (
   session: SessionSchema.Info,
@@ -520,7 +520,7 @@ export const selection = Effect.fn("SessionRunnerModel.selection")(function* (
 ) {
   const defaultSelection = session.model ? undefined : yield* catalog.defaultSelection()
   const configured = session.model ?? defaultSelection
-  if (configured && Provider.isRetiredID(configured.providerID))
+  if (configured && Provider.isRetiredRouteID(configured.providerID))
     return yield* new Provider.RetiredError({ providerID: configured.providerID })
   const defaultModel = configured ? undefined : yield* catalog.default()
   const model = configured
@@ -555,7 +555,7 @@ export const make = (
       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session, options) {
         if (standalone) {
           if (!session.model) return yield* new ModelNotSelectedError({ sessionID: session.id })
-          if (Provider.isRetiredID(session.model.providerID))
+          if (Provider.isRetiredRouteID(session.model.providerID))
             return yield* new Provider.RetiredError({ providerID: session.model.providerID })
           if (session.model.profile === undefined)
             return yield* new ProfileUnavailableError({ providerID: session.model.providerID, profile: "" })

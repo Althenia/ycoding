@@ -478,13 +478,34 @@ impl Service {
         let _selection = boundary.selection(input.child_id);
         self.switchable(input.parent_id, input.child_id)?;
         let expected_binding = self.sessions.profile_binding(input.child_id)?;
-        let resolved = input.resolver.resolve(input.model, None)?;
+        let external = crate::tools::builtin::antigravity::selected(input.model);
+        let resolved = if external {
+            None
+        } else {
+            Some(input.resolver.resolve(input.model, None)?)
+        };
         let _boundary = boundary.boundary_guard(input.child_id).await;
         let _lock = self.lock(input.child_id.as_lossless()).await;
         self.switchable(input.parent_id, input.child_id)?;
         if let Some(authorize) = input.authorize.take() {
             authorize.into_inner().await?;
         }
+        let resolved = match resolved {
+            Some(resolved) => resolved,
+            None => {
+                let child = self
+                    .sessions
+                    .get(input.child_id)?
+                    .ok_or_else(|| Error::SessionNotFound(input.child_id.clone()))?;
+                if child.model.as_ref() != Some(input.expected_model) {
+                    return Err(Error::Conflict("The child's expected model changed before selection; read the child and retry".into()));
+                }
+                input
+                    .resolver
+                    .resolve_antigravity(&child, input.model, None)
+                    .await?
+            }
+        };
         self.select_model_at_boundary(&input, &resolved, expected_binding.as_ref())
             .await
     }
@@ -519,9 +540,16 @@ impl Service {
                 });
             }
         }
-        let committed = input
-            .resolver
-            .resolve(input.model, resolved.binding.as_ref())?;
+        let committed = if crate::tools::builtin::antigravity::selected(input.model) {
+            input
+                .resolver
+                .resolve_antigravity(&session, input.model, Some(resolved))
+                .await?
+        } else {
+            input
+                .resolver
+                .resolve(input.model, resolved.binding.as_ref())?
+        };
         if committed.digest != resolved.digest {
             return Err(conflict());
         }

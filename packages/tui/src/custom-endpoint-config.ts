@@ -2,7 +2,7 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import { isBuiltInProvider } from "@ycoding-ai/client"
-import { isRetiredID } from "@ycoding-ai/schema/provider"
+import { isRetiredRouteID } from "@ycoding-ai/schema/provider"
 
 export async function writeCustomEndpoint(configDir: string, result: {
   baseURL: string
@@ -14,7 +14,7 @@ export async function writeCustomEndpoint(configDir: string, result: {
   models?: { id: string; modelID?: string; name?: string; family?: string; api?: "chat" | "responses"; disabled?: boolean; tools?: boolean }[]
 }) {
   const providerID = result.provider?.trim() || (result.worker ? "runpod" : "custom-openai")
-  if (isRetiredID(providerID)) throw new Error("Provider no longer supported")
+  if (isRetiredRouteID(providerID)) throw new Error("Provider no longer supported")
   if (isBuiltInProvider(providerID)) throw new Error("Choose a name other than a built-in provider ID")
   const configFiles = ["ycoding.json", "ycoding.jsonc"]
   const configPath = await configFiles.reduce<Promise<string | undefined>>(async (previous, filename) => {

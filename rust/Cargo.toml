@@ -28,6 +28,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
+agent-client-protocol = { version = "=5.6.1", default-features = false }
 block2 = "=0.6.2"
 objc2 = "=0.6.5"
 jsonschema = { version = "=0.58.6", default-features = false }
@@ -74,13 +75,14 @@ prost-build = { version = "0.14", default-features = false }
 qrcodegen = { version = "=1.8.0", default-features = false }
 redb = { version = "4.3", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"] }
-rmcp = { version = "=3.5.1", default-features = false, features = ["client", "auth", "elicitation", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
+rmcp = { version = "=3.5.1", default-features = false, features = ["client", "server", "auth", "elicitation", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 symphonia = { version = "=0.5.5", default-features = false, features = ["mp3"] }
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1.53", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "=0.7.20", default-features = false, features = ["compat"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tree-sitter = { version = "=0.25.10", default-features = false, features = ["std"] }
 tree-sitter-bash = { version = "=0.25.0", default-features = false }

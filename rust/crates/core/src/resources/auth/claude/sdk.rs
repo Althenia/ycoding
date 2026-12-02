@@ -1,15 +1,21 @@
-use super::{Error, Source};
-use crate::resources::{
-    catalog::{empty_model, models_dev, object},
-    credential,
+use super::{
+    Error, Source,
+    adapter::{Adapter, Binding, PREFIX},
+    stream::{Stream, invalid},
 };
-use serde::Deserialize;
-use serde_json::json;
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use crate::resources::catalog::object;
+use crate::resources::{catalog::models_dev, credential, provider_mcp};
+use crate::tools::context::{Context, policy::LeafPolicy};
+use agent_client_protocol::v1::schema;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
-    process::{ChildStdin, ChildStdout},
     sync::{Mutex, mpsc, watch},
+    task::JoinHandle,
 };
 use ycoding_ai::{
     Error as AiError,
@@ -18,20 +24,13 @@ use ycoding_ai::{
         LanguageAttempt, LanguageFuture, ProcessInput, Protocol, Route, StreamParser, Transport,
     },
 };
-use ycoding_schema::{DomainEncode, JsonValue, model, provider};
+use ycoding_schema::{DomainEncode, JsonValue, model};
 
 pub(crate) const PACKAGE: &str = "@ycoding-ai/ai/providers/claude-agent";
-const LIMIT: u64 = 1024 * 1024;
-const BRIDGE_FAILED: Error = Error::ClaudeAgent(
-    "Claude Agent SDK stopped without a valid reply; check the Bun runtime, SDK, and Claude Code installation",
-);
 
 #[derive(Clone)]
 pub(crate) struct Sdk {
-    runtime: PathBuf,
-    bun: bool,
-    executable: PathBuf,
-    module: PathBuf,
+    adapter: Adapter,
     sessions: Arc<Mutex<BTreeMap<ycoding_schema::LosslessString, SessionSlot>>>,
 }
 
@@ -56,316 +55,35 @@ async fn wait_cancelled(receiver: &mut watch::Receiver<bool>) {
 }
 
 struct Session {
-    process: AgentProcess,
-    fingerprint: serde_json::Value,
-    history: Vec<serde_json::Value>,
-    assistant: serde_json::Value,
-    tools_pending: bool,
+    native: Native,
+    fingerprint: Value,
+    history: Vec<Value>,
+    assistant: Value,
     last_used: std::time::Instant,
 }
 
-struct AgentProcess {
-    _child: crate::platform::process::tree::Owned,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-impl AgentProcess {
-    async fn interrupt(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self._child.id() {
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-            let _ = tokio::time::timeout(Duration::from_secs(2), self._child.wait()).await;
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            let _ = self._child.wait().await;
-        }
-    }
-
-    async fn send(&mut self, input: serde_json::Value) -> Result<(), Error> {
-        let mut input = serde_json::to_vec(&input).map_err(|_| Error::Rejected)?;
-        if input.len() as u64 > LIMIT {
-            return Err(Error::Rejected);
-        }
-        input.push(b'\n');
-        self.input
-            .write_all(&input)
-            .await
-            .map_err(|_| Error::Rejected)
-    }
-
-    async fn receive(&mut self) -> Result<serde_json::Value, Error> {
-        let mut line = Vec::new();
-        (&mut self.output)
-            .take(LIMIT + 1)
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|_| BRIDGE_FAILED)?;
-        if line.len() as u64 > LIMIT || line.last() != Some(&b'\n') {
-            return Err(BRIDGE_FAILED);
-        }
-        let value: serde_json::Value = serde_json::from_slice(&line).map_err(|_| BRIDGE_FAILED)?;
-        if let Some(error) = value.get("error") {
-            return Err(match error.as_str() {
-                Some("sdk-version") => {
-                    Error::ClaudeAgent("Claude Agent SDK 0.3.280 or newer is required")
-                }
-                Some("sdk-load" | "sdk-mcp") => Error::ClaudeAgent(
-                    "Claude Agent SDK could not load its runtime or MCP dependencies; check the SDK installation",
-                ),
-                Some("cli-start") => Error::ClaudeAgent(
-                    "Claude Code could not start an Agent SDK session; check the CLI and SDK versions",
-                ),
-                Some("cli-version") => Error::ClaudeAgent(
-                    "Claude Code reported a different version in the Agent SDK session; check the configured executable",
-                ),
-                Some("cli-hooks") => Error::ClaudeAgent(
-                    "Claude Code did not apply YCoding's model and tool controls; check the CLI and SDK versions",
-                ),
-                Some("session-account") => Error::ClaudeAgent(
-                    "Claude Code did not confirm subscription authentication in the Agent SDK session; reconnect the selected profile",
-                ),
-                Some("model-capability") => Error::ClaudeAgent(
-                    "Claude Code did not confirm the selected model or effort; refresh models and select them again",
-                ),
-                Some("model-changed") => Error::ClaudeAgent(
-                    "Claude Code changed the selected model; refresh models and select the intended model again",
-                ),
-                Some("turn-auth") => Error::ClaudeAgent(
-                    "Claude Code authentication failed. Reconnect the selected Claude Code profile.",
-                ),
-                Some("turn-account") => Error::ClaudeAgent(
-                    "Claude Code could not use the selected subscription; check its account, organization, or billing status",
-                ),
-                Some("turn-rate-limit") => Error::ClaudeAgent(
-                    "Claude Code reached a subscription rate limit; check usage before retrying",
-                ),
-                Some("turn-provider") => Error::ClaudeAgent(
-                    "The Claude service returned an error; retry once it is available",
-                ),
-                Some("turn-request") => {
-                    Error::ClaudeAgent("The Claude service rejected the request as invalid")
-                }
-                Some("turn-request-tool-schema") => {
-                    Error::ClaudeAgent("The Claude service rejected a tool input schema")
-                }
-                Some("turn-request-thinking-budget") => {
-                    Error::ClaudeAgent("The Claude service rejected the thinking token budget")
-                }
-                Some("turn-request-output-budget") => Error::ClaudeAgent(
-                    "The Claude service rejected the output token limit (max_tokens)",
-                ),
-                Some("turn-request-model") => {
-                    Error::ClaudeAgent("The Claude service rejected the request's model field")
-                }
-                Some("turn-request-metadata") => {
-                    Error::ClaudeAgent("The Claude service rejected the request metadata")
-                }
-                Some("turn-request-system") => {
-                    Error::ClaudeAgent("The Claude service rejected the system prompt field")
-                }
-                Some("turn-effort") => Error::ClaudeAgent(
-                    "The Claude service rejected the selected effort because thinking was disabled",
-                ),
-                Some("turn-context") => Error::ClaudeAgent(
-                    "The Claude service rejected the request because the prompt was too long",
-                ),
-                Some("turn-setup") => Error::ClaudeAgent(
-                    "Claude Code could not prepare the turn for the selected model and profile",
-                ),
-                Some("turn-tool") => Error::ClaudeAgent(
-                    "Claude Code did not complete the turn with the tools approved by YCoding",
-                ),
-                Some("turn-stream") => {
-                    Error::ClaudeAgent("Claude Code did not return a consistent response stream")
-                }
-                Some("turn-result") => {
-                    Error::ClaudeAgent("Claude Code did not return a successful turn result")
-                }
-                _ => BRIDGE_FAILED,
-            });
-        }
-        Ok(value)
-    }
+struct Native {
+    session: super::adapter::Session,
+    bridge: Option<provider_mcp::Bridge>,
+    tools: BTreeMap<String, String>,
+    version: String,
+    turn: Option<Turn>,
 }
 
-#[derive(Deserialize)]
-struct Models {
-    models: Vec<Discovered>,
-}
-
-#[derive(Deserialize)]
-struct Discovered {
-    id: String,
-    name: String,
-    resolved: String,
-    efforts: Vec<String>,
-    context: i64,
+struct Turn {
+    request: JoinHandle<agent_client_protocol::Result<schema::PromptResponse>>,
+    stream: Stream,
+    proposals: VecDeque<provider_mcp::Proposal>,
+    awaiting: Option<provider_mcp::Proposal>,
 }
 
 impl Sdk {
     pub(super) async fn from_environment(
         env: &BTreeMap<String, String>,
     ) -> Result<Self, &'static str> {
-        // Unix process groups let cancellation stop the SDK and CLI together.
-        if !cfg!(unix) {
-            return Err("Claude Code model execution requires macOS or Linux");
-        }
-        let (program, bun, unavailable) = match env.get("YCODING_CLAUDE_NODE") {
-            Some(node) => (
-                node.as_str(),
-                false,
-                "The configured Node.js executable is unavailable",
-            ),
-            None => ("bun", true, "Bun is unavailable for the Claude Agent SDK"),
-        };
-        let runtime = super::executable_on_path(program, env)
-            .filter(|path| path.is_file())
-            .ok_or(unavailable)?;
-        let module = match env.get("YCODING_CLAUDE_AGENT_SDK") {
-            Some(value) => {
-                let path = PathBuf::from(value);
-                if !path.is_absolute() || !path.join("package.json").is_file() {
-                    return Err("YCODING_CLAUDE_AGENT_SDK does not name an installed package");
-                }
-                path
-            }
-            None if bun => {
-                let home = env
-                    .get("HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-                    .filter(|home| home.is_absolute() && home.is_dir())
-                    .ok_or("Bun's global SDK installation is unavailable")?;
-                let mut command = tokio::process::Command::new(&runtime);
-                command
-                    .args([
-                        "--no-env-file",
-                        "pm",
-                        "ls",
-                        "--global",
-                        "@anthropic-ai/claude-agent-sdk",
-                    ])
-                    .current_dir("/")
-                    .env_clear()
-                    .env("HOME", home)
-                    .envs(env.iter().filter(|(key, _)| {
-                        matches!(key.as_str(), "XDG_CONFIG_HOME" | "BUN_INSTALL")
-                    }))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                #[cfg(unix)]
-                command.process_group(0);
-                let listing = tokio::time::timeout(Duration::from_secs(5), async {
-                    let mut child = crate::platform::process::tree::Owned::new(
-                        command.spawn().ok()?,
-                        cfg!(unix),
-                    );
-                    let stdout = child.stdout.take()?;
-                    let mut listing = String::new();
-                    let size = stdout.take(LIMIT).read_to_string(&mut listing).await.ok()?;
-                    if size as u64 == LIMIT || !child.wait().await.ok()?.success() {
-                        return None;
-                    }
-                    Some(listing)
-                })
-                .await
-                .ok()
-                .flatten();
-                let path = listing
-                    .and_then(|listing| {
-                        listing
-                            .lines()
-                            .next()?
-                            .rsplit_once(" node_modules")
-                            .map(|(root, _)| PathBuf::from(root))
-                    })
-                    .filter(|root| root.is_absolute())
-                    .ok_or("Bun's global SDK installation is unavailable")?
-                    .join("node_modules/@anthropic-ai/claude-agent-sdk");
-                if !path.join("package.json").is_file() {
-                    return Err("Claude Agent SDK is not installed in Bun's global packages");
-                }
-                path
-            }
-            None => runtime
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map(|prefix| prefix.join("lib/node_modules/@anthropic-ai/claude-agent-sdk"))
-                .filter(|path| path.join("package.json").is_file())
-                .ok_or("Claude Agent SDK is not installed for the configured Node.js")?,
-        };
         Ok(Self {
-            runtime,
-            bun,
-            executable: env
-                .get("YCODING_CLAUDE_EXECUTABLE")
-                .map(PathBuf::from)
-                .or_else(|| super::executable_on_path("claude", env))
-                .unwrap_or_default(),
-            module,
+            adapter: Adapter::locate(env)?,
             sessions: Default::default(),
-        })
-    }
-
-    async fn request(
-        &self,
-        source: &Source,
-        selected: &credential::Info,
-        mut input: serde_json::Value,
-        duration: Duration,
-    ) -> Result<serde_json::Value, Error> {
-        self.bind(source, selected, &mut input).await?;
-        tokio::time::timeout(duration, async {
-            let mut process = self.open()?;
-            process.send(input).await?;
-            process.receive().await
-        })
-        .await
-        .map_err(|_| {
-            Error::ClaudeAgent("Claude Code did not finish its capability check in time")
-        })?
-    }
-
-    async fn bind(
-        &self,
-        source: &Source,
-        selected: &credential::Info,
-        input: &mut serde_json::Value,
-    ) -> Result<(), Error> {
-        let (directory, executable, preflight) =
-            source.cli_binding(selected, &self.executable).await?;
-        let (major, minor, patch) = preflight.version();
-        input["directory"] = json!(directory);
-        input["claude"] = json!(executable);
-        input["sdk"] = json!(self.module);
-        input["version"] = json!(format!("{major}.{minor}.{patch}"));
-        Ok(())
-    }
-
-    fn open(&self) -> Result<AgentProcess, Error> {
-        let mut command = tokio::process::Command::new(&self.runtime);
-        if self.bun {
-            command.args(["--no-install", "--no-env-file"]);
-        }
-        command
-            .args(["--input-type=module", "-e", include_str!("agent.mjs")])
-            .current_dir("/")
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = crate::platform::process::tree::Owned::new(
-            command.spawn().map_err(|_| Error::ClaudeCliUnavailable)?,
-            cfg!(unix),
-        );
-        Ok(AgentProcess {
-            input: child.stdin.take().ok_or(Error::ClaudeCliUnavailable)?,
-            output: BufReader::new(child.stdout.take().ok_or(Error::ClaudeCliUnavailable)?),
-            _child: child,
         })
     }
 
@@ -394,8 +112,8 @@ impl Sdk {
         let slot = self.sessions.lock().await.remove(id);
         if let Some(slot) = slot {
             slot.cancelled.send_replace(true);
-            if let Some(mut session) = slot.state.lock().await.take() {
-                session.process.interrupt().await;
+            if let Some(session) = slot.state.lock().await.take() {
+                session.native.close(true).await;
             }
         }
     }
@@ -406,8 +124,8 @@ impl Sdk {
             slot.cancelled.send_replace(true);
         }
         for slot in slots.values() {
-            if let Some(mut session) = slot.state.lock().await.take() {
-                session.process.interrupt().await;
+            if let Some(session) = slot.state.lock().await.take() {
+                session.native.close(true).await;
             }
         }
     }
@@ -418,23 +136,49 @@ impl Sdk {
         selected: &credential::Info,
         info: &model::Info,
     ) -> Result<(), Error> {
-        let selector = selector(info).ok_or(Error::ClaudeCliIncompatible)?;
-        let input = json!({ "model": selector, "resolved": info.model_id.as_str(), "effort": effort(info) });
-        let mut input = input;
-        if effort(info).is_none() {
-            input
-                .as_object_mut()
-                .ok_or(Error::ClaudeCliIncompatible)?
-                .remove("effort");
+        let id = info.model_id.as_str().ok_or(Error::ClaudeCliIncompatible)?;
+        if info.limit.context.get() <= 0 {
+            return Err(Error::ClaudeAgent(
+                "The selected Claude model has no verified context limit",
+            ));
         }
-        let response = self
-            .request(source, selected, input, Duration::from_secs(10))
+        if id.is_empty() {
+            return Err(Error::ClaudeCliIncompatible);
+        }
+        self.adapter.bind(source, selected).await.map(|_| ())
+    }
+
+    pub(crate) async fn verify_selection(
+        &self,
+        host: &crate::resources::model::ClaudeHost,
+        selected: &credential::Info,
+        info: &model::Info,
+        context: &Context,
+    ) -> Result<(), Error> {
+        let model = info.model_id.as_str().ok_or(Error::ClaudeCliIncompatible)?;
+        let policy = host.policy.clone().ok_or(Error::ClaudeCliIncompatible)?;
+        let runtime = std::env::current_exe().map_err(|_| Error::ClaudeCliIncompatible)?;
+        let binding = self
+            .adapter
+            .bind(host.accounts.cli_source(), selected)
             .await?;
-        if response["ready"] == true {
-            Ok(())
-        } else {
-            Err(Error::ClaudeCliIncompatible)
-        }
+        self.adapter
+            .open(
+                &binding,
+                model,
+                effort(info),
+                None,
+                None,
+                Vec::new(),
+                (context, policy, runtime),
+            )
+            .await?
+            .close(false)
+            .await?;
+        host.credentials
+            .current_account(selected)
+            .map_err(|_| Error::Rejected)?;
+        Ok(())
     }
 
     pub(crate) async fn discover(
@@ -443,96 +187,104 @@ impl Sdk {
         selected: &credential::Info,
         baseline: &[model::Info],
     ) -> Result<Vec<model::Info>, models_dev::Error> {
-        let result = self
-            .request(source, selected, json!({}), Duration::from_secs(30))
+        let unavailable = |_| models_dev::Error::Request;
+        let binding = self
+            .adapter
+            .bind(source, selected)
             .await
-            .map_err(|_| models_dev::Error::Request)?;
-        let mut models: Models =
-            serde_json::from_value(result).map_err(|_| models_dev::Error::Request)?;
-        let mut selectors = BTreeMap::new();
-        for row in &models.models {
-            if row.id.is_empty()
-                || row.name.trim().is_empty()
-                || row.resolved.is_empty()
-                || selectors
-                    .insert(row.id.as_str(), row.resolved.as_str())
-                    .is_some()
-            {
-                return Err(models_dev::Error::InvalidSource);
-            }
-        }
-        let shared = baseline
-            .iter()
-            .filter_map(|model| {
-                let id = model.id.as_str()?;
-                (model.model_id.as_str() == Some(id)
-                    && selectors.get(id).is_none_or(|resolved| *resolved == id))
-                .then_some(id)
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        models
-            .models
-            .sort_by(|a, b| (a.id != a.resolved, &a.id).cmp(&(b.id != b.resolved, &b.id)));
-        let mut discovered = BTreeMap::new();
-        for row in models.models {
-            let id = if shared.contains(row.resolved.as_str()) {
-                &row.resolved
-            } else {
-                &row.id
-            };
-            let std::collections::btree_map::Entry::Vacant(entry) = discovered.entry(id.clone())
-            else {
-                continue;
-            };
-            let mut info = empty_model(provider::Id("anthropic".into()), id.clone().into())?;
-            info.name = baseline
-                .iter()
-                .find(|model| {
-                    model.id.as_str() == Some(row.resolved.as_str())
-                        && model.model_id.as_str() == Some(row.resolved.as_str())
-                })
-                .map(|model| model.name.clone())
-                .unwrap_or_else(|| {
-                    let name = row.name.trim();
-                    let has_family = name
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|word| word.eq_ignore_ascii_case("claude"));
-                    if row.resolved.starts_with("claude-") && !has_family {
-                        format!("Claude {name}").into()
-                    } else {
-                        name.into()
+            .map_err(unavailable)?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let options = self.adapter.discover(&binding).await.map_err(unavailable)?;
+            let mut discovered = BTreeMap::new();
+            let inventory = config_values(&options, "model");
+            for row in inventory {
+                let Some(value) = row["value"].as_str().filter(|value| *value != "default") else {
+                    continue;
+                };
+                let eligible = || {
+                    baseline
+                        .iter()
+                        .filter(|model| model.id == model.model_id && model.limit.context.get() > 0)
+                };
+                let exact = eligible().find(|model| model.model_id.as_str() == Some(value));
+                let candidate = || {
+                    let name = row["name"].as_str().map(model_label)?;
+                    if inventory
+                        .iter()
+                        .filter(|row| row["name"].as_str().map(model_label) == Some(name))
+                        .count()
+                        != 1
+                    {
+                        return None;
                     }
-                });
-            info.model_id = row.resolved.into();
-            info.package = Some(PACKAGE.into());
-            let mut settings = ycoding_schema::JsonObject::new();
-            settings.insert("claudeAgentSelector".into(), row.id.encode());
-            info.settings = Some(provider::Settings(settings));
-            info.limit.context = ycoding_schema::schema::Int::new(row.context)
-                .map_err(|_| models_dev::Error::InvalidSource)?;
-            info.capabilities.tools = true;
-            info.capabilities.input.push("text".into());
-            info.capabilities.output.push("text".into());
-            let mut efforts = std::collections::BTreeSet::new();
-            for effort in row.efforts {
-                if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
-                    && efforts.insert(effort.clone())
-                {
-                    let mut settings = ycoding_schema::JsonObject::new();
-                    settings.insert("claudeAgentEffort".into(), effort.encode());
-                    info.variants.push(model::Variant {
-                        id: effort.into(),
-                        settings: Some(provider::Settings(settings)),
-                        headers: None,
-                        body: None,
-                    });
+                    let mut models = eligible()
+                        .filter(|model| model.name.as_str().map(model_label) == Some(name));
+                    let model = models.next()?;
+                    models.next().is_none().then_some(model)
+                };
+                let Some(known) = exact.or_else(candidate) else {
+                    continue;
+                };
+                let Some(model) = known.model_id.as_str() else {
+                    continue;
+                };
+                let mut info = known.clone();
+                info.package = Some(PACKAGE.into());
+                info.settings = None;
+                info.capabilities.tools = true;
+                info.capabilities.input = vec!["text".into()];
+                info.capabilities.output = vec!["text".into()];
+                info.variants = (exact.is_some()
+                    && config_option(&options, "model")["currentValue"] == value)
+                    .then(|| config_values(&options, "effort"))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| {
+                        let effort = row["value"].as_str()?;
+                        if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+                            return None;
+                        }
+                        let mut settings = ycoding_schema::JsonObject::new();
+                        settings.insert("claudeAgentEffort".into(), effort.encode());
+                        Some(model::Variant {
+                            id: effort.into(),
+                            settings: Some(ycoding_schema::provider::Settings(settings)),
+                            headers: None,
+                            body: None,
+                        })
+                    })
+                    .collect();
+                if exact.is_some() {
+                    discovered.insert(model.to_owned(), info);
+                } else {
+                    discovered.entry(model.to_owned()).or_insert(info);
                 }
             }
-            entry.insert(info);
-        }
-        Ok(discovered.into_values().collect())
+            Ok(discovered.into_values().collect())
+        })
+        .await
+        .map_err(|_| models_dev::Error::Request)?
     }
+}
+
+fn model_label(name: &str) -> &str {
+    name.strip_prefix("Claude ").unwrap_or(name)
+}
+
+fn config_option<'a>(options: &'a Value, id: &str) -> &'a Value {
+    options
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|option| option["id"] == id)
+        .unwrap_or(&Value::Null)
+}
+
+fn config_values<'a>(options: &'a Value, id: &str) -> &'a [Value] {
+    config_option(options, id)["options"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 fn effort(info: &model::Info) -> Option<&str> {
@@ -542,17 +294,11 @@ fn effort(info: &model::Info) -> Option<&str> {
         .and_then(crate::resources::catalog::models_dev::text)
 }
 
-fn selector(info: &model::Info) -> Option<&str> {
-    info.settings
-        .as_ref()
-        .and_then(|settings| settings.0.get(&"claudeAgentSelector".into()))
-        .and_then(crate::resources::catalog::models_dev::text)
-}
-
 pub(crate) fn model(
     info: &model::Info,
     host: &crate::resources::model::ClaudeHost,
     selected: &credential::Info,
+    context: Option<Context>,
 ) -> Result<llm::Model, crate::resources::model::Error> {
     use crate::resources::model::Error::ClaudeCliUnavailable;
     if info.provider_id.0.as_str() != Some("anthropic") {
@@ -561,7 +307,6 @@ pub(crate) fn model(
     let sdk = host.accounts.sdk().cloned().ok_or(ClaudeCliUnavailable)?;
     let source = host.accounts.cli_source().clone();
     let effort = effort(info).map(str::to_owned);
-    let selector = selector(info).ok_or(ClaudeCliUnavailable)?.to_owned();
     let resolved = info
         .model_id
         .as_str()
@@ -577,8 +322,9 @@ pub(crate) fn model(
         credentials: host.credentials.clone(),
         selected: selected.clone(),
         effort,
-        selector,
         resolved,
+        context,
+        policy: host.policy.clone(),
     }));
     let mut model = route.model(info.id.clone());
     model.supports_temperature = false;
@@ -592,13 +338,23 @@ struct AgentAttempt {
     credentials: credential::Service,
     selected: credential::Info,
     effort: Option<String>,
-    selector: String,
     resolved: String,
+    context: Option<Context>,
+    policy: Option<LeafPolicy>,
 }
 
 impl LanguageAttempt for AgentAttempt {
     fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_> {
         Box::pin(async move {
+            if !matches!((&self.context, &input.caller), (Some(context), Some(caller))
+                if context.session_id.as_lossless() == &caller.session_id
+                  && context.agent == caller.agent && context.message_id.as_lossless() == &caller.message_id)
+                || self.policy.is_none()
+            {
+                return Err(AiError::invalid(
+                    "Claude Code model execution requires an active YCoding Session step",
+                ));
+            }
             let actor = self.clone();
             let (parts, stream) = mpsc::channel(16);
             let slot = match &input.caller {
@@ -606,15 +362,8 @@ impl LanguageAttempt for AgentAttempt {
                 None => SessionSlot::default(),
             };
             tokio::spawn(async move {
-                let operation =
-                    tokio::time::timeout(Duration::from_secs(180), actor.run(input, &parts, slot));
-                tokio::select! {
-                    _ = parts.closed() => {}
-                    result = operation => match result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => { let _ = parts.send(Err(error)).await; }
-                        Err(_) => { let _ = parts.send(Err(AiError::output("Claude Code turn timed out"))).await; }
-                    }
+                if let Err(error) = actor.run(input, &parts, slot).await {
+                    let _ = parts.send(Err(error)).await;
                 }
             });
             Ok(stream)
@@ -642,157 +391,368 @@ impl AgentAttempt {
             .credentials
             .current_account(&self.selected)
             .map_err(|_| credential_error())?;
-        let body = ycoding_schema::stringify_json(&input.body);
-        let mut envelope: serde_json::Value =
-            serde_json::from_str(&body).map_err(|_| incompatible())?;
-        let history_error =
-            || AiError::invalid("Claude Code request lacks a valid host transcript");
+        let mut envelope: Value =
+            serde_json::from_str(&ycoding_schema::stringify_json(&input.body))
+                .map_err(|_| incompatible())?;
         let history = envelope
             .as_object_mut()
             .and_then(|body| body.remove("history"))
             .and_then(|history| history.as_array().cloned())
-            .ok_or_else(history_error)?;
-        envelope["model"] = json!(self.selector);
-        envelope["resolved"] = json!(self.resolved);
-        if let Some(effort) = &self.effort {
-            envelope["effort"] = json!(effort);
-        }
-        tokio::select! {
+            .ok_or_else(incompatible)?;
+        let binding = tokio::select! {
             _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
-            result = self.sdk.bind(&self.source, &selected, &mut envelope) => result.map_err(cli_error)?,
-        }
-        let fingerprint = json!({ "sdk": envelope, "credential": selected.id().as_str(),
-            "generation": selected.account_generation() });
-        let mut slot = tokio::select! {
-            _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
-            slot = slot.state.lock() => slot,
+            result = self.sdk.adapter.bind(&self.source, &selected) => result.map_err(cli_error)?,
         };
-        let resume = if let Some(session) = slot.take() {
-            if !history.starts_with(&session.history) {
-                return Err(AiError::invalid(
-                    "Claude Code session history prefix changed during continuation",
-                ));
-            }
-            let Some((assistant, tail)) = history[session.history.len()..].split_first() else {
+        let fingerprint = json!({"request":envelope,"model":self.resolved,"effort":self.effort,
+            "directory":binding.directory,"version":binding.version,"credential":selected.id().as_str(),
+            "generation":selected.account_generation()});
+        let mut state = tokio::select! {
+            _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
+            state = slot.state.lock() => state,
+        };
+        let current = if let Some(previous) = state.take() {
+            let tail = history
+                .strip_prefix(previous.history.as_slice())
+                .and_then(|tail| tail.split_first());
+            let Some((_, tail)) = tail.filter(|(assistant, _)| *assistant == &previous.assistant)
+            else {
+                previous.native.close(true).await;
                 return Err(incompatible());
             };
-            if assistant != &session.assistant {
-                return Err(AiError::invalid(
-                    "Claude Code previous assistant step differs from the host transcript",
-                ));
-            }
-            if session.fingerprint != fingerprint {
-                let mut previous = session.fingerprint.clone();
-                let mut next = fingerprint.clone();
-                for settings in [&mut previous, &mut next] {
-                    if let Some(settings) = settings["sdk"].as_object_mut() {
-                        for name in ["system", "tools", "outputTokens"] {
-                            settings.remove(name);
-                        }
+            if previous.fingerprint == fingerprint {
+                let mut native = previous.native;
+                if let Some(turn) = native.turn.as_mut() {
+                    if let Err(error) = turn.resume(tail, &native.tools) {
+                        native.close(true).await;
+                        return Err(error);
                     }
-                }
-                if session.tools_pending || previous != next || user_prompt(tail).is_none() {
-                    return Err(AiError::invalid(
-                        "Claude Code session settings changed during continuation",
-                    ));
-                }
-                // A fresh user turn can use new startup settings on the same bound route.
-                // Dropping the old process retires its tool bridge before the new launch.
-                None
-            } else {
-                let turn = if session.tools_pending {
-                    if tail.is_empty() || tail.iter().any(|entry| entry["role"] != "tool") {
-                        return Err(incompatible());
-                    }
-                    json!({ "results": tail.iter().flat_map(|entry| entry["results"].as_array().into_iter().flatten()).collect::<Vec<_>>() })
                 } else {
-                    json!({ "prompt": user_prompt(tail).ok_or_else(incompatible)? })
-                };
-                Some((session.process, turn))
+                    native.begin(user_prompt(tail).ok_or_else(incompatible)?);
+                }
+                Some(native)
+            } else {
+                let permitted = previous.native.turn.is_none()
+                    && user_prompt(tail).is_some()
+                    && [
+                        "model",
+                        "effort",
+                        "directory",
+                        "version",
+                        "credential",
+                        "generation",
+                    ]
+                    .into_iter()
+                    .all(|key| previous.fingerprint[key] == fingerprint[key]);
+                previous.native.close(!permitted).await;
+                if !permitted {
+                    return Err(incompatible());
+                }
+                None
             }
         } else {
             None
         };
-        let mut process = if let Some((mut process, turn)) = resume {
-            tokio::select! {
-                _ = wait_cancelled(&mut cancelled) => {
-                    process.interrupt().await;
-                    return Err(interrupted());
-                },
-                result = process.send(turn) => result.map_err(cli_error)?,
-            }
-            process
+        let mut native = if let Some(native) = current {
+            native
         } else {
-            let prompt = initial_prompt(&history).ok_or_else(|| {
-                AiError::invalid("Claude Code requires a pending user message to start a session")
-            })?;
-            envelope["persistent"] = json!(input.caller.is_some());
-            envelope["turn"] = json!({ "prompt": prompt });
-            let mut process = self.sdk.open().map_err(cli_error)?;
-            tokio::select! {
-                _ = wait_cancelled(&mut cancelled) => {
-                    process.interrupt().await;
-                    return Err(interrupted());
-                },
-                result = process.send(envelope) => result.map_err(cli_error)?,
-            }
-            process
-        };
-
-        loop {
-            let value = tokio::select! {
-                _ = wait_cancelled(&mut cancelled) => {
-                    process.interrupt().await;
-                    return Err(interrupted());
-                }
-                result = process.receive() => result.map_err(cli_error)?,
+            let prompt = initial_prompt(&history).ok_or_else(incompatible)?;
+            let mut native = tokio::select! {
+                _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
+                result = self.open(&binding, &envelope) => result?,
             };
             self.credentials
-                .current_account(&self.selected)
+                .current_account(&selected)
                 .map_err(|_| credential_error())?;
-            let terminal = value.get("stop").and_then(serde_json::Value::as_str);
-            let encoded =
-                ycoding_schema::parse_json(&value.to_string()).map_err(|_| incompatible())?;
-            if let Some(reason) = terminal {
-                if input.caller.is_some() {
-                    let calls = value.get("calls").cloned().unwrap_or_else(|| json!([]));
-                    let assistant =
-                        json!({ "role": "assistant", "text": value["text"], "calls": calls });
-                    *slot = Some(Session {
-                        process,
-                        fingerprint,
-                        history,
-                        assistant,
-                        tools_pending: reason == "tool_use",
-                        last_used: std::time::Instant::now(),
-                    });
+            native.begin(prompt);
+            native
+        };
+        let operation = async {
+            loop {
+                self.credentials
+                    .current_account(&selected)
+                    .map_err(|_| credential_error())?;
+                let frames = native.advance(&self.resolved).await?;
+                self.credentials
+                    .current_account(&selected)
+                    .map_err(|_| credential_error())?;
+                for frame in frames {
+                    if let Some(stop) = frame["stop"].as_str() {
+                        let assistant =
+                            json!({"role":"assistant","text":frame["text"],"calls":frame["calls"]});
+                        let pending = stop == "tool_use";
+                        return Ok::<_, AiError>((frame, assistant, pending));
+                    }
+                    publish(parts, &frame).await?;
                 }
-                let sent = tokio::select! {
-                    _ = wait_cancelled(&mut cancelled) => {
-                        if let Some(mut session) = slot.take() {
-                            session.process.interrupt().await;
-                        }
-                        return Err(interrupted());
-                    },
-                    result = parts.send(Ok(encoded)) => result.is_ok(),
-                };
-                if !sent {
-                    *slot = None;
-                }
-                return Ok(());
             }
-            let sent = tokio::select! {
-                _ = wait_cancelled(&mut cancelled) => {
-                    process.interrupt().await;
-                    return Err(interrupted());
-                },
-                result = parts.send(Ok(encoded)) => result.is_ok(),
-            };
-            if !sent {
-                return Ok(());
+        };
+        let finished = tokio::select! {
+            _ = wait_cancelled(&mut cancelled) => Err(interrupted()),
+            _ = parts.closed() => Err(interrupted()),
+            result = tokio::time::timeout(Duration::from_secs(180), operation) => result.unwrap_or_else(|_| Err(AiError::output("Claude Code turn timed out"))),
+        };
+        match finished {
+            Ok((frame, assistant, _)) if input.caller.is_some() => {
+                *state = Some(Session {
+                    native,
+                    fingerprint,
+                    history,
+                    assistant,
+                    last_used: std::time::Instant::now(),
+                });
+                if let Err(error) = publish(parts, &frame).await {
+                    if let Some(session) = state.take() {
+                        session.native.close(true).await;
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Ok((frame, _, false)) => {
+                native.close(false).await;
+                publish(parts, &frame).await
+            }
+            Ok(_) => {
+                native.close(true).await;
+                Err(AiError::invalid(
+                    "Claude Code tool execution requires a YCoding Session",
+                ))
+            }
+            Err(error) => {
+                native.close(true).await;
+                Err(error)
             }
         }
     }
+
+    async fn open(&self, binding: &Binding, envelope: &Value) -> Result<Native, AiError> {
+        let mut tools = BTreeMap::new();
+        let mut definitions = Vec::new();
+        let Some(rows) = envelope["tools"].as_array() else {
+            return Err(invalid());
+        };
+        for (index, tool) in rows.iter().enumerate() {
+            let name = tool["name"].as_str().ok_or_else(invalid)?;
+            let description = tool["description"].as_str().ok_or_else(invalid)?;
+            let alias = format!("tool_{index}");
+            tools.insert(format!("{PREFIX}{alias}"), name.to_owned());
+            definitions.push(llm::ToolDefinition {
+                name: alias.into(),
+                description: format!("{name}: {description}").into(),
+                input_schema: ycoding_schema::parse_json(&tool["inputSchema"].to_string())
+                    .map_err(|_| invalid())?,
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            });
+        }
+        let runtime = std::env::current_exe()
+            .map_err(|_| AiError::output("YCoding runtime executable is unavailable"))?;
+        let bridge = if definitions.is_empty() {
+            None
+        } else {
+            Some(
+                provider_mcp::Bridge::open(&definitions, &runtime)
+                    .map_err(|_| AiError::output("Claude Code tool relay could not start"))?,
+            )
+        };
+        let mcp = bridge
+            .as_ref()
+            .map(|bridge| {
+                let relay = bridge.relay();
+                schema::McpServer::Stdio(
+                    schema::McpServerStdio::new("ycoding", &relay.command)
+                        .args(relay.args.clone())
+                        .env(
+                            relay
+                                .env
+                                .iter()
+                                .map(|(key, value)| schema::EnvVariable::new(key, value))
+                                .collect(),
+                        ),
+                )
+            })
+            .into_iter()
+            .collect();
+        let launch = (
+            self.context.as_ref().ok_or_else(invalid)?,
+            self.policy.clone().ok_or_else(invalid)?,
+            runtime,
+        );
+        let session = self
+            .sdk
+            .adapter
+            .open(
+                binding,
+                &self.resolved,
+                self.effort.as_deref(),
+                envelope["system"].as_str(),
+                envelope["outputTokens"].as_str(),
+                mcp,
+                launch,
+            )
+            .await
+            .map_err(|error| AiError::output(error.to_string()))?;
+        Ok(Native {
+            session,
+            bridge,
+            tools,
+            version: binding.version.clone(),
+            turn: None,
+        })
+    }
+}
+
+impl Native {
+    fn begin(&mut self, prompt: String) {
+        let request = self.session.prompt(prompt);
+        self.turn = Some(Turn {
+            request: tokio::spawn(request),
+            stream: Stream::default(),
+            proposals: VecDeque::new(),
+            awaiting: None,
+        });
+    }
+
+    async fn advance(&mut self, model: &str) -> Result<Vec<Value>, AiError> {
+        let turn = self.turn.as_mut().ok_or_else(invalid)?;
+        if turn.awaiting.is_some() {
+            return Err(invalid());
+        }
+        loop {
+            let mut retained = VecDeque::with_capacity(turn.proposals.len());
+            for call in turn.proposals.drain(..) {
+                if call.cancelled.is_cancelled() {
+                    continue;
+                }
+                let id = call.native_tool_use_id.as_deref().ok_or_else(invalid)?;
+                if turn.stream.knows_call(id)
+                    && !turn.stream.matches(
+                        id,
+                        &format!("{PREFIX}{}", call.name),
+                        &call.arguments,
+                        &self.tools,
+                    )
+                {
+                    let _ = call.reply.send(Err("Unbound Claude Code tool call".into()));
+                } else {
+                    retained.push_back(call);
+                }
+            }
+            turn.proposals = retained;
+            if let Some(index) = turn.proposals.iter().position(|call| {
+                let provider = format!("{PREFIX}{}", call.name);
+                call.native_tool_use_id.as_deref().is_some_and(|id| {
+                    turn.stream
+                        .matches(id, &provider, &call.arguments, &self.tools)
+                })
+            }) {
+                let call = turn.proposals.remove(index).ok_or_else(invalid)?;
+                if call.cancelled.is_cancelled() {
+                    continue;
+                }
+                let id = call.native_tool_use_id.as_deref().ok_or_else(invalid)?;
+                let frames = turn.stream.admit(
+                    id,
+                    &format!("{PREFIX}{}", call.name),
+                    &call.arguments,
+                    &self.tools,
+                )?;
+                turn.awaiting = Some(call);
+                return Ok(frames);
+            }
+            tokio::select! {
+                biased;
+                next = self.session.next() => {
+                    if let Some(frame) = next.map_err(|error| AiError::output(error.to_string()))? {
+                        let frames = turn.stream.raw(&frame, model, &self.version, &self.tools)?;
+                        if !frames.is_empty() { return Ok(frames); }
+                    }
+                }
+                response = &mut turn.request => {
+                    let response = response.map_err(|_| invalid())?.map_err(|_| AiError::output("Claude Agent ACP did not settle the submitted prompt"))?;
+                    let response = serde_json::to_value(response).map_err(|_| invalid())?;
+                    let reason = response["stopReason"].as_str().ok_or_else(invalid)?;
+                    let mut turn = self.turn.take().ok_or_else(invalid)?;
+                    for proposal in turn.proposals.drain(..) {
+                        let _ = proposal.reply.send(Err("Unbound Claude Code tool call".into()));
+                    }
+                    return Ok(vec![turn.stream.finish(reason)?]);
+                }
+                proposal = async {
+                    if let Some(bridge) = &mut self.bridge { bridge.next().await } else { std::future::pending().await }
+                } => {
+                    let call = proposal.ok_or_else(invalid)?;
+                    if call.native_tool_use_id.is_none() || !self.tools.contains_key(&format!("{PREFIX}{}", call.name)) {
+                        let _ = call.reply.send(Err("Unbound Claude Code tool call".into()));
+                    } else if !call.cancelled.is_cancelled() {
+                        if turn.proposals.len() >= 32 { return Err(invalid()); }
+                        turn.proposals.push_back(call);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn close(mut self, interrupt: bool) {
+        if let Some(turn) = self.turn.take() {
+            turn.request.abort();
+        }
+        let _ = self.session.close(interrupt).await;
+    }
+}
+
+impl Turn {
+    fn resume(&mut self, tail: &[Value], tools: &BTreeMap<String, String>) -> Result<(), AiError> {
+        let invalid = || {
+            AiError::invalid(
+                "Claude Code continuation did not contain the matching YCoding tool result",
+            )
+        };
+        let call = self.awaiting.take().ok_or_else(invalid)?;
+        let [entry] = tail else {
+            return Err(invalid());
+        };
+        if entry["role"] != "tool" {
+            return Err(invalid());
+        }
+        let [result] = entry["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(invalid)?
+        else {
+            return Err(invalid());
+        };
+        if result["id"].as_str() != call.native_tool_use_id.as_deref()
+            || result["name"].as_str()
+                != tools
+                    .get(&format!("{PREFIX}{}", call.name))
+                    .map(String::as_str)
+        {
+            return Err(invalid());
+        }
+        let text = result["text"].as_str().ok_or_else(invalid)?.to_owned();
+        let error = result["error"].as_bool().ok_or_else(invalid)?;
+        call.reply
+            .send(if error {
+                Err(text)
+            } else {
+                Ok(Value::String(text))
+            })
+            .map_err(|_| AiError::output("Claude Code closed the admitted tool request"))
+    }
+}
+
+async fn publish(
+    parts: &mpsc::Sender<Result<JsonValue, AiError>>,
+    frame: &Value,
+) -> Result<(), AiError> {
+    let value = ycoding_schema::parse_json(&frame.to_string()).map_err(|_| invalid())?;
+    parts
+        .send(Ok(value))
+        .await
+        .map_err(|_| AiError::output("Claude Code response consumer closed"))
 }
 
 fn user_prompt(history: &[serde_json::Value]) -> Option<String> {
@@ -975,50 +935,127 @@ impl Protocol for AgentProtocol {
 
 #[derive(Default)]
 struct AgentResult {
+    blocks: BTreeMap<ycoding_schema::LosslessString, AgentBlock>,
     started: bool,
     finished: bool,
+}
+
+enum AgentBlock {
+    Text(bool),
+    Reasoning(bool),
+    Tool(llm::ToolInputEvent, bool),
 }
 
 impl StreamParser for AgentResult {
     fn push(&mut self, event: &JsonValue) -> Result<Vec<Event>, AiError> {
         use crate::resources::catalog::{field, models_dev::text};
         let invalid = || AiError::output("Invalid Claude Code result");
-        let block = || llm::BlockEvent {
-            id: "claude-agent-text".into(),
-            provider_metadata: None,
-        };
-        let delta = |text: &str| {
-            Event::TextDelta(llm::DeltaEvent {
-                id: block().id,
-                text: text.into(),
-                provider_metadata: None,
-            })
-        };
+        if self.finished {
+            return Err(invalid());
+        }
         let mut events = Vec::new();
-        if let Some(content) = field(event, "delta").and_then(text) {
-            if !self.started {
-                self.started = true;
-                events.push(Event::TextStart(block()));
+        if !self.started {
+            self.started = true;
+            events.push(Event::StepStart { index: 0.0 });
+        }
+        if let Some(kind) = field(event, "kind").and_then(text) {
+            let id = field(event, "id")
+                .and_then(text)
+                .ok_or_else(invalid)?
+                .into();
+            let name = || field(event, "name").and_then(text).ok_or_else(invalid);
+            let content = || field(event, "delta").and_then(text).ok_or_else(invalid);
+            let (kind, phase) = kind.rsplit_once('-').ok_or_else(invalid)?;
+            if phase == "start" {
+                if self.blocks.contains_key(&id) {
+                    return Err(invalid());
+                }
+                let block = match kind {
+                    "text" => AgentBlock::Text(false),
+                    "reasoning" => AgentBlock::Reasoning(false),
+                    "tool" => AgentBlock::Tool(
+                        llm::ToolInputEvent {
+                            id: id.clone(),
+                            name: name()?.into(),
+                            provider_executed: Some(false),
+                            provider_metadata: None,
+                        },
+                        false,
+                    ),
+                    _ => return Err(invalid()),
+                };
+                let boundary = llm::BlockEvent {
+                    id: id.clone(),
+                    provider_metadata: None,
+                };
+                events.push(match &block {
+                    AgentBlock::Text(_) => Event::TextStart(boundary),
+                    AgentBlock::Reasoning(_) => Event::ReasoningStart(boundary),
+                    AgentBlock::Tool(input, _) => Event::ToolInputStart(input.clone()),
+                });
+                self.blocks.insert(id, block);
+                return Ok(events);
             }
-            events.push(delta(content));
+            let block = self.blocks.get_mut(&id).ok_or_else(invalid)?;
+            let delta = |id| -> Result<llm::DeltaEvent, AiError> {
+                Ok(llm::DeltaEvent {
+                    id,
+                    text: content()?.into(),
+                    provider_metadata: None,
+                })
+            };
+            events.push(match (kind, phase, block) {
+                ("text", "delta", AgentBlock::Text(false)) => Event::TextDelta(delta(id)?),
+                ("reasoning", "delta", AgentBlock::Reasoning(false)) => {
+                    Event::ReasoningDelta(delta(id)?)
+                }
+                ("text", "end", AgentBlock::Text(closed)) if !*closed => {
+                    *closed = true;
+                    Event::TextEnd(llm::BlockEvent {
+                        id,
+                        provider_metadata: None,
+                    })
+                }
+                ("reasoning", "end", AgentBlock::Reasoning(closed)) if !*closed => {
+                    *closed = true;
+                    Event::ReasoningEnd(llm::BlockEvent {
+                        id,
+                        provider_metadata: None,
+                    })
+                }
+                ("tool", "delta", AgentBlock::Tool(input, false))
+                    if input.name.as_str() == Some(name()?) =>
+                {
+                    Event::ToolInputDelta {
+                        id,
+                        name: input.name.clone(),
+                        text: content()?.into(),
+                    }
+                }
+                ("tool", "end", AgentBlock::Tool(input, closed))
+                    if !*closed && input.name.as_str() == Some(name()?) =>
+                {
+                    *closed = true;
+                    Event::ToolInputEnd(input.clone())
+                }
+                _ => return Err(invalid()),
+            });
             return Ok(events);
         }
-        let content = field(event, "text").and_then(text).ok_or_else(invalid)?;
+        field(event, "text").and_then(text).ok_or_else(invalid)?;
+        if self.blocks.values().any(|block| match block {
+            AgentBlock::Text(closed)
+            | AgentBlock::Reasoning(closed)
+            | AgentBlock::Tool(_, closed) => !closed,
+        }) {
+            return Err(invalid());
+        }
         let reason = match field(event, "stop").and_then(text) {
             Some("max_tokens") => FinishReason::Length,
             Some("end_turn" | "stop_sequence") => FinishReason::Stop,
             Some("tool_use") => FinishReason::ToolCalls,
             _ => return Err(invalid()),
         };
-        if self.started {
-            events.push(Event::TextEnd(block()));
-        } else if !content.is_empty() {
-            events.extend([
-                Event::TextStart(block()),
-                delta(content),
-                Event::TextEnd(block()),
-            ]);
-        }
         if reason == FinishReason::ToolCalls {
             let Some(JsonValue::Array(calls)) = field(event, "calls") else {
                 return Err(invalid());
@@ -1027,19 +1064,31 @@ impl StreamParser for AgentResult {
                 return Err(invalid());
             }
             for call in calls {
+                let id = field(call, "id").and_then(text).ok_or_else(invalid)?.into();
+                let name = field(call, "name").and_then(text).ok_or_else(invalid)?;
+                let Some(AgentBlock::Tool(tool, true)) = self.blocks.remove(&id) else {
+                    return Err(invalid());
+                };
+                if tool.name.as_str() != Some(name) {
+                    return Err(invalid());
+                }
                 events.push(Event::ToolCall(llm::ToolCall {
-                    id: field(call, "id").and_then(text).ok_or_else(invalid)?.into(),
-                    name: field(call, "name")
-                        .and_then(text)
-                        .ok_or_else(invalid)?
-                        .into(),
+                    id,
+                    name: tool.name,
                     input: field(call, "input").cloned().ok_or_else(invalid)?,
                     provider_executed: Some(false),
                     provider_metadata: None,
                 }));
             }
         }
-        let usage = field(event, "usage").map(|usage| {
+        if self
+            .blocks
+            .values()
+            .any(|block| matches!(block, AgentBlock::Tool(..)))
+        {
+            return Err(invalid());
+        }
+        let usage = field(event, "usage").and_then(|usage| {
             let tokens = |name| match field(usage, name) {
                 Some(JsonValue::Number(value)) => {
                     (*value >= 0.0 && value.is_finite() && value.fract() == 0.0).then_some(*value)
@@ -1049,16 +1098,20 @@ impl StreamParser for AgentResult {
             let input = tokens("input_tokens");
             let read = tokens("cache_read_input_tokens");
             let write = tokens("cache_creation_input_tokens");
+            let output = tokens("output_tokens");
+            if [input, read, write, output].iter().all(Option::is_none) {
+                return None;
+            }
             let input_total =
                 input.map(|input| input + read.unwrap_or_default() + write.unwrap_or_default());
-            Usage {
+            Some(Usage {
                 input_tokens: input_total,
                 non_cached_input_tokens: input,
-                output_tokens: tokens("output_tokens"),
+                output_tokens: output,
                 cache_read_input_tokens: read,
                 cache_write_input_tokens: write,
                 ..Default::default()
-            }
+            })
         });
         self.finished = true;
         let finish = Finish {

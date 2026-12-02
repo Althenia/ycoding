@@ -328,7 +328,7 @@ export function make(input: MakeInput): Interface {
     request?: { readonly refresh?: boolean; readonly cachedOnly?: boolean },
     includeLocal = true,
   ) {
-    const providers = (yield* input.providers.available()).filter((provider) => !Provider.isRetiredID(provider.id))
+    const providers = (yield* input.providers.available()).filter((provider) => !Provider.isRetiredRouteID(provider.id))
     const credentials = yield* input.credentials.all()
     const targets = [...new Set(providers.map((provider) => provider.id))].toSorted().flatMap((providerID) => {
       const candidates = credentialsFor(credentials, providerID)
@@ -369,7 +369,7 @@ export function make(input: MakeInput): Interface {
 
   return {
     get: Effect.fn("ProviderUsage.get")(function* (request: GetInput) {
-      if (Provider.isRetiredID(request.providerID))
+      if (Provider.isRetiredRouteID(request.providerID))
         return unavailable(request.providerID, "unsupported", new Provider.RetiredError({ providerID: request.providerID }).message)
       const credentials = yield* input.credentials.all()
       return yield* load(
@@ -427,7 +427,7 @@ export function make(input: MakeInput): Interface {
       })).pipe(Effect.catchCause(() => Effect.succeed({ asOf, localScope: request.localScope })))
     }),
     observe: Effect.fn("ProviderUsage.observe")(function* (observation, profileSource) {
-      if (Provider.isRetiredID(observation.providerID)) return
+      if (Provider.isRetiredRouteID(observation.providerID)) return
       yield* Effect.gen(function* () {
         const credential = profileSource === undefined ? undefined :
           (yield* input.credentials.all()).find((item) =>

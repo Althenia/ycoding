@@ -1,4 +1,6 @@
 mod antigravity;
+pub use antigravity::AntigravityHost;
+pub(crate) use antigravity::launch_context as antigravity_launch_context;
 mod auth_refresh;
 mod compaction;
 mod diagnostics;
@@ -239,7 +241,7 @@ struct ContinuationPlan {
 }
 struct Inner {
     services: Services,
-    antigravity: Option<antigravity::Host>,
+    antigravity: Option<Arc<AntigravityHost>>,
     refresh: Option<Refresh>,
     instructions: Option<super::instruction_assembly::Context>,
     recall: Option<super::recall::Context>,
@@ -668,7 +670,7 @@ impl Local {
         saved: &[credential::Info],
         saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
     ) -> Result<Resolution, Error> {
-        self.resolve_attempt(selection, saved, saved_binding)
+        self.resolve_attempt(selection, saved, saved_binding, None)
             .await
             .map_err(|failure| failure.error)
     }
@@ -678,7 +680,18 @@ impl Local {
         selection: &ycoding_schema::model::Ref,
         saved: &[credential::Info],
         saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
+        context: Option<&Context>,
     ) -> Result<Resolution, Unresolved> {
+        if antigravity::selected(selection) {
+            let context = context.ok_or_else(|| {
+                Unresolved::other(error(
+                    "model.antigravity",
+                    "Antigravity requires an active Session step.",
+                ))
+            })?;
+            return self.resolve_antigravity(selection, context).await;
+        }
+        let launch = context;
         let services = &self.0.services;
         let selected = self.select_attempt(selection, saved, saved_binding)?;
         let SelectedModel {
@@ -747,11 +760,11 @@ impl Local {
                 .credentials
                 .current_account(connection)
                 .map_err(|cause| Unresolved::other(error("model.claude", &cause.to_string())))?;
-            let model = model::from_catalog_model_with_claude(
+            let model = crate::resources::auth::claude::sdk::model(
                 &resolved.info,
-                None,
-                Some(connection),
-                Some(host),
+                host,
+                connection,
+                launch.cloned(),
             )
             .map_err(|cause| Unresolved::model(selection, cause, resolved.info.package.as_ref()))?;
             return Ok(Resolution {
@@ -1407,38 +1420,6 @@ impl Local {
             let agent = agents
                 .resolve(session.agent.as_ref())
                 .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
-            if let Some(selection) = session
-                .model
-                .as_ref()
-                .filter(|selection| antigravity::selected(selection))
-            {
-                if !eligible {
-                    return Ok(());
-                }
-                let Some(input) = pending.iter().find(|input| {
-                    matches!(
-                        input.delivery.as_ref().and_then(|value| value.as_str()),
-                        Some("steer" | "queue")
-                    )
-                }) else {
-                    return Ok(());
-                };
-                if !self
-                    .run_antigravity(
-                        local,
-                        &session,
-                        &agent.id,
-                        selection,
-                        input,
-                        request.cancellation.clone(),
-                    )
-                    .await?
-                {
-                    return Ok(());
-                }
-                force = false;
-                continue;
-            }
             let saved = services
                 .credentials
                 .all()
@@ -1603,15 +1584,48 @@ impl Local {
                 || tool_recovery_attempts > 0
                 || model_override.is_some()
                 || is_claude_cli
+                || antigravity::selected(&selection)
             {
                 None
             } else {
                 local.next_fallback(&primary, &selection, &route.tried)
             };
-            let (resolution, unavailable) = match local
-                .resolve_attempt(&selection, &saved, saved_binding.as_ref())
-                .await
-            {
+            let provider_context = if antigravity::selected(&selection) || is_claude_cli {
+                let message_id = match &restart {
+                    Some(restart) => restart.assistant.clone(),
+                    None => session_message::Id::from_event(&projector::random_event_id()?),
+                };
+                let mut context = antigravity::launch_context(
+                    &session.id,
+                    &agent.id,
+                    message_id,
+                );
+                if is_claude_cli {
+                    context.call_id = crate::instructions::join(
+                        &["claude-agent-acp".into(), context.message_id.as_lossless().clone()],
+                        ":",
+                    );
+                }
+                Some(context)
+            } else {
+                None
+            };
+            let resolution = if let Some(context) = &provider_context {
+                let mut cancellation = request.cancellation.clone();
+                tokio::select! {
+                    biased;
+                    reason = cancellation.cancelled() => {
+                        context.cancellation.cancel();
+                        return Err(Error::Interrupted(reason));
+                    }
+                    resolved = local.resolve_attempt(&selection, &saved, saved_binding.as_ref(), Some(context)) => resolved,
+                }
+            } else {
+                local
+                    .resolve_attempt(&selection, &saved, saved_binding.as_ref(), None)
+                    .await
+            };
+            let (resolution, unavailable) = match resolution {
                 Ok(resolution) => (Some(resolution), None),
                 Err(failure) if failure.unavailable && next.is_some() => {
                     (None, Some(failure.error))
@@ -2890,7 +2904,10 @@ impl Local {
             let resumed = restart.take();
             let assistant = match &resumed {
                 Some(restart) => restart.assistant.clone(),
-                None => session_message::Id::from_event(&projector::random_event_id()?),
+                None => match &provider_context {
+                    Some(context) => context.message_id.clone(),
+                    None => session_message::Id::from_event(&projector::random_event_id()?),
+                },
             };
             prepared.caller = Some(llm::Caller {
                 session_id: session.id.as_lossless().clone(),
@@ -4580,6 +4597,7 @@ impl execution::Runner for Local {
         let local = self.clone();
         Box::pin(async move {
             let id = request.session_id.clone();
+            let _antigravity = local.antigravity_run(&id);
             let outcome = local.run(request).await;
             if outcome.is_ok() {
                 local.wait_title(&id).await;

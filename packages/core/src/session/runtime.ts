@@ -1577,7 +1577,7 @@ const layer = Layer.effect(
         if (recorded) return (yield* matches(recorded)) ? recorded : yield* new SessionPlacementConflictError({ sessionID })
         if (input.agent && decisionAgents.has(input.agent)) return yield* new AgentNotSelectableError({ agent: input.agent })
         const chosen = input.model ?? parent?.model
-        if (chosen && Provider.isRetiredID(chosen.providerID))
+        if (chosen && Provider.isRetiredRouteID(chosen.providerID))
           return yield* new Provider.RetiredError({ providerID: chosen.providerID })
         const project = scope === "standalone"
           ? { id: Location.standaloneProjectID, directory: AbsolutePath.make(root), vcs: undefined }
@@ -1608,7 +1608,7 @@ const layer = Layer.effect(
             Effect.provide(locations.get(location, [LocationServiceMap.full])),
             Effect.flatMap((catalog) => catalog.model.defaultSelection()),
           )))
-        if (selection && Provider.isRetiredID(selection.providerID))
+        if (selection && Provider.isRetiredRouteID(selection.providerID))
           return yield* new Provider.RetiredError({ providerID: selection.providerID })
         const inheritedBinding =
           input.profileBinding ??

@@ -249,14 +249,18 @@ impl Tool for Subagent {
             if let Err(error) = self.orchestration.check_launch_gate(&context.session_id) {
                 return Err(self.refuse(&context, &requested, error).await);
             }
-            let prepared = match self.preflight.prepare(
-                &context.session_id,
-                &orchestration::PreflightRequest {
-                    agent: agent.clone(),
-                    model: selected,
-                    caller: Some(context.agent.clone()),
-                },
-            ) {
+            let prepared = match self
+                .preflight
+                .prepare(
+                    &context.session_id,
+                    &orchestration::PreflightRequest {
+                        agent: agent.clone(),
+                        model: selected,
+                        caller: Some(context.agent.clone()),
+                    },
+                )
+                .await
+            {
                 Ok(prepared) => prepared,
                 Err(error) => return Err(self.refuse(&context, &requested, error).await),
             };

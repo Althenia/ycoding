@@ -24,6 +24,11 @@ export type ID = typeof ID.Type
 
 export function isRetiredID(id: string) {
   const normalized = id.toLowerCase()
+  return normalized === "muse" || (normalized === "antigravity" && id !== "antigravity")
+}
+
+export function isRetiredRouteID(id: string) {
+  const normalized = id.toLowerCase()
   return normalized === "antigravity" || normalized === "muse"
 }
 

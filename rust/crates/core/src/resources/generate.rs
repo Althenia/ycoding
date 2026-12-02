@@ -43,7 +43,7 @@ impl Service {
             .or_else(|| catalog.default_selection(&saved));
         if selection
             .as_ref()
-            .is_some_and(|selection| selection.provider_id.is_retired())
+            .is_some_and(|selection| selection.provider_id.is_retired_route())
         {
             return Err(Error::Selection(
                 ycoding_schema::provider::RETIRED_DIAGNOSTIC.into(),

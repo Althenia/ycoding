@@ -775,6 +775,7 @@ async fn launch(
         catalogs.models.clone(),
         core.credentials.clone(),
     )
+    .with_antigravity(services.runner.antigravity_host())
     .prepare(
         &parent,
         &orchestration::PreflightRequest {
@@ -783,6 +784,7 @@ async fn launch(
             caller: None,
         },
     )
+    .await
     .map_err(crate::session_subagent::failure)?;
     let platform = core.platform.as_ref().ok_or_else(|| {
         Failure::Unavailable("Location platform services are not composed".into())
@@ -829,6 +831,7 @@ async fn switch_child_model(
         catalogs.models.clone(),
         core.credentials.clone(),
     )
+    .with_antigravity(services.runner.antigravity_host())
     .model_switch(services.runner.compaction(), services.runner.attachments());
     let expected = model_ref(&request.payload.expected_model)?;
     let model = model_ref(&request.payload.model)?;

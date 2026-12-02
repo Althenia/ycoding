@@ -6,10 +6,20 @@ use ycoding_runtime::launch::{
 
 mod antigravity_catalog;
 mod harness_report;
+#[cfg(unix)]
+mod provider_mcp_stdio;
 mod resources_stdio;
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(unix)]
+    if args == ["--ycoding-internal-provider-mcp-v1"] {
+        return ExitCode::from(if provider_mcp_stdio::run().is_ok() {
+            EXIT_OK
+        } else {
+            EXIT_FAILURE
+        });
+    }
     if args == ["--ycoding-internal-antigravity-models-v1"] {
         return ExitCode::from(if antigravity_catalog::run().is_ok() {
             EXIT_OK

@@ -31,6 +31,11 @@ mod policy {
 #[path = "session_support/guardrails.rs"]
 mod guardrails;
 
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "filesystem_fixture.rs"]
+mod filesystem;
+
 struct Quiet;
 
 impl Execution for Quiet {
@@ -174,43 +179,49 @@ fn message(error: Error) -> String {
     }
 }
 
-#[test]
-fn unknown_primary_and_callerless_requests_are_rejected_before_any_child_exists() {
+#[tokio::test]
+async fn unknown_primary_and_callerless_requests_are_rejected_before_any_child_exists() {
     let fixture = fixture();
-    let prepare = |request: PreflightRequest| fixture.preflight.prepare(&parent(), &request);
+    let prepare =
+        async |request: PreflightRequest| fixture.preflight.prepare(&parent(), &request).await;
     assert_eq!(
-        message(prepare(request("ghost", None, None)).err().unwrap()),
+        message(prepare(request("ghost", None, None)).await.err().unwrap()),
         "Unknown agent: ghost"
     );
     assert_eq!(
-        message(prepare(request("build", None, None)).err().unwrap()),
+        message(prepare(request("build", None, None)).await.err().unwrap()),
         "Agent build cannot run as a subagent"
     );
     assert_eq!(
         message(
             prepare(request("explore", None, Some("ghost")))
+                .await
                 .err()
                 .unwrap()
         ),
         "Parent agent is unavailable"
     );
     assert!(matches!(
-        fixture.preflight.prepare(
-            &session::Id::new("ses_missing").unwrap(),
-            &request("explore", None, None)
-        ),
+        fixture
+            .preflight
+            .prepare(
+                &session::Id::new("ses_missing").unwrap(),
+                &request("explore", None, None)
+            )
+            .await,
         Err(Error::SessionNotFound(_))
     ));
-    let open = prepare(request("open", None, None)).unwrap();
+    let open = prepare(request("open", None, None)).await.unwrap();
     assert_eq!(open.agent.as_str(), Some("open"));
 }
 
-#[test]
-fn the_callers_denials_feed_the_child_ceiling_input() {
+#[tokio::test]
+async fn the_callers_denials_feed_the_child_ceiling_input() {
     let fixture = fixture();
     let by_parent = fixture
         .preflight
         .prepare(&parent(), &request("explore", None, None))
+        .await
         .unwrap();
     assert_eq!(
         by_parent.caller_permissions.encode(),
@@ -219,32 +230,35 @@ fn the_callers_denials_feed_the_child_ceiling_input() {
     let by_caller = fixture
         .preflight
         .prepare(&parent(), &request("explore", None, Some("open")))
+        .await
         .unwrap();
     assert_ne!(by_caller.caller_permissions, by_parent.caller_permissions);
 }
 
-#[test]
-fn spawn_model_beats_agent_model_beats_parent_model() {
+#[tokio::test]
+async fn spawn_model_beats_agent_model_beats_parent_model() {
     let fixture = fixture();
     let provider = |prepared: Prepared| prepared.model.provider_id.0.to_utf8().unwrap();
-    let prepare = |agent: &str, spawn: Option<&str>| {
+    let prepare = async |agent: &str, spawn: Option<&str>| {
         fixture
             .preflight
             .prepare(&parent(), &request(agent, spawn, None))
+            .await
     };
-    assert_eq!(provider(prepare("explore", None).unwrap()), "openai");
-    assert_eq!(provider(prepare("deep", None).unwrap()), "anthropic");
+    assert_eq!(provider(prepare("explore", None).await.unwrap()), "openai");
+    assert_eq!(provider(prepare("deep", None).await.unwrap()), "anthropic");
     assert_eq!(
         provider(
             prepare(
                 "deep",
                 Some(r#"{"providerID":"openai","id":"gpt-reasoning"}"#)
             )
+            .await
             .unwrap()
         ),
         "openai"
     );
-    let unavailable = message(prepare("broken", None).err().unwrap());
+    let unavailable = message(prepare("broken", None).await.err().unwrap());
     assert!(unavailable.contains("Model unavailable"), "{unavailable}");
     assert_eq!(
         provider(
@@ -252,12 +266,14 @@ fn spawn_model_beats_agent_model_beats_parent_model() {
                 "broken",
                 Some(r#"{"providerID":"anthropic","id":"claude-budget"}"#)
             )
+            .await
             .unwrap()
         ),
         "anthropic"
     );
     let missing_spawn = message(
         prepare("explore", Some(r#"{"providerID":"openai","id":"nope"}"#))
+            .await
             .err()
             .unwrap(),
     );
@@ -285,6 +301,7 @@ async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an
         fixture
             .preflight
             .prepare(&parent(), &request("profiled", None, None))
+            .await
             .err()
             .unwrap(),
     );
@@ -307,6 +324,7 @@ async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an
     let prepared = fixture
         .preflight
         .prepare(&parent(), &request("profiled", None, None))
+        .await
         .unwrap();
     let binding = prepared.profile_binding.clone().unwrap();
     let generation = binding.account_generation.get();
@@ -316,6 +334,7 @@ async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an
         fixture
             .preflight
             .prepare(&parent(), &request("explore", None, None))
+            .await
             .unwrap()
             .profile_binding
             .is_none()
@@ -375,6 +394,7 @@ async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an
     let inherited = fixture
         .preflight
         .prepare(&parent(), &request("explore", None, None))
+        .await
         .unwrap();
     assert!(inherited.profile_binding.is_some());
 
@@ -387,6 +407,7 @@ async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an
         fixture
             .preflight
             .prepare(&parent(), &request("explore", None, None))
+            .await
             .err()
             .unwrap(),
     );
@@ -397,6 +418,7 @@ async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an
     let rebound = fixture
         .preflight
         .prepare(&parent(), &request("profiled", None, None))
+        .await
         .unwrap();
     assert_eq!(
         rebound.profile_binding.unwrap().account_generation.get(),
@@ -511,6 +533,7 @@ mod switch {
         let prepared = fixture
             .preflight
             .prepare(&parent(), &request("explore", None, None))
+            .await
             .unwrap();
         let execution = Arc::new(Counting::default());
         let service = Service::new(fixture.sessions.clone(), execution.clone());
@@ -618,6 +641,132 @@ mod switch {
         assert_eq!(row.model.value(), &old().encode());
         assert_eq!(f.execution.woken.lock().unwrap().len(), woken);
         assert!(f.execution.interrupted.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_child_switch_reviews_the_capacity_probe_in_the_child_scope() {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            platform::sandbox,
+            process::guardrails::{Guardrails, Limits, Paths, Settings},
+            session::runner::AntigravityHost,
+            tools::{
+                builtin::antigravity::CatalogSource,
+                context::policy::LeafPolicy,
+                policy::{Authority, Publisher, permissions::Permissions},
+            },
+        };
+
+        let f = child(4_096).await;
+        let directory = filesystem::Fixture::new();
+        let executable = directory.write("agy", include_str!("fixtures/antigravity/acp.sh"));
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (published, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let publisher: Publisher = Arc::new(move |event| {
+            if event.type_ == "permission.asked" {
+                published.send(event).map_err(|cause| cause.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: f.fixture.store.client(),
+            agents: Arc::new(|id| id.cloned().map(|id| (id, Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+            publisher.clone(),
+        );
+        let policy = LeafPolicy {
+            permissions: permissions.clone(),
+            guardrails: Guardrails::new(
+                authority,
+                permissions.clone(),
+                Settings {
+                    paths: Paths {
+                        workdir: "/project".into(),
+                        project: "/project".into(),
+                        home: "/home/operator".into(),
+                        tmpdir: None,
+                        trusted_paths: vec![],
+                    },
+                    global_roots: vec![],
+                    custom: Arc::new(Vec::new),
+                    enabled: false,
+                    limits: Limits::default(),
+                    decide_reviews: false,
+                    decide_hard_reviews: true,
+                },
+                publisher,
+            ),
+        };
+        let host = AntigravityHost::new(
+            CatalogSource::new(Some(executable.clone()), Some(directory.0.clone())),
+            Some(executable),
+            policy,
+            sandbox::Mode::Disabled,
+        );
+        let target = r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#;
+        let preflight = f.fixture.preflight.clone().with_antigravity(host);
+        assert_eq!(
+            preflight
+                .prepare(&parent(), &request("explore", Some(target), None))
+                .await
+                .unwrap()
+                .model,
+            model_ref(target)
+        );
+        assert!(!directory.0.join("launches").exists());
+        let resolver = preflight.model_switch(
+            compaction_policy::Resolved {
+                context_safety_margin_tokens: 4_096,
+                ..Default::default()
+            },
+            Arc::new(attachment_store::Store::new(directory.0.join("attachments")).unwrap()),
+        );
+        let (previous, target) = (old(), model_ref(target));
+        for (reply, approved) in [("reject", false), ("once", true)] {
+            let allowed = std::sync::atomic::AtomicBool::new(false);
+            let mut input = f.input(&previous, &target);
+            input.resolver = &resolver;
+            input.authorize = Some(tokio::sync::Mutex::new(Box::pin(async {
+                allowed.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            })));
+            let switching = f.service.switch_model(input);
+            tokio::pin!(switching);
+            tokio::select! {
+                asked = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()) => {
+                    asked.unwrap().unwrap();
+                }
+                result = &mut switching => panic!("Child switch finished before review: {result:?}"),
+            }
+            assert!(allowed.load(std::sync::atomic::Ordering::Acquire));
+            assert!(!directory.0.join("launches").exists());
+            let pending = permissions.list();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].session_id, f.child);
+            assert_eq!(pending[0].action.as_str(), Some("shell"));
+            permissions
+                .reply(&pending[0].id, permission::Reply(reply.into()), None)
+                .unwrap();
+            let result = switching.await;
+            assert_eq!(result.is_ok(), approved, "{result:?}");
+            assert_eq!(
+                f.selected(),
+                if approved {
+                    target.clone()
+                } else {
+                    previous.clone()
+                }
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(directory.0.join("launches")).unwrap(),
+            "launched\n"
+        );
+        assert!(!directory.0.join("instructions").exists());
     }
 
     #[tokio::test]

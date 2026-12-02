@@ -2223,6 +2223,18 @@ impl Factory {
             );
             services.questions.clone().with_decision(decisions.clone());
             services.forms.clone().with_decision(decisions.clone());
+            let antigravity = runner::AntigravityHost::new(
+                ycoding_core::tools::builtin::antigravity::CatalogSource::new(
+                    ycoding_core::tools::builtin::antigravity::executable(&std::env::var_os("PATH").unwrap_or_default()),
+                    std::env::home_dir(),
+                ),
+                std::env::current_exe().ok(),
+                ycoding_core::tools::context::policy::LeafPolicy {
+                    permissions: services.permissions.clone(),
+                    guardrails: services.guardrails.clone(),
+                },
+                ycoding_core::platform::sandbox::Mode::configured(Some(&prepared.disk)),
+            );
             let session_tools = self.session_tools(
                 services,
                 &prepared,
@@ -2230,6 +2242,7 @@ impl Factory {
                 helper_models.clone(),
                 agents.clone(),
                 attachments.clone(),
+                antigravity.clone(),
             );
             let session_registration = session_tools
                 .as_ref()
@@ -2302,16 +2315,18 @@ impl Factory {
                 guardrails: services.guardrails.clone(),
                 helpers,
                 cursor,
-                claude: Some(self.globals.claude.clone()),
+                claude: Some(ycoding_core::resources::model::ClaudeHost {
+                    policy: Some(ycoding_core::tools::context::policy::LeafPolicy {
+                        permissions: services.permissions.clone(),
+                        guardrails: services.guardrails.clone(),
+                    }),
+                    ..self.globals.claude.clone()
+                }),
                 auth: Some(preparation),
                 skill_resolver: Some(Arc::new(SkillResolver(skills.clone(), semantic.clone()))),
             })
             .with_instructions(instruction_context)
-            .with_antigravity(
-                ycoding_core::tools::builtin::antigravity::executable(&std::env::var_os("PATH").unwrap_or_default()),
-                std::env::home_dir(),
-                services.permissions.clone(),
-            )
+            .with_antigravity(antigravity)
             .with_recall(ycoding_core::session::recall::Context {
                 memory: memory.clone(),
                 permissions: services.permissions.clone(),
@@ -2898,6 +2913,7 @@ impl Factory {
         models: Arc<policy::helper::Models>,
         agents: DomainState<agent::Service>,
         attachments: Arc<attachment_store::Store>,
+        antigravity: Option<Arc<runner::AntigravityHost>>,
     ) -> Option<ycoding_core::tools::context::consumers::SessionTools> {
         use ycoding_core::tools::{
             builtin::subagent::Subagent,
@@ -2924,7 +2940,8 @@ impl Factory {
                     agents.clone(),
                     prepared.models.clone(),
                     self.credentials.clone(),
-                ),
+                )
+                .with_antigravity(antigravity),
                 execution: Arc::new(execution),
                 policy: Arc::new(ycoding_core::tools::context::policy::LeafPolicy {
                     permissions: services.permissions.clone(),

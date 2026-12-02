@@ -1,0 +1,616 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use ycoding_ai::Error;
+
+pub(super) fn invalid() -> Error {
+    Error::output("Claude Code did not return a consistent response stream")
+}
+
+pub(super) struct Call {
+    pub name: String,
+    pub input: Value,
+    pub fragments: Vec<String>,
+    confirmed: bool,
+}
+
+struct Block {
+    kind: &'static str,
+    id: String,
+    value: String,
+    initial: Value,
+    fragments: Vec<String>,
+    received: bool,
+    closed: bool,
+}
+
+struct Message {
+    id: String,
+    blocks: BTreeMap<u64, Block>,
+    usage: serde_json::Map<String, Value>,
+    stop: Option<String>,
+    streamed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Stream {
+    message: Option<Message>,
+    completed: BTreeSet<String>,
+    replay: bool,
+    calls: BTreeMap<String, Call>,
+    text: String,
+    usage: BTreeMap<String, u64>,
+    stop: Option<String>,
+    initialized: bool,
+    result: bool,
+}
+
+impl Stream {
+    pub fn raw(
+        &mut self,
+        frame: &Value,
+        model: &str,
+        version: &str,
+        tools: &BTreeMap<String, String>,
+    ) -> Result<Vec<Value>, Error> {
+        let mut output = Vec::new();
+        if !frame["parent_tool_use_id"].is_null() || self.result {
+            return Err(invalid());
+        }
+        match frame["type"].as_str() {
+            Some("system") => match frame["subtype"].as_str() {
+                Some("init") => {
+                    if frame["model"] != model || frame["claude_code_version"] != version {
+                        return Err(Error::output(
+                            "Claude Code changed the selected model or executable",
+                        ));
+                    }
+                    if frame["apiKeySource"] != "none" {
+                        return Err(Error::output(
+                            "Claude Code did not use the selected subscription",
+                        ));
+                    }
+                    if frame["permissionMode"] != "default" {
+                        return Err(Error::output(
+                            "Claude Code changed its tool permission mode",
+                        ));
+                    }
+                    if !frame["tools"].as_array().is_some_and(|names| {
+                        names
+                            .iter()
+                            .all(|name| name.as_str().is_some_and(|name| tools.contains_key(name)))
+                    }) {
+                        return Err(Error::output(
+                            "Claude Code enabled tools outside the YCoding registry",
+                        ));
+                    }
+                    self.initialized = true;
+                }
+                Some(
+                    "model_refusal_fallback"
+                    | "model_fallback"
+                    | "model_consent_fallback"
+                    | "model_changed",
+                ) => {
+                    return Err(Error::output("Claude Code changed the selected model"));
+                }
+                _ => {}
+            },
+            Some("stream_event") if self.initialized => {
+                let event = &frame["event"];
+                match event["type"].as_str() {
+                    Some("message_start") => {
+                        self.verify_model(&event["message"], model)?;
+                        let id = required(&event["message"], "id")?;
+                        self.replay = self.completed.contains(id);
+                        if !self.replay {
+                            self.settle(tools, &mut output)?;
+                            self.message = Some(Message::new(id, &event["message"], true));
+                        }
+                    }
+                    _ if self.replay => {}
+                    Some("message_stop") => {
+                        if self.message.is_none() {
+                            return Err(invalid());
+                        }
+                        self.settle(tools, &mut output)?;
+                    }
+                    _ => self.message.as_mut().ok_or_else(invalid)?.delta(
+                        event,
+                        tools,
+                        &mut output,
+                    )?,
+                }
+            }
+            Some("assistant") if self.initialized => {
+                if !frame["error"].is_null() || frame["is_api_error_message"] == true {
+                    return Err(provider_error(frame));
+                }
+                if frame["aborted"] == true {
+                    return Err(invalid());
+                }
+                let receipt = &frame["message"];
+                self.verify_model(receipt, model)?;
+                let id = required(receipt, "id")?;
+                if self.completed.contains(id) {
+                    self.reconcile_late_calls(receipt, tools)?;
+                } else {
+                    if self
+                        .message
+                        .as_ref()
+                        .is_some_and(|message| message.id != id)
+                    {
+                        self.settle(tools, &mut output)?;
+                    }
+                    self.message
+                        .get_or_insert_with(|| Message::new(id, receipt, false))
+                        .aggregate(receipt, tools, &mut output)?;
+                }
+            }
+            Some("result") if self.initialized => {
+                if frame["subtype"] != "success" || frame["is_error"] != false {
+                    return Err(provider_error(frame));
+                }
+                self.settle(tools, &mut output)?;
+                if self.completed.is_empty() {
+                    return Err(invalid());
+                }
+                self.result = true;
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(output)
+    }
+
+    fn verify_model(&self, message: &Value, expected: &str) -> Result<(), Error> {
+        if message["model"] != expected {
+            return Err(Error::output("Claude Code changed the selected model"));
+        }
+        Ok(())
+    }
+
+    fn reconcile_late_calls(
+        &mut self,
+        receipt: &Value,
+        tools: &BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        for part in receipt["content"].as_array().ok_or_else(invalid)? {
+            if part["type"] != "tool_use" {
+                continue;
+            }
+            let id = required(part, "id")?;
+            let Some(call) = self.calls.get_mut(id) else {
+                continue;
+            };
+            if tools.get(required(part, "name")?) != Some(&call.name) || !part["input"].is_object()
+            {
+                return Err(invalid());
+            }
+            if !call.confirmed {
+                call.input = part["input"].clone();
+                call.confirmed = true;
+            } else if call.input != part["input"] {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    fn settle(
+        &mut self,
+        tools: &BTreeMap<String, String>,
+        output: &mut Vec<Value>,
+    ) -> Result<(), Error> {
+        let Some(message) = self.message.take() else {
+            return Ok(());
+        };
+        if message.blocks.is_empty()
+            || (message.streamed && message.blocks.values().any(|block| !block.closed))
+        {
+            return Err(invalid());
+        }
+        for (_, mut block) in message.blocks {
+            match block.kind {
+                "text" => {
+                    block.close(output);
+                    self.text.push_str(&block.value);
+                }
+                "reasoning" => block.close(output),
+                "tool" => {
+                    let provider = required(&block.initial, "name")?;
+                    let name = tools.get(provider).ok_or_else(invalid)?.clone();
+                    let input = if block.fragments.is_empty() {
+                        block
+                            .initial
+                            .get("input")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
+                    } else {
+                        let parsed: Value = serde_json::from_str(&block.fragments.concat())
+                            .map_err(|_| invalid())?;
+                        if block.received && block.initial["input"] != parsed {
+                            return Err(invalid());
+                        }
+                        parsed
+                    };
+                    let confirmed = block.received
+                        || !block.fragments.is_empty()
+                        || input.as_object().is_some_and(|input| !input.is_empty());
+                    if !input.is_object()
+                        || self
+                            .calls
+                            .insert(
+                                block.id,
+                                Call {
+                                    name,
+                                    input,
+                                    fragments: block.fragments,
+                                    confirmed,
+                                },
+                            )
+                            .is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (key, value) in message.usage {
+            if let Some(value) = value.as_u64() {
+                let total = self.usage.entry(key).or_default();
+                *total = total.checked_add(value).ok_or_else(invalid)?;
+            }
+        }
+        self.stop = message.stop;
+        self.completed.insert(message.id);
+        Ok(())
+    }
+
+    pub fn matches(
+        &self,
+        id: &str,
+        provider_name: &str,
+        input: &Value,
+        tools: &BTreeMap<String, String>,
+    ) -> bool {
+        self.calls.get(id).is_some_and(|call| {
+            call.confirmed && tools.get(provider_name) == Some(&call.name) && &call.input == input
+        })
+    }
+
+    pub fn knows_call(&self, id: &str) -> bool {
+        self.calls.get(id).is_some_and(|call| call.confirmed)
+    }
+
+    pub fn admit(
+        &mut self,
+        id: &str,
+        provider_name: &str,
+        input: &Value,
+        tools: &BTreeMap<String, String>,
+    ) -> Result<Vec<Value>, Error> {
+        if !self.matches(id, provider_name, input, tools) {
+            return Err(Error::output(
+                "Claude Code tool request did not match its streamed tool call",
+            ));
+        }
+        let call = self.calls.remove(id).ok_or_else(invalid)?;
+        let name = call.name;
+        let mut output = vec![json!({"kind":"tool-start","id":id,"name":name})];
+        output.extend(
+            call.fragments
+                .into_iter()
+                .map(|delta| json!({"kind":"tool-delta","id":id,"name":name,"delta":delta})),
+        );
+        output.push(json!({"kind":"tool-end","id":id,"name":name}));
+        output.push(json!({"stop":"tool_use","text":std::mem::take(&mut self.text),"usage":std::mem::take(&mut self.usage),"calls":[{"id":id,"name":name,"input":call.input}]}));
+        Ok(output)
+    }
+
+    pub fn finish(self, reason: &str) -> Result<Value, Error> {
+        if !self.result || self.message.is_some() {
+            return Err(invalid());
+        }
+        let stop = match (reason, self.stop.as_deref()) {
+            ("max_tokens", _) | (_, Some("max_tokens")) => "max_tokens",
+            ("end_turn", Some("stop_sequence")) => "stop_sequence",
+            ("end_turn", None | Some("end_turn")) => "end_turn",
+            _ => return Err(invalid()),
+        };
+        Ok(json!({"stop":stop,"text":self.text,"usage":self.usage,"calls":[]}))
+    }
+}
+
+fn provider_error(message: &Value) -> Error {
+    let status = message["api_error_status"].as_u64();
+    let reason = match (message["error"].as_str(), status) {
+        (Some("authentication_failed" | "cloud_credential_error"), _) | (_, Some(401)) => {
+            "Claude Code subscription authentication failed"
+        }
+        (
+            Some(
+                "oauth_org_not_allowed"
+                | "account_on_hold"
+                | "verification_required"
+                | "billing_error",
+            ),
+            _,
+        )
+        | (_, Some(402 | 403)) => "The selected subscription cannot run this request",
+        (Some("model_not_found"), _) | (_, Some(404)) => {
+            "The selected Claude model is unavailable on this subscription"
+        }
+        (Some("rate_limit"), _) | (_, Some(429)) => {
+            "The selected Claude subscription reached a usage limit"
+        }
+        (Some("overloaded" | "server_error"), _) | (_, Some(500..=599)) => {
+            "The Claude service could not complete the request"
+        }
+        _ if message["api_error"] == "effort_requires_thinking" => {
+            "The selected Claude effort requires thinking"
+        }
+        _ if message["api_error"] == "prompt_too_long"
+            || message["terminal_reason"] == "prompt_too_long" =>
+        {
+            "The Claude service rejected the request's context length"
+        }
+        (Some("invalid_request"), _) | (_, Some(400 | 413 | 422)) => invalid_request(message),
+        _ if message["api_error_type"] == "invalid_request_error" => invalid_request(message),
+        _ if message["terminal_reason"] == "turn_setup_failed" => {
+            "Claude Code did not finish preparing the turn"
+        }
+        _ => "Claude Code returned an unsuccessful turn",
+    };
+    Error::output(reason)
+}
+
+fn invalid_request(message: &Value) -> &'static str {
+    let unknown = "The Claude service rejected the request as invalid";
+    if message["type"] != "assistant"
+        || message["is_api_error_message"] != true
+        || message["api_error_status"] != 400
+        || message["api_error_type"] != "invalid_request_error"
+    {
+        return unknown;
+    }
+    let part = &message["message"]["content"][0];
+    if part["type"] != "text" {
+        return unknown;
+    }
+    let Some((path, _)) = part["text"]
+        .as_str()
+        .and_then(|text| text.strip_prefix("API Error: 400 "))
+        .and_then(|text| text.split_once(':'))
+    else {
+        return unknown;
+    };
+    match path {
+        "thinking.budget_tokens" | "thinking.enabled.budget_tokens" => {
+            "The Claude service rejected the thinking token budget"
+        }
+        "max_tokens" => "The Claude service rejected the output token budget",
+        "model" => "The Claude service rejected the request's model field",
+        "metadata" => "The Claude service rejected the request metadata",
+        "system" => "The Claude service rejected the system prompt field",
+        _ if path.len() <= 192
+            && path
+                .strip_prefix("tools.")
+                .and_then(|path| path.split_once(".custom.input_schema"))
+                .is_some_and(|(index, suffix)| {
+                    !index.is_empty()
+                        && index.bytes().all(|byte| byte.is_ascii_digit())
+                        && (suffix.is_empty()
+                            || suffix.strip_prefix('.').is_some_and(|suffix| {
+                                suffix.split('.').all(|key| {
+                                    !key.is_empty()
+                                        && key.bytes().all(|byte| {
+                                            byte.is_ascii_alphanumeric()
+                                                || matches!(byte, b'_' | b'-')
+                                        })
+                                })
+                            }))
+                }) =>
+        {
+            "The Claude service rejected a tool input schema"
+        }
+        _ => unknown,
+    }
+}
+
+impl Message {
+    fn new(id: &str, receipt: &Value, streamed: bool) -> Self {
+        Self {
+            id: id.to_owned(),
+            blocks: BTreeMap::new(),
+            usage: receipt["usage"].as_object().cloned().unwrap_or_default(),
+            stop: receipt["stop_reason"].as_str().map(str::to_owned),
+            streamed,
+        }
+    }
+
+    fn delta(
+        &mut self,
+        event: &Value,
+        tools: &BTreeMap<String, String>,
+        output: &mut Vec<Value>,
+    ) -> Result<(), Error> {
+        let kind = required(event, "type")?;
+        if kind == "message_delta" {
+            if let Some(usage) = event["usage"].as_object() {
+                self.usage.extend(usage.clone());
+            }
+            if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                self.stop = Some(reason.to_owned());
+            }
+            return Ok(());
+        }
+        let index = event["index"].as_u64().ok_or_else(invalid)?;
+        if kind == "content_block_start" {
+            if self.blocks.contains_key(&index) {
+                return Err(invalid());
+            }
+            let block = Block::start(&self.id, index, &event["content_block"], tools, output)?;
+            self.blocks.insert(index, block);
+            return Ok(());
+        }
+        let block = self.blocks.get_mut(&index).ok_or_else(invalid)?;
+        if block.closed {
+            return Err(invalid());
+        }
+        match kind {
+            "content_block_stop" => {
+                block.close(output);
+                Ok(())
+            }
+            "content_block_delta" => {
+                let delta = &event["delta"];
+                match (block.kind, required(delta, "type")?) {
+                    ("text", "text_delta") => block.append(required(delta, "text")?, output),
+                    ("reasoning", "thinking_delta") => {
+                        block.append(required(delta, "thinking")?, output)
+                    }
+                    ("tool", "input_json_delta") => block
+                        .fragments
+                        .push(required(delta, "partial_json")?.to_owned()),
+                    ("reasoning" | "redacted", "signature_delta") => {}
+                    _ => return Err(invalid()),
+                }
+                Ok(())
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn aggregate(
+        &mut self,
+        receipt: &Value,
+        tools: &BTreeMap<String, String>,
+        output: &mut Vec<Value>,
+    ) -> Result<(), Error> {
+        if let Some(usage) = receipt["usage"].as_object() {
+            for (key, value) in usage {
+                self.usage
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if self.stop.is_none() {
+            self.stop = receipt["stop_reason"].as_str().map(str::to_owned);
+        }
+        let content = receipt["content"].as_array().ok_or_else(invalid)?;
+        for (index, part) in content.iter().enumerate() {
+            let index = if self.streamed {
+                if content.len() > 1 {
+                    index as u64
+                } else {
+                    self.blocks
+                        .iter()
+                        .find(|(_, block)| !block.received && block.agrees(part))
+                        .or_else(|| {
+                            self.blocks
+                                .iter()
+                                .find(|(_, block)| block.received && block.agrees(part))
+                        })
+                        .map(|(index, _)| *index)
+                        .ok_or_else(invalid)?
+                }
+            } else {
+                let index = self.blocks.len() as u64;
+                let mut block = Block::start(&self.id, index, part, tools, output)?;
+                block.close(output);
+                self.blocks.insert(index, block);
+                index
+            };
+            let block = self.blocks.get_mut(&index).ok_or_else(invalid)?;
+            if !block.agrees(part) || (block.received && block.initial != *part) {
+                return Err(invalid());
+            }
+            let key = match block.kind {
+                "text" => "text",
+                "reasoning" => "thinking",
+                _ => "",
+            };
+            if !key.is_empty() && part[key] != block.value {
+                return Err(invalid());
+            }
+            block.received = true;
+            block.initial = part.clone();
+        }
+        Ok(())
+    }
+}
+
+impl Block {
+    fn start(
+        message: &str,
+        index: u64,
+        part: &Value,
+        tools: &BTreeMap<String, String>,
+        output: &mut Vec<Value>,
+    ) -> Result<Self, Error> {
+        let (kind, id, text) = match required(part, "type")? {
+            "text" => (
+                "text",
+                format!("{message}:{index}"),
+                required(part, "text")?,
+            ),
+            "thinking" => (
+                "reasoning",
+                format!("{message}:{index}"),
+                required(part, "thinking")?,
+            ),
+            "redacted_thinking" => ("redacted", format!("{message}:{index}"), ""),
+            "tool_use" if tools.contains_key(required(part, "name")?) => {
+                ("tool", required(part, "id")?.to_owned(), "")
+            }
+            _ => return Err(invalid()),
+        };
+        let mut block = Self {
+            kind,
+            id,
+            value: String::new(),
+            initial: part.clone(),
+            fragments: Vec::new(),
+            received: false,
+            closed: false,
+        };
+        if matches!(kind, "text" | "reasoning") {
+            output.push(json!({"kind":format!("{kind}-start"),"id":block.id}));
+            block.append(text, output);
+        }
+        Ok(block)
+    }
+
+    fn append(&mut self, text: &str, output: &mut Vec<Value>) {
+        if !text.is_empty() {
+            self.value.push_str(text);
+            output.push(json!({"kind":format!("{}-delta", self.kind),"id":self.id,"delta":text}));
+        }
+    }
+
+    fn close(&mut self, output: &mut Vec<Value>) {
+        if !self.closed && matches!(self.kind, "text" | "reasoning") {
+            output.push(json!({"kind":format!("{}-end", self.kind),"id":self.id}));
+        }
+        self.closed = true;
+    }
+
+    fn agrees(&self, part: &Value) -> bool {
+        match self.kind {
+            "tool" => {
+                part["type"] == "tool_use"
+                    && part["id"] == self.id
+                    && part["name"] == self.initial["name"]
+            }
+            "text" => part["type"] == "text" && part["text"] == self.value,
+            "reasoning" => part["type"] == "thinking" && part["thinking"] == self.value,
+            "redacted" => part["type"] == "redacted_thinking",
+            _ => false,
+        }
+    }
+}
+
+fn required<'a>(value: &'a Value, name: &str) -> Result<&'a str, Error> {
+    value[name].as_str().ok_or_else(invalid)
+}

@@ -90,10 +90,9 @@ impl Local {
             ycoding_schema::ObjectDecoder::new(&event.data, &ycoding_schema::JsonPath::default())
                 .and_then(|object| object.optional("model"))
                 .map_err(|_| error("session.create", "Session model is invalid"))?;
-        if let Some(selection) = selection
-            .as_ref()
-            .filter(|selection| selection.provider_id.is_retired() && !antigravity::selected(selection))
-        {
+        if let Some(selection) = selection.as_ref().filter(|selection| {
+            selection.provider_id.is_retired() && !antigravity::selected(selection)
+        }) {
             return Err(super::model_resolution_error(
                 selection,
                 model::Error::ProviderRetired,
@@ -104,7 +103,7 @@ impl Local {
             .as_ref()
             .filter(|selection| antigravity::selected(selection))
         {
-            self.resolve_antigravity(selection).await?;
+            self.validate_antigravity(selection).await?;
         }
         let binding =
             match selection.filter(|selection| selection.profile.is_some()) {
@@ -375,13 +374,27 @@ impl Local {
                     .into());
                 }
                 if external {
-                    self.resolve_antigravity(target).await?;
+                    self.validate_antigravity(target).await?;
                 }
                 if current.model.as_ref() == Some(target) && target.profile.is_none() {
                     return Ok(model_switch::Outcome::Switched);
                 }
                 let (binding, budget) = if external {
-                    (None, None)
+                    let budget = if self.0.services.store.model_history(id)?.is_empty() {
+                        None
+                    } else {
+                        let agent = self.0.services.agents.snapshot();
+                        let agent = agent.resolve(current.agent.as_ref()).ok_or_else(|| {
+                            error("agent.not-found", "Selected agent is unavailable")
+                        })?;
+                        let context = antigravity::launch_context(
+                            id,
+                            &agent.id,
+                            session_message::Id::from_event(&projector::random_event_id()?),
+                        );
+                        Some(self.antigravity_switch_budget(target, &context).await?)
+                    };
+                    (None, budget)
                 } else {
                     let saved = self
                         .0
@@ -390,6 +403,41 @@ impl Local {
                         .all()
                         .map_err(|error| IngressError::Invalid(error.to_string()))?;
                     let resolved = self.resolve_model(target, &saved, None).await?;
+                    if let Some(connection) = resolved.connection.as_ref().filter(|connection| {
+                        crate::resources::auth::claude::ensure_inference_profile(connection)
+                            .is_err()
+                    }) {
+                        let services = &self.0.services;
+                        let host = services.claude.as_ref().ok_or_else(|| {
+                            error("model.claude", crate::resources::auth::claude::CLI_REQUIRED)
+                        })?;
+                        let sdk = host.accounts.sdk().ok_or_else(|| {
+                            error("model.claude", crate::resources::auth::claude::CLI_REQUIRED)
+                        })?;
+                        let agents = services.agents.snapshot();
+                        let agent = agents.resolve(current.agent.as_ref()).ok_or_else(|| {
+                            error("agent.not-found", "Selected agent is unavailable")
+                        })?;
+                        let message_id =
+                            session_message::Id::from_event(&projector::random_event_id()?);
+                        let context = crate::tools::context::Context {
+                            session_id: id.clone(),
+                            agent: agent.id.clone(),
+                            call_id: instructions::join(
+                                &["claude-agent-acp".into(), message_id.as_lossless().clone()],
+                                ":",
+                            ),
+                            message_id,
+                            invocation_id: None,
+                            invocation_settled: None,
+                            progress: None,
+                            cancellation: crate::tools::code_mode::Cancellation::default(),
+                            attribution: crate::session::usage_attribution::Attribution::Unset,
+                        };
+                        sdk.verify_selection(host, connection, &resolved.resolved.info, &context)
+                            .await
+                            .map_err(|cause| error("model.claude", &cause.to_string()))?;
+                    }
                     let budget = resolved.resolved.info.limit.context.get()
                         - self.0.services.compaction.context_safety_margin_tokens;
                     if budget <= 0 {
@@ -636,19 +684,31 @@ impl Local {
             .clone()
             .or_else(|| self.0.services.models.catalog().default_selection(&saved))
             .ok_or_else(|| conflict("Selected model unavailable".into()))?;
-        let resolved = self
-            .resolve_model(
+        let context = if antigravity::selected(&selected) {
+            let agents = self.0.services.agents.snapshot();
+            let agent = agents
+                .resolve(session.agent.as_ref())
+                .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+            let context = antigravity::launch_context(
+                id,
+                &agent.id,
+                session_message::Id::from_event(&projector::random_event_id()?),
+            );
+            self.antigravity_capacity(&selected, &context).await
+        } else {
+            self.resolve_model(
                 &selected,
                 &saved,
                 self.0.services.store.profile_binding(id)?.as_ref(),
             )
             .await
-            .map_err(|error| match error {
-                Error::Runner(error) => conflict(error.message.to_utf8().unwrap_or_default()),
-                error => IngressError::Execution(error),
-            })?;
+            .map(|resolved| resolved.resolved.info.limit.context.get())
+        }
+        .map_err(|error| match error {
+            Error::Runner(error) => conflict(error.message.to_utf8().unwrap_or_default()),
+            error => IngressError::Execution(error),
+        })?;
         let policy = &self.0.services.compaction;
-        let context = resolved.resolved.info.limit.context.get();
         let hard_cap = context - policy.context_safety_margin_tokens;
         if hard_cap <= 0 {
             return Err(IngressError::Compaction(

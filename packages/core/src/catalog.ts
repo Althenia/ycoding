@@ -27,7 +27,7 @@ export type DefaultModel = {
 }
 
 const retiredProvider = (provider: Provider.Info) =>
-  Provider.isRetiredID(provider.id) || (provider.integrationID !== undefined && Provider.isRetiredID(provider.integrationID))
+  Provider.isRetiredRouteID(provider.id) || (provider.integrationID !== undefined && Provider.isRetiredRouteID(provider.integrationID))
 
 export const Event = Catalog.Event
 
@@ -142,7 +142,7 @@ const make = (
             list: () => Array.fromIterable(draft.providers.values()) as ProviderRecord[],
             get: (providerID) => draft.providers.get(providerID),
             update: (providerID, fn) => {
-              if (Provider.isRetiredID(providerID)) return
+              if (Provider.isRetiredRouteID(providerID)) return
               let current = draft.providers.get(providerID)
               if (!current) {
                 current = {
@@ -172,7 +172,7 @@ const make = (
                 }
               },
               update: (credential, providerID, models) => {
-                if (Provider.isRetiredID(providerID) || Provider.isRetiredID(credential.integrationID)) return
+                if (Provider.isRetiredRouteID(providerID) || Provider.isRetiredRouteID(credential.integrationID)) return
                 draft.contextualProviders.add(providerID)
                 const existing = draft.accounts.get(credential.id)
                 const entry =
@@ -180,7 +180,7 @@ const make = (
                     ? existing
                     : { generation: credential.accountGeneration, providers: new Map() }
                 entry.providers.set(providerID, new Map(models
-                  .filter((model) => !Provider.isRetiredID(model.providerID))
+                  .filter((model) => !Provider.isRetiredRouteID(model.providerID))
                   .map((model) => [model.id, structuredClone(model)])))
                 draft.accounts.set(credential.id, entry)
               },
@@ -191,7 +191,7 @@ const make = (
             },
             get: (providerID, modelID) => draft.providers.get(providerID)?.models.get(modelID),
             update: (providerID, modelID, fn) => {
-              if (Provider.isRetiredID(providerID)) return
+              if (Provider.isRetiredRouteID(providerID)) return
               let record = draft.providers.get(providerID)
               if (!record) {
                 record = {
@@ -302,7 +302,7 @@ const make = (
       model: {
         defaultSelection: Effect.fn("Catalog.model.defaultSelection")(function* () {
           const configured = state.get().defaultModel
-          if (configured && (configured.profile !== undefined || Provider.isRetiredID(configured.providerID)))
+          if (configured && (configured.profile !== undefined || Provider.isRetiredRouteID(configured.providerID)))
             return CatalogModel.Ref.make({
               providerID: configured.providerID,
               id: configured.modelID,
@@ -322,7 +322,7 @@ const make = (
             : undefined
         }),
         forConnection: Effect.fn("Catalog.model.forConnection")(function* (model, snapshot) {
-          if (Provider.isRetiredID(model.providerID)) return undefined
+          if (Provider.isRetiredRouteID(model.providerID)) return undefined
           const provider = state.get().providers.get(model.providerID)?.provider
           if (provider && retiredProvider(provider)) return undefined
           if (provider?.disabled || (yield* policy.evaluate("provider.use", model.providerID, "allow")) === "deny")
@@ -394,7 +394,7 @@ const make = (
         default: Effect.fn("Catalog.model.default")(function* () {
           const defaultModel = state.get().defaultModel
           if (defaultModel) {
-            if (Provider.isRetiredID(defaultModel.providerID)) return undefined
+            if (Provider.isRetiredRouteID(defaultModel.providerID)) return undefined
             const provider = yield* result.provider.get(defaultModel.providerID)
             if (provider && (yield* result.provider.available()).some((item) => item.id === provider.id)) {
               const model = yield* result.model.get(defaultModel.providerID, defaultModel.modelID, defaultModel.profile)

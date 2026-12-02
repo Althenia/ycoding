@@ -37,6 +37,9 @@ async fn discover(path: &OsStr, home: Option<&Path>) -> JsonValue {
                 Error::ExecutionFailed => "process_error",
                 Error::CatalogUnavailable => "cli_failure",
                 Error::AuthenticationRequired => "authentication_required",
+                Error::SubscriptionRequired => "subscription_required",
+                Error::AcpStartup => "process_error",
+                Error::AcpProtocol | Error::AcpCleanup => "cli_failure",
                 _ => "unknown",
             });
         }
@@ -85,7 +88,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn discovery_reports_sign_in_and_empty_without_ready_or_diagnostics() {
+    async fn discovery_reports_sign_in_empty_and_verified_subscription_catalogs() {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "ycoding-agy-catalog-{}-{}",
@@ -104,18 +107,20 @@ mod tests {
         fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
         let value = discover(dir.as_os_str(), Some(&dir)).await;
         assert_eq!(stringify_json(&value), r#"{"status":"ready","models":[]}"#);
-        fs::write(&executable, r#"#!/bin/sh
-case "$3" in
-models) printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'single.v1:free_2    Not a model family' ;;
-usage) printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"test","remaining_fraction":0.5}]}]}}}' ;;
-*) exit 1 ;;
-esac
-"#).unwrap();
+        let fixture = include_str!("../../../../core/tests/fixtures/antigravity/acp.sh");
+        fs::write(&executable, fixture.replace("g1-pro-tier", "free-tier")).unwrap();
         let value = discover(dir.as_os_str(), Some(&dir)).await;
         assert_eq!(
             stringify_json(&value),
-            r#"{"status":"ready","models":[{"slug":"gemini-4-neon-low","label":"Gemini 4 Neon Low","id":"gemini-4-neon","name":"Gemini 4 Neon","variant":"low"},{"slug":"single.v1:free_2","label":"Not a model family","id":"single.v1:free_2","name":"Not a model family"}]}"#,
+            r#"{"status":"unavailable","reason":"subscription_required"}"#,
         );
+        fs::write(&executable, fixture).unwrap();
+        let value = discover(dir.as_os_str(), Some(&dir)).await;
+        assert_eq!(
+            stringify_json(&value),
+            r#"{"status":"ready","models":[{"slug":"gemini-4-neon-low","label":"Gemini 4 Neon Low","id":"gemini-4-neon","name":"Gemini 4 Neon","variant":"low"},{"slug":"gemini-4-neon","label":"Gemini 4 Neon (High)","id":"gemini-4-neon","name":"Gemini 4 Neon","variant":"high"}]}"#,
+        );
+        fs::remove_file(dir.join("launches")).unwrap();
         fs::remove_file(executable).unwrap();
         fs::remove_dir(dir).unwrap();
     }

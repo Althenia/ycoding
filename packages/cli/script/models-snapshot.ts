@@ -39,7 +39,7 @@ export async function fetchModelsSnapshot(
 
 export async function writeModelsSnapshot(file: string, text: string) {
   const providers = Object.fromEntries(
-    Object.entries(parseModelsSnapshot(text, file)).filter(([id]) => !Provider.isRetiredID(id) && id !== "meta"),
+    Object.entries(parseModelsSnapshot(text, file)).filter(([id]) => !Provider.isRetiredRouteID(id) && id !== "meta"),
   )
   const temp = `${file}.tmp`
   await mkdir(path.dirname(file), { recursive: true })

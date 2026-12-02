@@ -98,6 +98,7 @@ impl Globals {
             sessions: Service::new(client.clone()),
             quota,
             settings: Default::default(),
+            policy: None,
         };
         let mut auth = auth::integration::Draft::default();
         preparation

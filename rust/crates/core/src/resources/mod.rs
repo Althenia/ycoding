@@ -18,6 +18,8 @@ pub mod instruction_discovery;
 pub mod mcp;
 pub mod memory;
 pub mod model;
+pub mod provider_mcp;
+pub(crate) mod acp;
 pub mod recall;
 pub mod reference;
 pub mod skill;

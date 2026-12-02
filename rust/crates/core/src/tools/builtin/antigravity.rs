@@ -1,10 +1,8 @@
 //! Local model discovery and gated advisory execution through Antigravity CLI.
 //!
-//! Subagent preflight reports the unavailable route until the official CLI can
-//! verify an exact selected account and its effective confinement.
-
 use std::{
     collections::{BTreeMap, HashSet},
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -19,11 +17,58 @@ use ycoding_schema::{model, session_event::ProfileBinding};
 
 use crate::resources::credential;
 
-mod primary;
-pub(crate) mod stream;
-pub(crate) use primary::Invocation;
-pub use primary::{PROVIDER_ID, executable};
-pub(crate) use stream::Update;
+pub(crate) mod acp;
+pub const PROVIDER_ID: &str = "antigravity";
+
+pub fn executable(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(if cfg!(windows) { "agy.exe" } else { "agy" }))
+        .find(|candidate| {
+            let Ok(metadata) = candidate.metadata() else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            metadata.is_file()
+        })
+}
+
+fn valid_slug(slug: &str) -> bool {
+    slug.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
+}
+
+fn environment() -> impl Iterator<Item = (String, String)> {
+    [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        "USER",
+        "LOGNAME",
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+}
 
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: u64 = 128 * 1024;
@@ -74,6 +119,22 @@ pub enum Error {
     ReselectionRequired,
     #[error("The official Antigravity CLI executable is unavailable.")]
     MissingExecutable,
+    #[error("Antigravity could not start through ACP.")]
+    AcpStartup,
+    #[error("Session permissions or guardrails rejected the Antigravity launch.")]
+    AcpPermission,
+    #[error("Antigravity did not initialize a supported ACP session.")]
+    AcpProtocol,
+    #[error("Antigravity did not confirm the selected model and reasoning option.")]
+    AcpSelection,
+    #[error("Antigravity did not report a valid context capacity for the selected model.")]
+    AcpCapacity,
+    #[error("Antigravity ACP did not shut down cleanly.")]
+    AcpCleanup,
+    #[error(
+        "The signed-in Antigravity session did not confirm an eligible Google AI Pro or Ultra subscription."
+    )]
+    SubscriptionRequired,
 }
 
 /// The exact model choices reported by the CLI's ambient configuration.
@@ -118,11 +179,24 @@ impl AmbientModelCatalog {
                 .label
                 .strip_suffix(')')
                 .and_then(|s| s.rsplit_once(" ("));
-            let Some((name, option)) = annotated.or_else(|| model.label.rsplit_once(' ')) else {
+            let Some((name, option)) = annotated.or_else(|| {
+                let (name, option) = model.label.rsplit_once(' ')?;
+                if option.eq_ignore_ascii_case("high")
+                    && let Some((family, modifier)) = name.rsplit_once(' ')
+                    && modifier.eq_ignore_ascii_case("extra")
+                {
+                    return Some((family, "extra high"));
+                }
+                Some((name, option))
+            }) else {
                 continue;
             };
             let option = option.to_ascii_lowercase();
-            if name.is_empty() || !primary::valid_slug(&option) {
+            let option = match option.as_str() {
+                "extra" | "extra high" if model.slug.ends_with("-xhigh") => "xhigh".to_owned(),
+                _ => option,
+            };
+            if name.is_empty() || !valid_slug(&option) {
                 continue;
             }
             let base = model
@@ -173,27 +247,73 @@ impl AmbientModelCatalog {
         choices
     }
 
-    pub(crate) fn resolve(&self, selection: &model::Ref) -> Result<&str, Error> {
+    pub(crate) fn resolve(&self, selection: &model::Ref) -> Result<CatalogChoice<'_>, Error> {
         let id = selection.id.as_str().ok_or(Error::InvalidSelection)?;
         let variant = selection
             .variant
             .as_ref()
             .map(|value| value.as_str().ok_or(Error::InvalidSelection))
             .transpose()?;
-        let choices = self.choices();
-        if let Some(choice) = choices
-            .iter()
-            .find(|choice| choice.id == id && choice.variant.as_deref() == variant)
-        {
-            return Ok(choice.slug);
+        let mut has_id = false;
+        for choice in self.choices().into_iter().filter(|choice| choice.id == id) {
+            has_id = true;
+            if choice.variant.as_deref() == variant {
+                return Ok(choice);
+            }
         }
-        Err(
-            if variant.is_none() && choices.iter().any(|choice| choice.id == id) {
-                Error::VariantRequired
-            } else {
-                Error::ModelUnavailable
-            },
-        )
+        Err(if has_id && variant.is_none() {
+            Error::VariantRequired
+        } else {
+            Error::ModelUnavailable
+        })
+    }
+}
+
+pub(crate) fn selected(selection: &model::Ref) -> bool {
+    match selection.provider_id.0.as_str() {
+        Some(PROVIDER_ID) => selection.id.as_str() != Some("headless"),
+        Some("agy") => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct CatalogSource {
+    executable: Option<PathBuf>,
+    directory: Option<PathBuf>,
+}
+
+impl CatalogSource {
+    pub fn new(executable: Option<PathBuf>, directory: Option<PathBuf>) -> Self {
+        Self {
+            executable,
+            directory,
+        }
+    }
+
+    pub(crate) fn executable(&self) -> Option<&Path> {
+        self.executable.as_deref()
+    }
+
+    pub(crate) async fn selection(
+        &self,
+        selection: &model::Ref,
+    ) -> Result<AmbientModelCatalog, Error> {
+        if selection.provider_id.0.as_str() == Some("agy") {
+            return Err(Error::ReselectionRequired);
+        }
+        if !selected(selection) || selection.profile.is_some() {
+            return Err(Error::InvalidSelection);
+        }
+        let executable = self
+            .executable()
+            .filter(|path| path.is_absolute() && path.is_file())
+            .ok_or(Error::MissingExecutable)?;
+        let directory = self
+            .directory
+            .as_deref()
+            .ok_or(Error::InvalidCatalogLocation)?;
+        ambient_models(executable, directory).await
     }
 }
 
@@ -212,7 +332,7 @@ pub async fn ambient_models(
         .args(["--settings", r#"{"modelProvider":""}"#, "models"])
         .current_dir(directory)
         .env_clear()
-        .envs(primary::environment());
+        .envs(environment());
     let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
     if [&stdout, &stderr].into_iter().any(|stream| {
         std::str::from_utf8(stream).ok().is_some_and(|text| {
@@ -242,43 +362,7 @@ pub async fn ambient_connection(
     if catalog.models.is_empty() {
         return Ok(catalog);
     }
-    let mut command = Command::new(executable);
-    command
-        .args(["--settings", r#"{"modelProvider":""}"#, "usage", "--json"])
-        .current_dir(directory)
-        .env_clear()
-        .envs(primary::environment());
-    let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
-    if [&stdout, &stderr].into_iter().any(|stream| {
-        std::str::from_utf8(stream).ok().is_some_and(|text| {
-            text.lines().any(|line| matches!(line.trim().strip_prefix("Error: ").unwrap_or(line.trim()),
-                "Please sign in to view available models. Launch the CLI without arguments to sign in."
-                | "You are not logged into Antigravity."
-            ))
-        })
-    }) {
-        return Err(Error::AuthenticationRequired);
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&stdout).map_err(|_| Error::CatalogUnavailable)?;
-    if !success
-        || stderr.iter().any(|byte| !byte.is_ascii_whitespace())
-        || value["status"] != "SUCCESS"
-        || value["command"]["name"] != "usage"
-        || !value["command"]["data"]["groups"]
-            .as_array()
-            .is_some_and(|groups| {
-                groups.iter().any(|group| {
-                    group["buckets"].as_array().is_some_and(|buckets| {
-                        buckets.iter().any(|bucket| {
-                            bucket["id"].is_string() && bucket["remaining_fraction"].is_number()
-                        })
-                    })
-                })
-            })
-    {
-        return Err(Error::CatalogUnavailable);
-    }
+    acp::verify_subscription(executable).await?;
     Ok(catalog)
 }
 
@@ -292,7 +376,7 @@ fn parse_catalog(stdout: &[u8]) -> Result<AmbientModelCatalog, Error> {
             .or_else(|| line.split_once("  "))
             .ok_or(Error::InvalidCatalog)?;
         let label = label.trim_start_matches(' ');
-        if !primary::valid_slug(slug)
+        if !valid_slug(slug)
             || label.is_empty()
             || label.chars().any(char::is_control)
             || !slugs.insert(slug)
@@ -482,70 +566,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn primary_cli_preserves_the_slug_and_prompt_and_returns_only_the_agent_reply() {
-        let fixture = Fixture::new();
-        let executable = fixture.executable(
-            r#"
-[ "$#" -eq 10 ] && [ "$1" = --settings ] &&
-[ "$3" = --model ] && [ "$4" = single.v1:free_2 ] &&
-[ "$5" = --output-format ] && [ "$6" = stream-json ] &&
-[ "$7" = --print-timeout ] && [ "$8" = 10m ] &&
-[ "$9" = --disable-slash-commands ] &&
-[ "${10}" = "--print=- say 'Blue'; then stop." ] && [ -f marker ] || exit 9
-printf '%s\n' 'Fixture tool notification' >&2
-printf '%s\n' \
-  '{"event":"init","conversation_id":"fixture-thread","init":{"cwd":"/fixture","tools":[],"permission_mode":"strict"}}' \
-  '{"event":"step_update","step_update":{"conversation_id":"fixture-thread","step_index":0,"state":"DONE","step_type":"agent_response","text_delta":"Blue."}}' \
-  '{"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-thread","response":"Blue."}}'
-"#,
-        );
-        fs::write(fixture.0.join("marker"), "").unwrap();
-        let invocation = Invocation::new(
-            &executable,
-            &fixture.0,
-            "single.v1:free_2",
-            "- say 'Blue'; then stop.",
-            None,
-            crate::platform::sandbox::Mode::Disabled,
-        )
-        .unwrap();
-        let mut running = invocation.start().await.unwrap();
-        assert!(
-            matches!(running.next().await.unwrap(), Some(Update::Init(id)) if id == "fixture-thread")
-        );
-        assert!(
-            matches!(running.next().await.unwrap(), Some(Update::Text(text)) if text == "Blue.")
-        );
-        assert!(running.next().await.unwrap().is_none());
-        let outcome = running.finish().await.unwrap();
-        assert!(outcome.final_text.is_none());
-        assert_eq!(outcome.conversation, "fixture-thread");
-    }
-
-    #[test]
-    fn primary_cli_does_not_bypass_required_sandbox() {
-        let fixture = Fixture::new();
-        let executable = fixture.executable("exit 9");
-        assert_eq!(
-            Invocation::new(
-                &executable,
-                &fixture.0,
-                "fixture-1.2-high",
-                "prompt",
-                None,
-                crate::platform::sandbox::Mode::Required,
-            )
-            .err(),
-            Some(Error::ConfinementUnavailable)
-        );
-    }
-
     #[test]
     fn catalog_resolves_only_reported_model_and_variant_pairs() {
         let catalog = parse_catalog(
             b"gemini-4-neon-low\tGemini 4 Neon Low\n\
               gemini-4-neon\tGemini 4 Neon High\n\
+              gemini-4-neon-xhigh\tGemini 4 Neon Extra High\n\
               one-low\tOne (Low)\n\
               gemini-4-pro\tGemini 4 Pro\n\
               single.v1:free_2\tExact irregular label\n\
@@ -557,6 +583,7 @@ printf '%s\n' \
         for (id, variant, slug) in [
             ("gemini-4-neon", Some("low"), "gemini-4-neon-low"),
             ("gemini-4-neon", Some("high"), "gemini-4-neon"),
+            ("gemini-4-neon", Some("xhigh"), "gemini-4-neon-xhigh"),
             ("one", Some("low"), "one-low"),
             ("gemini-4-pro", None, "gemini-4-pro"),
             ("single.v1:free_2", None, "single.v1:free_2"),
@@ -564,18 +591,29 @@ printf '%s\n' \
             ("other-high", None, "other-high"),
             ("different-low", None, "different-low"),
         ] {
-            assert_eq!(catalog.resolve(&model_ref(id, variant)), Ok(slug),);
+            assert_eq!(
+                catalog
+                    .resolve(&model_ref(id, variant))
+                    .map(|choice| choice.slug),
+                Ok(slug)
+            );
         }
         assert_eq!(
-            catalog.resolve(&model_ref("gemini-4-neon", None)),
+            catalog
+                .resolve(&model_ref("gemini-4-neon", None))
+                .map(|choice| choice.slug),
             Err(Error::VariantRequired)
         );
         assert_eq!(
-            catalog.resolve(&model_ref("gemini-4-neon", Some("xhigh"))),
+            catalog
+                .resolve(&model_ref("gemini-4-neon", Some("unsupported")))
+                .map(|choice| choice.slug),
             Err(Error::ModelUnavailable)
         );
         assert_eq!(
-            catalog.resolve(&model_ref("gemini-4-neon-low", None)),
+            catalog
+                .resolve(&model_ref("gemini-4-neon-low", None))
+                .map(|choice| choice.slug),
             Err(Error::ModelUnavailable)
         );
     }
@@ -663,45 +701,35 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
     }
 
     #[tokio::test]
-    async fn connection_requires_live_account_usage_after_catalog() {
+    async fn connection_requires_a_reported_subscription_after_catalog() {
         let fixture = Fixture::new();
-        let executable = fixture.executable(r#"
-[ "$1" = --settings ] && [ "$2" = '{"modelProvider":""}' ] && [ -z "${GEMINI_API_KEY:-}" ] || exit 2
-case "$3" in
-  models) printf 'fixture-low\tFixture (Low)\n' ;;
-  usage) [ "$4" = --json ] || exit 2; printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"fixture","remaining_fraction":0.5}]}]}}}' ;;
-  *) exit 2 ;;
-esac
-"#);
-        assert_eq!(
-            ambient_connection(&executable, &fixture.0)
-                .await
-                .unwrap()
-                .models
-                .len(),
-            1
-        );
-        let executable = fixture.executable(r#"
-case "$3" in
- models) printf 'fixture-low\tFixture (Low)\n' ;;
- usage) printf '%s\n' 'Error: Please sign in to view available models. Launch the CLI without arguments to sign in.' >&2; exit 1 ;;
-esac
-"#);
+        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        for (tier, expected) in [
+            ("g1-pro-tier", Ok(2)),
+            ("g1-ultra-tier", Ok(2)),
+            ("free-tier", Err(Error::SubscriptionRequired)),
+            ("standard-tier", Err(Error::SubscriptionRequired)),
+            ("future-paid-tier", Err(Error::SubscriptionRequired)),
+        ] {
+            let executable = fixture.executable(&script.replace("g1-pro-tier", tier));
+            assert_eq!(
+                ambient_connection(&executable, &fixture.0)
+                    .await
+                    .map(|catalog| catalog.models.len()),
+                expected,
+                "{tier}"
+            );
+            assert!(!fixture.0.join("instructions").exists());
+        }
+        let executable = fixture.executable(&script.replace("\"tier\":true", "\"tier\":false"));
         assert_eq!(
             ambient_connection(&executable, &fixture.0).await,
-            Err(Error::AuthenticationRequired)
+            Err(Error::SubscriptionRequired)
         );
-        let executable = fixture.executable(
-            r#"
-case "$3" in
- models) printf 'fixture-low\tFixture (Low)\n' ;;
- usage) printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}' ;;
-esac
-"#,
-        );
+        let executable = fixture.executable(&script.replace("\"id\":\"g1-pro-tier\",", ""));
         assert_eq!(
             ambient_connection(&executable, &fixture.0).await,
-            Err(Error::CatalogUnavailable)
+            Err(Error::SubscriptionRequired)
         );
     }
 

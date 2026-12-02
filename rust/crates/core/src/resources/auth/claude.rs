@@ -22,8 +22,10 @@ use tokio::{
 };
 use ycoding_store::resources::Secret;
 
+mod adapter;
 mod cli;
 pub(crate) mod sdk;
+mod stream;
 
 pub use cli::CliProfilePreflight;
 
@@ -80,8 +82,7 @@ impl fmt::Debug for Account {
     }
 }
 
-pub const CLI_REQUIRED: &str =
-    "Claude Code execution requires an available CLI and Agent SDK for the selected profile";
+pub const CLI_REQUIRED: &str = "Claude Code execution requires the standalone Claude Agent ACP adapter and the Claude CLI for the selected profile";
 
 pub(crate) fn ensure_inference_profile(
     stored: &super::super::credential::Info,
@@ -517,7 +518,7 @@ impl Store {
                     tasks: Vec::new(),
                 }),
             }),
-            Err("Claude Agent SDK is not configured"),
+            Err("Claude Agent ACP is not configured"),
         )
     }
     pub async fn with_cli_environment(mut self, environment: &BTreeMap<String, String>) -> Self {

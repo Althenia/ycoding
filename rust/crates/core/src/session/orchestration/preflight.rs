@@ -5,7 +5,7 @@ use crate::{
     session::{
         compaction_policy, model_switch,
         prompt_cache::{canonical_json, sha256},
-        runner::messages,
+        runner::{AntigravityHost, antigravity_launch_context, messages},
         store,
     },
     tools::{builtin::antigravity, policy::permissions::Permissions},
@@ -35,6 +35,7 @@ pub struct Preflight {
     agents: DomainState<agent::Service>,
     models: Arc<model::Resolver>,
     credentials: credential::Service,
+    antigravity: Option<Arc<AntigravityHost>>,
 }
 
 impl Preflight {
@@ -49,7 +50,13 @@ impl Preflight {
             agents,
             models,
             credentials,
+            antigravity: None,
         }
+    }
+
+    pub fn with_antigravity(mut self, host: Option<Arc<AntigravityHost>>) -> Self {
+        self.antigravity = host;
+        self
     }
 
     pub fn model_switch(
@@ -57,16 +64,22 @@ impl Preflight {
         compaction: compaction_policy::Resolved,
         attachments: Arc<attachment_store::Store>,
     ) -> ModelSwitch {
-        ModelSwitch::new(
+        let mut switch = ModelSwitch::new(
             self.sessions.clone(),
             self.models.clone(),
             self.credentials.clone(),
             compaction,
             attachments,
-        )
+        );
+        switch.antigravity = self.antigravity.clone();
+        switch
     }
 
-    pub fn prepare(&self, parent_id: &session::Id, request: &Request) -> Result<Prepared, Error> {
+    pub async fn prepare(
+        &self,
+        parent_id: &session::Id,
+        request: &Request,
+    ) -> Result<Prepared, Error> {
         let agents = self.agents.snapshot();
         let parent = self
             .sessions
@@ -94,7 +107,10 @@ impl Preflight {
             )));
         }
         let rebind = explicit.is_some_and(|selected| selected.profile.is_some());
-        let (selection, binding) = self.select(&parent, explicit, rebind).map_err(unroutable)?;
+        let (selection, binding) = self
+            .select(&parent, explicit, rebind)
+            .await
+            .map_err(unroutable)?;
         Ok(Prepared {
             agent: target.id.clone(),
             caller_permissions: caller.permissions.clone(),
@@ -103,7 +119,7 @@ impl Preflight {
         })
     }
 
-    fn select(
+    async fn select(
         &self,
         parent: &session::Info,
         explicit: Option<&ycoding_schema::model::Ref>,
@@ -124,6 +140,24 @@ impl Preflight {
                 ))
             })?;
         let catalog = self.models.catalog();
+        if antigravity::selected(&selection) {
+            if !catalog.provider_policy_allows(&selection.provider_id) {
+                return Err(invalid(antigravity::Error::ModelUnavailable.to_string()));
+            }
+            let empty = antigravity::CatalogSource::default();
+            let source = self
+                .antigravity
+                .as_ref()
+                .map_or(&empty, |host| host.catalog());
+            let catalog = source
+                .selection(&selection)
+                .await
+                .map_err(|cause| invalid(cause.to_string()))?;
+            catalog
+                .resolve(&selection)
+                .map_err(|cause| invalid(cause.to_string()))?;
+            return Ok((selection, None));
+        }
         let provider = catalog
             .provider(&selection.provider_id)
             .ok_or_else(|| invalid("Selected provider is unavailable".into()))?;
@@ -281,6 +315,7 @@ pub struct ModelSwitch {
     credentials: credential::Service,
     compaction: compaction_policy::Resolved,
     attachments: Arc<attachment_store::Store>,
+    antigravity: Option<Arc<AntigravityHost>>,
 }
 
 pub struct ResolvedSwitch {
@@ -303,7 +338,65 @@ impl ModelSwitch {
             credentials,
             compaction,
             attachments,
+            antigravity: None,
         }
+    }
+
+    pub(super) async fn resolve_antigravity(
+        &self,
+        child: &session::Info,
+        target: &ycoding_schema::model::Ref,
+        prior: Option<&ResolvedSwitch>,
+    ) -> Result<ResolvedSwitch, Error> {
+        if !self
+            .models
+            .catalog()
+            .provider_policy_allows(&target.provider_id)
+        {
+            return Err(Error::ModelResolution(
+                antigravity::Error::ModelUnavailable.to_string(),
+            ));
+        }
+        let unavailable = |cause: antigravity::Error| Error::ModelResolution(cause.to_string());
+        let host = self
+            .antigravity
+            .as_ref()
+            .ok_or_else(|| unavailable(antigravity::Error::MissingExecutable))?;
+        let catalog = host
+            .catalog()
+            .selection(target)
+            .await
+            .map_err(unavailable)?;
+        let choice = catalog.resolve(target).map_err(unavailable)?;
+        let digest = sha256(&canonical_json(
+            &ObjectEncoder::new()
+                .field("selection", target)
+                .field("cliSlug", choice.slug)
+                .finish(),
+        ))
+        .into();
+        let budget = if let Some(prior) = prior {
+            prior.budget
+        } else {
+            let agent = child
+                .agent
+                .as_ref()
+                .ok_or_else(|| Error::Authorization("The child has no selected agent".into()))?;
+            let message = session_message::Id::from_event(
+                &crate::session::projector::random_event_id()
+                    .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
+            );
+            let context = antigravity_launch_context(&child.id, agent, message);
+            host.capacity(target, choice.slug, &context)
+                .await
+                .map_err(unavailable)?
+                - self.compaction.context_safety_margin_tokens
+        };
+        Ok(ResolvedSwitch {
+            binding: None,
+            digest,
+            budget,
+        })
     }
 
     pub fn resolve(

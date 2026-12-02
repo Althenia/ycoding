@@ -198,6 +198,38 @@ fn observed_executor(replay: &Replay) -> (Executor, Arc<Mutex<Vec<Attempt>>>) {
 }
 
 #[test]
+fn canonical_acp_language_route_prepares_without_enabling_legacy_http() {
+    struct Acp;
+    impl ycoding_ai::route::LanguageAttempt for Acp {
+        fn attempt(
+            &self,
+            _: ycoding_ai::route::ProcessInput,
+        ) -> ycoding_ai::route::LanguageFuture<'_> {
+            Box::pin(async { Err(ycoding_ai::Error::invalid("not invoked")) })
+        }
+    }
+    let mut route = Route::openai_chat();
+    route.id = "antigravity-acp".into();
+    route.provider = ycoding_schema::provider::Id("antigravity".into());
+    route.protocol = Arc::new(ycoding_ai::ai_sdk::Protocol);
+    route.transport = ycoding_ai::route::Transport::Language(Arc::new(Acp));
+    let request = Request::new(route.model("fixture-model"));
+    assert!(request.model.route.prepare(&request).is_ok());
+    let mut altered = request.clone();
+    altered.model.provider = ycoding_schema::provider::Id("muse".into());
+    assert!(altered.model.route.prepare(&altered).is_err());
+    let mut altered = request.clone();
+    Arc::make_mut(&mut altered.model.route).id = "untrusted-plugin".into();
+    assert!(altered.model.route.prepare(&altered).is_err());
+    let mut altered = request.clone();
+    Arc::make_mut(&mut altered.model.route).endpoint.base_url = "https://fixture.example".into();
+    assert!(altered.model.route.prepare(&altered).is_err());
+    let mut altered = request.clone();
+    Arc::make_mut(&mut altered.model.route).auth = Auth::bearer(Credential::value("fixture"));
+    assert!(altered.model.route.prepare(&altered).is_err());
+}
+
+#[test]
 fn route_admission_rejects_retired_providers_but_keeps_forwarded_models() {
     let base = "http://127.0.0.1:1";
     for provider in ["antigravity", "muse"] {

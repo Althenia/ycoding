@@ -9,12 +9,36 @@ pub struct Id(pub LosslessString);
 pub const RETIRED_DIAGNOSTIC: &str = "Provider no longer supported";
 
 pub fn is_retired(id: &str) -> bool {
+    id.eq_ignore_ascii_case("muse")
+        || (id != "antigravity" && id.eq_ignore_ascii_case("antigravity"))
+}
+
+pub fn is_retired_route(id: &str) -> bool {
     id.eq_ignore_ascii_case("antigravity") || id.eq_ignore_ascii_case("muse")
+}
+
+#[cfg(test)]
+mod provider_id_tests {
+    #[test]
+    fn canonical_antigravity_is_not_retired() {
+        assert!(!super::is_retired("antigravity"));
+        assert!(super::is_retired("AntiGravity"));
+        assert!(super::is_retired("MuSe"));
+        assert!(!super::is_retired("openai"));
+        assert!(super::is_retired_route("antigravity"));
+        assert!(super::is_retired_route("AntiGravity"));
+        assert!(super::is_retired_route("muse"));
+        assert!(!super::is_retired_route("openai"));
+    }
 }
 
 impl Id {
     pub fn is_retired(&self) -> bool {
         self.0.as_str().is_some_and(is_retired)
+    }
+
+    pub fn is_retired_route(&self) -> bool {
+        self.0.as_str().is_some_and(is_retired_route)
     }
 }
 

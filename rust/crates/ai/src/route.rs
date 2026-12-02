@@ -215,7 +215,18 @@ impl Route {
         }
     }
     pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
-        if self.provider.is_retired() || request.model.provider.is_retired() {
+        let acp = self.id == "antigravity-acp"
+            && self.provider.0.as_str() == Some("antigravity")
+            && request.model.provider.0.as_str() == Some("antigravity")
+            && matches!(self.transport, Transport::Language(_))
+            && self.protocol.id() == "ai-sdk"
+            && matches!(self.auth, Auth::None)
+            && self.headers.is_empty()
+            && self.endpoint.base_url == "https://api.openai.com/v1"
+            && self.endpoint.path == "/chat/completions"
+            && self.endpoint.dynamic_path.is_none()
+            && self.endpoint.query.is_empty();
+        if !acp && (self.provider.is_retired_route() || request.model.provider.is_retired_route()) {
             return Err(Error::invalid(provider::RETIRED_DIAGNOSTIC));
         }
         let mut request = request.resolved();

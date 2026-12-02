@@ -30,7 +30,7 @@ const layer = Layer.effect(
     })
     return Service.of({
       models: (request, options) => {
-        if (Provider.isRetiredID(request.providerID)) return Effect.succeed([])
+        if (Provider.isRetiredRouteID(request.providerID)) return Effect.succeed([])
         const key = JSON.stringify(request)
         return options?.refresh ? Cache.refresh(cache, key) : Cache.get(cache, key)
       },

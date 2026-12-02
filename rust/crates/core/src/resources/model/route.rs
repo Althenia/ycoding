@@ -17,6 +17,7 @@ pub struct ClaudeHost {
     pub sessions: crate::session::store::Service,
     pub quota: super::quota::Service,
     pub settings: ycoding_ai::claude_code::Settings,
+    pub policy: Option<crate::tools::context::policy::LeafPolicy>,
 }
 
 pub fn from_catalog_model_with_claude(
@@ -30,7 +31,12 @@ pub fn from_catalog_model_with_claude(
         let selected = selected
             .filter(|selected| super::super::catalog::credential_matches_model(info, selected))
             .ok_or(Error::ClaudeCliUnavailable)?;
-        return claude::sdk::model(info, host.ok_or(Error::ClaudeCliUnavailable)?, selected);
+        return claude::sdk::model(
+            info,
+            host.ok_or(Error::ClaudeCliUnavailable)?,
+            selected,
+            None,
+        );
     }
     if selected.is_some_and(|selected| claude::ensure_inference_profile(selected).is_err()) {
         return Err(Error::ClaudeCliUnavailable);
@@ -56,7 +62,7 @@ pub(super) fn from_catalog_model_environment(
     environment: &BTreeMap<String, String>,
     version: &str,
 ) -> Result<Model, Error> {
-    if info.provider_id.is_retired() {
+    if info.provider_id.is_retired_route() {
         return Err(Error::ProviderRetired);
     }
     if matches!(credential, Some(credential::Value::OAuth(value)) if value.method_id.as_lossless().as_str() == Some("claude-code"))

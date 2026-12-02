@@ -27,7 +27,7 @@ pub mod opencode;
 pub mod page;
 
 fn ensure_supported(id: &str) -> Result<(), Error> {
-    if provider::is_retired(id) {
+    if provider::is_retired_route(id) {
         return Err(Error::ProviderRetired);
     }
     Ok(())

@@ -30,6 +30,7 @@ pub(crate) enum Failure {
     ProcessError,
     CliDiagnostics,
     AuthenticationRequired,
+    SubscriptionRequired,
     Unknown,
 }
 
@@ -43,6 +44,9 @@ impl Failure {
             Self::ProcessError => "YCoding could not start or read the local CLI.",
             Self::CliDiagnostics => "agy models exited unsuccessfully or reported diagnostics.",
             Self::AuthenticationRequired => "Sign in with agy in a terminal, then retry here.",
+            Self::SubscriptionRequired => {
+                "Antigravity requires an active subscription. Check your subscription in agy, then retry."
+            }
             Self::Unknown => "The local CLI did not return a usable model list.",
         }
     }
@@ -154,6 +158,7 @@ pub(crate) fn decode(value: Value) -> Option<Result> {
             Some("process_error") => Failure::ProcessError,
             Some("cli_failure") => Failure::CliDiagnostics,
             Some("authentication_required") => Failure::AuthenticationRequired,
+            Some("subscription_required") => Failure::SubscriptionRequired,
             _ => Failure::Unknown,
         })),
         _ => None,
@@ -173,5 +178,18 @@ mod tests {
         ));
         assert!(decode(json!({"status": "ready"})).is_none());
         assert!(decode(json!({"status": "ready", "models": [{"label": "No slug"}]})).is_none());
+    }
+
+    #[test]
+    fn subscription_required_is_actionable_and_not_linked() {
+        let result =
+            decode(json!({"status":"unavailable","reason":"subscription_required"})).unwrap();
+        let items = State::Settled(result).items();
+        assert_eq!(
+            items[0].details,
+            [
+                "Antigravity requires an active subscription. Check your subscription in agy, then retry."
+            ]
+        );
     }
 }

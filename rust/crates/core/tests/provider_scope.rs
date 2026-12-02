@@ -612,8 +612,19 @@ fn retired_provider_ids_do_not_register_from_snapshots_or_custom_configuration()
             variant: None,
             profile: None,
         };
+        let expected = if name == "antigravity" {
+            model::Error::ModelUnavailable
+        } else {
+            model::Error::ProviderRetired
+        };
+        assert_eq!(
+            model::Resolver::new(catalog)
+                .resolve(&selection, &[], None)
+                .unwrap_err(),
+            expected
+        );
         assert!(matches!(
-            model::Resolver::new(catalog).resolve(&selection, &[], None),
+            model::from_catalog_model(&snapshot(name, "@ai-sdk/openai-compatible").models[0], None),
             Err(model::Error::ProviderRetired)
         ));
     }

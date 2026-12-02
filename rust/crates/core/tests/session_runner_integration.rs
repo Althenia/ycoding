@@ -1162,70 +1162,25 @@ fn recovery_recall(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn antigravity_primary_turn_obeys_launch_permission_and_projects_only_the_agent_reply() {
+async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::{
+        platform::sandbox,
         process::guardrails::{Guardrails, Limits, Paths, Settings},
-        session::run_coordinator::InterruptReason,
+        session::runner::AntigravityHost,
         tools::policy::{Authority, permissions::Permissions},
+        tools::{builtin::antigravity::CatalogSource, context::policy::LeafPolicy},
     };
     use ycoding_schema::{
         guardrail, model::Ref, permission, project_id::ProjectId, session_message::AssistantContent,
     };
 
     let fixture = delegation_filesystem_fixture::Fixture::new();
-    let executable = fixture.write("agy", r#"#!/bin/sh
-if [ "$3" = models ]; then
-  [ "$#" -eq 3 ] && [ "$1" = --settings ] && [ "$2" = '{"modelProvider":""}' ] || exit 9
-  printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'
-  exit 0
-fi
-[ "$1" = --settings ] && [ "$3" = --model ] && [ "$5" = --output-format ] &&
-[ "$6" = stream-json ] && [ "$7" = --print-timeout ] && [ "$8" = 10m ] &&
-[ "$9" = --disable-slash-commands ] || exit 9
-case "$2" in
-*'"toolPermission":"strict"'*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*) ;;
-*) exit 9 ;;
-esac
-case "${10}" in
-'--print=Start another conversation.') [ "$4" = gemini-4-neon ] || exit 9 ;;
-*) [ "$4" = gemini-4-neon-low ] || exit 9 ;;
-esac
-printf '%s\n' "${10}" >> launched
-thread=own-thread
-case "${10}" in
-'--print=Start a conversation.')
-  [ "$#" -eq 10 ] || exit 9 ;;
-'--print=Start another conversation.')
-  [ "$#" -eq 10 ] || exit 9
-  thread=other-thread ;;
-*)
-  [ "$#" -eq 12 ] && [ "${11}" = --conversation ] && [ "${12}" = own-thread ] || exit 9 ;;
-esac
-printf '{"event":"init","conversation_id":"%s","init":{"cwd":"/fixture/project","tools":["view_file","run_command"],"permission_mode":"strict"}}\n' "$thread"
-case "${10}" in
-'--print=Fail after approval.')
-  printf '%s\n' '{"event":"result","result":{"status":"ERROR","conversation_id":"own-thread","response":"Partial response"}}'
-  exit 1 ;;
-'--print=Wait for cancellation.')
-  printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":1,"step_type":"agent_response","state":"ACTIVE","text_delta":"Streamed before exit."}}'
-  printf '%s\n' "$$" > pid
-  exec /bin/sleep 30 ;;
-'--print=Start another conversation.')
-  printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","conversation_id":"other-thread","response":"Separate reply."}}'
-  exit 0 ;;
-esac
-printf '%s\n' \
-  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":1,"step_type":"tool","state":"DONE","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"private.txt"},"error":{"type":"PERMISSION_DENIED","message":"Denied"}}}}' \
-  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":2,"step_type":"tool","state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"touch unexpected-output"},"error":{"type":"PERMISSION_DENIED","message":"Denied"}}}}' \
-  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":3,"step_type":"agent_response","state":"ACTIVE","text_delta":"Antigravity "}}' \
-  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":3,"step_type":"agent_response","state":"DONE","text_delta":"fixture reply."}}' \
-  '{"event":"result","result":{"status":"SUCCESS","conversation_id":"own-thread","response":"Antigravity fixture reply.","usage":{"input_tokens":11,"output_tokens":7,"thinking_tokens":2,"cache_read_tokens":0,"total_tokens":18}}}'
-"#);
+    let executable = fixture.write("agy", include_str!("fixtures/antigravity/acp.sh"));
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = support::store();
     let directory = fixture.0.to_str().unwrap();
-    let sessions = ["ses_agy", "ses_other_agy"].map(|id| {
+    let sessions = ["ses_agy", "ses_rejected_agy"].map(|id| {
         let mut record = support::record(id);
         record.directory = directory.into();
         record.agent = Some("build".into());
@@ -1249,6 +1204,12 @@ printf '%s\n' \
         false,
         registry(),
     );
+    services
+        .instructions
+        .push(ycoding_core::instructions::constant(
+            "fixture/antigravity",
+            "Normal runner fixture instruction",
+        ));
     let service = services.store.clone();
     let (requests, mut events) = mpsc::unbounded_channel();
     let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
@@ -1287,50 +1248,26 @@ printf '%s\n' \
         publish,
     );
     services.guardrails = guardrails.clone();
-    let runner = Arc::new(Local::new(services).with_antigravity(
+    let host = AntigravityHost::new(
+        CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
         Some(executable),
-        Some(fixture.0.clone()),
-        permissions.clone(),
-    ));
+        LeafPolicy {
+            permissions: permissions.clone(),
+            guardrails: guardrails.clone(),
+        },
+        sandbox::Mode::Disabled,
+    );
+    let runner = Arc::new(Local::new(services).with_antigravity(host));
     let coordinator = Coordinator::new(runner.clone());
     let id = session::Id::new("ses_agy").unwrap();
-    let other = session::Id::new("ses_other_agy").unwrap();
-    let selection = Ref::decode(
+    let rejected = session::Id::new("ses_rejected_agy").unwrap();
+    let selected = Ref::decode(
         &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
             .unwrap(),
     )
     .unwrap();
-    let mut high = selection.clone();
-    high.variant = Some("high".into());
-    checkpoint::publish(
-        &service,
-        "ses_agy",
-        "session.model.selected.1",
-        3,
-        r#", "model":{"providerID":"agy","id":"gemini-4-neon-low"}"#,
-    )
-    .await;
-    checkpoint::admit(
-        &service,
-        "ses_agy",
-        "msg_legacy",
-        "Do not retry an old route.",
-        4,
-    )
-    .await;
-    let legacy = coordinator.run(&id).await.unwrap_err();
-    assert!(
-        legacy
-            .to_string()
-            .contains("Select an Antigravity model again"),
-        "{legacy:?}"
-    );
-    assert!(service.pending_list(&id).unwrap().is_empty());
-    assert!(!fixture.0.join("launched").exists());
-    assert!(events.try_recv().is_err());
-
     for variant in [None, Some("unknown".into())] {
-        let mut invalid = selection.clone();
+        let mut invalid = selected.clone();
         invalid.variant = variant;
         assert!(
             runner
@@ -1338,199 +1275,101 @@ printf '%s\n' \
                 .await
                 .is_err()
         );
-        let still_selected = service.get(&id).unwrap().unwrap().model.unwrap();
-        assert_eq!(still_selected.provider_id.0.as_str(), Some("agy"));
     }
-    runner
-        .switch_model(&coordinator, &id, &selection, None)
+    let legacy =
+        Ref::decode(&parse_json(r#"{"providerID":"agy","id":"gemini-4-neon-low"}"#).unwrap())
+            .unwrap();
+    let failure = runner
+        .switch_model(&coordinator, &id, &legacy, None)
         .await
-        .unwrap();
-    runner
-        .switch_model(&coordinator, &other, &high, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        service.get(&id).unwrap().unwrap().model,
-        Some(selection.clone())
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("Select an Antigravity model again")
     );
-
+    for current in [&id, &rejected] {
+        runner
+            .switch_model(&coordinator, current, &selected, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            service.get(current).unwrap().unwrap().model,
+            Some(selected.clone())
+        );
+    }
+    assert!(!fixture.0.join("launches").exists());
+    assert!(events.try_recv().is_err());
     let wait = std::time::Duration::from_secs(5);
-    for (index, (id, prompt, decision, success)) in [
-        (&id, "Do not approve this launch.", "reject", false),
-        (&id, "Start a conversation.", "once", true),
-        (&other, "Start another conversation.", "once", true),
-        (&id, "Follow up.", "once", true),
-        (&id, "Fail after approval.", "once", false),
-        (&id, "Wait for cancellation.", "once", false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let launched = || std::fs::read_to_string(fixture.0.join("launched")).unwrap_or_default();
-        let before = launched();
-        let input_id = format!("msg_agy_{index}");
+    for (current, decision, input) in [
+        (&rejected, "reject", "msg_agy_rejected"),
+        (&id, "once", "msg_agy_approved"),
+    ] {
         checkpoint::admit(
             &service,
-            id.as_lossless().as_str().unwrap(),
-            &input_id,
-            prompt,
-            index as i64 + 5,
+            current.as_lossless().as_str().unwrap(),
+            input,
+            "Run the fixture prompt.",
+            4,
         )
         .await;
         let completion = tokio::spawn({
             let coordinator = coordinator.clone();
-            let id = id.clone();
-            async move { coordinator.run(&id).await }
+            let current = current.clone();
+            async move { coordinator.run(&current).await }
         });
         let asked = tokio::time::timeout(wait, events.recv())
             .await
-            .unwrap_or_else(|_| panic!("Shell permission was not requested for {prompt}"))
+            .unwrap()
             .unwrap();
         assert_eq!(asked.type_, "permission.asked");
         let pending = permissions.list();
         assert_eq!(pending.len(), 1);
-        let request = &pending[0];
-        assert_eq!(request.action.as_str(), Some("shell"));
-        assert_eq!(
-            request.resources[0]
-                .as_str()
-                .unwrap()
-                .split_whitespace()
-                .skip_while(|word| *word != "--model")
-                .nth(1),
-            Some(if index == 2 {
-                "gemini-4-neon"
-            } else {
-                "gemini-4-neon-low"
-            }),
-        );
-        assert!(request.resources[0].as_str().unwrap().contains(prompt));
-        assert!(
-            ycoding_schema::stringify_json(&ycoding_schema::JsonValue::Object(
-                request.metadata.clone().unwrap()
-            ))
-            .contains("host-user filesystem, process, and network access")
-        );
-        assert_eq!(launched(), before);
+        assert_eq!(pending[0].action.as_str(), Some("shell"));
+        assert!(!fixture.0.join("launches").exists());
         permissions
-            .reply(&request.id, permission::Reply(decision.into()), None)
+            .reply(&pending[0].id, permission::Reply(decision.into()), None)
             .unwrap();
         if decision == "once" {
             let asked = tokio::time::timeout(wait, events.recv())
                 .await
-                .unwrap_or_else(|_| panic!("Guardrail review was not requested for {prompt}"))
+                .unwrap()
                 .unwrap();
             assert_eq!(asked.type_, "guardrail.asked");
-            let pending = guardrails.list_ordered();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(launched(), before);
+            let reviews = guardrails.list_ordered();
+            assert_eq!(reviews.len(), 1);
+            assert!(!fixture.0.join("launches").exists());
             guardrails
-                .reply(id, &pending[0].1.id, guardrail::Reply::Once)
+                .reply(current, &reviews[0].1.id, guardrail::Reply::Once)
                 .unwrap();
         }
-        let pid = if index == 5 {
-            let pid = tokio::time::timeout(wait, async {
-                loop {
-                    let streamed = service.context(id).unwrap().iter().any(|message| {
-                        matches!(message, session_message::Info::Assistant(assistant)
-                            if assistant.time.completed.is_none() && matches!(assistant.content.as_slice(),
-                                [AssistantContent::Text(text)] if text.text.as_str() == Some("Streamed before exit.")))
-                    });
-                    if let Some(pid) = std::fs::read_to_string(fixture.0.join("pid"))
-                        .ok()
-                        .and_then(|text| text.trim().parse::<i32>().ok())
-                        .filter(|pid| *pid > 1 && streamed)
-                    {
-                        break pid;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            coordinator
-                .request_interrupt(id, InterruptReason::User)
-                .unwrap();
-            Some(pid)
-        } else {
-            None
-        };
         let outcome = tokio::time::timeout(wait, completion)
             .await
-            .unwrap_or_else(|_| panic!("Session did not settle for {prompt}"))
+            .unwrap()
             .unwrap();
-        assert_eq!(outcome.is_ok(), success, "{outcome:?}");
-        assert!(!fixture.0.join("unexpected-output").exists());
-        assert_eq!(
-            launched().lines().count() - before.lines().count(),
-            usize::from(decision == "once")
-        );
-        if let Some(pid) = pid {
-            assert!(matches!(
-                outcome,
-                Err(ycoding_core::session::run_coordinator::Error::Interrupted(
-                    InterruptReason::User
-                ))
-            ));
-            tokio::time::timeout(wait, async {
-                while unsafe { libc::kill(pid, 0) } == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-        }
-        let messages = service.context(id).unwrap();
-        assert!(messages.iter().any(|message| matches!(message, session_message::Info::User(user) if user.id.as_lossless().as_str() == Some(&input_id) && user.time.consumed.is_some())));
-        let assistant = messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                session_message::Info::Assistant(assistant) => Some(assistant),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            &assistant.model,
-            if index == 2 { &high } else { &selection }
-        );
-        assert!(assistant.time.completed.is_some());
-        assert_eq!(assistant.error.is_none(), success);
-        if success {
-            assert_eq!(assistant.cost.unwrap().get(), 0.0);
-            let tokens = assistant.tokens.as_ref().unwrap();
-            assert_eq!(
-                [
-                    tokens.input.get(),
-                    tokens.output.get(),
-                    tokens.reasoning.get(),
-                    tokens.cache.read.get(),
-                    tokens.cache.write.get(),
-                ],
-                if index == 2 {
-                    [0.0; 5]
-                } else {
-                    [11.0, 5.0, 2.0, 0.0, 0.0]
-                },
-            );
-            let expected = if index == 2 {
-                "Separate reply."
-            } else {
-                "Antigravity fixture reply."
-            };
-            assert!(
-                matches!(assistant.content.as_slice(), [AssistantContent::Text(text)] if text.text.as_str() == Some(expected))
-            );
-        } else if index == 5 {
-            assert!(
-                matches!(assistant.content.as_slice(), [AssistantContent::Text(text)]
-                if text.text.as_str() == Some("Streamed before exit."))
-            );
-        } else {
-            assert!(assistant.content.is_empty());
-        }
-        assert!(service.pending_list(id).unwrap().is_empty());
+        assert_eq!(outcome.is_ok(), decision == "once", "{outcome:?}");
     }
+    assert_eq!(
+        std::fs::read_to_string(fixture.0.join("launches")).unwrap(),
+        "launched\n"
+    );
+    assert!(fixture.0.join("variant").is_file());
+    assert!(fixture.0.join("instructions").is_file());
+    let messages = service.context(&id).unwrap();
+    assert!(messages.iter().any(|message| matches!(message, session_message::Info::User(user) if user.id.as_lossless().as_str() == Some("msg_agy_approved") && user.time.consumed.is_some())));
+    let assistant = messages
+        .iter()
+        .find_map(|message| match message {
+            session_message::Info::Assistant(assistant) => Some(assistant),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(assistant.model, selected);
+    assert!(assistant.time.completed.is_some());
+    assert!(assistant.error.is_none());
+    assert!(
+        matches!(assistant.content.as_slice(), [AssistantContent::Text(text)] if text.text.as_str() == Some("Antigravity fixture reply."))
+    );
 }
 
 async fn recovery_boundary(restart: bool) {

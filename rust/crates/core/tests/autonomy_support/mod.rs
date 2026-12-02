@@ -7,6 +7,7 @@ const CATALOG: Catalog = Catalog::new(
     &[
         TableDeclaration::of::<project::ProjectTable>(),
         TableDeclaration::of::<project::WorkspaceTable>(),
+        TableDeclaration::of::<project::PermissionTable>(),
         TableDeclaration::of::<session::SequenceTable>(),
         TableDeclaration::of::<session::EventTable>(),
         TableDeclaration::of::<session::SessionTable>(),

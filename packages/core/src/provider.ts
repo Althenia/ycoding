@@ -12,7 +12,7 @@ import { OpenAICodex } from "./plugin/provider/openai-codex"
 
 export const ID = Provider.ID
 export type ID = typeof ID.Type
-export { isRetiredID } from "@ycoding-ai/schema/provider"
+export { isRetiredID, isRetiredRouteID } from "@ycoding-ai/schema/provider"
 
 export class RetiredError extends Schema.TaggedErrorClass<RetiredError>()("Provider.RetiredError", {
   providerID: Schema.String,

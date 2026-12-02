@@ -74,7 +74,7 @@ impl ProviderContext {
         cursor: Option<&cursor::route::Host>,
         cursor_auth: Option<&auth::cursor::Store>,
     ) -> Result<Model, Error> {
-        if info.provider_id.is_retired() {
+        if info.provider_id.is_retired_route() {
             return Err(Error::ProviderRetired);
         }
         if info.package.as_ref().and_then(|value| value.as_str())
@@ -145,7 +145,7 @@ impl ProviderContext {
         info: &model::Info,
         value: Option<&credential::Value>,
     ) -> Result<Model, Error> {
-        if info.provider_id.is_retired() {
+        if info.provider_id.is_retired_route() {
             return Err(Error::ProviderRetired);
         }
         let mut configured = info.clone();

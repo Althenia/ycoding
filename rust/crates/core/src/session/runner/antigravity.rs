@@ -1,370 +1,227 @@
-use super::{Local, error, event, publish};
+use super::{Local, Resolution, Unresolved, error};
 use crate::{
     platform::sandbox,
-    session::{
-        pending::Promotion,
-        provider_state::{Capture, state_key},
-        run_coordinator::{Cancellation, Error},
-        usage_attribution::Attribution,
-    },
+    resources::{catalog, model},
+    session::run_coordinator::Error,
     tools::{
         builtin::antigravity,
         context::{Context, policy::LeafPolicy},
-        policy::permissions::Permissions,
     },
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
-use ycoding_schema::{
-    DomainDecode, JsonValue, ObjectEncoder, agent, model, session, session_message, session_pending,
-};
-use ycoding_store::session::Pending;
+use std::{path::PathBuf, sync::Arc};
+use ycoding_schema::{model as schema, schema::Int};
 
-const CONVERSATION_STATE: &str = "antigravity-conversation";
-
-pub(super) struct Host {
-    executable: PathBuf,
-    catalog_directory: Option<PathBuf>,
-    policy: LeafPolicy,
+pub struct AntigravityHost {
+    catalog: antigravity::CatalogSource,
+    agent: antigravity::acp::Host,
+    sandbox: sandbox::Mode,
 }
 
-pub(super) fn selected(selection: &model::Ref) -> bool {
-    match selection.provider_id.0.as_str() {
-        Some(antigravity::PROVIDER_ID) => {
-            selection.profile.is_none() && selection.id.as_str() != Some("headless")
-        }
-        Some("agy") => true,
-        _ => false,
-    }
-}
+pub(super) use antigravity::selected;
 
 impl Local {
-    pub fn with_antigravity(
-        mut self,
-        executable: Option<PathBuf>,
-        catalog_directory: Option<PathBuf>,
-        permissions: Permissions,
-    ) -> Self {
-        let guardrails = self.0.services.guardrails.clone();
+    pub fn with_antigravity(mut self, host: Option<Arc<AntigravityHost>>) -> Self {
         Arc::get_mut(&mut self.0)
             .expect("unshared runner")
-            .antigravity = executable.map(|executable| Host {
-            executable,
-            catalog_directory,
-            policy: LeafPolicy {
-                permissions,
-                guardrails,
-            },
-        });
+            .antigravity = host;
         self
     }
 
-    pub(super) async fn resolve_antigravity(
+    pub fn antigravity_host(&self) -> Option<Arc<AntigravityHost>> {
+        self.0.antigravity.clone()
+    }
+
+    pub(super) fn antigravity_run(
         &self,
-        selection: &model::Ref,
-    ) -> Result<String, Error> {
-        if selection.provider_id.0.as_str() == Some("agy") {
-            return Err(model_error(antigravity::Error::ReselectionRequired));
+        session: &ycoding_schema::session::Id,
+    ) -> Option<antigravity::acp::Run> {
+        self.0
+            .antigravity
+            .as_ref()
+            .map(|host| host.agent.run(session))
+    }
+
+    pub(super) async fn validate_antigravity(&self, selection: &schema::Ref) -> Result<(), Error> {
+        if selection.provider_id.0.as_str() != Some("agy")
+            && !self
+                .0
+                .services
+                .models
+                .catalog()
+                .provider_policy_allows(&selection.provider_id)
+        {
+            return Err(model_error(antigravity::Error::ModelUnavailable));
+        }
+        let empty = antigravity::CatalogSource::default();
+        let source = self
+            .0
+            .antigravity
+            .as_ref()
+            .map_or(&empty, |host| &host.catalog);
+        let catalog = source.selection(selection).await.map_err(model_error)?;
+        catalog.resolve(selection).map_err(model_error)?;
+        Ok(())
+    }
+
+    pub(super) async fn antigravity_switch_budget(
+        &self,
+        selection: &schema::Ref,
+        context: &Context,
+    ) -> Result<i64, Error> {
+        let budget = self.antigravity_capacity(selection, context).await?
+            - self.0.services.compaction.context_safety_margin_tokens;
+        if budget <= 0 {
+            return Err(error(
+                "model.antigravity",
+                "The selected Antigravity model has no positive input budget.",
+            ));
+        }
+        Ok(budget)
+    }
+
+    pub(super) async fn antigravity_capacity(
+        &self,
+        selection: &schema::Ref,
+        context: &Context,
+    ) -> Result<i64, Error> {
+        if !self
+            .0
+            .services
+            .models
+            .catalog()
+            .provider_policy_allows(&selection.provider_id)
+        {
+            return Err(model_error(antigravity::Error::ModelUnavailable));
         }
         let host = self
             .0
             .antigravity
             .as_ref()
-            .filter(|host| host.executable.is_absolute() && host.executable.is_file())
             .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
-        if sandbox::Mode::configured(self.0.services.configuration.as_deref())
-            == sandbox::Mode::Required
-        {
-            return Err(error(
-                "model.antigravity",
-                "The runtime has no enforceable shell sandbox for the Antigravity CLI.",
-            ));
-        }
-        let directory = host
-            .catalog_directory
-            .as_deref()
-            .ok_or_else(|| model_error(antigravity::Error::InvalidCatalogLocation))?;
-        let catalog = antigravity::ambient_models(&host.executable, directory)
+        let catalog = host
+            .catalog
+            .selection(selection)
             .await
             .map_err(model_error)?;
-        catalog
-            .resolve(selection)
-            .map(str::to_owned)
+        let choice = catalog.resolve(selection).map_err(model_error)?;
+        host.capacity(selection, choice.slug, context)
+            .await
             .map_err(model_error)
     }
 
-    pub(super) async fn run_antigravity(
+    pub(super) async fn resolve_antigravity(
         &self,
-        local: &Self,
-        session: &session::Info,
-        agent: &agent::Id,
-        selection: &model::Ref,
-        input: &Pending,
-        mut cancellation: Cancellation,
-    ) -> Result<bool, Error> {
-        let slug = local.resolve_antigravity(selection).await?;
-        let services = &local.0.services;
-        let id = &session.id;
-        let now = || services.clock.now();
-        match services
-            .store
-            .promote_input_with_cues(id, &input.id, now(), Vec::new(), Vec::new(), true)
-            .await?
-        {
-            Promotion::Promoted => (),
-            Promotion::Rejected => return Ok(true),
-            Promotion::Missing | Promotion::Reconciled => return Ok(false),
+        selection: &schema::Ref,
+        context: &Context,
+    ) -> Result<Resolution, Unresolved> {
+        let resolve_error = |cause| Unresolved::other(model_error(cause));
+        if selection.provider_id.0.as_str() == Some("agy") {
+            return Err(resolve_error(antigravity::Error::ReselectionRequired));
         }
-        let assistant = self.start_step(local, id, agent, selection).await?;
-        let work = self
+        if !self
             .0
-            .active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(id)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    "model.antigravity",
-                    "Antigravity CLI step ownership is unavailable.",
-                )
-            })?;
-        if input.type_.as_str() != Some("user") {
-            return Err(error(
-                "model.antigravity",
-                "Antigravity CLI accepts user prompts only.",
-            ));
+            .services
+            .models
+            .catalog()
+            .provider_policy_allows(&selection.provider_id)
+        {
+            return Err(resolve_error(antigravity::Error::ModelUnavailable));
         }
-        let data = session_pending::UserData::decode(&input.data)
-            .map_err(|_| error("model.antigravity", "Antigravity CLI prompt is invalid."))?;
-        let host = local
+        let host = self
             .0
             .antigravity
             .as_ref()
-            .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
-        if data.files.is_some_and(|files| !files.is_empty())
-            || data.agents.is_some_and(|agents| !agents.is_empty())
-        {
-            return Err(error(
-                "model.antigravity",
-                "Send text without YCoding file or agent attachments to Antigravity CLI.",
-            ));
+            .ok_or_else(|| resolve_error(antigravity::Error::MissingExecutable))?;
+        if self.0.standalone.is_some() || host.sandbox == sandbox::Mode::Required {
+            return Err(resolve_error(antigravity::Error::ConfinementUnavailable));
         }
-        let directory = session
-            .location
-            .directory
-            .as_lossless()
-            .as_str()
-            .ok_or_else(|| error("model.antigravity", "The Session Location path is invalid."))?;
-        let prompt = data
-            .text
-            .as_str()
-            .ok_or_else(|| model_error(antigravity::Error::InvalidPrompt))?;
-        services.store.ensure_compaction_revision(id, now()).await?;
-        let last_reply = services
-            .store
-            .model_history(id)?
-            .into_iter()
-            .rev()
-            .find_map(|entry| match entry.message {
-                session_message::Info::Assistant(reply)
-                    if reply.model == *selection
-                        && reply.error.is_none()
-                        && reply.time.completed.is_some() =>
-                {
-                    Some(reply.id)
-                }
-                _ => None,
-            });
-        let conversation = if let Some(reply) = last_reply {
-            let key = state_key(reply.as_lossless(), 0, CONVERSATION_STATE);
-            let states = services.store.provider_states(
-                id,
-                &selection.provider_id.0,
-                &selection.id,
-                &[reply.as_lossless().clone()].into_iter().collect(),
-            )?;
-            states.get(&key).and_then(|state| {
-                let JsonValue::Object(fields) = state else {
-                    return None;
-                };
-                if fields.get(&"sessionID".into())
-                    != Some(&JsonValue::String(id.as_lossless().clone()))
-                    || fields.get(&"workdir".into()) != Some(&JsonValue::String(directory.into()))
-                    || fields.get(&"slug".into()) != Some(&JsonValue::String(slug.as_str().into()))
-                {
-                    return None;
-                }
-                match fields.get(&"conversationID".into()) {
-                    Some(JsonValue::String(value)) => value.as_str().map(str::to_owned),
-                    _ => None,
-                }
-            })
-        } else {
-            None
-        };
-        let launch = antigravity::Invocation::new(
-            &host.executable,
-            Path::new(directory),
-            &slug,
-            prompt,
-            conversation.as_deref(),
-            sandbox::Mode::configured(services.configuration.as_deref()),
-        )
-        .map_err(model_error)?;
-        let context = Context {
-            session_id: id.clone(),
-            agent: agent.clone(),
-            message_id: assistant.clone(),
-            call_id: format!("antigravity:{}", input.id.as_str().unwrap_or_default()).into(),
-            invocation_id: None,
-            invocation_settled: None,
-            progress: None,
-            cancellation: work.cancellation.clone(),
-            attribution: Attribution::Unset,
-        };
-        let JsonValue::Object(metadata) = ObjectEncoder::new()
-            .field("workdir", directory)
-            .field("model", &selection.id)
-            .field("source", "antigravity-cli")
-            .field("authority", "Launch the signed-in Antigravity CLI with host-user filesystem, process, and network access. The session's strict policy denies Antigravity file, shell, web, and MCP tools.")
-            .finish() else { unreachable!() };
-        let resources = vec![launch.resource.clone().into()];
-        host.policy
-            .assert(
-                &context,
-                "shell",
-                resources.clone(),
-                resources.clone(),
-                Some(metadata.clone()),
-            )
+        let catalog = host
+            .catalog
+            .selection(selection)
             .await
-            .map_err(|_| {
-                error(
-                    "permission.denied",
-                    "Antigravity CLI launch was not approved.",
-                )
-            })?;
-        let _reservation = host
-            .policy
-            .admit(&context, "shell", resources, Some(metadata), false)
+            .map_err(resolve_error)?;
+        let choice = catalog.resolve(selection).map_err(resolve_error)?;
+        let (model, context_window) = host
+            .agent
+            .model(selection, choice.slug, context)
             .await
-            .map_err(|_| {
-                error(
-                    "guardrail.denied",
-                    "Antigravity CLI launch admission did not complete.",
-                )
-            })?
-            .map_err(|failure| {
-                error(
-                    "guardrail.denied",
-                    &failure
-                        .review_message()
-                        .or_else(|| failure.capacity_message())
-                        .unwrap_or_else(|| {
-                            "Session guardrails rejected the Antigravity CLI launch.".into()
-                        }),
-                )
-            })?;
-        work.timing
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .started = std::time::Instant::now();
-        let (reply, response) = tokio::select! {
-            biased;
-            reason = cancellation.cancelled() => {
-                work.cancellation.cancel();
-                return Err(Error::Interrupted(reason));
-            }
-            streamed = async {
-                let mut running = launch.start().await.map_err(model_error)?;
-                let mut text = String::new();
-                let mut append = async |delta: &str| -> Result<(), Error> {
-                    if delta.is_empty() {
-                        return Ok(());
-                    }
-                    if text.is_empty() {
-                        work.timing.lock().unwrap_or_else(|error| error.into_inner()).first_output = Some(std::time::Instant::now());
-                        publish(
-                            &services.store, id, Some(&assistant), "session.text.started",
-                            ObjectEncoder::new().field("ordinal", &0.0).finish(), now(),
-                        ).await?;
-                    }
-                    publish(
-                        &services.store, id, Some(&assistant), "session.text.delta",
-                        ObjectEncoder::new().field("ordinal", &0.0).field("delta", delta).finish(), now(),
-                    ).await?;
-                    text.push_str(delta);
-                    Ok(())
-                };
-                while let Some(update) = running.next().await.map_err(model_error)? {
-                    if let antigravity::Update::Text(delta) = update {
-                        append(&delta).await?;
-                    }
-                }
-                let reply = running.finish().await.map_err(model_error)?;
-                if let Some(final_text) = &reply.final_text {
-                    append(final_text).await?;
-                }
-                if text.trim().is_empty() {
-                    return Err(model_error(antigravity::Error::InvalidResponse));
-                }
-                Ok((reply, text))
-            } => streamed?,
-        };
-        work.timing
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .ended = Some(std::time::Instant::now());
-        let usage = reply
-            .usage
-            .as_ref()
-            .and_then(crate::session::usage::antigravity);
-        publish(
-            &services.store,
-            id,
-            Some(&assistant),
-            "session.text.ended",
-            ObjectEncoder::new()
-                .field("ordinal", &0.0)
-                .field("text", response.as_str())
-                .finish(),
-            now(),
-        )
-        .await?;
-        let terminal = event(
-            id,
-            Some(&assistant),
-            "session.step.ended",
-            work.request_usage(usage.as_ref(), &[])
-                .fields(local.snapshot_end(&work, ObjectEncoder::new().field("finish", "stop")))
-                .finish(),
-            now(),
-        )?;
-        services
-            .store
-            .publish_step_end(
-                terminal,
-                selection.provider_id.0.clone(),
-                selection.id.clone(),
-                vec![Capture {
-                    message: assistant,
-                    ordinal: 0,
-                    kind: CONVERSATION_STATE,
-                    item: ObjectEncoder::new()
-                        .field("type", CONVERSATION_STATE)
-                        .field("sessionID", id)
-                        .field("workdir", directory)
-                        .field("slug", slug.as_str())
-                        .field("conversationID", reply.conversation.as_str())
-                        .finish(),
-                }],
-                None,
-            )
-            .await?;
-        Ok(true)
+            .map_err(resolve_error)?;
+        let mut info = catalog::empty_model(selection.provider_id.clone(), selection.id.clone())
+            .map_err(|_| resolve_error(antigravity::Error::InvalidCatalog))?;
+        info.name = choice.name.into();
+        info.model_id = choice.slug.into();
+        info.limit.context = Int::new(context_window)
+            .ok()
+            .filter(|window| window.get() > 0)
+            .ok_or_else(|| resolve_error(antigravity::Error::InvalidResponse))?;
+        info.capabilities.tools = true;
+        info.capabilities.input.push("text".into());
+        info.capabilities.output.push("text".into());
+        Ok(Resolution {
+            resolved: model::Resolved {
+                info,
+                selection: selection.clone(),
+                supports_temperature: false,
+            },
+            model,
+            account_identity: None,
+            connection: None,
+            binding: None,
+        })
+    }
+}
+
+impl AntigravityHost {
+    pub fn new(
+        catalog: antigravity::CatalogSource,
+        runtime: Option<PathBuf>,
+        policy: LeafPolicy,
+        sandbox: sandbox::Mode,
+    ) -> Option<Arc<Self>> {
+        let executable = catalog.executable()?.to_owned();
+        let runtime = runtime.filter(|path| path.is_absolute() && path.is_file())?;
+        Some(Arc::new(Self {
+            agent: antigravity::acp::Host::new(executable, runtime, policy),
+            catalog,
+            sandbox,
+        }))
+    }
+
+    pub(crate) fn catalog(&self) -> &antigravity::CatalogSource {
+        &self.catalog
+    }
+
+    pub(crate) async fn capacity(
+        &self,
+        selection: &schema::Ref,
+        slug: &str,
+        context: &Context,
+    ) -> Result<i64, antigravity::Error> {
+        if self.sandbox == sandbox::Mode::Required {
+            return Err(antigravity::Error::ConfinementUnavailable);
+        }
+        self.agent.capacity(selection, slug, context).await
+    }
+}
+
+pub(crate) fn launch_context(
+    session_id: &ycoding_schema::session::Id,
+    agent: &ycoding_schema::agent::Id,
+    message_id: ycoding_schema::session_message::Id,
+) -> Context {
+    Context {
+        session_id: session_id.clone(),
+        agent: agent.clone(),
+        call_id: crate::instructions::join(
+            &["antigravity".into(), message_id.as_lossless().clone()],
+            ":",
+        ),
+        message_id,
+        invocation_id: None,
+        invocation_settled: None,
+        progress: None,
+        cancellation: crate::tools::code_mode::Cancellation::default(),
+        attribution: crate::session::usage_attribution::Attribution::Unset,
     }
 }
 

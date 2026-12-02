@@ -111,7 +111,7 @@ impl Catalog {
     pub fn new(snapshots: Vec<models_dev::Snapshot>) -> Self {
         let snapshots = snapshots
             .into_iter()
-            .filter(|snapshot| !snapshot.info.id.is_retired())
+            .filter(|snapshot| !snapshot.info.id.is_retired_route())
             .collect::<Vec<_>>();
         let unsupported_temperature = snapshots
             .iter()
@@ -248,7 +248,7 @@ impl Catalog {
         provider: provider::Id,
         models: Vec<model::Info>,
     ) {
-        if provider.is_retired() {
+        if provider.is_retired_route() {
             return;
         }
         self.contextual.insert(provider.clone());
@@ -382,10 +382,13 @@ impl Catalog {
         provider.integration_id.is_none()
     }
     pub fn provider_permitted(&self, id: &provider::Id) -> bool {
-        !id.is_retired()
-            && !self
-                .provider(id)
-                .is_some_and(|provider| provider.disabled == Some(true))
+        !id.is_retired() && self.provider_policy_allows(id)
+    }
+
+    pub(crate) fn provider_policy_allows(&self, id: &provider::Id) -> bool {
+        !self
+            .provider(id)
+            .is_some_and(|provider| provider.disabled == Some(true))
             && !self.denied.contains(id)
             && self
                 .policy
@@ -745,7 +748,7 @@ impl Catalog {
             };
             for (id, item) in providers.iter() {
                 let provider_id = provider::Id(id.clone());
-                if provider_id.is_retired() {
+                if provider_id.is_retired_route() {
                     continue;
                 }
                 if !configured
