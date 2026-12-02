@@ -137,6 +137,7 @@ fn input(key: Key, screen: &vt100::Screen) -> Option<Vec<u8>> {
             });
         }
         Key::Char(c) => return Some(c.to_string().into_bytes()),
+        Key::CtrlCPress => return Some(vec![3]),
         Key::Ctrl(c) if c.is_ascii_lowercase() => return Some(vec![c as u8 - b'a' + 1]),
         key => {
             return Some(

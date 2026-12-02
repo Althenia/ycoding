@@ -63,6 +63,7 @@ pub(crate) struct App {
     pub transcript: Transcript,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     presentation_time: Option<u64>,
+    quit_confirmation: Option<(Instant, bool)>,
     pub recall: crate::recall::Recall,
     editor_selection: Option<Value>,
     dismissed_editor_selection: Option<EditorSelectionIdentity>,
@@ -729,7 +730,7 @@ enum Action {
 }
 
 pub(crate) fn selection_copy_key(key: &Key, macos: bool) -> bool {
-    matches!(key, Key::Ctrl('c'))
+    matches!(key, Key::Ctrl('c') | Key::CtrlCPress)
         || matches!(key, Key::Chord(name, mods) if name == "c" && (mods.ctrl || (macos && (mods.command || mods.alt))))
 }
 
@@ -1235,6 +1236,7 @@ impl App {
             transcript: Transcript::default(),
             transcript_layout: std::cell::RefCell::default(),
             presentation_time: None,
+            quit_confirmation: None,
             recall: crate::recall::Recall::default(),
             editor_selection: None,
             dismissed_editor_selection: None,
@@ -2111,6 +2113,42 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        let deliberate = key == Key::CtrlCPress;
+        let key = if deliberate { Key::Ctrl('c') } else { key };
+        let control_c = key == Key::Ctrl('c');
+        let action = self.edit_intent_at(key, dimensions, now);
+        if control_c && matches!(action, Action::Quit) {
+            return self.confirm_ctrl_c(now, deliberate);
+        }
+        self.quit_confirmation = None;
+        action
+    }
+
+    fn confirm_ctrl_c(&mut self, now: Instant, deliberate: bool) -> Action {
+        if deliberate
+            && self
+                .quit_confirmation
+                .is_some_and(|(deadline, armed)| armed && now < deadline)
+        {
+            self.quit_confirmation = None;
+            return Action::Quit;
+        }
+        self.quit_confirmation = Some((now + Duration::from_secs(2), deliberate));
+        Action::None
+    }
+
+    pub(crate) fn quit_hint(&self, now: Instant) -> Option<&'static str> {
+        let (deadline, deliberate) = self.quit_confirmation?;
+        (now < deadline).then_some(if deliberate {
+            "Press Ctrl+C again to exit"
+        } else if self.reconnect_overlay_age(now).is_some() {
+            "Press Ctrl+D to exit this terminal"
+        } else {
+            "Use /exit to quit in this terminal"
+        })
+    }
+
+    fn edit_intent_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
         if self.frontend_route().is_some() {
             return match key {
                 Key::Escape => {
@@ -4890,8 +4928,15 @@ async fn while_waiting<F: Future>(
                 app.presentation_time.get_or_insert_with(epoch_millis);
                 for key in event.keys {
                     if app.reconnect_overlay_age(Instant::now()).is_some() {
-                        if matches!(key, Key::Ctrl('c')) {
+                        if key == Key::Ctrl('d') {
                             return Ok(None);
+                        }
+                        if matches!(key, Key::Ctrl('c') | Key::CtrlCPress) {
+                            if matches!(app.confirm_ctrl_c(Instant::now(), key == Key::CtrlCPress), Action::Quit) {
+                                return Ok(None);
+                            }
+                        } else {
+                            app.quit_confirmation = None;
                         }
                         continue;
                     }
@@ -7171,7 +7216,8 @@ mod tests {
 
         assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::None));
         assert!(app.draft.text().is_empty());
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::Quit));
     }
 
     #[test]
@@ -8585,13 +8631,81 @@ mod tests {
         );
         let size = (80, 24);
         app.draft.insert("keep typing");
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
         assert!(app.draft.text().is_empty());
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+        assert!(app.quit_hint(Instant::now()).is_none());
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::Quit));
         app.draft.insert("abc");
         assert!(matches!(app.edit(Key::Ctrl('b'), size), Action::None));
         app.edit(Key::Char('X'), size);
         assert_eq!(app.draft.text(), "abXc");
+    }
+
+    #[test]
+    fn control_c_quit_confirmation_expires_and_preserves_explicit_exit() {
+        let mut app = image_app("");
+        app.draft.clear();
+        let size = (80, 24);
+        let now = Instant::now();
+
+        for _ in 0..8 {
+            assert!(matches!(
+                app.edit_at(Key::Ctrl('c'), size, now),
+                Action::None
+            ));
+        }
+        assert_eq!(
+            app.quit_hint(now),
+            Some("Use /exit to quit in this terminal")
+        );
+        assert!(matches!(
+            app.edit_at(Key::CtrlCPress, size, now),
+            Action::None
+        ));
+        assert_eq!(app.quit_hint(now), Some("Press Ctrl+C again to exit"));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .last()
+                .unwrap()
+                .text
+                .contains("Press Ctrl+C")
+        );
+        let later = now + Duration::from_secs(3);
+        assert!(app.quit_hint(later).is_none());
+        assert!(matches!(
+            app.edit_at(Key::CtrlCPress, size, later),
+            Action::None
+        ));
+        assert!(matches!(
+            app.edit_at(Key::CtrlCPress, size, later),
+            Action::Quit
+        ));
+        assert!(matches!(app.run(Command::Exit, size.0), Action::Quit));
+        assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::Quit));
+    }
+
+    #[test]
+    fn control_c_preserves_modal_dismissal_and_running_interrupt() {
+        let mut app = image_app("");
+        app.draft.clear();
+        let size = (80, 24);
+        app.modal = Modal::Help;
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.modal, Modal::Help));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.quit_hint(Instant::now()).is_none());
+
+        app.transcript.running = true;
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(app.quit_hint(Instant::now()).is_none());
+        assert!(matches!(
+            app.edit(Key::Ctrl('g'), size),
+            Action::Control(Identity::Interrupt(_), _, _)
+        ));
     }
 
     #[test]
@@ -8853,7 +8967,8 @@ mod tests {
         );
         assert!(matches!(app.edit(Key::Escape, size), Action::None));
         assert!(app.text_selection.is_none());
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::Quit));
     }
 
     #[test]

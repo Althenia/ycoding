@@ -464,10 +464,11 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast
 
-      - name: Test native TUI clipboard and PTY redraw
+      - name: Test native TUI clipboard, PTY redraw and exit
         if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
         run: |
           cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
+          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --test private_startup -- deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press
 
       - name: Exercise the main-thread AppKit GPUI window
         if: ${{ !cancelled() && steps.desktop-compile.outcome == 'success' }}

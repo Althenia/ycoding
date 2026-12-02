@@ -1057,15 +1057,21 @@ fn scrap_frame((width, height): (usize, usize)) -> Frame {
 }
 
 pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
+    let now = std::time::Instant::now();
     let scrap = matches!(app.modal, Modal::Scrap);
     let mut frame = if scrap {
         scrap_frame(size)
     } else {
         workspace_frame(app, size)
     };
-    let reconnect = app.reconnect_overlay_age(std::time::Instant::now());
+    let reconnect = app.reconnect_overlay_age(now);
     if let Some(age) = reconnect {
         frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
+    }
+    if let Some(hint) = app.quit_hint(now)
+        && let Some(footer) = frame.lines.last_mut()
+    {
+        *footer = Line::new(terminal::trim_cells(hint, size.0), Ink::Warning);
     }
     if crate::system::mode(app) == "light" {
         crate::theme::apply_light(&mut frame, crate::history::theme(app));
