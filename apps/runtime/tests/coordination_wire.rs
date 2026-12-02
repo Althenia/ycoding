@@ -375,6 +375,21 @@ async fn coordination_attach_and_detach_preserve_member_contracts() {
         .unwrap()
         .wait()
         .unwrap();
+    assert!(
+        world()
+            .core
+            .sessions
+            .pending_list(&before.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        world()
+            .core
+            .sessions
+            .has_pending_compaction(&before.id)
+            .unwrap()
+    );
     let history = events(&id);
     let busy = rejection(
         "coordination.detach",
@@ -847,6 +862,7 @@ async fn coordination_retains_archived_rows_but_revalidates_update_admission() {
     seed(&[
         ("ses_coord_archive_master", None, None),
         ("ses_coord_archive_member", None, None),
+        ("ses_coord_archived_new", None, Some(5)),
     ]);
     let created = call(
         "coordination.create",
@@ -877,10 +893,35 @@ async fn coordination_retains_archived_rows_but_revalidates_update_admission() {
         field(&members[0], "sessionID"),
         &string("ses_coord_archive_member")
     );
+    let renamed = call("coordination.update", update_request(&id, 0, "Renamed")).await;
+    assert_eq!(
+        field(field(&renamed, "data"), "revision"),
+        &Domain::Number(1.0)
+    );
+    assert_eq!(
+        field(field(&renamed, "data"), "members"),
+        &Domain::List(members.clone())
+    );
     let before = events(&id);
+    let admission = object([
+        ("params", object([("groupID", id.clone())])),
+        (
+            "payload",
+            object([
+                ("revision", Domain::Number(1.0)),
+                (
+                    "memberSessionIDs",
+                    Domain::List(vec![
+                        string("ses_coord_archive_member"),
+                        string("ses_coord_archived_new"),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
     refused(
         "coordination.update",
-        update_request(&id, 0, "Cannot readmit"),
+        admission,
         "Coordination.IneligibleSessionError",
     )
     .await;

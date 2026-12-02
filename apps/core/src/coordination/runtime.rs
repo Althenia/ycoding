@@ -2812,7 +2812,7 @@ impl Runtime {
     }
     fn has_detach_blocking_input(&self, id: &session::Id) -> Result<bool, Error> {
         let snapshot = self.0.coordination.client().snapshot()?;
-        for row in self.0.sessions.pending_list(id)? {
+        for row in store::Service::pending_rows(&snapshot, id)? {
             if row.type_.as_str() == Some("synthetic")
                 && let JsonValue::Object(data) = &row.data
                 && let Some(metadata @ JsonValue::Object(fields)) = data.get(&"metadata".into())
