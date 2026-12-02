@@ -210,10 +210,18 @@ pub fn body_with_remote(
         .sections()
         .iter()
         .filter_map(|name| {
-            view.sections.get(*name).map(|value| DisplayRow {
-                title: (*name).into(),
-                details: value.clone(),
-                session_id: None,
+            view.sections.get(*name).map(|value| {
+                let mut details = value.clone();
+                if *name == "Isolated browser"
+                    && let DisplayValue::Fields(fields) = &mut details
+                {
+                    fields.remove("tabControlCurrent");
+                }
+                DisplayRow {
+                    title: (*name).into(),
+                    details,
+                    session_id: None,
+                }
             })
         })
         .collect();
@@ -275,6 +283,7 @@ pub fn isolated_browser_allows(view: &SystemView, control: IsolatedBrowserContro
         && view.sections.get("Isolated browser").is_some_and(|status| {
             text(status, "mode") == Some("isolated")
                 && text(status, "state") == Some(control.expected_state())
+                && property(status, "tabControlCurrent") == Some(&DisplayValue::Flag(true))
         })
 }
 
@@ -966,16 +975,19 @@ mod tests {
     fn isolated_browser_controls_require_the_matching_owned_state() {
         let mut view = view();
         view.source = ModelSource::Session("ses_a".into());
-        for (state, expected) in [
-            ("ready", Some(IsolatedBrowserControl::Pause)),
-            ("paused", Some(IsolatedBrowserControl::Resume)),
-            ("stopped", None),
+        for (state, current, expected) in [
+            ("ready", true, Some(IsolatedBrowserControl::Pause)),
+            ("paused", true, Some(IsolatedBrowserControl::Resume)),
+            ("ready", false, None),
+            ("paused", false, None),
+            ("stopped", true, None),
         ] {
             view.sections.insert(
                 "Isolated browser".into(),
                 DisplayValue::Fields(BTreeMap::from([
                     ("mode".into(), DisplayValue::Text("isolated".into())),
                     ("state".into(), DisplayValue::Text(state.into())),
+                    ("tabControlCurrent".into(), DisplayValue::Flag(current)),
                 ])),
             );
             for (session, busy, expected) in [

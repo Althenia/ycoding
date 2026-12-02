@@ -4872,10 +4872,10 @@ impl Workspace {
             snapshot.section(
                 "Isolated browser",
                 isolated.and_then(|value| {
-                    Ok(pick(
-                        field(&value, "data")?,
-                        &["mode", "state", "instanceID"],
-                    ))
+                    let data = field(&value, "data")?;
+                    let mut display = pick(data, &["mode", "state", "instanceID"]);
+                    display["tabControlCurrent"] = json!(isolated_browser_tab_is_current(data, id));
+                    Ok(display)
                 }),
             );
             snapshot.section(
@@ -4955,6 +4955,7 @@ impl Workspace {
                             field(&status, "data").map_err(|_| WorkspaceError::NotSent(REFRESH))?;
                         if text(data, "mode").ok() != Some("isolated")
                             || text(data, "state").ok() != Some(control.expected_state())
+                            || !isolated_browser_tab_is_current(data, id)
                         {
                             return Err(WorkspaceError::NotSent(
                                 "The isolated browser state changed. Refresh status before retrying.",
@@ -4985,6 +4986,17 @@ impl Workspace {
             )
         })?;
         Ok(lease.at(SystemResult { snapshot, pairing }))
+    }
+}
+
+fn isolated_browser_tab_is_current(data: &Value, session: &str) -> bool {
+    let ready = text(data, "state").ok() == Some("ready");
+    match data.get("tab") {
+        None | Some(Value::Null) => !ready,
+        Some(tab) => {
+            text(tab, "sessionID").ok() == Some(session)
+                && (!ready || text(tab, "status").is_ok_and(|status| status != "unavailable"))
+        }
     }
 }
 
@@ -7779,13 +7791,76 @@ mod workspace_page_tests {
     #[tokio::test]
     async fn isolated_browser_controls_recheck_backend_status_and_keep_session_scope() {
         use ui::IsolatedBrowserControl::{Pause, Resume};
-        for (control, state, action, revision, source, expected) in [
-            (Pause, "ready", "pause", 1, Some("ses_example"), true),
-            (Resume, "paused", "resume", 1, Some("ses_example"), true),
-            (Pause, "paused", "pause", 1, Some("ses_example"), false),
-            (Resume, "ready", "resume", 1, Some("ses_example"), false),
-            (Pause, "ready", "pause", 2, Some("ses_example"), false),
-            (Pause, "ready", "pause", 1, None, false),
+        let owned = Some(("ses_example", "shared"));
+        let foreign = Some(("ses_other", "shared"));
+        let unavailable = Some(("ses_example", "unavailable"));
+        for (control, state, tab, action, revision, source, expected) in [
+            (Pause, "ready", owned, "pause", 1, Some("ses_example"), true),
+            (
+                Resume,
+                "paused",
+                None,
+                "resume",
+                1,
+                Some("ses_example"),
+                true,
+            ),
+            (Pause, "ready", None, "pause", 1, Some("ses_example"), false),
+            (
+                Pause,
+                "ready",
+                foreign,
+                "pause",
+                1,
+                Some("ses_example"),
+                false,
+            ),
+            (
+                Pause,
+                "ready",
+                unavailable,
+                "pause",
+                1,
+                Some("ses_example"),
+                false,
+            ),
+            (
+                Resume,
+                "paused",
+                foreign,
+                "resume",
+                1,
+                Some("ses_example"),
+                false,
+            ),
+            (
+                Pause,
+                "paused",
+                owned,
+                "pause",
+                1,
+                Some("ses_example"),
+                false,
+            ),
+            (
+                Resume,
+                "ready",
+                owned,
+                "resume",
+                1,
+                Some("ses_example"),
+                false,
+            ),
+            (
+                Pause,
+                "ready",
+                owned,
+                "pause",
+                2,
+                Some("ses_example"),
+                false,
+            ),
+            (Pause, "ready", owned, "pause", 1, None, false),
         ] {
             let client = workspace_support::Script::new(move |request| {
                 Box::pin(async move {
@@ -7793,10 +7868,18 @@ mod workspace_page_tests {
                         .diagnostic_name
                         .as_str()
                     {
-                        "isolatedBrowser.status" => Ok(workspace_support::success(
-                            request,
-                            json!({"data": {"mode": "isolated", "state": state}}),
-                        )),
+                        "isolatedBrowser.status" => {
+                            let mut data = json!({"mode": "isolated", "state": state});
+                            if let Some((owner, status)) = tab {
+                                data["tab"] = json!({
+                                    "id":"btab_fixture", "sessionID":owner, "title":"Fixture",
+                                    "page":{"origin":"https://example.test","path":"/"},
+                                    "status":status, "generation":1, "documentGeneration":1,
+                                    "observationRevision":0
+                                });
+                            }
+                            Ok(workspace_support::success(request, json!({"data": data})))
+                        }
                         "isolatedBrowser.control" => {
                             let input = workspace_support::request_data(&request);
                             assert_eq!(request.scope.target, Some(session_scope("ses_example")));
