@@ -2209,8 +2209,11 @@ mod appearance_tests {
         let motion_center = cx.debug_bounds("appearance-animations").unwrap().center();
         assert!(motion_center.y >= body.top() && motion_center.y < body.bottom());
         cx.simulate_keystrokes("shift-tab");
-        let last_theme = format!("color-scheme-{}", palette::THEMES.last().unwrap().0);
-        let theme_center = cx.debug_bounds(&last_theme).unwrap().center();
+        assert_eq!(palette::THEMES.last().unwrap().0, "high-contrast-dark");
+        let theme_center = cx
+            .debug_bounds("color-scheme-high-contrast-dark")
+            .unwrap()
+            .center();
         assert!(theme_center.y >= body.top() && theme_center.y < body.bottom());
         cx.update(|_, cx| {
             fixture.update(cx, |fixture, cx| {
