@@ -473,10 +473,18 @@ async fn flow(host: &production_owner::Host) {
     )
     .await
     .unwrap();
-    let mut services = support::services(LocalAuth::disabled(), false);
+    let owner = [("authorization", support::basic("goal-fixture-owner"))];
+    let auth = if standalone {
+        LocalAuth::with_password("goal-fixture-owner")
+    } else {
+        LocalAuth::disabled()
+    };
+    let mut services = support::services(auth, false);
     services.core = Some(core.clone());
     let server = support::start(services, ycoding_runtime::standard().unwrap()).await;
-    let mut client = support::Client::open(server.address(), &[]).await.unwrap();
+    let mut client = support::Client::open(server.address(), if standalone { &owner } else { &[] })
+        .await
+        .unwrap();
     let id = session::Id::new("ses_goal").unwrap();
 
     match std::env::var("YCODING_TEST_GOAL_SCOPE").as_deref() {
@@ -545,16 +553,65 @@ async fn flow(host: &production_owner::Host) {
         };
         // Standalone records can carry a previously accepted goal. Keep their
         // public write restriction and exercise recovery at the real execution owner.
-        let denied = support::rejected(
+        let other = [("authorization", support::basic("unrelated-fixture-peer"))];
+        assert!(matches!(
+            support::Client::open(server.address(), &other).await,
+            Err(401)
+        ));
+        let snapshot = core.autonomy.snapshot(&id).unwrap();
+        let claim = v5::SessionCreateRequest {
+            payload: v5::SessionCreateRequestPayload {
+                id: Some(support::text("ses_goal")),
+                ..Default::default()
+            },
+        };
+        let placement = support::rejected(
             client
                 .call(
-                    "session.autonomy.set",
-                    support::session_scope("ses_goal"),
-                    change("replace"),
+                    "session.create",
+                    support::wire::location_scope(root.join("project").to_str().unwrap()),
+                    claim.encode_to_vec(),
                 )
                 .await,
         );
-        assert_eq!(denied.type_name, v5::InvalidRequestError::full_name());
+        assert_eq!(placement.type_name, v5::ConflictError::full_name());
+        let read = v5::SessionAutonomyGetRequest {
+            params: v5::SessionAutonomyGetRequestParams {
+                session_id: support::text("ses_goal"),
+            },
+        };
+        let log = v5::SessionLogRequest {
+            params: v5::SessionLogRequestParams {
+                session_id: support::text("ses_goal"),
+            },
+            query: v5::SessionLogRequestQuery {
+                after: None,
+                follow: Some(false),
+            },
+        };
+        for (operation, payload) in [
+            ("session.autonomy.set", change("replace")),
+            ("session.autonomy.get", read.encode_to_vec()),
+            ("session.log", log.encode_to_vec()),
+        ] {
+            let denied = support::rejected(
+                client
+                    .call(operation, support::session_scope("ses_goal"), payload)
+                    .await,
+            );
+            assert_eq!(
+                denied.type_name,
+                v5::InvalidRequestError::full_name(),
+                "{operation}"
+            );
+            let error = v5::InvalidRequestError::decode(denied.payload.as_slice()).unwrap();
+            assert_eq!(
+                support::units(&error.message),
+                "Standalone Session operation is unavailable",
+                "{operation}"
+            );
+        }
+        assert_eq!(core.autonomy.snapshot(&id).unwrap(), snapshot);
         core.credentials
             .create(
                 "crd_fixture".into(),
@@ -599,7 +656,9 @@ async fn flow(host: &production_owner::Host) {
             )
         });
         drop(client);
-        let mut observer = support::Client::open(server.address(), &[]).await.unwrap();
+        let mut observer = support::Client::open(server.address(), &owner)
+            .await
+            .unwrap();
         let session_get = observer
             .call(
                 "session.get",
