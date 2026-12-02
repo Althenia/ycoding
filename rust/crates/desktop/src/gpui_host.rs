@@ -2794,6 +2794,29 @@ impl Desktop {
                 .when(state.page == Page::Chat, |title| title.text_size(px(16.)))
                 .truncate(),
             )
+            .when_some(
+                crate::companion::Owner::current(&state).and_then(|owner| {
+                    let parent_id = state.chat.session.as_ref()?.parent_id.clone()?;
+                    (self.opening_session.is_none()
+                        && state.chat.selected_session.as_ref() == Some(&owner.session))
+                    .then_some((owner, parent_id))
+                }),
+                |header, (owner, parent_id)| {
+                    header.child(
+                        self.button(
+                            "chat-parent-session",
+                            "Parent Session",
+                            None,
+                            Action::Companion(companion::Action::Navigate(
+                                owner,
+                                crate::companion::SessionNavigation::Parent(parent_id),
+                            )),
+                        )
+                        .flex_none()
+                        .aria_label("Open parent Session"),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("header-backend-status")
