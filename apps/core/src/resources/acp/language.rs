@@ -58,12 +58,9 @@ impl Permissions {
             .order
             .iter()
             .find(|id| {
-                self.entries
-                    .get(*id)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|(other_name, other_args)| {
-                        other_name == name && other_args == args
-                    })
+                self.entries.get(*id).and_then(Option::as_ref).is_some_and(
+                    |(other_name, other_args)| other_name == name && other_args == args,
+                )
             })?
             .clone();
         if let Some(slot) = self.entries.get_mut(&id) {
@@ -804,9 +801,9 @@ async fn pump(
                     if permissions.contains_key(&id) { return Err(failed("duplicate tool permission request")); }
                     let option = request["options"].as_array().and_then(|options| options.iter().find(|option| option["kind"] == "allow_once")).and_then(|option| option["optionId"].as_str()).ok_or_else(|| failed("missing one-time permission option"))?;
                     permissions.insert_pending(id, name, args);
-                    responder.respond(json!({"outcome":{"outcome":"selected","optionId":option}})).map_err(|_| failed("could not send permission response"))?;
+                    (*responder).respond(json!({"outcome":{"outcome":"selected","optionId":option}})).map_err(|_| failed("could not send permission response"))?;
                 }
-                Incoming::Request(_, responder) => { responder.respond_with_error(agent_client_protocol::Error::method_not_found()).map_err(|_| failed("could not reject unsupported request"))?; }
+                Incoming::Request(_, responder) => { (*responder).respond_with_error(agent_client_protocol::Error::method_not_found()).map_err(|_| failed("could not reject unsupported request"))?; }
             },
             proposal = bridge.next() => {
                 let proposal = proposal.ok_or_else(|| failed("tool bridge disconnected"))?;
@@ -867,7 +864,8 @@ mod tests {
     #[test]
     fn permission_call_accepts_object_schema_without_properties() {
         let tools = vec![json!({"name":"status","inputSchema":{"type":"object"}})];
-        let plain = json!({"toolCallId":"native-2","name":"mcp_ycoding_status","args":{},"rawInput":{}});
+        let plain =
+            json!({"toolCallId":"native-2","name":"mcp_ycoding_status","args":{},"rawInput":{}});
         assert_eq!(
             permission_call(&plain, &tools),
             Some(("native-2".into(), "status".into(), json!({})))

@@ -184,6 +184,7 @@ impl Adapter {
             .map_err(|_| FAILED)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         &self,
         binding: &Binding,
@@ -330,11 +331,7 @@ fn session_request(
     }
 }
 
-async fn send_request(
-    connection: &Connected,
-    method: &str,
-    params: Value,
-) -> Result<Value, Error> {
+async fn send_request(connection: &Connected, method: &str, params: Value) -> Result<Value, Error> {
     connection
         .client
         .connection
@@ -386,7 +383,7 @@ impl Session {
                 Ok(None)
             }
             Incoming::Request(_, reply) => {
-                reply
+                (*reply)
                     .respond_with_error(agent_client_protocol::Error::method_not_found())
                     .map_err(|_| FAILED)?;
                 Ok(None)

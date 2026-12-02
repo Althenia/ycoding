@@ -475,12 +475,10 @@ impl AgentAttempt {
                 self.credentials
                     .current_account(&selected)
                     .map_err(|_| credential_error())?;
-                let frames = tokio::time::timeout(
-                    Duration::from_secs(180),
-                    native.advance(&self.resolved),
-                )
-                .await
-                .map_err(|_| AiError::output("Claude Code turn timed out"))??;
+                let frames =
+                    tokio::time::timeout(Duration::from_secs(180), native.advance(&self.resolved))
+                        .await
+                        .map_err(|_| AiError::output("Claude Code turn timed out"))??;
                 self.credentials
                     .current_account(&selected)
                     .map_err(|_| credential_error())?;

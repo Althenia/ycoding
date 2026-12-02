@@ -46,7 +46,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for LimitedRead<R> {
 
 pub(crate) enum Incoming {
     Notification(UntypedMessage),
-    Request(UntypedMessage, v1::Responder<serde_json::Value>),
+    Request(UntypedMessage, Box<v1::Responder<serde_json::Value>>),
 }
 
 pub(crate) struct Client {
@@ -58,7 +58,7 @@ pub(crate) struct Client {
 
 impl Client {
     pub async fn open(
-        transport: impl ConnectTo<Role> + Send + 'static,
+        transport: impl ConnectTo<Role> + 'static,
     ) -> agent_client_protocol::Result<Self> {
         let (events, incoming) = mpsc::channel(128);
         let (connected, ready) = oneshot::channel();
@@ -85,7 +85,7 @@ impl Client {
                 .on_receive_request(
                     async move |message: UntypedMessage, responder, _| {
                         if events
-                            .try_send(Incoming::Request(message, responder))
+                            .try_send(Incoming::Request(message, Box::new(responder)))
                             .is_err()
                         {
                             let _ = failure.send(true);
@@ -208,9 +208,9 @@ impl Client {
                     biased;
                     event = self.incoming.recv() => match event {
                         Some(Incoming::Request(message, responder)) if message.method == "session/request_permission" && message.params["sessionId"].as_str() == Some(session.0.as_ref()) => {
-                            responder.respond(serde_json::json!({"outcome":{"outcome":"cancelled"}}))?;
+                            (*responder).respond(serde_json::json!({"outcome":{"outcome":"cancelled"}}))?;
                         }
-                        Some(Incoming::Request(_, responder)) => responder.respond_with_error(agent_client_protocol::Error::method_not_found())?,
+                        Some(Incoming::Request(_, responder)) => (*responder).respond_with_error(agent_client_protocol::Error::method_not_found())?,
                         Some(Incoming::Notification(_)) => {},
                         None => return Err(agent_client_protocol::Error::internal_error()),
                     },

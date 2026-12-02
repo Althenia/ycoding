@@ -356,7 +356,12 @@ fn provider_error(message: &Value) -> Error {
         (Some("rate_limit" | "rate_limit_error"), _) | (_, Some(429)) => {
             "The selected Claude subscription reached a usage limit"
         }
-        (Some("overloaded" | "server_error" | "overloaded_error" | "api_error" | "timeout_error"), _)
+        (
+            Some(
+                "overloaded" | "server_error" | "overloaded_error" | "api_error" | "timeout_error",
+            ),
+            _,
+        )
         | (_, Some(500..=599)) => "The Claude service could not complete the request",
         _ if message["api_error"] == "effort_requires_thinking" => {
             "The selected Claude effort requires thinking"

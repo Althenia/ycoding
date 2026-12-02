@@ -17,15 +17,15 @@ pub(crate) struct Spawn {
     pub lifetime: Option<Arc<dyn Send + Sync>>,
 }
 
+pub(crate) type SessionValidator = fn(
+    &agent_client_protocol::v1::schema::InitializeResponse,
+    &agent_client_protocol::v1::schema::NewSessionResponse,
+) -> Result<(), Error>;
+
 #[derive(Clone, Default)]
 pub(crate) struct Selection {
     pub options: Vec<(String, String)>,
-    pub validate: Option<
-        fn(
-            &agent_client_protocol::v1::schema::InitializeResponse,
-            &agent_client_protocol::v1::schema::NewSessionResponse,
-        ) -> Result<(), Error>,
-    >,
+    pub validate: Option<SessionValidator>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,7 +216,7 @@ impl<'a> CapacityObserver<'a> {
                 }
             }
             client::Incoming::Request(_, responder) => {
-                responder
+                (*responder)
                     .respond_with_error(agent_client_protocol::Error::method_not_found())
                     .map_err(|_| Error::Protocol)?;
             }

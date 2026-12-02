@@ -311,7 +311,9 @@ mod real_metadata_test {
                         }
                     }
                     acp::client::Incoming::Request(_, responder) => {
-                        responder.respond_with_error(agent_client_protocol::Error::method_not_found()).map_err(|_| "unexpected_request")?;
+                        (*responder)
+                            .respond_with_error(agent_client_protocol::Error::method_not_found())
+                            .map_err(|_| "unexpected_request")?;
                     }
                     _ => {}
                 }
