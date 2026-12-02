@@ -74,7 +74,10 @@ const costMessages: readonly RemoteMessageView[] = [
   { kind: "user", id: "msg_cost_unreported", text: "Unreported cost", state: "promoted", created: 3 },
   { kind: "user", id: "msg_cost_pending", text: "Queued prompt", state: "pending", delivery: "queue", created: 4 },
 ]
-const [fileChangeStatus, setFileChangeStatus] = createSignal<SessionView["status"]>(new URLSearchParams(location.search).get("status") === "running" ? "running" : "idle")
+const initialFileChangeStatus = new URLSearchParams(location.search).get("status")
+const [fileChangeStatus, setFileChangeStatus] = createSignal<SessionView["status"]>(
+  initialFileChangeStatus === "running" || initialFileChangeStatus === "interrupted" ? initialFileChangeStatus : "idle",
+)
 const fileChanges = [
   { path: "apps/web/src/remote/ui/conversation.tsx", patch: fileChangesMode === "unavailable" ? "Binary files a/a.png and b/a.png differ" : "@@ -1,2 +1,3 @@\n-old value\n+new value\n+extra line\n tail", additions: 30, deletions: 5 },
   { path: "apps/web/src/remote/ui/long.ts", patch: `@@ -0,0 +1 @@\n+${"long line ".repeat(100)}`, additions: 1, deletions: 0 },

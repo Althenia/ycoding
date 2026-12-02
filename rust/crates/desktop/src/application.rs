@@ -19,7 +19,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     future::{Future, poll_fn},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -182,6 +182,7 @@ struct View {
     remote_write: Option<RemoteWrite>,
     attachment_request: u64,
     pending_input_request: u64,
+    pending_stops: HashSet<(Revision, String)>,
     child_answer_attempt: u64,
     attachment_job: Option<AbortHandle>,
     managing: bool,
@@ -194,6 +195,51 @@ struct View {
     companion_reads: [Option<(u64, AbortHandle)>; 5],
     companion_sequence: u64,
     companion_activity_dirty: bool,
+}
+
+impl View {
+    fn begin_stop(
+        &mut self,
+        current_revision: Option<u64>,
+        revision: u64,
+        session_id: &str,
+    ) -> bool {
+        current_revision == Some(revision)
+            && self.selected.as_deref() == Some(session_id)
+            && self.pending_stops.insert((revision, session_id.into()))
+    }
+
+    fn start_stop(
+        &mut self,
+        workspace: &Workspace,
+        jobs: &mut JoinSet<Job>,
+        revision: Revision,
+        session_id: String,
+    ) {
+        if self.begin_stop(workspace.revision(), revision, &session_id) {
+            let workspace = workspace.clone();
+            jobs.spawn(async move {
+                let outcome = workspace.stop_at_revision(revision, &session_id).await;
+                Job::Stop {
+                    revision,
+                    session_id,
+                    outcome,
+                }
+            });
+        }
+    }
+
+    fn finish_stop(
+        &mut self,
+        current_revision: Option<u64>,
+        revision: u64,
+        session_id: String,
+    ) -> bool {
+        let selected = self.selected.as_deref() == Some(session_id.as_str());
+        self.pending_stops.remove(&(revision, session_id))
+            && current_revision == Some(revision)
+            && selected
+    }
 }
 
 struct ActiveInspector {
@@ -264,6 +310,11 @@ enum Job {
         master_id: String,
         cursor: String,
         outcome: Result<ui::Team, WorkspaceError>,
+    },
+    Stop {
+        revision: u64,
+        session_id: String,
+        outcome: Result<(), WorkspaceError>,
     },
     Mutation {
         revision: u64,
@@ -1022,8 +1073,7 @@ async fn run(
                         pending_reads = Reads::ALL;
                     }
                     Intent::Stop { revision, session_id } => {
-                        let workspace = workspace.clone();
-                        jobs.spawn(async move { Job::Mutation { revision, outcome: workspace.stop_at_revision(revision,&session_id).await } });
+                        view.start_stop(&workspace, &mut jobs, revision, session_id);
                     }
                     Intent::ChangePendingInput { revision, session_id, message_id, action } => {
                         if workspace.revision() != Some(revision)
@@ -1543,6 +1593,12 @@ async fn run(
                                 }
                             }
                         });
+                    }
+                    Some(Ok(Job::Stop { revision, session_id, outcome })) => {
+                        if view.finish_stop(workspace.revision(), revision, session_id) {
+                            if let Err(error) = outcome { update(&snapshot, |state| state.notice = Some(error.to_string())); }
+                            pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
+                        }
                     }
                     Some(Ok(Job::Mutation { revision,outcome })) => {
                         if let Err(error) = outcome { update(&snapshot, |state| state.notice = Some(error.to_string())); }
@@ -5326,6 +5382,66 @@ mod workspace_page_tests {
         assert_eq!(std::fs::read(&target).unwrap(), [1]);
         std::fs::remove_file(target).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_intents_are_scoped_and_deduplicated_until_settled() {
+        let mut view = View {
+            selected: Some("ses_a".into()),
+            ..View::default()
+        };
+        assert!(!view.begin_stop(Some(2), 1, "ses_a"));
+        assert!(!view.begin_stop(Some(2), 2, "ses_b"));
+        assert!(view.begin_stop(Some(2), 2, "ses_a"));
+        assert!(!view.begin_stop(Some(2), 2, "ses_a"));
+
+        view.selected = Some("ses_b".into());
+        assert!(view.begin_stop(Some(2), 2, "ses_b"));
+        assert!(!view.finish_stop(Some(2), 2, "ses_a".into()));
+        assert!(view.finish_stop(Some(2), 2, "ses_b".into()));
+        assert!(view.begin_stop(Some(2), 2, "ses_b"));
+
+        assert!(view.begin_stop(Some(3), 3, "ses_b"));
+        assert!(!view.finish_stop(Some(3), 2, "ses_b".into()));
+        assert!(!view.begin_stop(Some(3), 3, "ses_b"));
+        assert!(view.finish_stop(Some(3), 3, "ses_b".into()));
+    }
+
+    #[tokio::test]
+    async fn stop_controller_dispatches_one_scoped_interrupt() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.interrupt"
+                );
+                assert_eq!(request.scope.target, Some(session_scope("ses_a")));
+                Ok(workspace_support::success(request, json!({ "data": {} })))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let mut view = View {
+            selected: Some("ses_a".into()),
+            ..View::default()
+        };
+        let mut jobs = JoinSet::new();
+        view.start_stop(&workspace, &mut jobs, 1, "ses_a".into());
+        view.start_stop(&workspace, &mut jobs, 2, "ses_b".into());
+        view.start_stop(&workspace, &mut jobs, 2, "ses_a".into());
+        view.start_stop(&workspace, &mut jobs, 2, "ses_a".into());
+        assert_eq!(jobs.len(), 1);
+        let Job::Stop {
+            revision,
+            session_id,
+            outcome,
+        } = jobs.join_next().await.unwrap().unwrap()
+        else {
+            panic!("expected the Stop result");
+        };
+        assert!(outcome.is_ok());
+        assert!(view.finish_stop(workspace.revision(), revision, session_id));
+        assert_eq!(client.calls().len(), 1);
     }
 
     #[tokio::test]

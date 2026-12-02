@@ -911,6 +911,8 @@ In Web Remote, the Team conversation preview opens the owning child Session when
 
 In the native macOS Desktop composer, Command-V or Edit → Paste inserts clipboard image data as a numbered `[Image N]` marker. Deleting the marker detaches the image. Paste supports PNG and TIFF image data, and plain text uses the system text editor's normal paste behavior. Send the images in a chat message. Draft stashes require removing or sending pasted images first. Desktop stages the image bytes with the selected Session and confirms the matching managed attachments before waking the Session and clearing the draft. Retry send uses the original message and Session identities. After admission is confirmed, retry only attempts to wake that admitted input.
 
+Desktop sends Stop to the selected Session on the current connection. While its reply is pending, repeated Stop actions for that Session share the in-flight result. The visible conversation only receives results for its selected Session and current connection.
+
 The Rust terminal and native macOS clients verify managed attachment bytes against the requested SHA-256 digest before saving a transcript attachment. A failed read or verification leaves the export unsaved.
 
 Missing temporary clipboard images block the first send with re-paste/remove guidance. A second explicit Enter, or `Remove unavailable attachment and send`, removes the missing attachment and sends the retained text. Clipboard subprocesses are bounded and cancellable; temporary image files are uniquely owned and released after managed attachment receipts are retained.
