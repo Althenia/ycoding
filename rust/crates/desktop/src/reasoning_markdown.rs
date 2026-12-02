@@ -35,7 +35,13 @@ pub(crate) enum Block {
 }
 
 pub(crate) fn language_label(language: &str) -> &'static str {
-    match language.trim().to_ascii_lowercase().as_str() {
+    match language
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "md" | "markdown" => "Markdown",
         "ts" | "tsx" | "typescript" => "TypeScript",
         "js" | "jsx" | "javascript" | "mjs" | "cjs" => "JavaScript",

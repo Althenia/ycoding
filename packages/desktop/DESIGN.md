@@ -840,4 +840,4 @@ Obtain approval for changed rules, update rules before code and tests, and run s
 - Do keep the same navigation, current Session and draft after disclosure, refresh and resize.
 - Don't hide a scroll defect, clip unbroken content, or replace a native verification result with a browser screenshot.
 
-Native reasoning JSON and JSONC fenced code use the approved comment, property, string, and number roles. Literals share the number ink. Coloring preserves the source bytes used by Copy.
+Native reasoning fences use the approved code roles for Markdown, TypeScript, JavaScript, Rust, Python, JSON, JSONC, and Bash. Literals share the number ink. Unrecognized languages use plain code ink. Coloring preserves the source bytes used by Copy.
