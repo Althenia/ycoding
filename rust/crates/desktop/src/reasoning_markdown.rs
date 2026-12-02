@@ -23,8 +23,10 @@ pub(crate) enum Block {
     Code {
         language: String,
         text: String,
+        quote_depth: usize,
     },
     Table {
+        quote_depth: usize,
         alignment: Vec<Alignment>,
         header: Vec<Text>,
         rows: Vec<Vec<Text>>,
@@ -152,7 +154,11 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                     if text.ends_with('\n') {
                         text.pop();
                     }
-                    blocks.push(Block::Code { language, text });
+                    blocks.push(Block::Code {
+                        language,
+                        text,
+                        quote_depth,
+                    });
                 }
                 Event::Text(text) => source.push_str(&text),
                 _ => {}
@@ -210,6 +216,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                 }) = table.take()
                 {
                     blocks.push(Block::Table {
+                        quote_depth,
                         alignment,
                         header,
                         rows,
@@ -362,6 +369,7 @@ mod tests {
         let [
             Block::Text { text: before, .. },
             Block::Table {
+                quote_depth: 0,
                 alignment,
                 header,
                 rows,
@@ -418,6 +426,35 @@ mod tests {
         };
         assert_eq!(&text[links[0].range.clone()], "🧪 proof");
         assert!(parse(">\n").is_empty());
+    }
+
+    #[test]
+    fn nested_quote_preserves_fences_and_table_cells_without_changing_copy_text() {
+        let blocks = parse(
+            ">> ```js\n>>   const x = 1;\n>> \n>> ```\n>\n> | Left | Right |\n> | --- | --- |\n> | 1 | 2 |\n\nAfter",
+        );
+        let [
+            Block::Code {
+                quote_depth: 2,
+                language,
+                text,
+            },
+            Block::Table {
+                quote_depth: 1,
+                header,
+                rows,
+                ..
+            },
+            Block::Text { text: after, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected reasoning blocks {blocks:?}");
+        };
+        assert_eq!(language, "js");
+        assert_eq!(text, "  const x = 1;\n");
+        assert_eq!(header[0].value, "Left");
+        assert_eq!(rows[0][1].value, "2");
+        assert_eq!(after, "After");
     }
 
     #[test]
@@ -505,6 +542,7 @@ mod tests {
             Block::Code {
                 language,
                 text: code,
+                quote_depth: 0,
             },
             Block::Text { text: html, .. },
         ] = blocks.as_slice()
