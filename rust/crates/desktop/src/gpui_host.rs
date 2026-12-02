@@ -167,6 +167,7 @@ enum Action {
     DefaultModel,
     ServiceForm(services::Form),
     OpenDesktopRelease,
+    FinishDesktopUpdate,
     BackendSettingsRefresh,
     BackendSettingsChange(ui::BackendSettingsChange),
     System(management::Tab),
@@ -200,6 +201,7 @@ struct Desktop {
     inputs: HashMap<String, Input>,
     keyboard: Rc<RefCell<KeyboardState>>,
     completion_keys: Rc<RefCell<CompletionKeys>>,
+    update_relaunch: ui::UpdateRelaunch,
     draft: DraftEditor,
     drafts: DraftSlots,
     reset_composer_undo: bool,
@@ -471,6 +473,7 @@ impl Desktop {
             keyboard,
             completion_keys,
             inputs: HashMap::new(),
+            update_relaunch: ui::UpdateRelaunch::default(),
             draft: DraftEditor::default(),
             drafts,
             reset_composer_undo: false,
@@ -652,6 +655,8 @@ impl Desktop {
         if Arc::ptr_eq(&self.state, &snapshot) {
             return attention_changed || composition_ended;
         }
+        let update_installed = self.state.desktop_update.installed.is_none()
+            && snapshot.desktop_update.installed.is_some();
         let prior_page = self.state.page;
         if self.state.model_catalog_epoch != snapshot.model_catalog_epoch {
             self.requested_models = None;
@@ -797,6 +802,9 @@ impl Desktop {
         self.sync_backend_settings(false);
         self.focus_worker_answer(window, cx);
         self.refresh_tools(window, cx);
+        if update_installed {
+            self.finish_desktop_update(cx);
+        }
         true
     }
 
@@ -1033,6 +1041,32 @@ impl Desktop {
             }
             self.announced = announcement;
         }
+    }
+
+    fn update_relaunch_blocked(&self) -> bool {
+        self.composer.is_composing()
+            || self.draft.blocks_update_relaunch()
+            || self
+                .drafts
+                .parked
+                .values()
+                .any(DraftEditor::blocks_update_relaunch)
+            || self.connection.changed
+            || self.appearance_dialog.is_some()
+            || self.tools.is_some()
+            || self.chrome_proposal.is_some()
+            || self.request.is_some()
+    }
+
+    fn finish_desktop_update(&mut self, cx: &mut App) {
+        self.read_composer();
+        let blocked = self.update_relaunch_blocked();
+        self.update_relaunch
+            .restart_once(&self.state.desktop_update, blocked, |bundle| {
+                cx.set_restart_path(bundle);
+                cx.set_restart_arguments(Vec::new());
+                cx.restart();
+            });
     }
 
     fn read_composer(&mut self) {
@@ -1369,6 +1403,15 @@ impl Desktop {
             Action::Companion(action) => self.handle_companion(action, window, cx),
             Action::Interaction(action) => self.handle_interaction(action, window, cx),
             Action::Intent(intent) => {
+                if matches!(&intent, Intent::InstallDesktopUpdate(_)) {
+                    self.read_composer();
+                    if self.update_relaunch_blocked() {
+                        self.notice = Some(
+                            "Finish or stash unsaved work before installing the update.".into(),
+                        );
+                        return;
+                    }
+                }
                 if intent == Intent::CheckForUpdates {
                     if self.state.page == Page::Settings {
                         self.focus_updates(window, cx);
@@ -1764,6 +1807,7 @@ impl Desktop {
                 self.profile = None;
                 self.variant = None;
             }
+            Action::FinishDesktopUpdate => self.finish_desktop_update(cx),
             Action::OpenDesktopRelease => {
                 if self.state.page == Page::Settings
                     && let Some(release) = &self.state.desktop_update.latest

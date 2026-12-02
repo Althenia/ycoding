@@ -92,6 +92,10 @@ impl Desktop {
             desktop_update_panel(
                 &state.desktop_update,
                 &state.connection.phase,
+                (
+                    self.update_relaunch_blocked(),
+                    self.update_relaunch.attempted(),
+                ),
                 &self.updates_focus,
                 self.sender.clone(),
             ),
@@ -1254,11 +1258,12 @@ fn settings_primary_card(
 fn desktop_update_panel(
     updates: &ui::DesktopUpdates,
     phase: &ui::ConnectionPhase,
+    (relaunch_blocked, relaunch_attempted): (bool, bool),
     focus: &FocusHandle,
     sender: mpsc::UnboundedSender<Action>,
 ) -> Div {
     let checking = updates.checking;
-    let blocked = checking || updates.installing || updates.installed;
+    let blocked = checking || updates.installing || updates.installed.is_some();
     let check = sender.clone();
     let mut panel = column()
         .gap_1()
@@ -1302,16 +1307,32 @@ fn desktop_update_panel(
                 .role(Role::Status)
                 .child(status),
         );
-        if updates.installed {
+        if updates.installed.is_some() {
+            let detail = if relaunch_blocked {
+                "Finish or stash unsaved work before restarting."
+            } else if relaunch_attempted {
+                "Restarting Desktop. If it stays open, quit and reopen to finish."
+            } else {
+                "Restart Desktop to finish."
+            };
             panel = panel.child(
                 div()
                     .id("desktop-update-installed")
                     .role(Role::Status)
-                    .child(format!(
-                        "Installed v{}. Quit and reopen Desktop to finish.",
-                        release.version
-                    )),
+                    .child(format!("Installed v{}. {detail}", release.version)),
             );
+            if !relaunch_blocked && !relaunch_attempted {
+                let restart = sender.clone();
+                panel = panel.child(gpui_view::action_button(
+                    "finish-desktop-update".into(),
+                    "Restart Desktop".into(),
+                    "Restart Desktop".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = restart.send(Action::FinishDesktopUpdate);
+                    }),
+                ));
+            }
         } else if updates.installing {
             panel = panel.child(
                 div()
@@ -1321,6 +1342,8 @@ fn desktop_update_panel(
             );
         } else if let Some(reason) = updates.install_blocker(phase) {
             panel = panel.child(reason);
+        } else if release.available && !checking && relaunch_blocked {
+            panel = panel.child("Finish or stash unsaved work before installing the update.");
         } else if release.available && !checking {
             let install = sender.clone();
             let version = release.version.clone();
@@ -2078,6 +2101,7 @@ mod appearance_tests {
                 desktop_update_panel(
                     &self.updates,
                     &ui::ConnectionPhase::Idle,
+                    (false, false),
                     &self.focus,
                     self.actions.clone(),
                 )

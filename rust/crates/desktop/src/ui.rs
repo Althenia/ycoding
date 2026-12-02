@@ -358,10 +358,18 @@ pub struct DesktopUpdates {
     pub checking: bool,
     pub error: Option<String>,
     pub installing: bool,
-    pub installed: bool,
+    pub(crate) installed: Option<std::path::PathBuf>,
 }
 
 impl DesktopUpdates {
+    pub(crate) fn finish_install(&mut self, result: Result<std::path::PathBuf, String>) {
+        self.installing = false;
+        match result {
+            Ok(bundle) => self.installed = Some(bundle),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     pub(crate) fn install_blocker(&self, phase: &ConnectionPhase) -> Option<&'static str> {
         let release = self.latest.as_ref().filter(|release| release.available)?;
         if !release.desktop_artifacts_listed {
@@ -376,7 +384,7 @@ impl DesktopUpdates {
     }
 
     pub(crate) fn start(&mut self) -> bool {
-        if self.checking || self.installing || self.installed {
+        if self.checking || self.installing || self.installed.is_some() {
             return false;
         }
         self.checking = true;
@@ -393,9 +401,70 @@ impl DesktopUpdates {
     }
 }
 
+/// Each Settings controller can request at most one restart from a completed exchange.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct UpdateRelaunch {
+    attempted: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl UpdateRelaunch {
+    pub(crate) fn attempted(&self) -> bool {
+        self.attempted
+    }
+
+    pub(crate) fn restart_once(
+        &mut self,
+        updates: &DesktopUpdates,
+        unsaved_work: bool,
+        restart: impl FnOnce(std::path::PathBuf),
+    ) -> bool {
+        let Some(path) = updates.installed.as_ref() else {
+            return false;
+        };
+        if self.attempted || unsaved_work {
+            return false;
+        }
+        self.attempted = true;
+        restart(path.clone());
+        true
+    }
+}
+
 #[cfg(test)]
 mod desktop_update_tests {
     use super::*;
+
+    #[test]
+    fn only_a_verified_exchange_restarts_once_and_unsaved_drafts_defer_it() {
+        let mut updates = DesktopUpdates::default();
+        let mut relaunch = UpdateRelaunch::default();
+        assert!(!relaunch.restart_once(&updates, false, |_| panic!("No exchange")));
+        updates.installing = true;
+        assert!(!relaunch.restart_once(&updates, false, |_| panic!("Exchange incomplete")));
+        updates.finish_install(Err("Synthetic exchange failure".into()));
+        assert!(!relaunch.restart_once(&updates, false, |_| panic!("Exchange failed")));
+        let path = std::path::PathBuf::from("/synthetic path/Desktop.app");
+        updates.finish_install(Ok(path.clone()));
+        let mut draft = crate::view::DraftEditor::default();
+        draft.edit("Unsaved synthetic draft".into());
+        assert!(
+            !relaunch.restart_once(&updates, draft.blocks_update_relaunch(), |_| panic!(
+                "Draft still pending"
+            ))
+        );
+        assert_eq!(draft.text(), "Unsaved synthetic draft");
+        assert!(!relaunch.attempted());
+        draft.clear();
+        assert!(relaunch.restart_once(
+            &updates,
+            draft.blocks_update_relaunch(),
+            |bundle| assert_eq!(bundle, path)
+        ));
+        assert!(relaunch.attempted());
+        assert!(!relaunch.restart_once(&updates, false, |_| panic!("Duplicate relaunch")));
+    }
 
     #[test]
     fn desktop_update_keeps_last_success_until_a_new_check_succeeds() {
