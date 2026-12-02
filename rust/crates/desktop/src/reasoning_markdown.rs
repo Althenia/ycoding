@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+pub(crate) use pulldown_cmark::Alignment;
+
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -11,7 +13,7 @@ pub(crate) struct Style {
     pub link: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Block {
     Text {
         text: String,
@@ -21,6 +23,11 @@ pub(crate) enum Block {
     Code {
         language: String,
         text: String,
+    },
+    Table {
+        alignment: Vec<Alignment>,
+        header: Vec<Text>,
+        rows: Vec<Vec<Text>>,
     },
 }
 
@@ -48,11 +55,19 @@ fn allowed_target(raw: &str) -> Option<url::Url> {
     matches!(url.scheme(), "http" | "https" | "mailto").then_some(url)
 }
 
-#[derive(Default)]
-struct Text {
-    value: String,
-    spans: Vec<(Range<usize>, Style)>,
-    links: Vec<Link>,
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Text {
+    pub value: String,
+    pub spans: Vec<(Range<usize>, Style)>,
+    pub links: Vec<Link>,
+}
+
+struct Table {
+    alignment: Vec<Alignment>,
+    header: Vec<Text>,
+    rows: Vec<Vec<Text>>,
+    row: Vec<Text>,
+    in_header: bool,
 }
 
 impl Text {
@@ -92,8 +107,10 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
     let mut code: Option<(String, String)> = None;
     let mut lists = Vec::<Option<u64>>::new();
     let mut active_link = None;
+    let mut table: Option<Table> = None;
     let (mut strong, mut italic, mut struck) = (0usize, 0usize, 0usize);
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     for event in Parser::new_ext(input, options) {
         if let Some((_, source)) = &mut code {
             match event {
@@ -110,13 +127,59 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             continue;
         }
         let style = Style {
-            strong: strong > 0,
+            strong: strong > 0 || table.as_ref().is_some_and(|table| table.in_header),
             italic: italic > 0,
             struck: struck > 0,
             monospace: false,
             link: active_link.is_some(),
         };
         match event {
+            Event::Start(Tag::Table(alignment)) => {
+                paragraph.finish(&mut blocks);
+                table = Some(Table {
+                    alignment,
+                    header: Vec::new(),
+                    rows: Vec::new(),
+                    row: Vec::new(),
+                    in_header: false,
+                });
+            }
+            Event::Start(Tag::TableHead) => {
+                if let Some(table) = &mut table {
+                    table.in_header = true;
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(table) = &mut table {
+                    table.row.push(std::mem::take(&mut paragraph));
+                }
+            }
+            Event::End(TagEnd::TableHead) => {
+                if let Some(table) = &mut table {
+                    table.in_header = false;
+                    table.header = std::mem::take(&mut table.row);
+                }
+            }
+            Event::End(TagEnd::TableRow) => {
+                if let Some(table) = &mut table {
+                    table.rows.push(std::mem::take(&mut table.row));
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(Table {
+                    alignment,
+                    header,
+                    rows,
+                    ..
+                }) = table.take()
+                {
+                    blocks.push(Block::Table {
+                        alignment,
+                        header,
+                        rows,
+                    });
+                }
+            }
             Event::Start(Tag::CodeBlock(kind)) => {
                 paragraph.finish(&mut blocks);
                 let language = match &kind {
@@ -195,6 +258,55 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_table_preserves_alignment_and_selectable_inline_cells() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/reasoning-table-journey.json"
+        ))
+        .unwrap();
+        let blocks = parse(fixture["source"].as_str().unwrap());
+        let [
+            Block::Text { text: before, .. },
+            Block::Table {
+                alignment,
+                header,
+                rows,
+            },
+            Block::Text { text: after, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected Markdown blocks {blocks:?}");
+        };
+        assert_eq!(before, "Before table.");
+        assert_eq!(after, "After table.");
+        assert_eq!(
+            alignment,
+            &[Alignment::Left, Alignment::Center, Alignment::Right]
+        );
+        let values = |cells: &[Text]| {
+            cells
+                .iter()
+                .map(|cell| cell.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(serde_json::json!(values(header)), fixture["header"]);
+        assert_eq!(
+            serde_json::json!(rows.iter().map(|row| values(row)).collect::<Vec<_>>()),
+            fixture["rows"]
+        );
+        assert!(header.iter().all(|cell| cell.spans[0].1.strong));
+        let proof = &rows[0][1];
+        assert_eq!(proof.links.len(), 1);
+        assert_eq!(
+            Some(proof.links[0].target.as_str()),
+            fixture["href"].as_str()
+        );
+        assert_eq!(&proof.value[proof.links[0].range.clone()], "🧪 proof");
+        assert!(rows[0][2].spans[0].1.monospace);
+        assert!(rows[1][1].spans[0].1.struck);
+        assert!(rows[1][2].spans.is_empty());
+    }
 
     #[test]
     fn reasoning_fence_language_labels_match_bun_aliases() {

@@ -285,7 +285,7 @@ The Select theme dialog opens with the saved theme visible in the existing keybo
 - **success** `#67D7A4`, **warning** `#F0BE62`, **error** `#EF7D84` for status glyphs and short labels only.
 - **destructive** `#EF7D84` band with near-black text marks a row that is armed for deletion ("Press ctrl+d again to confirm").
 - Filled warning chips and paste markers use the warning feedback hue as their fill with readable ink; an armed destructive row uses the destructive action pair; selected rows use the focused primary action pair. Keep the preferred resolved foreground when an opaque pair is readable, otherwise select the higher-contrast black or white ink. The agent label is categorical foreground over the formfield surface, not a filled badge. Preserve semantic ink over a transparent terminal background without claiming a measured contrast ratio.
-- Dialogs dim the screen behind them with a black ~60% backdrop.
+- Dialogs dim the screen behind them with a black ~60% backdrop. Autonomous, the short pickers, pending decision details and keyboard help use bounded panels over the current Home or Session. The panel owns pointer and wheel input, keeps the focused row reachable in a short terminal, and dismisses with Escape, its close control, or the backdrop. Detailed Context, diff, and Shell Output views use their own route layouts.
 
 ## Typography
 

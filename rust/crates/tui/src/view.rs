@@ -1081,6 +1081,496 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     frame
 }
 
+fn approval_mode(value: Option<&str>) -> Option<(&'static str, crossterm::style::Color)> {
+    let mode = match value? {
+        "manual" => ("Manual", chrome::SUCCESS),
+        "auto" => ("Auto", chrome::WARNING),
+        "yolo" => ("YOLO", chrome::WARNING),
+        _ => return None,
+    };
+    Some(mode)
+}
+
+fn approval_dialog(
+    app: &App,
+    selected: usize,
+    size: (usize, usize),
+) -> crate::dialog::CompactPanel {
+    let state = app.approval();
+    let options = [
+        ("permissions", "Permissions"),
+        ("guardrails", "Guardrails"),
+        ("answers", "Answers"),
+    ]
+    .map(|(key, title)| {
+        let local = approval_mode(field(state, key));
+        let effective = approval_mode(field(&state["effective"], key));
+        let inherited = effective.and_then(|_| field(&state["effective"]["inherited"], key));
+        let (mode, ink) = effective
+            .or(local)
+            .unwrap_or(("unknown", chrome::PLACEHOLDER));
+        let default = approval_mode(field(&app.autonomy_defaults, key));
+        crate::dialog::CompactOption {
+            title: title.into(),
+            description: default.map(|(mode, _)| format!("Default: {mode}")),
+            value: Some((
+                if inherited.is_some() {
+                    format!("{mode} · inherited")
+                } else {
+                    mode.into()
+                },
+                ink,
+            )),
+            detail: inherited.map(|source| {
+                format!(
+                    "Inherited from {source} · this Session: {}",
+                    local.map_or("unknown", |(mode, _)| mode),
+                )
+            }),
+        }
+    });
+    let key = |action: &str| app.keymap.display(action);
+    let shortcuts = |actions: &[(&str, &str)]| {
+        actions
+            .iter()
+            .filter_map(|(action, label)| {
+                let binding = key(action);
+                (!binding.is_empty()).then(|| format!("{binding} {label}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let previous = key("dialog.autonomous.mode_previous");
+    let next = key("dialog.autonomous.mode_next");
+    let cycle = [previous, next]
+        .into_iter()
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    let select = if cycle.is_empty() {
+        "↑/↓ select".into()
+    } else {
+        format!("↑/↓ select · {cycle} cycle")
+    };
+    let footer = [
+        select,
+        shortcuts(&[
+            ("dialog.autonomous.all_manual", "all Manual"),
+            ("dialog.autonomous.all_yolo", "all YOLO"),
+            ("dialog.autonomous.all_auto", "all Auto"),
+        ]),
+        shortcuts(&[
+            ("dialog.autonomous.default_save", "save as default"),
+            ("dialog.autonomous.default_reset", "reset default"),
+        ]),
+    ]
+    .into_iter()
+    .filter(|line| !line.is_empty())
+    .collect::<Vec<_>>();
+    crate::dialog::compact_panel("Autonomous", &options, selected, "", &footer, size)
+}
+
+fn help_options(app: &App, cols: usize) -> Vec<crate::dialog::CompactOption> {
+    let keys = &app.keymap;
+    let interrupt = keys.display("session_interrupt");
+    let rows = [
+        vec![
+            ("enter".to_owned(), "send/steer"),
+            ("⌃q".to_owned(), "queue"),
+            ("⌃j".to_owned(), "new line"),
+        ],
+        vec![
+            (
+                [
+                    keys.display("messages_page_up"),
+                    keys.display("messages_page_down"),
+                ]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / "),
+                "scroll",
+            ),
+            ("⌃r".to_owned(), "refresh"),
+        ],
+        vec![
+            (keys.display("session_list"), "Sessions"),
+            (keys.display("session_new"), "new Session"),
+        ],
+        vec![
+            (keys.led("⌃x r"), "decision requests"),
+            (keys.display("session_queued_prompts"), "pending inputs"),
+        ],
+        vec![
+            (keys.display("prompt_steer"), "steer"),
+            (
+                if interrupt.is_empty() {
+                    interrupt
+                } else {
+                    format!("{interrupt} then ⌃g")
+                },
+                "interrupt",
+            ),
+        ],
+        vec![
+            (keys.display("model_list"), "switch model"),
+            (keys.display("variant_cycle"), "cycle variant"),
+            (keys.display("command_list"), "commands"),
+        ],
+        vec![
+            (
+                crate::keymap::footer(app, crate::palette::Command::Exit, ""),
+                "quit",
+            ),
+            ("/retry-send".to_owned(), "retry unresolved send"),
+            ("/discard-send".to_owned(), "restore unresolved draft"),
+        ],
+    ];
+    let rows = rows.into_iter().map(|row| {
+        row.into_iter()
+            .filter(|(binding, _)| !binding.is_empty())
+            .map(|(binding, label)| format!("{binding} {label}"))
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    });
+    rows.flat_map(|line| {
+        if terminal::cell_width(&line) <= cols {
+            vec![line]
+        } else {
+            crate::rail::words(&line, cols)
+        }
+    })
+    .map(crate::dialog::CompactOption::from)
+    .collect()
+}
+
+fn help_dialog(
+    app: &App,
+    size: (usize, usize),
+    scroll: usize,
+) -> (crate::dialog::CompactPanel, usize) {
+    let (_, _, width, _) = crate::dialog::compact_geometry(size);
+    let options = help_options(app, width.saturating_sub(10));
+    let show = |options| {
+        crate::dialog::compact_panel(
+            "Keyboard shortcuts",
+            options,
+            usize::MAX,
+            "",
+            &["Esc close · Ctrl+C quit".into()],
+            size,
+        )
+    };
+    let initial = show(&options[..]);
+    let limit = options.len().saturating_sub(initial.options.len().max(1));
+    let scroll = scroll.min(limit);
+    let mut panel = if scroll == 0 {
+        initial
+    } else {
+        show(&options[scroll..])
+    };
+    panel.options.clear();
+    (panel, limit)
+}
+
+pub(crate) fn legacy_help_scroll_limit(app: &App, size: (usize, usize)) -> usize {
+    help_dialog(app, size, 0).1
+}
+
+fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPanel {
+    use crate::dialog::{self, CompactPanel, PANEL, Panel, SUBDUED, TEXT, style};
+    let (x, y, width, height) = dialog::compact_geometry(size);
+    let content = width.saturating_sub(9);
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    let blank = || dialog::row(width, Vec::new());
+    let pad = 2.min(height.saturating_sub(6));
+    lines.resize_with(pad, blank);
+    if height > 0 {
+        let title = app
+            .decision_draft
+            .as_ref()
+            .map_or("Decision request", |draft| draft.request.title.as_str());
+        let esc = width.saturating_sub(7);
+        lines.push(dialog::row(
+            width,
+            vec![
+                (
+                    3,
+                    terminal::trim_cells(&terminal::safe(title), esc.saturating_sub(4)),
+                    style(chrome::WARNING, PANEL, true),
+                ),
+                (esc, "esc".into(), style(SUBDUED, PANEL, false)),
+            ],
+        ));
+    }
+    if let Some(editor) = &app.decision_draft {
+        let room = height.saturating_sub(lines.len());
+        let has_input = editor.request.input_hint.is_some() && editor.structured.is_none();
+        let editing = if has_input && room >= 2 {
+            (room / 3).clamp(1, room - 1).min(4)
+        } else {
+            0
+        };
+        let footer = usize::from(room >= editing + 3);
+        let detail_height = room.saturating_sub(editing + 1 + footer);
+        let detail = editor.structured.as_ref().map_or_else(
+            || editor.request.detail.clone(),
+            |structured| structured.lines(),
+        );
+        let details = detail
+            .iter()
+            .flat_map(|line| terminal::wrap(&terminal::safe(line), content.max(1)))
+            .collect::<Vec<_>>();
+        let detail_first = editor
+            .scroll
+            .min(details.len().saturating_sub(detail_height));
+        for text in details.iter().skip(detail_first).take(detail_height) {
+            lines.push(dialog::row(
+                width,
+                vec![(6, text.clone(), style(SUBDUED, PANEL, false))],
+            ));
+        }
+        if editing > 0 {
+            let (draft, caret) = editor
+                .answer
+                .view(content.saturating_sub(2).max(1), editing);
+            cursor = Some((
+                x + (8 + caret.0).min(width.saturating_sub(1)),
+                y + lines.len() + caret.1,
+            ));
+            for text in draft {
+                lines.push(dialog::row(
+                    width,
+                    vec![(
+                        6,
+                        format!("> {}", terminal::safe(&text)),
+                        style(TEXT, PANEL, false),
+                    )],
+                ));
+            }
+        }
+        if room > 0 {
+            let action = editor
+                .selected
+                .and_then(|index| editor.request.actions.get(index))
+                .copied();
+            let description = action.map_or_else(
+                || {
+                    editor.request.input_hint.map_or_else(
+                        || "Tab to choose an action".into(),
+                        |text| format!("{text} · Tab choose action"),
+                    )
+                },
+                |action| format!("▸ {action}  ·  Ctrl+G confirm"),
+            );
+            lines.push(dialog::row(
+                width,
+                vec![(
+                    6,
+                    terminal::trim_cells(&description, content),
+                    style(TEXT, PANEL, action.is_some()),
+                )],
+            ));
+        }
+        if footer > 0 {
+            lines.push(dialog::row(
+                width,
+                vec![(
+                    6,
+                    terminal::trim_cells(
+                        "Tab action · Ctrl+G confirm · PgUp/PgDn details · Esc back",
+                        content,
+                    ),
+                    style(SUBDUED, PANEL, false),
+                )],
+            ));
+        }
+    }
+    CompactPanel {
+        panel: Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor,
+        },
+        options: Vec::new(),
+        close_row: pad,
+    }
+}
+
+fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::CompactPanel> {
+    let (title, rows, selected, empty, footer): (&str, Vec<String>, usize, &str, &str) =
+        match app.modal {
+            Modal::Approval(selected) => return Some(approval_dialog(app, selected, size)),
+            Modal::Decision => return Some(decision_dialog(app, size)),
+            Modal::Help => return Some(help_dialog(app, size, app.legacy_help_scroll).0),
+            Modal::Attachments(selected) => (
+                "Export attachment",
+                crate::attachment::list(&app.transcript.messages)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect(),
+                selected,
+                "No Session attachments",
+                "↑↓ select · Enter export · Esc back",
+            ),
+            Modal::AttachmentLoading(_) => (
+                "Export attachment",
+                Vec::new(),
+                usize::MAX,
+                "Reading attachment…",
+                "Esc cancel",
+            ),
+            Modal::Terminals(selected) => (
+                "Terminals",
+                app.terminals
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{} · {}",
+                            field(t, "title").unwrap_or_default(),
+                            field(t, "status").unwrap_or_default()
+                        )
+                    })
+                    .collect(),
+                selected,
+                "No Session terminals",
+                "↑↓ select · Enter inspect · r refresh · Esc back",
+            ),
+            Modal::Shells(selected) => (
+                "Shells",
+                app.shells
+                    .iter()
+                    .map(|s| format!("{} · {} · {}", s.owner, s.command(), s.status()))
+                    .collect(),
+                selected,
+                if app.shell_notice.is_empty() {
+                    "No shell commands"
+                } else {
+                    &app.shell_notice
+                },
+                "↑↓ select · Enter view output · r retry · Esc back",
+            ),
+            Modal::Changes {
+                selected,
+                detail: None,
+            } => (
+                if app.changes_status.is_empty() {
+                    "Captured changes"
+                } else {
+                    &app.changes_status
+                },
+                app.changes
+                    .iter()
+                    .map(|group| {
+                        format!(
+                            "{}  +{} -{}",
+                            field(group, "path").unwrap_or("?"),
+                            group["additions"],
+                            group["deletions"]
+                        )
+                    })
+                    .collect(),
+                selected,
+                "No captured changes",
+                "↑↓ navigate · Enter view diff · Ctrl+R retry · Esc back",
+            ),
+            Modal::Decisions(selected) => (
+                "Pending decisions",
+                app.decisions
+                    .iter()
+                    .map(|item| item.title.clone())
+                    .collect(),
+                selected,
+                if app.fresh {
+                    "No pending requests"
+                } else {
+                    "Waiting for current request state"
+                },
+                "↑↓ select · Enter inspect · Ctrl+R refresh · Esc close",
+            ),
+            Modal::Pending(_) => (
+                "Pending inputs",
+                app.transcript
+                    .pending
+                    .iter()
+                    .map(|item| {
+                        let state = field(item, "delivery").unwrap_or("pending");
+                        let text = field(&item["data"], "text").unwrap_or("Non-user input");
+                        format!("{state} · {text}")
+                    })
+                    .collect(),
+                app.pending_target
+                    .as_deref()
+                    .and_then(|id| {
+                        app.transcript
+                            .pending
+                            .iter()
+                            .position(|item| field(item, "id") == Some(id))
+                    })
+                    .unwrap_or(usize::MAX),
+                "No pending inputs",
+                "↑↓ select · s steer · d withdraw · Esc close",
+            ),
+            _ => return None,
+        };
+    let options: Vec<_> = rows
+        .into_iter()
+        .map(crate::dialog::CompactOption::from)
+        .collect();
+    Some(crate::dialog::compact_panel(
+        title,
+        &options,
+        selected,
+        empty,
+        &[footer.into()],
+        size,
+    ))
+}
+
+pub(crate) fn legacy_dialog_geometry(
+    app: &App,
+    size: (usize, usize),
+) -> Option<(usize, usize, usize, usize)> {
+    let panel = legacy_dialog(app, size)?.panel;
+    Some((panel.x, panel.y, panel.width, panel.lines.len()))
+}
+
+pub(crate) fn legacy_dialog_close_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> bool {
+    let Some(dialog) = legacy_dialog(app, size) else {
+        return false;
+    };
+    let panel = dialog.panel;
+    let start = panel.x + panel.width.saturating_sub(7);
+    dialog.close_row < panel.lines.len()
+        && row == panel.y + dialog.close_row
+        && (start..(start + 3).min(panel.x + panel.width)).contains(&col)
+}
+
+pub(crate) fn legacy_dialog_index(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<usize> {
+    let dialog = legacy_dialog(app, size)?;
+    if col.checked_sub(dialog.panel.x)? >= dialog.panel.width {
+        return None;
+    }
+    let row = row.checked_sub(dialog.panel.y)?;
+    dialog
+        .options
+        .into_iter()
+        .find_map(|(visible, index)| (visible == row).then_some(index))
+}
+
 fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
     let palette = matches!(
         app.modal,
@@ -1095,7 +1585,16 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::ConfirmYolo(..)
             | Modal::ConfirmDefaultYolo(..)
     );
-    let mut frame = frame_for(app, if palette { &Modal::None } else { &app.modal }, size);
+    let compact = legacy_dialog(app, size);
+    let mut frame = frame_for(
+        app,
+        if palette || compact.is_some() {
+            &Modal::None
+        } else {
+            &app.modal
+        },
+        size,
+    );
     crate::history::overlay(app, &mut frame, size);
     crate::actions::overlay(app, &mut frame, size);
     crate::drafting::overlay(app, &mut frame, size);
@@ -1105,6 +1604,9 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
         && let Some(confirm) = crate::composer::project_confirmation(app)
     {
         confirm.overlay(&mut frame, size);
+    }
+    if let Some(compact) = compact {
+        crate::dialog::overlay(&mut frame, compact.panel);
     }
     match &app.modal {
         Modal::Commands(select) => {
@@ -1665,24 +2167,6 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     ));
             }
         }
-        Modal::Approval(selected) => {
-            let rows = ["permissions", "guardrails", "answers"].map(|cat| {
-                let state = app.approval();
-                let mode = field(&state["effective"], cat)
-                    .or_else(|| field(state, cat))
-                    .unwrap_or("unknown");
-                let default = field(&app.autonomy_defaults, cat).unwrap_or("unknown");
-                format!("{cat}   {mode}  ·  Default: {default}")
-            });
-            picker(
-                &mut lines,
-                "Autonomous",
-                &rows,
-                *selected,
-                body,
-                "Loading autonomy",
-            );
-        }
         Modal::Models {
             stage,
             filter,
@@ -1708,61 +2192,13 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 "No matching models",
             );
         }
-        Modal::Attachments(selected) => {
-            let rows = crate::attachment::list(&app.transcript.messages)
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect::<Vec<_>>();
-            picker(
-                &mut lines,
-                "Export attachment",
-                &rows,
-                *selected,
-                body,
-                "No Session attachments",
-            );
-        }
-        Modal::AttachmentLoading(_) => lines.push(Line::new("Reading attachment…", Ink::Normal)),
-        Modal::Terminals(selected) => {
-            let rows = app
-                .terminals
-                .iter()
-                .map(|t| {
-                    format!(
-                        "{} · {}",
-                        field(t, "title").unwrap_or_default(),
-                        field(t, "status").unwrap_or_default()
-                    )
-                })
-                .collect::<Vec<_>>();
-            picker(
-                &mut lines,
-                "Terminals",
-                &rows,
-                *selected,
-                body,
-                "No Session terminals",
-            );
-        }
-        Modal::Shells(selected) => {
-            let rows = app
-                .shells
-                .iter()
-                .map(|s| format!("{} · {} · {}", s.owner, s.command(), s.status()))
-                .collect::<Vec<_>>();
-            picker(
-                &mut lines,
-                "Shells",
-                &rows,
-                *selected,
-                body,
-                if app.shell_notice.is_empty() {
-                    "No shell commands"
-                } else {
-                    &app.shell_notice
-                },
-            );
-        }
+        Modal::Approval(_)
+        | Modal::Attachments(_)
+        | Modal::AttachmentLoading(_)
+        | Modal::Terminals(_)
+        | Modal::Shells(_)
+        | Modal::Decisions(_)
+        | Modal::Pending(_) => {}
         Modal::ShellOutput {
             shell, text, back, ..
         } => {
@@ -1786,32 +2222,6 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 let room = body.saturating_sub(1);
                 let first = offset.min(diff.len().saturating_sub(room));
                 lines.extend(diff.into_iter().skip(first).take(room));
-            } else {
-                let rows = app
-                    .changes
-                    .iter()
-                    .map(|group| {
-                        format!(
-                            "{}  +{} -{}",
-                            field(group, "path").unwrap_or("?"),
-                            group["additions"],
-                            group["deletions"]
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let title = if app.changes_status.is_empty() {
-                    "Captured changes"
-                } else {
-                    &app.changes_status
-                };
-                picker(
-                    &mut lines,
-                    title,
-                    &rows,
-                    *selected,
-                    body,
-                    "No captured changes",
-                );
             }
         }
         Modal::Commands(_)
@@ -1826,198 +2236,10 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::ConfirmYolo(..)
         | Modal::ConfirmDefaultYolo(..)
         | Modal::SessionMemory(_) => {}
-        Modal::Decisions(selected) => {
-            let rows = app
-                .decisions
-                .iter()
-                .map(|item| item.title.clone())
-                .collect::<Vec<_>>();
-            picker(
-                &mut lines,
-                "Pending decisions",
-                &rows,
-                *selected,
-                body,
-                if app.fresh {
-                    "No pending requests"
-                } else {
-                    "Waiting for current request state"
-                },
-            );
-        }
-        Modal::Pending(_) => {
-            let rows = app
-                .transcript
-                .pending
-                .iter()
-                .map(|item| {
-                    let state = field(item, "delivery").unwrap_or("pending");
-                    let text = field(&item["data"], "text").unwrap_or("Non-user input");
-                    format!("{state} · {text}")
-                })
-                .collect::<Vec<_>>();
-            let selected = app.pending_target.as_deref().and_then(|id| {
-                app.transcript
-                    .pending
-                    .iter()
-                    .position(|item| field(item, "id") == Some(id))
-            });
-            picker(
-                &mut lines,
-                "Pending inputs",
-                &rows,
-                selected.unwrap_or(usize::MAX),
-                body,
-                "No pending inputs",
-            );
-        }
-        Modal::Decision => {
-            if let Some(editor) = &app.decision_draft {
-                let limit = if height < 8 {
-                    body.min(4)
-                } else {
-                    body.min(height * 65 / 100)
-                };
-                if limit > 0 {
-                    lines.push(Line::new(editor.request.title.clone(), Ink::Warning));
-                }
-                let editing = if editor.request.input_hint.is_some() && editor.structured.is_none()
-                {
-                    ((limit.saturating_sub(3)) / 2)
-                        .max(1)
-                        .min(limit.saturating_sub(2))
-                } else {
-                    0
-                };
-                let action_rows = usize::from(limit >= 2);
-                let detail_height = limit.saturating_sub(1 + action_rows + editing);
-                let detail = editor.structured.as_ref().map_or_else(
-                    || editor.request.detail.clone(),
-                    |structured| structured.lines(),
-                );
-                let details = detail
-                    .iter()
-                    .flat_map(|line| terminal::wrap(line, width))
-                    .collect::<Vec<_>>();
-                let detail_first = editor
-                    .scroll
-                    .min(details.len().saturating_sub(detail_height));
-                lines.extend(
-                    details
-                        .into_iter()
-                        .skip(detail_first)
-                        .take(detail_height)
-                        .map(|text| Line::new(text, Ink::Subdued)),
-                );
-                if editing > 0 {
-                    let (draft, caret) = editor.answer.view(width.saturating_sub(2), editing);
-                    let first = lines.len();
-                    for text in draft {
-                        lines.push(Line::new(format!("> {text}"), Ink::Composer));
-                    }
-                    cursor = Some((
-                        (inset + 2 + caret.0).min(size.0 - 1) as u16,
-                        (first + caret.1).min(height - 1) as u16,
-                    ));
-                }
-                if action_rows > 0 {
-                    let action = editor
-                        .selected
-                        .and_then(|index| editor.request.actions.get(index))
-                        .copied();
-                    let description = if let Some(action) = action {
-                        format!("▸ {action}  ·  Ctrl+G confirm")
-                    } else {
-                        editor.request.input_hint.map_or_else(
-                            || "Tab to choose an action".into(),
-                            |text| format!("{text} · Tab choose action"),
-                        )
-                    };
-                    lines.push(Line::new(
-                        description,
-                        if action.is_some() {
-                            Ink::Selected
-                        } else {
-                            Ink::Subdued
-                        },
-                    ));
-                }
-            }
-        }
-        Modal::Help => {
-            let keys = &app.keymap;
-            let interrupt = keys.display("session_interrupt");
-            let rows = [
-                vec![
-                    ("enter".to_owned(), "send/steer"),
-                    ("⌃q".to_owned(), "queue"),
-                    ("⌃j".to_owned(), "new line"),
-                ],
-                vec![
-                    (
-                        [
-                            keys.display("messages_page_up"),
-                            keys.display("messages_page_down"),
-                        ]
-                        .into_iter()
-                        .filter(|text| !text.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" / "),
-                        "scroll",
-                    ),
-                    ("⌃r".to_owned(), "refresh"),
-                ],
-                vec![
-                    (keys.display("session_list"), "Sessions"),
-                    (keys.display("session_new"), "new Session"),
-                ],
-                vec![
-                    (keys.led("⌃x r"), "decision requests"),
-                    (keys.display("session_queued_prompts"), "pending inputs"),
-                ],
-                vec![
-                    (keys.display("prompt_steer"), "steer"),
-                    (
-                        if interrupt.is_empty() {
-                            interrupt
-                        } else {
-                            format!("{interrupt} then ⌃g")
-                        },
-                        "interrupt",
-                    ),
-                ],
-                vec![
-                    (keys.display("model_list"), "switch model"),
-                    (keys.display("variant_cycle"), "cycle variant"),
-                    (keys.display("command_list"), "commands"),
-                ],
-                vec![
-                    (
-                        crate::keymap::footer(app, crate::palette::Command::Exit, ""),
-                        "quit",
-                    ),
-                    ("/retry-send".to_owned(), "retry unresolved send"),
-                    ("/discard-send".to_owned(), "restore unresolved draft"),
-                ],
-            ];
-            let rows = rows.into_iter().map(|row| {
-                row.into_iter()
-                    .filter(|(binding, _)| !binding.is_empty())
-                    .map(|(binding, label)| format!("{binding} {label}"))
-                    .collect::<Vec<_>>()
-                    .join("  ·  ")
-            });
-            for line in std::iter::once("Keyboard shortcuts".to_owned())
-                .chain(rows)
-                .take(body)
-            {
-                lines.push(Line::new(line, Ink::Subdued));
-            }
-        }
+        Modal::Decision | Modal::Help => {}
     }
     if height >= 3 {
         lines.resize_with(height - 1, || Line::new("", Ink::Normal));
-        let approval_hint;
         let footer = match modal {
             Modal::None if width < 60 => {
                 if app.fresh {
@@ -2033,28 +2255,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     "Draft retained · Ctrl+R refresh · Ctrl+C quit"
                 }
             }
-            Modal::Approval(_) => {
-                let save = app.keymap.display("dialog.autonomous.default_save");
-                let reset = app.keymap.display("dialog.autonomous.default_reset");
-                let save = if save.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {save} save default")
-                };
-                let reset = if reset.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {reset} reset default")
-                };
-                approval_hint =
-                    format!("↑↓ select · ←→ cycle{save}{reset} · 1 Manual · 2 YOLO · 3 Auto");
-                &approval_hint
-            }
             Modal::Models { .. } => "Type to filter · ↑↓ select · Enter choose · Esc close",
-            Modal::Terminals(_) => "↑↓ select · Enter inspect · r refresh · Esc back",
-            Modal::Attachments(_) => "↑↓ select · Enter export · Esc back",
-            Modal::AttachmentLoading(_) => "Esc cancel",
-            Modal::Shells(_) => "↑↓ select · Enter view output · r retry · Esc back",
             Modal::ShellOutput { shell, .. } if shell.status() == "running" => {
                 "↑↓ scroll · Ctrl+X k kill · r retry · Esc back"
             }
@@ -2062,7 +2263,6 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             Modal::Changes {
                 detail: Some(_), ..
             } => "↑↓ scroll · Home/End jump · Ctrl+R retry · Esc back",
-            Modal::Changes { .. } => "↑↓ navigate · Enter view diff · Ctrl+R retry · Esc back",
             Modal::Commands(_)
             | Modal::Agents(_)
             | Modal::Mcp(_)
@@ -2075,11 +2275,17 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Scrap
             | Modal::Sessions(_)
             | Modal::ConfirmYolo(..)
-            | Modal::ConfirmDefaultYolo(..) => "",
-            Modal::Decisions(_) => "↑↓ select · Enter inspect · Ctrl+R refresh · Esc close",
-            Modal::Decision => "Tab action · Ctrl+G confirm · PgUp/PgDn details · Esc back",
-            Modal::Pending(_) => "↑↓ select · s steer · d withdraw · Esc close",
-            Modal::Help => "Esc close · Ctrl+C quit",
+            | Modal::ConfirmDefaultYolo(..)
+            | Modal::Approval(_)
+            | Modal::Terminals(_)
+            | Modal::Attachments(_)
+            | Modal::AttachmentLoading(_)
+            | Modal::Shells(_)
+            | Modal::Changes { .. }
+            | Modal::Decisions(_)
+            | Modal::Pending(_)
+            | Modal::Decision
+            | Modal::Help => "",
             Modal::SessionMemory(_) => "",
             Modal::Context(_) => "↑↓ scroll · Esc back",
         };
@@ -2902,6 +3108,123 @@ mod tests {
     use super::*;
     use crate::testing::{compare, encode, fixture};
     use serde_json::json;
+
+    #[test]
+    fn autonomous_panel_matches_pinned_geometry_cells_and_keeps_home() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.home_autonomy = json!({"permissions":"auto","guardrails":"manual","answers":"yolo"});
+        app.autonomy_defaults =
+            json!({"permissions":"manual","guardrails":"manual","answers":"manual"});
+        for (size, expected) in [
+            ((120, 36), (11, 9, 98, 12)),
+            ((80, 20), (0, 5, 80, 12)),
+            ((60, 12), (0, 3, 60, 9)),
+        ] {
+            app.modal = Modal::None;
+            let home = frame(&app, size);
+            app.modal = Modal::Approval(0);
+            assert_eq!(legacy_dialog_geometry(&app, size), Some(expected));
+            let (x, y, width, _) = expected;
+            let dialog = approval_dialog(&app, 0, size);
+            assert_eq!(dialog.panel.lines[2].text.find("Autonomous"), Some(3));
+            assert!(
+                dialog.panel.lines[3]
+                    .text
+                    .starts_with("   ●  Permissions Default: Manual")
+            );
+            assert_eq!(
+                dialog.panel.lines[3]
+                    .text
+                    .trim_end()
+                    .strip_suffix("Auto")
+                    .unwrap()
+                    .trim_end(),
+                "   ●  Permissions Default: Manual"
+            );
+            assert!(dialog.panel.lines[4].text.trim_end().ends_with("Manual"));
+            assert!(dialog.panel.lines[5].text.trim_end().ends_with("YOLO"));
+            let band = terminal::cells(&dialog.panel.lines[3], width);
+            assert!(
+                band.iter()
+                    .all(|(style, _)| style.background_color == Some(crate::dialog::FOCUSED))
+            );
+            assert!(legacy_dialog_close_hit(&app, size, y + 2, x + width - 7));
+            assert_eq!(legacy_dialog_index(&app, size, y + 4, x + 6), Some(1));
+            assert!(
+                dialog
+                    .panel
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("1 all Manual · 2 all YOLO · 3 all Auto"))
+            );
+            let overlay = frame(&app, size);
+            assert_eq!(
+                overlay.lines[0].text.trim_end(),
+                home.lines[0].text.trim_end()
+            );
+            assert!(overlay.cursor.is_none());
+        }
+    }
+
+    #[test]
+    fn compact_autonomous_inherited_details_have_no_option_hit() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_fixture".into()),
+        );
+        app.modal = Modal::Approval(0);
+        app.autonomy = json!({
+            "permissions":"manual",
+            "effective":{"permissions":"auto","inherited":{"permissions":"ses_parent"}}
+        });
+        let dialog = approval_dialog(&app, 0, (120, 36));
+        let detail = dialog
+            .panel
+            .lines
+            .iter()
+            .position(|line| line.text.contains("Inherited from ses_parent"))
+            .unwrap();
+        let row = dialog.panel.y + detail;
+        let col = dialog.panel.x + 6;
+        assert_eq!(legacy_dialog_index(&app, (120, 36), row, col), None);
+        assert_eq!(legacy_dialog_index(&app, (120, 36), row + 1, col), Some(1));
+    }
+
+    #[test]
+    fn compact_help_scrolls_to_the_last_shortcut_at_small_height() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        let size = (80, 9);
+        app.online = true;
+        app.fresh = true;
+        app.modal = Modal::Help;
+        let limit = legacy_help_scroll_limit(&app, size);
+        assert!(limit > 0);
+        app.legacy_help_scroll = limit;
+        let view = frame(&app, size);
+        assert!(
+            view.lines
+                .iter()
+                .any(|line| line.text.contains("/discard-send"))
+        );
+        assert!(view.cursor.is_none());
+    }
 
     #[test]
     fn wheel_keeps_an_expanded_recall_anchored_during_live_text_and_refresh() {
