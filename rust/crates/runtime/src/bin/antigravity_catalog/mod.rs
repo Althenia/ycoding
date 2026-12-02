@@ -1,0 +1,70 @@
+use std::{
+    ffi::OsStr,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use ycoding_core::{
+    tools::builtin::antigravity::ambient_models,
+    ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, stringify_json},
+};
+
+fn executable(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(if cfg!(windows) { "agy.exe" } else { "agy" }))
+        .find(|candidate| {
+            let Ok(metadata) = candidate.metadata() else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            metadata.is_file()
+        })
+}
+
+fn status(value: &str) -> JsonValue {
+    ObjectEncoder::new().field("status", value).finish()
+}
+
+async fn discover(path: &OsStr, home: Option<&Path>) -> JsonValue {
+    let Some(executable) = executable(path) else {
+        return status("missing");
+    };
+    let Some(home) = home.filter(|home| home.is_absolute()) else {
+        return status("unavailable");
+    };
+    let catalog = match ambient_models(&executable, home).await {
+        Ok(catalog) => catalog,
+        Err(_) => return status("unavailable"),
+    };
+    let models = catalog
+        .models
+        .into_iter()
+        .map(|model| {
+            ObjectEncoder::new()
+                .field("slug", &LosslessString::from(model.slug))
+                .field("label", &LosslessString::from(model.label))
+                .finish()
+        })
+        .collect();
+    ObjectEncoder::new()
+        .field("status", "ready")
+        .field("models", &JsonValue::Array(models))
+        .finish()
+}
+
+pub fn run() -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::home_dir();
+    let response = runtime.block_on(discover(&path, home.as_deref()));
+    io::stdout()
+        .lock()
+        .write_all(stringify_json(&response).as_bytes())
+}

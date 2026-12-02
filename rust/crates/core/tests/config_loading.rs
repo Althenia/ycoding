@@ -8,7 +8,7 @@ use ycoding_core::resources::config::capabilities::{ConfigCapabilities, Websearc
 use ycoding_core::resources::config::{
     Configuration, Entry, LoadOptions, MissingFile, ParseSource, Roots, substitute,
 };
-use ycoding_schema::{JsonValue, parse_json};
+use ycoding_schema::{DomainDecode, JsonValue, parse_json};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -113,7 +113,7 @@ fn first_boot_creates_only_the_canonical_config_resources() {
         assert!(fs::metadata(prompts.join(name)).unwrap().len() > 0);
     }
     for name in ["god.md", "occam.md", "decision.md"] {
-        assert!(roots.config.join("agents/builtin").join(name).is_file());
+        assert!(roots.config.join("agents").join(name).is_file());
         assert!(!prompts.join(name).exists());
     }
     assert!(
@@ -162,6 +162,222 @@ fn first_boot_creates_only_the_canonical_config_resources() {
 }
 
 #[test]
+fn startup_archives_equivalent_legacy_prompts_after_an_existing_layout_upgrade() {
+    use ycoding_core::resources::discovery::markdown;
+
+    let fixture = Fixture::new();
+    let roots = Roots::development(&fixture.0.join("development")).unwrap();
+    roots.initialize().unwrap();
+    let prompts = roots.config.join("prompts");
+    let archive = roots.config.join(".legacy-prompts-v1");
+    let providers = [
+        (
+            "anthropic",
+            include_str!("../src/session/system_prompt/anthropic.md"),
+        ),
+        ("base", include_str!("../src/session/system_prompt/base.md")),
+        (
+            "codex",
+            include_str!("../src/session/system_prompt/codex.md"),
+        ),
+        (
+            "gemini",
+            include_str!("../src/session/system_prompt/gemini.md"),
+        ),
+        ("gpt", include_str!("../src/session/system_prompt/gpt.md")),
+        ("kimi", include_str!("../src/session/system_prompt/kimi.md")),
+        ("meta", include_str!("../src/session/system_prompt/meta.md")),
+        (
+            "trinity",
+            include_str!("../src/session/system_prompt/trinity.md"),
+        ),
+    ];
+    fs::remove_file(roots.config.join(".lazy-provider-prompts-v1")).unwrap();
+    for (id, body) in providers {
+        let canonical = format!("---\nid: {id}\n---\n{body}");
+        fs::write(prompts.join(format!("{id}.md")), canonical).unwrap();
+        fs::write(prompts.join(format!("{id}.txt")), body).unwrap();
+    }
+
+    for _ in 0..2 {
+        roots.initialize().unwrap();
+        for (id, expected) in providers {
+            let name = format!("{id}.txt");
+            assert!(
+                !prompts.join(&name).exists(),
+                "{name} remained in the active directory"
+            );
+            let markdown = format!("{id}.md");
+            let canonical = if id == "base" {
+                prompts.join(&markdown)
+            } else {
+                assert!(!prompts.join(&markdown).exists());
+                archive.join(format!("unused-{markdown}")).join(&markdown)
+            };
+            let body = markdown::parse(&fs::read_to_string(canonical).unwrap())
+                .unwrap()
+                .content;
+            assert_eq!(body, expected);
+            assert_eq!(
+                fs::read_to_string(archive.join(&name).join(&name)).unwrap(),
+                expected
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_dir(archive).unwrap().count(),
+        2 * providers.len() - 1
+    );
+}
+
+#[test]
+fn current_role_tier_moves_directly_under_agents_and_preserves_custom_precedence() {
+    use ycoding_core::resources::{agent, discovery};
+
+    let fixture = Fixture::new();
+    let roots = Roots::development(&fixture.0.join("development")).unwrap();
+    let agents = roots.config.join("agents");
+    let old_tier = agents.join("builtin");
+    fs::create_dir_all(&old_tier).unwrap();
+    fs::create_dir_all(roots.config.join("prompts")).unwrap();
+    fs::write(roots.config.join(".canonical-prompt-layout-v1"), b"1\n").unwrap();
+    let prior = "---\nid: occam\ndescription: Editable Occam description\nmode: subagent\nhidden: true\n---\nActive Occam body.\n";
+    let misplaced = "---\ndescription: Earlier description\n---\nActive Occam body.\n";
+    fs::write(old_tier.join("occam.md"), prior).unwrap();
+    fs::write(roots.config.join("prompts/occam.md"), misplaced).unwrap();
+    fs::write(
+        old_tier.join("god.md"),
+        "---\nid: god\n---\nOlder God body.\n",
+    )
+    .unwrap();
+    let direct = "---\nid: previous-custom-id\ndescription: Existing God override\n---\nExisting God body.\n";
+    fs::write(agents.join("god.md"), direct).unwrap();
+
+    for _ in 0..2 {
+        roots.initialize().unwrap();
+        assert_eq!(fs::read_to_string(agents.join("god.md")).unwrap(), direct);
+        assert!(old_tier.join("god.md").is_file());
+        assert!(!old_tier.join("occam.md").exists());
+        assert!(!roots.config.join("prompts/occam.md").exists());
+        let archive = roots.config.join(".legacy-prompts-v1");
+        assert_eq!(
+            fs::read_to_string(archive.join("builtin-occam.md/occam.md")).unwrap(),
+            prior
+        );
+        assert_eq!(
+            fs::read_to_string(archive.join("occam.md/occam.md")).unwrap(),
+            misplaced
+        );
+
+        let builtin =
+            agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound).unwrap();
+        let occam = builtin
+            .iter()
+            .find(|agent| agent.id == "occam".into())
+            .unwrap();
+        assert_eq!(
+            occam.description.as_ref().and_then(|text| text.as_str()),
+            Some("Editable Occam description")
+        );
+        assert_eq!(occam.mode.as_str(), Some("subagent"));
+        assert!(occam.hidden);
+        assert!(
+            occam
+                .system
+                .as_ref()
+                .and_then(|text| text.as_str())
+                .unwrap()
+                .contains("Active Occam body.")
+        );
+        let service = agent::Service::from_entries(
+            &[ycoding_core::resources::config::Entry::Directory(
+                roots.config.clone(),
+            )],
+            &roots.home,
+            builtin,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let god = service.get(&"god".into()).unwrap();
+        assert_eq!(
+            god.description.as_ref().and_then(|text| text.as_str()),
+            Some("Existing God override")
+        );
+        assert!(
+            god.system
+                .as_ref()
+                .and_then(|text| text.as_str())
+                .unwrap()
+                .contains("Existing God body.")
+        );
+        assert_eq!(
+            discovery::scan(&roots.config, discovery::Kind::Agent).unwrap(),
+            [agents.join("god.md")]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_retries_without_overwriting_entries_or_following_symlinks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let fixture = Fixture::new();
+    let roots = Roots::development(&fixture.0.join("development")).unwrap();
+    roots.initialize().unwrap();
+    let prompts = roots.config.join("prompts");
+    let archive = roots.config.join(".legacy-prompts-v1");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .create(&archive)
+        .unwrap();
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(archive.join("base.txt")).unwrap(); // Interrupted reservation.
+    fs::create_dir(archive.join("base.txt.1")).unwrap();
+    fs::write(archive.join("base.txt.1/base.txt"), b"Existing archive").unwrap();
+    fs::write(
+        prompts.join("base.md"),
+        "---\nid: base\n---\nCustom body.\n",
+    )
+    .unwrap();
+    let legacy = prompts.join("base.txt");
+    let original = b"\xef\xbb\xbfCustom body.\n";
+    fs::write(&legacy, original).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&legacy).unwrap();
+
+    fs::write(
+        prompts.join("gpt.md"),
+        "---\nid: unrelated\n---\nSame body.\n",
+    )
+    .unwrap();
+    fs::write(prompts.join("gpt.txt"), "Same body.\n").unwrap();
+    fs::write(prompts.join("notes.txt"), "Same body.\n").unwrap();
+    let outside = fixture.0.join("outside.txt");
+    fs::write(&outside, "Same body.\n").unwrap();
+    fs::write(prompts.join("codex.md"), "Same body.\n").unwrap();
+    symlink(&outside, prompts.join("codex.txt")).unwrap();
+
+    roots.initialize().unwrap();
+    let archived = archive.join("base.txt.2/base.txt");
+    assert_eq!(fs::read(&archived).unwrap(), original);
+    let after = fs::metadata(&archived).unwrap();
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.mode(), after.mode());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert!(!legacy.exists());
+    assert_eq!(
+        fs::read(archive.join("base.txt.1/base.txt")).unwrap(),
+        b"Existing archive"
+    );
+    assert_eq!(fs::read_dir(archive.join("base.txt")).unwrap().count(), 0);
+    assert!(prompts.join("gpt.txt").is_file());
+    assert!(prompts.join("notes.txt").is_file());
+    assert!(prompts.join("codex.txt").is_symlink());
+    assert_eq!(fs::read(outside).unwrap(), b"Same body.\n");
+}
+
+#[test]
 fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
     use ycoding_core::resources::discovery::markdown;
 
@@ -174,6 +390,7 @@ fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&prompts, fs::Permissions::from_mode(0o750)).unwrap();
     }
+    let archive = roots.config.join(".legacy-prompts-v1");
     let old_provider = "---\nThis delimiter belongs to the provider prompt.\r\n\r\n";
     let old_role = "---\ndescription: Legacy agent metadata\n---\nCustom role body.\n";
     let canonical_codex =
@@ -192,7 +409,7 @@ fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
         };
         assert_eq!(body(prompts.join("base.md")), old_provider);
         assert_eq!(
-            body(roots.config.join("agents/builtin/god.md")),
+            body(roots.config.join("agents/god.md")),
             "Custom role body.\n"
         );
         assert_eq!(
@@ -200,12 +417,18 @@ fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
             canonical_codex
         );
         assert_eq!(
-            fs::read_to_string(prompts.join("base.txt")).unwrap(),
+            fs::read_to_string(archive.join("base.txt/base.txt")).unwrap(),
             old_provider
         );
         assert_eq!(
-            fs::read_to_string(prompts.join("god.md")).unwrap(),
+            fs::read_to_string(archive.join("god.md/god.md")).unwrap(),
             old_role
+        );
+        assert!(!prompts.join("base.txt").exists());
+        assert!(!prompts.join("god.md").exists());
+        assert_eq!(
+            fs::read(prompts.join("codex.txt")).unwrap(),
+            b"Legacy Codex body"
         );
         #[cfg(unix)]
         {
@@ -222,6 +445,24 @@ fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
     let repository_body = "  Repository decision role.\r\n\n";
     fs::write(repository.join("prompts/decision.md"), repository_body).unwrap();
     roots.migrate_repository_prompts(&repository).unwrap();
+    assert!(!repository.join("prompts/gpt.md").exists());
+    let model = ycoding_schema::model::Ref::decode(
+        &parse_json(r#"{"providerID":"gateway","id":"gpt-5"}"#).unwrap(),
+    )
+    .unwrap();
+    let system = ycoding_core::session::generate::system_with_paths(
+        &ycoding_core::resources::agent::empty("test".into()),
+        &ycoding_core::resources::catalog::Catalog::default(),
+        &model,
+        &[],
+        "".into(),
+        Some(&ycoding_core::session::generate::SystemPromptPaths {
+            configuration: roots.config.clone(),
+            repository: Some(repository.clone()),
+        }),
+    )
+    .unwrap();
+    assert_eq!(system[0].text.as_str(), Some("Repository provider.\n"));
     let migrated = repository.join("prompts/gpt.md");
     assert_eq!(
         markdown::parse(&fs::read_to_string(&migrated).unwrap())
@@ -233,7 +474,7 @@ fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
     roots.migrate_repository_prompts(&repository).unwrap();
     assert!(!migrated.exists());
 
-    let global_role = roots.config.join("agents/builtin/decision.md");
+    let global_role = roots.config.join("agents/decision.md");
     fs::write(
         &global_role,
         "---\nid: decision\n---\nGlobal decision role.\n",
@@ -259,16 +500,16 @@ fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
     assert_eq!(decision(resolve().unwrap()), "Global decision role.\n");
     fs::remove_file(global_role).unwrap();
     assert_eq!(decision(resolve().unwrap()), repository_body);
-    let repository_role = repository.join("agents/builtin/decision.md");
+    let repository_role = repository.join("agents/decision.md");
     fs::write(
         &repository_role,
-        "---\nid: unrelated\n---\nInvalid identity.\n",
+        "---\nid: unrelated\nbuiltin_role: true\n---\nInvalid identity.\n",
     )
     .unwrap();
     let error = resolve().unwrap_err().to_string();
     assert!(error.contains("resource id must match") && error.contains("decision.md"));
     assert_eq!(
-        fs::read_to_string(repository.join("prompts/decision.md")).unwrap(),
+        fs::read_to_string(repository.join(".legacy-prompts-v1/decision.md/decision.md")).unwrap(),
         repository_body
     );
 

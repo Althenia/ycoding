@@ -143,17 +143,18 @@ test("records a queued cancellation without inventing response time or sending a
 
 test("records sent timeout once and a rejected preflight with no wire time", async () => {
   const timings: unknown[] = []
-  const f = fixture({ handlers: { onRequestTiming: (sample) => timings.push(sample) } })
+  const f = transportFixture({ handlers: { onRequestTiming: (sample) => timings.push(sample) } })
   try {
-    const outcome = f.transport.request("session.snapshot", { timeoutMs: 35 })
-    const id = f.sockets[0]!.frames()[0]!.id
+    const outcome = f.transport.request("session.snapshot", { sessionID: "ses_a", timeoutMs: 35 })
+    const socket = f.sockets[0]!
+    const id = socket.dispatches[0]!.requestID
+    expect(socket.requests()).toEqual([expect.objectContaining({ operation: "session.snapshot", sessionID: "ses_a" })])
     f.advance(35)
     expect((await outcome).status).toBe("unknown")
-    expect(f.sockets[0]!.frames()).toEqual([{ type: "request", id, operation: "session.snapshot" }, { type: "cancel", id }])
+    expect(socket.cancelled.has(id)).toBe(true)
     expect(timings).toEqual([{ operation: "session.snapshot", outcome: "unknown", queueMs: 0, settlementMs: 35, totalMs: 35 }])
-    f.sockets[0]!.message({ type: "response", id: f.sockets[0]!.frames()[0]!.id, ok: true, value: "late" })
-    expect(timings).toHaveLength(1)
     f.transport.close()
+    expect(timings).toHaveLength(1)
     expect((await f.transport.request("session.list")).status).toBe("unavailable")
     expect(timings.at(-1)).toEqual({ operation: "session.list", outcome: "unavailable", reason: "not-connected", queueMs: 0, totalMs: 0 })
   } finally { f.transport.close() }

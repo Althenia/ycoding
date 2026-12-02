@@ -5,6 +5,11 @@ pub const COMPANION_DOCK_MIN_WIDTH: f64 = 1181.0;
 pub const THEME_UNLISTED: &str = "Choose a listed theme from Appearance.";
 
 #[cfg(any(target_os = "macos", test))]
+pub(crate) fn appearance_swipe_dismisses(dx: f32, dy: f32) -> bool {
+    dy > 64. && dx.abs() < dy / 2.
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn appearance_easing(time: f32, exiting: bool) -> f32 {
     if time <= 0. || time >= 1. {
         return time.clamp(0., 1.);
@@ -351,6 +356,16 @@ fn build_tree(entries: &[(&str, Vec<&str>)]) -> Vec<DiffFileNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_swipe_requires_a_downward_mostly_vertical_drag() {
+        assert!(appearance_swipe_dismisses(0., 65.));
+        assert!(appearance_swipe_dismisses(-30., 70.));
+        assert!(!appearance_swipe_dismisses(0., 64.));
+        assert!(!appearance_swipe_dismisses(0., -100.));
+        assert!(!appearance_swipe_dismisses(40., 80.));
+        assert!(!appearance_swipe_dismisses(-41., 80.));
+    }
 
     #[test]
     fn appearance_motion_matches_desktop_cubic_bezier_tokens() {

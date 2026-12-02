@@ -7,15 +7,15 @@ pub(crate) fn load(
     repository: Option<&Path>,
     name: &str,
 ) -> Result<String, Error> {
-    load_at(configuration, repository, "prompts", name)
+    load_at(configuration, repository, "prompts", name).map(|prompt| prompt.content)
 }
 
-pub(crate) fn role(
+pub(crate) fn role_document(
     configuration: &Path,
     repository: Option<&Path>,
     name: &str,
-) -> Result<String, Error> {
-    load_at(configuration, repository, "agents/builtin", name)
+) -> Result<discovery::markdown::Markdown, Error> {
+    load_at(configuration, repository, "agents", name)
 }
 
 fn load_at(
@@ -23,34 +23,63 @@ fn load_at(
     repository: Option<&Path>,
     resource_dir: &str,
     name: &str,
-) -> Result<String, Error> {
+) -> Result<discovery::markdown::Markdown, Error> {
     for directory in std::iter::once(configuration).chain(repository) {
         let path = directory.join(resource_dir).join(name);
         if let Some(prompt) = discovery::read_text(&path)? {
-            let invalid = |reason: &str| Error::Invalid(format!("{}: {reason}", path.display()));
-            let parsed =
-                discovery::markdown::parse(&prompt).map_err(|error| invalid(&error.to_string()))?;
-            let fields = parsed
-                .data
-                .fields(&["id", "description"])
-                .map_err(|error| invalid(&error.to_string()))?;
-            if let Some(id) = fields.get(&"id".into())
-                && !matches!(id, JsonValue::String(id) if id.as_str() == name.strip_suffix(".md"))
-            {
-                return Err(invalid("resource id must match its Markdown filename"));
-            }
-            if let Some(description) = fields.get(&"description".into())
-                && !matches!(description, JsonValue::String(text) if !text.is_empty())
-            {
-                return Err(invalid("resource description must be a nonempty string"));
-            }
-            return Ok(parsed.content);
+            return parse_prompt(&path, name, &prompt, resource_dir == "agents");
         }
     }
     Err(discovery::io(
         &configuration.join(resource_dir).join(name),
         io::Error::new(io::ErrorKind::NotFound, "required prompt is missing"),
     ))
+}
+
+pub(crate) fn validated_prompt(
+    path: &Path,
+    name: &str,
+    prompt: &str,
+) -> Result<discovery::markdown::Markdown, Error> {
+    parse_prompt(path, name, prompt, false)
+}
+
+fn parse_prompt(
+    path: &Path,
+    name: &str,
+    prompt: &str,
+    allow_agent_override: bool,
+) -> Result<discovery::markdown::Markdown, Error> {
+    let invalid = |reason: &str| Error::Invalid(format!("{}: {reason}", path.display()));
+    let parsed = discovery::markdown::parse(prompt).map_err(|error| invalid(&error.to_string()))?;
+    if allow_agent_override && !is_builtin_role(&parsed.data) {
+        return Ok(parsed);
+    }
+    let fields = parsed
+        .data
+        .fields(&["id", "description"])
+        .map_err(|error| invalid(&error.to_string()))?;
+    if let Some(id) = fields.get(&"id".into())
+        && !matches!(id, JsonValue::String(id) if id.as_str() == name.strip_suffix(".md"))
+    {
+        return Err(invalid("resource id must match its Markdown filename"));
+    }
+    if let Some(description) = fields.get(&"description".into())
+        && !matches!(description, JsonValue::String(text) if !text.is_empty())
+    {
+        return Err(invalid("resource description must be a nonempty string"));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn is_builtin_role(data: &discovery::markdown::Value) -> bool {
+    data.get("builtin_role") == Some(&discovery::markdown::Value::Bool(true))
+}
+
+pub(crate) fn is_role_file(path: &Path) -> bool {
+    ROLE_SEEDS
+        .iter()
+        .any(|(name, _)| path.file_name().is_some_and(|file| file == *name))
 }
 
 pub const PROJECT: &str = include_str!("prompts/project.md");

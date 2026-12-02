@@ -1425,6 +1425,7 @@ pub(super) struct AppearanceDialog {
     motion: FocusHandle,
     scroll: ScrollHandle,
     targets: AppearanceTargets,
+    swipe_start: Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
     animate_open: bool,
     pub(super) closing: bool,
 }
@@ -1479,6 +1480,7 @@ impl AppearanceDialog {
             motion: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             targets: Default::default(),
+            swipe_start: Default::default(),
             animate_open: appearance.animations && !cx.reduce_motion(),
             closing: false,
         };
@@ -1618,6 +1620,61 @@ pub(super) fn appearance_panel(
     )
     .debug_selector(|| "appearance-close".into())
     .track_focus(&dialog.close);
+    let swipe_sender = sender.clone();
+    let swipe_start = dialog.swipe_start.clone();
+    let swipe_title = div()
+        .debug_selector(|| "appearance-swipe-title".into())
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .items_center()
+        .child(title("Appearance"))
+        .when(!dialog.closing, |element| {
+            element.child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        window.on_mouse_event(
+                            move |event: &gpui::TouchDragEvent, phase, window, _| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                match event.phase {
+                                    gpui::TouchPhase::Started => {
+                                        if !window.default_prevented()
+                                            && bounds.contains(&event.start_position)
+                                        {
+                                            swipe_start.set(Some(event.start_position));
+                                            window.prevent_default();
+                                        }
+                                    }
+                                    gpui::TouchPhase::Ended => {
+                                        if let Some(start) = swipe_start
+                                            .take()
+                                            .filter(|start| *start == event.start_position)
+                                        {
+                                            let delta = event.position - start;
+                                            if presentation::appearance_swipe_dismisses(
+                                                delta.x.into(),
+                                                delta.y.into(),
+                                            ) {
+                                                let _ = swipe_sender.send(Action::CloseAppearance);
+                                            }
+                                        }
+                                    }
+                                    gpui::TouchPhase::Cancelled => swipe_start.set(None),
+                                    gpui::TouchPhase::Moved => {}
+                                }
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        });
     let modal = column()
         .id("appearance-dialog")
         .gap_0()
@@ -1676,7 +1733,7 @@ pub(super) fn appearance_panel(
                 .border_color(rgb(colors.divider))
                 .justify_between()
                 .items_center()
-                .child(title("Appearance"))
+                .child(swipe_title)
                 .child(close),
         )
         .child(
@@ -2195,6 +2252,7 @@ mod appearance_tests {
                 motion: cx.focus_handle().tab_stop(true),
                 scroll: ScrollHandle::new(),
                 targets: Default::default(),
+                swipe_start: Default::default(),
                 animate_open: false,
                 closing: false,
             },
@@ -2258,6 +2316,37 @@ mod appearance_tests {
         let close = cx.debug_bounds("appearance-close").unwrap();
         cx.simulate_click(close.center(), Default::default());
         assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        let swipe = cx.debug_bounds("appearance-swipe-title").unwrap().center();
+        cx.update(|window, cx| {
+            use gpui::InputEvent as _;
+            let mut dispatch = |id, phase, position| {
+                window.dispatch_event(
+                    gpui::TouchEvent {
+                        id: gpui::TouchId(id),
+                        phase,
+                        position,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            };
+            let below = gpui::point(swipe.x, swipe.y + px(80.));
+            dispatch(1, gpui::TouchPhase::Started, swipe);
+            dispatch(1, gpui::TouchPhase::Moved, below);
+            dispatch(1, gpui::TouchPhase::Cancelled, below);
+            assert!(sent.try_recv().is_err());
+            let diagonal = gpui::point(swipe.x + px(45.), below.y);
+            dispatch(2, gpui::TouchPhase::Started, swipe);
+            dispatch(2, gpui::TouchPhase::Moved, diagonal);
+            dispatch(2, gpui::TouchPhase::Ended, diagonal);
+            assert!(sent.try_recv().is_err());
+            dispatch(3, gpui::TouchPhase::Started, swipe);
+            dispatch(3, gpui::TouchPhase::Moved, below);
+            dispatch(3, gpui::TouchPhase::Ended, below);
+        });
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+
         let backdrop = cx.debug_bounds("appearance-backdrop").unwrap();
         assert_eq!(backdrop.size, gpui::size(px(1000.), px(600.)));
         cx.simulate_click(gpui::point(px(12.), px(12.)), Default::default());

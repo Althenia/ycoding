@@ -594,7 +594,7 @@ impl Client for NativeClient {
                 _ = self.lifetime.cancelled() => return Err(ClientError::Cancelled),
                 output = self.client.call("session.attachment.read", Scope::Session(session.into()), payload) => output.map_err(|_| ClientError::Protocol)?,
             };
-            attachment_response(output)
+            attachment_response(output, digest)
         })
     }
 
@@ -664,7 +664,10 @@ pub(crate) fn transcript_event_kind(kind: &str) -> bool {
         || ycoding_client::lifecycle::is_event(kind)
 }
 
-fn attachment_response(value: Domain) -> Result<AttachmentAsset, ClientError> {
+fn attachment_response(
+    value: Domain,
+    expected_digest: &str,
+) -> Result<AttachmentAsset, ClientError> {
     let metadata = field(
         field(&value, "metadata").ok_or(ClientError::Protocol)?,
         "data",
@@ -678,6 +681,14 @@ fn attachment_response(value: Domain) -> Result<AttachmentAsset, ClientError> {
         return Err(ClientError::Protocol);
     };
     if !length.is_finite() || *length != bytes.len() as f64 {
+        return Err(ClientError::Protocol);
+    }
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if digest != expected_digest {
         return Err(ClientError::Protocol);
     }
     Ok(AttachmentAsset {
@@ -756,7 +767,7 @@ mod tests {
     #[test]
     fn attachment_response_preserves_bytes_and_checks_metadata() {
         use super::*;
-        let response = |size| {
+        let response = |size, bytes| {
             Domain::Object(vec![
                 (
                     "metadata".encode_utf16().collect(),
@@ -771,21 +782,23 @@ mod tests {
                         ]),
                     )]),
                 ),
-                (
-                    "bytes".encode_utf16().collect(),
-                    Domain::Bytes(vec![0, 255, 128]),
-                ),
+                ("bytes".encode_utf16().collect(), Domain::Bytes(bytes)),
             ])
         };
-        let asset = attachment_response(response(3.0)).unwrap();
+        let digest = "f742b965f156c10374bc23aea96e3a8aff8facd6fc079defeaa30219ad86f211";
+        let asset = attachment_response(response(3.0, vec![0, 255, 128]), digest).unwrap();
         assert_eq!(asset.mime, "application/octet-stream");
         assert_eq!(asset.bytes, vec![0, 255, 128]);
         assert_eq!(
-            attachment_response(response(4.0)),
+            attachment_response(response(4.0, vec![0, 255, 128]), digest),
             Err(ClientError::Protocol)
         );
         assert_eq!(
-            attachment_response(Domain::Null),
+            attachment_response(response(3.0, vec![0, 255, 129]), digest),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(
+            attachment_response(Domain::Null, digest),
             Err(ClientError::Protocol)
         );
     }

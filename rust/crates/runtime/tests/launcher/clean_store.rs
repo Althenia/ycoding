@@ -129,6 +129,9 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
     let custom_prompt = b"Use the synthetic installation's customized role prompt.\n";
     fs::write(&settings, original_settings).unwrap();
     fs::write(&custom, custom_prompt).unwrap();
+    let legacy = prompts.join("base.txt");
+    let legacy_prompt = b"Use the synthetic installation's provider prompt.\r\n";
+    fs::write(&legacy, legacy_prompt).unwrap();
 
     let target = directory.0.join("data/ycoding/core.redb");
     fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -231,7 +234,19 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
         assert_eq!(fs::read(&settings).unwrap(), original_settings);
         assert_eq!(fs::read(&custom).unwrap(), custom_prompt);
         assert!(prompts.join("project.md").is_file());
-        assert!(prompts.join("base.md").is_file());
+        let canonical = fs::read_to_string(prompts.join("base.md")).unwrap();
+        assert_eq!(
+            ycoding_core::resources::discovery::markdown::parse(&canonical)
+                .unwrap()
+                .content
+                .as_bytes(),
+            legacy_prompt
+        );
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read(config.join(".legacy-prompts-v1/base.txt/base.txt")).unwrap(),
+            legacy_prompt
+        );
         assert_eq!(native_identity(&target), [41; 16]);
         assert_eq!(
             backup_files.each_ref().map(|path| fs::read(path).unwrap()),

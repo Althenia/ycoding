@@ -8,8 +8,10 @@ use crate::{
     wire,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use ycoding_client::{Client, Location, Scope};
+
+pub(crate) mod catalog;
 
 const BUILT_IN: &[(&str, &str)] = &[
     ("openai", "OpenAI"),
@@ -32,6 +34,7 @@ pub(crate) enum Stage {
     Antigravity {
         services: List,
         status: List,
+        catalog: catalog::State,
     },
     Methods(Value, List),
     Manage(Value, List),
@@ -61,6 +64,7 @@ impl Default for Stage {
 #[derive(Debug)]
 pub(crate) enum Request {
     Load,
+    Antigravity(Arc<()>),
     Key {
         integration: String,
         name: String,
@@ -75,6 +79,7 @@ pub(crate) enum Request {
 
 pub(crate) enum Response {
     Loaded(Result<(Vec<Value>, Vec<String>), String>),
+    Antigravity(Arc<()>, catalog::Result),
     Key(String, String, Option<u64>, Result<(), String>),
     Credential(String, String, Result<Value, String>),
     Authorize(crate::authorize::Response),
@@ -199,7 +204,7 @@ fn list_items(services: &[Service<'_>]) -> Vec<Item> {
                 Service::Integration(integration) => integration,
                 Service::Antigravity => {
                     let mut row = item("Antigravity")
-                        .footer("CLI unavailable")
+                        .footer("Local models")
                         .state(Some(Glyph::Disabled));
                     row.keywords = "Google agy headless subagent".into();
                     return row;
@@ -228,21 +233,6 @@ fn list_items(services: &[Service<'_>]) -> Vec<Item> {
             row
         })
         .collect()
-}
-
-fn antigravity_items() -> [Item; 1] {
-    [item("Back").details(vec![
-        "Subagent unavailable in YCoding.".into(),
-        "YCoding cannot verify the selected account or effective isolation.".into(),
-        "The official CLI supports headless use outside YCoding.".into(),
-    ])]
-}
-
-fn antigravity_spec(items: &[Item]) -> Spec<'_> {
-    Spec {
-        filter: false,
-        ..spec("Antigravity CLI", items)
-    }
 }
 
 fn method_items(integration: &Value) -> Vec<Item> {
@@ -428,12 +418,16 @@ fn advance(
                     let integration = match services[index] {
                         Service::Integration(integration) => integration.clone(),
                         Service::Antigravity => {
+                            let request = Arc::new(());
                             return (
                                 Some(Stage::Antigravity {
                                     services: list,
                                     status: List::default(),
+                                    catalog: catalog::State::Loading(request.clone()),
                                 }),
-                                Next::None,
+                                Next::Requests(vec![crate::services::Request::Connect(
+                                    Request::Antigravity(request),
+                                )]),
                             );
                         }
                         Service::Custom => {
@@ -462,11 +456,19 @@ fn advance(
         Stage::Antigravity {
             services,
             mut status,
+            catalog,
         } => {
-            let items = antigravity_items();
-            match status.key(key, &antigravity_spec(&items), size) {
-                Outcome::Close | Outcome::Submit(_) => (Some(Stage::List(services)), Next::None),
-                Outcome::None => (Some(Stage::Antigravity { services, status }), Next::None),
+            let items = catalog.items();
+            match status.key(key, &catalog.spec(&items), size) {
+                Outcome::Close | Outcome::Submit(0) => (Some(Stage::List(services)), Next::None),
+                _ => (
+                    Some(Stage::Antigravity {
+                        services,
+                        status,
+                        catalog,
+                    }),
+                    Next::None,
+                ),
             }
         }
         Stage::Methods(integration, mut list) => {
@@ -706,9 +708,11 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             let items = list_items(&services(connect));
             crate::listing::panel(&spec("Connect a service", &items), list, size)
         }
-        Stage::Antigravity { status, .. } => {
-            let items = antigravity_items();
-            crate::listing::panel(&antigravity_spec(&items), status, size)
+        Stage::Antigravity {
+            status, catalog, ..
+        } => {
+            let items = catalog.items();
+            crate::listing::panel(&catalog.spec(&items), status, size)
         }
         Stage::Methods(integration, list) => {
             let items = method_items(integration);
@@ -752,6 +756,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
 pub(crate) async fn perform(client: &Client, location: &Location, request: Request) -> Response {
     let scope = || Scope::Location(location.clone());
     match request {
+        Request::Antigravity(request) => Response::Antigravity(request, catalog::read().await),
         Request::Load => {
             let (list, ids) = tokio::join!(
                 call(
@@ -828,6 +833,14 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
 
 pub(crate) fn settle(app: &mut App, response: Response) {
     match response {
+        Response::Antigravity(request, result) => {
+            if let Some(Stage::Antigravity { catalog, .. }) =
+                current(app).map(|connect| &mut connect.stage)
+                && matches!(catalog, catalog::State::Loading(active) if Arc::ptr_eq(active, &request))
+            {
+                *catalog = catalog::State::Settled(result);
+            }
+        }
         Response::Loaded(Ok((integrations, ids))) => {
             if let Some(connect) = current(app) {
                 connect.integrations = integrations;
