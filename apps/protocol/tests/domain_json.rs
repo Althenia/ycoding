@@ -161,6 +161,8 @@ fn unions_select_the_first_branch_that_encodes_and_validates() {
     let expected = v5::SessionAutonomySet {
         kind: Some(v5::session_autonomy_set::Kind::Value1(
             v5::SessionAutonomySetValue1 {
+                expected_revision: None,
+                generation: None,
                 goal: v5::SessionAutonomySetValue1Goal {
                     kind: Some(v5::session_autonomy_set_value1_goal::Kind::Value1(
                         lossless("ship the release"),

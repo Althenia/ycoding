@@ -457,7 +457,7 @@ describe("remote data", () => {
   })
 
   test("failed skill activation and goal setup report failure without admitting a prompt", async () => {
-    const test = await setup((request) => request.operation === "session.skill" || request.operation === "session.goal.set"
+    const test = await setup((request) => request.operation === "session.skill" || (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")
       ? { ok: false, code: "invalid_message", message: "Unavailable" } : "default")
     try {
       await test.store.load()

@@ -23,6 +23,69 @@ fn extended_goal_state_survives_a_persistence_round_trip() {
 }
 
 #[tokio::test]
+async fn goal_recovery_interrupts_accepted_work_and_preserves_the_generation_fence() {
+    use ycoding_core::session::autonomy::{RequestFailure, RequestStatus};
+    let store = support::store();
+    let service = Service::new(store.client());
+    let session = id("ses_one");
+    service
+        .accept_goal(
+            &session,
+            service.snapshot(&session).unwrap().sequence,
+            Some(1),
+            "Check parser".into(),
+            3,
+        )
+        .await
+        .unwrap();
+    let change =
+        ycoding_core::session::autonomy::DecisionChange::new(Some(DecisionMode::Auto), None, None)
+            .unwrap();
+    service.set_decisions(&session, change).await.unwrap();
+    assert_eq!(
+        service.get(&session).unwrap().goal_request.unwrap().status,
+        RequestStatus::Accepted
+    );
+    let recovered = Service::new(store.client());
+    recovered.rehydrate().await.unwrap();
+    assert_eq!(
+        recovered
+            .get(&session)
+            .unwrap()
+            .goal_request
+            .unwrap()
+            .status,
+        RequestStatus::Failed(RequestFailure::Interrupted)
+    );
+    assert!(
+        !recovered
+            .accept_goal(
+                &session,
+                service.snapshot(&session).unwrap().sequence,
+                Some(1),
+                "Check parser".into(),
+                3
+            )
+            .await
+            .unwrap()
+            .applied
+    );
+    assert!(
+        recovered
+            .accept_goal(
+                &session,
+                recovered.snapshot(&session).unwrap().sequence,
+                Some(2),
+                "Check parser".into(),
+                3
+            )
+            .await
+            .unwrap()
+            .applied
+    );
+}
+
+#[tokio::test]
 async fn failures_recover_once_per_fingerprint_and_condition_without_spending_retries() {
     use ycoding_core::session::autonomy::{FailureCause, GoalPhase, GoalWait};
     let store = support::store();

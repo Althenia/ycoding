@@ -3366,16 +3366,16 @@ describe("remote store integration", () => {
       expect(test.store.state().view?.autonomy).toMatchObject({ permissions: "yolo", effective: { permissions: "yolo" } })
 
       expect(await test.store.setGoal("Ship the remote workspace")).toBe(true)
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set").at(-1)?.input).toEqual({
-        goal: "Ship the remote workspace",
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string").at(-1)?.input).toEqual({
+        goal: "Ship the remote workspace", generation: 1,
       })
       await waitFor(() => test.store.state().view?.autonomy?.goal?.text === "Ship the remote workspace")
       expect(test.store.state().view?.autonomy).toMatchObject({ mode: "normal", permissions: "yolo", goal: { text: "Ship the remote workspace" } })
 
       await test.store.stopGoal()
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.stop"))
-      expect(test.relay.requests.find((request) => request.operation === "session.goal.stop")?.input).toEqual({ goal: null })
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && request.input?.goal === null))
+      expect(test.relay.requests.find((request) => request.operation === "session.autonomy.set" && request.input?.goal === null)?.input).toEqual({ goal: null })
     } finally {
       await test.stop()
     }
@@ -3566,8 +3566,8 @@ describe("remote store integration", () => {
 
   test("shows the goal an unknown outcome left active without claiming the request succeeded", async () => {
     let goal = false
-    const test = await harness({ handler: (request) => {
-      if (request.operation === "session.goal.set") { goal = true; return { ok: false, code: "outcome_unknown", message: "Request timed out" } }
+    const test = await harness({ requestTimeoutMs: 80, handler: (request) => {
+      if (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") { goal = true; return "silent" }
       if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData({ mode: "normal", ...manualModes,
         ...(goal ? { goal: { text: "Ship the workspace", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } : {}) }) } }
       return "default"
@@ -3577,9 +3577,9 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       expect(await test.store.setGoal("Ship the workspace")).toBe(true)
-      await waitFor(() => test.store.state().view?.autonomy?.goal?.status === "active")
+      await test.runUntil(() => test.store.state().view?.autonomy?.goal?.status === "active")
       await waitFor(() => test.store.state().drafts.ses_a === "/goal Ship the workspace")
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")).toHaveLength(1)
       expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.get").length).toBeGreaterThanOrEqual(2)
       expect(test.store.state().mutations.find((mutation) => mutation.kind === "goal")).toMatchObject({ state: "unknown" })
       expect(test.store.state().mutationToasts?.find((toast) => toast.label === "Set goal")).toMatchObject({ state: "unknown" })
@@ -3587,25 +3587,29 @@ describe("remote store integration", () => {
   })
 
   test("a goal synthesis exceeding the ordinary request deadline still activates the goal", async () => {
-    const test = await harness({ requestTimeoutMs: 30, handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
-      await Bun.sleep(65)
-      return { ok: true, value: { data: autonomyData({ mode: "normal", ...manualModes,
-        goal: { text: "Ship the workspace", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } }) } }
+    const test = await harness({ requestTimeoutMs: 30, handler: (request) => {
+      if (request.operation !== "session.autonomy.set") return "default"
+      return { ok: true, value: { data: autonomyData({ mode: "normal", ...manualModes, revision: 1,
+        goalRequest: { status: "accepted", generation: 1, text: "Ship the workspace", maxNoProgress: 3 } }) } }
     } })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       expect(await test.store.setGoal("Ship the workspace")).toBe(true)
+      await waitFor(() => test.store.state().view?.autonomy?.goalRequest?.status === "accepted")
+      test.relay.pushEvent("ses_a", goalUpdate("Ship the workspace", 2, "generating"))
+      await test.runUntil(() => test.store.state().view?.autonomy?.goalRequest?.status === "generating")
+      await Bun.sleep(65)
+      test.relay.pushEvent("ses_a", goalUpdate("Ship the workspace", 3, "active"))
       await test.runUntil(() => test.store.state().view?.autonomy?.goal?.status === "active")
       expect(test.store.state().mutations).toEqual([])
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")).toHaveLength(1)
     } finally { await test.stop() }
   })
 
   test("keeps an unconfirmed goal outcome retryable after an autonomy read", async () => {
-    const test = await harness({ handler: (request) => request.operation === "session.goal.set"
+    const test = await harness({ handler: (request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"
       ? { ok: false, code: "outcome_unknown", message: "Request timed out" } : "default" })
     try {
       await test.store.load()
@@ -3616,18 +3620,41 @@ describe("remote store integration", () => {
       expect(test.store.state().view?.autonomy?.goal).toBeUndefined()
       expect(test.store.state().mutations.find((mutation) => mutation.kind === "goal")).toMatchObject({ state: "unknown", detail: "The goal request was not confirmed. Check the Session goal before retrying." })
       expect(test.store.state().mutationToasts?.at(-1)).toMatchObject({ label: "Set goal", state: "unknown" })
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")).toHaveLength(1)
     } finally { await test.stop() }
   })
 
   const activeGoal = (text: string) => ({ mode: "normal", ...manualModes, goal: { text, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } })
-  const goalSteerAdmitted = { type: "session.input.admitted", data: { sessionID: "ses_a", inputID: "msg_goal_start",
-    input: { type: "synthetic", data: { text: "Continue", description: "Goal · steer", metadata: { autonomy: { goal: true, iteration: 0 } } }, delivery: "steer" } } }
+  const goalUpdate = (text: string, revision: number, status: "generating" | "active") => ({
+    type: "session.autonomy.updated", data: { sessionID: "ses_a", revision,
+      state: { ...(status === "active" ? activeGoal(text) : { mode: "normal", ...manualModes }),
+        goalRequest: { generation: 1, text, status, maxNoProgress: 3 } } }
+  })
+
+  test("a goal failure from the journal restores its submitting draft and ignores an older progress event", async () => {
+    const text = "Check parser"
+    const test = await harness({ handler: (request) => request.operation === "session.autonomy.set"
+      ? { ok: true, value: { data: autonomyData({ mode: "normal", ...manualModes, revision: 1,
+          goalRequest: { text, maxNoProgress: 3, generation: 1, status: "accepted" } }) } } : "default" })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await test.store.setGoal(text)
+      await waitFor(() => test.store.state().view?.autonomy?.goalRequest?.status === "accepted")
+      test.relay.pushEvent("ses_a", { type: "session.autonomy.updated", data: { sessionID: "ses_a", revision: 3,
+        state: { mode: "normal", ...manualModes, goalRequest: { text, maxNoProgress: 3, generation: 1, status: "failed", failure: "calculation_failed" } } } })
+      await test.runUntil(() => test.store.state().drafts.ses_a === `/goal ${text}`)
+      test.relay.pushEvent("ses_a", goalUpdate(text, 2, "generating"))
+      await test.flush()
+      expect(test.store.state().view?.autonomy?.goalRequest?.status).toBe("failed")
+    } finally { await test.stop() }
+  })
 
   test("accepts a goal at once, keeps it in flight without blocking, and finishes it from the settled response", async () => {
     const calculation = Promise.withResolvers<void>()
     const test = await harness({ handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await calculation.promise
       return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
     } })
@@ -3648,7 +3675,7 @@ describe("remote store integration", () => {
   test("refuses a second goal while one is being set and sends the first only once", async () => {
     const calculation = Promise.withResolvers<void>()
     const test = await harness({ handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await calculation.promise
       return { ok: true, value: { data: autonomyData(activeGoal("First objective")) } }
     } })
@@ -3661,14 +3688,14 @@ describe("remote store integration", () => {
       expect(test.store.state().notice).toBe("A goal is already being set for this Session.")
       calculation.resolve()
       await waitFor(() => test.store.state().view?.autonomy?.goal?.text === "First objective")
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set").map((request) => request.input)).toEqual([{ goal: "First objective" }])
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string").map((request) => request.input)).toEqual([{ goal: "First objective", generation: 1 }])
     } finally { calculation.resolve(); await test.stop() }
   })
 
   test("returns a failed goal to an empty draft and never overwrites newer typing", async () => {
     const failure = Promise.withResolvers<void>()
     const test = await harness({ handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await failure.promise
       return { ok: false, code: "internal_error", message: "Goal calculation failed" }
     } })
@@ -3677,7 +3704,7 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       void test.store.setGoal("Inspect the migration")
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
       failure.resolve()
       await waitFor(() => test.store.state().mutations.some((mutation) => mutation.kind === "goal" && mutation.state === "failed"))
       expect(test.store.state().drafts.ses_a).toBe("/goal Inspect the migration")
@@ -3686,7 +3713,7 @@ describe("remote store integration", () => {
 
     const typing = Promise.withResolvers<void>()
     const typed = await harness({ handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await typing.promise
       return { ok: false, code: "internal_error", message: "Goal calculation failed" }
     } })
@@ -3695,7 +3722,7 @@ describe("remote store integration", () => {
       await waitFor(() => typed.store.state().sessions.length > 0)
       await typed.store.selectSession("ses_a")
       void typed.store.setGoal("Inspect the migration")
-      await waitFor(() => typed.relay.requests.some((request) => request.operation === "session.goal.set"))
+      await waitFor(() => typed.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
       typed.store.setDraft("ses_a", "Also check the docs")
       typing.resolve()
       await waitFor(() => typed.store.state().mutations.some((mutation) => mutation.kind === "goal" && mutation.state === "failed"))
@@ -3706,7 +3733,7 @@ describe("remote store integration", () => {
   test("keeps whitespace the user typed while a failed goal was calculating", async () => {
     const calculation = Promise.withResolvers<void>()
     const test = await harness({ handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await calculation.promise
       return { ok: false, code: "internal_error", message: "Goal calculation failed" }
     } })
@@ -3715,10 +3742,10 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       expect(await test.store.setGoal("Inspect the migration")).toBe(true)
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
       test.store.setDraft("ses_a", "  ")
       calculation.resolve()
-      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.operation === "session.goal.set" && mutation.state === "failed"))
+      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.kind === "goal" && typeof mutation.input.goal === "string" && mutation.state === "failed"))
       expect(test.store.state().drafts.ses_a).toBe("  ")
     } finally { calculation.resolve(); await test.stop() }
   })
@@ -3726,7 +3753,7 @@ describe("remote store integration", () => {
   test("shows the goal the stream admits without attributing it to an uncertain request", async () => {
     let goal = false
     const test = await harness({ handler: (request) => {
-      if (request.operation === "session.goal.set") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
+      if (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
       if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(goal ? activeGoal("Ship the workspace") : { mode: "normal", ...manualModes }) } }
       return "default"
     } })
@@ -3737,27 +3764,27 @@ describe("remote store integration", () => {
       void test.store.setGoal("Ship the workspace")
       await waitFor(() => test.store.state().mutations.some((mutation) => mutation.kind === "goal" && mutation.state === "unknown"))
       goal = true
-      test.relay.pushEvent("ses_a", goalSteerAdmitted)
+      test.relay.pushEvent("ses_a", goalUpdate("Ship the workspace", 3, "active"))
       await test.runUntil(() => test.store.state().view?.autonomy?.goal?.status === "active")
       expect(test.store.state().mutations.find((mutation) => mutation.kind === "goal")).toMatchObject({ state: "unknown" })
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")).toHaveLength(1)
     } finally { await test.stop() }
   })
 
   test("drops an earlier unresolved goal request when a new goal starts so a later goal cannot confirm it", async () => {
     let requests = 0
     let clock = 1_000
-    const test = await harness({ now: () => clock++, handler: (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+    const test = await harness({ requestTimeoutMs: 80, now: () => clock++, handler: (request) => {
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       requests += 1
-      return requests === 1 ? { ok: false, code: "outcome_unknown", message: "Request timed out" } : { ok: true, value: { data: autonomyData(activeGoal("Second objective")) } }
+      return requests === 1 ? "silent" : { ok: true, value: { data: autonomyData(activeGoal("Second objective")) } }
     } })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       void test.store.setGoal("First objective")
-      await waitFor(() => test.store.state().drafts.ses_a === "/goal First objective")
+      await test.runUntil(() => test.store.state().drafts.ses_a === "/goal First objective")
       expect(await test.store.setGoal("Second objective")).toBe(true)
       await waitFor(() => test.store.state().view?.autonomy?.goal?.text === "Second objective")
       expect(test.store.state().mutations).toEqual([])
@@ -3768,7 +3795,7 @@ describe("remote store integration", () => {
   test("keeps a goal whose response was lost with the connection unknown when the reconnect read shows a goal", async () => {
     let goal = false
     const test = await harness({ handler: (request) => {
-      if (request.operation === "session.goal.set") { goal = true; return "silent" }
+      if (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") { goal = true; return "silent" }
       if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(goal ? activeGoal("Ship the workspace") : { mode: "normal", ...manualModes }) } }
       return "default"
     } })
@@ -3777,11 +3804,11 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       void test.store.setGoal("Ship the workspace")
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
       test.relay.dropConnections(1006, "")
       await test.runUntil(() => test.store.state().transport.kind === "open" && test.store.state().view?.autonomy?.goal?.status === "active")
       expect(test.store.state().mutations.find((mutation) => mutation.kind === "goal")).toMatchObject({ state: "unknown" })
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")).toHaveLength(1)
     } finally { await test.stop() }
   })
 
@@ -3793,7 +3820,7 @@ describe("remote store integration", () => {
         await autonomy.promise
         return { ok: true, value: { data: autonomyData(activeGoal("Existing objective")) } }
       }
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await calculation.promise
       return { ok: true, value: { data: autonomyData(activeGoal("Replacement objective")) } }
     } })
@@ -3820,18 +3847,18 @@ describe("remote store integration", () => {
     let other = false
     const test = await harness({ handler: async (request) => {
       if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(other ? activeGoal("Other writer objective") : { mode: "normal", ...manualModes }) } }
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await calculation.promise
-      return { ok: true, value: { data: autonomyData(activeGoal("Requested objective")) } }
+      return { ok: true, value: { data: autonomyData({ ...activeGoal("Requested objective"), revision: 4 }) } }
     } })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       expect(await test.store.setGoal("Requested objective")).toBe(true)
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
       other = true
-      test.relay.pushEvent("ses_a", goalSteerAdmitted)
+      test.relay.pushEvent("ses_a", goalUpdate("Other writer objective", 3, "active"))
       await test.runUntil(() => test.store.state().view?.autonomy?.goal?.text === "Other writer objective")
       expect(test.store.state().mutations).toMatchObject([{ kind: "goal", state: "sending" }])
       expect(test.store.state().mutationToasts?.some((toast) => toast.label === "Set goal")).toBe(false)
@@ -3847,7 +3874,7 @@ describe("remote store integration", () => {
   test("keeps a recovered goal draft and the unknown outcome when another writer's goal appears", async () => {
     let other = false
     const test = await harness({ handler: (request) => {
-      if (request.operation === "session.goal.set") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
+      if (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
       if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(other ? activeGoal("Other writer objective") : { mode: "normal", ...manualModes }) } }
       return "default"
     } })
@@ -3858,7 +3885,7 @@ describe("remote store integration", () => {
       void test.store.setGoal("Inspect the migration")
       await waitFor(() => test.store.state().drafts.ses_a === "/goal Inspect the migration")
       other = true
-      test.relay.pushEvent("ses_a", goalSteerAdmitted)
+      test.relay.pushEvent("ses_a", goalUpdate("Other writer objective", 3, "active"))
       await test.runUntil(() => test.store.state().view?.autonomy?.goal?.text === "Other writer objective")
       expect(test.store.state().mutations.find((mutation) => mutation.kind === "goal")).toMatchObject({ state: "unknown" })
       expect(test.store.state().drafts.ses_a).toBe("/goal Inspect the migration")
@@ -3868,7 +3895,7 @@ describe("remote store integration", () => {
   test("reports a replacement goal whose text equals the goal it replaced from its own response", async () => {
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
-      if (request.operation === "session.goal.set") return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
+      if (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
       return "default"
     } })
     try {
@@ -3877,7 +3904,7 @@ describe("remote store integration", () => {
       await test.store.selectSession("ses_a")
       await waitFor(() => test.store.state().view?.autonomy?.goal?.text === "Ship the workspace")
       expect(await test.store.setGoal("  Ship   the workspace ")).toBe(true)
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set") && test.store.state().mutations.length === 0)
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") && test.store.state().mutations.length === 0)
       expect(test.store.state().mutations).toEqual([])
       expect(test.store.state().mutationToasts?.some((toast) => toast.label === "Set goal")).toBe(false)
     } finally { await test.stop() }
@@ -3886,7 +3913,7 @@ describe("remote store integration", () => {
   test("keeps a replacement goal unknown when its response is lost and the active goal has the replaced text", async () => {
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
-      if (request.operation === "session.goal.set") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
+      if (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
       return "default"
     } })
     try {
@@ -3903,8 +3930,8 @@ describe("remote store integration", () => {
   test("refuses a second goal while the autonomy read of an unknown outcome is open", async () => {
     const read = Promise.withResolvers<void>()
     let reads = 0
-    const test = await harness({ handler: async (request) => {
-      if (request.operation === "session.goal.set") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
+    const test = await harness({ requestTimeoutMs: 80, handler: async (request) => {
+      if (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string") return "silent"
       if (request.operation !== "session.autonomy.get") return "default"
       reads += 1
       if (reads > 1) await read.promise
@@ -3915,12 +3942,12 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       void test.store.setGoal("First objective")
-      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.kind === "goal" && mutation.state === "unknown"))
+      await test.runUntil(() => test.store.state().mutations.some((mutation) => mutation.kind === "goal" && mutation.state === "unknown"))
       expect(await test.store.setGoal("Second objective")).toBe(false)
       expect(test.store.state().notice).toBe("A goal is already being set for this Session.")
       read.resolve()
-      await waitFor(() => test.store.state().drafts.ses_a === "/goal First objective")
-      expect(test.relay.requests.filter((request) => request.operation === "session.goal.set")).toHaveLength(1)
+      await test.runUntil(() => test.store.state().drafts.ses_a === "/goal First objective")
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")).toHaveLength(1)
     } finally { read.resolve(); await test.stop() }
   })
 
@@ -3930,7 +3957,7 @@ describe("remote store integration", () => {
   ] as const) test(`leaves no goal request, draft, or toast behind when the workspace ${name} during a goal request`, async () => {
     const calculation = Promise.withResolvers<void>()
     const test = await harness({ handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       await calculation.promise
       return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
     } })
@@ -3939,7 +3966,7 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       expect(await test.store.setGoal("Ship the workspace")).toBe(true)
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
       leave(test.store)
       await test.runUntil(() => name === "disconnects" || test.store.state().transport.kind === "open")
       await Bun.sleep(50)
@@ -3957,7 +3984,7 @@ describe("remote store integration", () => {
     const second = Promise.withResolvers<void>()
     let goals = 0
     const test = await harness({ handler: async (request) => {
-      if (request.operation !== "session.goal.set") return "default"
+      if (request.operation !== "session.autonomy.set" || typeof request.input?.goal !== "string") return "default"
       goals += 1
       if (goals === 1) return "silent"
       await second.promise
@@ -3975,7 +4002,7 @@ describe("remote store integration", () => {
       expect(await test.store.setGoal("New connection objective")).toBe(true)
       await waitFor(() => goals === 2)
       expect(test.store.state().drafts.ses_a).toBeUndefined()
-      expect(test.store.state().mutations.filter((mutation) => mutation.operation === "session.goal.set")).toMatchObject([
+      expect(test.store.state().mutations.filter((mutation) => mutation.kind === "goal" && typeof mutation.input.goal === "string")).toMatchObject([
         { input: { goal: "New connection objective" }, state: "sending" },
       ])
       expect(test.store.state().mutationToasts?.some((toast) => toast.label === "Set goal")).toBe(false)
@@ -3983,23 +4010,23 @@ describe("remote store integration", () => {
       expect(goals).toBe(2)
       second.resolve()
       await waitFor(() => test.store.state().view?.autonomy?.goal?.text === "New connection objective")
-      expect(test.store.state().mutations.some((mutation) => mutation.operation === "session.goal.set")).toBe(false)
+      expect(test.store.state().mutations.some((mutation) => mutation.kind === "goal" && typeof mutation.input.goal === "string")).toBe(false)
       expect(test.store.state().mutationToasts?.some((toast) => toast.label === "Set goal")).toBe(false)
     } finally { second.resolve(); await test.stop() }
   })
 
   test("disposal drops an in-flight goal without restoring its draft or outcome", async () => {
-    const test = await harness({ handler: (request) => request.operation === "session.goal.set" ? "silent" : "default" })
+    const test = await harness({ handler: (request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string" ? "silent" : "default" })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       expect(await test.store.setGoal("Old objective")).toBe(true)
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set" && typeof request.input?.goal === "string"))
       test.store.dispose()
       await Bun.sleep(0)
       expect(test.store.state().drafts.ses_a).toBeUndefined()
-      expect(test.store.state().mutations.some((mutation) => mutation.operation === "session.goal.set")).toBe(false)
+      expect(test.store.state().mutations.some((mutation) => mutation.kind === "goal" && typeof mutation.input.goal === "string")).toBe(false)
       expect(test.store.state().mutationToasts?.some((toast) => toast.label === "Set goal")).toBe(false)
     } finally { await test.stop() }
   })

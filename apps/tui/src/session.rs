@@ -662,7 +662,7 @@ enum Reply {
     Older(String, io::Result<Value>),
     List(io::Result<Vec<Value>>),
     Changes(io::Result<Vec<Value>>),
-    Autonomy(io::Result<Value>),
+    Autonomy(String, io::Result<Value>),
     AutonomyDefaults(u64, io::Result<Value>),
     Models(io::Result<crate::model::ProviderCatalog>),
     ProviderModels(u64, io::Result<crate::model::ProviderCatalog>),
@@ -5246,7 +5246,8 @@ impl App {
         self.transcript.latest(id, epoch, synchronized.snapshot)?;
         self.transcript.pending = synchronized.pending;
         self.transcript.running = synchronized.running;
-        self.autonomy = synchronized.autonomy;
+        crate::actions::apply_autonomy(&mut self.autonomy, synchronized.autonomy);
+        crate::actions::reconcile_goal_draft(self);
         self.decisions.retain(|request| request.location.is_some());
         self.decisions.extend(synchronized.decisions);
         if let Some(draft) = &mut self.decision_draft
@@ -6582,8 +6583,9 @@ async fn connected(
                 && let Some(id) = app.id.clone()
             {
                 let client = client.clone();
+                let version = crate::actions::goal_version(app, &op);
                 jobs.spawn(async move {
-                    let result = crate::actions::perform(&client, &id, &op).await;
+                    let result = crate::actions::perform(&client, &id, &op, version).await;
                     Reply::Act(id, op, result)
                 });
             } else if let Some((epoch, session, prompt)) = app.auto_prompt.as_ref()
@@ -6911,9 +6913,10 @@ async fn connected(
                         }
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
-                    Reply::Autonomy(result)=>{
+                    Reply::Autonomy(owner,result)=>{
+                        if app.id.as_ref() != Some(&owner) { continue; }
                         match result {Ok(value)=>{
-                            app.autonomy=value;
+                            crate::actions::apply_autonomy(&mut app.autonomy,value);
                             if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
                         },Err(error)=>app.status(error.to_string(),true)}
                     }
@@ -7018,7 +7021,8 @@ async fn connected(
                         match crate::actions::paged(app,loaded) {
                             crate::actions::Next::Act(op)=>if let Some(id)=app.id.clone() {
                                 let client=client.clone();
-                                jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op).await;Reply::Act(id,op,result)});
+                                let version=crate::actions::goal_version(app,&op);
+                                jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(id,op,result)});
                             },
                             crate::actions::Next::Older=>if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
@@ -7127,7 +7131,7 @@ async fn connected(
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
                                 if matches!(&identity,Identity::Autonomy(..)) {
-                                    app.autonomy=result["data"].clone();
+                                    crate::actions::apply_autonomy(&mut app.autonomy,result["data"].clone());
                                     if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
                                 }
                                 if matches!(&identity,Identity::AutonomyDefault(..)) {
@@ -7213,7 +7217,7 @@ async fn connected(
                             }
                             if let Some(owner)=app.id.clone() {
                                 let client=client.clone();
-                                jobs.spawn(async move {Reply::Autonomy(wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
+                                jobs.spawn(async move {Reply::Autonomy(owner.clone(),wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
                             }
                         },
                         Action::Models=>{
@@ -7335,7 +7339,8 @@ async fn connected(
                         Action::Editor=>crate::drafting::edit_draft(app,terminal),
                         Action::Act(op)=>if let Some(id)=app.id.clone() {
                             let client=client.clone();
-                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op).await;Reply::Act(id,op,result)});
+                            let version=crate::actions::goal_version(app,&op);
+                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(id,op,result)});
                         },
                         Action::Create(_)=>app.status("Waiting for Location or Session state; no Session was created",false),
                         Action::Home(directory)=>return Ok(Flow::Home(directory)),
@@ -7478,6 +7483,26 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
             *needs_sync = true;
             app.fresh = false;
         }
+        Event::Applied | Event::Ignored
+            if kind == "session.autonomy.updated"
+                && event["durable"]["aggregateID"].as_str() == Some(id)
+                && event["sourceEpoch"].as_str() == Some(&app.epoch) =>
+        {
+            let data = &event["data"];
+            let mut state = data["state"].clone();
+            if data["sessionID"].as_str() == Some(id)
+                && state.is_object()
+                && data["revision"].as_u64() > app.autonomy["revision"].as_u64()
+            {
+                *needs_sync |= data["effectiveChanged"] == true
+                    || ["permissions", "guardrails", "answers", "defer"]
+                        .iter()
+                        .any(|key| app.autonomy[*key] != state[*key]);
+                state["effective"] = app.autonomy["effective"].clone();
+                state["revision"] = data["revision"].clone();
+                crate::actions::apply_autonomy(&mut app.autonomy, state);
+            }
+        }
         Event::Applied if kind.starts_with("session.execution.") => app.interrupt = None,
         _ => {}
     }
@@ -7489,6 +7514,9 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
     }
     if result != Event::Ignored || kind == "form.created" {
         app.recall.event(event);
+    }
+    if kind == "session.autonomy.updated" {
+        crate::actions::reconcile_goal_draft(app);
     }
     app.reconcile_receipt(false);
     true

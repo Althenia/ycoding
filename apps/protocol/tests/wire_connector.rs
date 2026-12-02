@@ -26,6 +26,8 @@ fn typescript_remote_goal_branches_use_canonical_autonomy() {
         let value = v5::SessionAutonomySet {
             kind: Some(v5::session_autonomy_set::Kind::Value1(
                 v5::SessionAutonomySetValue1 {
+                    expected_revision: None,
+                    generation: None,
                     goal: v5::SessionAutonomySetValue1Goal { kind: Some(kind) },
                     max_no_progress: Some(1),
                 },

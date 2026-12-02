@@ -59,6 +59,30 @@ pub fn autonomy_state(state: &autonomy::State) -> v5::SessionAutonomyState {
         permissions: decision_value(state.permissions),
         guardrails: decision_value(state.guardrails),
         answers: decision_value(state.answers),
+        goal_request: state.goal_request.as_ref().map(|r| {
+            use autonomy::{RequestFailure as F, RequestStatus as S};
+            let (status, failure) = match r.status {
+                S::Accepted => (1, None),
+                S::Generating => (2, None),
+                S::Active => (3, None),
+                S::Failed(error) => (
+                    4,
+                    Some(match error {
+                        F::ModelUnavailable => 1,
+                        F::CalculationFailed => 2,
+                        F::Interrupted => 3,
+                        F::Superseded => 4,
+                    }),
+                ),
+            };
+            v5::GoalRequest {
+                generation: r.generation,
+                text: wire(&r.text),
+                status,
+                failure,
+                max_no_progress: r.max_no_progress,
+            }
+        }),
         goal: state.goal.as_ref().map(|goal| v5::SessionAutonomyGoal {
             text: wire(&goal.text),
             status: match goal.status {
@@ -173,6 +197,8 @@ pub fn autonomy_view(
         guardrails: current.guardrails,
         answers: current.answers,
         goal: current.goal,
+        goal_request: current.goal_request,
+        revision: None,
         defer: current.defer,
         effective,
     }

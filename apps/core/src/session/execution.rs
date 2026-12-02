@@ -769,7 +769,7 @@ impl Drain for RuntimeDrain {
             }
             if let Some(advanced) = advanced {
                 match advanced.admit(&store, &id).await {
-                    Ok(admitted) if admitted.wake => {
+                    Ok(Some(admitted)) if admitted.wake => {
                         orchestration::Execution::wake(&ProcessExecution, &id)?
                     }
                     Ok(_) => {}

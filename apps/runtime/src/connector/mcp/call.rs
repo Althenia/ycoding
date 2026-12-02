@@ -150,10 +150,21 @@ fn top_level<'a>(spec: &Spec, arguments: &'a JsonValue) -> Result<&'a JsonValue,
 
 fn request_input(spec: &Spec, input: Option<&JsonValue>) -> Result<Domain, Problem> {
     if spec.tool.name == "session_goal_stop" {
-        return Ok(object_domain([(
-            "payload",
-            object_domain([("goal", Domain::Null)]),
-        )]));
+        let mut fields = vec![(units("goal"), Domain::Null)];
+        if let Some(input) = input {
+            let Domain::Object(entries) = domain(input) else {
+                return Err(Problem::Invalid("input must be an object".into()));
+            };
+            for (key, value) in entries {
+                if key != units("expectedRevision") {
+                    return Err(Problem::Invalid(
+                        "a goal stop accepts only input.expectedRevision".into(),
+                    ));
+                }
+                fields.push((key, value));
+            }
+        }
+        return Ok(object_domain([("payload", Domain::Object(fields))]));
     }
     let input = input.map(domain).unwrap_or(Domain::Object(vec![]));
     let Domain::Object(_) = &input else {
@@ -165,14 +176,13 @@ fn request_input(spec: &Spec, input: Option<&JsonValue>) -> Result<Domain, Probl
         let Domain::Object(entries) = payload else {
             return Err(Problem::Invalid("input.payload must be an object".into()));
         };
-        if entries
-            .iter()
-            .any(|(key, _)| *key != units("goal") && *key != units("maxNoProgress"))
-            || field(&input, "payload").is_none()
-            || matches!(&input, Domain::Object(items) if items.len() != 1)
+        if entries.iter().any(|(key, _)| {
+            *key != units("goal") && *key != units("maxNoProgress") && *key != units("generation")
+        }) || matches!(&input, Domain::Object(items) if items.len() != 1)
         {
             return Err(Problem::Invalid(
-                "a goal accepts only payload.goal and payload.maxNoProgress".into(),
+                "a goal accepts only payload.goal, payload.maxNoProgress and payload.generation"
+                    .into(),
             ));
         }
         if !matches!(field(payload, "goal"), Some(Domain::Text(goal)) if !goal.is_empty()) {

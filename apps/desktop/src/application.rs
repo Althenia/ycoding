@@ -1330,6 +1330,19 @@ async fn run(
                         if lock(&snapshot).companion.as_ref().is_some_and(|data| companion_activity_event(value.as_ref(), data)) {
                             view.companion_activity_dirty = true;
                         }
+                        let refresh_policy = if value.as_ref().is_none_or(|value| {
+                            let event = value.get("event").unwrap_or(value);
+                            matches!(event.get("type").or_else(|| event.get("typeName")).and_then(Value::as_str),
+                                Some("session.autonomy.updated" | "session.autonomy.updated.1"))
+                        }) {
+                            let mut state = lock(&snapshot);
+                            let data = Arc::make_mut(&mut state).companion.as_mut();
+                            data.and_then(|data| data.observe_autonomy(value.as_ref()).then(|| data.owner.clone()))
+                        } else { None };
+                        if let Some(owner) = refresh_policy {
+                            start_companion(&workspace, &snapshot, &mut view, &mut jobs,
+                                companion::Request { owner, query: companion::Query::Context });
+                        }
                         if let Some(value) = value && crate::attention::is_attention(&value)
                         {
                             update(&snapshot, |state| {
@@ -1562,7 +1575,7 @@ async fn run(
                                 if change.changes_policy() {
                                     state.notice = Some(match change {
                                         ui::SessionManage::StopGoal { .. } => "Session goal stopped.",
-                                        ui::SessionManage::SetGoal { .. } => "Session goal updated.",
+                                        ui::SessionManage::SetGoal { .. } => "Session goal accepted.",
                                         ui::SessionManage::ApplyAutonomy { .. } => "Session autonomy updated.",
                                         ui::SessionManage::SaveAutonomyDefault { .. } => "Autonomy default updated.",
                                         _ => "Review deferral updated.",
@@ -1573,7 +1586,8 @@ async fn run(
                                 state.session_action.note = Some(outcome.err().map_or_else(|| SESSION_ACTION_UNCONFIRMED.to_owned(), |error| error.to_string()));
                             }
                         });
-                        if owner && workspace.revision() == Some(revision) && change.changes_policy() {
+                        if owner && workspace.revision() == Some(revision) && change.changes_policy()
+                            && !(confirmed && matches!(change, ui::SessionManage::SetGoal { .. })) {
                             let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
                                 matches!(&data.context, ui::Read::Ready(_)).then(|| data.owner.clone())
                             });
@@ -2819,7 +2833,10 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
     if kind.is_empty() {
         return Reads::ALL;
     }
-    if kind == "session.interaction.changed" {
+    if matches!(
+        kind,
+        "session.interaction.changed" | "session.autonomy.updated" | "session.autonomy.updated.1"
+    ) {
         return Reads::default();
     }
     let rail = kind.starts_with("session.") || kind.starts_with("session_");
@@ -4013,12 +4030,16 @@ impl Workspace {
                         "The Session goal changed. Refresh the Session before trying again.",
                     ));
                 }
+                let mut payload = json!({"goal":null});
+                if let Some(revision) = current["data"]["revision"].as_u64() {
+                    payload["expectedRevision"] = json!(revision);
+                }
                 let response = self
                     .mutate(
                         &lease,
                         "session.autonomy.set",
                         session_scope(id),
-                        json!({"params":params,"payload":{"goal":null}}),
+                        json!({"params":params,"payload":payload}),
                     )
                     .await?;
                 if session_goal_fields(&response).map_err(not_confirmed)?
@@ -4049,20 +4070,35 @@ impl Workspace {
                         "The Session goal changed. Refresh the Session before trying again.",
                     ));
                 }
+                let request = &current["data"]["goalRequest"];
+                let prior_generation = request["generation"].as_u64().unwrap_or(0);
+                let same = request["text"].as_str() == Some(goal_text)
+                    && (matches!(request["status"].as_str(), Some("accepted" | "generating"))
+                        || request["status"] == "active"
+                            && previous.is_some_and(|(_, status)| status == "active"));
+                let generation = if same {
+                    prior_generation
+                } else {
+                    prior_generation + 1
+                };
                 let response = self
                     .mutate(
                         &lease,
                         "session.autonomy.set",
                         session_scope(id),
-                        json!({"params":params,"payload":{"goal":goal_text}}),
+                        json!({"params":params,"payload":{"goal":goal_text, "generation":generation}}),
                     )
                     .await?;
-                if !session_goal_fields(&response)
-                    .map_err(not_confirmed)?
-                    .is_some_and(|(text, status)| !text.trim().is_empty() && status == "active")
+                let receipt = &response["data"]["goalRequest"];
+                if receipt["generation"].as_u64() != Some(generation)
+                    || receipt["text"].as_str() != Some(goal_text)
+                    || !matches!(
+                        receipt["status"].as_str(),
+                        Some("accepted" | "generating" | "active" | "failed")
+                    )
                 {
                     return Err(WorkspaceError::NotConfirmed(
-                        "The backend did not confirm the requested active goal. Refresh the Session.",
+                        "The backend did not confirm this goal request. Refresh the Session.",
                     ));
                 }
                 return Ok(lease.at(None));
@@ -7007,33 +7043,40 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
-    async fn context_set_goal_validates_owned_baseline_and_synthesized_active_result() {
-        use workspace_support::{json_domain, operation, request_data, success};
-        for active in [true, false] {
+    async fn context_set_goal_validates_owned_baseline_and_durable_receipt() {
+        use workspace_support::{json_domain, operation, success};
+        for matched in [true, false] {
             let client = workspace_support::Script::new(move |request| {
                 Box::pin(async move {
                     let op = operation(&request);
-                    let (goal, expected) = match op.diagnostic_name.as_str() {
+                    let (receipt, expected) = match op.diagnostic_name.as_str() {
                         "session.autonomy.get" => {
                             (Value::Null, json!({"params":{"sessionID":"ses_policy"}}))
                         }
                         "session.autonomy.set" => (
-                            json!({"text":"Synthesized objective", "status":if active { "active" } else { "stopped" },"iteration":0,"noProgress":0,"maxNoProgress":3}),
-                            json!({"params":{"sessionID":"ses_policy"},"payload":{"goal":"New goal"}}),
+                            json!({"text":"New goal","generation":if matched { 1 } else { 2 },"status":"accepted","maxNoProgress":3}),
+                            json!({"params":{"sessionID":"ses_policy"},"payload":{"goal":"New goal","generation":1}}),
                         ),
                         other => panic!("unexpected operation {other}"),
                     };
-                    assert_eq!(request_data(&request), json_domain(expected));
+                    assert_eq!(
+                        request.payload,
+                        ycoding_protocol::domain_json::encode(
+                            &op.request_type,
+                            &json_domain(expected),
+                            ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize
+                        )
+                        .unwrap()
+                    );
                     assert!(matches!(request.scope.target.as_ref(),
                         Some(ycoding_protocol::v5::scope::Target::Session(id)) if id == "ses_policy"));
                     let mut payload = json!({"data":{
                         "mode":"normal","permissions":"manual","guardrails":"auto","answers":"manual",
-                        "goal":goal,
                         "effective":{"permissions":"manual","guardrails":"auto","answers":"manual",
                             "inherited":{},"deferred":false,"guardrailsEnabled":true}
                     }});
-                    if goal.is_null() {
-                        payload["data"].as_object_mut().unwrap().remove("goal");
+                    if !receipt.is_null() {
+                        payload["data"]["goalRequest"] = receipt;
                     }
                     Ok(success(request, payload))
                 })
@@ -7071,7 +7114,7 @@ mod workspace_page_tests {
             let result = workspace
                 .manage_session(2, "ses_policy", set("  New goal  ", None))
                 .await;
-            if active {
+            if matched {
                 result.unwrap();
             } else {
                 assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));

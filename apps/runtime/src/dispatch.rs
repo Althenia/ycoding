@@ -1406,13 +1406,13 @@ impl Failure {
                 encoded(v5::ConflictError {
                     tag: 1,
                     message: convert::text(
-                        "Goal changed while calculation was running. Review the current goal before retrying.",
+                        "The goal request conflicts with the current goal or autonomy revision. Refresh the session before retrying.",
                     ),
                     resource: Some(convert::text(&resource)),
                 })
             }
             Failure::GoalStaleCalculation(_) => {
-                invalid("Goal changed while calculation was running", "conflict")
+                invalid("Goal request generation conflicts", "conflict")
             }
             Failure::InstructionEntryValueTooLarge {
                 actual_bytes,

@@ -161,6 +161,7 @@ pub struct Snapshot {
     pub shell: Read<ShellOutput>,
     pub changes: Read<Changes>,
     pub context: Read<Context>,
+    latest_autonomy: Option<(u64, serde_json::Value)>,
     pub bridges: Read<Vec<Section>>,
 }
 
@@ -173,8 +174,50 @@ impl Snapshot {
             shell: Read::Unavailable,
             changes: Read::Unavailable,
             context: Read::Unavailable,
+            latest_autonomy: None,
             bridges: Read::Unavailable,
         }
+    }
+    /// Returns true when the open Context needs a new effective-policy snapshot.
+    pub(crate) fn observe_autonomy(&mut self, value: Option<&serde_json::Value>) -> bool {
+        let open = !matches!(self.context, Read::Unavailable);
+        let Some(value) = value else {
+            self.latest_autonomy = None;
+            return open;
+        };
+        let event = value.get("event").unwrap_or(value);
+        if !matches!(
+            event["type"]
+                .as_str()
+                .or_else(|| event["typeName"].as_str()),
+            Some("session.autonomy.updated" | "session.autonomy.updated.1")
+        ) {
+            return false;
+        }
+        let data = &event["data"];
+        let Some(revision) = data["revision"].as_u64() else {
+            return open;
+        };
+        if data["sessionID"].as_str() != Some(&self.owner.session)
+            || self
+                .latest_autonomy
+                .as_ref()
+                .is_some_and(|(prior, _)| *prior >= revision)
+        {
+            return false;
+        }
+        self.latest_autonomy = Some((revision, data["state"].clone()));
+        if let Read::Ready(context) = &mut self.context
+            && let Ok(policy) = &mut context.policy
+        {
+            if policy.revision >= Some(revision) {
+                return false;
+            }
+            if policy.project(revision, &data["state"]).is_err() {
+                return true;
+            }
+        }
+        open && data["effectiveChanged"] == true
     }
 }
 
@@ -196,6 +239,8 @@ pub struct Context {
 pub struct SessionPolicy {
     pub configured_modes: Option<crate::ui::AutonomyModes>,
     pub goal: Option<(String, String)>,
+    pub goal_request: Option<(String, String, Option<String>)>,
+    pub revision: Option<u64>,
     pub permissions: String,
     pub guardrails: String,
     pub answers: String,
@@ -219,18 +264,58 @@ impl SessionPolicy {
                 .then(|| mode.to_owned())
                 .ok_or(crate::workspace::INVALID_DATA)
         };
-        let goal = match value.get("goal") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(goal) => Some((text(goal, "text")?.into(), text(goal, "status")?.into())),
-        };
-        Ok(Self {
-            configured_modes: crate::application::session_autonomy_modes(value).ok(),
-            goal,
+        let mut policy = Self {
+            configured_modes: None,
+            goal: None,
+            goal_request: None,
+            revision: None,
             permissions: mode("permissions")?,
             guardrails: mode("guardrails")?,
             answers: mode("answers")?,
             deferred: boolean(effective, "deferred")?,
-        })
+        };
+        policy.set_state(value)?;
+        policy.revision = value["revision"].as_u64();
+        Ok(policy)
+    }
+
+    fn set_state(
+        &mut self,
+        value: &serde_json::Value,
+    ) -> Result<(), crate::workspace::WorkspaceError> {
+        use crate::workspace::text;
+        let goal = value
+            .get("goal")
+            .filter(|g| !g.is_null())
+            .map(|g| Ok((text(g, "text")?.into(), text(g, "status")?.into())))
+            .transpose()?;
+        let request = value
+            .get("goalRequest")
+            .filter(|r| !r.is_null())
+            .map(|r| {
+                Ok((
+                    text(r, "text")?.into(),
+                    text(r, "status")?.into(),
+                    r["failure"].as_str().map(str::to_owned),
+                ))
+            })
+            .transpose()?;
+        self.configured_modes = crate::application::session_autonomy_modes(value).ok();
+        self.goal = goal;
+        self.goal_request = request;
+        Ok(())
+    }
+
+    fn project(
+        &mut self,
+        revision: u64,
+        state: &serde_json::Value,
+    ) -> Result<(), crate::workspace::WorkspaceError> {
+        if self.revision < Some(revision) {
+            self.set_state(state)?;
+            self.revision = Some(revision);
+        }
+        Ok(())
     }
 
     pub(crate) fn labels(policy: Option<&Self>) -> (String, &'static str, String) {
@@ -258,6 +343,16 @@ impl SessionPolicy {
                 status.as_str()
             }
         });
+        let goal = match policy
+            .goal_request
+            .as_ref()
+            .map(|(_, status, _)| status.as_str())
+        {
+            Some("accepted") => "Accepted",
+            Some("generating") => "Generating",
+            Some("failed") => "Failed",
+            _ => goal,
+        };
         (
             format!("Goal · {goal}"),
             approval,
@@ -776,6 +871,43 @@ mod tests {
     }
 
     #[test]
+    fn goal_progress_survives_duplicate_replay_and_an_older_context_reply() {
+        use serde_json::json;
+        let mut data = Snapshot::new(Owner {
+            revision: 1,
+            generation: 1,
+            session: "ses_one".into(),
+        });
+        assert!(data.begin(&Query::Context));
+        let state = json!({"mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual",
+            "goalRequest":{"text":"Check parser","status":"generating","generation":1,"maxNoProgress":3}});
+        let event = |id: &str, revision: u64| json!({"type":"session.autonomy.updated","data":{"sessionID":id,"state":state,"revision":revision}});
+        for (id, revision) in [
+            ("ses_one", 5),
+            ("ses_one", 5),
+            ("ses_one", 3),
+            ("ses_other", 6),
+        ] {
+            assert!(!data.observe_autonomy(Some(&event(id, revision))));
+        }
+        let older = json!({"revision":4,"mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual",
+            "effective":{"permissions":"manual","guardrails":"manual","answers":"manual","deferred":false}});
+        data.finish(Output::Context(Ok(Context {
+            policy: Ok(SessionPolicy::reported(&older).unwrap()),
+            defaults: Err(String::new()),
+            guardrails: Err(String::new()),
+            sections: vec![],
+        })));
+        let Read::Ready(context) = &data.context else {
+            panic!("Context missing")
+        };
+        let policy = context.policy.as_ref().unwrap();
+        assert_eq!(policy.revision, Some(5));
+        assert_eq!(SessionPolicy::labels(Some(policy)).0, "Goal · Generating");
+        assert!(data.observe_autonomy(None));
+    }
+
+    #[test]
     fn context_policy_footer_matches_exact_bun_labels() {
         let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../tests/fixtures/context-policy-journey.json"
@@ -1000,6 +1132,8 @@ mod tests {
             policy: Ok(SessionPolicy {
                 configured_modes: None,
                 goal: Some(("Keep this goal".into(), "active".into())),
+                goal_request: None,
+                revision: None,
                 permissions: "manual".into(),
                 guardrails: "manual".into(),
                 answers: "manual".into(),

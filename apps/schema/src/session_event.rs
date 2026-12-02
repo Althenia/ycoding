@@ -67,6 +67,7 @@ pub fn definitions() -> Vec<crate::event::Definition> {
     vec![
         durable("session.created", 2),
         durable("session.agent.selected", 1),
+        durable("session.autonomy.updated", 1),
         durable("session.dots.access.changed", 1),
         durable("session.model.selected", 1),
         durable("session.daybreak.set", 1),
@@ -752,6 +753,12 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("text", false),
             ("dots", true),
         ],
+        "session.autonomy.updated" => &[
+            ("sessionID", false),
+            ("revision", false),
+            ("state", false),
+            ("effectiveChanged", true),
+        ],
         "session.dots.access.changed" => &[
             ("sessionID", false),
             ("enabled", false),
@@ -1261,7 +1268,9 @@ fn validate_event_field(
     }
     match (event_type, key) {
         ("session.dots.access.changed", "enabled") => validate_as::<bool>(value, path),
-        ("session.dots.access.changed", "revision") => {
+        ("session.autonomy.updated", "effectiveChanged") => validate_as::<bool>(value, path),
+        ("session.autonomy.updated", "state") => ObjectDecoder::new(value, path).map(|_| ()),
+        ("session.dots.access.changed" | "session.autonomy.updated", "revision") => {
             validate_as::<crate::schema::NonNegativeInt>(value, path)
         }
         ("session.dots.device-delegation.revoked", "revision") => {
@@ -1575,6 +1584,7 @@ event_data_type!(InputConsumed, "session.input.consumed", Some(1));
 event_data_type!(InputDeleted, "session.input.deleted", Some(1));
 event_data_type!(InputWithdrawn, "session.input.withdrawn", Some(1));
 event_data_type!(InputSteered, "session.input.steered", Some(1));
+event_data_type!(AutonomyUpdated, "session.autonomy.updated", Some(1));
 event_data_type!(DotsAccessChanged, "session.dots.access.changed", Some(1));
 event_data_type!(
     DotsExchangeCreated,

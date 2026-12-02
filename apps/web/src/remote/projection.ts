@@ -415,6 +415,14 @@ export type ReviewReason = (typeof reviewReasons)[number]
 export type { EffectiveAutonomyView } from "./autonomy"
 
 export type SessionAutonomyView = AutonomyModes & {
+  readonly revision?: number
+  readonly goalRequest?: {
+    readonly generation: number
+    readonly text: string
+    readonly status: "accepted" | "generating" | "active" | "failed"
+    readonly failure?: string
+    readonly maxNoProgress: number
+  }
   readonly mode: "normal"
   readonly goal?: {
     readonly text: string
@@ -433,11 +441,12 @@ export type SessionAutonomyView = AutonomyModes & {
   readonly effective?: EffectiveAutonomyView
 }
 
-export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissions" | "guardrails" | "answers" | "goal" | "defer" | "effective">): readonly string[] {
+export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissions" | "guardrails" | "answers" | "goal" | "goalRequest" | "defer" | "effective">): readonly string[] {
   const deferred = autonomy.effective?.deferred ?? autonomy.defer !== undefined
   return [
     ...autonomyLabels(autonomy.effective ?? autonomy),
     ...(autonomy.goal?.status === "active" ? ["goal"] : []),
+    ...(autonomy.goalRequest && autonomy.goalRequest.status !== "active" ? [`goal ${autonomy.goalRequest.status}${autonomy.goalRequest.failure ? ` · ${autonomy.goalRequest.failure}` : ""}`] : []),
     ...(deferred ? ["deferred"] : []),
   ]
 }
@@ -1028,10 +1037,19 @@ export function readAutonomyState(payload: unknown): SessionAutonomyView | undef
   if (!isRecord(data) || (data.mode !== undefined && data.mode !== "normal")) return undefined
   const modes = readModes(data)
   if (modes === undefined) return undefined
+  const request = data.goalRequest
+  const goalRequest = isRecord(request) && typeof request.generation === "number" && Number.isSafeInteger(request.generation)
+    && typeof request.text === "string" && typeof request.maxNoProgress === "number"
+    && (request.status === "accepted" || request.status === "generating" || request.status === "active" || request.status === "failed")
+    ? { generation: request.generation, text: request.text, maxNoProgress: request.maxNoProgress,
+        status: request.status as NonNullable<SessionAutonomyView["goalRequest"]>["status"],
+        failure: stringField(request.failure) } : undefined
   const goal = isRecord(data.goal) ? readGoal(data.goal) : undefined
   return {
     mode: "normal",
     ...modes,
+    ...(typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? { revision: data.revision } : {}),
+    ...(goalRequest ? { goalRequest } : {}),
     ...(goal === undefined ? {} : { goal }),
     ...(isRecord(data.defer) ? { defer: {} } : {}),
   }
@@ -1076,6 +1094,12 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
   const data = event.data
   const activeAt = event.created === undefined ? view.activeAt : Math.max(view.activeAt ?? event.created, event.created)
   switch (event.type) {
+    case "session.autonomy.updated": {
+      if (data.sessionID !== view.id || !isRecord(data.state) || typeof data.revision !== "number") return view
+      const state = readAutonomyState({ data: { ...data.state, revision: data.revision } })
+      if (!state || data.revision <= (view.autonomy?.revision ?? -1)) return view
+      return { ...view, autonomy: { ...state, effective: view.autonomy?.effective } }
+    }
     case "session.prediction.updated": {
       const sessionID = stringField(data.sessionID)
       const sourceMessageID = stringField(data.sourceMessageID)

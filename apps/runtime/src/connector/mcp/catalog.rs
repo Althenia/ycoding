@@ -343,13 +343,13 @@ const ROWS: &[Row] = &[
     (
         "session_goal_set",
         Some("session.autonomy.set"),
-        "Set a Session's goal and optionally its no-progress budget of at least 1. The Session then continues toward the goal.",
+        "Submit goal text and an optional no-progress budget. Supply the next goalRequest.generation from session_autonomy_get for safe retries. Follow session.autonomy.updated for generation and the resulting goal.",
         &[],
     ),
     (
         "session_goal_stop",
         Some("session.autonomy.set"),
-        "Stop a Session's goal.",
+        "Stop a Session's goal. Supply the observed autonomy revision as input.expectedRevision to reject a stale stop.",
         &[],
     ),
     (
@@ -671,7 +671,22 @@ fn input(spec: &Spec) -> Option<(JsonValue, bool)> {
         ));
     }
     match spec.tool.name {
-        "session_goal_stop" => return None,
+        "session_goal_stop" => {
+            return Some((
+                record(
+                    vec![(
+                        "expectedRevision",
+                        object([
+                            ("type", string("integer")),
+                            ("minimum", JsonValue::Number(0.0)),
+                            ("maximum", JsonValue::Number(9_007_199_254_740_991.0)),
+                        ]),
+                    )],
+                    vec![],
+                ),
+                false,
+            ));
+        }
         "session_goal_set" => {
             return Some((
                 record(
@@ -688,6 +703,14 @@ fn input(spec: &Spec) -> Option<(JsonValue, bool)> {
                                 ),
                                 (
                                     "maxNoProgress",
+                                    object([
+                                        ("type", string("integer")),
+                                        ("minimum", JsonValue::Number(1.0)),
+                                        ("maximum", JsonValue::Number(9_007_199_254_740_991.0)),
+                                    ]),
+                                ),
+                                (
+                                    "generation",
                                     object([
                                         ("type", string("integer")),
                                         ("minimum", JsonValue::Number(1.0)),

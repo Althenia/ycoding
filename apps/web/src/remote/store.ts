@@ -29,7 +29,6 @@ import {
   ephemeralAssistantID,
   ephemeralPartKey,
   hasCompactionCheckpoint,
-  isGoalSteerAdmission,
   isSessionStateNotice,
   readReviewItems,
   changesReviewItems,
@@ -518,7 +517,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
   let activeUpload: AbortController | undefined
   let selectionToken = 0
-  const goalsInFlight = new Set<string>()
+  const submittedGoals = new Map<string, { generation: number; text: string }>()
+  const goalsInFlight = new Map<string, symbol>()
   let selectionReadyToken: number | undefined
   let selectionFailedToken: number | undefined
   let teamWatching = false
@@ -1040,6 +1040,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     let refreshTeam = false
     let refreshShells = false
     let gap = false
+    let readEffective = false
     const activity = new Map<string, { readonly at: number; readonly ended: boolean }>()
     const oversizedIDs = new Set<string>()
     batch(() => {
@@ -1080,6 +1081,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (category !== undefined) notifySession(category, item.sessionID)
       const at = now()
       const next = applySessionEvent(view, item.event, at)
+      if (type === "session.autonomy.updated" && next.autonomy !== view.autonomy &&
+        (typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "data")?.effectiveChanged === true || autonomyCategories.some((category) => next.autonomy?.[category] !== view?.autonomy?.[category]) ||
+          (next.autonomy?.defer === undefined) !== (view.autonomy?.defer === undefined))) readEffective = true
       const ended = type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted"
       const eventData = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "data") : undefined
       if (type === "session.input.admitted" || type === "session.input.promoted") {
@@ -1152,6 +1156,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       teamCues,
     }))
     })
+    if (view) reconcileGoalDraft(view.id, view.autonomy?.goalRequest)
     if (items.some((item) => {
       if (item.sessionID !== container.state.activeSessionID || typeof item.event !== "object" || item.event === null) return false
       const type = Reflect.get(item.event, "type")
@@ -1165,9 +1170,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (items.some((item) => typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "type") === "session.compaction.started") &&
       container.state.activeSessionID !== undefined) void loadCompactionHistory(container.state.activeSessionID, selectionToken)
     if (gap) void resyncSelected()
-    if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID && isGoalSteerAdmission(item.event)) &&
-      goalRequests(container.state.activeSessionID).some((mutation) => mutation.state !== "failed")) void refreshAutonomy(transport, container.state.activeSessionID, selectionToken)
-    if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID && isSessionStateNotice(item.event)))
+    if (transport !== undefined && container.state.activeSessionID !== undefined && (readEffective || items.some((item) => item.sessionID === container.state.activeSessionID && isSessionStateNotice(item.event))))
       void refreshAutonomy(transport, container.state.activeSessionID, selectionToken)
     if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID && changesReviewItems(item.event)))
       void loadReview(transport, container.state.activeSessionID, selectionToken)
@@ -1532,6 +1535,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       clearPendingLatency()
       latency.clear()
       goalsInFlight.clear()
+      submittedGoals.clear()
       clearImageSources()
       clearCatalogs()
       cancelFamilyRefresh?.()
@@ -1618,8 +1622,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const jobID = mutation.kind === "compact" && typeof mutation.input.id === "string" ? mutation.input.id : undefined
     const jobSettled = jobID === undefined ? undefined : new Promise<RemoteRequestOutcome>((resolve) => compactionWaiters.set(jobID, resolve))
     const answered = active.request(operation, { sessionID: options.sessionID, input,
-      ...((operation === "session.autonomy.set" && typeof input.goal === "string")
-        ? { timeoutMs: RemoteLimits.goalSetTimeoutMs } : operation === "session.compact" || operation === "session.switchModel"
+      ...(operation === "session.compact" || operation === "session.switchModel"
           ? { timeoutMs: RemoteLimits.compactionTimeoutMs } : {}) })
     const settled = await (jobSettled === undefined ? answered : Promise.race([answered, jobSettled]))
     if (jobID !== undefined && settled.status === "ok" && settled.value !== undefined) {
@@ -1888,17 +1891,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const failure = [autonomy, permissions, guardrails, forms].find(
         (outcome) => outcome.status !== "ok",
       )
+      const incoming = autonomy.status === "ok" ? readAutonomy(autonomy.value) : undefined
       setState({
-        view:
-          autonomy.status === "ok"
-            ? { ...withDecisions, autonomy: readAutonomy(autonomy.value) }
-            : withDecisions,
+        view: incoming && (incoming.revision ?? -1) >= (withDecisions.autonomy?.revision ?? -1)
+          ? { ...withDecisions, autonomy: incoming } : withDecisions,
         ...(notice === undefined
           ? failure === undefined
             ? {}
             : { notice: describeOutcome(failure, "Session state") }
           : { notice }),
       })
+      reconcileGoalDraft(sessionID, container.state.view?.autonomy?.goalRequest)
     } finally {
       requestReads.delete(requestsDuringRead)
     }
@@ -3024,6 +3027,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     clearPendingLatency()
     latency.clear()
     goalsInFlight.clear()
+    submittedGoals.clear()
     if (!retainMachineOffline) {
       offlineDeviceID = undefined
       endOfflineEpisode()
@@ -3424,6 +3428,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     connect: (deviceID) => {
       writeRememberedMachine(storage, deviceID)
       goalsInFlight.clear()
+      submittedGoals.clear()
       capturedUnsupported = false
       resetCapturedRefresh()
       resetTaskCosts()
@@ -4104,7 +4109,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       const mutation = container.state.mutations.find((entry) => entry.id === id)
       if (!mutation) return
-      await request({ ...mutation, state: "sending", detail: undefined }, { sessionID: mutation.sessionID })
+      const outcome = await request({ ...mutation, state: "sending", detail: undefined }, { sessionID: mutation.sessionID })
+      if (mutation.sessionID && isGoalSetting(mutation)) applyAutonomyResponse(outcome, mutation.sessionID)
     },
     dismissMutation: (id) => {
       const progress = sends.get(id)
@@ -4374,13 +4380,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         setState({ notice: "A goal is already being set for this Session." })
         return false
       }
-      goalsInFlight.add(sessionID)
-      void applyGoal(sessionID, text).finally(() => goalsInFlight.delete(sessionID))
+      const submission = Symbol()
+      goalsInFlight.set(sessionID, submission)
+      void applyGoal(sessionID, text).finally(() => {
+        if (goalsInFlight.get(sessionID) === submission) goalsInFlight.delete(sessionID)
+      })
       return true
     },
     stopGoal: async () => {
       const sessionID = container.state.activeSessionID
       if (sessionID === undefined) return
+      const revision = container.state.view?.autonomy?.revision
       const outcome = await request(
         {
           id: `goal_stop_${now()}`,
@@ -4389,7 +4399,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           state: "sending",
           sessionID,
           operation: "session.autonomy.set",
-          input: { goal: null },
+          input: { goal: null, ...(revision === undefined ? {} : { expectedRevision: revision }) },
         },
         { sessionID },
       )
@@ -4412,6 +4422,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       clearPendingLatency()
       latency.dispose()
       goalsInFlight.clear()
+      submittedGoals.clear()
       const abandoned = new Set(sends.keys())
       sends.clear()
       clearImageSources()
@@ -4519,6 +4530,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     setState({ view: replaceRequests(view, view.requests.filter((request) => request.id !== requestID)) })
   }
 
+  function reconcileGoalDraft(sessionID: string, request: SessionAutonomyView["goalRequest"]) {
+    const submitted = submittedGoals.get(sessionID)
+    if (!submitted || !request || request.generation < submitted.generation) return
+    if (request.generation === submitted.generation && request.text === submitted.text) {
+      if (request.status === "accepted" || request.status === "generating") return
+      if (request.status === "failed" && request.failure !== "superseded" && !(container.state.drafts[sessionID] ?? "").length)
+        setState({ drafts: { ...container.state.drafts, [sessionID]: `/goal ${submitted.text}` } })
+    }
+    submittedGoals.delete(sessionID)
+  }
+
   const applyAutonomyResponse = (outcome: RemoteRequestOutcome, sessionID: string) => {
     if (outcome.status !== "ok") return
     const autonomy = readAutonomyFromResponse(outcome.value)
@@ -4527,7 +4549,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     // The response belongs to the session that asked. A selection that replaced it
     // owns the view now and must not take this autonomy.
     if (view === undefined || view.id !== sessionID) return
+    if ((autonomy.revision ?? -1) < (view.autonomy?.revision ?? -1)) return
     setState({ view: { ...view, autonomy }, notice: undefined })
+    reconcileGoalDraft(sessionID, autonomy.goalRequest)
   }
 
   const modeRequests = (sessionID: string) => container.state.mutations.filter((mutation) =>
@@ -4547,7 +4571,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const token = selectionToken
     const owner = transport
     const deviceID = container.state.activeDeviceID
-    const id = `goal_${now()}`
+    const previous = container.state.view?.autonomy?.goalRequest
+    const same = previous?.text === text && (previous.status === "accepted" || previous.status === "generating" ||
+      previous.status === "active" && container.state.view?.autonomy?.goal?.status === "active")
+    const generation = same ? previous.generation : (previous?.generation ?? 0) + 1
+    submittedGoals.set(sessionID, { generation, text })
+    const id = `goal_${crypto.randomUUID()}`
     setState({ mutations: container.state.mutations.filter((mutation) => !goalRequests(sessionID).includes(mutation)) })
     const outcome = await request(
       {
@@ -4557,7 +4586,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         state: "sending",
         sessionID,
         operation: "session.autonomy.set",
-        input: { goal: text },
+        input: { goal: text, generation },
       },
       { sessionID },
     )

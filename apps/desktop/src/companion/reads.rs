@@ -92,7 +92,17 @@ impl Snapshot {
             }
             Output::Shell(result) => self.shell = into_read(result),
             Output::Changes(result) => self.changes = into_read(result),
-            Output::Context(result) => self.context = into_read(result),
+            Output::Context(result) => {
+                self.context = into_read(result.map(|mut context| {
+                    if let Some((revision, state)) = &self.latest_autonomy
+                        && let Ok(policy) = &mut context.policy
+                        && let Err(error) = policy.project(*revision, state)
+                    {
+                        context.policy = Err(error.to_string());
+                    }
+                    context
+                }));
+            }
             Output::Bridges(result) => self.bridges = into_read(result),
         }
     }

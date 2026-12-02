@@ -1,6 +1,7 @@
 use crate::LosslessString;
 pub const DURABLE: &[&str] = &[
     "session.created.2",
+    "session.autonomy.updated.1",
     "session.dots.access.changed.1",
     "session.agent.selected.1",
     "session.model.selected.1",

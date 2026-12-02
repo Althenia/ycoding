@@ -36,9 +36,12 @@ pub struct Environment {
 
 pub type Provider = Arc<dyn Fn(&location::Ref) -> Option<Environment> + Send + Sync>;
 
+type SessionProvider =
+    dyn Fn(&session::Info) -> Option<(Environment, Arc<dyn Send + Sync>)> + Send + Sync;
+
 pub struct Service {
     store: store::Service,
-    provider: Provider,
+    provider: Arc<SessionProvider>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +53,22 @@ pub enum Error {
 
 impl Service {
     pub fn new(store: store::Service, provider: Provider) -> Self {
-        Self { store, provider }
+        Self::for_session(store, move |info| {
+            Some((provider(&info.location)?, Arc::new(())))
+        })
+    }
+
+    pub fn for_session(
+        store: store::Service,
+        provider: impl Fn(&session::Info) -> Option<(Environment, Arc<dyn Send + Sync>)>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            store,
+            provider: Arc::new(provider),
+        }
     }
 
     pub async fn synthesize(
@@ -135,7 +153,7 @@ impl Service {
         if cancellation.is_cancelled() {
             return Err(Error::Interrupted);
         }
-        let environment = (self.provider)(&session.location).ok_or(Error::ModelUnavailable)?;
+        let (environment, _lease) = (self.provider)(session).ok_or(Error::ModelUnavailable)?;
         if environment.location != session.location {
             return Err(Error::ModelUnavailable);
         }

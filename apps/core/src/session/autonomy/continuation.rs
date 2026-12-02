@@ -85,10 +85,12 @@ pub async fn continue_goal(
     else {
         return Ok(None);
     };
-    Ok(Some(prepared.admit(sessions, session_id).await?))
+    prepared.admit(sessions, session_id).await
 }
 
 pub(crate) struct PreparedContinuation {
+    revision: i64,
+    generation: Option<u64>,
     goal: Goal,
     text: String,
     recovery: Option<(String, String)>,
@@ -103,13 +105,10 @@ pub(crate) async fn prepare_continuation(
     active_shell: bool,
 ) -> Result<Option<PreparedContinuation>, Error> {
     let snapshot = autonomy.snapshot(session_id)?;
-    let Some(goal) = snapshot.state.goal.filter(Goal::is_active) else {
+    let Some(goal) = snapshot.state.goal.clone().filter(Goal::is_active) else {
         return Ok(None);
     };
-    if sessions
-        .get(session_id)?
-        .is_none_or(|session| session.scope == session::Scope::Standalone)
-    {
+    if sessions.get(session_id)?.is_none() {
         return Ok(None);
     }
     let wait = if has_active_child(sessions, session_id)? {
@@ -142,14 +141,12 @@ pub(crate) async fn prepare_continuation(
     else {
         return Ok(None);
     };
-    let advanced = autonomy
-        .advance_if_current(session_id, snapshot.sequence)
-        .await?;
-    let State { goal, .. } = advanced.state;
-    let Some(goal) = goal.filter(|goal| advanced.applied && goal.is_active()) else {
+    let Some(goal) = snapshot.state.advance().and_then(|next| next.goal) else {
         return Ok(None);
     };
     Ok(Some(PreparedContinuation {
+        revision: snapshot.sequence,
+        generation: snapshot.state.goal_request.map(|r| r.generation),
         goal,
         text,
         recovery: None,
@@ -168,10 +165,7 @@ pub(crate) async fn prepare_failure(
     if !snapshot.state.goal.as_ref().is_some_and(Goal::is_active) {
         return Ok(None);
     }
-    let Some(session) = sessions
-        .get(session_id)?
-        .filter(|session| session.scope != session::Scope::Standalone)
-    else {
+    let Some(session) = sessions.get(session_id)? else {
         return Ok(None);
     };
     let assistant = match sessions.latest(session_id, "assistant")? {
@@ -242,6 +236,8 @@ pub(crate) async fn prepare_failure(
         .await
         .unwrap_or(fallback);
     Ok(Some(PreparedContinuation {
+        revision: recorded.revision,
+        generation: recorded.state.goal_request.map(|r| r.generation),
         goal,
         text,
         recovery: Some((fingerprint, condition)),
@@ -313,7 +309,7 @@ impl PreparedContinuation {
         self,
         sessions: &store::Service,
         session_id: &session::Id,
-    ) -> Result<Admitted, Error> {
+    ) -> Result<Option<Admitted>, Error> {
         let identity = match &self.recovery {
             Some((fingerprint, condition)) => format!(
                 "{}\0recover\0{fingerprint}\0{condition}",
@@ -325,6 +321,10 @@ impl PreparedContinuation {
                 self.goal.iteration
             ),
         };
+        let identity = self.generation.map_or_else(
+            || identity.clone(),
+            |n| format!("{identity}\0generation\0{n}"),
+        );
         let id = session_message::Id::new(format!("msg_goal_{}", &sha256(&identity)[..24]))
             .map_err(|error| ycoding_store::Error::Record(Box::new(error)))?;
         let input = session_pending::Message::decode(
@@ -366,15 +366,47 @@ impl PreparedContinuation {
                 .finish(),
         )
         .map_err(|error| ycoding_store::Error::Record(Box::new(error)))?;
-        Ok(sessions
-            .admit_input(Request {
-                id,
-                session_id: session_id.clone(),
-                input,
-                event_id: random_event_id()?,
-                created: chrono::Utc::now().timestamp_millis(),
-            })
-            .await?)
+        let request = Request {
+            id,
+            session_id: session_id.clone(),
+            input,
+            event_id: random_event_id()?,
+            created: chrono::Utc::now().timestamp_millis(),
+        };
+        // A stop, replacement or restart can intervene while a steer is generated
+        // or the finishing runner settles. Fence admission in the inbox transaction.
+        let _inbox = super::inbox(&sessions.client, session_id).await;
+        let admitted = sessions
+            .client
+            .submit(move |tx| {
+                let Some(row) = tx.get::<ycoding_store::session::SessionTable>(
+                    &crate::session::key(request.session_id.as_lossless()),
+                )?
+                else {
+                    return Ok(None);
+                };
+                if row.autonomy_revision != self.revision {
+                    return Ok(None);
+                }
+                let state = State::read(row.autonomy.as_ref());
+                if self.recovery.is_none() {
+                    let Some(next) = state.advance() else {
+                        return Ok(None);
+                    };
+                    super::service::publish_state(tx, &row, &next, request.created, false)?;
+                }
+                let (pending, fresh) = crate::session::pending::admit_in(tx, &request, &None)?;
+                Ok(Some(Admitted {
+                    pending,
+                    fresh,
+                    wake: row.revert.is_none(),
+                }))
+            })?
+            .await?;
+        if admitted.is_some() {
+            Service::new(sessions.client.clone()).notify_tree(session_id)?;
+        }
+        Ok(admitted)
     }
 }
 
