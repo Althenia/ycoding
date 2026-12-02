@@ -65,13 +65,12 @@ def api(frontend, environment, directory, *args, transport=("--standalone",)):
 
 @contextmanager
 def candidate(runtime, environment, project, root):
-    password = "synthetic-rehearsal-password"
-    authorization = base64.b64encode(f"ycoding:{password}".encode()).decode()
+    authorization = base64.b64encode(f"ycoding:{environment['YCODING_PASSWORD']}".encode()).decode()
     with TemporaryFile() as diagnostics:
         with subprocess.Popen(
             [str(runtime), "serve", "--stdio", "--port", "0"],
             cwd=project,
-            env=dict(environment, YCODING_PASSWORD=password),
+            env=environment,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=diagnostics,
@@ -147,6 +146,7 @@ def rehearse(root):
     target_dir = Path(environment.get("CARGO_TARGET_DIR", repo / "rust" / "target"))
     native = target_dir / "debug" / ("ycoding-runtime.exe" if sys.platform == "win32" else "ycoding-runtime")
     assert native.is_file(), f"Candidate runtime is missing at {native}"
+    environment["YCODING_PASSWORD"] = "synthetic-rehearsal-password"
     client_environment = dict(environment, XDG_DATA_HOME=str(root / "candidate-client"))
     for _ in range(2):
         with candidate(native.resolve(), environment, project, root) as transport:
