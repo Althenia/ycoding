@@ -267,20 +267,31 @@ pub fn system_with_paths(
         Some(system) => system.clone(),
         None => {
             let name = family_prompt(catalog, selection, saved).unwrap_or("base.md");
+            let template = SYSTEM_PROMPT_SEEDS
+                .iter()
+                .find(|(file, _)| *file == name)
+                .expect("registered system prompt")
+                .1;
             if let Some(paths) = paths {
-                crate::resources::agent::prompts::load(
-                    &paths.configuration,
-                    paths.repository.as_deref(),
-                    name,
-                )?
-                .into()
+                use crate::resources::{agent::prompts, config::Roots, discovery};
+                let load =
+                    || prompts::load(&paths.configuration, paths.repository.as_deref(), name);
+                match load() {
+                    Err(discovery::Error::Io { cause, .. })
+                        if name != "base.md" && cause.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        Roots::materialize_family_prompt(
+                            &paths.configuration,
+                            paths.repository.as_deref(),
+                            name,
+                            template,
+                        )?;
+                        load()?.into()
+                    }
+                    result => result?.into(),
+                }
             } else {
-                SYSTEM_PROMPT_SEEDS
-                    .iter()
-                    .find(|(file, _)| *file == name)
-                    .expect("registered system prompt")
-                    .1
-                    .into()
+                template.into()
             }
         }
     };

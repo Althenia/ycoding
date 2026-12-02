@@ -85,7 +85,8 @@ impl Globals {
                 .map_err(|_| unavailable("Claude account source"))?,
             auth::Client::provider("anthropic", env!("CARGO_PKG_VERSION"))
                 .map_err(|_| unavailable("Claude account store"))?,
-        );
+        )
+        .with_cli_environment(&production.configuration.env);
         let quota =
             model::quota::Service::new(credentials.clone(), model::quota::Endpoints::provider())
                 .map_err(|_| unavailable("provider usage"))?

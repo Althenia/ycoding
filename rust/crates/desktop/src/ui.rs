@@ -352,30 +352,31 @@ pub struct DesktopUpdate {
     pub desktop_artifacts_listed: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
-impl DesktopUpdate {
-    pub(crate) fn install_blocker(&self) -> Option<&'static str> {
-        if !self.available {
-            return None;
-        }
-        Some(if self.desktop_artifacts_listed {
-            "This build checks for updates. Install the new version from the release page."
-        } else {
-            "This release does not list both the Desktop archive and its checksum manifest."
-        })
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DesktopUpdates {
     pub latest: Option<DesktopUpdate>,
     pub checking: bool,
     pub error: Option<String>,
+    pub installing: bool,
+    pub installed: bool,
 }
 
 impl DesktopUpdates {
+    pub(crate) fn install_blocker(&self, phase: &ConnectionPhase) -> Option<&'static str> {
+        let release = self.latest.as_ref().filter(|release| release.available)?;
+        if !release.desktop_artifacts_listed {
+            Some("This release does not list both the Desktop archive and its checksum manifest.")
+        } else if !crate::updates::supported() {
+            Some("In-app updates require a signed Apple silicon Desktop installation.")
+        } else if !matches!(phase, ConnectionPhase::Idle) {
+            Some("Disconnect from the backend before installing the update.")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn start(&mut self) -> bool {
-        if self.checking {
+        if self.checking || self.installing || self.installed {
             return false;
         }
         self.checking = true;
@@ -405,26 +406,6 @@ mod desktop_update_tests {
             notes: "Synthetic release notes".into(),
             desktop_artifacts_listed: true,
         };
-        assert_eq!(
-            result.install_blocker(),
-            Some("This build checks for updates. Install the new version from the release page.")
-        );
-        assert_eq!(
-            DesktopUpdate {
-                desktop_artifacts_listed: false,
-                ..result.clone()
-            }
-            .install_blocker(),
-            Some("This release does not list both the Desktop archive and its checksum manifest.")
-        );
-        assert_eq!(
-            DesktopUpdate {
-                available: false,
-                ..result.clone()
-            }
-            .install_blocker(),
-            None
-        );
         let mut updates = DesktopUpdates::default();
         assert!(updates.start());
         updates.finish(Ok(result.clone()));
@@ -1342,6 +1323,7 @@ pub enum Intent {
         forward: bool,
     },
     CheckForUpdates,
+    InstallDesktopUpdate(String),
     ReadBackendSettings {
         revision: u64,
         source: ModelSource,

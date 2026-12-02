@@ -24,8 +24,10 @@ pub(crate) enum Block {
     Code {
         language: String,
         text: String,
+        quote_depth: usize,
     },
     Table {
+        quote_depth: usize,
         alignment: Vec<Alignment>,
         header: Vec<Text>,
         rows: Vec<Vec<Text>>,
@@ -43,6 +45,17 @@ pub(crate) fn language_label(language: &str) -> &'static str {
         "sh" | "bash" | "shell" | "zsh" => "Bash",
         _ => "Code",
     }
+}
+
+pub(crate) fn code_scroll_target(key: &str, offset: f32, maximum: f32) -> Option<f32> {
+    let target = match key {
+        "left" => offset + 40.,
+        "right" => offset - 40.,
+        "home" => 0.,
+        "end" => -maximum,
+        _ => return None,
+    };
+    Some(target.clamp(-maximum, 0.))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +163,13 @@ pub(crate) struct Link {
     pub target: url::Url,
 }
 
+impl Link {
+    pub(crate) fn label<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.range.clone())
+            .filter(|label| !label.trim().is_empty())
+    }
+}
+
 fn allowed_target(raw: &str) -> Option<url::Url> {
     let url = url::Url::parse(raw).ok()?;
     matches!(url.scheme(), "http" | "https" | "mailto").then_some(url)
@@ -234,7 +254,11 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                     if text.ends_with('\n') {
                         text.pop();
                     }
-                    blocks.push(Block::Code { language, text });
+                    blocks.push(Block::Code {
+                        language,
+                        text,
+                        quote_depth,
+                    });
                 }
                 Event::Text(text) => source.push_str(&text),
                 _ => {}
@@ -293,6 +317,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                 }) = table.take()
                 {
                     blocks.push(Block::Table {
+                        quote_depth,
                         alignment,
                         header,
                         rows,
@@ -445,6 +470,7 @@ mod tests {
         let [
             Block::Text { text: before, .. },
             Block::Table {
+                quote_depth: 0,
                 alignment,
                 header,
                 rows,
@@ -504,6 +530,46 @@ mod tests {
     }
 
     #[test]
+    fn nested_quote_preserves_fences_and_table_cells_without_changing_copy_text() {
+        let blocks = parse(
+            ">> ```js\n>>   const x = 1;\n>> \n>> ```\n>\n> | Left | Right |\n> | --- | --- |\n> | 1 | 2 |\n\nAfter",
+        );
+        let [
+            Block::Code {
+                quote_depth: 2,
+                language,
+                text,
+            },
+            Block::Table {
+                quote_depth: 1,
+                header,
+                rows,
+                ..
+            },
+            Block::Text { text: after, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected reasoning blocks {blocks:?}");
+        };
+        assert_eq!(language, "js");
+        assert_eq!(text, "  const x = 1;\n");
+        assert_eq!(header[0].value, "Left");
+        assert_eq!(rows[0][1].value, "2");
+        assert_eq!(after, "After");
+    }
+
+    #[test]
+    fn fenced_code_keyboard_scroll_stays_in_the_measured_range() {
+        assert_eq!(code_scroll_target("right", 0., 100.), Some(-40.));
+        assert_eq!(code_scroll_target("right", -90., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("left", -20., 100.), Some(0.));
+        assert_eq!(code_scroll_target("end", 0., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("home", -100., 100.), Some(0.));
+        assert_eq!(code_scroll_target("right", 0., 0.), Some(0.));
+        assert_eq!(code_scroll_target("tab", 0., 100.), None);
+    }
+
+    #[test]
     fn json_fence_matches_bun_roles_and_preserves_all_source_bytes() {
         use JsonSyntax::*;
         let text = r#"// note
@@ -557,6 +623,24 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_labels_preserve_unicode_and_exclude_unsafe_link_targets() {
+        let blocks = parse(
+            "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+        );
+        let [Block::Text { text, links, .. }] = blocks.as_slice() else {
+            panic!("expected one reasoning paragraph");
+        };
+        assert_eq!(
+            links
+                .iter()
+                .filter_map(|link| link.label(text))
+                .collect::<Vec<_>>(),
+            ["🧪 source", "✉ mail"]
+        );
+        assert_eq!(links[0].label("short"), None);
+    }
+
+    #[test]
     fn reasoning_links_keep_selectable_labels_and_allow_only_web_and_mail_targets() {
         let blocks = parse(
             "[**🧪 docs**](https://example.test/a) [mail](mailto:user@example.test) [blocked](javascript:alert) [local](file:///etc/hosts)",
@@ -593,6 +677,7 @@ mod tests {
             Block::Code {
                 language,
                 text: code,
+                quote_depth: 0,
             },
             Block::Text { text: html, .. },
         ] = blocks.as_slice()

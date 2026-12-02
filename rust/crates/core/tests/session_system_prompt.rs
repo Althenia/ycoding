@@ -165,24 +165,22 @@ fn installed_system_prompt_and_canonical_agents_file_feed_the_same_prefix() {
     let repo = directory.join("repository");
     fs::create_dir_all(repo.join("prompts")).unwrap();
     let config_prompt = roots.config.join("prompts/gpt.md");
-    for (name, content) in [
-        ("base.md", BASE),
-        ("anthropic.md", ANTHROPIC),
-        ("codex.md", CODEX),
-        ("gemini.md", GEMINI),
-        ("gpt.md", GPT),
-        ("kimi.md", KIMI),
-        ("meta.md", META),
-        ("trinity.md", TRINITY),
+    assert!(roots.config.join("prompts/base.md").is_file());
+    for name in [
+        "anthropic",
+        "codex",
+        "gemini",
+        "gpt",
+        "kimi",
+        "meta",
+        "trinity",
     ] {
         assert!(
-            ycoding_core::resources::discovery::markdown::parse(
-                &fs::read_to_string(roots.config.join("prompts").join(name)).unwrap(),
-            )
-            .unwrap()
-            .content
-                == content,
-            "{name}"
+            !roots
+                .config
+                .join("prompts")
+                .join(format!("{name}.md"))
+                .exists()
         );
     }
     fs::write(
@@ -240,11 +238,11 @@ fn installed_system_prompt_and_canonical_agents_file_feed_the_same_prefix() {
         "Repository provider prompt"
     );
     fs::remove_file(repo.join("prompts/gpt.md")).unwrap();
-    assert!(
-        build(update)
-            .unwrap_err()
-            .to_string()
-            .contains(config_prompt.to_str().unwrap())
-    );
+    assert_eq!(texts(build(update).unwrap())[0], GPT);
+    assert!(config_prompt.is_file());
+    assert!(!roots.config.join("prompts/kimi.md").exists());
+    assert!(!roots.config.join("prompts/meta.md").exists());
+    roots.initialize().unwrap();
+    assert!(config_prompt.is_file());
     fs::remove_dir_all(directory).unwrap();
 }

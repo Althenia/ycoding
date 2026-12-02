@@ -174,6 +174,22 @@ impl Service {
         {
             return Err(profile_error());
         }
+        if selection
+            .as_ref()
+            .and_then(|selection| selection.profile.as_ref())
+            .is_none()
+            && snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.credential.as_ref())
+                .is_some_and(|row| {
+                    super::auth::claude::ensure_inference_profile(row)
+                        == Err(credential::Error::ClaudeCliUnavailable)
+                })
+        {
+            return Err(unavailable(
+                "Select the named Claude Code profile for this model",
+            ));
+        }
         let contextual = catalog
             .for_connection(
                 &selected,
