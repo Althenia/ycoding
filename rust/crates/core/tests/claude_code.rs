@@ -366,7 +366,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     assert_eq!(binding.profile, ProfileName("One".into()));
     assert!(!profile.join("prompt").exists());
     let calls = Arc::new(AtomicU64::new(0));
-    let _registration = if official_sdk.is_some() {
+    let registration = if official_sdk.is_some() {
         use ycoding_core::tools::registry::{DynamicTool, Options};
         let invoked = calls.clone();
         let tool = Arc::new(DynamicTool::new(
@@ -428,6 +428,25 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     assert_eq!(std::fs::read_to_string(profile.join("pid")).ok(), pid);
     if official_sdk.is_some() {
         use ycoding_core::session::run_coordinator::{Error, InterruptReason};
+        drop(registration);
+        std::fs::remove_file(profile.join("use-tool")).unwrap();
+        admit_prompt(
+            &store,
+            "msg_new_tools",
+            "evt_new_tools",
+            "Use the updated tools",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(15), coordinator.run(&session))
+            .await
+            .expect("Claude fixture completes after the tool list changes")
+            .unwrap();
+        let restarted_pid = std::fs::read_to_string(profile.join("pid")).unwrap();
+        assert_ne!(Some(restarted_pid.as_str()), pid.as_deref());
+        let replay = std::fs::read_to_string(profile.join("prompt")).unwrap();
+        assert!(replay.contains("Previous YCoding conversation"));
+        assert!(replay.ends_with("Current user request:\nUse the updated tools"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         std::fs::write(profile.join("hold"), "").unwrap();
         admit_prompt(&store, "msg_stop", "evt_stop", "Hold this fixture").await;
         let running = {
@@ -454,7 +473,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
             running.await.unwrap(),
             Err(Error::Interrupted(InterruptReason::User))
         ));
-        let pid = pid.unwrap();
+        let pid = restarted_pid;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let output = tokio::process::Command::new("ps")
