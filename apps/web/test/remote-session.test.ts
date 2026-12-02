@@ -37,7 +37,7 @@ type Harness = {
   readonly flush: () => Promise<void>
   readonly runUntil: (predicate: () => boolean, attempts?: number) => Promise<void>
   readonly stop: () => Promise<void>
-  readonly expireRequest: () => void
+  readonly expireRequest: (beforeExpire?: () => void) => Promise<void>
   readonly probes: { readonly delays: () => number[]; readonly fireNext: () => Promise<number | undefined> }
   readonly page: { readonly hide: () => void; readonly show: () => void; readonly online: () => void }
 }
@@ -65,7 +65,7 @@ async function harness(options: {
   guardrailRequests?: readonly unknown[]
   forms?: readonly unknown[]
   now?: () => number
-  monotonicNow?: () => number
+  clock?: { now: number }
   heldDeadlineMs?: number
   paceLongTimers?: boolean
   requestTimeoutMs?: number
@@ -88,8 +88,15 @@ async function harness(options: {
   const page = { hidden: false }
   const listen = (type: string, listener: EventListenerOrEventListenerObject) => { if (typeof listener === "function") listeners[type as keyof typeof listeners]?.add(listener) }
   const unlisten = (type: string, listener: EventListenerOrEventListenerObject) => { if (typeof listener === "function") listeners[type as keyof typeof listeners]?.delete(listener) }
+  const clock = options.clock
+  const scheduled = new Set<{ at: number; callback: () => void }>()
   const requestDeadlines = new Set<() => void>()
   const schedule = (callback: () => void, ms = 0) => {
+    if (clock) {
+      const timer = { at: clock.now + ms, callback }
+      scheduled.add(timer)
+      return () => { scheduled.delete(timer) }
+    }
     if (ms === options.heldDeadlineMs) {
       requestDeadlines.add(callback)
       return () => { requestDeadlines.delete(callback) }
@@ -114,6 +121,12 @@ async function harness(options: {
   const flush = async () => {
     await relay.delivered()
     await Bun.sleep(15)
+    if (clock) {
+      clock.now += 100
+      for (const timer of [...scheduled]) {
+        if (timer.at <= clock.now && scheduled.delete(timer)) timer.callback()
+      }
+    }
     const pending = timers.splice(0)
     for (const callback of pending) callback()
   }
@@ -128,7 +141,7 @@ async function harness(options: {
     window: { addEventListener: listen, removeEventListener: unlisten },
     batchMs: 20,
     now: options.now ?? (() => 1_000),
-    ...(options.monotonicNow === undefined ? {} : { monotonicNow: options.monotonicNow }),
+    ...(clock === undefined ? {} : { monotonicNow: () => clock.now }),
     createMessageID: () => "msg_local_1",
     ...(options.latencyUploadIntervalMs === undefined ? {} : { latencyUploadIntervalMs: options.latencyUploadIntervalMs }),
   })
@@ -149,10 +162,12 @@ async function harness(options: {
       longTimers.forEach(clearTimeout)
       await relay.stop()
     },
-    expireRequest: () => {
+    expireRequest: async (beforeExpire) => {
+      await waitFor(() => requestDeadlines.size === 1)
       expect(requestDeadlines.size).toBe(1)
       const [expire] = requestDeadlines
       requestDeadlines.delete(expire!)
+      beforeExpire?.()
       expire!()
     },
     probes: {
@@ -564,7 +579,7 @@ describe("remote store integration", () => {
       const jobID = test.relay.requests.find((request) => request.operation === "session.compact")!.input!.id as string
       test.relay.pushEvent("ses_a", { type: "session.compaction.started", data: { sessionID: "ses_a", jobID }, created: 10 })
       await test.runUntil(() => test.store.state().view?.messages.some((message) => message.kind === "compaction" && message.jobID === jobID) ?? false)
-      test.expireRequest()
+      await test.expireRequest()
       await test.runUntil(() => test.store.latency.snapshot().samples.some((sample) => sample.kind === "request" && sample.operation === "session.compact" && sample.outcome === "unknown"))
       await test.runUntil(() => test.relay.requests.length > 0 && test.store.state().mutations.find((mutation) => mutation.operation === "session.compact")?.state === "sending", 30)
       expect(test.store.state().mutations.find((mutation) => mutation.operation === "session.compact")?.state).toBe("sending")
@@ -589,7 +604,7 @@ describe("remote store integration", () => {
       const jobID = test.relay.requests.find((request) => request.operation === "session.compact")!.input!.id as string
       test.relay.pushEvent("ses_a", { type: "session.compaction.started", data: { sessionID: "ses_a", jobID }, created: 10 })
       await test.runUntil(() => test.store.state().view?.messages.some((message) => message.kind === "compaction" && message.jobID === jobID) ?? false)
-      test.expireRequest()
+      await test.expireRequest()
       await test.runUntil(() => test.store.latency.snapshot().samples.some((sample) => sample.kind === "request" && sample.operation === "session.compact" && sample.outcome === "unknown"))
       test.relay.pushEvent("ses_a", { type: "session.compaction.failed", data: { sessionID: "ses_a", jobID, code: "provider_failed", error: { type: "compaction.failed", message: "Compaction failed: provider_failed" } }, created: 20 })
       await test.runUntil(() => test.store.state().mutations.find((mutation) => mutation.operation === "session.compact")?.state === "failed")
@@ -723,8 +738,8 @@ describe("remote store integration", () => {
 
   test("refreshes failed empty Session inventory without replacing its connection or selected draft", async () => {
     let mode: "failed" | "empty" | "populated" = "failed"
-    let now = 1_000
-    const test = await harness({ monotonicNow: () => now, handler: (request) => {
+    const clock = { now: 1_000 }
+    const test = await harness({ clock, handler: (request) => {
       if (request.operation === "workspace.list") return { ok: true, value: { data: [] } }
       if (request.operation !== "session.list") return "default"
       if (mode === "failed") return { ok: false, code: "invalid_message", message: "Synthetic Session inventory failed" }
@@ -744,13 +759,13 @@ describe("remote store integration", () => {
       const deviceID = test.store.state().activeDeviceID
       const requestsBefore = test.relay.requests.length
       mode = "empty"
-      now += 6_000
+      clock.now += 6_000
       test.store.refreshSessions()
       test.store.refreshSessions()
       await test.runUntil(() => test.store.state().carouselStatus === "ready")
       expect(test.store.state().carouselSessions).toEqual([])
       mode = "populated"
-      now += 6_000
+      clock.now += 6_000
       test.store.refreshSessions()
       await test.runUntil(() => test.store.state().carouselSessions?.some((session) => session.title === "Recovered Session") === true)
       expect(test.store.state().generation).toBe(generation)
@@ -3613,7 +3628,7 @@ describe("remote store integration", () => {
       await flushUntilQuiet(test)
       const pending = test.store.setAutonomous({ answers: "yolo" })
       await waitFor(() => test.relay.requests.some(request => request.operation === "session.autonomy.set"))
-      test.expireRequest()
+      await test.expireRequest()
       expect(await pending).toBe(false)
       await waitFor(() => reads() > before)
       expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set")).toHaveLength(1)
@@ -3705,7 +3720,7 @@ describe("remote store integration", () => {
       await test.store.selectSession("ses_a")
       expect(await test.store.setGoal("Ship the workspace")).toBe(true)
       await waitFor(() => test.relay.requests.some(setsGoal))
-      test.expireRequest()
+      await test.expireRequest()
       await waitFor(() => test.store.state().view?.autonomy?.goal?.status === "active")
       await waitFor(() => test.store.state().drafts.ses_a === "/goal Ship the workspace")
       expect(test.relay.requests.filter(setsGoal)).toHaveLength(1)
@@ -3914,7 +3929,7 @@ describe("remote store integration", () => {
       await test.store.selectSession("ses_a")
       void test.store.setGoal("First objective")
       await waitFor(() => test.relay.requests.some(setsGoal))
-      test.expireRequest()
+      await test.expireRequest()
       await waitFor(() => test.store.state().drafts.ses_a === "/goal First objective")
       expect(await test.store.setGoal("Second objective")).toBe(true)
       await waitFor(() => test.store.state().view?.autonomy?.goal?.text === "Second objective")
@@ -4074,7 +4089,7 @@ describe("remote store integration", () => {
       await test.store.selectSession("ses_a")
       void test.store.setGoal("First objective")
       await waitFor(() => test.relay.requests.some(setsGoal))
-      test.expireRequest()
+      await test.expireRequest()
       await waitFor(() => test.store.state().mutations.some((mutation) => mutation.kind === "goal" && mutation.state === "unknown"))
       expect(await test.store.setGoal("Second objective")).toBe(false)
       expect(test.store.state().notice).toBe("A goal is already being set for this Session.")
