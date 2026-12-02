@@ -1086,11 +1086,12 @@ async fn stashed_mention_picks_restore_into_the_prompt_with_their_offsets() {
             name: "review".into(),
         },
     ];
-    let (saved, _) = stash::toggle(&[], text, &picks, None, "stash_a".into(), 1);
+    let (saved, _) = stash::toggle(&[], text, &picks, &[], None, "stash_a".into(), 1);
     settings::save_stashes(&file, &saved).unwrap();
     let (rest, restored) = stash::toggle(
         &settings::load_stashes(&file),
         "",
+        &[],
         &[],
         None,
         "stash_b".into(),
