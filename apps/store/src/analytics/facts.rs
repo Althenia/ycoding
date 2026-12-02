@@ -30,8 +30,9 @@ pub struct FactTable;
 
 #[derive(Default)]
 pub struct Backfill {
-    source: i64,
-    after: Vec<u8>,
+    pub(crate) source: i64,
+    pub(crate) after: Vec<u8>,
+    pub(crate) workspace_anchor: Option<i64>,
 }
 
 pub struct BackfillTable;
@@ -41,12 +42,19 @@ impl TableSpec for BackfillTable {
     const NAME: &'static str = "usage_fact_backfill";
     const INDEXES: &'static [IndexDefinition] = &[];
 
-    fn primary_key(_: &Backfill) -> Vec<u8> {
+    fn primary_key(row: &Backfill) -> Vec<u8> {
+        if row.workspace_anchor.is_some() {
+            return crate::workspace_view::CONSUMER.as_bytes().to_vec();
+        }
         Vec::new()
     }
 
     fn encode(cursor: &Backfill) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
+        if let Some(anchor) = cursor.workspace_anchor {
+            (-1_i64).encode(&mut bytes)?;
+            anchor.encode(&mut bytes)?;
+        }
         cursor.source.encode(&mut bytes)?;
         bytes.extend_from_slice(&cursor.after);
         Ok(bytes)
@@ -54,12 +62,23 @@ impl TableSpec for BackfillTable {
 
     fn decode(mut bytes: &[u8]) -> Result<Backfill, Error> {
         let source = i64::decode(&mut bytes)?;
+        let (source, workspace_anchor) = if source == -1 {
+            let anchor = i64::decode(&mut bytes)?;
+            let phase = i64::decode(&mut bytes)?;
+            if anchor < 0 || !(0..=4).contains(&phase) {
+                return Err(Error::Incompatible("invalid workspace rebuild state"));
+            }
+            (phase, Some(anchor))
+        } else {
+            (source, None)
+        };
         if source < 0 || bytes.len() > MAX_IDENTITY_BYTES {
             return Err(Error::Incompatible("invalid usage fact backfill cursor"));
         }
         Ok(Backfill {
             source,
             after: bytes.to_vec(),
+            workspace_anchor,
         })
     }
 
@@ -324,6 +343,49 @@ pub struct Consumed {
     pub changed: bool,
 }
 
+const RETIRED: &str = "usage_fact.retired";
+
+fn cursor(tx: &mut Write<'_>, name: &str) -> Result<i64, Error> {
+    Ok(tx
+        .get::<CursorTable>(&cursor_key(name))?
+        .map_or(0, |row| row.sequence))
+}
+
+pub(crate) fn advance(tx: &mut Write<'_>, name: &str, sequence: i64) -> Result<(), Error> {
+    tx.put::<CursorTable>(&Cursor {
+        name: name.into(),
+        sequence,
+    })
+}
+
+pub(crate) fn high_water(tx: &mut Write<'_>) -> Result<i64, Error> {
+    Ok(tx
+        .get::<SequenceTable>(&high_water_key())?
+        .map_or(0, |row| row.high_water))
+}
+
+pub fn retained_floor(snapshot: &Snapshot) -> Result<i64, Error> {
+    Ok(snapshot
+        .get::<CursorTable>(&cursor_key(RETIRED))?
+        .map_or(0, |row| row.sequence))
+}
+
+pub fn behind_floor(snapshot: &Snapshot, name: &str) -> Result<bool, Error> {
+    Ok(snapshot
+        .get::<CursorTable>(&cursor_key(name))?
+        .map_or(0, |row| row.sequence)
+        < retained_floor(snapshot)?)
+}
+
+pub fn needs_rebuild(tx: &mut Write<'_>, name: &str) -> Result<bool, Error> {
+    Ok(cursor(tx, name)? < cursor(tx, RETIRED)?)
+}
+
+pub fn start_rebuild(tx: &mut Write<'_>, name: &str) -> Result<(), Error> {
+    let anchor = high_water(tx)?;
+    advance(tx, name, anchor)
+}
+
 pub fn consume(
     client: &Client,
     name: &'static str,
@@ -331,32 +393,104 @@ pub fn consume(
     apply: fn(&mut Write<'_>, &Fact) -> Result<bool, Error>,
 ) -> Result<Consumed, Error> {
     client
-        .submit(move |tx| {
-            let cursor = tx
-                .get::<CursorTable>(&cursor_key(name))?
-                .map_or(0, |row| row.sequence);
-            let facts =
-                tx.scan::<FactTable>(Bound::Excluded(&key(cursor)), Bound::Unbounded, batch)?;
-            let mut changed = false;
-            for fact in &facts {
-                changed |= apply(tx, fact)?;
+        .submit(move |tx| consume_tx(tx, name, batch, apply))?
+        .wait()
+}
+
+pub(crate) fn consume_tx(
+    tx: &mut Write<'_>,
+    name: &str,
+    batch: usize,
+    apply: fn(&mut Write<'_>, &Fact) -> Result<bool, Error>,
+) -> Result<Consumed, Error> {
+    let start = cursor(tx, name)?;
+    let high_water = high_water(tx)?;
+    if start < cursor(tx, RETIRED)? {
+        return Err(Error::Rejected(
+            "usage fact consumer requires source rebuild",
+        ));
+    }
+    let facts = tx.scan::<FactTable>(Bound::Excluded(&key(start)), Bound::Unbounded, batch)?;
+    let mut sequence = start;
+    let mut changed = false;
+    for fact in &facts {
+        if sequence.checked_add(1) != Some(fact.sequence) {
+            return Err(Error::Incompatible("usage fact journal gap"));
+        }
+        changed |= apply(tx, fact)?;
+        sequence = fact.sequence;
+    }
+    if sequence > high_water || (facts.len() < batch && sequence != high_water) {
+        return Err(Error::Incompatible(
+            "usage fact journal high water mismatch",
+        ));
+    }
+    if sequence != start {
+        advance(tx, name, sequence)?;
+    }
+    Ok(Consumed {
+        position: Position {
+            cursor: sequence,
+            high_water,
+        },
+        changed,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retirement {
+    Idle,
+    Retired(usize),
+    Blocked { notice: Option<String> },
+}
+
+pub fn retire_batch(
+    client: &Client,
+    now: i64,
+    free: impl FnOnce(&std::path::Path) -> Result<u64, Error>,
+) -> Result<Retirement, Error> {
+    use crate::{usage_cells, workspace_view};
+    const BATCH: usize = 100;
+    {
+        let snapshot = client.snapshot()?;
+        let covered = position(&snapshot, usage_cells::CONSUMER)?
+            .cursor
+            .min(position(&snapshot, workspace_view::CONSUMER)?.cursor);
+        if covered <= retained_floor(&snapshot)? || backfilling(&snapshot)? {
+            return Ok(Retirement::Idle);
+        }
+    }
+    if let crate::backup::Status::Blocked { notice } = client.prepare_pruning(now, free)? {
+        return Ok(Retirement::Blocked { notice });
+    }
+    client
+        .submit(|tx| {
+            let covered =
+                cursor(tx, usage_cells::CONSUMER)?.min(cursor(tx, workspace_view::CONSUMER)?);
+            let floor = cursor(tx, RETIRED)?;
+            let high = high_water(tx)?;
+            if floor > high || covered > high {
+                return Err(Error::Incompatible(
+                    "usage fact retirement exceeds high water",
+                ));
             }
-            let sequence = facts.last().map_or(cursor, |fact| fact.sequence);
-            if sequence != cursor {
-                tx.put::<CursorTable>(&Cursor {
-                    name: name.into(),
-                    sequence,
-                })?;
+            if covered <= floor || tx.get::<BackfillTable>(&[])?.is_some() {
+                return Ok(Retirement::Idle);
             }
-            Ok(Consumed {
-                position: Position {
-                    cursor: sequence,
-                    high_water: tx
-                        .get::<SequenceTable>(&high_water_key())?
-                        .map_or(0, |row| row.high_water),
-                },
-                changed,
-            })
+            let through = covered.min(floor.saturating_add(BATCH as i64));
+            let rows = tx.scan::<FactTable>(
+                Bound::Excluded(&key(floor)),
+                Bound::Included(&key(through)),
+                BATCH,
+            )?;
+            if rows.len() as i64 != through - floor {
+                return Err(Error::Incompatible("usage fact retirement gap"));
+            }
+            for fact in &rows {
+                tx.delete::<FactTable>(&key(fact.sequence))?;
+            }
+            advance(tx, RETIRED, through)?;
+            Ok(Retirement::Retired(rows.len()))
         })?
         .wait()
 }

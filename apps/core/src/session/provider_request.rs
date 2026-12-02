@@ -476,30 +476,8 @@ impl Service {
 }
 
 fn instruction_reset_since_previous(tx: &mut Write<'_>, previous: &Request) -> Result<bool, Error> {
-    let prefix = tuple_key(&[
-        KeyPart::String(&previous.session_id),
-        KeyPart::String(&"session.provider.request.recorded.1".into()),
-    ]);
-    let mut after = None;
-    let sequence = loop {
-        let page = tx.index_range::<ycoding_store::session::EventTable>(
-            "event_aggregate_type_seq_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Descending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
-        if let Some(event) = page.iter().find(|entry| matches!(&entry.record.data, JsonValue::Object(fields) if fields.get(&"id".into()) == Some(&JsonValue::String(previous.id.clone())))) {
-            break event.record.seq;
-        }
-        let Some(last) = page.last() else {
-            return Ok(false);
-        };
-        after = Some(last.cursor.clone());
+    let Some(sequence) = previous_request_position(tx, previous)? else {
+        return Ok(false);
     };
     for kind in ["session.moved.1", "session.revert.committed.1"] {
         let prefix = tuple_key(&[
@@ -525,6 +503,54 @@ fn instruction_reset_since_previous(tx: &mut Write<'_>, previous: &Request) -> R
         }
     }
     Ok(false)
+}
+
+fn previous_request_position(tx: &mut Write<'_>, previous: &Request) -> Result<Option<i64>, Error> {
+    if let Some(position) = tx.get::<ycoding_store::resources::KvTable>(&key(
+        &ycoding_store::session::request_position_key(&previous.session_id),
+    ))? {
+        let path = ycoding_schema::JsonPath::default();
+        let position = ObjectDecoder::new(position.value.value(), &path).map_err(record_error)?;
+        if position
+            .field::<LosslessString>("id")
+            .map_err(record_error)?
+            == previous.id
+        {
+            return position
+                .field::<LosslessString>("seq")
+                .map_err(record_error)?
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|s| *s >= 0)
+                .map(Some)
+                .ok_or(Error::Rejected("invalid provider request event position"));
+        }
+    }
+    let prefix = tuple_key(&[
+        KeyPart::String(&previous.session_id),
+        KeyPart::String(&"session.provider.request.recorded.1".into()),
+    ]);
+    let mut after = None;
+    loop {
+        let page = tx.index_range::<ycoding_store::session::EventTable>(
+            "event_aggregate_type_seq_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Descending,
+                after: after.as_ref(),
+                limit: 128,
+            },
+        )?;
+        if let Some(event) = page.iter().find(|entry| matches!(&entry.record.data, JsonValue::Object(fields) if fields.get(&"id".into()) == Some(&JsonValue::String(previous.id.clone())))) {
+            return Ok(Some(event.record.seq));
+        }
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
+        after = Some(last.cursor.clone());
+    }
 }
 
 fn compaction_since_previous(tx: &mut Write<'_>, previous: &Request) -> Result<bool, Error> {

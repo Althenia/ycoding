@@ -190,6 +190,62 @@ impl Completion {
     }
 }
 
+pub(super) fn unchecked_declaration(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    terminal: i64,
+) -> Result<bool, Error> {
+    let mut reader = Reader::Snapshot(snapshot);
+    let session = id.as_lossless();
+    if reader
+        .latest(session, COMPLETED)?
+        .is_some_and(|receipt| receipt.seq > terminal)
+    {
+        return Ok(false);
+    }
+    let Some(start) = reader.latest(session, EXECUTION_STARTED)? else {
+        return Ok(false);
+    };
+    let kind = TOOL_INPUT_STARTED.into();
+    let prefix = tuple_key(&[KeyPart::String(session), KeyPart::String(&kind)]);
+    let bound = |seq| {
+        tuple_key(&[
+            KeyPart::String(session),
+            KeyPart::String(&kind),
+            KeyPart::I64(seq),
+        ])
+    };
+    let mut after = None;
+    loop {
+        let rows = snapshot.index_range::<EventTable>(
+            "event_aggregate_type_seq_idx",
+            IndexQuery {
+                lower: Bound::Excluded(&bound(start.seq)),
+                upper: Bound::Included(&bound(terminal)),
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: PAGE,
+            },
+        )?;
+        let Some(last) = rows.last() else {
+            return Ok(false);
+        };
+        if rows
+            .iter()
+            .any(|row| matches!(text(&row.record, "name"), Some("task_complete" | "execute")))
+        {
+            return match candidate(&mut reader, id)? {
+                Some(c) => Ok(reader
+                    .get::<EventTable>(&key(&c.id.as_str().into()))?
+                    .is_none()),
+                None => Ok(false),
+            };
+        }
+        after = Some(last.cursor.clone());
+    }
+}
+
 fn candidate_is_current(
     reader: &mut Reader<'_, '_>,
     jobs: &job::Jobs,

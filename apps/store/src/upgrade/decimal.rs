@@ -291,27 +291,42 @@ fn prior_cell(mut cell: Cell, empty: bool) -> Result<Cell, Error> {
 }
 
 fn validate_current_row(name: &str, key: &[u8], bytes: &[u8]) -> Result<(), Error> {
-    if name == BackfillTable::NAME {
-        let row = BackfillTable::decode(bytes)?;
-        return if key == BackfillTable::primary_key(&row) {
-            Ok(())
-        } else {
-            Err(unproven())
-        };
-    }
     if bytes.first() != Some(&2) || bytes.len() > crate::analytics::ROW_BYTES {
         return Err(unproven());
     }
-    match name {
-        CellTable::NAME => CellTable::decode(bytes).map(|_| ()),
-        LeafTable::NAME => LeafTable::decode(bytes).map(|_| ()),
-        SampleTable::NAME => SampleTable::decode(bytes).map(|_| ()),
-        UnpricedTable::NAME => UnpricedTable::decode(bytes).map(|_| ()),
-        _ => Err(unproven()),
+    let actual = match name {
+        CellTable::NAME => CellTable::primary_key(&CellTable::decode(bytes)?),
+        LeafTable::NAME => LeafTable::primary_key(&LeafTable::decode(bytes)?),
+        SampleTable::NAME => SampleTable::primary_key(&SampleTable::decode(bytes)?),
+        UnpricedTable::NAME => UnpricedTable::primary_key(&UnpricedTable::decode(bytes)?),
+        BackfillTable::NAME => BackfillTable::primary_key(&BackfillTable::decode(bytes)?),
+        _ => return Err(unproven()),
+    };
+    if actual != key {
+        return Err(unproven());
+    }
+    Ok(())
+}
+
+pub(crate) fn repairable_row(name: &str, key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
+    match validate_current_row(name, key, bytes) {
+        Ok(()) => Ok(false),
+        Err(Error::Incompatible("invalid prepared Usage histogram"))
+            if name == SampleTable::NAME =>
+        {
+            let mut sample: Sample = decode_record(bytes, 2)?;
+            sample.count = 1;
+            SampleTable::encode(&sample)?;
+            if SampleTable::primary_key(&sample) != key {
+                return Err(unproven());
+            }
+            Ok(true)
+        }
+        Err(error) => Err(error),
     }
 }
 
-fn validate_current_decimal(read: &ReadTransaction) -> Result<(), Error> {
+pub(crate) fn validate_current_decimal(read: &ReadTransaction) -> Result<(), Error> {
     let cuts = [
         ("backend", 60_000),
         ("backend", 900_000),
@@ -367,6 +382,40 @@ fn validate_current_decimal(read: &ReadTransaction) -> Result<(), Error> {
         }
         validation
     })
+}
+
+pub(super) fn current_layout(read: &ReadTransaction) -> Result<bool, Error> {
+    let mut witnessed = false;
+    for name in [CellTable::NAME, LeafTable::NAME] {
+        let table = read.open_table(definition(name))?;
+        for entry in [table.first()?, table.last()?].into_iter().flatten() {
+            let (key, value) = entry;
+            witnessed = true;
+            if name == CellTable::NAME {
+                let row = decode_record::<Cell>(value.value(), 2)?;
+                if row.counts.len() != cells::COUNTS.len()
+                    || row.amounts.len() != cells::AMOUNTS.len()
+                {
+                    return Ok(false);
+                }
+                if row.key() != key.value() {
+                    return Err(unproven());
+                }
+            } else {
+                let row = decode_record::<Leaf>(value.value(), 2)?;
+                if row.contribution.counts.len() != cells::COUNTS.len()
+                    || row.contribution.amounts.len() != cells::AMOUNTS.len()
+                {
+                    return Ok(false);
+                }
+                if LeafTable::primary_key(&row) != key.value() {
+                    LeafTable::decode(value.value())?;
+                    return Err(unproven());
+                }
+            }
+        }
+    }
+    Ok(witnessed || cells::rebuilding(read)?)
 }
 
 fn prior_decimal_shape(read: &ReadTransaction) -> Result<bool, Error> {
@@ -1196,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_sample_in_the_last_populated_range_refuses_startup_without_writes() {
+    fn invalid_sample_in_the_last_populated_range_defers_unproven_history_without_writes() {
         let fixture = Fixture::new(false);
         let path = fixture.path();
         let catalog = native::catalog(DatabaseKind::Core);
@@ -1218,7 +1267,33 @@ mod tests {
             Outcome::Current
         );
 
-        let database = redb::Database::open(&path).unwrap();
+        damage_last_sample(&path);
+
+        let files = [path.clone(), backup::path(&path), backup::marker(&path)];
+        let before = files.each_ref().map(|file| std::fs::read(file).unwrap());
+        assert_eq!(
+            upgrade::core(&path, options, unexpected_backup).unwrap(),
+            Outcome::Current
+        );
+        assert_eq!(
+            files.each_ref().map(|file| std::fs::read(file).unwrap()),
+            before
+        );
+        let store = Store::open(&path, options, catalog).unwrap();
+        let client = store.client();
+        for _ in 0..100 {
+            assert!(!cells::ready(&client.snapshot().unwrap()).unwrap());
+            match cells::maintain(&client) {
+                Ok(false) => continue,
+                Err(Error::Incompatible("prepared Usage source coverage is unproven")) => return,
+                result => panic!("retained-only history must not be discarded: {result:?}"),
+            }
+        }
+        panic!("missing source coverage was not identified");
+    }
+
+    fn damage_last_sample(path: &Path) {
+        let database = redb::Database::open(path).unwrap();
         let write = database.begin_write().unwrap();
         {
             let mut samples = write.open_table(definition(SampleTable::NAME)).unwrap();
@@ -1242,16 +1317,153 @@ mod tests {
         }
         write.commit().unwrap();
         drop(database);
+    }
 
-        let files = [path.clone(), backup::path(&path), backup::marker(&path)];
-        let before = files.each_ref().map(|file| std::fs::read(file).unwrap());
+    #[test]
+    fn retired_cursor_cannot_discard_migrated_usage_without_source_requests() {
+        use crate::analytics::facts;
+        let fixture = Fixture::new(false);
+        let path = fixture.path();
+        upgrade::core(&path, Options::core(), |_| Ok(u64::MAX)).unwrap();
+        let store =
+            Store::open(&path, Options::core(), native::catalog(DatabaseKind::Core)).unwrap();
+        let client = store.client();
+        while !cells::maintain(&client).unwrap() {}
+        while facts::seed_batch(&client).unwrap() == crate::analytics::Maintenance::Pending {}
+        client
+            .submit(|tx| {
+                facts::append(
+                    tx,
+                    crate::project::ProjectTable::NAME,
+                    vec![1],
+                    facts::Change::Remove,
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        cells::consume(&client).unwrap();
+        while crate::workspace_view::consume(&client)
+            .unwrap()
+            .position
+            .behind()
+            != 0
+        {}
         assert!(matches!(
-            upgrade::core(&path, options, unexpected_backup),
-            Err(Error::Incompatible("invalid prepared Usage histogram"))
+            facts::retire_batch(&client, 0, |_| Ok(u64::MAX)).unwrap(),
+            facts::Retirement::Retired(_)
         ));
+        client
+            .submit(|tx| facts::rewind(tx, cells::CONSUMER))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let before = client
+            .snapshot()
+            .unwrap()
+            .get::<CellTable>(&fixture.key)
+            .unwrap()
+            .unwrap();
+        for _ in 0..100 {
+            assert!(!cells::ready(&client.snapshot().unwrap()).unwrap());
+            let result = cells::maintain(&client);
+            assert_eq!(
+                client
+                    .snapshot()
+                    .unwrap()
+                    .get::<CellTable>(&fixture.key)
+                    .unwrap()
+                    .as_ref(),
+                Some(&before),
+                "retired cursor erased retained-only history"
+            );
+            match result {
+                Err(Error::Incompatible("prepared Usage source coverage is unproven")) => return,
+                Ok(false) => (),
+                other => panic!("unproven Usage was accepted: {other:?}"),
+            }
+        }
+        panic!("unproven retained history was not detected");
+    }
+
+    #[test]
+    fn damaged_histogram_with_a_foreign_key_cannot_authorize_rebuilding() {
+        let fixture = Fixture::new(false);
+        let path = fixture.path();
+        upgrade::core(&path, Options::core(), |_| Ok(u64::MAX)).unwrap();
+        damage_last_sample(&path);
+        let db = redb::Database::open(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut samples = write.open_table(definition(SampleTable::NAME)).unwrap();
+            let value = samples.last().unwrap().unwrap().1.value().to_vec();
+            samples.insert(&[0xff][..], value.as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+        drop(db);
+        let store =
+            Store::open(&path, Options::core(), native::catalog(DatabaseKind::Core)).unwrap();
+        for _ in 0..100 {
+            let result = cells::maintain(&store.client());
+            match result {
+                Ok(false) => continue,
+                Err(Error::Incompatible("retained Usage decimal reconstruction is unproven")) => {
+                    return;
+                }
+                _ => panic!(
+                    "invalid prepared row identity must fail before source proof: {result:?}"
+                ),
+            }
+        }
+        panic!("foreign row identity went undetected");
+    }
+
+    #[test]
+    fn invalid_current_sample_cannot_create_the_first_pruning_backup() {
+        let fixture = Fixture::new(false);
+        let path = fixture.path();
+        upgrade::core(&path, Options::core(), |_| Ok(u64::MAX)).unwrap();
+        damage_last_sample(&path);
+        let store =
+            Store::open(&path, Options::core(), native::catalog(DatabaseKind::Core)).unwrap();
+        assert!(
+            matches!(store.prepare_pruning(0, |_| Ok(u64::MAX)).unwrap(), backup::Status::Blocked {notice: Some(message)} if message.contains("invalid prepared Usage histogram"))
+        );
+        assert!(!backup::path(&path).exists());
+        assert!(!backup::marker(&path).exists());
+    }
+
+    #[test]
+    fn invalid_current_sealed_backup_blocks_pruning_not_healthy_startup() {
+        let fixture = Fixture::new(false);
+        let path = fixture.path();
+        let catalog = native::catalog(DatabaseKind::Core);
+        upgrade::core(&path, Options::core(), |_| Ok(u64::MAX)).unwrap();
+        let store = Store::open(&path, Options::core(), catalog).unwrap();
         assert_eq!(
-            files.each_ref().map(|file| std::fs::read(file).unwrap()),
-            before
+            store.prepare_pruning(0, |_| Ok(u64::MAX)).unwrap(),
+            backup::Status::Ready
+        );
+        store.shutdown().unwrap();
+        damage_last_sample(&backup::path(&path));
+        let files = [path.clone(), backup::path(&path), backup::marker(&path)];
+        let before = files.each_ref().map(|f| std::fs::read(f).unwrap());
+        assert_eq!(
+            upgrade::core(&path, Options::core(), |_| panic!("not a migration")).unwrap(),
+            Outcome::Current
+        );
+        assert_eq!(before, files.each_ref().map(|f| std::fs::read(f).unwrap()));
+        let store = Store::open(&path, Options::core(), catalog).unwrap();
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .get::<CellTable>(&fixture.key)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            matches!(store.prepare_pruning(1, |_|panic!("must not replace the backup")).unwrap(),backup::Status::Blocked {notice: Some(message)} if message.contains("invalid prepared Usage histogram"))
         );
     }
 

@@ -183,17 +183,38 @@ fn status(state: &v5::FormState) -> &'static str {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_restart_restores_pending_session_forms_without_reviving_settled_forms() {
+    restart_session_forms(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owned_malformed_form_checkpoint_does_not_block_other_sessions() {
+    restart_session_forms(Some(CheckpointDamage::Definition)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_pending_forms_for_one_owner_do_not_block_other_sessions() {
+    restart_session_forms(Some(CheckpointDamage::Duplicate)).await;
+}
+
+enum CheckpointDamage {
+    Definition,
+    Duplicate,
+}
+
+async fn restart_session_forms(damage: Option<CheckpointDamage>) {
     bounded(async {
         let fixture = launcher::Directory::new();
         let project = fixture.0.join("project");
         std::fs::create_dir(&project).unwrap();
         let directory = project.to_str().unwrap();
         let password = "fixture-form-restart-password";
+        let database = fixture.0.join("fixture.redb");
         let launch = || {
             let mut command = fixture.command("0.1.0", "dev");
             command
                 .current_dir(&project)
-                .env("YCODING_PASSWORD", password);
+                .env("YCODING_PASSWORD", password)
+                .env("YCODING_DB", &database);
             launcher::Runtime::spawn(command, &["serve", "--stdio", "--port", "0"])
         };
         let connect = |runtime: &launcher::Runtime| {
@@ -224,6 +245,26 @@ async fn clean_restart_restores_pending_session_forms_without_reviving_settled_f
             },
         )
         .await;
+        let damaged = if damage.is_some() {
+            let other: v5::SessionCreateResult = ask(
+                &mut client,
+                "session.create",
+                location_scope(directory),
+                v5::SessionCreateRequest {
+                    payload: v5::SessionCreateRequestPayload {
+                        location: Some(v5::LocationRef {
+                            directory: text(directory),
+                            workspace_id: None,
+                        }),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+            Some(units(&other.data.id))
+        } else {
+            None
+        };
         let session = units(&created.data.id);
         let scope = form_scope(&session);
         let list = || v5::SessionFormListRequest {
@@ -258,6 +299,50 @@ async fn clean_restart_restores_pending_session_forms_without_reviving_settled_f
         drop(client);
         drop(runtime.child.stdin.take());
         assert!(runtime.wait().success());
+        if let (Some(owner), Some(damage)) = (&damaged, damage) {
+            use ycoding_core::ycoding_schema::{JsonValue, ObjectEncoder};
+            use ycoding_core::ycoding_store::{
+                Options, Store, native, resources, session::Document,
+            };
+            let synthetic = ObjectEncoder::new()
+                .field("id", "frm_damaged")
+                .field("sessionID", owner.as_str())
+                .field("title", "broken")
+                .field("fields", &JsonValue::Null)
+                .finish();
+            let store = Store::open(
+                &database,
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+            )
+            .unwrap();
+            let key = "session/forms/clean-restart".into();
+            let stored = resources::get_kv(&store.snapshot().unwrap(), &key)
+                .unwrap()
+                .unwrap();
+            let JsonValue::Array(mut rows) = stored.value().clone() else {
+                panic!()
+            };
+            match damage {
+                CheckpointDamage::Definition => rows.insert(0, synthetic),
+                CheckpointDamage::Duplicate => {
+                    let mut duplicate = rows[0].clone();
+                    let JsonValue::Object(form) = &mut duplicate else {
+                        panic!()
+                    };
+                    form.insert("id".into(), JsonValue::String("frm_repeated".into()));
+                    form.insert("sessionID".into(), JsonValue::String(owner.as_str().into()));
+                    rows.extend([duplicate.clone(), duplicate]);
+                }
+            }
+            let document = Document::new(JsonValue::Array(rows)).unwrap();
+            store
+                .submit(move |tx| resources::set_kv(tx, &key, &document, 1))
+                .unwrap()
+                .await
+                .unwrap();
+            store.shutdown().unwrap();
+        }
 
         let mut runtime = launch();
         let mut client = connect(&runtime).await;
@@ -298,6 +383,24 @@ async fn clean_restart_restores_pending_session_forms_without_reviving_settled_f
         let reopened: v5::SessionFormListResult =
             ask(&mut client, "session.form.list", scope, list()).await;
         assert!(reopened.data.items.is_empty());
+        if let Some(owner) = damaged {
+            let failure: v5::InvalidRequestError = refuse(
+                &mut client,
+                "session.form.list",
+                form_scope(&owner),
+                v5::SessionFormListRequest {
+                    params: v5::SessionFormListRequestParams {
+                        session_id: text(&owner),
+                    },
+                },
+            )
+            .await;
+            assert_eq!(
+                units(&failure.message),
+                "Pending Form checkpoint is invalid"
+            );
+        }
+
         drop(client);
         drop(runtime.child.stdin.take());
         assert!(runtime.wait().success());

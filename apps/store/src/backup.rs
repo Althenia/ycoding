@@ -635,8 +635,18 @@ fn verify(
                 .set_repair_callback(redb::RepairSession::abort),
         )?;
         let candidate = verify_candidate(candidate, catalog, metadata)?;
+        let read = candidate.begin_read()?;
+        let target = crate::native::catalog(crate::native::DatabaseKind::Core);
+        if catalog.version == target.version && catalog.tables() == target.tables() {
+            crate::upgrade::decimal::validate_current_decimal(&read)?;
+            if crate::usage_cells::rebuilding(&read)? {
+                return Err(Error::Rejected(
+                    "pre-prune backup contains an unfinished Usage rebuild",
+                ));
+            }
+        }
         if let Some(source_rows) = source_rows {
-            same_rows(source_rows, &candidate.begin_read()?, catalog)?;
+            same_rows(source_rows, &read, catalog)?;
         }
         Ok(bytes)
     })();

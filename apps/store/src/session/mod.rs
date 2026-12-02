@@ -29,3 +29,5 @@ pub const TABLES: &[TableDeclaration] = &[
     TableDeclaration::of::<InstructionBlobTable>(),
     TableDeclaration::of::<InstructionStateTable>(),
 ];
+
+pub(crate) mod tool_result;

@@ -485,6 +485,14 @@ pub fn delete_task(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Erro
     Ok(removed)
 }
 
+pub fn request_position_key(session: &LosslessString) -> LosslessString {
+    format!(
+        "provider-request-position:{}",
+        ycoding_schema::stringify_json(&JsonValue::String(session.clone()))
+    )
+    .into()
+}
+
 pub fn delete(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
     if tx.get::<SessionTable>(&key(id))?.is_none() {
         return Ok(false);
@@ -492,6 +500,7 @@ pub fn delete(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
     crate::coordination::remove_session(tx, id)?;
     delete_task(tx, id)?;
     crate::resources::remove_session_children(tx, id)?;
+    crate::resources::remove_kv(tx, &request_position_key(id))?;
     let prefix = key(id);
     loop {
         let rows = tx.index_range::<TaskTable>(
@@ -680,7 +689,7 @@ pub fn delete_manifest(tx: &mut Write<'_>, digest: &LosslessString) -> Result<bo
     tx.delete::<ManifestTable>(&key(digest))
 }
 
-fn equal_json(left: &JsonValue, right: &JsonValue) -> bool {
+pub fn equal_json(left: &JsonValue, right: &JsonValue) -> bool {
     let mut pending = vec![(left, right)];
     while let Some((left, right)) = pending.pop() {
         match (left, right) {

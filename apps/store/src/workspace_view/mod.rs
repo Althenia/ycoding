@@ -266,7 +266,127 @@ fn apply(tx: &mut Write<'_>, fact: &Fact) -> Result<bool, Error> {
 }
 
 pub fn consume(client: &Client) -> Result<facts::Consumed, Error> {
-    facts::consume(client, CONSUMER, BATCH, apply)
+    client
+        .submit(|tx| {
+            let state = match tx.get::<facts::BackfillTable>(CONSUMER.as_bytes())? {
+                Some(state) => state,
+                None if facts::needs_rebuild(tx, CONSUMER)? => begin_reset(tx)?,
+                None => return facts::consume_tx(tx, CONSUMER, BATCH, apply),
+            };
+            rebuild_batch(tx, state)
+        })?
+        .wait()
+}
+
+fn begin_reset(tx: &mut Write<'_>) -> Result<facts::Backfill, Error> {
+    let state = facts::Backfill {
+        source: 0,
+        after: Vec::new(),
+        workspace_anchor: Some(facts::high_water(tx)?),
+    };
+    facts::rewind(tx, CONSUMER)?;
+    tx.put::<facts::BackfillTable>(&state)?;
+    Ok(state)
+}
+
+fn clear_batch(tx: &mut Write<'_>, state: &mut facts::Backfill) -> Result<bool, Error> {
+    let views = tx.scan::<ViewTable>(Bound::Unbounded, Bound::Unbounded, BATCH)?;
+    let sources = tx.scan::<SourceTable>(Bound::Unbounded, Bound::Unbounded, BATCH)?;
+    for row in &views {
+        tx.delete::<ViewTable>(&ViewTable::primary_key(row))?;
+    }
+    for row in &sources {
+        tx.delete::<SourceTable>(&SourceTable::primary_key(row))?;
+    }
+    if views.len() == BATCH || sources.len() == BATCH {
+        return Ok(false);
+    }
+    state.source = 1;
+    tx.put::<facts::BackfillTable>(state)?;
+    Ok(true)
+}
+
+fn rebuild_batch(tx: &mut Write<'_>, mut state: facts::Backfill) -> Result<facts::Consumed, Error> {
+    let anchor = state
+        .workspace_anchor
+        .ok_or(Error::Incompatible("missing workspace rebuild anchor"))?;
+    if state.source == 0 {
+        clear_batch(tx, &mut state)?;
+    } else if state.source < 4 {
+        let (kind, keys) = match state.source {
+            1 => (
+                ProjectTable::NAME,
+                source_keys::<ProjectTable>(tx, &state.after)?,
+            ),
+            2 => (
+                DirectoryTable::NAME,
+                source_keys::<DirectoryTable>(tx, &state.after)?,
+            ),
+            _ => (
+                SessionTable::NAME,
+                source_keys::<SessionTable>(tx, &state.after)?,
+            ),
+        };
+        for identity in &keys {
+            apply(
+                tx,
+                &Fact {
+                    sequence: anchor,
+                    kind: kind.into(),
+                    identity: identity.clone(),
+                    change: Change::Put,
+                },
+            )?;
+        }
+        if keys.len() == BATCH {
+            state.after = keys.into_iter().last().unwrap();
+        } else {
+            state.after.clear();
+            state.source += 1;
+            if state.source == 4 {
+                facts::advance(tx, CONSUMER, anchor)?;
+            }
+        }
+        tx.put::<facts::BackfillTable>(&state)?;
+    }
+    if state.source == 4 {
+        let progress = facts::consume_tx(tx, CONSUMER, BATCH, apply)?;
+        if progress.position.behind() == 0 {
+            tx.delete::<facts::BackfillTable>(CONSUMER.as_bytes())?;
+        }
+        return Ok(facts::Consumed {
+            changed: true,
+            ..progress
+        });
+    }
+    Ok(facts::Consumed {
+        position: Position {
+            cursor: 0,
+            high_water: facts::high_water(tx)?,
+        },
+        changed: true,
+    })
+}
+
+fn source_keys<T: TableSpec>(tx: &mut Write<'_>, after: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let lower = if after.is_empty() {
+        Bound::Unbounded
+    } else {
+        Bound::Excluded(after)
+    };
+    Ok(tx
+        .scan::<T>(lower, Bound::Unbounded, BATCH)?
+        .iter()
+        .map(T::primary_key)
+        .collect())
+}
+
+pub fn rebuilding(snapshot: &Snapshot) -> Result<bool, Error> {
+    Ok(facts::backfilling(snapshot)?
+        || snapshot
+            .get::<facts::BackfillTable>(CONSUMER.as_bytes())?
+            .is_some()
+        || facts::behind_floor(snapshot, CONSUMER)?)
 }
 
 pub fn position(snapshot: &Snapshot) -> Result<Position, Error> {
@@ -304,25 +424,17 @@ pub fn get(snapshot: &Snapshot, id: &LosslessString) -> Result<Option<View>, Err
 }
 
 pub fn reset(client: &Client) -> Result<(), Error> {
+    client.submit(|tx| begin_reset(tx).map(drop))?.wait()?;
     loop {
-        let drained = client
+        let cleared = client
             .submit(|tx| {
-                let views = tx.scan::<ViewTable>(Bound::Unbounded, Bound::Unbounded, PAGE)?;
-                let sources = tx.scan::<SourceTable>(Bound::Unbounded, Bound::Unbounded, PAGE)?;
-                for row in &views {
-                    tx.delete::<ViewTable>(&ViewTable::primary_key(row))?;
-                }
-                for row in &sources {
-                    tx.delete::<SourceTable>(&SourceTable::primary_key(row))?;
-                }
-                if views.is_empty() && sources.is_empty() {
-                    facts::rewind(tx, CONSUMER)?;
+                let Some(mut state) = tx.get::<facts::BackfillTable>(CONSUMER.as_bytes())? else {
                     return Ok(true);
-                }
-                Ok(false)
+                };
+                Ok(state.source != 0 || clear_batch(tx, &mut state)?)
             })?
             .wait()?;
-        if drained {
+        if cleared {
             return Ok(());
         }
     }

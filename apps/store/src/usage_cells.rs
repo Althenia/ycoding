@@ -1,8 +1,11 @@
+mod recovery;
 use crate::session::codec::Field;
 use crate::{
     Decimal, Error, IndexDefinition, KeyPart, TableDeclaration, TableSpec, Write, analytics,
     resources, session, tuple_key,
 };
+pub(crate) use recovery::{Validation, rebuilding, recovering};
+pub use recovery::{ValidationSubscription, on_validated};
 use std::ops::Bound;
 use ycoding_schema::{
     DomainEncode, LosslessString, model, provider_request, stringify_json, token_usage,
@@ -697,23 +700,44 @@ pub const CONSUMER: &str = "usage_cells";
 const BATCH: usize = 64;
 
 pub fn consume(client: &crate::Client) -> Result<analytics::facts::Consumed, Error> {
-    analytics::facts::consume(client, CONSUMER, BATCH, |tx, fact| {
-        let kind = match fact.kind.as_str() {
-            Some(
-                kind
-                @ (resources::RequestTable::NAME | resources::UsageAnalyticsRequestTable::NAME),
-            ) => kind,
-            _ => return Ok(false),
-        };
-        apply_fact(
-            tx,
-            kind,
-            &fact.identity,
-            fact.change != analytics::facts::Change::Put,
-            false,
-        )?;
-        Ok(true)
-    })
+    if !client.usage_validation().step(client)? {
+        return Ok(analytics::facts::Consumed {
+            position: position(&client.snapshot()?)?,
+            changed: false,
+        });
+    }
+    let result = client
+        .submit(|tx| {
+            if recovery::clearing(tx)? {
+                return Ok(None);
+            }
+            analytics::facts::consume_tx(tx, CONSUMER, BATCH, project_fact).map(Some)
+        })?
+        .wait()?;
+    match result {
+        Some(result) => Ok(result),
+        None => Ok(analytics::facts::Consumed {
+            position: position(&client.snapshot()?)?,
+            changed: true,
+        }),
+    }
+}
+
+fn project_fact(tx: &mut Write<'_>, fact: &analytics::facts::Fact) -> Result<bool, Error> {
+    let kind = match fact.kind.as_str() {
+        Some(
+            kind @ (resources::RequestTable::NAME | resources::UsageAnalyticsRequestTable::NAME),
+        ) => kind,
+        _ => return Ok(false),
+    };
+    apply_fact(
+        tx,
+        kind,
+        &fact.identity,
+        fact.change != analytics::facts::Change::Put,
+        false,
+    )?;
+    Ok(true)
 }
 
 pub fn position(snapshot: &crate::Snapshot) -> Result<analytics::facts::Position, Error> {
@@ -721,6 +745,12 @@ pub fn position(snapshot: &crate::Snapshot) -> Result<analytics::facts::Position
 }
 
 pub fn ready(snapshot: &crate::Snapshot) -> Result<bool, Error> {
+    if !snapshot.usage_validated
+        || recovering(snapshot)?
+        || analytics::facts::behind_floor(snapshot, CONSUMER)?
+    {
+        return Ok(false);
+    }
     for family in ["session", "backend"] {
         if !snapshot
             .get::<BackfillTable>(&tuple_key(&[KeyPart::String(&family.into())]))?
@@ -732,6 +762,9 @@ pub fn ready(snapshot: &crate::Snapshot) -> Result<bool, Error> {
     Ok(true)
 }
 pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
+    if !client.usage_validation().step(client)? {
+        return Ok(false);
+    }
     let complete = {
         let snapshot = client.snapshot()?;
         ready(&snapshot)?
@@ -741,6 +774,9 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
     }
     client
         .submit(|tx| {
+            if recovery::clearing(tx)? {
+                return Ok(false);
+            }
             for family in ["session", "backend"] {
                 let name = LosslessString::from(family);
                 let key = tuple_key(&[KeyPart::String(&name)]);
@@ -782,9 +818,13 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
                 }
                 state.complete = i64::from(ids.len() < 128);
                 put::<BackfillTable>(tx, &state)?;
-                return Ok(family == "backend" && state.complete == 1);
+                return if family == "backend" && state.complete == 1 {
+                    recovery::finish(tx)
+                } else {
+                    Ok(false)
+                };
             }
-            Ok(true)
+            recovery::finish(tx)
         })?
         .wait()
 }

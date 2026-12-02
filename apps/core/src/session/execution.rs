@@ -802,6 +802,12 @@ fn publish_status(store: &Service, status: &OnceLock<event_feed::Feed>, id: &ses
 
 fn recovery_gate(store: &Service, id: &session::Id) -> Outcome {
     let snapshot = store.client.snapshot()?;
+    if interrupted::requires_repair(&snapshot, id.as_lossless())? {
+        return Err(Error::Runner(session_error::Error {
+            r#type: "recovery_required".into(),
+            message: interrupted::INVALID_STEP.into(),
+        }));
+    }
     if snapshot
         .get::<TaskTable>(&super::key(id.as_lossless()))?
         .is_none()

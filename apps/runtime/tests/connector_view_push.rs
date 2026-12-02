@@ -125,7 +125,7 @@ async fn catch_up() {
         loop {
             let workspaces = workspace_view::consume(&client).unwrap().position.behind();
             let usage = usage_cells::consume(&client).unwrap().position.behind();
-            if workspaces == 0 && usage == 0 {
+            if usage_cells::maintain(&client).unwrap() && workspaces == 0 && usage == 0 {
                 return;
             }
         }
@@ -329,6 +329,42 @@ async fn a_cold_connect_with_lagging_views_pushes_one_ready_invalidation_when_th
         "the catch-up pushes exactly one ready invalidation"
     );
 
+    session.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_inventory_waits_for_the_last_usage_family_commit() {
+    use ycoding_core::ycoding_store::{KeyPart, tuple_key};
+    let _serial = SERIAL.lock().await;
+    catch_up().await;
+    world()
+        .store
+        .submit(|tx| {
+            tx.delete::<usage_cells::BackfillTable>(&tuple_key(&[KeyPart::String(
+                &"backend".into(),
+            )]))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let mut session = connect().await;
+    let generation = session.opening.generation;
+    assert_eq!(
+        invalidations_within(&mut session.relay, generation, QUIET).await,
+        0
+    );
+    catch_up().await;
+    first_invalidation(
+        &mut session.relay,
+        generation,
+        "after pending Usage family maintenance completed",
+        PUSH_WITHIN,
+    )
+    .await;
+    assert_eq!(
+        invalidations_within(&mut session.relay, generation, QUIET).await,
+        0
+    );
     session.close().await;
 }
 

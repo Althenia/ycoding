@@ -27,6 +27,7 @@ const PASSWORD: &str = "synthetic-service-password";
 enum BootFailure {
     Store,
     MissingConfigurationReference,
+    UnownedForm,
     #[cfg(unix)]
     ConfigurationDirectory,
 }
@@ -53,6 +54,35 @@ impl FailedService {
                 let invalid = directory.0.join("invalid-store");
                 std::fs::create_dir_all(&invalid).unwrap();
                 command.env("YCODING_DB", invalid);
+            }
+            BootFailure::UnownedForm => {
+                use ycoding_core::ycoding_store::{
+                    Metadata, Options, Store, native, resources, session::Document,
+                };
+                let path = directory.0.join("form-checkpoint.redb");
+                let store = Store::initialize(
+                    &path,
+                    Options::core(),
+                    native::catalog(native::DatabaseKind::Core),
+                    Metadata::new([9; 16], 1),
+                )
+                .unwrap();
+                store
+                    .submit(|tx| {
+                        resources::set_kv(
+                            tx,
+                            &"session/forms/clean-restart".into(),
+                            &Document::new(
+                                parse_json(r#"[{"title":"private-checkpoint-content"}]"#).unwrap(),
+                            )?,
+                            1,
+                        )
+                    })
+                    .unwrap()
+                    .wait()
+                    .unwrap();
+                store.shutdown().unwrap();
+                command.env("YCODING_DB", path);
             }
             BootFailure::MissingConfigurationReference => {
                 fail_composition(&directory, &mut command);
@@ -356,6 +386,32 @@ async fn failed_store_boot_retains_native_owner_until_authenticated_exact_instan
     assert!(!registration.exists());
     assert_port_released(&service.url).await;
     assert!(service.directory.0.join("invalid-store").is_dir());
+}
+
+#[tokio::test]
+async fn an_unowned_form_checkpoint_leaves_a_failed_manageable_service() {
+    let mut service = FailedService::start(BootFailure::UnownedForm);
+    service.wait_for_failed().await;
+    let error = std::fs::read_to_string(&service.startup_error).unwrap();
+    assert!(error.contains("Pending Form restoration"), "{error}");
+    assert!(!error.contains("private-checkpoint-content"));
+    let body = format!(r#"{{"instanceID":"{}"}}"#, string(&service.info, "id"));
+    assert_eq!(
+        request(
+            &service.url,
+            "/api/service/stop",
+            Some(PASSWORD),
+            Some(&body)
+        )
+        .0,
+        200
+    );
+    assert!(
+        !service
+            .wait_and_diagnostics()
+            .contains("private-checkpoint-content")
+    );
+    assert_port_released(&service.url).await;
 }
 
 #[tokio::test]

@@ -184,7 +184,9 @@ fn owner(
         return Ok((requested, services));
     }
     let session = invocation.form_session(id)?;
-    let (_, services) = invocation.core()?.locations.session(&session)?;
+    let locations = &invocation.core()?.locations;
+    locations.check_form_checkpoint(&session)?;
+    let (_, services) = locations.session(&session)?;
     Ok((session.as_lossless().clone(), services))
 }
 

@@ -1092,3 +1092,220 @@ fn backend_backfill_resumes_from_its_cursor_after_restart_with_source_changes_on
         [299.0, 1.5]
     );
 }
+
+#[test]
+fn damaged_current_sample_rebuilds_exact_totals_after_interruption() {
+    use redb::{ReadableTable, TableDefinition};
+    use ycoding_store::usage_cells::{self, SampleTable};
+    let mut fixture = Fixture::new();
+    fixture.engine.take().unwrap().shutdown().unwrap();
+    fixture.store.take().unwrap().shutdown().unwrap();
+    let path = fixture.root.join("synthetic.redb");
+    let catalog = native::catalog(DatabaseKind::Core);
+    fixture.store = Some(
+        Store::initialize(&path, Options::core(), catalog, Metadata::new([73; 16], 1)).unwrap(),
+    );
+    let timing = Document::new(
+        parse_json(r#"{"generatedTokens":7,"generationDurationNs":1000000000}"#).unwrap(),
+    )
+    .unwrap();
+    let rows = (0..137)
+        .map(|i| {
+            let mut row = fact(&format!("r{i:03}"), 100 + i);
+            row.timing = Some(timing.clone());
+            row
+        })
+        .collect();
+    fixture.insert(rows);
+    while !usage_cells::maintain(&fixture.store().client()).unwrap() {}
+    fixture.store.take().unwrap().shutdown().unwrap();
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        let mut table = write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(SampleTable::NAME))
+            .unwrap();
+        let (key, mut value) = table
+            .last()
+            .unwrap()
+            .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
+            .unwrap();
+        let n = value.len();
+        value[n - 8..].fill(0);
+        assert!(SampleTable::decode(&value).is_err());
+        table.insert(key.as_slice(), value.as_slice()).unwrap();
+        drop(table);
+        write.commit().unwrap();
+    }
+    assert_eq!(
+        ycoding_store::upgrade::core(&path, Options::core(), |_| panic!("not a legacy migration"))
+            .unwrap(),
+        ycoding_store::upgrade::Outcome::Current
+    );
+    fixture.store = Some(Store::open(&path, Options::core(), catalog).unwrap());
+    let client = fixture.store().client();
+    let captured = client.snapshot().unwrap();
+    assert!(!usage_cells::ready(&captured).unwrap());
+    let cells = || {
+        client
+            .snapshot()
+            .unwrap()
+            .scan::<usage_cells::CellTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                200,
+            )
+            .unwrap()
+            .len()
+    };
+    assert!(cells() > 64);
+    for _ in 0..1000 {
+        assert!(!usage_cells::maintain(&client).unwrap());
+        if cells() == 0 {
+            break;
+        }
+    }
+    assert_eq!(cells(), 0);
+    assert!(!usage_cells::ready(&captured).unwrap());
+    drop(captured);
+    drop(client);
+    fixture.store.take().unwrap().shutdown().unwrap();
+    assert_eq!(
+        ycoding_store::upgrade::core(&path, Options::core(), |_| panic!(
+            "interrupted recovery is not a migration"
+        ))
+        .unwrap(),
+        ycoding_store::upgrade::Outcome::Current
+    );
+    fixture.store = Some(Store::open(&path, Options::core(), catalog).unwrap());
+    let client = fixture.store().client();
+    client
+        .submit(|tx| UsageAnalyticsRequestTable::insert(tx, &fact("new_behind_cursor", 50)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    for _ in 0..1000 {
+        usage_cells::consume(&client).unwrap();
+        if usage_cells::maintain(&client).unwrap()
+            && usage_cells::position(&client.snapshot().unwrap())
+                .unwrap()
+                .behind()
+                == 0
+        {
+            break;
+        }
+    }
+    assert!(usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+    fixture.engine = Some(reports::start(client, fixture.root.join("mirror")).unwrap());
+    let rows = fixture.rows("SELECT span,sum(logical),decimal_sum(input),decimal_sum(output) FROM usage_cell WHERE family='backend' GROUP BY span ORDER BY span");
+    assert_eq!(rows.len(), 3);
+    for (row, span) in rows.iter().zip([1.0, 60000.0, 900000.0]) {
+        assert_eq!(
+            row.iter().map(number).collect::<Vec<_>>(),
+            [span, 138.0, 1380.0, 2760.0]
+        );
+    }
+    assert_eq!(fixture.scalar("SELECT sum(count) FROM usage_cell_sample WHERE family='backend' AND span=1 AND metric=2"),137.0);
+}
+
+#[test]
+fn retired_usage_cursor_rebuilds_deleted_and_new_sources_without_false_readiness() {
+    use std::ops::Bound;
+    use ycoding_store::{analytics::facts, usage_cells};
+    let fixture = Fixture::new();
+    fixture.insert((0..70).map(|n| fact(&format!("fact_{n:02}"), n)).collect());
+    let client = fixture.store().client();
+    while !usage_cells::maintain(&client).unwrap() {}
+    assert!(usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+    while ycoding_store::workspace_view::consume(&client)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    assert!(matches!(
+        facts::retire_batch(&client, 0, |_| Ok(u64::MAX)).unwrap(),
+        facts::Retirement::Retired(_)
+    ));
+    client
+        .submit(|tx| {
+            facts::rewind(tx, usage_cells::CONSUMER)?;
+            UsageAnalyticsRequestTable::delete(
+                tx,
+                &UsageAnalyticsRequestTable::primary_key(&fact("fact_01", 1)),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(!usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+    usage_cells::consume(&client).unwrap();
+    assert!(!usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+    client
+        .submit(|tx| {
+            UsageAnalyticsRequestTable::delete(
+                tx,
+                &UsageAnalyticsRequestTable::primary_key(&fact("fact_02", 2)),
+            )?;
+            let mut new = fact("new", 1);
+            new.cost = Some(1.5);
+            UsageAnalyticsRequestTable::insert(tx, &new)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    for _ in 0..100 {
+        usage_cells::consume(&client).unwrap();
+        if usage_cells::maintain(&client).unwrap() {
+            break;
+        }
+    }
+    let snapshot = client.snapshot().unwrap();
+    assert!(usage_cells::ready(&snapshot).unwrap());
+    assert_eq!(usage_cells::position(&snapshot).unwrap().behind(), 0);
+    let cells = snapshot
+        .scan::<usage_cells::CellTable>(Bound::Unbounded, Bound::Unbounded, 128)
+        .unwrap();
+    for span in [1, 60000, 900000] {
+        let rows = cells.iter().filter(|c| c.span == span);
+        assert_eq!(rows.clone().map(|c| c.counts[0]).sum::<i64>(), 69);
+        assert_eq!(
+            rows.map(|c| c.amounts[0].to_f64().unwrap()).sum::<f64>(),
+            1.5
+        );
+    }
+}
+
+#[test]
+fn validation_notifies_once_without_commits_and_releases_cancelled_subscriptions() {
+    use std::sync::mpsc;
+    let fixture = Fixture::new();
+    let path = fixture.root.join("validate.redb");
+    let catalog = native::catalog(DatabaseKind::Core);
+    Store::initialize(&path, Options::core(), catalog, Metadata::new([74; 16], 1))
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    let store = Store::open(&path, Options::core(), catalog).unwrap();
+    let client = store.client();
+    let (commit, commits) = mpsc::channel();
+    client.observe_commits(move |_| commit.send(()).is_ok());
+    let (cancel, cancelled) = mpsc::channel();
+    let discarded =
+        ycoding_store::usage_cells::on_validated(&client, move || cancel.send(()).unwrap());
+    drop(discarded);
+    assert_eq!(cancelled.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    let (send, received) = mpsc::channel();
+    let pending = ycoding_store::usage_cells::on_validated(&client, move || send.send(()).unwrap());
+    assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+    ycoding_store::usage_cells::consume(&client).unwrap();
+    assert_eq!(received.try_recv(), Ok(()));
+    let (send, immediate) = mpsc::channel();
+    let completed =
+        ycoding_store::usage_cells::on_validated(&client, move || send.send(()).unwrap());
+    assert_eq!(immediate.try_recv(), Ok(()));
+    assert_eq!(commits.try_recv(), Err(mpsc::TryRecvError::Empty));
+    drop((pending, completed));
+    store.shutdown().unwrap();
+}

@@ -509,7 +509,7 @@ async fn connect(
             move || wake.notify_one()
         })
         .map_err(|_| Error::Transport)?;
-    core.sessions.wake_on_view_progress(Arc::downgrade(&wake));
+    let _view_progress = core.sessions.wake_on_view_progress(Arc::downgrade(&wake));
     let mut quota_published = core.quota_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completed, mut results) =

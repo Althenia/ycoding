@@ -1469,3 +1469,78 @@ async fn a_task_that_changes_during_process_discovery_is_not_recovered() {
     assert!(harness.recorder.resumed().is_empty());
     assert!(harness.recorder.woken().is_empty());
 }
+
+#[tokio::test]
+async fn an_unidentifiable_step_is_isolated_without_replaying_the_child() {
+    let harness = harness();
+    let child = running(&harness, "call_damaged").await;
+    tool(&harness, &child, "call_damaged_write", "write", true).await;
+    let (event_id, _) = events(&harness.store, &child, "session.step.started.1")
+        .pop()
+        .unwrap();
+    harness
+        .store
+        .submit(move |tx| {
+            let mut step = tx
+                .get::<EventTable>(&tuple_key(&[KeyPart::String(&event_id)]))?
+                .unwrap();
+            let JsonValue::Object(data) = &mut step.data else {
+                panic!()
+            };
+            data.insert("assistantMessageID".into(), JsonValue::Null);
+            EventTable::put(tx, &step)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let good = id("ses_one");
+    event(
+        &harness,
+        &good,
+        "session.execution.started",
+        "healthy_execution",
+        "",
+    )
+    .await;
+    let settled = harness.sessions.reconcile_interrupted(80).await;
+    assert!(
+        settled.is_ok(),
+        "one owned malformed step blocked unrelated sessions: {settled:?}"
+    );
+    assert_eq!(
+        events(&harness.store, &good, "session.execution.failed.1").len(),
+        1
+    );
+    assert!(harness.sessions.get(&good).unwrap().is_some());
+    harness
+        .sessions
+        .admit(ycoding_core::session::pending::Request {
+            id: session_message::Id::new("msg_damaged_pending").unwrap(),
+            session_id: child.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"work"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_msg_damaged_pending").unwrap(),
+            created: 96,
+        })
+        .await
+        .unwrap();
+    dead_owner(&harness, &child).await;
+    recover(&harness).await;
+    assert!(harness.recorder.woken().is_empty());
+    assert!(harness.recorder.resumed().is_empty());
+    assert_eq!(provider_starts(&harness.store, &child), 1);
+    assert_eq!(tool_calls(&harness.store, &child), 1);
+    let failed = events(&harness.store, &child, "session.execution.failed.1");
+    assert_eq!(
+        string(field(&failed[0].1, &["error", "type"])).as_deref(),
+        Some("recovery_invalid")
+    );
+    assert!(
+        events(&harness.store, &child, "session.step.failed.1").is_empty(),
+        "cannot guess the assistant ID"
+    );
+    assert_eq!(harness.sessions.reconcile_interrupted(81).await.unwrap(), 0);
+}

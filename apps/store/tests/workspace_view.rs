@@ -418,6 +418,201 @@ fn catch_up_matches_full_scan_oracle_and_replay_and_rebuild_are_identical() {
 }
 
 #[test]
+fn cold_workspace_recovers_a_retired_prefix_and_post_reset_writes() {
+    use ycoding_store::TableSpec;
+    let root = Root::new("retired");
+    let store = create(&root);
+    seed(&store);
+    catch_up(&store);
+    store
+        .submit(|tx| {
+            for fact in tx.scan::<facts::FactTable>(Bound::Unbounded, Bound::Unbounded, 100)? {
+                tx.delete::<facts::FactTable>(&facts::FactTable::primary_key(&fact))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    workspace_view::reset(&store.client()).unwrap();
+    store
+        .submit(|tx| project::ProjectTable::put(tx, &project_row("prj_new", "/new", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    workspace_view::consume(&store.client()).unwrap();
+    store.shutdown().unwrap();
+    let store = Store::open(
+        root.file(),
+        Options::core(),
+        native::catalog(DatabaseKind::Core),
+    )
+    .unwrap();
+    catch_up(&store);
+    assert_matches_sources(&store);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
+    use ycoding_store::{TableSpec, backup, usage_cells};
+    let journal_bytes = |rows: &[facts::Fact]| {
+        rows.iter()
+            .map(|row| {
+                facts::FactTable::primary_key(row).len()
+                    + facts::FactTable::encode(row).unwrap().len()
+            })
+            .sum::<usize>()
+    };
+    let root = Root::new("retirement");
+    let store = create(&root);
+    seed(&store);
+    store
+        .submit(|tx| {
+            for n in 0..170 {
+                session::SessionTable::put(
+                    tx,
+                    &session_row(&format!("sess_{n}"), "prj_a", "/journal", None),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let pinned = store.snapshot().unwrap();
+    let high = facts::position(&pinned, workspace_view::CONSUMER)
+        .unwrap()
+        .high_water;
+    assert_eq!(high, 173);
+    while usage_cells::consume(&store).unwrap().position.behind() > 0 {}
+    assert_eq!(
+        facts::retire_batch(&store, 1, |_| panic!("missing cursor")).unwrap(),
+        facts::Retirement::Idle
+    );
+    assert!(!backup::path(&root.file()).exists());
+    assert_eq!(workspace_view::consume(&store).unwrap().position.cursor, 64);
+    assert!(matches!(
+        facts::retire_batch(&store, 2, |_| Ok(0)).unwrap(),
+        facts::Retirement::Blocked { .. }
+    ));
+    assert_eq!(
+        facts::retained_floor(&store.snapshot().unwrap()).unwrap(),
+        0
+    );
+    let client = store.client();
+    assert_eq!(
+        facts::retire_batch(&store, 3, |_| {
+            client
+                .submit(|tx| facts::rewind(tx, workspace_view::CONSUMER))?
+                .wait()?;
+            Ok(u64::MAX)
+        })
+        .unwrap(),
+        facts::Retirement::Idle
+    );
+    assert_eq!(
+        facts::retained_floor(&store.snapshot().unwrap()).unwrap(),
+        0
+    );
+    assert_eq!(workspace_view::consume(&store).unwrap().position.cursor, 64);
+    store
+        .submit(|tx| tx.put::<facts::BackfillTable>(&facts::Backfill::default()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        facts::retire_batch(&store, 3, |_| panic!("seeding")).unwrap(),
+        facts::Retirement::Idle
+    );
+    assert_eq!(
+        facts::retained_floor(&store.snapshot().unwrap()).unwrap(),
+        0
+    );
+    store
+        .submit(|tx| tx.delete::<facts::BackfillTable>(&[]).map(drop))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        facts::retire_batch(&store, 3, |_| panic!("sealed")).unwrap(),
+        facts::Retirement::Retired(64)
+    );
+    assert_eq!(
+        facts::page(&store.snapshot().unwrap(), 0, 1).unwrap()[0].sequence,
+        65
+    );
+    let before = facts::page(&pinned, 0, 200).unwrap();
+    let after = facts::page(&store.snapshot().unwrap(), 0, 200).unwrap();
+    assert_eq!(before.len(), 173);
+    assert_eq!(after, before[64..]);
+    assert_eq!(
+        journal_bytes(&before) - journal_bytes(&before[..64]),
+        journal_bytes(&after)
+    );
+    println!(
+        "journal rows and encoded key/value bytes: {} rows / {} bytes before, {} rows / {} bytes after first retirement",
+        before.len(),
+        journal_bytes(&before),
+        after.len(),
+        journal_bytes(&after)
+    );
+    drop(pinned);
+    catch_up(&store);
+    assert_matches_sources(&store);
+    assert_eq!(
+        facts::retire_batch(&store, 4, |_| panic!("sealed")).unwrap(),
+        facts::Retirement::Retired(100)
+    );
+    assert_eq!(
+        facts::retire_batch(&store, 5, |_| panic!("sealed")).unwrap(),
+        facts::Retirement::Retired(9)
+    );
+    assert!(
+        facts::page(&store.snapshot().unwrap(), 0, 1)
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .submit(|tx| facts::rewind(tx, workspace_view::CONSUMER))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(workspace_view::rebuilding(&store.snapshot().unwrap()).unwrap());
+    workspace_view::consume(&store).unwrap();
+    store.shutdown().unwrap();
+    let store = Store::open(
+        root.file(),
+        Options::core(),
+        native::catalog(DatabaseKind::Core),
+    )
+    .unwrap();
+    store
+        .submit(|tx| session::delete(tx, &"sess_13".into()).map(drop))
+        .unwrap()
+        .wait()
+        .unwrap();
+    catch_up(&store);
+    assert_matches_sources(&store);
+    let snap = store.snapshot().unwrap();
+    assert!(!workspace_view::rebuilding(&snap).unwrap());
+    assert_eq!(workspace_view::position(&snap).unwrap().cursor, high + 1);
+    assert_eq!(facts::retained_floor(&snap).unwrap(), high);
+    assert_eq!(usage_cells::position(&snap).unwrap().behind(), 1);
+    drop(snap);
+    assert_eq!(
+        facts::retire_batch(&store, 6, |_| panic!("lagging Usage")).unwrap(),
+        facts::Retirement::Idle
+    );
+    while usage_cells::consume(&store).unwrap().position.behind() != 0 {}
+    assert_eq!(
+        facts::retire_batch(&store, 7, |_| panic!("sealed")).unwrap(),
+        facts::Retirement::Retired(1)
+    );
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn restart_mid_catch_up_neither_loses_nor_repeats_changes() {
     let uninterrupted = {
         let root = Root::new("uninterrupted");

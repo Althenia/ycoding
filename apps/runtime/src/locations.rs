@@ -24,7 +24,7 @@ use ycoding_core::tools::policy::{
     questions::Questions,
 };
 use ycoding_core::ycoding_schema::{
-    DomainDecode, DomainEncode, LosslessString, domain, form, guardrail, location,
+    DomainDecode, DomainEncode, JsonValue, LosslessString, domain, form, guardrail, location,
     project_id::ProjectId, schema::AbsolutePath, session, workspace_id::WorkspaceId,
 };
 use ycoding_core::ycoding_store::{
@@ -65,6 +65,7 @@ const PENDING_FORMS: &str = "session/forms/clean-restart";
 
 struct Inner {
     client: Client,
+    invalid_forms: RwLock<BTreeSet<session::Id>>,
     sessions: SessionStore,
     configuration: Configuration,
     factory: Option<Arc<crate::production::Factory>>,
@@ -382,6 +383,7 @@ impl Locations {
     ) -> Self {
         Self(Arc::new(Inner {
             client,
+            invalid_forms: RwLock::default(),
             sessions,
             configuration,
             factory: None,
@@ -642,11 +644,29 @@ impl Locations {
             return Ok(());
         }
         pending.sort_by_key(|(order, _)| *order);
-        let forms = pending
+        let mut rows = pending
             .into_iter()
-            .map(|(_, form)| form)
+            .map(|(_, form)| form.encode())
             .collect::<Vec<_>>();
-        let document = Document::<domain::Json>::new(forms.encode()).map_err(unavailable)?;
+        if !self
+            .0
+            .invalid_forms
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            let snapshot = self.0.client.snapshot().map_err(unavailable)?;
+            let retained =
+                resources::get_kv(&snapshot, &PENDING_FORMS.into()).map_err(unavailable)?;
+            let Some(JsonValue::Array(invalid)) = retained.as_ref().map(Document::value) else {
+                return Err(Failure::Unavailable(
+                    "Pending Form checkpoint is invalid".into(),
+                ));
+            };
+            rows.extend(invalid.iter().cloned());
+        }
+        let document =
+            Document::<domain::Json>::new(JsonValue::Array(rows)).map_err(unavailable)?;
         let now = crate::ids::now_millis();
         self.0
             .client
@@ -654,6 +674,21 @@ impl Locations {
             .map_err(unavailable)?
             .await
             .map_err(unavailable)
+    }
+
+    pub(crate) fn check_form_checkpoint(&self, id: &session::Id) -> Result<(), Failure> {
+        if self
+            .0
+            .invalid_forms
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+        {
+            return Err(Failure::Unavailable(
+                "Pending Form checkpoint is invalid".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn restore_forms(&self) -> Result<(), Failure> {
@@ -664,11 +699,43 @@ impl Locations {
             return Ok(());
         };
         drop(snapshot);
-        let forms = Vec::<form::Info>::decode(document.value())
-            .map_err(|_| Failure::Unavailable("Pending Form checkpoint is invalid".into()))?;
-        for form in forms {
-            let id = session::Id::new(form.session_id.clone())
-                .map_err(|_| Failure::Unavailable("Pending Form owner is invalid".into()))?;
+        let JsonValue::Array(rows) = document.value() else {
+            return Err(Failure::Unavailable(
+                "Pending Form checkpoint is invalid".into(),
+            ));
+        };
+        let invalid_owner = || Failure::Unavailable("Pending Form owner is invalid".into());
+        let mut invalid = BTreeSet::new();
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut forms = BTreeSet::new();
+        for row in rows {
+            let JsonValue::Object(object) = row else {
+                return Err(invalid_owner());
+            };
+            let Some(JsonValue::String(raw_id)) = object.get(&"sessionID".into()) else {
+                return Err(invalid_owner());
+            };
+            let id = session::Id::new(raw_id.clone()).map_err(|_| invalid_owner())?;
+            let form = form::Info::decode(row).ok().filter(|f| {
+                ycoding_core::tools::policy::forms::validate_fields(&f.fields.0).is_ok()
+            });
+            if form
+                .as_ref()
+                .is_none_or(|form| !forms.insert((id.clone(), form.id.clone())))
+            {
+                if self.0.sessions.get(&id).map_err(unavailable)?.is_none() {
+                    return Err(invalid_owner());
+                }
+                invalid.insert(id.clone());
+            }
+            entries.push((id, row, form));
+        }
+        let mut retained = Vec::new();
+        for (id, row, form) in entries {
+            if invalid.contains(&id) {
+                retained.push(row.clone());
+                continue;
+            }
             let (session, services) = match self.session(&id) {
                 Ok(owner) => owner,
                 Err(Failure::SessionNotFound(_)) => continue,
@@ -679,16 +746,36 @@ impl Locations {
             {
                 services
                     .forms
-                    .restore(form)
+                    .restore(form.ok_or_else(invalid_owner)?)
                     .map_err(|_| Failure::Unavailable("Pending Form restoration failed".into()))?;
             }
         }
-        self.0
-            .client
-            .submit(|tx| resources::remove_kv(tx, &PENDING_FORMS.into()))
-            .map_err(unavailable)?
-            .await
-            .map_err(unavailable)?;
+        let now = crate::ids::now_millis();
+        if retained.len() != rows.len() || retained.is_empty() {
+            self.0
+                .client
+                .submit(move |tx| {
+                    if retained.is_empty() {
+                        resources::remove_kv(tx, &PENDING_FORMS.into())?;
+                    } else {
+                        resources::set_kv(
+                            tx,
+                            &PENDING_FORMS.into(),
+                            &Document::new(JsonValue::Array(retained))?,
+                            now,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .map_err(unavailable)?
+                .await
+                .map_err(unavailable)?;
+        }
+        *self
+            .0
+            .invalid_forms
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = invalid;
         Ok(())
     }
 

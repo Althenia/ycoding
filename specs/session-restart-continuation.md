@@ -13,6 +13,8 @@ When the managed YCoding server shuts down gracefully, it records each Session i
 
 Suspension is an explicit action the managed server invokes during teardown. Managed startup settles interrupted execution history, reconciles durable background-shell notices, and then recovers managed child tasks whose owning process died (see [Managed child-task recovery](#managed-child-task-recovery)). Recovery never replays a provider attempt or a tool call: a child whose interrupted step left no executed tool call with an unknown effect resumes with one new step from its projected history, and a child with such a call waits for a human-only Continue or Stop decision.
 
+Recovery verifies that an open Step names its owning Session. If it cannot verify that owner, startup fails. If it verifies the Session but cannot identify the assistant message, it records an execution failure of type `recovery_invalid` for that Session. The Step and its tools remain untouched. Resume and child recovery cannot dispatch new work for that Session; reconciliation continues for other Sessions.
+
 The field is not Session status. Live activity remains process-local. Exactly-once provider or tool execution remains out of scope.
 
 ## Decision

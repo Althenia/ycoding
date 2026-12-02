@@ -1949,21 +1949,15 @@ These keys are global-only and use the global configuration directory, `YCODING_
 
 Required-answer questions, Forms, and task-backed child questions have no elapsed-time expiry or configuration knob. They remain pending until answered, explicitly cancelled, or invalidated by their owning lifecycle. The Session's effective answers mode governs automatic answers; time enables neither and approves no permission or guardrail request.
 
-Ordinary Forms and Question-service requests are process-local and are not restored after a server restart. Task-backed child questions preserve their durable waiting state. See [question and Form lifetime](./runtime.md#question-and-form-lifetime) for lifecycle and restart constraints.
+Question-service requests are process-local. A clean shutdown saves pending Forms owned by bound Sessions for restoration; global Forms and settled Forms do not return. Task-backed child questions retain their durable waiting state. A malformed checkpoint row with a verified Session owner prevents Form access for that owner; startup refuses a damaged checkpoint that cannot be safely attributed.
 
-## Automatic SQLite space reclamation
+## Native store space reclamation
 
-Database initialization automatically converts `auto_vacuum=NONE` databases to `INCREMENTAL` using a one-time SQLite `VACUUM`. Later initializations reclaim at most 256 free pages without rebuilding the database. An existing `FULL` auto-vacuum setting is preserved. Each initialization then runs `PRAGMA optimize=0x10002`. These operations reclaim unused pages and refresh query-planner statistics; they do not delete records. Pruning of compacted history and settled executions (see [automatic Session retention](./runtime.md#automatic-session-retention) and [settled execution pruning](./runtime.md#settled-execution-pruning)) triggers the same bounded incremental reclaim.
-
-After a [Session retention](#session-retention) sweep deletes any Session, the server reclaims every free page in bounded `PRAGMA incremental_vacuum(32)` batches, yielding between batches, so no single write transaction holds the database lock for long. Each hourly sweep runs `PRAGMA optimize`.
-
-The initial conversion requires a write lock and may need temporary free disk space up to twice the database size. It can delay startup. If SQLite cannot obtain the lock within the five-second busy timeout, or the conversion fails, startup fails rather than silently skipping conversion; existing records remain intact and the next start retries. Keep a backup before upgrading a large database and close other writers during the first start.
+The native runtime stores its records in redb. Retention removes eligible records, and reclaim can compact unused pages when the database is exclusively available. An open read snapshot or savepoint can prevent that compaction without blocking the writer or invalidating the snapshot. Apparent file length alone is not a measure of live history or of disk blocks allocated.
 
 ## Pruning backup
 
-Session history pruning has no configuration key. Before its first pass that would delete anything, the server writes a one-time copy of the database beside it as `<database>.pre-prune-backup`, for example `~/.local/share/ycoding/ycoding.db.pre-prune-backup`, using `VACUUM INTO` and verifying it with `PRAGMA quick_check` before recording it. The copy is a compacted, standalone database file and needs free space in the database directory of at least the database size plus 1 GiB. With less free space, the server prunes nothing, logs one warning, and shows a warning toast at most once an hour until enough space is available. The copy runs on a worker thread, so the server keeps serving requests while it copies; pruning waits until the copy is complete and verified.
-
-Pruning is irreversible except through this backup, which also loses every change made after it was taken. To restore it, stop every YCoding process, replace the database file with the backup, and delete the database's `-wal` and `-shm` files. Delete the backup file with `rm` once it is no longer needed; the server records that it took the backup and never recreates it. See [pruning backup](./runtime.md#pruning-backup).
+History pruning has no configuration key. The first file-backed prune requires a verified `<database>.pre-prune-backup` beside the database and free space of at least the apparent database size plus 1 GiB to create it. YCoding writes a consistent snapshot to a private file and verifies the catalog, identity, integrity and rows before publishing the file and `.complete` marker. Keep both files. A backup that cannot be verified does not authorize deletion. Restoring a backup also discards changes made since the snapshot; preserve the current database before any offline recovery.
 
 ## Runtime environment variables
 

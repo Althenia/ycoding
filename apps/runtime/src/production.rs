@@ -35,8 +35,8 @@ use ycoding_core::{
         generate, mcp, memory, model, reference, skill,
     },
     session::{
-        autonomy, compaction_policy, execution, goal, instruction_sources, orchestration,
-        retention,
+        autonomy, compaction_policy, execution, goal, history_pruning, instruction_sources,
+        orchestration, retention,
         run_coordinator::{self, DrainRequest, RunFuture},
         runner,
         store::Service,
@@ -3330,7 +3330,52 @@ impl Maintenance {
         let mut stopped = self.stop.subscribe();
         let mut eviction_stopped = self.stop.subscribe();
         let mut memory_stopped = self.stop.subscribe();
+        let mut settle_stopped = self.stop.subscribe();
+        let (deadlines, mut due) =
+            watch::channel(std::collections::BTreeSet::<(i64, session::Id)>::new());
+        let deadlines = Arc::new(deadlines);
+        let updates = Arc::downgrade(&deadlines);
+        factory.client.observe_events(move |events| {
+            let Some(updates) = updates.upgrade() else {
+                return false;
+            };
+            updates.send_if_modified(|pending| {
+                let mut changed = false;
+                for event in events {
+                    if event
+                        .type_
+                        .as_str()
+                        .is_some_and(|kind| history_pruning::TERMINALS.contains(&kind))
+                        && let Ok(id) = session::Id::new(event.aggregate_id.clone())
+                    {
+                        changed |= pending.insert((
+                            event
+                                .created
+                                .saturating_add(history_pruning::SETTLE_GRACE_MS),
+                            id,
+                        ));
+                    }
+                }
+                changed
+            });
+            true
+        });
         let task = tokio::spawn(async move {
+            let limit = {
+                let factory = factory.clone();
+                move |directory: &LosslessString| {
+                    let configuration = factory.read_configuration(directory).map_err(|_| {
+                        ycoding_core::ycoding_store::Error::Rejected(
+                            "Session tool output limit unavailable",
+                        )
+                    })?;
+                    Ok(ycoding_core::resources::tool_output_store::Store::new(
+                        &factory.options.roots,
+                    )
+                    .limits(Some(&configuration))
+                    .max_bytes)
+                }
+            };
             let retention = async {
                 #[cfg(unix)]
                 let mut stages = ycoding_core::resources::staging::Sweep::default();
@@ -3404,14 +3449,17 @@ impl Maintenance {
                         }
                     }
                     let pruning = active.clone();
-                    match sessions.prune_history(clock.now(), move || pruning()).await {
+                    match sessions
+                        .prune_history(clock.now(), move || pruning(), limit.clone())
+                        .await
+                    {
                         Ok(sweep) if sweep.failures.is_empty() => {}
                         Ok(sweep) => tracing::error!(
                             failures = sweep.failures.len(),
-                            "compacted Session history pruning failed"
+                            "Session history pruning failed"
                         ),
                         Err(error) => {
-                            tracing::error!(%error, "compacted Session history sweep failed")
+                            tracing::error!(%error, "Session history sweep failed")
                         }
                     }
                     if *stopped.borrow() {
@@ -3451,7 +3499,29 @@ impl Maintenance {
                     }
                 }
             };
-            tokio::join!(retention, eviction, memory);
+            let settled = async {
+                while !*settle_stopped.borrow() {
+                    let next = due.borrow_and_update().first().cloned();
+                    let Some((deadline, id)) = next else {
+                        tokio::select! { _ = settle_stopped.changed() => break, _ = due.changed() => continue }
+                    };
+                    let delay = deadline.saturating_sub(clock.now());
+                    if delay > 0 {
+                        tokio::select! { _ = settle_stopped.changed() => break, _ = due.changed() => continue, _ = clock.sleep(delay as u64) => continue }
+                    }
+                    deadlines.send_modify(|pending| {
+                        pending.remove(&(deadline, id.clone()));
+                    });
+                    let pruning = active.clone();
+                    if let Err(error) = sessions
+                        .prune_settled(&id, clock.now(), move || pruning(), limit.clone())
+                        .await
+                    {
+                        tracing::error!(%error, "settled Session history pruning failed");
+                    }
+                }
+            };
+            tokio::join!(retention, eviction, memory, settled);
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }

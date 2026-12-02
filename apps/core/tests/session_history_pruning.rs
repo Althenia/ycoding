@@ -45,6 +45,10 @@ const RETAINED_HISTORY: [&str; 6] = [
     "session.input.promoted.1",
 ];
 
+fn image_limit(_: &ycoding_schema::LosslessString) -> Result<usize, ycoding_store::Error> {
+    Ok(ycoding_core::resources::tool_output_store::MAX_BYTES)
+}
+
 fn none() -> Vec<session::Id> {
     Vec::new()
 }
@@ -556,7 +560,7 @@ async fn pruning_rechecks_active_revert_job_and_digest_per_batch() {
     let running_before = counts(&store, "ses_running");
     let busy = running.session.clone();
     let swept = service
-        .prune_history(2, move || vec![busy.clone()])
+        .prune_history(2, move || vec![busy.clone()], image_limit)
         .await
         .unwrap();
     assert_eq!(swept.pruned, history_pruning::Pruned::default());
@@ -570,7 +574,7 @@ async fn pruning_rechecks_active_revert_job_and_digest_per_batch() {
         before
     );
 
-    let resumed = service.prune_history(2, none).await.unwrap();
+    let resumed = service.prune_history(2, none, image_limit).await.unwrap();
     assert!(resumed.pruned.messages > 0);
     assert!(counts(&store, "ses_running").0 < running_before.0);
     assert_eq!(
@@ -786,7 +790,7 @@ async fn startup_backfill_and_repeated_sweep_are_idempotent() {
     checkpoint::scenario(&client, &service, "ses_first", 1).await;
     checkpoint::scenario(&client, &service, "ses_second", 1).await;
     let before = [counts(&store, "ses_first"), counts(&store, "ses_second")];
-    let swept = service.prune_history(2, none).await.unwrap();
+    let swept = service.prune_history(2, none, image_limit).await.unwrap();
     let after = [counts(&store, "ses_first"), counts(&store, "ses_second")];
     assert!(swept.failures.is_empty());
     assert!(after[0].0 < before[0].0);
@@ -799,7 +803,7 @@ async fn startup_backfill_and_repeated_sweep_are_idempotent() {
         swept.pruned.events,
         before[0].1 - after[0].1 + before[1].1 - after[1].1
     );
-    let repeated = service.prune_history(2, none).await.unwrap();
+    let repeated = service.prune_history(2, none, image_limit).await.unwrap();
     assert_eq!(repeated.pruned, history_pruning::Pruned::default());
     assert!(repeated.failures.is_empty());
     assert_eq!(
@@ -1038,7 +1042,11 @@ async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
         history_pruning::Pruned::default()
     );
     assert_eq!(
-        service.prune_history(3, none).await.unwrap().pruned,
+        service
+            .prune_history(3, none, image_limit)
+            .await
+            .unwrap()
+            .pruned,
         history_pruning::Pruned::default()
     );
     assert_eq!(counts(&store, "ses_backup"), before);
@@ -1048,7 +1056,7 @@ async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
     std::fs::remove_file(backup::path(&path)).unwrap();
     assert!(
         service
-            .prune_history(4, none)
+            .prune_history(4, none, image_limit)
             .await
             .unwrap()
             .pruned
@@ -1099,14 +1107,14 @@ async fn checkpoint_sweeps_seal_backup_only_when_eligible_rows_can_be_deleted() 
             .unwrap()
             .is_some()
     );
-    let empty_sweep = service.prune_history(2, none).await.unwrap();
+    let empty_sweep = service.prune_history(2, none, image_limit).await.unwrap();
     let after_empty = artifacts();
 
     let covered = checkpoint::scenario(&client, &service, "ses_checkpoint_covered", 1).await;
     let active = covered.session.clone();
     let before = counts(&store, "ses_checkpoint_covered");
     let busy_sweep = service
-        .prune_history(2, move || vec![active.clone()])
+        .prune_history(2, move || vec![active.clone()], image_limit)
         .await
         .unwrap();
     let after_busy = artifacts();
@@ -1116,7 +1124,7 @@ async fn checkpoint_sweeps_seal_backup_only_when_eligible_rows_can_be_deleted() 
     checkpoint::publish(&service, name, "session.execution.succeeded.1", 3, "").await;
     let event_only = service.prune_compacted(&empty, 4, none).await.unwrap();
     let after_event_only = artifacts();
-    let eligible_sweep = service.prune_history(4, none).await.unwrap();
+    let eligible_sweep = service.prune_history(4, none, image_limit).await.unwrap();
     let after_eligible = artifacts();
     drop(service);
     drop(client);
@@ -1148,7 +1156,11 @@ async fn empty_sweeps_do_not_seal_backup_and_first_retention_deletion_is_restora
     let store = file_store(&path, 44);
     let service = Service::new(store.client());
     assert_eq!(
-        service.prune_history(30 * DAY, none).await.unwrap().pruned,
+        service
+            .prune_history(30 * DAY, none, image_limit)
+            .await
+            .unwrap()
+            .pruned,
         history_pruning::Pruned::default()
     );
     assert_eq!(service.retain(30 * DAY, 7, none).await.unwrap().deleted, 0);
@@ -1186,4 +1198,691 @@ async fn empty_sweeps_do_not_seal_backup_and_first_retention_deletion_is_restora
     restored.shutdown().unwrap();
     store.shutdown().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn settled_sweep_keeps_projections_context_and_latest_lifecycle_at_exact_grace() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let name = "ses_grace";
+    let id = checkpoint::id(name);
+    checkpoint::session(&store.client(), name);
+    checkpoint::user(&service, name, "Request", 1).await;
+    checkpoint::observe(&service, name, "team-view", "Earlier", 1).await;
+    checkpoint::run(&service, name, "Error", checkpoint::Outcome::Failed, 1).await;
+    checkpoint::observe(&service, name, "team-view", "Later", 2).await;
+    checkpoint::run(&service, name, "Answer", checkpoint::Outcome::Succeeded, 2).await;
+    checkpoint::publish(
+        &service,
+        name,
+        "session.synthetic.1",
+        3,
+        r#", "text":"After terminal""#,
+    )
+    .await;
+    let original = events(&store, name);
+    let model = service.model_history(&id).unwrap();
+    let transcript = service.transcript(&id).unwrap();
+    assert_eq!(
+        service
+            .prune_history(60_001, none, image_limit)
+            .await
+            .unwrap()
+            .pruned
+            .events,
+        0
+    );
+    let expected: Vec<_> = original
+        .iter()
+        .filter(|e| match e.type_.as_str().unwrap() {
+            "session.execution.started.1" | "session.step.started.1" => !original
+                .iter()
+                .any(|later| later.type_ == e.type_ && later.seq > e.seq),
+            "session.tool.success.1"
+            | "session.tool.failed.1"
+            | "session.input.consumed.1"
+            | "session.text.started.1"
+            | "session.text.ended.1"
+            | "session.tool.input.started.1"
+            | "session.tool.called.1" => false,
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    let sweep = service
+        .prune_history(60_002, none, image_limit)
+        .await
+        .unwrap();
+    assert!(sweep.failures.is_empty());
+    assert_eq!(sweep.pruned.events, original.len() - expected.len());
+    assert_eq!(events(&store, name), expected);
+    assert_eq!(service.model_history(&id).unwrap(), model);
+    assert_eq!(service.transcript(&id).unwrap(), transcript);
+    assert_eq!(
+        service
+            .prune_history(60_002, none, image_limit)
+            .await
+            .unwrap()
+            .pruned
+            .events,
+        0
+    );
+}
+
+#[tokio::test]
+async fn settled_sweep_retires_only_legacy_progress_through_terminal_while_busy() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let name = "ses_progress";
+    checkpoint::session(&store.client(), name);
+    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
+    let legacy = || {
+        let event = checkpoint::event(
+            name,
+            "session.tool.progress.1",
+            1,
+            r#","assistantMessageID":"msg_legacy","callID":"legacy","structured":{},"content":[]"#,
+        );
+        store
+            .submit(move |tx| ycoding_store::session::append(tx, &event, None).map(|_| ()))
+            .unwrap()
+            .wait()
+            .unwrap();
+    };
+    legacy();
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
+    checkpoint::publish(&service, name, "session.execution.started.1", 2, "").await;
+    legacy();
+    let mut expected = events(&store, name);
+    let progress = expected
+        .iter()
+        .position(|e| e.type_.as_str() == Some("session.tool.progress.1"))
+        .unwrap();
+    expected.remove(progress);
+    let sweep = service
+        .prune_history(3, move || vec![checkpoint::id(name)], image_limit)
+        .await
+        .unwrap();
+    assert!(sweep.failures.is_empty());
+    assert_eq!(sweep.pruned.events, 1);
+    assert_eq!(events(&store, name), expected);
+}
+
+#[tokio::test]
+async fn settled_sweep_replaces_projected_fork_images_at_exact_idle_boundary() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let name = "ses_image";
+    checkpoint::session(&store.client(), name);
+    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
+    let id = "msg_image";
+    let at = format!(r#","assistantMessageID":"{id}""#);
+    for (kind, fields) in [
+        (
+            "session.step.started.1",
+            r#","agent":"build","model":{"providerID":"test","id":"test"}"#,
+        ),
+        (
+            "session.tool.input.started.1",
+            r#","callID":"c","name":"capture""#,
+        ),
+        (
+            "session.tool.called.1",
+            r#","callID":"c","input":{},"executed":false"#,
+        ),
+        (
+            "session.tool.success.1",
+            r#","callID":"c","executed":false,"structured":{"keep":"notes","nested":["LARGE"]},"result":[{"type":"file","mime":"image/jpeg","uri":"data:image/jpeg;base64,eHl6"},{"type":"file","mime":"image/webp","uri":"data:image/webp;base64,MTIz"}],"content":[{"type":"file","mime":"image/png","uri":"data:image/png;base64,YWJj"},{"type":"text","text":"caption"}]"#,
+        ),
+        (
+            "session.step.ended.1",
+            r#","finish":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#,
+        ),
+    ] {
+        checkpoint::publish(
+            &service,
+            name,
+            kind,
+            1,
+            &format!("{at}{fields}").replace("LARGE", &"A".repeat(51_204)),
+        )
+        .await;
+    }
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
+    let fork = service.fork(&checkpoint::id(name), None).await.unwrap();
+    let child = fork.id.as_lossless().to_utf8().unwrap();
+    checkpoint::publish(&service, &child, "session.execution.started.1", 2, "").await;
+    checkpoint::publish(&service, &child, "session.execution.succeeded.1", 2, "").await;
+    checkpoint::compaction(
+        &store.client(),
+        &service,
+        name,
+        id,
+        checkpoint::Compaction::Ended,
+        3,
+    )
+    .await;
+    let message = |session: &str| {
+        rows(&store, session)
+            .into_iter()
+            .find(|row| row.type_.as_str() == Some("assistant"))
+            .unwrap()
+            .data
+    };
+    let parent = message(name);
+    let inherited = message(&child);
+    assert!(ycoding_schema::stringify_json(&inherited).contains("YWJj"));
+    assert!(
+        service
+            .prune_history(DAY, none, image_limit)
+            .await
+            .unwrap()
+            .failures
+            .is_empty()
+    );
+    assert!(
+        events(&store, name)
+            .iter()
+            .any(|e| e.type_.as_str() == Some("session.tool.success.1"))
+    );
+    assert!(
+        service
+            .prune_history(DAY + 1, none, image_limit)
+            .await
+            .unwrap()
+            .failures
+            .is_empty()
+    );
+    assert_eq!(message(&child), inherited);
+    assert!(
+        service
+            .prune_history(DAY + 2, none, image_limit)
+            .await
+            .unwrap()
+            .failures
+            .is_empty()
+    );
+    let rewritten = ycoding_schema::stringify_json(&message(&child));
+    assert!(rewritten.contains("[Image removed from stored history: image/png, 1 KiB]"));
+    assert!(rewritten.contains("[Image removed from stored history: image/jpeg, 1 KiB]"));
+    assert!(rewritten.contains("[Image removed from stored history: image/webp, 1 KiB]"));
+    assert!(
+        ["YWJj", "eHl6", "MTIz"]
+            .iter()
+            .all(|data| !rewritten.contains(data))
+    );
+    assert!(rewritten.contains("[51204 bytes of base64 data omitted]"));
+    assert!(rewritten.contains("caption") && rewritten.contains("notes"));
+    assert_eq!(message(name), parent);
+    assert!(
+        !events(&store, name)
+            .iter()
+            .any(|e| e.type_.as_str() == Some("session.tool.success.1"))
+    );
+}
+
+#[tokio::test]
+async fn settled_sweep_preserves_unprojected_call_evidence() {
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let name = "ses_damaged";
+    checkpoint::session(&client, name);
+    let assistant =
+        checkpoint::run(&service, name, "Answer", checkpoint::Outcome::Succeeded, 1).await;
+    client
+        .submit(move |tx| {
+            let mut row = tx
+                .get::<MessageTable>(&checkpoint::key(&assistant))?
+                .unwrap();
+            let JsonValue::Object(fields) = &mut row.data else {
+                unreachable!()
+            };
+            fields.insert("content".into(), JsonValue::Array(vec![]));
+            MessageTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let success = events(&store, name)
+        .into_iter()
+        .find(|e| e.type_.as_str() == Some("session.tool.success.1"))
+        .unwrap();
+    service
+        .prune_history(60_001, none, image_limit)
+        .await
+        .unwrap();
+    assert!(events(&store, name).contains(&success));
+}
+
+#[tokio::test]
+async fn settled_sweep_invalid_backup_bounded_pause_and_reopen_keep_original() {
+    use ycoding_store::{Options, backup};
+    let dir = std::env::temp_dir().join(format!("ycoding-settled-backup-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("eligible.redb");
+    let store = file_store(&path, 46);
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let name = "ses_resume";
+    let id = checkpoint::id(name);
+    checkpoint::session(&client, name);
+    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
+    for i in 0..204 {
+        checkpoint::publish(
+            &service,
+            name,
+            "session.synthetic.1",
+            1,
+            &format!(r#","text":"note {i}""#),
+        )
+        .await;
+    }
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 2, "").await;
+    let original = events(&store, name);
+    let first = checkpoint::key(original[1].id.as_str().unwrap());
+    std::fs::write(backup::path(&path), b"not a backup").unwrap();
+    assert_eq!(
+        service
+            .prune_history(60_002, none, image_limit)
+            .await
+            .unwrap()
+            .pruned
+            .events,
+        0
+    );
+    assert_eq!(events(&store, name), original);
+    std::fs::remove_file(backup::path(&path)).unwrap();
+    let observing = client.clone();
+    let partial = service
+        .prune_settled(
+            &id,
+            60_002,
+            move || {
+                if observing
+                    .snapshot()
+                    .unwrap()
+                    .get::<EventTable>(&first)
+                    .unwrap()
+                    .is_none()
+                {
+                    vec![checkpoint::id(name)]
+                } else {
+                    Vec::new()
+                }
+            },
+            image_limit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial.events, 99);
+    let catalog = store.catalog();
+    drop(service);
+    drop(client);
+    store.shutdown().unwrap();
+    let copy = dir.join("restored.redb");
+    std::fs::copy(backup::path(&path), &copy).unwrap();
+    let restored = Store::open(&copy, Options::core(), catalog).unwrap();
+    assert_eq!(events(&restored, name), original);
+    restored.shutdown().unwrap();
+    let reopened = Store::open(&path, Options::core(), catalog).unwrap();
+    let service = Service::new(reopened.client());
+    assert_eq!(
+        service
+            .prune_history(60_003, none, image_limit)
+            .await
+            .unwrap()
+            .pruned
+            .events,
+        105
+    );
+    assert_eq!(
+        service
+            .prune_history(60_003, none, image_limit)
+            .await
+            .unwrap()
+            .pruned
+            .events,
+        0
+    );
+    assert_eq!(counts(&reopened, name), (204, 2));
+    drop(service);
+    reopened.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn settled_sweep_exempts_remote_staged_busy_and_newer_executions() {
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let busy = checkpoint::id("ses_busy");
+    for name in [
+        "ses_remote",
+        "ses_staged",
+        "ses_busy",
+        "ses_newer",
+        "ses_unchecked",
+    ] {
+        checkpoint::session(&client, name);
+        let message = checkpoint::user(&service, name, "Request", 1).await;
+        let answer = checkpoint::run(
+            &service,
+            name,
+            "Response",
+            checkpoint::Outcome::Succeeded,
+            1,
+        )
+        .await;
+        match name {
+            "ses_remote" => {
+                checkpoint::compaction(
+                    &client,
+                    &service,
+                    name,
+                    &answer,
+                    checkpoint::Compaction::Remote,
+                    2,
+                )
+                .await;
+            }
+            "ses_staged" => stage_revert(&service, &checkpoint::id(name), &message).await,
+            "ses_newer" => {
+                checkpoint::publish(&service, name, "session.execution.started.1", 2, "").await
+            }
+            "ses_unchecked" => {
+                service
+                    .compaction_admit(
+                        AdmitInput {
+                            id: None,
+                            session: checkpoint::id(name),
+                            trigger: session_compaction::Trigger::Manual,
+                            requested_through_message: checkpoint::message_id(&answer),
+                            requested_through_seq: checkpoint::seq(&client, &answer),
+                            base_context_revision: 0,
+                            target_max_input_tokens: 1000,
+                            config_digest: "a".repeat(64),
+                            pressure: None,
+                        },
+                        2,
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+    let state = || {
+        [
+            "ses_remote",
+            "ses_staged",
+            "ses_busy",
+            "ses_newer",
+            "ses_unchecked",
+        ]
+        .map(|n| (events(&store, n), rows(&store, n)))
+    };
+    let before = state();
+    let sweep = service
+        .prune_history(DAY + 1, move || vec![busy.clone()], image_limit)
+        .await
+        .unwrap();
+    assert!(sweep.failures.is_empty());
+    assert_eq!(sweep.pruned, history_pruning::Pruned::default());
+    assert_eq!(state(), before);
+}
+
+#[tokio::test]
+async fn settled_sweep_does_not_erase_an_unchecked_work_declaration() {
+    use ycoding_core::{
+        job::Jobs,
+        session::completion::{Completion, Page},
+    };
+    let store = support::store();
+    let service = Service::new(store.client());
+    let name = "ses_unverified";
+    let id = checkpoint::id(name);
+    checkpoint::session(&store.client(), name);
+    checkpoint::user(&service, name, "Finish", 1).await;
+    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
+    let at = r#","assistantMessageID":"msg_declare""#;
+    for (kind, fields) in [
+        (
+            "session.step.started.1",
+            r#","agent":"build","model":{"providerID":"test","id":"test"}"#,
+        ),
+        (
+            "session.tool.input.started.1",
+            r#","callID":"declare","name":"task_complete""#,
+        ),
+        (
+            "session.tool.called.1",
+            r#","callID":"declare","input":{},"executed":false"#,
+        ),
+        (
+            "session.tool.success.1",
+            r#","callID":"declare","executed":false,"content":[],"structured":{"recorded":true}"#,
+        ),
+        (
+            "session.step.ended.1",
+            r#","finish":"tool-calls","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#,
+        ),
+    ] {
+        checkpoint::publish(&service, name, kind, 1, &format!("{at}{fields}")).await;
+    }
+    let at = r#","assistantMessageID":"msg_done""#;
+    for (kind, fields) in [
+        (
+            "session.step.started.1",
+            r#","agent":"build","model":{"providerID":"test","id":"test"}"#,
+        ),
+        ("session.text.started.1", r#","ordinal":0"#),
+        ("session.text.ended.1", r#","ordinal":0,"text":"Done""#),
+        (
+            "session.step.ended.1",
+            r#","finish":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#,
+        ),
+    ] {
+        checkpoint::publish(&service, name, kind, 1, &format!("{at}{fields}")).await;
+    }
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
+    service
+        .prune_history(60_001, none, image_limit)
+        .await
+        .unwrap();
+    let completion = Completion::new(service.clone(), Jobs::new());
+    let active = id.clone();
+    completion
+        .complete(&id, Arc::new(move || vec![active.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(
+        completion
+            .latest(Page {
+                after: None,
+                limit: 10
+            })
+            .unwrap()
+            .data
+            .len(),
+        1
+    );
+    let sweep = service
+        .prune_history(60_002, none, image_limit)
+        .await
+        .unwrap();
+    assert!(sweep.failures.is_empty());
+    assert!(sweep.pruned.events > 0);
+    assert_eq!(
+        completion
+            .latest(Page {
+                after: None,
+                limit: 10
+            })
+            .unwrap()
+            .data
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn settled_sweep_removes_the_last_request_event_without_losing_reset_order() {
+    use ycoding_core::session::provider_request::Begin;
+    let store = support::store();
+    let service = Service::new(store.client());
+    let name = "ses_request_order";
+    let id = checkpoint::id(name);
+    checkpoint::session(&store.client(), name);
+    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
+    let digest = "c".repeat(64);
+    checkpoint::publish(&service,name,"session.provider.request.recorded.1",1,&format!(r#", "id":"prq_last","source":"step","agent":"build","model":{{"providerID":"openai","id":"gpt"}},"routeID":"test","promptCacheKey":"abcdefghijkl","systemDigest":"{digest}","toolDigest":"{digest}","request":1,"attempts":1,"invalidation":"first-request","continuation":"full","tokens":{{"input":1,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":1"#)).await;
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
+    let begin = Begin {
+        session: id.clone(),
+        model: ycoding_schema::model::Ref::decode(
+            &parse_json(r#"{"providerID":"openai","id":"gpt"}"#).unwrap(),
+        )
+        .unwrap(),
+        route_id: "test".into(),
+        connection_identity_digest: None,
+        prompt_cache_key: "abcdefghijkl".into(),
+        system_digest: digest.clone(),
+        tool_digest: digest,
+    };
+    let requests = ledger(&store);
+    assert_eq!(requests.len(), 1);
+    let sweep = service
+        .prune_history(60_001, none, image_limit)
+        .await
+        .unwrap();
+    assert!(sweep.failures.is_empty());
+    assert_eq!(ledger(&store), requests);
+    assert!(
+        !events(&store, name)
+            .iter()
+            .any(|event| event.type_.as_str() == Some("session.provider.request.recorded.1"))
+    );
+    assert_eq!(
+        service
+            .begin_provider_request(&begin)
+            .await
+            .unwrap()
+            .default_invalidation,
+        "provider-not-reported"
+    );
+    checkpoint::publish(
+        &service,
+        name,
+        "session.moved.1",
+        1,
+        r#", "location":{"directory":"/test-moved"}"#,
+    )
+    .await;
+    assert_eq!(
+        service
+            .begin_provider_request(&begin)
+            .await
+            .unwrap()
+            .default_invalidation,
+        "prefix-changed"
+    );
+    let receipt = ycoding_store::session::request_position_key(id.as_lossless());
+    let position =
+        || ycoding_store::resources::get_kv(&store.snapshot().unwrap(), &receipt).unwrap();
+    assert!(position().is_some());
+    assert_eq!(service.remove(&id).await.unwrap(), vec![id]);
+    assert!(position().is_none());
+}
+
+#[tokio::test]
+async fn settled_sweep_keeps_delivery_evidence_only_after_the_pending_admission() {
+    use ycoding_store::coordination::{Group, GroupTable, Member, MemberTable};
+    let store = support::store();
+    let service = Service::new(store.client());
+    let name = "ses_member_history";
+    checkpoint::session(&store.client(), name);
+    checkpoint::session(&store.client(), "ses_coordinator");
+    store
+        .submit(move |tx| {
+            GroupTable::insert(
+                tx,
+                &Group {
+                    id: "cgrp_history".into(),
+                    name: "History".into(),
+                    revision: 1,
+                    master_session_id: "ses_coordinator".into(),
+                    concurrency: None,
+                    delegated_decisions: None,
+                    time_created: 1,
+                    time_updated: 1,
+                },
+            )?;
+            MemberTable::insert(
+                tx,
+                &Member {
+                    group_id: "cgrp_history".into(),
+                    session_id: name.into(),
+                    owner_session_id: None,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    checkpoint::run(&service, name, "Prior", checkpoint::Outcome::Succeeded, 1).await;
+    checkpoint::admit(&service, name, "msg_coord_pending", "Pending", 2).await;
+    checkpoint::run(&service, name, "After", checkpoint::Outcome::Failed, 2).await;
+    checkpoint::run(&service, name, "Next", checkpoint::Outcome::Succeeded, 3).await;
+    let event_starts = || {
+        events(&store, name)
+            .into_iter()
+            .filter(|e| e.type_.as_str() == Some("session.execution.started.1"))
+            .map(|e| e.created)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(event_starts(), vec![1, 2, 3]);
+    service
+        .prune_history(60_003, none, image_limit)
+        .await
+        .unwrap();
+    assert_eq!(event_starts(), vec![2, 3]);
+    service
+        .promote_input(&checkpoint::id(name), &"msg_coord_pending".into(), 60_004)
+        .await
+        .unwrap();
+    service
+        .prune_history(60_004, none, image_limit)
+        .await
+        .unwrap();
+    assert_eq!(event_starts(), vec![3]);
+}
+
+#[tokio::test]
+async fn settled_sweep_prunes_shell_updates_by_shell_identity_and_preserves_output() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let name = "ses_shell_history";
+    let id = checkpoint::id(name);
+    checkpoint::session(&store.client(), name);
+    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
+    for (kind, status, extra) in [
+        ("session.shell.started.1", "running", ""),
+        (
+            "session.shell.ended.1",
+            "exited",
+            r#", "output":{"output":"result","cursor":6,"size":6,"truncated":false}"#,
+        ),
+    ] {
+        checkpoint::publish(&service,name,kind,1,&format!(r#", "shell":{{"id":"sh_history","command":"true","cwd":"/test","shell":"sh","file":"out","status":"{status}","metadata":{{}},"time":{{"started":1}}}}{extra}"#)).await;
+    }
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
+    let transcript = service.transcript(&id).unwrap();
+    let sweep = service
+        .prune_history(60_001, none, image_limit)
+        .await
+        .unwrap();
+    assert!(sweep.failures.is_empty());
+    assert_eq!(sweep.pruned.events, 2);
+    assert_eq!(service.transcript(&id).unwrap(), transcript);
 }

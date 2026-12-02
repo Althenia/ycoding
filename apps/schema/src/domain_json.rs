@@ -41,6 +41,13 @@ impl JsonObject {
             .map(|(_, value)| value)
     }
 
+    pub fn get_mut(&mut self, key: &LosslessString) -> Option<&mut JsonValue> {
+        self.0
+            .iter_mut()
+            .find(|(existing, _)| existing == key)
+            .map(|(_, value)| value)
+    }
+
     pub fn iter(
         &self,
     ) -> impl DoubleEndedIterator<Item = &(LosslessString, JsonValue)> + ExactSizeIterator {

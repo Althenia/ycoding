@@ -1,7 +1,7 @@
 use crate::budget::{Backend, Budget};
 use crate::catalog::{definition, index_definition};
 use crate::metadata::{bootstrap, commit_error};
-use crate::session::Event;
+use crate::session::{Event, tool_result};
 use crate::{Catalog, Error, IndexDefinition, KeyPart, Metadata, TableSpec, tuple_key};
 use redb::{
     CompactionError, Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable,
@@ -196,6 +196,7 @@ impl Observers {
 }
 
 struct Shared {
+    usage_validation: Arc<crate::usage_cells::Validation>,
     storage_budget: Option<Budget>,
     backup: Mutex<crate::backup::State>,
     analytics: Mutex<crate::analytics::Link>,
@@ -289,6 +290,11 @@ impl Store {
         let fenced = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel::<Request>(options.queue_capacity);
         let (ready, startup) = mpsc::sync_channel(1);
+        let usage_validation = Arc::new(crate::usage_cells::Validation::new(
+            initial.is_some()
+                || catalog.version
+                    != crate::native::catalog(crate::native::DatabaseKind::Core).version,
+        ));
         let owned_database = Arc::clone(&database);
         let owned_fence = Arc::clone(&fenced);
         let writer = thread::Builder::new()
@@ -334,6 +340,7 @@ impl Store {
         Ok(Self {
             client: Client(
                 Arc::new(Shared {
+                    usage_validation,
                     storage_budget,
                     backup: Mutex::new(crate::backup::State::new(path)),
                     analytics: Mutex::default(),
@@ -440,6 +447,9 @@ impl Deref for Store {
 }
 
 impl Client {
+    pub(crate) fn usage_validation(&self) -> &crate::usage_cells::Validation {
+        &self.0.usage_validation
+    }
     pub fn read_statement(&self, limit: usize) -> ReadStatement {
         ReadStatement {
             client: Self(
@@ -467,7 +477,17 @@ impl Client {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.prepare(now, free_bytes, self.0.catalog, &self.0.metadata, || {
-            self.snapshot()
+            let snapshot = self.snapshot()?;
+            if !snapshot.usage_validated {
+                crate::upgrade::decimal::validate_current_decimal(&snapshot.read)?;
+            }
+            if self.0.catalog.version
+                == crate::native::catalog(crate::native::DatabaseKind::Core).version
+                && crate::usage_cells::recovering(&snapshot)?
+            {
+                return Err(Error::Rejected("prepared Usage rebuild is in progress"));
+            }
+            Ok(snapshot)
         })
     }
 
@@ -555,15 +575,18 @@ impl Client {
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
         let budget = self.1.clone();
+        let validation = self.0.usage_validation.clone();
         self.submit_operation(
             true,
             move |db, fenced, metadata| {
                 let value = transact(db, catalog, fenced, &stamp, metadata, &observers, operation)?;
+                let usage_validated = validation.complete();
                 let (read, view) = stamped(&database, &stamp)?;
                 Ok((
                     value,
                     Snapshot {
                         read,
+                        usage_validated,
                         _permit: permit,
                         _database: database,
                         catalog,
@@ -767,9 +790,11 @@ impl Client {
             })
             .map_err(|_| Error::SnapshotLimit)?;
         let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
+        let usage_validated = self.usage_validation().complete();
         let (read, view) = stamped(database, &self.0.stamp)?;
         Ok(Snapshot {
             read,
+            usage_validated,
             _permit: permit,
             _database: Arc::clone(database),
             catalog: self.0.catalog,
@@ -1058,6 +1083,41 @@ pub struct IndexQuery<'a> {
 }
 
 impl Write<'_> {
+    pub(crate) fn catalog(&self) -> Catalog {
+        self.catalog
+    }
+    fn materialize<T: TableSpec>(&mut self, record: T::Record) -> Result<T::Record, Error> {
+        tool_result::read::<T>(self.catalog, record, |k| {
+            self.get::<crate::resources::KvTable>(k)
+        })
+    }
+    pub(crate) fn clear_usage_batch(
+        &mut self,
+        name: &'static str,
+        limit: usize,
+    ) -> Result<usize, Error> {
+        if !crate::usage_cells::TABLES.iter().any(|table| {
+            table.name == name && table.indexes.is_empty() && self.catalog.tables().contains(table)
+        }) {
+            return Err(self.reject(Error::UnregisteredTable(name)));
+        }
+        self.work(limit + 1)?;
+        let mut table = self.transaction.open_table(definition(name))?;
+        let keys = table
+            .iter()?
+            .take(limit)
+            .map(|entry| entry.map(|(key, _)| key.value().to_vec()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in &keys {
+            table.remove(key.as_slice())?;
+        }
+        if !keys.is_empty() {
+            self.dirty = true;
+            self.changed.push(name);
+        }
+        Ok(keys.len())
+    }
+
     pub(crate) fn import_bun<R>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<R, Error>,
@@ -1100,7 +1160,7 @@ impl Write<'_> {
         query: IndexQuery<'_>,
     ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
         self.work(1)?;
-        let result = (|| {
+        let result: Result<Vec<_>, Error> = (|| {
             self.catalog.require::<T>()?;
             let index = index_definition::<T>(name)?;
             let rows = read_index_range::<T>(
@@ -1114,7 +1174,14 @@ impl Write<'_> {
                 None,
             )?;
             self.work(rows.len())?;
-            Ok(rows)
+            rows.into_iter()
+                .map(|entry| {
+                    Ok(IndexEntry {
+                        record: self.materialize::<T>(entry.record)?,
+                        cursor: entry.cursor,
+                    })
+                })
+                .collect()
         })();
         self.failed |= result.is_err();
         result
@@ -1140,7 +1207,7 @@ impl Write<'_> {
         limit: usize,
     ) -> Result<Vec<T::Record>, Error> {
         self.work(1)?;
-        let result = (|| {
+        let result: Result<Vec<_>, Error> = (|| {
             self.catalog.require::<T>()?;
             let index = index_definition::<T>(name)?;
             let rows = read_index::<T>(
@@ -1153,7 +1220,7 @@ impl Write<'_> {
                 None,
             )?;
             self.work(rows.len())?;
-            Ok(rows)
+            rows.into_iter().map(|r| self.materialize::<T>(r)).collect()
         })();
         self.failed |= result.is_err();
         result
@@ -1175,7 +1242,7 @@ impl Write<'_> {
                 .take(limit.min(self.remaining_work + 1))
                 .map(|entry| {
                     let (key, value) = entry?;
-                    decode_record::<T>(key.value(), value.value())
+                    self.materialize::<T>(decode_record::<T>(key.value(), value.value())?)
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
             self.work(rows.len())?;
@@ -1191,7 +1258,7 @@ impl Write<'_> {
             let table = self.transaction.open_table(definition(T::NAME))?;
             table
                 .get(key)?
-                .map(|value| decode_record::<T>(key, value.value()))
+                .map(|value| self.materialize::<T>(decode_record::<T>(key, value.value())?))
                 .transpose()
         })();
         self.failed |= result.is_err();
@@ -1216,10 +1283,9 @@ impl Write<'_> {
         result
     }
 
-    fn put_inner<T: TableSpec>(&self, record: &T::Record) -> Result<(), Error> {
+    fn put_inner<T: TableSpec>(&mut self, record: &T::Record) -> Result<(), Error> {
         self.catalog.require::<T>()?;
         let key = T::primary_key(record);
-        let encoded = T::encode(record)?;
         let old = {
             let table = self.transaction.open_table(definition(T::NAME))?;
             table
@@ -1229,7 +1295,9 @@ impl Write<'_> {
         };
         if let Some(old) = old {
             self.remove_indexes::<T>(&old, &key)?;
+            tool_result::remove::<T>(self, &old, &key)?;
         }
+        let encoded = tool_result::encode::<T>(self, record, &key)?;
         for index in T::INDEXES {
             let Some(index_key) = T::index_key(index, record)? else {
                 continue;
@@ -1266,6 +1334,7 @@ impl Write<'_> {
                 return Ok(false);
             };
             self.remove_indexes::<T>(&old, key)?;
+            tool_result::remove::<T>(self, &old, key)?;
             self.transaction
                 .open_table(definition(T::NAME))?
                 .remove(key)?;
@@ -1368,6 +1437,7 @@ impl Versions {
 }
 
 pub struct Snapshot {
+    pub(crate) usage_validated: bool,
     pub(crate) read: ReadTransaction,
     _permit: SnapshotPermit,
     _database: Arc<Database>,
@@ -1399,6 +1469,15 @@ impl SnapshotStatement<'_> {
 }
 
 impl Snapshot {
+    fn materialize<T: TableSpec>(
+        &self,
+        record: T::Record,
+        budget: Option<&ReadBudget>,
+    ) -> Result<T::Record, Error> {
+        tool_result::read::<T>(self.catalog, record, |k| {
+            self.get_with_budget::<crate::resources::KvTable>(k, budget)
+        })
+    }
     pub fn read_statement(&self, limit: usize) -> SnapshotStatement<'_> {
         SnapshotStatement {
             snapshot: self,
@@ -1459,7 +1538,15 @@ impl Snapshot {
             index,
             query,
             self.budget.as_deref(),
-        )
+        )?
+        .into_iter()
+        .map(|entry| {
+            Ok(IndexEntry {
+                record: self.materialize::<T>(entry.record, self.budget.as_deref())?,
+                cursor: entry.cursor,
+            })
+        })
+        .collect()
     }
 
     pub fn index_cursors<T: TableSpec>(
@@ -1531,7 +1618,7 @@ impl Snapshot {
                 if let Some(budget) = budget {
                     budget.observe(T::NAME);
                 }
-                decode_record::<T>(key, value.value())
+                self.materialize::<T>(decode_record::<T>(key, value.value())?, budget)
             })
             .transpose()
     }
@@ -1570,7 +1657,7 @@ impl Snapshot {
             if let Some(budget) = budget {
                 budget.observe(T::NAME);
             }
-            decode_record::<T>(key.value(), value.value())
+            self.materialize::<T>(decode_record::<T>(key.value(), value.value())?, budget)
         })
         .collect()
     }
@@ -1593,7 +1680,10 @@ impl Snapshot {
             after_primary,
             limit,
             self.budget.as_deref(),
-        )
+        )?
+        .into_iter()
+        .map(|r| self.materialize::<T>(r, self.budget.as_deref()))
+        .collect()
     }
 }
 

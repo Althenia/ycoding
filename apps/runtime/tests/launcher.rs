@@ -2252,3 +2252,199 @@ mod store_path {
         }
     }
 }
+
+#[tokio::test]
+async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashboard() {
+    use prost::Message;
+    use std::ops::Bound;
+    use support::{Client, basic, machine, success};
+    use ycoding_core::ycoding_schema::parse_json;
+    use ycoding_core::ycoding_store::{
+        Error, IndexDefinition, Metadata, Options, Store, TableSpec, native, project,
+        resources::Request,
+        session::{Document, SessionTable},
+        usage_cells::{self, Sample, SampleTable},
+    };
+    use ycoding_protocol::v5;
+    struct DamagedSample;
+    impl TableSpec for DamagedSample {
+        type Record = Sample;
+        const NAME: &'static str = SampleTable::NAME;
+        const INDEXES: &'static [IndexDefinition] = SampleTable::INDEXES;
+        fn primary_key(row: &Sample) -> Vec<u8> {
+            SampleTable::primary_key(row)
+        }
+        fn encode(row: &Sample) -> Result<Vec<u8>, Error> {
+            let mut bytes = SampleTable::encode(row)?;
+            let n = bytes.len();
+            bytes[n - 8..].fill(0);
+            Ok(bytes)
+        }
+        fn decode(bytes: &[u8]) -> Result<Sample, Error> {
+            SampleTable::decode(bytes)
+        }
+        fn index_key(index: &IndexDefinition, row: &Sample) -> Result<Option<Vec<u8>>, Error> {
+            SampleTable::index_key(index, row)
+        }
+    }
+    let directory = Directory::new();
+    let database = directory.0.join("data/ycoding/core.redb");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let store = Store::initialize(
+        &database,
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([68; 16], 1),
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    store
+        .submit(move |tx| {
+            let mut session = support::record("ses_healthy");
+            session.time_updated = now;
+            session.time_created = now;
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: session.project_id.clone(),
+                    worktree: session.directory.clone(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            SessionTable::insert(tx, &session)?;
+            support::usage::retained(
+                tx,
+                &Request {
+                    id: "prq_retained".into(),
+                    session_id: session.id,
+                    input_id: None,
+                    assistant_message_id: None,
+                    connection_identity_digest: None,
+                    source: "step".into(),
+                    agent: "build".into(),
+                    model: Document::new(
+                        parse_json(r#"{"providerID":"fixture","id":"local"}"#).unwrap(),
+                    )?,
+                    usage_anchor: None,
+                    route_id: "test".into(),
+                    prompt_cache_key: "abcd1234".into(),
+                    system_digest: "system".into(),
+                    tool_digest: "tools".into(),
+                    request: 1,
+                    attempts: 1,
+                    invalidation: "first-request".into(),
+                    continuation: "full".into(),
+                    cache_read_reported: None,
+                    timing: Some(Document::new(
+                        parse_json(r#"{"generatedTokens":7,"generationDurationNs":1000000000}"#)
+                            .unwrap(),
+                    )?),
+                    cost: Some(0.25),
+                    tokens: Document::new(
+                        parse_json(
+                            r#"{"input":17,"output":7,"reasoning":0,"cache":{"read":0,"write":0}}"#,
+                        )
+                        .unwrap(),
+                    )?,
+                    time_created: now,
+                    outcome: Some("completed".into()),
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let client = store.client();
+    while usage_cells::consume(&client).unwrap().position.behind() > 0 {}
+    while !usage_cells::maintain(&client).unwrap() {}
+    store
+        .submit(|tx| {
+            let samples = tx.scan::<SampleTable>(Bound::Unbounded, Bound::Unbounded, 32)?;
+            tx.put::<DamagedSample>(samples.last().unwrap())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    drop(client);
+    store.shutdown().unwrap();
+    let mut command = directory.isolated("test-v1", "latest");
+    const PASSWORD: &str = "synthetic-recovery-fixture";
+    command.env("YCODING_PASSWORD", PASSWORD);
+    let mut runtime = Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
+    let ready = parse_json(&runtime.ready()).unwrap();
+    let address = string(&ready, "url")
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut client = Client::open(address, &[("authorization", basic(PASSWORD))])
+        .await
+        .unwrap();
+    let listed: v5::SessionListResult = success(
+        client
+            .call(
+                "session.list",
+                machine(),
+                v5::SessionListRequest {
+                    query: Default::default(),
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    assert_eq!(
+        listed
+            .data
+            .data
+            .items
+            .iter()
+            .map(|s| support::units(&s.id))
+            .collect::<Vec<_>>(),
+        ["ses_healthy"]
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let report: v5::UsageDashboardResult = success(
+            client
+                .call(
+                    "usage.dashboard",
+                    machine(),
+                    v5::UsageDashboardRequest {
+                        payload: Default::default(),
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        match report.data.kind.unwrap() {
+            v5::usage_dashboard_info::Kind::Value3(ready) => {
+                assert_eq!(ready.summary.logical, 1);
+                assert_eq!(ready.summary.cost, Some(0.25));
+                break;
+            }
+            v5::usage_dashboard_info::Kind::Value1(_) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "dashboard stayed preparing"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            state => panic!("unexpected dashboard state: {state:?}"),
+        }
+    }
+    drop(client);
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+}

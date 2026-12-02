@@ -504,3 +504,85 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
     maintenance.stop().await.unwrap();
     assert!(maintenance.task.lock().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn terminal_after_startup_prunes_without_an_hourly_tick() {
+    use ycoding_core::ycoding_store::{
+        KeyPart,
+        session::{EventTable, NewEvent},
+        tuple_key,
+    };
+    let f = fixture("{}", "{}");
+    let now = crate::ids::now_millis();
+    let name = "ses_settling";
+    f.store
+        .submit(move |tx| {
+            let mut row = catalog_fixture::record(name);
+            row.time_updated = now;
+            SessionTable::insert(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let (sleeps, mut timers) = mpsc::unbounded_channel();
+    let clock = Arc::new(Clock {
+        now: AtomicI64::new(now),
+        sleeps,
+    });
+    let maintenance = Maintenance::new(&f.factory);
+    maintenance.spawn(
+        f.sessions(),
+        f.locations(),
+        f.factory.clone(),
+        clock.clone(),
+        Arc::new(Vec::new),
+    );
+    let mut held = Vec::new();
+    let _hour = hourly(&mut timers, &mut held).await;
+    for (id, kind, fields) in [
+        ("evt_start", "session.execution.started.1", ""),
+        ("evt_note", "session.synthetic.1", r#", "text":"Finished""#),
+        ("evt_end", "session.execution.succeeded.1", ""),
+    ] {
+        f.sessions()
+            .publish(NewEvent {
+                id: id.into(),
+                aggregate_id: name.into(),
+                created: now - 1,
+                type_: kind.into(),
+                data: parse_json(&format!(r#"{{"sessionID":"{name}"{fields}}}"#)).unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    let exists = || {
+        f.store
+            .snapshot()
+            .unwrap()
+            .get::<EventTable>(&tuple_key(&[KeyPart::String(&"evt_note".into())]))
+            .unwrap()
+            .is_some()
+    };
+    assert!(exists());
+    let deadline = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let tick = timers.recv().await.unwrap();
+            if tick.milliseconds == 59_999 {
+                break tick;
+            }
+            held.push(tick);
+        }
+    })
+    .await
+    .expect("one timer for the settling Session");
+    clock.now.store(now + 59_999, Ordering::SeqCst);
+    deadline.release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pruned before the hourly tick");
+    maintenance.stop().await.unwrap();
+}

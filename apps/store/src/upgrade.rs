@@ -1,5 +1,5 @@
 pub(crate) mod artifact_removal;
-mod decimal;
+pub(crate) mod decimal;
 
 use crate::{
     Catalog, Error, Metadata, Options, TableDeclaration, TableSpec,
@@ -133,12 +133,15 @@ fn upgrade_open(
     let manifest = stored_manifest(&read)?;
     let predecessor = Predecessor::identify(&manifest)?;
     let metadata = inspect(&read, predecessor.catalog()?)?;
-    #[cfg(target_os = "macos")]
-    if manifest == target.manifest() {
-        warm_validation_source(source, options.cache_bytes);
-    }
     let mut budget = decimal::Budget::default();
-    let decimals = decimal::prepare(&read, predecessor.catalog()?, &mut budget)?;
+    let decimals = if predecessor == Predecessor::UsageFacts
+        && path == source
+        && decimal::current_layout(&read)?
+    {
+        None
+    } else {
+        decimal::prepare(&read, predecessor.catalog()?, &mut budget)?
+    };
     let outcome = if predecessor == Predecessor::UsageFacts
         || (predecessor == Predecessor::BeforeUsageFacts && decimals.is_some())
     {
@@ -147,7 +150,7 @@ fn upgrade_open(
         predecessor
     };
     let current = manifest == target.manifest() && decimals.is_none();
-    let pruned = Pruned::inspect(path, &metadata, current, &mut budget)?;
+    let pruned = Pruned::inspect(path, &metadata, current, path == source, &mut budget)?;
     if matches!(&pruned, Pruned::UnsealedFirst) {
         backup::seal_first_backup(path, &read, target, &metadata, storage)?;
         return Ok(Outcome::Current);
@@ -183,41 +186,6 @@ fn upgrade_open(
     Ok(Outcome::Upgraded(outcome))
 }
 
-#[cfg(target_os = "macos")]
-fn warm_validation_source(source: &Path, cache_bytes: usize) {
-    use std::{
-        fs::OpenOptions,
-        io::Read,
-        os::unix::fs::OpenOptionsExt,
-        time::{Duration, Instant},
-    };
-
-    const O_NONBLOCK: i32 = 0x0004;
-    const O_NOFOLLOW: i32 = 0x0100;
-    const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK | O_NOFOLLOW)
-        .open(source)
-    else {
-        return;
-    };
-    let Ok(metadata) = file.metadata() else {
-        return;
-    };
-    let bytes = metadata.len();
-    if !metadata.is_file() || bytes <= cache_bytes as u64 || bytes > MAX_BYTES {
-        return;
-    }
-    let mut input = file.take(bytes);
-    let mut buffer = vec![0; 1024 * 1024];
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(500)
-        && matches!(input.read(&mut buffer), Ok(count) if count != 0)
-    {}
-}
-
 enum Pruned {
     Absent,
     UnsealedFirst,
@@ -235,6 +203,7 @@ impl Pruned {
         database: &Path,
         metadata: &Metadata,
         current: bool,
+        ordinary_open: bool,
         budget: &mut decimal::Budget,
     ) -> Result<Self, Error> {
         let backup = backup::path(database);
@@ -246,6 +215,24 @@ impl Pruned {
         let read = file.begin_read()?;
         let manifest = stored_manifest(&read)?;
         let target = native::catalog(DatabaseKind::Core);
+        let latest = backup::catalog_upgrade_path(&backup, target.version);
+        let copy = if latest.try_exists()? {
+            latest
+        } else {
+            backup::upgrade_path(&backup)
+        };
+        if ordinary_open
+            && current
+            && sealed == Some(true)
+            && manifest == target.manifest()
+            && !copy.try_exists()?
+            && decimal::current_layout(&read)?
+        {
+            if inspect(&read, target)? != *metadata {
+                return Err(Error::Rejected("pre-prune backup identity mismatch"));
+            }
+            return Ok(Self::Upgraded { sealed: true });
+        }
         let decimals = if manifest == target.manifest() {
             decimal::prepare(&read, target, budget)?
         } else {
@@ -255,12 +242,6 @@ impl Pruned {
             if inspect(&read, target)? != *metadata {
                 return Err(Error::Rejected("pre-prune backup identity mismatch"));
             }
-            let latest = backup::catalog_upgrade_path(&backup, target.version);
-            let copy = if latest.try_exists()? {
-                latest
-            } else {
-                backup::upgrade_path(&backup)
-            };
             let original = match backup::open_copy(&copy) {
                 Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
                     if sealed == Some(true) {

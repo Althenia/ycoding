@@ -1,4 +1,6 @@
+mod settled;
 use super::{history::Entry, key, model_history, store::Service};
+pub use settled::{SETTLE_GRACE_MS, TERMINALS};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -369,14 +371,15 @@ impl Service {
         Ok(())
     }
 
-    pub async fn prune_history<F>(&self, now: i64, active: F) -> Result<Sweep, Error>
+    pub async fn prune_history<F, L>(&self, now: i64, active: F, limit: L) -> Result<Sweep, Error>
     where
         F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
+        L: Fn(&LosslessString) -> Result<usize, Error> + Clone + Send + 'static,
     {
         let mut sweep = Sweep::default();
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let page = self.client.snapshot()?.scan::<ContextStateTable>(
+            let page = self.client.snapshot()?.scan::<SessionTable>(
                 after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                 Bound::Unbounded,
                 SESSION_PAGE,
@@ -384,18 +387,22 @@ impl Service {
             let Some(last) = page.last() else {
                 return Ok(sweep);
             };
-            after = Some(ContextStateTable::primary_key(last));
-            for state in page.into_iter().filter(|state| {
-                state.status.as_str() == Some("active") && state.manifest_digest.is_some()
-            }) {
-                let id = session::Id::new(state.session_id)
-                    .map_err(|error| Error::Record(Box::new(error)))?;
-                match self.prune_compacted(&id, now, active.clone()).await {
-                    Ok(pruned) => {
-                        sweep.pruned.messages += pruned.messages;
-                        sweep.pruned.events += pruned.events;
+            after = Some(SessionTable::primary_key(last));
+            for row in page {
+                let id =
+                    session::Id::new(row.id).map_err(|error| Error::Record(Box::new(error)))?;
+                for result in [
+                    self.prune_settled(&id, now, active.clone(), limit.clone())
+                        .await,
+                    self.prune_compacted(&id, now, active.clone()).await,
+                ] {
+                    match result {
+                        Ok(pruned) => {
+                            sweep.pruned.messages += pruned.messages;
+                            sweep.pruned.events += pruned.events;
+                        }
+                        Err(error) => sweep.failures.push((id.clone(), error)),
                     }
-                    Err(error) => sweep.failures.push((id, error)),
                 }
                 tokio::task::yield_now().await;
             }

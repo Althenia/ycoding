@@ -132,6 +132,16 @@ impl Service {
                 created,
             )
         };
+        if crate::session::execution::interrupted::requires_repair(&snapshot, &row.session_id)? {
+            return self
+                .commit_restart(
+                    row,
+                    sequence,
+                    vec![lost(crate::session::execution::interrupted::INVALID_STEP)],
+                    Restart::Settled,
+                )
+                .await;
+        }
         if state == "waiting" || state == "cancelling" || (state == "starting" && !pending) {
             return self
                 .commit_restart(row, sequence, vec![lost(NOT_RESUMED)], Restart::Settled)
