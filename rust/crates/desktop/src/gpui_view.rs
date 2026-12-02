@@ -776,6 +776,7 @@ fn transcript_rows(
             history.session_id.as_str(),
         )
     });
+    let captured = crate::captured_origin::current(state);
     for message in &messages.value {
         if let Some(scope) = scope
             && let Some(items) = placements.next()
@@ -893,7 +894,50 @@ fn transcript_rows(
                 }
             }
         }
+        if let Some(captured) = captured {
+            for (index, group) in captured
+                .groups
+                .iter()
+                .filter(|group| group.message == message.id)
+                .enumerate()
+            {
+                let path = crate::view::safe_text(&group.path);
+                let summary = format!(
+                    "Captured changes · {path} · {} · +{} −{}",
+                    crate::view::safe_text(&group.status),
+                    group.additions,
+                    group.deletions,
+                );
+                let evidence = group
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let path = crate::view::safe_text(&file.path);
+                        match &file.patch {
+                            Some(patch) => format!("{path}\n{}", crate::view::safe_text(patch)),
+                            None => format!("{path} · patch unavailable"),
+                        }
+                    })
+                    .collect();
+                row = row.child(TranscriptDisclosure {
+                    id: format!(
+                        "captured-origin-{}-{}-{}-{index}",
+                        captured.owner.revision, captured.owner.generation, message.id,
+                    )
+                    .into(),
+                    summary,
+                    evidence,
+                    reasoning: false,
+                    initially_open: false,
+                });
+            }
+        }
         panel = panel.child(row);
+    }
+    if captured.is_some_and(|data| data.partial) {
+        panel = panel.child("Only the first three pages of captured change groups are shown.");
+    } else if matches!(state.chat.captured_origins, Read::Failed(_)) {
+        panel = panel.child("Captured changes are unavailable.");
     }
     if let Some(scope) = scope
         && let Some(items) = placements.next()

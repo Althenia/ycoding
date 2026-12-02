@@ -3,6 +3,7 @@ mod appkit;
 pub mod application;
 pub mod attention;
 pub mod backend;
+pub mod captured_origin;
 pub mod client;
 #[cfg(test)]
 mod command_palette_tests;

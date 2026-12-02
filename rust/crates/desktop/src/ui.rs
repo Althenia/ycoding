@@ -735,6 +735,7 @@ pub struct Chat {
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
     pub context_transcript: Read<AtRevision<crate::companion::ContextTranscript>>,
     pub transcript_history: Option<TranscriptHistory>,
+    pub captured_origins: Read<std::sync::Arc<crate::captured_origin::CapturedOrigins>>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
     pub child_answer_result: Option<ChildAnswerResult>,
     pub pending_inputs: Read<AtRevision<Vec<PendingInput>>>,

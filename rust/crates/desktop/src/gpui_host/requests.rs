@@ -8,9 +8,24 @@ pub(super) struct RequestEditor {
     opener: Option<FocusHandle>,
     prior_pane: Pane,
     child_failure: Option<String>,
+    inline_question: bool,
+}
+
+fn direct_chat_question(state: &State, item: &ui::PendingRequest) -> bool {
+    state.page == Page::Chat
+        && matches!(item.kind, RequestKind::Question(_))
+        && state.chat.selected_session.as_ref() == Some(&item.owner_session_id)
+        && state.chat.session.as_ref().map(|session| &session.id) == Some(&item.owner_session_id)
 }
 
 impl Desktop {
+    pub(super) fn inline_question_open(&self) -> bool {
+        self.pane == Pane::Transcript
+            && self.request.as_ref().is_some_and(|editor| {
+                editor.inline_question && direct_chat_question(&self.state, &editor.item)
+            })
+    }
+
     pub(super) fn open_request(&mut self, key: RequestKey, window: &mut Window, cx: &mut App) {
         if self.sent_requests.contains(&key) || self.sent_child_answers.contains(&key) {
             self.notice =
@@ -21,6 +36,15 @@ impl Desktop {
             return;
         };
         let child = matches!(item.kind, RequestKind::ChildQuestion { .. });
+        let inline = self.pane == Pane::Transcript && direct_chat_question(&self.state, &item);
+        if inline
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|editor| editor.key == key && editor.item == item)
+        {
+            return;
+        }
         if child && view::child_answer_blocked(&self.state) {
             return;
         }
@@ -41,7 +65,7 @@ impl Desktop {
         }
         self.close_request();
         let prior_pane = self.pane;
-        if !child {
+        if !child && !inline {
             self.pane = Pane::Requests;
         }
         self.find = false;
@@ -53,6 +77,7 @@ impl Desktop {
             opener,
             prior_pane,
             child_failure: None,
+            inline_question: inline,
         });
         if child {
             self.field(
@@ -104,7 +129,9 @@ impl Desktop {
             return;
         }
         if !self.request.as_ref().is_some_and(|request| {
-            request.key == key && key.current(&self.state) == Some(&request.item)
+            request.key == key
+                && key.current(&self.state) == Some(&request.item)
+                && (!request.inline_question || direct_chat_question(&self.state, &request.item))
         }) {
             self.notice = Some("The request changed. Open it again before answering.".into());
             return;
@@ -499,12 +526,17 @@ impl Desktop {
             return div();
         };
         let (key, item) = (editor.key.clone(), editor.item.clone());
+        let inline = self.inline_question_open();
         let mut panel = column()
             .child(title(&gpui_view::request_label(&item)))
             .child(view::display(&item.details))
             .child(self.button(
                 "close-request",
-                "Back to pending requests",
+                if inline {
+                    "Close question"
+                } else {
+                    "Back to pending requests"
+                },
                 None,
                 Action::CloseRequest,
             ));
@@ -644,7 +676,11 @@ impl Desktop {
                 }
                 panel = panel.child(self.button(
                     "submit-answers",
-                    "Submit answers",
+                    if inline {
+                        "Send answer"
+                    } else {
+                        "Submit answers"
+                    },
                     None,
                     Action::Form(key.clone()),
                 ));
@@ -654,7 +690,14 @@ impl Desktop {
                         Decision::Review(ReviewDecision::DismissQuestion),
                     )
                 } else {
-                    ("Reject question", Decision::RejectQuestion)
+                    (
+                        if inline {
+                            "Skip question"
+                        } else {
+                            "Reject question"
+                        },
+                        Decision::RejectQuestion,
+                    )
                 });
             }
             K::ChildQuestion { .. } => {}
@@ -695,5 +738,69 @@ impl Desktop {
                 panel.child(self.button(label, label, None, Action::Answer(key.clone(), decision)));
         }
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_structured_question_uses_the_open_chat_owner_and_current_request() {
+        let mut state = State::default();
+        state.page = Page::Chat;
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_current".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_current".into(),
+            title: "Current Session".into(),
+            directory: None,
+            parent_id: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: true,
+        });
+        let item = ui::PendingRequest {
+            id: "request-1".into(),
+            owner_session_id: "ses_current".into(),
+            title: "Question".into(),
+            details: ui::DisplayValue::Text("Which option?".into()),
+            kind: RequestKind::Question(vec![ui::Question {
+                title: "Which option?".into(),
+                choices: vec![],
+                multiple: false,
+                custom: true,
+            }]),
+        };
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: vec![item.clone()],
+        });
+        let key = RequestKey::new(7, &item);
+
+        assert!(direct_chat_question(&state, &item));
+        assert!(view::decide(&state, &key, Decision::RejectQuestion).is_some());
+        assert!(
+            view::decide(
+                &state,
+                &key,
+                Decision::Question(vec![vec!["Custom".into()]])
+            )
+            .is_some()
+        );
+
+        state.chat.selected_session = Some("ses_other".into());
+        assert!(!direct_chat_question(&state, &item));
+        state.chat.selected_session = Some("ses_current".into());
+        state.chat.requests = Read::Loading;
+        assert!(view::decide(&state, &key, Decision::RejectQuestion).is_none());
     }
 }

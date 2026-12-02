@@ -31,6 +31,7 @@ pub(super) enum Action {
     Shell(Option<String>),
     File(Option<String>),
     Turn(Option<String>),
+    OpenActivityChild(Owner, String),
     FullChanges,
     Disclosure(&'static str),
     GuardrailDetails(usize),
@@ -405,6 +406,21 @@ impl Desktop {
                     }
                 } else {
                     self.companion.path = path;
+                }
+                None
+            }
+            Action::OpenActivityChild(owner, session_id) => {
+                if self.opening_session.is_none()
+                    && Owner::current(&self.state).as_ref() == Some(&owner)
+                    && self.state.chat.selected_session.as_deref() == Some(owner.session.as_str())
+                    && self.companion_data().is_some_and(|data| {
+                        data.owner == owner
+                            && matches!(&data.activity, Read::Ready(activity)
+                                if activity.children.iter().any(|child| child.session_id == session_id))
+                    })
+                {
+                    self.hide_companion_preview();
+                    self.dispatch(Intent::SelectSession { revision: owner.revision, session_id });
                 }
                 None
             }
@@ -827,38 +843,53 @@ impl Desktop {
                         "No subagents in the loaded results."
                     });
                 }
-                let owner = data.map(|data| &data.owner);
-                for child in children {
-                    let Some(owner) = owner else {
-                        break;
-                    };
-                    let label = format!(
-                        "{} · {}",
-                        view::safe_text(&child.title),
-                        view::safe_text(&child.status)
-                    );
-                    body = body
-                        .child(self.button(
-                            format!("companion-child-{}", child.session_id),
-                            label,
-                            None,
-                            super::Action::Intent(Intent::SelectSession {
-                                revision: owner.revision,
-                                session_id: child.session_id.clone(),
-                            }),
-                        ))
-                        .when_some(child.agent.as_ref(), |body, agent| {
-                            body.child(view::safe_text(agent))
-                        })
-                        .when_some(child.model.as_ref(), |body, model| {
-                            body.child(view::safe_text(model))
-                        })
-                        .when_some(child.progress.as_ref(), |body, progress| {
-                            body.child(view::safe_text(progress))
-                        })
-                        .when_some(child.question.as_ref(), |body, question| {
-                            body.child(view::safe_text(question))
-                        });
+                let groups: &[&str] = if running {
+                    &["Active"]
+                } else {
+                    &["Active", "Done", "Other reported states"]
+                };
+                if let Some(owner) = data.map(|data| &data.owner) {
+                    for &group in groups {
+                        let mut members = children
+                            .iter()
+                            .copied()
+                            .filter(|child| {
+                                crate::companion::activity_group(&child.status) == group
+                            })
+                            .peekable();
+                        if !running && members.peek().is_some() {
+                            body = body.child(title(group));
+                        }
+                        for child in members {
+                            let label = format!(
+                                "{} · {}",
+                                view::safe_text(&child.title),
+                                view::safe_text(&child.status)
+                            );
+                            body = body
+                                .child(self.companion_button(
+                                    format!("companion-child-{}", child.session_id),
+                                    label,
+                                    None,
+                                    Action::OpenActivityChild(
+                                        owner.clone(),
+                                        child.session_id.clone(),
+                                    ),
+                                ))
+                                .when_some(child.agent.as_ref(), |body, agent| {
+                                    body.child(view::safe_text(agent))
+                                })
+                                .when_some(child.model.as_ref(), |body, model| {
+                                    body.child(view::safe_text(model))
+                                })
+                                .when_some(child.progress.as_ref(), |body, progress| {
+                                    body.child(view::safe_text(progress))
+                                })
+                                .when_some(child.question.as_ref(), |body, question| {
+                                    body.child(view::safe_text(question))
+                                });
+                        }
+                    }
                 }
                 body = body.child("Shells");
                 let shells = activity
