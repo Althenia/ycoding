@@ -58,6 +58,8 @@ Resource records bind a repository, scope, relative path and the exact before an
 
 The Linux core has a canonical-resource transaction primitive. It takes a shared operator lease, opens the selected config directory using directory descriptors and requires an exact, current resource approval. Repository scope is limited to the repo config catalog's prompts, agents and skills. It exchanges the approved bytes with the original file and retains the displaced bytes for rollback until settlement. If the owner changes the target before rollback, it preserves the owner edit and retains the displaced file for recovery. Harness adoption still publishes session guidance revisions. The transaction fsyncs its scope, relative path, before and after hashes, and settlement outcomes under `repositories/<repo_id>/harness/adoptions/` in the data root. The journal and adjacent recovery filename share a transaction ID. A journal ending at preparation or application requires reconciliation after interruption. On Linux, run `ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>` from the target Git checkout to apply an explicitly approved change. The command requires enabled Harness² and resolves repository identity from the checkout. It prints the committed transaction ID and exits. Use `ycoding-runtime harness rollback <transaction-id> <before-file> <after-file>` with the original payloads to reverse a committed transaction. The rollback verifies the recorded hashes, requires an exact reverse approval, and links its journal to the original transaction.
 
+For a hand-authored candidate, prepare files containing the current and proposed bytes. With Harness² enabled and the exact operator grant in place, run `ycoding-runtime harness validate <user|repository> <resource> <before-file> <after-file>` from the target Git checkout. It checks the same resource policy, grant and current bytes as adoption and prints `valid` on success. It takes no adoption lease and writes no adoption journal. Adoption repeats the checks under its transaction because the operator grant or file can change after validation.
+
 The active built-in role files are `agents/<id>.md`. Shared and model-family templates are under `prompts/` in the same config root. A bound Git Location can also resolve those paths under `repos/<repo_id>/`. Use the [active resource layout](./repository-resources.md) when issuing an adoption approval. Markdown adoption preserves parsed frontmatter, including role and permission configuration, even when the approval matches the proposed bytes. Ambient `AGENTS.md` is plain instruction text. A rollback of an older committed transaction still uses the recorded hashes and requires exact reverse approval.
 
 On Linux, an enabled Harness² run can adopt a single verified replacement of the existing canonical user `AGENTS.md` when native instruction policy permits that file. Baseline and candidate dry runs use the corresponding bytes in the same instruction block. The composed result must pass verification, and the operator approval must match the repository, user scope, path, and exact before and after hashes. The same transaction and journal used by the CLI apply the edit to the original file. Later turns use native instruction discovery. The candidate bytes are not published as a separate session guidance revision. A blocked adoption records an evaluated event with `canonical-approval-required`, `canonical-conflict`, `canonical-unavailable`, or `canonical-unsupported`.
@@ -154,3 +156,21 @@ The JSON key order has no cache semantics. Claude forms its cache prefix as `too
 When Harness hooks are installed, the native Session runner commits `session.harness.before.1` before preparation and records `session.harness.after.1` when the run settles. Both records carry `sessionID` and the same opaque `runID`, which is the before record's event ID. The after record also carries `outcome`: `succeeded`, `preparation-failed`, `failed` or `interrupted`. These records are internal to the durable log and do not appear in public Session logs or streams.
 
 `Events::emit` receives an `Event` for each stage: `Baseline` (signal count and whether the harness was judged insufficient), `Proposed`, `Probed` (candidate, outcome, tokens, latency), `Composed` (kept and dropped counts), `Adopted` (version and parent), `RolledBack` and `Reflected`. A `Skipped` detail carries the reason when a stage ends the run: `disabled`, `baseline-sufficient`, `no-candidates`, `no-probe-results`, `budget-exhausted`, `no-improvement`, `no-change` or `conflict: …`.
+
+
+### Local paired reports
+
+Run `ycoding-runtime harness report <paired-json-file>` to compare locally recorded or synthetic task pairs. Prepare one row per matched task and supply both outcomes, token counts and latency in milliseconds.
+
+```json
+{
+  "source": "synthetic",
+  "pairs": [{
+    "task": "fixture",
+    "baseline": {"outcome": "failed", "tokens": 20, "latencyMs": 15},
+    "candidate": {"outcome": "completed", "tokens": 30, "latencyMs": 12}
+  }]
+}
+```
+
+The report returns the supplied outcomes and candidate-minus-baseline deltas for each pair. It labels synthetic input as a pipeline fixture and recorded input as observational pairs. Both return `improvementEstablished: false`. Use opaque task labels and comparable metrics from the same task and measurement method. The command takes an explicit file. Current durable baseline events do not include outcome, tokens or latency, so they cannot populate these pairs by themselves.

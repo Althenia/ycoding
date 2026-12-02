@@ -115,11 +115,35 @@ fn bounded_text(bytes: &[u8]) -> Result<&str, Error> {
         .map_err(|_| Error::Invalid("canonical resources require bounded UTF-8 text".into()))
 }
 
-fn apply_with_lineage(
-    roots: &Roots,
-    proposal: Proposal<'_>,
-    rollback_of: Option<&str>,
-) -> Result<Applied, Error> {
+pub fn validate(roots: &Roots, proposal: Proposal<'_>) -> Result<(), Error> {
+    validate_proposal(roots, &proposal, false)?;
+    let (_directory, target) = open_target(roots, &proposal)?;
+    if read(&target)? != proposal.before {
+        return Err(Error::Conflict(
+            "canonical resource changed before adoption".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_approval(roots: &Roots, proposal: &Proposal<'_>) -> Result<(), Error> {
+    let approvals = Approvals::read(&roots.state)?;
+    if approvals.permits_resource(
+        proposal.repository,
+        proposal.scope,
+        proposal.path,
+        proposal.before,
+        proposal.after,
+    ) {
+        Ok(())
+    } else {
+        Err(Error::Denied(
+            "canonical resource change requires exact operator approval".into(),
+        ))
+    }
+}
+
+fn validate_proposal(roots: &Roots, proposal: &Proposal<'_>, rollback: bool) -> Result<(), Error> {
     if proposal.scope == Scope::Repository
         && !proposal
             .path
@@ -130,25 +154,9 @@ fn apply_with_lineage(
             "resource is outside the repository config catalog".into(),
         ));
     }
-    let verify = || {
-        let approvals = Approvals::read(&roots.state)?;
-        if approvals.permits_resource(
-            proposal.repository,
-            proposal.scope,
-            proposal.path,
-            proposal.before,
-            proposal.after,
-        ) {
-            Ok(())
-        } else {
-            Err(Error::Denied(
-                "canonical resource change requires exact operator approval".into(),
-            ))
-        }
-    };
     let before = bounded_text(proposal.before)?;
     let after = bounded_text(proposal.after)?;
-    if rollback_of.is_none() && proposal.path != "AGENTS.md" && proposal.path.ends_with(".md") {
+    if !rollback && proposal.path != "AGENTS.md" && proposal.path.ends_with(".md") {
         use crate::resources::discovery::markdown;
         let metadata = |text| {
             markdown::parse(text)
@@ -161,23 +169,10 @@ fn apply_with_lineage(
             ));
         }
     }
-    verify()?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(roots.state.join("harness/resource-edit.lock"))
-        .map_err(unavailable)?;
-    let metadata = lock.metadata().map_err(unavailable)?;
-    if !metadata.is_file() || !operator_owned(&metadata) {
-        return Err(Error::Denied("untrusted canonical resource lease".into()));
-    }
-    lock.lock().map_err(unavailable)?;
-    let token = crate::platform::identifier("harness-edit-").map_err(unavailable)?;
-    let mut lineage = open_lineage(roots, &proposal, &token, rollback_of)?;
+    verify_approval(roots, proposal)
+}
+
+fn open_target(roots: &Roots, proposal: &Proposal<'_>) -> Result<(File, PathBuf), Error> {
     let mut directory = open_directory(&roots.config)?;
     if proposal.scope == Scope::Repository {
         for name in ["repos", proposal.repository] {
@@ -195,6 +190,33 @@ fn apply_with_lineage(
         name.file_name()
             .ok_or_else(|| Error::Invalid("missing resource name".into()))?,
     );
+    Ok((directory, target))
+}
+
+fn apply_with_lineage(
+    roots: &Roots,
+    proposal: Proposal<'_>,
+    rollback_of: Option<&str>,
+) -> Result<Applied, Error> {
+    validate_proposal(roots, &proposal, rollback_of.is_some())?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(roots.state.join("harness/resource-edit.lock"))
+        .map_err(unavailable)?;
+    let metadata = lock.metadata().map_err(unavailable)?;
+    if !metadata.is_file() || !operator_owned(&metadata) {
+        return Err(Error::Denied("untrusted canonical resource lease".into()));
+    }
+    lock.lock().map_err(unavailable)?;
+    let token = crate::platform::identifier("harness-edit-").map_err(unavailable)?;
+    let mut lineage = open_lineage(roots, &proposal, &token, rollback_of)?;
+    let (directory, target) = open_target(roots, &proposal)?;
+    let dir = anchored(&directory);
     if read(&target)? != proposal.before {
         record(&mut lineage, "conflict-before-exchange")?;
         return Err(Error::Conflict(
@@ -211,7 +233,7 @@ fn apply_with_lineage(
     let prepared = (|| {
         staged.write_all(proposal.after).map_err(unavailable)?;
         staged.sync_all().map_err(unavailable)?;
-        verify()?;
+        verify_approval(roots, &proposal)?;
         if read(&target)? != proposal.before {
             return Err(Error::Conflict(
                 "canonical resource changed before adoption".into(),

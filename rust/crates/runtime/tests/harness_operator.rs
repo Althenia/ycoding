@@ -145,6 +145,32 @@ fn native_operator_adoption_commits_only_exact_approved_bytes() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("must preserve frontmatter"));
     assert_eq!(fs::read(&role).unwrap(), original);
     approve(revised_body);
+    let validate = || command(&["harness", "validate", "user", "agents/god.md"]);
+    let entries = || {
+        fs::read_dir(
+            data_home
+                .join("ycoding/repositories")
+                .join(&key)
+                .join("harness/adoptions"),
+        )
+        .unwrap()
+        .count()
+    };
+    let count = entries();
+    let preflight = validate();
+    assert!(
+        preflight.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    assert_eq!(preflight.stdout, b"valid\n");
+    assert_eq!(fs::read(&role).unwrap(), original);
+    assert_eq!(entries(), count);
+    fs::write(&role, b"concurrent edit").unwrap();
+    assert!(!validate().status.success());
+    assert_eq!(entries(), count);
+    fs::write(&role, original).unwrap();
+
     let revised = adopt_role();
     assert!(
         revised.status.success(),
@@ -184,4 +210,43 @@ fn native_operator_adoption_commits_only_exact_approved_bytes() {
     assert!(system.contains("Revised role."));
     assert!(!system.contains("Original role."));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_report_distinguishes_fixture_pipeline_from_improvement() {
+    let path = std::env::temp_dir().join(format!(
+        "ycoding-harness-report-{}.json",
+        std::process::id()
+    ));
+    let fixture = r#"{"source":"synthetic","pairs":[{"task":"fixture","baseline":{"outcome":"failed","tokens":20,"latencyMs":15},"candidate":{"outcome":"completed","tokens":30,"latencyMs":12}}]}"#;
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
+            .args(["harness", "report"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    fs::write(&path, fixture).unwrap();
+    let result = run();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(report.contains(r#""basis":"pipeline-fixture""#));
+    assert!(report.contains(r#""improvementEstablished":false"#));
+    assert!(report.contains(r#""tokenDelta":10"#));
+    assert!(report.contains(r#""latencyMsDelta":-3"#));
+    fs::write(&path, fixture.replace("synthetic", "recorded")).unwrap();
+    let result = run();
+    assert!(result.status.success());
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("observational-pairs")
+    );
+    fs::write(&path, fixture.replace(r#""tokens":20"#, r#""tokens":-1"#)).unwrap();
+    assert!(!run().status.success());
+    fs::remove_file(path).unwrap();
 }
