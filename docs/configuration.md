@@ -63,7 +63,7 @@ The server-hosted remote connector writes warning-level diagnostics to the activ
 
 When `$XDG_CONFIG_HOME` is `~/.config`, the global JSONC source is `~/.config/ycoding/ycoding.jsonc`. Compaction helper selection reads the merged runtime configuration from this normal discovery chain; it does not use a separate helper-only configuration file.
 
-On startup the native runtime creates any missing standard directories in the global config root: `agents/`, `commands/`, `guardrails/`, `plugins/`, `prompts/` and `skills/`. It seeds a minimal `ycoding.jsonc`, built-in role definitions in `agents/builtin/`, and shared and provider templates in `prompts/` wherever those paths are absent. See [built-in role prompts](./repository-resources.md#built-in-role-prompts) for the Markdown layout and migration. It preserves existing files and reports any invalid required path or failed creation. Runtime prompt resolution reads the canonical files. Startup without a `harness` object leaves adaptation off.
+On startup the native runtime creates any missing standard directories in the global config root: `agents/`, `commands/`, `guardrails/`, `plugins/`, `prompts/` and `skills/`. It seeds a minimal `ycoding.jsonc`, built-in role definitions in `agents/`, and shared templates in `prompts/` wherever those paths are absent. Model-family templates are materialized when a selected route first needs them. See [built-in role prompts](./repository-resources.md#built-in-role-prompts) for the Markdown layout and migration. It preserves existing files and reports any invalid required path or failed creation. Runtime prompt resolution reads the canonical files. Startup without a `harness` object leaves adaptation off.
 
 ## Runtime configuration discovery and precedence
 
