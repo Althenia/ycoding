@@ -2,22 +2,63 @@ use super::Error;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 fn seed(path: &Path, content: &[u8]) -> Result<(), Error> {
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(mut file) => file
-            .write_all(content)
-            .map_err(|cause| io_error(path, cause)),
-        Err(cause) if cause.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(cause) => Err(io_error(path, cause)),
+    seed_if_missing(path, content).map_err(|cause| io_error(path, cause))
+}
+
+fn seed_if_missing(path: &Path, content: &[u8]) -> io::Result<()> {
+    if existing_file(path)? {
+        return Ok(());
     }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let temporary = path.with_file_name(format!(
+            ".seed-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match fs::File::create_new(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let published = (|| {
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        // Publish complete contents without replacing a file created concurrently.
+        match fs::hard_link(&temporary, path) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && existing_file(path)? => {
+                Ok(())
+            }
+            result => result,
+        }
+    })();
+    let cleanup = fs::remove_file(&temporary);
+    published?;
+    cleanup
+}
+
+fn existing_file(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => fs::metadata(path)?,
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "required configuration resource must be a regular file",
+        ));
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Debug)]
@@ -85,10 +126,6 @@ impl Roots {
 
     pub fn initialize(&self) -> Result<(), Error> {
         self.validate()?;
-        let fresh = !self
-            .config
-            .try_exists()
-            .map_err(|cause| io_error(&self.config, cause))?;
         for path in [
             &self.data,
             &self.config,
@@ -114,9 +151,7 @@ impl Roots {
             fs::create_dir_all(&path).map_err(|cause| io_error(&path, cause))?;
         }
         seed(&self.config.join("ycoding.jsonc"), b"{}\n")?;
-        if fresh {
-            self.seed_user_prompts()?;
-        }
+        self.seed_user_prompts()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
