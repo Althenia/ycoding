@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod browser;
 pub mod computer;
 pub mod conversation_compact;
