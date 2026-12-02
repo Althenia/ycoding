@@ -2,7 +2,8 @@ use super::*;
 use crate::companion::patch::{self, Cell, Kind, Row};
 use crate::{
     companion::{
-        Companion, ContextLevel, Owner, Query, Request, Section, SessionPolicy, Snapshot, Tab,
+        Companion, ContextLevel, Owner, Query, Request, Section, SessionNavigation, SessionPolicy,
+        Snapshot, Tab,
     },
     ui::DisplayValue,
 };
@@ -31,7 +32,7 @@ pub(super) enum Action {
     Shell(Option<String>),
     File(Option<String>),
     Turn(Option<String>),
-    OpenActivityChild(Owner, String),
+    Navigate(Owner, SessionNavigation),
     FullChanges,
     Disclosure(&'static str),
     GuardrailDetails(usize),
@@ -409,18 +410,15 @@ impl Desktop {
                 }
                 None
             }
-            Action::OpenActivityChild(owner, session_id) => {
+            Action::Navigate(owner, target) => {
+                let parent = matches!(&target, SessionNavigation::Parent(_));
                 if self.opening_session.is_none()
-                    && Owner::current(&self.state).as_ref() == Some(&owner)
-                    && self.state.chat.selected_session.as_deref() == Some(owner.session.as_str())
-                    && self.companion_data().is_some_and(|data| {
-                        data.owner == owner
-                            && matches!(&data.activity, Read::Ready(activity)
-                                if activity.children.iter().any(|child| child.session_id == session_id))
-                    })
+                    && (parent || (was_open && matches!(previous, Tab::Activity | Tab::Running)))
+                    && let Some(intent) =
+                        crate::companion::navigation_intent(&self.state, &owner, target)
                 {
                     self.hide_companion_preview();
-                    self.dispatch(Intent::SelectSession { revision: owner.revision, session_id });
+                    self.dispatch(intent);
                 }
                 None
             }
@@ -877,9 +875,9 @@ impl Desktop {
                                     format!("companion-child-{}", child.session_id),
                                     label,
                                     None,
-                                    Action::OpenActivityChild(
+                                    Action::Navigate(
                                         owner.clone(),
-                                        child.session_id.clone(),
+                                        SessionNavigation::ActivityChild(child.session_id.clone()),
                                     ),
                                 ))
                                 .when_some(child.agent.as_ref(), |body, agent| {
@@ -1058,14 +1056,14 @@ impl Desktop {
                 } else {
                     "Idle"
                 };
-                body = body.child(self.button(
+                body = body.child(self.companion_button(
                     format!("companion-session-{}", row.id),
                     format!("{} · {state}", view::safe_text(&row.title)),
                     None,
-                    super::Action::Intent(Intent::SelectSession {
-                        revision: owner.revision,
-                        session_id: row.id.clone(),
-                    }),
+                    Action::Navigate(
+                        owner.clone(),
+                        SessionNavigation::ListedChild(row.id.clone()),
+                    ),
                 ));
             }
             if count == 0 {

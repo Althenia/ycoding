@@ -33,6 +33,58 @@ impl Owner {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone)]
+pub(crate) enum SessionNavigation {
+    Parent(String),
+    ActivityChild(String),
+    ListedChild(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn navigation_intent(
+    state: &State,
+    owner: &Owner,
+    target: SessionNavigation,
+) -> Option<crate::ui::Intent> {
+    if Owner::current(state).as_ref() != Some(owner)
+        || state.chat.selected_session.as_deref() != Some(owner.session.as_str())
+    {
+        return None;
+    }
+    let session_id = match target {
+        SessionNavigation::Parent(id) => {
+            let parent = state.chat.session.as_ref()?.parent_id.as_deref();
+            (parent == Some(id.as_str())).then_some(id)?
+        }
+        SessionNavigation::ActivityChild(id) => {
+            let snapshot = state
+                .companion
+                .as_ref()
+                .filter(|data| &data.owner == owner)?;
+            let Read::Ready(activity) = &snapshot.activity else {
+                return None;
+            };
+            activity
+                .children
+                .iter()
+                .any(|child| child.session_id == id)
+                .then_some(id)?
+        }
+        SessionNavigation::ListedChild(id) => {
+            let page = crate::view::visible(&state.sessions, Some(owner.revision))?;
+            page.items
+                .iter()
+                .any(|row| row.id == id && row.parent_id.as_deref() == Some(owner.session.as_str()))
+                .then_some(id)?
+        }
+    };
+    (session_id != owner.session).then_some(crate::ui::Intent::SelectSession {
+        revision: owner.revision,
+        session_id,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn policy_intent(
     state: &State,
     owner: &Owner,
@@ -612,6 +664,116 @@ pub(crate) fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn executor_navigation_uses_current_reported_parent_and_children() {
+        fn row(id: &str, parent: Option<&str>) -> crate::ui::SessionRow {
+            crate::ui::SessionRow {
+                id: id.into(),
+                title: id.into(),
+                directory: None,
+                parent_id: parent.map(str::to_owned),
+                activity: 0,
+                archived: false,
+                pinned: false,
+                ordinary: true,
+                status_known: true,
+                running: false,
+                waiting: false,
+            }
+        }
+
+        let mut state = State::default();
+        state.connection.phase = crate::ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.page = Page::Chat;
+        state.chat.selected_session = Some("ses_child".into());
+        state.chat.session = Some(row("ses_child", Some("ses_parent")));
+        let owner = Owner::current(&state).unwrap();
+        let parent = || SessionNavigation::Parent("ses_parent".into());
+        assert!(matches!(
+            navigation_intent(&state, &owner, parent()),
+            Some(crate::ui::Intent::SelectSession { revision: 7, session_id })
+                if session_id == "ses_parent"
+        ));
+        assert!(
+            navigation_intent(
+                &state,
+                &owner,
+                SessionNavigation::Parent("ses_other".into())
+            )
+            .is_none()
+        );
+
+        state.sessions = Read::Ready(crate::ui::AtRevision {
+            revision: 7,
+            value: crate::ui::SessionPage {
+                items: vec![
+                    row("ses_listed", Some("ses_child")),
+                    row("ses_other", Some("ses_parent")),
+                ],
+                next: Some("later".into()),
+            },
+        });
+        let listed = || SessionNavigation::ListedChild("ses_listed".into());
+        assert!(navigation_intent(&state, &owner, listed()).is_some());
+        assert!(
+            navigation_intent(
+                &state,
+                &owner,
+                SessionNavigation::ListedChild("ses_other".into())
+            )
+            .is_none()
+        );
+        assert!(
+            navigation_intent(
+                &state,
+                &owner,
+                SessionNavigation::ActivityChild("ses_listed".into())
+            )
+            .is_none()
+        );
+        let mut snapshot = Snapshot::new(owner.clone());
+        snapshot.activity = Read::Ready(Activity {
+            children: vec![crate::workspace::Child {
+                session_id: "ses_active".into(),
+                title: "Active child".into(),
+                status: "running".into(),
+                agent: None,
+                model: None,
+                provider: None,
+                variant: None,
+                profile: None,
+                created: None,
+                updated: None,
+                progress: None,
+                question: None,
+                background: true,
+            }],
+            shells: Vec::new(),
+            total: 2,
+            active_total: 1,
+            subagent_next: Some("next".into()),
+            unattributed_shell_count: 0,
+        });
+        state.companion = Some(snapshot);
+        let active = || SessionNavigation::ActivityChild("ses_active".into());
+        assert!(matches!(
+            navigation_intent(&state, &owner, active()),
+            Some(crate::ui::Intent::SelectSession { revision: 7, session_id })
+                if session_id == "ses_active"
+        ));
+        state.chat.selected_session = Some("ses_other".into());
+        assert!(navigation_intent(&state, &owner, parent()).is_none());
+        assert!(navigation_intent(&state, &owner, active()).is_none());
+        state.chat.selected_session = Some("ses_child".into());
+        state.connection.generation += 1;
+        assert!(navigation_intent(&state, &owner, parent()).is_none());
+        assert!(navigation_intent(&state, &owner, listed()).is_none());
+    }
 
     #[test]
     fn context_policy_footer_matches_exact_bun_labels() {
