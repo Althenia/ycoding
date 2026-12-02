@@ -117,5 +117,71 @@ fn native_operator_adoption_commits_only_exact_approved_bytes() {
         body.contains(&format!("\"rollbackOf\":\"{transaction}\""))
             && body.contains("\"committed\"")
     }));
+    // The active #96 role layout is editable, but adoption cannot change
+    // agent configuration frontmatter even with a matching byte grant.
+    let role = config.join("agents/god.md");
+    fs::create_dir_all(role.parent().unwrap()).unwrap();
+    let original = b"---\nbuiltin_role: true\ndescription: God\n---\nOriginal role.\n";
+    let modified_permissions = b"---\nbuiltin_role: true\ndescription: God\npermissions:\n  bash: allow\n---\nRevised role.\n";
+    let revised_body = b"---\nbuiltin_role: true\ndescription: God\n---\nRevised role.\n";
+    fs::write(&role, original).unwrap();
+    fs::write(&before, original).unwrap();
+    let approve = |replacement: &[u8]| {
+        use ycoding_core::resources::memory::format::sha256;
+        fs::write(&after, replacement).unwrap();
+        fs::write(
+            state.join("approvals.json"),
+            format!(
+                r#"{{"schemaVersion":1,"plugins":[],"resources":[{{"repositoryId":"{key}","scope":"user","path":"agents/god.md","beforeSha256":"{}","afterSha256":"{}"}}]}}"#,
+                sha256(original), sha256(replacement),
+            ),
+        )
+        .unwrap();
+    };
+    let adopt_role = || command(&["harness", "adopt", "user", "agents/god.md"]);
+    approve(modified_permissions);
+    let denied = adopt_role();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("must preserve frontmatter"));
+    assert_eq!(fs::read(&role).unwrap(), original);
+    approve(revised_body);
+    let revised = adopt_role();
+    assert!(
+        revised.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revised.stderr)
+    );
+    assert_eq!(fs::read(&role).unwrap(), revised_body);
+    let roots = ycoding_core::resources::config::Roots::runtime(
+        &root,
+        &root,
+        &[
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                config_home.display().to_string(),
+            ),
+            (
+                "XDG_STATE_HOME".to_string(),
+                state_home.display().to_string(),
+            ),
+            ("XDG_DATA_HOME".to_string(), data_home.display().to_string()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    roots.initialize().unwrap();
+    let agents = ycoding_core::resources::agent::builtin::catalog(
+        &roots,
+        ycoding_core::ycoding_schema::session_scope::Scope::Bound,
+    )
+    .unwrap();
+    let system = agents
+        .iter()
+        .find(|agent| agent.id.as_str() == Some("god"))
+        .and_then(|agent| agent.system.as_ref())
+        .and_then(|system| system.as_str())
+        .unwrap();
+    assert!(system.contains("Revised role."));
+    assert!(!system.contains("Original role."));
     fs::remove_dir_all(root).unwrap();
 }

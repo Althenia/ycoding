@@ -105,6 +105,16 @@ pub fn rollback_committed(
     .commit()
 }
 
+fn bounded_text(bytes: &[u8]) -> Result<&str, Error> {
+    if bytes.len() > MAX_BYTES {
+        return Err(Error::Invalid(
+            "canonical resources require bounded UTF-8 text".into(),
+        ));
+    }
+    std::str::from_utf8(bytes)
+        .map_err(|_| Error::Invalid("canonical resources require bounded UTF-8 text".into()))
+}
+
 fn apply_with_lineage(
     roots: &Roots,
     proposal: Proposal<'_>,
@@ -136,13 +146,20 @@ fn apply_with_lineage(
             ))
         }
     };
-    if [proposal.before, proposal.after]
-        .iter()
-        .any(|bytes| bytes.len() > MAX_BYTES || std::str::from_utf8(bytes).is_err())
-    {
-        return Err(Error::Invalid(
-            "canonical resources require bounded UTF-8 text".into(),
-        ));
+    let before = bounded_text(proposal.before)?;
+    let after = bounded_text(proposal.after)?;
+    if rollback_of.is_none() && proposal.path != "AGENTS.md" && proposal.path.ends_with(".md") {
+        use crate::resources::discovery::markdown;
+        let metadata = |text| {
+            markdown::parse(text)
+                .map(|file| file.data)
+                .map_err(|_| Error::Invalid("invalid canonical resource frontmatter".into()))
+        };
+        if metadata(before)? != metadata(after)? {
+            return Err(Error::Denied(
+                "canonical resource edits must preserve frontmatter".into(),
+            ));
+        }
     }
     verify()?;
     let lock = OpenOptions::new()
