@@ -599,6 +599,15 @@ async fn switch_model(
 }
 
 fn switch_failure(id: &session::Id, error: IngressError) -> Failure {
+    if let IngressError::Execution(ycoding_core::session::run_coordinator::Error::Runner(error)) =
+        &error
+        && error.r#type.as_str() == Some("model.claude")
+    {
+        return Failure::InvalidRequest {
+            kind: "claude-cli",
+            message: convert::readable(&error.message),
+        };
+    }
     let kind = match &error {
         IngressError::Compaction(_) => Some("compaction"),
         IngressError::Execution(ycoding_core::session::run_coordinator::Error::Runner(error)) => {

@@ -243,6 +243,14 @@ pub(crate) fn resolve(
 fn authorization(error: Error) -> Failure {
     match error {
         Error::CodeRequired => Failure::IntegrationCodeRequired,
+        Error::ClaudeCliMissing
+        | Error::ClaudeCliUnauthenticated
+        | Error::ClaudeCliIncompatible
+        | Error::ClaudeCliLoginUnavailable
+        | Error::ClaudeCliLoginTimedOut => Failure::InvalidRequest {
+            message: error.to_string(),
+            kind: "claude-cli",
+        },
         Error::ProviderRetired => Failure::InvalidRequest {
             message: error.to_string(),
             kind: "integration_authorization",
