@@ -3665,6 +3665,59 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_status_is_discoverable_without_account_actions() {
+        for size in [(40, 24), SIZE] {
+            let mut app = opened(Command::Connect, size);
+            settle(&mut app, integrations());
+            assert!(render(&app, size).contains("Antigravity"));
+            let Response::Connect(crate::connect::Response::Loaded(Ok((
+                mut integrations,
+                mut ids,
+            )))) = integrations()
+            else {
+                panic!("expected loaded integration fixture");
+            };
+            integrations.push(json!({
+                "id": "antigravity", "name": "Antigravity", "methods": [{"type": "key"}],
+                "connections": [{"type": "credential", "label": "legacy-personal"}]
+            }));
+            ids.push("antigravity".into());
+            settle(
+                &mut app,
+                Response::Connect(crate::connect::Response::Loaded(Ok((integrations, ids)))),
+            );
+            keys(
+                &mut app,
+                &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+                size,
+            );
+            let frame = render(&app, size);
+            assert!(
+                frame.contains("Antigravity") && frame.contains("CLI unavailable"),
+                "{frame}"
+            );
+            assert!(!frame.contains("legacy-personal"));
+            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            let frame = render(&app, size);
+            for text in [
+                "Antigravity CLI",
+                "selected account",
+                "isolation",
+                "headless use",
+                "Back",
+            ] {
+                assert!(frame.contains(text), "missing {text}: {frame}");
+            }
+            assert!(!frame.contains("Add profile") && !frame.contains("API key"));
+            assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
+            assert!(render(&app, size).contains("agy"));
+            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            assert!(render(&app, size).contains("Connect a service"));
+        }
+    }
+
+    #[test]
     fn connect_key_submits_the_profile_and_reports_failures() {
         let mut app = connect(&[Key::Down, Key::Down, Key::Enter, Key::Enter]);
         keys(

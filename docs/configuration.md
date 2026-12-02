@@ -1239,7 +1239,7 @@ behavior. The dialog highlights the selected catalog source and API type with a 
 
 ### Provider profiles
 
-The `antigravity/headless` selection is recognized only on an explicit subagent route with a saved Antigravity profile. It reports unavailable because the official CLI uses cached credentials without a documented way to verify the exact profile account and confinement. See [Subagents](./runtime.md#subagents) for the preflight behavior.
+In the Rust TUI, open **Connect a service** and select **Antigravity** to view its CLI subagent status. YCoding cannot link an Antigravity profile or run the CLI as a subagent because the headless CLI uses cached credentials and provides no documented way to verify the exact selected account and effective isolation. The official CLI supports standalone headless use. See [Subagents](./runtime.md#subagents) for preflight behavior.
 
 A provider may hold several named profiles: multiple accounts or multiple API keys for the same
 provider. A profile is the stored credential's user-facing name. Connecting asks for that name
