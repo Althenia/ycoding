@@ -6,40 +6,44 @@ import path from "node:path"
 const root = path.resolve(import.meta.dir, "..")
 const json = (file: string) => JSON.parse(readFileSync(path.join(root, file), "utf8"))
 
-test("Rust setup pins tools and verifies protoc before extracting cached archives", () => {
+test("Rust setup pins tools, skips rustup caching, configures fast Windows Cargo home, and verifies protoc before extraction", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   expect(action).toContain('RUST_VERSION: "1.98.1"')
   expect(action).toContain('PROTOC_VERSION: "36.2"')
   expect(action).toContain('test "$actual" = "$sha256"')
   expect(action).toContain('echo "PROTOC=$executable" >> "$GITHUB_ENV"')
   expect(action).not.toMatch(/actions\/cache(?:\/[a-z]+)?@(?![a-f0-9]{40}\b)/)
+  expect(action).not.toContain("-rustup-1.98.1")
+  expect(action).not.toContain("~/.rustup/toolchains")
   const before = action.split("- name: Install Rust toolchain")[0]
-  expect(before).toContain("uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0")
-  for (const entry of ["~/.rustup/toolchains", "~/.rustup/update-hashes", "~/.rustup/settings.toml"])
-    expect(before).toContain(entry)
-  expect(before).toContain("key: ${{ runner.os }}-${{ runner.arch }}-rustup-1.98.1")
+  expect(before).toContain("CARGO_HOME=$cargo_home")
+  expect(before).toContain("YCODING_CARGO_CACHE_HOME=$cache_home")
+  expect(before).toContain('cygpath -w "$RUNNER_TEMP/cargo-home"')
+  expect(before).toContain("Add-MpPreference -ExclusionPath")
 })
 
-test("generic Rust dependency cache keys on toolchain, lockfile and vendor and saves only through the purging composite", () => {
+test("generic Rust dependency cache keys on toolchain, vendor and lockfile and saves without poisoning the primary key", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const save = readFileSync(path.join(root, ".github/actions/setup-rust/save/action.yml"), "utf8")
   const restore = action.split("- name: Restore Rust dependencies and build artifacts\n")[1]?.split("\n    - name: ")[0] ?? ""
   expect(restore).toContain("if: inputs.cache-profile != ''")
   expect(restore).toContain("id: cargo-cache")
   expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}\n")
-  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-\n")
+  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}\n")
+  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-\n")
   expect(restore).not.toContain("**/*.rs")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-hit }}")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-primary-key }}")
   expect(action).not.toContain("- name: Cache Rust dependencies and build artifacts")
   const purge = save.split("- name: Remove workspace build artifacts\n")[1]?.split("\n    - name: ")[0] ?? ""
   const saveStep = save.split("- name: Save Rust dependencies and build artifacts\n")[1] ?? ""
-  for (const step of [purge, saveStep]) expect(step).toContain("if: always() && inputs.cache-key != '' && inputs.cache-hit != 'true'")
+  for (const step of [purge, saveStep]) expect(step).toContain("if: ${{ !cancelled() && inputs.cache-key != '' && inputs.cache-hit != 'true' }}")
+  expect(purge).toContain("rm -rf target/cargo-timings")
+  expect(purge).toContain('rm -rf "$profile/incremental"')
   expect(purge).toContain("cargo metadata --locked --manifest-path Cargo.toml --no-deps")
   expect(purge).toContain('rm -rf "$profile/build/$name"')
   expect(saveStep).toContain("uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(saveStep).toContain("key: ${{ inputs.cache-key }}")
+  expect(saveStep).toContain("key: ${{ inputs.build-succeeded == 'true' && inputs.cache-key || format('{0}-partial-{1}-{2}', inputs.cache-key, github.run_id, github.run_attempt) }}")
   expect(save.indexOf("- name: Remove workspace build artifacts")).toBeLessThan(save.indexOf("- name: Save Rust dependencies and build artifacts"))
   expect(saveStep.match(/path: \|\n([\s\S]+?)\n\s+key:/)?.[1]?.trim().split(/\n\s*/)).toEqual(
     restore.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/),
@@ -83,12 +87,38 @@ test("workspace artifact purge keeps third-party artifacts whose names match wor
   }
 }, 120_000)
 
-test("vendored timestamps normalize only after an exact dependency cache hit", () => {
+test("vendored timestamps normalize whenever the restored dependency cache matches the current vendor hash", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const step = action.split("- name: Normalize vendored source timestamps\n")[1]?.split("\n    - name: ")[0] ?? ""
-  expect(step).toContain("if: steps.cargo-cache.outputs.cache-hit == 'true'")
+  expect(step).toContain("if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.98.1-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))")
   expect(step).toContain("run: find vendor -exec touch -t 200001010000 {} +")
   expect(action.indexOf("- name: Restore Rust dependencies and build artifacts")).toBeLessThan(action.indexOf("- name: Normalize vendored source timestamps"))
+})
+
+test("warm-rust-cache seeds default-branch caches on schedule or manual dispatch without secrets or branch pushes", () => {
+  const content = readFileSync(path.join(root, ".github/workflows/warm-rust-cache.yml"), "utf8")
+  const parsed = Bun.YAML.parse(content) as {
+    on: Record<string, unknown>
+    permissions: Record<string, string>
+    jobs: { warm: { if: string; strategy: { matrix: { target: Array<{ name: string; os: string; cache_profile: string }> } }; steps: Array<{ name?: string; if?: string; uses?: string }> } }
+  }
+  expect(parsed.on).not.toHaveProperty("push")
+  expect(parsed.on).toHaveProperty("schedule")
+  expect(parsed.on).toHaveProperty("workflow_dispatch")
+  expect(parsed.permissions).toEqual({ contents: "read" })
+  expect(content).not.toContain("secrets.")
+  expect(parsed.jobs.warm.if).toBe("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+  expect(parsed.jobs.warm.strategy.matrix.target.map((entry) => `${entry.os}:${entry.cache_profile}`)).toEqual([
+    "ubuntu-24.04:pr-release",
+    "windows-2025:pr-release",
+    "ubuntu-24.04:clients",
+    "ubuntu-24.04:dev",
+    "macos-26:desktop-macos-1.100.0",
+  ])
+  const warmStep = parsed.jobs.warm.steps.find((step) => step.name === "Warm Rust dependency cache")
+  expect(warmStep?.if).toBe("steps.rust.outputs.cargo-cache-hit != 'true'")
+  const uses = [...content.matchAll(/^\s+uses: (\S+)/gm)].map((match) => match[1]!)
+  for (const action of uses) expect(action.startsWith("./") || /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/.test(action), action).toBe(true)
 })
 
 test("Rust notices commands remain available", () => {

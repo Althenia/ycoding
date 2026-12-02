@@ -1,7 +1,7 @@
 import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "..")
-const full = { web: true, native: true, clients: true, appkit: true, "rust-audit": true }
+const full = { web: true, native: true, clients: true, appkit: true, tui: true, "rust-audit": true }
 const sha = /^(?!0{40}$)[0-9a-f]{40}$/
 
 function git(...args: string[]) {
@@ -46,6 +46,7 @@ const native = [
   ...rust, ...crates(["ai", "core", "runtime", "store", "schema", "jsonc", "protocol", "moq", "client", "tui"]),
   "extensions/", "assets/", "script/release-version.sh", "script/runtime-receipt.sh", "script/test-harness-plugin-linux.sh",
 ]
+const tui = [...rust, ...crates(["schema", "jsonc", "protocol", "moq", "client", "tui"]), "assets/"]
 const appkit = [...rust, ...crates(["schema", "jsonc", "protocol", "moq", "client", "desktop"]), "assets/"]
 const clients = [...appkit, "apps/tui/"]
 const rustAudit = [
@@ -72,6 +73,7 @@ async function selectBuilds() {
       native: inputs.some((file) => matches(file, native)),
       clients: inputs.some((file) => matches(file, clients)),
       appkit: inputs.some((file) => matches(file, appkit)),
+      tui: inputs.some((file) => matches(file, tui)),
       "rust-audit": audit,
     }
   } catch (error) {

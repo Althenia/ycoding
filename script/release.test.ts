@@ -916,26 +916,28 @@ test.each(["complete", "missing executable", "wrong architecture"] as const)("a 
   }
 })
 
-test("test workflow saves generic Rust dependency caches only after workspace artifacts are removed", () => {
+test("test workflow saves generic Rust dependency caches only after workspace artifacts are removed without poisoning primary keys", () => {
   const saves = [
-    ["build", "Save Rust dependencies", "needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'", "steps.rust"],
-    ["native-windows", "Save Rust dependencies", "needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'", "steps.rust"],
+    ["build", "Save Rust dependencies", "needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'", "steps.rust", "steps.native-build.outcome == 'success'"],
+    ["native-windows", "Save Rust dependencies", "needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'", "steps.rust", "steps.windows-build.outcome == 'success'"],
   ] as const
-  for (const [job, name, condition, id] of saves) {
+  for (const [job, name, condition, id, succeeded] of saves) {
     const step = workflowJob(testWorkflow, job).split(`      - name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
-    expect(step).toContain(`if: always() && ${condition}`)
+    expect(step).toContain(`if: \${{ !cancelled() && ${condition} }}`)
     expect(step).toContain("uses: ./.github/actions/setup-rust/save")
     expect(step).toContain(`cache-key: \${{ ${id}.outputs.cargo-cache-key }}`)
     expect(step).toContain(`cache-hit: \${{ ${id}.outputs.cargo-cache-hit }}`)
+    expect(step).toContain(`build-succeeded: \${{ ${succeeded} }}`)
   }
   const build = workflowJob(testWorkflow, "build")
   expect(build.indexOf("- name: Build native executable")).toBeLessThan(build.indexOf("- name: Save Rust dependencies"))
   const verify = workflowJob(workflow, "verify-source")
   const save = verify.split("      - name: Save native contract dependencies\n")[1]?.split("\n      - name: ")[0] ?? ""
-  expect(save).toContain("if: always() && (matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project') && steps.native-rust.outcome == 'success'")
+  expect(save).toContain("if: ${{ !cancelled() && (matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project') && steps.native-rust.outcome == 'success' }}")
   expect(save).toContain("uses: ./.github/actions/setup-rust/save")
   expect(save).toContain("cache-key: ${{ steps.native-rust.outputs.cargo-cache-key }}")
   expect(save).toContain("cache-hit: ${{ steps.native-rust.outputs.cargo-cache-hit }}")
+  expect(save).toContain("build-succeeded: ${{ steps.native-build.outcome == 'success' }}")
   expect(verify).toContain("      - name: Setup Rust for native contracts\n        id: native-rust\n")
   expect(verify).not.toContain("secrets.")
   for (const job of ["build", "native-windows"]) expect(workflowJob(testWorkflow, job)).not.toContain("secrets.")
@@ -1211,7 +1213,7 @@ test("native build jobs run only for native inputs and report each skip", () => 
     expect(skip[0]).toContain("if: needs.build-inputs.outputs.native == 'false'")
     expect(skip[0]).toContain('run: echo "Native runtime build inputs are unchanged."')
     for (const step of steps.filter((step) => !step.startsWith("Report native build skip\n")))
-      expect(step, step.split("\n")[0]).toMatch(/if: (?:always\(\) && )?needs\.build-inputs\.outputs\.native != 'false'/)
+      expect(step, step.split("\n")[0]).toMatch(/if: (?:\$\{\{ )?(?:(?:always\(\)|!cancelled\(\)) && )?needs\.build-inputs\.outputs\.native != 'false'/)
   }
 })
 

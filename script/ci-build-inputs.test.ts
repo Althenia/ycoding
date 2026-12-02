@@ -4,15 +4,15 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "..")
-const selection = (web: boolean, native: boolean, clients = false, appkit = false) =>
-  `web=${web}\nnative=${native}\nclients=${clients}\nappkit=${appkit}\n`
-const all = selection(true, true, true, true)
+const selection = (web: boolean, native: boolean, clients = false, appkit = false, tui = false) =>
+  `web=${web}\nnative=${native}\nclients=${clients}\nappkit=${appkit}\ntui=${tui}\n`
+const all = selection(true, true, true, true, true)
 const nothing = selection(false, false)
 const webOnly = selection(true, false)
 const nativeOnly = selection(false, true)
-const nativeClients = selection(false, true, true, true)
-const nativeTui = selection(false, true, true)
-const appkit = selection(false, false, true, true)
+const nativeClients = selection(false, true, true, true, true)
+const nativeTui = selection(false, true, true, false, true)
+const appkit = selection(false, false, true, true, false)
 
 function withHistory(entries: string, verify: (run: (event: string, options?: Record<string, string>, raw?: boolean) => string) => void, depth?: number) {
   const cwd = mkdtempSync(path.join(tmpdir(), "ycoding-ci-inputs-"))
@@ -81,6 +81,7 @@ test("fetches locked dependencies before the offline Rust audits", () => {
   for (const index of [setup, fetch, audit]) expect(steps[index]?.if).toBe("needs.build-inputs.outputs.rust-audit != 'false'")
   expect(steps[audit]?.env).toEqual({ CARGO_NET_OFFLINE: "true" })
   expect(steps[audit]?.run).toBe("bun script/rust-notices.ts --check\npython3 script/rust-workspace-check.py\n")
+  expect(yamlFields(steps[setup]?.with)).toEqual({ "cache-profile": "", components: "", "install-protoc": "false" })
 })
 
 test.each([
@@ -156,6 +157,10 @@ test("keeps branch pushes out of CI while retaining pull requests and manual run
     expect(events).toHaveProperty("pull_request")
     expect(events).toHaveProperty("workflow_dispatch")
   }
+  const warmEvents = workflowEvents("warm-rust-cache")
+  expect(warmEvents).not.toHaveProperty("push")
+  expect(warmEvents).toHaveProperty("schedule")
+  expect(warmEvents).toHaveProperty("workflow_dispatch")
   expect(workflowEvents("release").push).toEqual({ tags: ["v*", "desktop-v*", "web-v*"] })
   expect(workflowEvents("release")).toHaveProperty("workflow_dispatch")
   const selector = workflowJobs("test")["build-inputs"]?.steps.find((step) => step.id === "select")
@@ -187,7 +192,7 @@ test("keeps the normal source and native checks successful on a skip and exposes
   for (const [job, target, commands] of [
     ["source", "web", ["bun run build:web", "bun run build:cloudflare"]],
     ["build", "native", ["cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui"]],
-    ["native-windows", "native", ["cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime"]],
+    ["native-windows", "native", ["cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui"]],
     ["native-clients", "clients", ["cargo fmt --manifest-path Cargo.toml --check -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop"]],
     ["native-desktop-macos", "appkit", ["cargo test --locked --manifest-path Cargo.toml -p ycoding-desktop --no-fail-fast"]],
   ] as const) {
@@ -211,20 +216,29 @@ test("keeps the normal source and native checks successful on a skip and exposes
     const skip = check.steps.find((step) => step.if === `needs.build-inputs.outputs.${target} == 'false'` && typeof step.run === "string" && step.run.startsWith("echo "))
     expect(skip).toBeDefined()
   }
-  for (const [job, target] of [["build", "native"], ["native-windows", "native"], ["native-clients", "clients"], ["native-desktop-macos", "appkit"]] as const) {
+  for (const [job, target, succeeded] of [
+    ["build", "native", "${{ steps.native-build.outcome == 'success' }}"],
+    ["native-windows", "native", "${{ steps.windows-build.outcome == 'success' }}"],
+    ["native-clients", "clients", "${{ steps.client-tests.outcome == 'success' }}"],
+    ["native-desktop-macos", "appkit", "${{ steps.desktop-tests.outcome == 'success' && (needs.build-inputs.outputs.tui == 'false' || steps.tui-tests.outcome == 'success') }}"],
+  ] as const) {
     const steps = jobs[job]!.steps
     expect(steps.find((step) => step.name === "Setup Rust")?.id).toBe("rust")
     const save = steps.find((step) => step.name === "Save Rust dependencies")
-    expect(save?.if).toBe(`always() && needs.build-inputs.outputs.${target} != 'false' && steps.rust.outcome == 'success'`)
+    expect(save?.if).toBe(`\${{ !cancelled() && needs.build-inputs.outputs.${target} != 'false' && steps.rust.outcome == 'success' }}`)
     expect(save?.uses).toBe("./.github/actions/setup-rust/save")
     expect(yamlFields(save?.with)).toEqual({
       "cache-key": "${{ steps.rust.outputs.cargo-cache-key }}",
       "cache-hit": "${{ steps.rust.outputs.cargo-cache-hit }}",
+      "build-succeeded": succeeded,
     })
   }
   const source = jobs.source!.steps
   for (const step of source.filter((step) => typeof step.run === "string" && /bun test|check:generated/.test(step.run))) expect(step.if).toBeUndefined()
   const mac = jobs["native-desktop-macos"]!.steps
+  expect(mac.find((step) => step.id === "desktop-compile")?.run).toContain("cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-desktop --lib --bins --tests")
+  expect(mac.find((step) => step.name === "Test native TUI clipboard, PTY redraw and exit")?.if)
+    .toBe("${{ !cancelled() && needs.build-inputs.outputs.tui != 'false' && steps.rust.outcome == 'success' }}")
   expect(mac.find((step) => step.name === "Test native TUI clipboard, PTY redraw and exit")?.run)
     .toContain("macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft")
   expect(mac.find((step) => step.name === "Exercise the main-thread AppKit GPUI window")?.run)

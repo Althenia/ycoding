@@ -161,8 +161,10 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           cache-profile: dev
+          components: ""
 
       - name: Build native runtime
+        id: native-build
         if: matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'
         run: cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
 
@@ -229,11 +231,12 @@ jobs:
           retention-days: 7
 
       - name: Save native contract dependencies
-        if: always() && (matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project') && steps.native-rust.outcome == 'success'
+        if: ${{ !cancelled() && (matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project') && steps.native-rust.outcome == 'success' }}
         uses: ./.github/actions/setup-rust/save
         with:
           cache-key: ${{ steps.native-rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.native-rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ steps.native-build.outcome == 'success' }}
 
   build-desktop-runtime:
     name: build Apple Silicon release packages
@@ -266,6 +269,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           cache-profile: ""
+          components: ""
 
       - name: Resolve unsigned Apple Silicon build identity
         id: native-key

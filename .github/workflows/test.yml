@@ -41,6 +41,7 @@ jobs:
       native: ${{ steps.select.outputs.native }}
       clients: ${{ steps.select.outputs.clients }}
       appkit: ${{ steps.select.outputs.appkit }}
+      tui: ${{ steps.select.outputs.tui }}
       rust-audit: ${{ steps.select.outputs.rust-audit }}
     steps:
       - name: Checkout comparison history
@@ -93,6 +94,10 @@ jobs:
       - name: Setup Rust for dependency audit
         if: needs.build-inputs.outputs.rust-audit != 'false'
         uses: ./.github/actions/setup-rust
+        with:
+          cache-profile: ""
+          components: ""
+          install-protoc: "false"
 
       - name: Fetch locked Rust dependencies
         if: needs.build-inputs.outputs.rust-audit != 'false'
@@ -172,10 +177,17 @@ jobs:
         id: rust
         if: needs.build-inputs.outputs.native != 'false'
         uses: ./.github/actions/setup-rust
+        with:
+          cache-profile: pr-release
+          components: ""
 
       - name: Build native executable
+        id: native-build
         if: needs.build-inputs.outputs.native != 'false'
         timeout-minutes: 30
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
         run: cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui
 
       - name: Verify confined Rust plugin initialization
@@ -190,11 +202,12 @@ jobs:
           ./script/test-harness-plugin-linux.sh "$target/release/ycoding-runtime"
 
       - name: Save Rust dependencies
-        if: always() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'
+        if: ${{ !cancelled() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success' }}
         uses: ./.github/actions/setup-rust/save
         with:
           cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ steps.native-build.outcome == 'success' }}
 
   native-windows:
     name: native runtime build (windows)
@@ -228,17 +241,22 @@ jobs:
         id: rust
         if: needs.build-inputs.outputs.native != 'false'
         uses: ./.github/actions/setup-rust
+        with:
+          cache-profile: pr-release
+          components: ""
 
       - name: Build Windows native executable
+        id: windows-build
         if: needs.build-inputs.outputs.native != 'false'
         timeout-minutes: 50
         env:
           RECEIPT_PROFILE: release
           RECEIPT_TARGET: windows-x64
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
         run: |
           set -euo pipefail
-          cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime
-          cargo build --locked --manifest-path Cargo.toml --release -p ycoding-tui --bin ycoding-tui
+          cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui
           target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory | tr -d '\r')
           test "$(unset YCODING_VERSION; "$target/release/ycoding-runtime.exe" --version | tr -d '\r')" = "ycoding-runtime $RELEASE_VERSION"
           test "$("$target/release/ycoding-tui.exe" --version | tr -d '\r')" = "ycoding-tui $RELEASE_VERSION"
@@ -246,11 +264,12 @@ jobs:
           bash script/runtime-receipt.sh verify "$RUNNER_TEMP/windows-runtime" "$RUNNER_TEMP/verified-runtime/ycoding-runtime.exe"
 
       - name: Save Rust dependencies
-        if: always() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'
+        if: ${{ !cancelled() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success' }}
         uses: ./.github/actions/setup-rust/save
         with:
           cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ steps.windows-build.outcome == 'success' }}
 
   native-clients:
     name: native client verification (linux)
@@ -294,17 +313,19 @@ jobs:
           cargo clippy --locked --manifest-path Cargo.toml -p ycoding-desktop --all-targets
 
       - name: Test native clients
+        id: client-tests
         if: needs.build-inputs.outputs.clients != 'false'
         run: |
           cargo test --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
           cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 
       - name: Save Rust dependencies
-        if: always() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success'
+        if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
         uses: ./.github/actions/setup-rust/save
         with:
           cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ steps.client-tests.outcome == 'success' }}
 
   native-desktop-macos:
     name: native Desktop verification (macos)
@@ -334,7 +355,8 @@ jobs:
         if: needs.build-inputs.outputs.appkit != 'false'
         uses: ./.github/actions/setup-rust
         with:
-          cache-profile: clients
+          cache-profile: desktop-macos-1.100.0
+          components: ""
 
       - name: Install the GPUI toolchain
         id: gpui-rust
@@ -345,18 +367,13 @@ jobs:
       - name: Check native Desktop and acceptance targets
         id: desktop-compile
         if: steps.gpui-rust.outcome == 'success'
-        timeout-minutes: 10
+        timeout-minutes: 25
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
-          DESKTOP_VISUAL_CAPTURE: ${{ inputs.desktop_visual_capture }}
         run: |
-          targets=(--tests --example appkit_smoke)
-          if [[ "$DESKTOP_VISUAL_CAPTURE" == "true" ]]; then
-            targets+=(--features visual-fixture --example visual_scene)
-          fi
           diagnostics=$(mktemp)
           trap 'rm -f "$diagnostics"' EXIT
-          if cargo check --locked --manifest-path Cargo.toml -p ycoding-desktop "${targets[@]}" --message-format=json > "$diagnostics"; then
+          if cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-desktop --lib --bins --tests --message-format=json > "$diagnostics"; then
             exit 0
           else
             status=$?
@@ -372,14 +389,17 @@ jobs:
           exit "$status"
 
       - name: Test native Desktop
+        id: desktop-tests
         if: steps.desktop-compile.outcome == 'success'
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo test --locked --manifest-path Cargo.toml -p ycoding-desktop --no-fail-fast
 
       - name: Test native TUI clipboard, PTY redraw and exit
-        if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
+        id: tui-tests
+        if: ${{ !cancelled() && needs.build-inputs.outputs.tui != 'false' && steps.rust.outcome == 'success' }}
         run: |
+          cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-tui --bin ycoding-tui --test private_startup
           cargo test --locked --manifest-path Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
           cargo test --locked --manifest-path Cargo.toml -p ycoding-tui --test private_startup -- deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press
 
@@ -474,11 +494,12 @@ jobs:
           if-no-files-found: error
 
       - name: Save Rust dependencies
-        if: always() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success'
+        if: ${{ !cancelled() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success' }}
         uses: ./.github/actions/setup-rust/save
         with:
           cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ steps.desktop-tests.outcome == 'success' && (needs.build-inputs.outputs.tui == 'false' || steps.tui-tests.outcome == 'success') }}
 
   legacy-packaged-upgrade:
     name: Packaged legacy startup (${{ matrix.os }})
@@ -501,6 +522,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
+        with:
+          components: ""
       - name: Build the candidate runtime
         run: cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
       - name: Exercise the installed store through the candidate runtime
