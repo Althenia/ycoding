@@ -333,6 +333,11 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     if app.settings.builtin_enabled("internal:sidebar-mcp") {
         mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
     }
+    for text in
+        crate::view::frontend_slot_lines(app, crate::frontend_extensions::Slot::SidebarContent)
+    {
+        builder.text(text, TEXT, false, cols.saturating_sub(6));
+    }
     let viewport = rows.saturating_sub(1);
     let max_scroll = builder.rows.len().saturating_sub(viewport);
     let offset = app.rail.scroll.min(max_scroll);

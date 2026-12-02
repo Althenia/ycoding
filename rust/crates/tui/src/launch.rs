@@ -222,6 +222,21 @@ mod unix {
     }
 
     impl Target {
+        pub(crate) fn frontend_package_cache(&self) -> Option<PathBuf> {
+            if matches!(self, Self::Explicit(_)) {
+                return None;
+            }
+            let base = PathBuf::from(
+                std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|path| !path.is_empty())
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| PathBuf::from(home).join(".cache").into_os_string())
+                    })?,
+            );
+            base.is_absolute().then(|| base.join("ycoding/packages"))
+        }
+
         pub(crate) async fn prepare(
             options: Arguments,
             mut shutdown: Pin<&mut impl Future<Output = ()>>,

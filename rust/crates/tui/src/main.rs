@@ -44,6 +44,7 @@ mod export;
 mod find;
 #[cfg(unix)]
 mod fork;
+mod frontend_extensions;
 mod fuzzy;
 #[cfg(unix)]
 mod highlight;

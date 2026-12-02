@@ -58,6 +58,19 @@ pub(crate) fn policy_intent(
                     .as_ref()
                     .is_some_and(|goal| &goal.0 == text && &goal.1 == status)
         }
+        crate::ui::SessionManage::SaveAutonomyDefault {
+            category,
+            previous,
+            accept_yolo,
+            ..
+        } => {
+            !accept_yolo
+                && context
+                    .defaults
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|modes| category.mode(*modes) == *previous)
+        }
         crate::ui::SessionManage::ApplyAutonomy { previous, .. } => {
             policy.modes() == Some(*previous)
         }
@@ -122,12 +135,14 @@ pub struct Section {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
     pub policy: Result<SessionPolicy, String>,
+    pub defaults: Result<crate::ui::AutonomyModes, String>,
     pub guardrails: Result<GuardrailHistory, String>,
     pub sections: Vec<Section>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionPolicy {
+    pub configured_modes: Option<crate::ui::AutonomyModes>,
     pub goal: Option<(String, String)>,
     pub permissions: String,
     pub guardrails: String,
@@ -157,6 +172,7 @@ impl SessionPolicy {
             Some(goal) => Some((text(goal, "text")?.into(), text(goal, "status")?.into())),
         };
         Ok(Self {
+            configured_modes: crate::application::session_autonomy_modes(value).ok(),
             goal,
             permissions: mode("permissions")?,
             guardrails: mode("guardrails")?,
@@ -799,12 +815,14 @@ mod tests {
         let mut data = Snapshot::new(owner.clone());
         data.context = Read::Ready(Context {
             policy: Ok(SessionPolicy {
+                configured_modes: None,
                 goal: Some(("Keep this goal".into(), "active".into())),
                 permissions: "manual".into(),
                 guardrails: "manual".into(),
                 answers: "manual".into(),
                 deferred: false,
             }),
+            defaults: Err("not reported".into()),
             guardrails: Err("not reported".into()),
             sections: Vec::new(),
         });

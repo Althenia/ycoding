@@ -60,6 +60,7 @@ pub(crate) enum Command {
     Pair,
     Debug,
     Scrap,
+    FrontendRoute(usize, usize),
     Dots,
     KeepAwake,
     RemoteToggle,
@@ -1164,7 +1165,7 @@ pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>
             .unwrap_or(rest.len());
         entries = [&rest[..at], &prompt[..], &rest[at..]].concat();
     }
-    let options = entries
+    let mut options: Vec<_> = entries
         .iter()
         .map(|entry| SelectOption {
             title: if entry.command == Command::Sidebar && !crate::rail::visible(app, width) {
@@ -1200,7 +1201,21 @@ pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>
         .iter()
         .filter_map(|command| entries.iter().position(|entry| entry.command == *command))
         .collect();
-    let commands = entries.iter().map(|entry| entry.command).collect();
+    let mut commands: Vec<_> = entries.iter().map(|entry| entry.command).collect();
+    for (package, manifest) in app.frontend_manifests().iter().enumerate() {
+        for (index, route) in manifest.routes.iter().enumerate() {
+            options.push(SelectOption {
+                title: route.title.clone(),
+                description: Some(format!("Extension {}", manifest.id)),
+                category: "Extensions".into(),
+                keywords: format!("{} {}", manifest.id, route.name),
+                footer: String::new(),
+                status: false,
+                current: false,
+            });
+            commands.push(Command::FrontendRoute(package, index));
+        }
+    }
     (options, promoted, commands)
 }
 

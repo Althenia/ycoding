@@ -11642,6 +11642,7 @@ dependencies = [
  "qrcodegen",
  "ratatui",
  "ratatui-crossterm",
+ "ring",
  "serde_json",
  "symphonia",
  "syntect",

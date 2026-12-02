@@ -76,6 +76,9 @@ pub(crate) struct App {
     pub text_selection: Option<crate::text_selection::Selection>,
     pub system_light: bool,
     pub modal: Modal,
+    frontend_package_cache: Option<std::path::PathBuf>,
+    frontend_manifests: Vec<crate::frontend_extensions::Manifest>,
+    frontend_route: Option<(usize, usize)>,
     pub online: bool,
     reconnect_overlay_at: Option<Instant>,
     pub fresh: bool,
@@ -519,6 +522,7 @@ impl Settlement {
 }
 
 enum Reply {
+    FrontendManifests(Location, Vec<crate::frontend_extensions::Manifest>),
     Sync(io::Result<Synchronized>),
     Forms(io::Result<Vec<decision::Pending>>),
     Older(String, io::Result<Value>),
@@ -1243,6 +1247,9 @@ impl App {
             text_selection: None,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
+            frontend_package_cache: None,
+            frontend_manifests: Vec::new(),
+            frontend_route: None,
             online: false,
             reconnect_overlay_at: None,
             fresh: false,
@@ -1847,7 +1854,27 @@ impl App {
         }
     }
 
+    pub(crate) fn frontend_manifests(&self) -> &[crate::frontend_extensions::Manifest] {
+        if self.online {
+            &self.frontend_manifests
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn frontend_route(&self) -> Option<&crate::frontend_extensions::Route> {
+        if !matches!(self.modal, Modal::None)
+            || !self.decisions.is_empty()
+            || crate::actions::engaged(self)
+        {
+            return None;
+        }
+        let (package, route) = self.frontend_route?;
+        self.frontend_manifests().get(package)?.routes.get(route)
+    }
+
     fn reset(&mut self) {
+        self.frontend_route = None;
         self.home_copy_prompt = None;
         crate::drafting::clear_home_copy(self);
         crate::drafting::cancel_copy(self);
@@ -1900,6 +1927,8 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.frontend_manifests.clear();
+        self.frontend_route = None;
         self.home_copy_prompt = None;
         crate::drafting::cancel_copy(self);
         crate::drafting::cancel_removal(self);
@@ -2062,6 +2091,16 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        if self.frontend_route().is_some() {
+            return match key {
+                Key::Escape => {
+                    self.frontend_route = None;
+                    Action::None
+                }
+                Key::Ctrl('c') => Action::Quit,
+                _ => Action::None,
+            };
+        }
         if matches!(self.modal, Modal::Scrap) {
             return if key == Key::Escape {
                 self.modal = Modal::None;
@@ -3937,6 +3976,20 @@ impl App {
                 self.modal = Modal::Chrome(0);
                 Action::None
             }
+            Command::FrontendRoute(package, route) => {
+                if self.decisions.is_empty()
+                    && self
+                        .frontend_manifests()
+                        .get(package)
+                        .and_then(|entry| entry.routes.get(route))
+                        .is_some()
+                {
+                    self.modal = Modal::None;
+                    self.text_selection = None;
+                    self.frontend_route = Some((package, route));
+                }
+                Action::None
+            }
             Command::Scrap => {
                 self.modal = Modal::Scrap;
                 Action::None
@@ -4620,6 +4673,7 @@ pub(crate) async fn run(
     let mut terminal = Terminal::open()?;
     let mut app = App::new(location, selection);
     app.apply_settings(crate::settings::Settings::load());
+    app.frontend_package_cache = target.frontend_package_cache();
     app.reconnect_overlay_at = Some(Instant::now() + Duration::from_secs(5));
     app.actions.models = Some(crate::cycle::load());
     let mut ticks = interval(terminal::FRAME_INTERVAL);
@@ -5275,6 +5329,38 @@ enum Flow {
     Lost,
 }
 
+async fn load_frontend_manifest(
+    client: &Client,
+    location: &Location,
+    cache: &std::path::Path,
+    spec: &str,
+) -> Option<crate::frontend_extensions::Manifest> {
+    let mut query = json!({"location":{"directory":location.directory}});
+    if let Some(workspace) = &location.workspace_id {
+        query["location"]["workspace"] = json!(workspace);
+    }
+    let receipt = crate::services::call(
+        client,
+        "frontendPackage.resolve",
+        Scope::Location(location.clone()),
+        json!({"query":query,"payload":{"spec":spec}}),
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()?;
+    let descriptor = receipt.get("data")?;
+    let root = std::path::Path::new(descriptor["root"].as_str()?).to_owned();
+    let path = descriptor["entrypoint"]["path"].as_str()?.to_owned();
+    let digest = descriptor["entrypoint"]["digest"].as_str()?.to_owned();
+    let cache = cache.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::frontend_extensions::Manifest::load(&cache, &root, &path, &digest).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn connected(
     terminal: &mut Terminal,
     ticks: &mut Interval,
@@ -5283,6 +5369,30 @@ async fn connected(
     mut stream: Subscription,
 ) -> io::Result<Flow> {
     let mut jobs = JoinSet::new();
+    app.frontend_route = None;
+    app.frontend_manifests.clear();
+    if let Some(cache) = app.frontend_package_cache.clone() {
+        let specs = app.settings.frontend_manifest_specs();
+        if !specs.is_empty() {
+            let (client, location) = (client.clone(), app.location.clone());
+            jobs.spawn(async move {
+                let mut manifests = Vec::new();
+                for spec in specs {
+                    if let Some(manifest) =
+                        load_frontend_manifest(&client, &location, &cache, &spec).await
+                        && !manifests.iter().any(
+                            |existing: &crate::frontend_extensions::Manifest| {
+                                existing.id == manifest.id
+                            },
+                        )
+                    {
+                        manifests.push(manifest);
+                    }
+                }
+                Reply::FrontendManifests(location, manifests)
+            });
+        }
+    }
     let mut needs_sync = app.id.is_some();
     let mut syncing = false;
     let mut buffered = Vec::new();
@@ -6082,6 +6192,11 @@ async fn connected(
                         }
                     }
                     Reply::Navigate(outcome)=>if let Some(id)=crate::navigate::apply(app,outcome) {return Ok(Flow::Switch(id));},
+                    Reply::FrontendManifests(location, manifests) => {
+                        if app.location == location {
+                            app.frontend_manifests = manifests;
+                        }
+                    }
                     Reply::System(outcome)=>needs_chrome|=crate::system::apply(app,outcome),
                     Reply::Skills(outcome)=>crate::skills::apply(app,outcome),
                     Reply::Switcher(outcome)=>if crate::switcher::apply(app,outcome) {
@@ -8244,6 +8359,48 @@ mod tests {
             Action::History(_)
         ));
         assert!(crate::history::engaged(&app));
+    }
+
+    #[test]
+    fn verified_frontend_route_preserves_native_input_and_retires_on_reconnect() {
+        use crate::frontend_extensions::{Manifest, Route};
+
+        let size = (100, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.draft.insert("kept draft");
+        app.frontend_manifests = vec![Manifest {
+            id: "fixture.startup".into(),
+            routes: vec![Route {
+                name: "startup".into(),
+                title: "Fixture extension".into(),
+                lines: vec!["Fixture extension page".into()],
+            }],
+            slots: Vec::new(),
+        }];
+
+        let (options, _, commands) = crate::palette::options(&app, size.0);
+        let index = commands
+            .iter()
+            .position(|command| *command == Command::FrontendRoute(0, 0))
+            .unwrap();
+        assert_eq!(options[index].category, "Extensions");
+        app.run(commands[index], size.0);
+        assert!(app.frontend_route().is_some());
+        app.modal = Modal::Help;
+        assert!(app.frontend_route().is_none());
+        app.modal = Modal::None;
+        app.edit(Key::Escape, size);
+        assert!(app.frontend_route().is_none());
+        assert_eq!(app.draft.text(), "kept draft");
+        app.disconnected("Disconnected");
+        assert!(app.frontend_manifests().is_empty());
     }
 
     #[test]

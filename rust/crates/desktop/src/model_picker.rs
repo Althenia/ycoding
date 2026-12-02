@@ -192,6 +192,74 @@ mod tests {
     }
 
     #[test]
+    fn restarted_model_picker_projects_saved_order_and_exact_profiles() {
+        use crate::preferences::{
+            Selection, load_recent_models, recent_models_path, save_recent_models,
+        };
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::{fs, path::PathBuf};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-model-picker-restart-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let fixture = Fixture(directory);
+        let preferences = fixture.0.join("backend-preferences.json");
+        let path = recent_models_path(&preferences, &Selection::Own);
+        let items = [item("z", "model"), item("a", "other")];
+        let model = &items[0];
+        save_recent_models(
+            &path,
+            &[
+                (1, choice(model, Some("Home"))),
+                (2, choice(model, None)),
+                (3, choice(model, Some("Work"))),
+            ],
+        )
+        .unwrap();
+
+        let restored = load_recent_models(&path).unwrap();
+        let listed = rows(&items, &restored, "");
+        assert_eq!(
+            listed
+                .iter()
+                .filter_map(|row| row.heading)
+                .collect::<Vec<_>>(),
+            ["Recent", "a", "z"],
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .filter_map(|row| row.recent)
+                .map(|choice| choice.profile.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("Work"), None, Some("Home")],
+        );
+        let prior = Some((&model.identity, Some("Home"), Some("high")));
+        assert_eq!(
+            choose(model, prior, listed[0].recent),
+            choice(model, Some("Work"))
+        );
+        assert_eq!(choose(model, prior, listed[1].recent).profile, None);
+        let filtered = rows(&items, &restored, " HOME ");
+        assert_eq!(
+            filtered[0].key(),
+            Key::Recent(model.identity.clone(), Some("Home".into()))
+        );
+        assert_eq!(context(filtered[0].item, Some("Home")), "128,512 tokens");
+        assert_eq!(context(listed[0].item, Some("Work")), "Context unavailable");
+    }
+
+    #[test]
     fn orders_actual_usage_before_provider_groups_and_keeps_profiles_distinct() {
         let items = [item("z", "first"), item("a", "second"), item("z", "third")];
         let mut recent = Vec::new();

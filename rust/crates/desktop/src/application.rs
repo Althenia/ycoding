@@ -1086,6 +1086,7 @@ async fn run(
                                 ui::SessionManage::SetDeferral { expected } => SessionChange::SetDeferral { expected },
                                 ui::SessionManage::StopGoal { text, status } => SessionChange::StopGoal { text, status },
                                 ui::SessionManage::SetGoal { text, previous } => SessionChange::SetGoal { text, previous },
+                                ui::SessionManage::SaveAutonomyDefault { category, mode, previous, accept_yolo } => SessionChange::SaveAutonomyDefault { category, mode, previous, accept_yolo },
                                 ui::SessionManage::ApplyAutonomy { previous, modes } => SessionChange::ApplyAutonomy { previous, modes },
                                 ui::SessionManage::Delete => SessionChange::Delete,
                                 ui::SessionManage::Compact => SessionChange::Compact,
@@ -1450,6 +1451,7 @@ async fn run(
                                         ui::SessionManage::StopGoal { .. } => "Session goal stopped.",
                                         ui::SessionManage::SetGoal { .. } => "Session goal updated.",
                                         ui::SessionManage::ApplyAutonomy { .. } => "Session autonomy updated.",
+                                        ui::SessionManage::SaveAutonomyDefault { .. } => "Autonomy default updated.",
                                         _ => "Review deferral updated.",
                                     }.into());
                                 }
@@ -3351,7 +3353,7 @@ async fn plain_rows(
     }
 }
 
-fn session_autonomy_modes(value: &Value) -> Result<ui::AutonomyModes, WorkspaceError> {
+pub(crate) fn session_autonomy_modes(value: &Value) -> Result<ui::AutonomyModes, WorkspaceError> {
     let [permissions, guardrails, answers] = ui::AutonomyModes::KEYS;
     ui::AutonomyModes::reported([
         workspace::text(value, permissions)?,
@@ -3359,6 +3361,16 @@ fn session_autonomy_modes(value: &Value) -> Result<ui::AutonomyModes, WorkspaceE
         workspace::text(value, answers)?,
     ])
     .ok_or(workspace::INVALID_DATA)
+}
+
+pub(crate) async fn autonomy_defaults(
+    workspace: &Workspace,
+    lease: &workspace::Lease,
+) -> Result<ui::AutonomyModes, WorkspaceError> {
+    let response = workspace
+        .read(lease, "autonomyDefaults.get", machine(), json!({}))
+        .await?;
+    session_autonomy_modes(field(&response, "data")?)
 }
 
 fn session_goal_fields(response: &Value) -> Result<Option<(&str, &str)>, WorkspaceError> {
@@ -3388,6 +3400,12 @@ pub enum SessionChange {
     StopGoal {
         text: String,
         status: String,
+    },
+    SaveAutonomyDefault {
+        category: ui::AutonomyCategory,
+        mode: ui::Autonomy,
+        previous: ui::Autonomy,
+        accept_yolo: bool,
     },
     ApplyAutonomy {
         previous: ui::AutonomyModes,
@@ -3779,6 +3797,45 @@ impl Workspace {
                 {
                     return Err(WorkspaceError::NotConfirmed(
                         "The backend did not confirm the requested active goal. Refresh the Session.",
+                    ));
+                }
+                return Ok(lease.at(None));
+            }
+            SessionChange::SaveAutonomyDefault {
+                category,
+                mode,
+                previous,
+                accept_yolo,
+            } => {
+                if (mode == ui::Autonomy::Yolo) != accept_yolo {
+                    return Err(WorkspaceError::NotSent(
+                        "Saving a YOLO default requires explicit risk acceptance.",
+                    ));
+                }
+                let current = autonomy_defaults(self, &lease).await.map_err(not_sent)?;
+                if category.mode(current) != previous {
+                    return Err(WorkspaceError::NotSent(
+                        "The saved autonomy default changed. Refresh before trying again.",
+                    ));
+                }
+                let mut payload = json!({(category.key()):mode.value()});
+                if accept_yolo {
+                    payload["acceptYolo"] = json!(true);
+                }
+                let response = self
+                    .mutate(
+                        &lease,
+                        "autonomyDefaults.set",
+                        machine(),
+                        json!({"payload":payload}),
+                    )
+                    .await?;
+                let result =
+                    session_autonomy_modes(field(&response, "data").map_err(not_confirmed)?)
+                        .map_err(not_confirmed)?;
+                if category.mode(result) != mode {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "The backend did not confirm the requested autonomy default. Refresh before trying again.",
                     ));
                 }
                 return Ok(lease.at(None));
@@ -6761,6 +6818,78 @@ mod workspace_page_tests {
             }
             assert_eq!(client.calls().len(), 3);
         }
+    }
+
+    #[tokio::test]
+    async fn autonomy_defaults_require_explicit_yolo_acceptance_and_write_one_machine_category() {
+        use workspace_support::{json_domain, operation, success};
+        let category = ui::AutonomyCategory::Answers;
+        assert!(ui::AutonomyCategory::ALL.contains(&category));
+        assert!(
+            category
+                .yolo_prompt()
+                .starts_with("Save YOLO as the default answers mode for new Sessions?")
+        );
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let op = operation(&request);
+                let (answers, input) = match op.diagnostic_name.as_str() {
+                    "autonomyDefaults.get" => ("manual", json!({})),
+                    "autonomyDefaults.set" => (
+                        "yolo",
+                        json!({"payload":{"answers":"yolo","acceptYolo":true}}),
+                    ),
+                    other => panic!("unexpected operation {other}"),
+                };
+                assert_eq!(request.scope.target, Some(machine()));
+                assert_eq!(
+                    request.payload,
+                    ycoding_protocol::domain_json::encode(
+                        &op.request_type,
+                        &json_domain(input),
+                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize
+                    )
+                    .unwrap()
+                );
+                Ok(success(
+                    request,
+                    json!({"data":{"permissions":"auto","guardrails":"manual","answers":answers}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let change = |previous, accept_yolo| SessionChange::SaveAutonomyDefault {
+            category,
+            mode: ui::Autonomy::Yolo,
+            previous,
+            accept_yolo,
+        };
+        assert!(
+            workspace
+                .manage_session(1, "ses_policy", change(ui::Autonomy::Manual, true))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            workspace
+                .manage_session(2, "ses_policy", change(ui::Autonomy::Manual, false))
+                .await,
+            Err(WorkspaceError::NotSent(_))
+        ));
+        assert!(client.calls().is_empty());
+        assert!(matches!(
+            workspace
+                .manage_session(2, "ses_policy", change(ui::Autonomy::Auto, true))
+                .await,
+            Err(WorkspaceError::NotSent(_))
+        ));
+        assert_eq!(client.calls().len(), 1);
+        workspace
+            .manage_session(2, "ses_policy", change(ui::Autonomy::Manual, true))
+            .await
+            .unwrap();
+        assert_eq!(client.calls().len(), 3);
     }
 
     #[tokio::test]
