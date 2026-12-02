@@ -27,9 +27,12 @@ mod rows {
     };
 
     #[derive(Debug, PartialEq, Eq)]
-    pub enum Key {
-        Catalog(ModelIdentity),
-        Recent(ModelIdentity, Option<String>),
+    pub struct Key(ModelIdentity);
+
+    impl From<&ModelIdentity> for Key {
+        fn from(identity: &ModelIdentity) -> Self {
+            Self(identity.clone())
+        }
     }
 
     pub struct Row<'a> {
@@ -41,10 +44,7 @@ mod rows {
 
     impl Row<'_> {
         pub fn key(&self) -> Key {
-            match self.recent {
-                Some(choice) => Key::Recent(choice.identity.clone(), choice.profile.clone()),
-                None => Key::Catalog(self.item.identity.clone()),
-            }
+            Key::from(&self.item.identity)
         }
     }
 
@@ -54,21 +54,20 @@ mod rows {
         query: &str,
     ) -> Vec<Row<'a>> {
         let query = query.trim().to_lowercase();
-        let matches = |item: &ModelItem, profile: Option<&str>| {
-            query.is_empty()
-                || [
-                    item.name.as_str(),
-                    item.identity.id.as_str(),
-                    item.identity.provider_id.as_str(),
-                ]
-                .into_iter()
-                .chain(profile)
-                .any(|value| value.to_lowercase().contains(&query))
+        let matches = |item: &ModelItem| {
+            [
+                item.name.as_str(),
+                item.identity.id.as_str(),
+                item.identity.provider_id.as_str(),
+            ]
+            .into_iter()
+            .any(|value| value.to_lowercase().contains(&query))
         };
+        let mut shown = std::collections::HashSet::new();
         let mut rows = Vec::new();
-        for (_, choice) in recent {
+        for (_, choice) in recent.iter().filter(|_| query.is_empty()) {
             if let Some(item) = items.iter().find(|item| item.identity == choice.identity)
-                && matches(item, choice.profile.as_deref())
+                && shown.insert((&item.identity.provider_id, &item.identity.id))
             {
                 let heading = rows.is_empty().then_some("Recent");
                 rows.push(Row {
@@ -81,7 +80,7 @@ mod rows {
         let mut all = items
             .iter()
             .filter(|item| {
-                matches(item, None) || item.profiles.iter().any(|p| matches(item, Some(&p.name)))
+                matches(item) && shown.insert((&item.identity.provider_id, &item.identity.id))
             })
             .collect::<Vec<_>>();
         all.sort_by(|left, right| {
@@ -110,12 +109,19 @@ mod rows {
         prior: Option<(&ModelIdentity, Option<&str>, Option<&str>)>,
         recent: Option<&ModelChoice>,
     ) -> ModelChoice {
-        let (profile, variant) = if let Some(recent) = recent {
-            (recent.profile.as_deref(), recent.variant.as_deref())
-        } else if let Some((model, profile, variant)) = prior
-            && model.provider_id == item.identity.provider_id
+        let (profile, variant) = if let Some((model, profile, variant)) = prior
+            && model == &item.identity
         {
             (profile, variant)
+        } else if let Some((model, Some(profile), _)) = prior
+            && model.provider_id == item.identity.provider_id
+            && recent.is_none_or(|choice| choice.profile.is_none())
+        {
+            (Some(profile), None)
+        } else if let Some(recent) = recent {
+            (recent.profile.as_deref(), recent.variant.as_deref())
+        } else if !item.enabled && item.profiles.len() == 1 && item.profiles[0].active {
+            (Some(item.profiles[0].name.as_str()), None)
         } else {
             (None, None)
         };
@@ -128,6 +134,17 @@ mod rows {
             profile: profile.map(str::to_owned),
             variant: variant.map(str::to_owned),
         }
+    }
+
+    pub fn needs_profile(item: &ModelItem, choice: &ModelChoice) -> bool {
+        usize::from(item.enabled) + item.profiles.len() > 1
+            || match choice.profile.as_deref() {
+                Some(name) => !item
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.name == name && profile.active),
+                None => !item.enabled,
+            }
     }
 
     pub fn context(item: &ModelItem, profile: Option<&str>) -> String {
@@ -156,7 +173,7 @@ mod rows {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use rows::{Key, choose, context, rows};
+pub(crate) use rows::{Key, choose, context, needs_profile, rows};
 
 #[cfg(test)]
 mod tests {
@@ -234,7 +251,7 @@ mod tests {
                 .iter()
                 .filter_map(|row| row.heading)
                 .collect::<Vec<_>>(),
-            ["Recent", "a", "z"],
+            ["Recent", "a"],
         );
         assert_eq!(
             listed
@@ -242,21 +259,17 @@ mod tests {
                 .filter_map(|row| row.recent)
                 .map(|choice| choice.profile.as_deref())
                 .collect::<Vec<_>>(),
-            [Some("Work"), None, Some("Home")],
+            [Some("Work")],
         );
         let prior = Some((&model.identity, Some("Home"), Some("high")));
         assert_eq!(
             choose(model, prior, listed[0].recent),
-            choice(model, Some("Work"))
+            choice(model, Some("Home"))
         );
-        assert_eq!(choose(model, prior, listed[1].recent).profile, None);
-        let filtered = rows(&items, &restored, " HOME ");
-        assert_eq!(
-            filtered[0].key(),
-            Key::Recent(model.identity.clone(), Some("Home".into()))
-        );
-        assert_eq!(context(filtered[0].item, Some("Home")), "128,512 tokens");
-        assert_eq!(context(listed[0].item, Some("Work")), "Context unavailable");
+        assert!(needs_profile(model, &choice(model, Some("Home"))));
+        assert!(rows(&items, &restored, " HOME ").is_empty());
+        assert_eq!(rows(&items, &restored, "model").len(), 1);
+        assert_eq!(context(listed[0].item, None), "128,512 tokens");
     }
 
     #[test]
@@ -285,14 +298,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Recent", "a", "z"]
         );
-        assert_eq!(result[1].recent.unwrap().profile.as_deref(), Some("Work"));
+        assert_eq!(result[0].recent.unwrap().profile.as_deref(), None);
         assert_eq!(rows(&items, &recent, "third")[0].item.identity.id, "third");
         assert_eq!(
             rows(&items, &recent, "home")
                 .iter()
                 .filter(|row| row.recent.is_some())
                 .count(),
-            1
+            0
         );
         assert_eq!(context(&items[0], None), "128,512 tokens");
         assert_eq!(context(&items[0], Some("Home")), "128,512 tokens");
@@ -301,16 +314,43 @@ mod tests {
     }
 
     #[test]
-    fn keeps_same_provider_profile_and_honors_explicit_recent_default() {
+    fn profile_choice_is_explicit_and_does_not_inherit_other_capabilities() {
+        let mut model = item("p", "m");
+        assert_eq!(
+            crate::management::provider_display_name("anthropic", None),
+            "Anthropic"
+        );
+        let chosen = choose(&model, None, None);
+        assert!(needs_profile(&model, &chosen));
+        assert_eq!(
+            crate::view::variants(&model, Some("Home")).unwrap(),
+            ["high"]
+        );
+        model.enabled = false;
+        model.profiles.retain(|profile| profile.active);
+        let only = choose(&model, None, None);
+        assert_eq!(only.profile.as_deref(), Some("Home"));
+        assert!(!needs_profile(&model, &only));
+        let prior = Some((&model.identity, Some("missing"), Some("high")));
+        let stale = choose(&model, prior, None);
+        assert_eq!(stale.profile.as_deref(), Some("missing"));
+        assert!(needs_profile(&model, &stale));
+    }
+
+    #[test]
+    fn keeps_exact_model_profile_and_honors_explicit_recent_default() {
         let first = item("a", "one");
         let second = item("a", "two");
         let other = item("b", "two");
         let prior = Some((&first.identity, Some("Work"), Some("high")));
-        assert_eq!(choose(&second, prior, None), choice(&second, Some("Work")));
+        let carried = choose(&second, prior, None);
+        assert_eq!(carried.profile.as_deref(), Some("Work"));
+        assert!(needs_profile(&second, &carried));
         assert_eq!(choose(&other, prior, None).profile, None);
         let default = choice(&second, None);
         let selected = choose(&second, prior, Some(&default));
-        assert_eq!(selected.profile, None);
+        assert_eq!(selected.profile.as_deref(), Some("Work"));
         assert_eq!(selected.variant, None);
+        assert!(needs_profile(&second, &selected));
     }
 }
