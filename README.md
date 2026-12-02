@@ -47,7 +47,7 @@ On a new installation, the installer downloads the highest stable Rust release, 
 ycoding
 ```
 
-Type `/connect` in the composer to add a provider profile, then describe your task.
+Type `/connect` in the composer to add a provider profile, then describe your task. From the shell, `ycoding service --help` lists the local runtime’s start, stop, restart, and status controls.
 
 YCoding v0.13.0 and v0.13.2 or later require Apple Silicon in the maintained installer. For Intel macOS or Linux x64, set `YCODING_VERSION` to a historical release that includes your platform's archive, such as v0.13.1. Historical Windows downloads are available on GitHub Releases.
 

@@ -150,38 +150,9 @@ impl Endpoint {
 
     pub(crate) async fn open(&self) -> Result<(Health, Carrier), Error> {
         self.verify_registration().await?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .timeout(DIAL_TIMEOUT)
-            .build()
-            .map_err(|_| Error::Transport("health client"))?;
-        let request = self.health_request(&client)?;
-        let token = request
-            .headers()
-            .get(AUTHORIZATION)
-            .map(|value| value.as_bytes().to_vec());
-        let mut response = client.execute(request).await.map_err(|error| {
-            if self.managed.is_some() && error.is_connect() && connection_refused(&error) {
-                Error::Transport("health connection refused")
-            } else {
-                Error::Transport("health request")
-            }
-        })?;
+        let (response, token) = self.health_response().await?;
         check_status(response.status(), StatusCode::OK)?;
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Error::Transport("health response"))?
-        {
-            if chunk.len() > DOCUMENT_BYTES - body.len() {
-                return Err(Error::InvalidHealth);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let health = self.health(&body)?;
+        let health = self.health(&document(response).await?)?;
         self.verify_registration().await?;
 
         let carrier = tokio::time::timeout(
@@ -200,6 +171,73 @@ impl Endpoint {
             _ => Error::Transport("MoQ handshake"),
         })?;
         Ok((health, carrier))
+    }
+
+    async fn health_response(&self) -> Result<(reqwest::Response, Option<Vec<u8>>), Error> {
+        let client = http_client()?;
+        let request = self.health_request(&client)?;
+        let token = request
+            .headers()
+            .get(AUTHORIZATION)
+            .map(|value| value.as_bytes().to_vec());
+        let response = client.execute(request).await.map_err(|error| {
+            if self.managed.is_some() && error.is_connect() && connection_refused(&error) {
+                Error::Transport("health connection refused")
+            } else {
+                Error::Transport("health request")
+            }
+        })?;
+        Ok((response, token))
+    }
+
+    /// Verify the exact managed owner, including while its native transport is starting or failed.
+    pub async fn service_health(&self, instance: &str) -> Result<u16, Error> {
+        self.check_instance(instance)?;
+        self.verify_registration().await?;
+        let (response, _) = self.health_response().await?;
+        let status = response.status();
+        if !matches!(status.as_u16(), 200 | 503 | 500) {
+            check_status(status, StatusCode::OK)?;
+        }
+        self.health(&document(response).await?)?;
+        self.verify_registration().await?;
+        Ok(status.as_u16())
+    }
+
+    fn check_instance(&self, instance: &str) -> Result<(), Error> {
+        if self
+            .managed
+            .as_ref()
+            .is_some_and(|(_, owner)| owner.id == instance)
+        {
+            Ok(())
+        } else {
+            Err(Error::IdentityMismatch)
+        }
+    }
+
+    /// Ask the registered owner to stop. The caller confirms release of the local service lease.
+    pub async fn stop_service(&self, instance: &str) -> Result<(), Error> {
+        self.check_instance(instance)?;
+        self.verify_registration().await?;
+        let mut url = self.origin.clone();
+        url.set_path("/api/service/stop");
+        let response = http_client()?
+            .post(url)
+            .basic_auth("ycoding", self.password.as_deref())
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"instanceID": instance}).to_string())
+            .send()
+            .await
+            .map_err(|_| Error::Transport("service stop was not confirmed"))?;
+        check_status(response.status(), StatusCode::OK)?;
+        let body = serde_json::from_slice::<serde_json::Value>(&document(response).await?)
+            .map_err(|_| Error::Transport("invalid service stop response"))?;
+        if body["accepted"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err(Error::Transport("the runtime refused the stop request"))
+        }
     }
 
     fn health_request(&self, client: &reqwest::Client) -> Result<reqwest::Request, Error> {
@@ -245,6 +283,31 @@ impl Endpoint {
         }
         Ok(health)
     }
+}
+
+fn http_client() -> Result<reqwest::Client, Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .timeout(DIAL_TIMEOUT)
+        .build()
+        .map_err(|_| Error::Transport("health client"))
+}
+
+async fn document(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Error::Transport("service response"))?
+    {
+        if chunk.len() > DOCUMENT_BYTES - body.len() {
+            return Err(Error::InvalidHealth);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn connection_refused(error: &reqwest::Error) -> bool {
