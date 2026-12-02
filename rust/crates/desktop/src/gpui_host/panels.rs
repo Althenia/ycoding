@@ -1271,18 +1271,16 @@ fn desktop_update_panel(
                 .role(Role::Status)
                 .child(status),
         );
-        if release.available && !release.desktop_artifacts_listed {
-            panel = panel.child(
-                "This release does not list both the Desktop archive and its checksum manifest.",
-            );
+        if let Some(reason) = release.install_blocker() {
+            panel = panel.child(reason);
         }
         if !release.notes.is_empty() {
             panel = panel.child(view::safe_text(&release.notes));
         }
         panel = panel.child(gpui_view::action_button(
             "desktop-release-page".into(),
-            "Open release page".into(),
-            "Open release page".into(),
+            "Release notes".into(),
+            "Release notes".into(),
             None,
             Rc::new(move || {
                 let _ = sender.send(Action::OpenDesktopRelease);
