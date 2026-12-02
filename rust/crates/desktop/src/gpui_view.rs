@@ -1051,6 +1051,11 @@ fn reasoning_evidence(id: &str, source: &str) -> Div {
                 links,
             }
             .into_any_element(),
+            Block::Table {
+                alignment,
+                header,
+                rows,
+            } => reasoning_table(&id, &alignment, header, rows).into_any_element(),
             Block::Code { language, text } => ReasoningCode {
                 id: id.into(),
                 language: crate::reasoning_markdown::language_label(&language),
@@ -1060,6 +1065,65 @@ fn reasoning_evidence(id: &str, source: &str) -> Div {
         });
     }
     body
+}
+
+fn reasoning_table(
+    id: &str,
+    alignment: &[crate::reasoning_markdown::Alignment],
+    header: Vec<crate::reasoning_markdown::Text>,
+    rows: Vec<Vec<crate::reasoning_markdown::Text>>,
+) -> impl IntoElement {
+    use crate::reasoning_markdown::Alignment;
+    let table = div()
+        .id(id.to_owned())
+        .role(Role::Table)
+        .aria_label("Reasoning table")
+        .focusable()
+        .tab_stop(true)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .overflow_x_scroll();
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .min_w(px(132. * alignment.len() as f32));
+    for (row, cells) in std::iter::once(header).chain(rows).enumerate() {
+        let mut line = div().role(Role::Row).flex().items_stretch();
+        for (column, cell) in cells.into_iter().enumerate() {
+            line = line.child(
+                div()
+                    .role(if row == 0 {
+                        Role::ColumnHeader
+                    } else {
+                        Role::Cell
+                    })
+                    .w(px(132.))
+                    .flex_none()
+                    .flex()
+                    .items_start()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(0x888888))
+                    .when(alignment.get(column) == Some(&Alignment::Center), |cell| {
+                        cell.justify_center()
+                    })
+                    .when(alignment.get(column) == Some(&Alignment::Right), |cell| {
+                        cell.justify_end()
+                    })
+                    .child(TranscriptText {
+                        id: format!("{id}-{row}-{column}").into(),
+                        text: cell.value.into(),
+                        markdown: cell.spans,
+                        links: cell.links,
+                    }),
+            );
+        }
+        content = content.child(line);
+    }
+    table.child(content)
 }
 
 #[derive(IntoElement)]
