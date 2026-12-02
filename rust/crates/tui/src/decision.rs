@@ -4,7 +4,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io};
-use ycoding_client::{Client, Location, Scope};
+use ycoding_client::{Client, Error as ClientError, Location, Scope};
+use ycoding_protocol::connection::ProtocolError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Kind {
@@ -884,14 +885,88 @@ pub(crate) async fn read_location(
     if let Some(workspace) = &location.workspace_id {
         query["workspace"] = json!(workspace);
     }
-    let result = wire::read(
-        client,
-        "form.request.list",
-        Scope::Location(location.clone()),
-        json!({"query":{"location":query}}),
+    let result = tokio::time::timeout(
+        wire::READ_TIMEOUT,
+        client.call(
+            "form.request.list",
+            Scope::Location(location.clone()),
+            wire::encode(json!({"query":{"location":query}})),
+        ),
     )
-    .await?;
-    location_forms(location, &result)
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Location Forms read timed out. Wait for the runtime, then press Ctrl+R.",
+        )
+    })?
+    .map_err(location_forms_error)?;
+    location_forms(location, &wire::decode(result)?)
+}
+
+fn location_forms_error(error: ClientError) -> io::Error {
+    use ClientError::*;
+    use io::ErrorKind::{ConnectionAborted, InvalidData, Other, PermissionDenied, Unsupported};
+
+    let (kind, message) = match error {
+        UnknownOperation(_)
+        | WrongMethod { .. }
+        | RequestRejected(
+            ProtocolError::Incompatible
+            | ProtocolError::Revision(_)
+            | ProtocolError::UnsupportedVariant,
+        )
+        | Protocol(
+            ProtocolError::Incompatible
+            | ProtocolError::Revision(_)
+            | ProtocolError::UnsupportedVariant,
+        ) => (
+            Unsupported,
+            "This TUI and runtime may be incompatible. Verify that both come from the same build.",
+        ),
+        Authentication | IdentityMismatch => (
+            PermissionDenied,
+            "The selected runtime could not be authenticated. Verify the runtime connection.",
+        ),
+        Server { ref type_name, .. } if type_name == "ycoding.v5.UnauthorizedError" => (
+            PermissionDenied,
+            "The runtime denied access to Location Forms. Verify the runtime connection.",
+        ),
+        Server { ref type_name, .. } if type_name == "ycoding.v5.InvalidRequestError" => (
+            InvalidData,
+            "The runtime rejected the Location Forms request. Verify the selected Location and workspace.",
+        ),
+        Server { ref type_name, .. } if type_name == "ycoding.v5.ServiceUnavailableError" => (
+            Other,
+            "The runtime is not ready to read Location Forms. Wait for startup, then press Ctrl+R.",
+        ),
+        Domain(_) => (
+            InvalidData,
+            "The Location Forms request or response could not be decoded. Verify that the TUI and runtime come from the same build.",
+        ),
+        Transport(_)
+        | Unsent
+        | Unknown
+        | StreamInterrupted
+        | RequestRejected(ProtocolError::Closed | ProtocolError::Epoch)
+        | Protocol(ProtocolError::Closed | ProtocolError::Epoch) => (
+            ConnectionAborted,
+            "The Location Forms read did not complete. Check the runtime connection, then press Ctrl+R.",
+        ),
+        Protocol(_) | RequestRejected(_) => (
+            InvalidData,
+            "The native protocol rejected the Location Forms read. Verify that the TUI and runtime come from the same build.",
+        ),
+        Server { .. } => (
+            Other,
+            "The runtime rejected the Location Forms read. Check the runtime and press Ctrl+R.",
+        ),
+        _ => (
+            Other,
+            "The Location Forms read failed. Check the runtime and press Ctrl+R.",
+        ),
+    };
+    io::Error::new(kind, message)
 }
 
 fn location_forms(location: &Location, result: &Value) -> io::Result<Vec<Pending>> {
@@ -1012,6 +1087,74 @@ mod tests {
             cancel.request,
             json!({"params":{"sessionID":"ses_child","requestID":"grq_exact"}})
         );
+    }
+
+    #[test]
+    fn location_forms_errors_classify_allowlisted_server_types_without_exposing_payloads() {
+        let hidden = "private backend fixture detail";
+        for (type_name, kind, hint) in [
+            (
+                "ycoding.v5.UnauthorizedError",
+                io::ErrorKind::PermissionDenied,
+                "denied access",
+            ),
+            (
+                "ycoding.v5.InvalidRequestError",
+                io::ErrorKind::InvalidData,
+                "selected Location and workspace",
+            ),
+            (
+                "ycoding.v5.ServiceUnavailableError",
+                io::ErrorKind::Other,
+                "Wait for startup",
+            ),
+            (
+                hidden,
+                io::ErrorKind::Other,
+                "rejected the Location Forms read",
+            ),
+        ] {
+            let error = location_forms_error(ClientError::Server {
+                type_name: type_name.into(),
+                payload: wire::encode(json!({"message":hidden,"detail":{"value":hidden}})),
+            });
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains(hint));
+            assert!(!error.to_string().contains(hidden));
+            assert!(!error.to_string().contains(type_name));
+        }
+    }
+
+    #[test]
+    fn location_forms_errors_separate_compatibility_decoding_and_connection_failures() {
+        let hidden = "private client fixture detail";
+        for (error, kind, hint) in [
+            (
+                ClientError::UnknownOperation(hidden.into()),
+                io::ErrorKind::Unsupported,
+                "same build",
+            ),
+            (
+                ClientError::RequestRejected(ProtocolError::Revision(7)),
+                io::ErrorKind::Unsupported,
+                "same build",
+            ),
+            (
+                ClientError::Domain(hidden),
+                io::ErrorKind::InvalidData,
+                "could not be decoded",
+            ),
+            (
+                ClientError::Transport(hidden),
+                io::ErrorKind::ConnectionAborted,
+                "runtime connection",
+            ),
+        ] {
+            let error = location_forms_error(error);
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains(hint));
+            assert!(!error.to_string().contains(hidden));
+        }
     }
 
     #[test]
