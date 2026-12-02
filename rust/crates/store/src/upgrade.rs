@@ -141,7 +141,11 @@ fn upgrade_open(
         predecessor
     };
     let current = manifest == target.manifest() && decimals.is_none();
-    let pruned = Pruned::inspect(path, &metadata, &mut budget)?;
+    let pruned = Pruned::inspect(path, &metadata, current, &mut budget)?;
+    if matches!(&pruned, Pruned::UnsealedFirst) {
+        backup::seal_first_backup(path, &read, target, &metadata, storage)?;
+        return Ok(Outcome::Current);
+    }
     if current && matches!(&pruned, Pruned::Absent | Pruned::Upgraded { sealed: true }) {
         return Ok(Outcome::Current);
     }
@@ -210,6 +214,7 @@ fn warm_validation_source(source: &Path, cache_bytes: usize) {
 
 enum Pruned {
     Absent,
+    UnsealedFirst,
     Predecessor {
         predecessor: Predecessor,
         decimals: Option<decimal::Plan>,
@@ -223,6 +228,7 @@ impl Pruned {
     fn inspect(
         database: &Path,
         metadata: &Metadata,
+        current: bool,
         budget: &mut decimal::Budget,
     ) -> Result<Self, Error> {
         let backup = backup::path(database);
@@ -253,6 +259,9 @@ impl Pruned {
                 Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
                     if sealed == Some(true) {
                         return Ok(Self::Upgraded { sealed: true });
+                    }
+                    if current && sealed.is_none() {
+                        return Ok(Self::UnsealedFirst);
                     }
                     return Err(Error::Rejected(
                         "upgraded pre-prune backup has no pre-upgrade copy",
@@ -303,7 +312,7 @@ impl Pruned {
     ) -> Result<(), Error> {
         let backup = backup::path(database);
         match self {
-            Self::Absent | Self::Upgraded { sealed: true } => Ok(()),
+            Self::Absent | Self::UnsealedFirst | Self::Upgraded { sealed: true } => Ok(()),
             Self::Upgraded { sealed: false } => backup::reseal(
                 database,
                 native::catalog(DatabaseKind::Core),

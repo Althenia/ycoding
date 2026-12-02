@@ -12,7 +12,8 @@ use std::{
     time::Duration,
 };
 use ycoding_store::{
-    Catalog, Error, IndexDefinition, Metadata, Options, Store, TableDeclaration, TableSpec,
+    Catalog, Error, IndexDefinition, IndexOrder, IndexQuery, Metadata, Options, Store,
+    TableDeclaration, TableSpec,
 };
 
 const CANONICAL_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
@@ -45,6 +46,25 @@ impl TableSpec for Row {
 }
 const CATALOG: Catalog = Catalog::new(1, &[TableDeclaration::of::<Row>()]);
 
+struct IndexedRow;
+impl TableSpec for IndexedRow {
+    type Record = <Row as TableSpec>::Record;
+    const NAME: &'static str = "indexed_budget_row";
+    const INDEXES: &'static [IndexDefinition] = &[IndexDefinition::secondary("by_payload_size")];
+    fn primary_key(record: &Self::Record) -> Vec<u8> {
+        Row::primary_key(record)
+    }
+    fn encode(record: &Self::Record) -> Result<Vec<u8>, Error> {
+        Row::encode(record)
+    }
+    fn decode(bytes: &[u8]) -> Result<Self::Record, Error> {
+        Row::decode(bytes)
+    }
+    fn index_key(_: &IndexDefinition, record: &Self::Record) -> Result<Option<Vec<u8>>, Error> {
+        Ok(Some((record.1.len() as u64).to_be_bytes().to_vec()))
+    }
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new(name: &str) -> Self {
@@ -66,17 +86,17 @@ impl Fixture {
     fn ballast(&self) -> PathBuf {
         self.0.join(BALLAST)
     }
-    fn create(&self) -> Store {
+    fn create(&self, catalog: Catalog) -> Store {
         Store::initialize(
             self.database(),
             Options::core(),
-            CATALOG,
+            catalog,
             Metadata::new([7; 16], 1),
         )
         .unwrap()
     }
-    fn open(&self) -> Store {
-        Store::open(self.database(), Options::core(), CATALOG).unwrap()
+    fn open(&self, catalog: Catalog) -> Store {
+        Store::open(self.database(), Options::core(), catalog).unwrap()
     }
     fn database_bytes(&self) -> (u64, u64) {
         let metadata = fs::metadata(self.database()).unwrap();
@@ -257,7 +277,7 @@ fn exhaust(fixture: &Fixture, store: Store) -> (Store, Vec<Step>, u64) {
     assert!(matches!(store.submit(|_| Ok(())), Err(Error::WriterFenced)));
     store.shutdown().unwrap();
     assert!(fixture.used() <= CANONICAL_LIMIT);
-    let store = fixture.open();
+    let store = fixture.open(CATALOG);
     assert!(!store.is_fenced());
     let exhausted = step(fixture, "at exhaustion", 0, digest(&store).0);
     assert!(rows > 0);
@@ -267,7 +287,7 @@ fn exhaust(fixture: &Fixture, store: Store) -> (Store, Vec<Step>, u64) {
 #[test]
 fn reclaim_at_the_bound_frees_file_bytes_and_keeps_content() {
     let fixture = Fixture::new("at-bound");
-    let store = fixture.create();
+    let store = fixture.create(CATALOG);
     let (store, mut steps, rows) = exhaust(&fixture, store);
 
     delete_all_but_every_tenth(&store, rows);
@@ -290,7 +310,7 @@ fn reclaim_at_the_bound_frees_file_bytes_and_keeps_content() {
     assert_eq!(digest(&store), (kept, content));
 
     store.shutdown().unwrap();
-    let reopened = fixture.open();
+    let reopened = fixture.open(CATALOG);
     assert_eq!(digest(&reopened), (kept, content));
     let after_reopen = step(&fixture, "after reopen", side_peak, kept);
     steps.extend([deleted, reclaimed, after_reopen]);
@@ -301,7 +321,7 @@ fn reclaim_at_the_bound_frees_file_bytes_and_keeps_content() {
 #[test]
 fn reclaim_is_admitted_when_usage_is_over_the_bound() {
     let fixture = Fixture::new("over-bound");
-    let store = fixture.create();
+    let store = fixture.create(CATALOG);
     let (store, mut steps, rows) = exhaust(&fixture, store);
 
     delete_all_but_every_tenth(&store, rows);
@@ -329,7 +349,7 @@ fn reclaim_is_admitted_when_usage_is_over_the_bound() {
     assert_writes_admitted(&store, rows + 1);
 
     store.shutdown().unwrap();
-    let reopened = fixture.open();
+    let reopened = fixture.open(CATALOG);
     assert_eq!(digest(&reopened), (kept, content));
     steps.extend([
         deleted,
@@ -344,7 +364,7 @@ fn reclaim_is_admitted_when_usage_is_over_the_bound() {
 #[test]
 fn held_snapshot_defers_compaction_to_a_later_reclaim_without_error() {
     let fixture = Fixture::new("held-snapshot");
-    let store = fixture.create();
+    let store = fixture.create(CATALOG);
     let (store, mut steps, rows) = exhaust(&fixture, store);
     let before_delete = digest(&store);
     let held = store.snapshot().unwrap();
@@ -353,9 +373,12 @@ fn held_snapshot_defers_compaction_to_a_later_reclaim_without_error() {
     let (kept, content) = digest(&store);
     let deleted = step(&fixture, "after deletes", 0, kept);
 
-    store.reclaim().unwrap().wait().unwrap();
-    let held_pass = step(&fixture, "reclaim, snapshot held", 0, kept);
-    assert_eq!(held_pass.apparent, deleted.apparent);
+    fixture.set_ballast_to_used(CANONICAL_LIMIT + OVER_BOUND);
+    let over = step(&fixture, "over the bound", 0, kept);
+    for _ in 0..2 {
+        store.reclaim().unwrap().wait().unwrap();
+        assert_eq!(fixture.database_bytes(), (over.apparent, over.allocated));
+    }
     assert_eq!(
         held.scan::<Row>(Bound::Unbounded, Bound::Unbounded, 100_000)
             .unwrap()
@@ -364,12 +387,147 @@ fn held_snapshot_defers_compaction_to_a_later_reclaim_without_error() {
     );
     drop(held);
 
+    let rejected = store
+        .submit(|tx| tx.put::<Row>(&(u64::MAX, payload(1))))
+        .unwrap()
+        .wait();
+    assert!(matches!(rejected, Err(Error::StorageBudgetExceeded)));
+    assert!(!store.is_fenced());
+    let released = step(&fixture, "after pin release", 0, kept);
+    assert_eq!(released.used, over.used);
+
     store.reclaim().unwrap().wait().unwrap();
     let reclaimed = step(&fixture, "reclaim, snapshot gone", 0, kept);
     assert!(reclaimed.apparent < deleted.apparent / 2);
+    assert!(reclaimed.used <= CANONICAL_LIMIT);
     assert_eq!(digest(&store), (kept, content));
     assert_writes_admitted(&store, rows + 1);
-    steps.extend([deleted, held_pass, reclaimed]);
+    steps.extend([deleted, over, released, reclaimed]);
     print("reclaim with a held snapshot", &steps);
     store.shutdown().unwrap();
+}
+
+fn assert_indexed_rows(client: &ycoding_store::Client, expected: &[(u64, Vec<u8>)]) {
+    let snapshot = client.snapshot().unwrap();
+    let limit = expected.len() + 1;
+    let primary = snapshot
+        .scan::<IndexedRow>(Bound::Unbounded, Bound::Unbounded, limit)
+        .unwrap();
+    assert!(
+        primary.as_slice() == expected,
+        "primary rows differ from fixture input"
+    );
+
+    let mut ordered: Vec<_> = expected.iter().collect();
+    ordered.sort_unstable_by_key(|(id, payload)| (payload.len(), *id));
+    let indexed = snapshot
+        .index_range::<IndexedRow>(
+            "by_payload_size",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: None,
+                order: IndexOrder::Ascending,
+                after: None,
+                limit,
+            },
+        )
+        .unwrap();
+    assert!(
+        indexed.iter().map(|entry| &entry.record).eq(ordered),
+        "secondary index differs from fixture input"
+    );
+}
+
+#[test]
+fn mixed_size_indexed_churn_stays_within_the_canonical_budget() {
+    const INDEXED: Catalog = Catalog::new(1, &[TableDeclaration::of::<IndexedRow>()]);
+    const CYCLES: u64 = 16;
+    const ROWS_PER_CYCLE: u64 = 128;
+    const RETAINED: u64 = 8;
+    const SIZES: [usize; 4] = [128, 4 * 1024, 24 * 1024, 96 * 1024];
+
+    let row = |id: u64| (id, vec![(id % 251) as u8; SIZES[id as usize % SIZES.len()]]);
+    let fixture = Fixture::new("indexed-churn");
+    let store = fixture.create(INDEXED);
+    fixture.set_ballast_to_used(CANONICAL_LIMIT - HEADROOM);
+    let retained: Vec<_> = (0..RETAINED).map(row).collect();
+    let seed = retained.clone();
+    store
+        .submit(move |tx| {
+            for record in &seed {
+                tx.put::<IndexedRow>(record)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    eprintln!(
+        "indexed churn: {CYCLES} cycles of {ROWS_PER_CYCLE} rows, payloads {SIZES:?}, \
+         {HEADROOM} bytes initial headroom under {CANONICAL_LIMIT}, {RETAINED} retained rows"
+    );
+    let measure = |cycle, name, rows| {
+        let s = step(&fixture, name, 0, rows);
+        eprintln!(
+            "cycle={cycle:2} {:<12} apparent={} allocated={} side={} family={} rows={}",
+            s.name, s.apparent, s.allocated, s.side_peak, s.used, s.rows,
+        );
+        assert!(s.used <= CANONICAL_LIMIT, "family grew beyond the cap");
+    };
+    measure(0, "seeded", retained.len());
+    let mut written_payload = 0;
+    for cycle in 1..=CYCLES {
+        let first = RETAINED + (cycle - 1) * ROWS_PER_CYCLE;
+        let keys = first..first + ROWS_PER_CYCLE;
+        let churn: Vec<_> = keys.clone().map(row).collect();
+        written_payload += churn
+            .iter()
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum::<u64>();
+        for batch in churn.chunks(16) {
+            let batch = batch.to_vec();
+            store
+                .submit(move |tx| {
+                    for record in &batch {
+                        tx.put::<IndexedRow>(record)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        }
+        let mut filled = retained.clone();
+        filled.extend(churn);
+        assert_indexed_rows(&store, &filled);
+        measure(cycle, "filled", filled.len());
+
+        store
+            .submit(move |tx| {
+                for id in keys {
+                    assert!(tx.delete::<IndexedRow>(&id.to_be_bytes())?);
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_indexed_rows(&store, &retained);
+        measure(cycle, "deleted", retained.len());
+
+        if cycle % 8 == 0 {
+            assert!(written_payload > HEADROOM);
+            eprintln!("churn payload committed through cycle {cycle}: {written_payload}");
+            store.reclaim().unwrap().wait().unwrap();
+            assert_indexed_rows(&store, &retained);
+            measure(cycle, "reclaimed", retained.len());
+        }
+    }
+    store.shutdown().unwrap();
+    let reopened = fixture.open(INDEXED);
+    assert_indexed_rows(&reopened, &retained);
+    measure(CYCLES, "reopened", retained.len());
+    reopened.shutdown().unwrap();
 }

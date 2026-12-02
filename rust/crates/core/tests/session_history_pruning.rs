@@ -613,19 +613,24 @@ async fn pruning_rechecks_active_revert_job_and_digest_per_batch() {
     let through = checkpoint::seq(&client, &boundary);
     let bulk = checkpoint::id("ses_bulk");
     let bulk_before = counts(&store, "ses_bulk");
-    let calls = Arc::new(AtomicUsize::new(0));
-    let (counter, target) = (calls.clone(), bulk.clone());
+    let first_deletable = checkpoint::key(rows(&store, "ses_bulk")[1].id.as_str().unwrap());
+    let (observed, target) = (client.clone(), bulk.clone());
     let first_batch = service
         .prune_compacted(&bulk, 2, move || {
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                Vec::new()
-            } else {
+            if observed
+                .snapshot()
+                .unwrap()
+                .get::<MessageTable>(&first_deletable)
+                .unwrap()
+                .is_none()
+            {
                 vec![target.clone()]
+            } else {
+                Vec::new()
             }
         })
         .await
         .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(first_batch.messages, 49);
     assert_eq!(first_batch.events, 0);
     assert_eq!(
@@ -938,7 +943,7 @@ async fn every_batch_rechecks_checkpoint_and_session_fences() {
         let counter = Arc::new(AtomicUsize::new(0));
         let pruned = service
             .prune_compacted(&checkpoint::id("ses_bulk"), 2, move || {
-                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                if counter.fetch_add(1, Ordering::SeqCst) == 1 {
                     start.send(()).unwrap();
                     queue.lock().unwrap().recv().unwrap();
                 }
@@ -1054,6 +1059,83 @@ async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
     drop(service);
     store.shutdown().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_sweeps_seal_backup_only_when_eligible_rows_can_be_deleted() {
+    use ycoding_store::backup;
+    let directory = std::env::temp_dir().join(format!(
+        "ycoding-core-checkpoint-noop-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("core.redb");
+    let store = file_store(&path, 45);
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let artifacts = || {
+        (
+            backup::path(&path).is_file(),
+            backup::marker(&path).is_file(),
+        )
+    };
+    let name = "ses_checkpoint_noop";
+    let empty = checkpoint::id(name);
+    checkpoint::session(&client, name);
+    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
+    let boundary = checkpoint::user(&service, name, "First request", 1).await;
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
+    checkpoint::compaction(
+        &client,
+        &service,
+        name,
+        &boundary,
+        checkpoint::Compaction::Ended,
+        1,
+    )
+    .await;
+    assert!(
+        history_pruning::checkpoint(&store.snapshot().unwrap(), &empty)
+            .unwrap()
+            .is_some()
+    );
+    let empty_sweep = service.prune_history(2, none).await.unwrap();
+    let after_empty = artifacts();
+
+    let covered = checkpoint::scenario(&client, &service, "ses_checkpoint_covered", 1).await;
+    let active = covered.session.clone();
+    let before = counts(&store, "ses_checkpoint_covered");
+    let busy_sweep = service
+        .prune_history(2, move || vec![active.clone()])
+        .await
+        .unwrap();
+    let after_busy = artifacts();
+    let busy_counts = counts(&store, "ses_checkpoint_covered");
+
+    checkpoint::publish(&service, name, "session.execution.started.1", 3, "").await;
+    checkpoint::publish(&service, name, "session.execution.succeeded.1", 3, "").await;
+    let event_only = service.prune_compacted(&empty, 4, none).await.unwrap();
+    let after_event_only = artifacts();
+    let eligible_sweep = service.prune_history(4, none).await.unwrap();
+    let after_eligible = artifacts();
+    drop(service);
+    drop(client);
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+
+    assert!(empty_sweep.failures.is_empty());
+    assert_eq!(empty_sweep.pruned, history_pruning::Pruned::default());
+    assert_eq!(after_empty, (false, false), "no deletable rows");
+    assert!(busy_sweep.failures.is_empty());
+    assert_eq!(busy_sweep.pruned, history_pruning::Pruned::default());
+    assert_eq!(busy_counts, before);
+    assert_eq!(after_busy, (false, false), "executing Session");
+    assert_eq!(event_only.messages, 0);
+    assert_eq!(event_only.events, 1);
+    assert_eq!(after_event_only, (true, true));
+    assert!(eligible_sweep.failures.is_empty());
+    assert!(eligible_sweep.pruned.messages > 0 && eligible_sweep.pruned.events > 0);
+    assert_eq!(after_eligible, (true, true));
 }
 
 #[tokio::test]

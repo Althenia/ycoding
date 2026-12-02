@@ -147,23 +147,24 @@ impl Service {
     where
         F: Fn() -> Vec<session::Id> + Send + 'static,
     {
-        if self.get(root)?.is_none() || !self.prepare_history_pruning(now).await? {
+        let root = root.as_lossless().clone();
+        let candidate = root.clone();
+        let (eligible, active) = self
+            .client
+            .submit(move |tx| {
+                let eligible = eligible_family(tx, &candidate, cutoff, &active)?.is_some();
+                Ok((eligible, active))
+            })?
+            .await?;
+        if !eligible || !self.prepare_history_pruning(now).await? {
             return Ok(Removal::default());
         }
-        let root = root.as_lossless().clone();
         let (family, instructions) = self
             .client
             .submit(move |tx| {
-                let Some(row) = tx.get::<SessionTable>(&key(&root))? else {
+                let Some(family) = eligible_family(tx, &root, cutoff, &active)? else {
                     return Ok((Vec::new(), BTreeSet::new()));
                 };
-                if row.parent_id.is_some() {
-                    return Ok((Vec::new(), BTreeSet::new()));
-                }
-                let family = removal::family(tx, &root)?;
-                if exempt(tx, &family, cutoff, &active())? {
-                    return Ok((Vec::new(), BTreeSet::new()));
-                }
                 let manifests = manifests(tx, &family)?;
                 let states = provider_states(tx, &family)?;
                 let instructions = instruction_hashes(tx, &family)?;
@@ -214,6 +215,22 @@ impl Service {
         }
         Ok(())
     }
+}
+
+fn eligible_family(
+    tx: &mut Write<'_>,
+    root: &LosslessString,
+    cutoff: i64,
+    active: impl FnOnce() -> Vec<session::Id>,
+) -> Result<Option<Vec<LosslessString>>, Error> {
+    let Some(row) = tx.get::<SessionTable>(&key(root))? else {
+        return Ok(None);
+    };
+    if row.parent_id.is_some() {
+        return Ok(None);
+    }
+    let family = removal::family(tx, root)?;
+    Ok((!exempt(tx, &family, cutoff, &active())?).then_some(family))
 }
 
 fn exempt(
