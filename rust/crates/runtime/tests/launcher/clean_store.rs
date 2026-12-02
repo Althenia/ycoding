@@ -292,7 +292,8 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
 
 #[cfg(unix)]
 #[test]
-fn startup_refuses_an_unsafe_log_directory_without_modifying_it() {
+fn startup_succeeds_without_logging_to_an_unsafe_legacy_directory() {
+    use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt;
 
     let directory = Directory::new();
@@ -301,19 +302,32 @@ fn startup_refuses_an_unsafe_log_directory_without_modifying_it() {
     fs::set_permissions(&log, fs::Permissions::from_mode(0o755)).unwrap();
     let existing = log.join("ycoding.log");
     fs::write(&existing, b"existing log fixture\n").unwrap();
+    let config = directory.0.join("config/ycoding");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("ycoding.jsonc"), b"{}\n").unwrap();
 
-    let output = directory
-        .command("test-v1", "latest")
-        .args(["serve", "--stdio", "--port", "0"])
-        .output()
+    let mut command = directory.command("test-v1", "latest");
+    command.env("YCODING_PRINT_LOGS", "1");
+    let mut runtime = Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
+    let ready = ycoding_core::ycoding_schema::parse_json(&runtime.ready()).unwrap();
+    assert!(launcher::string(&ready, "url").starts_with("http://"));
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    let mut diagnostic = String::new();
+    runtime
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut diagnostic)
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(
         diagnostic.contains("diagnostic log directory")
             && diagnostic.contains("inaccessible to group and other users"),
         "{diagnostic}"
     );
+    assert!(!diagnostic.contains("server startup"));
+    assert!(config.join("prompts/project.md").is_file());
     assert_eq!(
         fs::metadata(&log).unwrap().permissions().mode() & 0o7777,
         0o755

@@ -825,22 +825,23 @@ fn run_bootstrap(
             }
         }
     }
-    let mut diagnostics =
-        match ycoding_core::observability::install(ycoding_core::observability::Options::new(
+    let mut diagnostics = match ycoding_core::observability::install_with_nonpersistent_fallback(
+        ycoding_core::observability::Options::new(
             &config.roots,
             &config.version,
             &config.channel,
             config.channel == "local",
-        )) {
-            Ok(diagnostics) => diagnostics,
-            Err(error) => {
-                return runtime.block_on(boot_failure(
-                    config,
-                    managed.as_mut(),
-                    BootFailure::Retained(message(error)),
-                ));
-            }
-        };
+        ),
+    ) {
+        Ok(diagnostics) => diagnostics,
+        Err(error) => {
+            return runtime.block_on(boot_failure(
+                config,
+                managed.as_mut(),
+                BootFailure::Retained(message(error)),
+            ));
+        }
+    };
     let mut memory = match ycoding_core::observability::memory::start(diagnostics.debug_enabled()) {
         Ok(memory) => memory,
         Err(error) => {

@@ -137,8 +137,11 @@ impl Roots {
         ] {
             fs::create_dir_all(path).map_err(|cause| io_error(path, cause))?;
         }
-        crate::observability::ensure_log_directory(&self.log)
-            .map_err(|cause| io_error(&self.log, cause))?;
+        match crate::observability::ensure_log_directory(&self.log) {
+            Ok(()) => {}
+            Err(cause) if cause.kind() == ErrorKind::InvalidData => {}
+            Err(cause) => return Err(io_error(&self.log, cause)),
+        }
         for name in [
             "agents",
             "commands",

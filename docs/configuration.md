@@ -55,7 +55,7 @@ On macOS, the built executable resolves `YCoding Interaction.app` beside itself.
 
 `bun run build:tui` builds the executable, the signed macOS Interaction helper, and the bundled Chrome extension in `dist/tui/<target>/bin`. `bun run install:local` installs that build under `~/.local/bin` on macOS and Linux. On macOS both signatures must match the release certificate before replacement. `--preserve-computer-helper` retains the existing signed Interaction helper without copying, replacing or launching it; its signature must verify before staging. An incomplete build or an invalid signature leaves the existing installation in place.
 
-On POSIX systems, YCoding creates a missing log directory with owner-only permissions and restricts the active log file to mode `0600`. An existing log directory must be owned by the current user and inaccessible to group and other users. Startup preserves its mode and reports an error if it is unsafe. Correct the directory ownership and permissions before retrying startup.
+On POSIX systems, YCoding creates a missing log directory with owner-only permissions and restricts the active log file to mode `0600`. An existing log directory must be owned by the current user and inaccessible to group and other users. Startup preserves its mode and existing logs. If the directory is unsafe, startup continues with diagnostic logging disabled and reports how the directory must be secured to resume logging.
 
 While the full-screen TUI owns the terminal, Node process warnings go to the YCoding log as `Node process warning` entries with their name, message and stack. Node's default stderr warning output is restored when the TUI exits.
 
