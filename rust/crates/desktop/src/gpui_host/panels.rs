@@ -91,6 +91,7 @@ impl Desktop {
             "Updates",
             desktop_update_panel(
                 &state.desktop_update,
+                &state.connection.phase,
                 &self.updates_focus,
                 self.sender.clone(),
             ),
@@ -1224,10 +1225,12 @@ fn settings_primary_card(
 
 fn desktop_update_panel(
     updates: &ui::DesktopUpdates,
+    phase: &ui::ConnectionPhase,
     focus: &FocusHandle,
     sender: mpsc::UnboundedSender<Action>,
 ) -> Div {
     let checking = updates.checking;
+    let blocked = checking || updates.installing || updates.installed;
     let check = sender.clone();
     let mut panel = column()
         .gap_1()
@@ -1243,16 +1246,16 @@ fn desktop_update_panel(
                 "Check for updates".into(),
                 None,
                 Rc::new(move || {
-                    if !checking {
+                    if !blocked {
                         let _ = check.send(Action::Intent(Intent::CheckForUpdates));
                     }
                 }),
             )
             .track_focus(focus)
-            .when(checking, |button| {
+            .when(blocked, |button| {
                 button
                     .opacity(0.6)
-                    .aria_description("Unavailable while checking")
+                    .aria_description("Unavailable during an update")
             }),
         );
     if let Some(release) = &updates.latest {
@@ -1271,8 +1274,39 @@ fn desktop_update_panel(
                 .role(Role::Status)
                 .child(status),
         );
-        if let Some(reason) = release.install_blocker() {
+        if updates.installed {
+            panel = panel.child(
+                div()
+                    .id("desktop-update-installed")
+                    .role(Role::Status)
+                    .child(format!(
+                        "Installed v{}. Quit and reopen Desktop to finish.",
+                        release.version
+                    )),
+            );
+        } else if updates.installing {
+            panel = panel.child(
+                div()
+                    .id("desktop-update-installing")
+                    .role(Role::Status)
+                    .child("Validating and installing the signed update…"),
+            );
+        } else if let Some(reason) = updates.install_blocker(phase) {
             panel = panel.child(reason);
+        } else if release.available && !checking {
+            let install = sender.clone();
+            let version = release.version.clone();
+            panel = panel.child(gpui_view::action_button(
+                "install-desktop-update".into(),
+                "Install update".into(),
+                "Install update".into(),
+                None,
+                Rc::new(move || {
+                    let _ = install.send(Action::Intent(Intent::InstallDesktopUpdate(
+                        version.clone(),
+                    )));
+                }),
+            ));
         }
         if !release.notes.is_empty() {
             panel = panel.child(view::safe_text(&release.notes));
@@ -1918,7 +1952,12 @@ mod appearance_tests {
         }
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                desktop_update_panel(&self.updates, &self.focus, self.actions.clone())
+                desktop_update_panel(
+                    &self.updates,
+                    &ui::ConnectionPhase::Idle,
+                    &self.focus,
+                    self.actions.clone(),
+                )
             }
         }
 

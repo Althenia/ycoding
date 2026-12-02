@@ -1,9 +1,18 @@
-//! Read-only discovery of published native Desktop releases.
+//! Discovery and installation of signed native Desktop releases.
 
-#[cfg(all(test, unix))]
+mod install;
+#[cfg(any(
+    all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(feature = "local-bundle")
+    ),
+    all(test, unix)
+))]
 mod staging;
 #[cfg(all(test, unix))]
 mod transaction;
+pub(crate) use install::{install, supported};
 
 use serde::Deserialize;
 use std::{cmp::Ordering, process::Stdio, time::Duration};
@@ -75,10 +84,14 @@ fn eligible(release: &Release) -> Option<(&str, bool)> {
     if release.draft || release.prerelease {
         return None;
     }
-    let (version, combined) = if let Some(version) = release.tag_name.strip_prefix("desktop-v") {
+    eligible_tag(&release.tag_name)
+}
+
+fn eligible_tag(tag: &str) -> Option<(&str, bool)> {
+    let (version, combined) = if let Some(version) = tag.strip_prefix("desktop-v") {
         (version, false)
     } else {
-        (release.tag_name.strip_prefix('v')?, true)
+        (tag.strip_prefix('v')?, true)
     };
     if !crate::resources::valid_version(version) || version.contains(['-', '+']) {
         return None;
@@ -94,24 +107,39 @@ struct ReleaseAssets {
     checksums_url: String,
 }
 
-fn release_assets(release: &Release) -> Option<ReleaseAssets> {
-    let (version, combined) = eligible(release)?;
+fn canonical_assets(tag: &str, version: &str, combined: bool) -> (ReleaseAssets, String) {
     let archive_name = format!("YCoding-Desktop-v{version}-darwin-arm64.zip");
     let prefix = if combined { "" } else { "desktop-" };
     let checksums_name = format!("ycoding-{prefix}{version}-checksums.txt");
-    let asset_url = |name: &str| {
-        let expected = format!("{DOWNLOAD_BASE}/{}/{name}", release.tag_name);
+    let assets = ReleaseAssets {
+        archive_url: format!("{DOWNLOAD_BASE}/{tag}/{archive_name}"),
+        checksums_url: format!("{DOWNLOAD_BASE}/{tag}/{checksums_name}"),
+        archive_name,
+    };
+    (assets, checksums_name)
+}
+
+fn release_assets(release: &Release) -> Option<ReleaseAssets> {
+    let (version, combined) = eligible(release)?;
+    let (assets, checksums_name) = canonical_assets(&release.tag_name, version, combined);
+    let present = |name: &str, url: &str| {
         release
             .assets
             .iter()
-            .any(|asset| asset.name == name && asset.browser_download_url == expected)
-            .then_some(expected)
+            .any(|asset| asset.name == name && asset.browser_download_url == url)
     };
-    Some(ReleaseAssets {
-        archive_url: asset_url(&archive_name)?,
-        checksums_url: asset_url(&checksums_name)?,
-        archive_name,
-    })
+    (present(&assets.archive_name, &assets.archive_url)
+        && present(&checksums_name, &assets.checksums_url))
+    .then_some(assets)
+}
+
+fn is_newer(version: &str, current: &str) -> bool {
+    let compare_current = compare_cores(version, current);
+    let prerelease_current = current
+        .split('+')
+        .next()
+        .is_some_and(|value| value.contains('-'));
+    compare_current.is_gt() || compare_current.is_eq() && prerelease_current
 }
 
 fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
@@ -138,11 +166,6 @@ fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
         })
         .ok_or(Error::NoRelease)?;
 
-    let compare_current = compare_cores(version, current);
-    let prerelease_current = current
-        .split('+')
-        .next()
-        .is_some_and(|value| value.contains('-'));
     let notes = release.body.as_deref().unwrap_or_default().trim();
     let mut preview = notes.chars().take(600).collect::<String>();
     if preview.len() < notes.len() {
@@ -150,7 +173,7 @@ fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
     }
     Ok(DesktopUpdate {
         version: version.into(),
-        available: compare_current.is_gt() || compare_current.is_eq() && prerelease_current,
+        available: is_newer(version, current),
         release_url: format!("{RELEASE_PAGE}/{}", release.tag_name),
         notes: preview,
         desktop_artifacts_listed: release_assets(release).is_some(),

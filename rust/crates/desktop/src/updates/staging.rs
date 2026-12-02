@@ -78,6 +78,10 @@ pub(super) struct StagedArchive {
 }
 
 impl StagedArchive {
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory.0
+    }
+
     pub(super) fn path(&self) -> &Path {
         // The private stage is retained for the lifetime of this receipt.
         debug_assert_eq!(self.path.parent(), Some(self.directory.0.as_path()));
