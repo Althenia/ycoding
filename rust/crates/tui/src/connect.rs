@@ -29,6 +29,10 @@ pub(crate) struct Connect {
 
 pub(crate) enum Stage {
     List(List),
+    Antigravity {
+        services: List,
+        status: List,
+    },
     Methods(Value, List),
     Manage(Value, List),
     Profile {
@@ -155,7 +159,7 @@ fn state_label(connection: &Value) -> &'static str {
     }
 }
 
-fn catalog(connect: &Connect) -> Vec<Value> {
+fn catalog(connect: &Connect) -> Vec<&Value> {
     let Some(ids) = &connect.ids else {
         return Vec::new();
     };
@@ -167,16 +171,43 @@ fn catalog(connect: &Connect) -> Vec<Value> {
                 .integrations
                 .iter()
                 .find(|integration| integration["id"] == *id)
-                .cloned()
         })
         .filter(|integration| !methods(integration).is_empty())
         .collect()
 }
 
-fn list_items(connect: &Connect) -> Vec<Item> {
-    let mut items = catalog(connect)
+enum Service<'a> {
+    Integration(&'a Value),
+    Antigravity,
+    Custom,
+}
+
+fn services(connect: &Connect) -> Vec<Service<'_>> {
+    let mut services: Vec<_> = catalog(connect)
+        .into_iter()
+        .map(Service::Integration)
+        .collect();
+    services.extend([Service::Antigravity, Service::Custom]);
+    services
+}
+
+fn list_items(services: &[Service<'_>]) -> Vec<Item> {
+    services
         .iter()
-        .map(|integration| {
+        .map(|service| {
+            let integration = match service {
+                Service::Integration(integration) => integration,
+                Service::Antigravity => {
+                    let mut row = item("Antigravity")
+                        .footer("CLI unavailable")
+                        .state(Some(Glyph::Disabled));
+                    row.keywords = "Google agy headless subagent".into();
+                    return row;
+                }
+                Service::Custom => {
+                    return item(CUSTOM).describe("Configure an OpenAI-compatible provider");
+                }
+            };
             let linked = integration["connections"]
                 .as_array()
                 .is_some_and(|list| !list.is_empty());
@@ -196,9 +227,22 @@ fn list_items(connect: &Connect) -> Vec<Item> {
             }
             row
         })
-        .collect::<Vec<_>>();
-    items.push(item(CUSTOM).describe("Configure an OpenAI-compatible provider"));
-    items
+        .collect()
+}
+
+fn antigravity_items() -> [Item; 1] {
+    [item("Back").details(vec![
+        "Subagent unavailable in YCoding.".into(),
+        "YCoding cannot verify the selected account or effective isolation.".into(),
+        "The official CLI supports headless use outside YCoding.".into(),
+    ])]
+}
+
+fn antigravity_spec(items: &[Item]) -> Spec<'_> {
+    Spec {
+        filter: false,
+        ..spec("Antigravity CLI", items)
+    }
 }
 
 fn method_items(integration: &Value) -> Vec<Item> {
@@ -376,19 +420,32 @@ fn advance(
 ) -> (Option<Stage>, Next) {
     match stage {
         Stage::List(mut list) => {
-            let items = list_items(connect);
+            let services = services(connect);
+            let items = list_items(&services);
             match list.key(key, &spec("Connect a service", &items), size) {
                 Outcome::Close => (None, Next::None),
                 Outcome::Submit(index) => {
-                    let Some(integration) = catalog(connect).get(index).cloned() else {
-                        toast(
-                            app,
-                            Variant::Info,
-                            None,
-                            "Configure custom endpoints in the YCoding config",
-                            5000,
-                        );
-                        return (None, Next::None);
+                    let integration = match services[index] {
+                        Service::Integration(integration) => integration.clone(),
+                        Service::Antigravity => {
+                            return (
+                                Some(Stage::Antigravity {
+                                    services: list,
+                                    status: List::default(),
+                                }),
+                                Next::None,
+                            );
+                        }
+                        Service::Custom => {
+                            toast(
+                                app,
+                                Variant::Info,
+                                None,
+                                "Configure custom endpoints in the YCoding config",
+                                5000,
+                            );
+                            return (None, Next::None);
+                        }
                     };
                     if !credentials(&integration).is_empty() {
                         return (
@@ -400,6 +457,16 @@ fn advance(
                     (open(integration, methods), Next::None)
                 }
                 Outcome::None => (Some(Stage::List(list)), Next::None),
+            }
+        }
+        Stage::Antigravity {
+            services,
+            mut status,
+        } => {
+            let items = antigravity_items();
+            match status.key(key, &antigravity_spec(&items), size) {
+                Outcome::Close | Outcome::Submit(_) => (Some(Stage::List(services)), Next::None),
+                Outcome::None => (Some(Stage::Antigravity { services, status }), Next::None),
             }
         }
         Stage::Methods(integration, mut list) => {
@@ -636,8 +703,12 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
         }
         Stage::Authorize(authorize) => crate::authorize::panel(authorize, size),
         Stage::List(list) => {
-            let items = list_items(connect);
+            let items = list_items(&services(connect));
             crate::listing::panel(&spec("Connect a service", &items), list, size)
+        }
+        Stage::Antigravity { status, .. } => {
+            let items = antigravity_items();
+            crate::listing::panel(&antigravity_spec(&items), status, size)
         }
         Stage::Methods(integration, list) => {
             let items = method_items(integration);
@@ -874,7 +945,7 @@ mod tests {
             ],
             ..Connect::default()
         };
-        let items = list_items(&connect);
+        let items = list_items(&services(&connect));
         assert_eq!(items[1].title, "Anthropic");
         assert_eq!(
             methods(&connect.integrations[1])[0]["label"],
