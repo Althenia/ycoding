@@ -835,6 +835,26 @@ fn landing(lines: &mut Vec<Line>, width: usize, height: usize) {
     }
 }
 
+pub(crate) fn frontend_slot_lines(
+    app: &App,
+    name: crate::frontend_extensions::Slot,
+) -> impl Iterator<Item = &str> {
+    app.frontend_manifests()
+        .iter()
+        .flat_map(|manifest| &manifest.slots)
+        .filter(move |slot| slot.name == name)
+        .flat_map(|slot| slot.lines.iter().map(String::as_str))
+}
+
+fn fill_frontend_app_bottom(app: &App, rows: &mut [Line], width: usize) {
+    for (row, text) in rows.iter_mut().zip(frontend_slot_lines(
+        app,
+        crate::frontend_extensions::Slot::AppBottom,
+    )) {
+        *row = chrome::body(text, chrome::TEXT, 3, width);
+    }
+}
+
 pub(crate) fn landing_frame(
     app: &App,
     (width, height): (usize, usize),
@@ -888,6 +908,13 @@ pub(crate) fn landing_frame(
     if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
         landing(&mut lines, width, room);
     }
+    if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
+        lines.extend(
+            frontend_slot_lines(app, crate::frontend_extensions::Slot::HomeBottom)
+                .take(rule.saturating_sub(lines.len()))
+                .map(|text| chrome::body(text, chrome::TEXT, inset, width)),
+        );
+    }
     lines.resize_with(rule, || Line::new("", Ink::Normal));
     lines.push(Line::new("─".repeat(width), Ink::Mint));
     if app.clipboard_notice.is_none()
@@ -918,7 +945,11 @@ pub(crate) fn landing_frame(
         );
         lines.push(line);
     }
+    let app_bottom = lines.len().min(height - 3);
     lines.resize_with(height - 3, || Line::new("", Ink::Normal));
+    if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
+        fill_frontend_app_bottom(app, &mut lines[app_bottom..], width);
+    }
     for line in &mut lines {
         line.text = terminal::trim_cells(&line.text, width);
     }
@@ -1184,6 +1215,54 @@ pub(crate) fn agents_panel(
     )
 }
 
+fn frontend_route_frame(
+    route: &crate::frontend_extensions::Route,
+    (width, height): (usize, usize),
+) -> Frame {
+    let mut lines = Vec::new();
+    if height >= 2 {
+        lines.push(chrome::body(&route.title, chrome::TEXT, 3, width));
+        lines.extend(
+            route
+                .lines
+                .iter()
+                .take(height - 2)
+                .map(|text| chrome::body(text, chrome::TEXT, 3, width)),
+        );
+        lines.resize_with(height - 1, || chrome::empty(width));
+    }
+    if height > 0 {
+        lines.push(chrome::body("Esc  back", chrome::SUBDUED, 0, width));
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+#[test]
+fn frontend_route_preserves_the_close_hint_when_the_body_is_clipped() {
+    let route = crate::frontend_extensions::Route {
+        name: "guide".into(),
+        title: "Guide".into(),
+        lines: vec!["First line".into(), "Second line".into()],
+    };
+    let view = frontend_route_frame(&route, (40, 3));
+    assert_eq!(view.lines.len(), 3);
+    assert!(view.lines[0].text.contains("Guide"));
+    assert!(view.lines[1].text.contains("First line"));
+    assert!(view.lines[2].text.contains("Esc"));
+    assert!(view.cursor.is_none());
+
+    assert!(frontend_route_frame(&route, (40, 0)).lines.is_empty());
+    assert!(
+        frontend_route_frame(&route, (40, 1)).lines[0]
+            .text
+            .contains("Esc")
+    );
+}
+
 fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     let now = app.presentation_time();
     match modal {
@@ -1203,6 +1282,12 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             );
         }
         _ => {}
+    }
+    if matches!(modal, Modal::None)
+        && !crate::actions::engaged(app)
+        && let Some(route) = app.frontend_route()
+    {
+        return frontend_route_frame(route, size);
     }
     let (width, height, inset) = dimensions(size);
     let mut lines = Vec::new();
@@ -2760,8 +2845,12 @@ pub(crate) fn session_frame(
             lines.push(line);
         }
     }
+    let app_bottom = lines.len();
     while lines.len() < footer_start {
         lines.push(chrome::empty(main));
+    }
+    if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
+        fill_frontend_app_bottom(app, &mut lines[app_bottom..], main);
     }
     lines.truncate(footer_start.max(header_rows));
     if let Some(placement) = placement {

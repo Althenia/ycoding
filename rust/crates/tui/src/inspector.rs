@@ -320,6 +320,12 @@ impl OutputSelection {
         (!text.is_empty()).then_some(text)
     }
 
+    fn refresh_frame(&mut self, frame: &Frame) {
+        if let Some(selected) = &mut self.selected {
+            selected.refresh_frame(frame);
+        }
+    }
+
     fn highlight(&self, frame: &mut Frame) {
         if let Some(selected) = &self.selected {
             selected.highlight(frame);
@@ -545,6 +551,7 @@ pub(crate) async fn run(
                 ready,
                 replay.ended() || exited || unavailable,
             );
+            selection.refresh_frame(&next);
             let copy = selection.text().is_some();
             if size.1 >= 2
                 && let Some(row) = next.lines.get_mut(size.1 - 2)
@@ -628,8 +635,6 @@ pub(crate) async fn run(
                 let result=match event {
                     Ok(bytes)=>replay.frame(&bytes).map(|data| { if let Some(data) = data {
                         emulator.process(data);
-                        selection = OutputSelection::default();
-                        painted_output = None;
                     } }),
                     Err(_)=>{reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));Err(io::Error::other("Unable to connect to terminal"))},
                 };
@@ -1026,6 +1031,44 @@ mod tests {
         );
         assert!(!selection.mouse(&Key::Click { row: 6, col: 15 }, &visible, 3, 20));
         assert_eq!(selection.text().as_deref(), Some("雪c\nne"));
+    }
+
+    #[test]
+    fn inspector_selection_tracks_painted_cells_across_live_output() {
+        let mut emulator = vt100::Parser::new(3, 20, 5);
+        let render = |emulator: &vt100::Parser| {
+            super::frame(
+                (20, 8),
+                emulator.screen(),
+                &json!({}),
+                "Ready",
+                Owner::Agent,
+                true,
+                false,
+            )
+        };
+        emulator.process(b"abcd");
+        let mut selection = OutputSelection::default();
+        let visible = render(&emulator);
+        assert!(selection.mouse(&Key::MouseDown { row: 2, col: 0 }, &visible, 3, 20));
+        assert!(selection.mouse(&Key::MouseDrag { row: 2, col: 2 }, &visible, 3, 20));
+        assert!(selection.mouse(&Key::Click { row: 2, col: 2 }, &visible, 3, 20));
+        assert_eq!(selection.text().as_deref(), Some("abc"));
+
+        emulator.process(b"efg");
+        selection.refresh_frame(&render(&emulator));
+        assert_eq!(selection.text().as_deref(), Some("abc"));
+
+        emulator.process(b"\rXYZ");
+        assert_eq!(selection.text().as_deref(), Some("abc"));
+        let mut visible = render(&emulator);
+        selection.refresh_frame(&visible);
+        assert_eq!(selection.text().as_deref(), Some("XYZ"));
+        selection.highlight(&mut visible);
+        assert_eq!(
+            visible.lines[2].spans[0].0.background_color,
+            Some(crossterm::style::Color::DarkGrey)
+        );
     }
 
     #[test]

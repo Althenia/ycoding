@@ -25,6 +25,10 @@ impl Selection {
         self.dragging |= self.end != self.start;
     }
 
+    pub(crate) fn refresh_frame(&mut self, frame: &Frame) {
+        self.frame.clone_from(frame);
+    }
+
     fn bounds(&self) -> ((usize, usize), (usize, usize)) {
         if self.start <= self.end {
             (self.start, self.end)

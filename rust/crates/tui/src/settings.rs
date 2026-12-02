@@ -78,6 +78,19 @@ impl Settings {
             .unwrap_or(true)
     }
 
+    pub(crate) fn frontend_manifest_specs(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.value["frontendManifests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|spec| !spec.is_empty() && spec.len() <= 2048 && seen.insert(*spec))
+            .take(8)
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub(crate) fn sidebar_hidden(&self) -> bool {
         self.value["session"]["sidebar"] == "hide"
     }

@@ -389,6 +389,27 @@ Project and global YCoding config directories auto-discover direct files only:
 
 Nested files are not auto-discovered.
 
+### Native TUI frontend manifests
+
+The native Unix TUI can display opted-in frontend packages from the local managed or standalone backend. Put npm package specs in `frontendManifests` in the user’s `cli.json`, for example:
+
+```json
+{ "frontendManifests": ["@example/status-panel@1.0.0"] }
+```
+
+The backend applies its existing frontend package authorization and verified installation. The TUI accepts a JSON `./tui` entrypoint (including `tui.json`) only from the local package cache and checks its SHA-256 against the verified receipt. Its version 1 format is:
+
+```json
+{
+  "version": 1,
+  "id": "example.status",
+  "routes": [{ "name": "status", "title": "Extension status", "lines": ["Ready"] }],
+  "slots": [{ "name": "home.bottom", "lines": ["Example extension status"] }]
+}
+```
+
+Choose a route in the Extensions category of the command palette and press Escape to return. The manifest can supply plain text to `app.bottom`, `home.bottom`, and `sidebar.content`. Native controls and pending reviews take precedence. The native manifest format has no callbacks, package code execution, or access to Session data. JavaScript and Solid/OpenTUI packages continue to use the Bun frontend.
+
 ### Effect plugin
 
 ```ts
