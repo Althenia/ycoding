@@ -890,6 +890,8 @@ Use `src/ui/icon.tsx` for named currentColor SVG actions, with names for control
 
 ## Content
 
+When New chat refreshes a selected repository, retain the visible selection and editable draft. The helper reports that the repository is being checked, and submission waits for a current inventory. A failed read blocks submission for a selected repository until it can be verified.
+
 Use the existing product copy, reported values and genuine available actions. Do not treat fixture accounts, artificial notifications or placeholder metrics as product features. Unknown data stays unknown; uncertain outcomes are reconciled without replay. Display pending reviews without granting authority through presentation.
 
 Show compaction progress only after the host starts a job. A queued job must not hide active progress, and a settled job must not show a running indicator. Keep the live provider context measurement when a snapshot covers the same runtime and durable position; a newer snapshot can report a different measurement or a checkpoint that clears it. The context percentage is not a compaction progress meter.
