@@ -197,16 +197,13 @@ fn preference(app: &mut App) -> &mut Preference {
 }
 
 fn info<'a>(app: &'a App, model: &Value) -> Option<&'a Value> {
-    if model["providerID"] == "agy" {
+    if model["providerID"] == "antigravity" {
         let id = field(model, "modelID")?;
-        return app.services.antigravity_models.iter().find(|item| {
-            field(item, "slug") == Some(id)
-                || item["variants"].as_array().is_some_and(|variants| {
-                    variants
-                        .iter()
-                        .any(|variant| field(variant, "slug") == Some(id))
-                })
-        });
+        return app
+            .services
+            .antigravity_models
+            .iter()
+            .find(|item| field(item, "id") == Some(id));
     }
     app.models
         .iter()

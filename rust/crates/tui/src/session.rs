@@ -3267,6 +3267,29 @@ impl App {
                 );
                 match key {
                     Key::Escape => self.modal = Modal::None,
+                    Key::Ctrl('t')
+                        if matches!(stage, Stage::Variant(model, _) if model["agy"] == true)
+                            && !choices.is_empty() =>
+                    {
+                        let current = self
+                            .preferred_models
+                            .get(&self.id)
+                            .unwrap_or(&self.transcript.info["model"]);
+                        let index = choices.iter().position(|choice| matches!(&choice.pick, Pick::Selection(value) if value == current)).map_or(0, |index| (index + 1) % choices.len());
+                        if let Pick::Selection(value) = &choices[index].pick {
+                            let input = json!({"providerID":value["providerID"],"modelID":value["id"],"profile":null});
+                            let variant = value["variant"].as_str().map(str::to_owned);
+                            crate::cycle::select(self, &input, Some(variant));
+                            self.modal = Modal::None;
+                        }
+                    }
+                    Key::Ctrl('u') if matches!(stage, Stage::Variant(model, _) if model["agy"] == true && model["slug"].is_string()) => {
+                        if let Stage::Variant(model, _) = stage {
+                            let input = json!({"providerID":"antigravity","modelID":model["id"],"profile":null});
+                            crate::cycle::select(self, &input, Some(None));
+                            self.modal = Modal::None;
+                        }
+                    }
                     key if matches!(
                         stage,
                         Stage::List | Stage::Provider { loading: false, .. }
@@ -3295,7 +3318,7 @@ impl App {
                                 Pick::Profile(model, profile) => {
                                     crate::cycle::toggle_favorite(self, model, profile.as_deref());
                                 }
-                                Pick::Selection(_) | Pick::CliOption(_) => {}
+                                Pick::Selection(_) => {}
                             }
                         }
                         return Action::None;
@@ -3328,9 +3351,9 @@ impl App {
                                             filter.clear();
                                             None
                                         } else {
-                                            field(&model, "slug")
-                                                .filter(|slug| !slug.is_empty())
-                                                .map(|slug| json!({"providerID":"agy", "id":slug}))
+                                            field(&model, "id").filter(|id| !id.is_empty()).map(
+                                                |id| json!({"providerID":"antigravity", "id":id}),
+                                            )
                                         }
                                     } else {
                                         let current = self
@@ -3369,9 +3392,6 @@ impl App {
                                     }
                                 }
                                 Pick::Selection(r) => Some(r),
-                                Pick::CliOption(slug) => {
-                                    Some(json!({"providerID":"agy", "id":slug}))
-                                }
                             };
                             *selected = 0;
                             filter.clear();
@@ -12752,10 +12772,16 @@ mod tests {
                 Model {
                     slug: "neon-low".into(),
                     label: "Neon (Low)".into(),
+                    id: "neon".into(),
+                    name: "Neon".into(),
+                    variant: Some("low".into()),
                 },
                 Model {
                     slug: "neon-high".into(),
                     label: "Neon (High)".into(),
+                    id: "neon".into(),
+                    name: "Neon".into(),
+                    variant: Some("high".into()),
                 },
             ]);
             let mut filter = Editor::default();
@@ -12768,13 +12794,54 @@ mod tests {
             app.edit(Key::Enter, (100, 30));
             app.edit(Key::Down, (100, 30));
             app.edit(Key::Enter, (100, 30));
-            let selected = json!({"providerID":"agy","id":"neon-high"});
+            let selected = json!({"providerID":"antigravity","id":"neon","variant":"high"});
             assert_eq!(app.preferred_models[&app.id], selected);
             assert_eq!(crate::target::model(&app), Some(selected.clone()));
             assert!(crate::target::ready(&mut app));
+            let mut filter = Editor::default();
+            filter.insert("Neon");
+            app.modal = Modal::Models {
+                selected: 0,
+                filter,
+                stage: crate::model::Stage::List,
+            };
+            app.edit(Key::Enter, (100, 30));
+            let panel = crate::model::panel(&app, (100, 30)).unwrap();
+            let text = panel
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("✓")
+                    && text.contains("low")
+                    && text.contains("high")
+                    && text.contains("cycle"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("neon-low") && !text.contains("agy"),
+                "{text}"
+            );
+            app.edit(Key::Ctrl('t'), (100, 30));
+            let selected = json!({"providerID":"antigravity","id":"neon","variant":"low"});
+            assert_eq!(app.preferred_models[&app.id], selected);
+            app.online = true;
+            app.fresh = true;
+            app.transcript.info["agent"] = json!("build");
+            app.draft.insert("third message");
+            let action = app.edit(Key::Enter, (100, 30));
+            assert!(matches!(action, Action::Create(Some(_)) | Action::Send(_)));
+            if app.id.is_some() {
+                app.transcript.info["model"] = selected.clone();
+                app.preferred_models.clear();
+            }
             app.services.antigravity_models.clear();
             assert_eq!(crate::target::model(&app), Some(selected));
             assert!(!crate::target::ready(&mut app));
+            assert!(matches!(app.edit(Key::Enter, (100, 30)), Action::None));
+            assert_eq!(app.draft.text(), "third message");
         }
     }
 
@@ -12794,14 +12861,23 @@ mod tests {
             Model {
                 slug: "single.v1:free_2".into(),
                 label: "Solo".into(),
+                id: "single.v1:free_2".into(),
+                name: "Solo".into(),
+                variant: None,
             },
             Model {
                 slug: "family-low".into(),
                 label: "Family (Low)".into(),
+                id: "family".into(),
+                name: "Family".into(),
+                variant: Some("low".into()),
             },
             Model {
                 slug: "family-high".into(),
                 label: "Family (High)".into(),
+                id: "family".into(),
+                name: "Family".into(),
+                variant: Some("high".into()),
             },
         ];
         app.services.antigravity_models = crate::model::antigravity_models(&models);
@@ -12818,7 +12894,7 @@ mod tests {
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
         assert_eq!(
             app.preferred_models[&app.id],
-            json!({"providerID":"agy","id":"single.v1:free_2"})
+            json!({"providerID":"antigravity","id":"single.v1:free_2"})
         );
         open(&mut app, "Family");
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
@@ -12833,7 +12909,7 @@ mod tests {
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
         assert_eq!(
             app.preferred_models[&app.id],
-            json!({"providerID":"agy","id":"family-high"})
+            json!({"providerID":"antigravity","id":"family","variant":"high"})
         );
         open(&mut app, "Family");
         app.edit(Key::Enter, size);
@@ -12841,7 +12917,7 @@ mod tests {
         app.edit(Key::Enter, size);
         assert_eq!(
             app.preferred_models[&app.id],
-            json!({"providerID":"agy","id":"family-high"})
+            json!({"providerID":"antigravity","id":"family","variant":"high"})
         );
         assert!(matches!(app.modal, Modal::Models { .. }));
         app.services.antigravity_models = crate::model::antigravity_models(&models);
@@ -12857,7 +12933,7 @@ mod tests {
         app.edit(Key::Enter, size);
         assert_eq!(
             app.preferred_models[&app.id],
-            json!({"providerID":"agy","id":"family-low"})
+            json!({"providerID":"antigravity","id":"family","variant":"low"})
         );
     }
 

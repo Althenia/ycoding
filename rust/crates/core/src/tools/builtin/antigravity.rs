@@ -4,7 +4,7 @@
 //! verify an exact selected account and its effective confinement.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -20,8 +20,10 @@ use ycoding_schema::{model, session_event::ProfileBinding};
 use crate::resources::credential;
 
 mod primary;
-pub use primary::{AGENT_ID, executable};
-pub(crate) use primary::{Invocation, slug};
+pub(crate) mod stream;
+pub(crate) use primary::Invocation;
+pub use primary::{PROVIDER_ID, executable};
+pub(crate) use stream::Update;
 
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: u64 = 128 * 1024;
@@ -62,10 +64,14 @@ pub enum Error {
     CatalogUnavailable,
     #[error("The Antigravity CLI returned an unrecognized model listing.")]
     InvalidCatalog,
-    #[error("Select an exact Antigravity CLI model slug without a saved credential profile.")]
+    #[error("Select an Antigravity model from the CLI catalog without a saved credential profile.")]
     InvalidSelection,
-    #[error("The Antigravity CLI catalog does not publish a separate effort for this model.")]
-    EffortUnavailable,
+    #[error("Select a listed variant for this Antigravity model.")]
+    VariantRequired,
+    #[error("The selected Antigravity model or variant is not in the CLI catalog.")]
+    ModelUnavailable,
+    #[error("Select an Antigravity model again; this Session uses the former agy provider code.")]
+    ReselectionRequired,
     #[error("The official Antigravity CLI executable is unavailable.")]
     MissingExecutable,
 }
@@ -82,6 +88,115 @@ pub struct CatalogModel {
     pub label: String,
 }
 
+pub struct CatalogChoice<'a> {
+    pub slug: &'a str,
+    pub label: &'a str,
+    pub id: &'a str,
+    pub name: &'a str,
+    pub variant: Option<String>,
+}
+
+struct CatalogVariant<'a> {
+    index: usize,
+    option: String,
+    base: Option<&'a str>,
+}
+
+impl AmbientModelCatalog {
+    pub fn choices(&self) -> Vec<CatalogChoice<'_>> {
+        let mut groups: BTreeMap<&str, Vec<CatalogVariant<'_>>> = BTreeMap::new();
+        let mut choices = Vec::with_capacity(self.models.len());
+        for (index, model) in self.models.iter().enumerate() {
+            choices.push(CatalogChoice {
+                slug: &model.slug,
+                label: &model.label,
+                id: &model.slug,
+                name: &model.label,
+                variant: None,
+            });
+            let annotated = model
+                .label
+                .strip_suffix(')')
+                .and_then(|s| s.rsplit_once(" ("));
+            let Some((name, option)) = annotated.or_else(|| model.label.rsplit_once(' ')) else {
+                continue;
+            };
+            let option = option.to_ascii_lowercase();
+            if name.is_empty() || !primary::valid_slug(&option) {
+                continue;
+            }
+            let base = model
+                .slug
+                .strip_suffix(&format!("-{option}"))
+                .filter(|base| !base.is_empty());
+            if annotated.is_none()
+                && (!matches!(option.as_str(), "low" | "medium" | "high" | "xhigh")
+                    || !name
+                        .split_ascii_whitespace()
+                        .collect::<Vec<_>>()
+                        .join("-")
+                        .eq_ignore_ascii_case(base.unwrap_or(&model.slug)))
+            {
+                continue;
+            }
+            groups.entry(name).or_default().push(CatalogVariant {
+                index,
+                option,
+                base,
+            });
+        }
+        for (name, variants) in &groups {
+            let Some(base) = variants.iter().find_map(|variant| variant.base) else {
+                continue;
+            };
+            let mut options = HashSet::new();
+            if !variants.iter().all(|variant| {
+                options.insert(variant.option.as_str())
+                    && match variant.base {
+                        Some(candidate) => candidate == base,
+                        None => self.models[variant.index].slug == base,
+                    }
+            }) || self.models.iter().enumerate().any(|(index, model)| {
+                model.slug == base && !variants.iter().any(|variant| variant.index == index)
+            }) || groups.iter().any(|(other, variants)| {
+                other != name && variants.iter().any(|variant| variant.base == Some(base))
+            }) {
+                continue;
+            }
+            for variant in variants {
+                let choice = &mut choices[variant.index];
+                choice.id = base;
+                choice.name = name;
+                choice.variant = Some(variant.option.clone());
+            }
+        }
+        choices
+    }
+
+    pub(crate) fn resolve(&self, selection: &model::Ref) -> Result<&str, Error> {
+        let id = selection.id.as_str().ok_or(Error::InvalidSelection)?;
+        let variant = selection
+            .variant
+            .as_ref()
+            .map(|value| value.as_str().ok_or(Error::InvalidSelection))
+            .transpose()?;
+        let choices = self.choices();
+        if let Some(choice) = choices
+            .iter()
+            .find(|choice| choice.id == id && choice.variant.as_deref() == variant)
+        {
+            return Ok(choice.slug);
+        }
+        Err(
+            if variant.is_none() && choices.iter().any(|choice| choice.id == id) {
+                Error::VariantRequired
+            } else {
+                Error::ModelUnavailable
+            },
+        )
+    }
+}
+
 /// Run the CLI model listing using a caller-trusted executable and working directory.
 /// The process inherits the local CLI environment. This lookup conveys no verified
 /// account identity, profile binding, effort metadata, or execution capability.
@@ -96,7 +211,8 @@ pub async fn ambient_models(
     command
         .args(["--settings", r#"{"modelProvider":""}"#, "models"])
         .current_dir(directory)
-        .env_remove("GEMINI_API_KEY");
+        .env_clear()
+        .envs(primary::environment());
     let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
     if [&stdout, &stderr].into_iter().any(|stream| {
         std::str::from_utf8(stream).ok().is_some_and(|text| {
@@ -130,7 +246,8 @@ pub async fn ambient_connection(
     command
         .args(["--settings", r#"{"modelProvider":""}"#, "usage", "--json"])
         .current_dir(directory)
-        .env_remove("GEMINI_API_KEY");
+        .env_clear()
+        .envs(primary::environment());
     let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
     if [&stdout, &stderr].into_iter().any(|stream| {
         std::str::from_utf8(stream).ok().is_some_and(|text| {
@@ -324,7 +441,6 @@ async fn read_bounded(stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, Error> 
 #[derive(Deserialize)]
 struct Envelope {
     status: String,
-    conversation_id: Option<String>,
     response: Option<String>,
     error: Option<serde_json::Value>,
 }
@@ -371,66 +487,103 @@ mod tests {
         let fixture = Fixture::new();
         let executable = fixture.executable(
             r#"
-[ "$#" -eq 9 ] && [ "$1" = --settings ] && [ "$2" = '{"modelProvider":""}' ] &&
-[ "$3" = --model ] && [ "$4" = fixture-1.2-high ] &&
-[ "$5" = --output-format ] && [ "$6" = json ] &&
+[ "$#" -eq 10 ] && [ "$1" = --settings ] &&
+[ "$3" = --model ] && [ "$4" = single.v1:free_2 ] &&
+[ "$5" = --output-format ] && [ "$6" = stream-json ] &&
 [ "$7" = --print-timeout ] && [ "$8" = 10m ] &&
-[ "$9" = "--print=- say 'Blue'; then stop." ] && [ -f marker ] || exit 9
+[ "$9" = --disable-slash-commands ] &&
+[ "${10}" = "--print=- say 'Blue'; then stop." ] && [ -f marker ] || exit 9
 printf '%s\n' 'Fixture tool notification' >&2
-printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-thread","response":"Blue.","steps":[{"type":"tool"}]}'
+printf '%s\n' \
+  '{"event":"init","conversation_id":"fixture-thread","init":{"cwd":"/fixture","tools":[],"permission_mode":"strict"}}' \
+  '{"event":"step_update","step_update":{"conversation_id":"fixture-thread","step_index":0,"state":"DONE","step_type":"agent_response","text_delta":"Blue."}}' \
+  '{"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-thread","response":"Blue."}}'
 "#,
         );
         fs::write(fixture.0.join("marker"), "").unwrap();
-        let selection = model_ref("fixture-1.2-high", None);
         let invocation = Invocation::new(
             &executable,
             &fixture.0,
-            &selection,
+            "single.v1:free_2",
             "- say 'Blue'; then stop.",
             None,
             crate::platform::sandbox::Mode::Disabled,
         )
         .unwrap();
-        let outcome = invocation.run().await.unwrap();
-        assert_eq!(outcome.text, "Blue.");
+        let mut running = invocation.start().await.unwrap();
+        assert!(
+            matches!(running.next().await.unwrap(), Some(Update::Init(id)) if id == "fixture-thread")
+        );
+        assert!(
+            matches!(running.next().await.unwrap(), Some(Update::Text(text)) if text == "Blue.")
+        );
+        assert!(running.next().await.unwrap().is_none());
+        let outcome = running.finish().await.unwrap();
+        assert!(outcome.final_text.is_none());
         assert_eq!(outcome.conversation, "fixture-thread");
     }
 
     #[test]
-    fn primary_cli_does_not_infer_separate_effort_or_bypass_required_sandbox() {
+    fn primary_cli_does_not_bypass_required_sandbox() {
         let fixture = Fixture::new();
         let executable = fixture.executable("exit 9");
-        for (variant, mode, error) in [
-            (
-                Some("high"),
-                crate::platform::sandbox::Mode::Disabled,
-                Error::EffortUnavailable,
-            ),
-            (
+        assert_eq!(
+            Invocation::new(
+                &executable,
+                &fixture.0,
+                "fixture-1.2-high",
+                "prompt",
                 None,
                 crate::platform::sandbox::Mode::Required,
-                Error::ConfinementUnavailable,
-            ),
-        ] {
-            assert_eq!(
-                Invocation::new(
-                    &executable,
-                    &fixture.0,
-                    &model_ref("fixture-1.2-high", variant),
-                    "prompt",
-                    None,
-                    mode,
-                )
-                .err(),
-                Some(error)
-            );
-        }
+            )
+            .err(),
+            Some(Error::ConfinementUnavailable)
+        );
     }
 
-    fn model_ref(slug: &str, variant: Option<&str>) -> model::Ref {
+    #[test]
+    fn catalog_resolves_only_reported_model_and_variant_pairs() {
+        let catalog = parse_catalog(
+            b"gemini-4-neon-low\tGemini 4 Neon Low\n\
+              gemini-4-neon\tGemini 4 Neon High\n\
+              one-low\tOne (Low)\n\
+              gemini-4-pro\tGemini 4 Pro\n\
+              single.v1:free_2\tExact irregular label\n\
+              version-preview\tVersion Preview\n\
+              other-high\tTwo (High)\n\
+              different-low\tTwo (Low)\n",
+        )
+        .unwrap();
+        for (id, variant, slug) in [
+            ("gemini-4-neon", Some("low"), "gemini-4-neon-low"),
+            ("gemini-4-neon", Some("high"), "gemini-4-neon"),
+            ("one", Some("low"), "one-low"),
+            ("gemini-4-pro", None, "gemini-4-pro"),
+            ("single.v1:free_2", None, "single.v1:free_2"),
+            ("version-preview", None, "version-preview"),
+            ("other-high", None, "other-high"),
+            ("different-low", None, "different-low"),
+        ] {
+            assert_eq!(catalog.resolve(&model_ref(id, variant)), Ok(slug),);
+        }
+        assert_eq!(
+            catalog.resolve(&model_ref("gemini-4-neon", None)),
+            Err(Error::VariantRequired)
+        );
+        assert_eq!(
+            catalog.resolve(&model_ref("gemini-4-neon", Some("xhigh"))),
+            Err(Error::ModelUnavailable)
+        );
+        assert_eq!(
+            catalog.resolve(&model_ref("gemini-4-neon-low", None)),
+            Err(Error::ModelUnavailable)
+        );
+    }
+
+    fn model_ref(id: &str, variant: Option<&str>) -> model::Ref {
         model::Ref {
-            provider_id: provider::Id("agy".into()),
-            id: slug.into(),
+            provider_id: provider::Id(PROVIDER_ID.into()),
+            id: id.into(),
             variant: variant.map(Into::into),
             profile: None,
         }

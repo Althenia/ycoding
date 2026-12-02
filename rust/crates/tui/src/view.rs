@@ -2086,7 +2086,10 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     },
                     app.transcript.messages.len()
                 ),
-                format!("Provider                {}", text(&model["providerID"])),
+                format!(
+                    "Provider                {}",
+                    field(model, "providerID").unwrap_or_default()
+                ),
                 format!(
                     "Model                   {}{}{}",
                     text(&model["id"]),

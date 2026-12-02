@@ -42,12 +42,18 @@ async fn discover(path: &OsStr, home: Option<&Path>) -> JsonValue {
         }
     };
     let models = catalog
-        .models
+        .choices()
         .into_iter()
         .map(|model| {
             ObjectEncoder::new()
-                .field("slug", &LosslessString::from(model.slug))
-                .field("label", &LosslessString::from(model.label))
+                .field("slug", model.slug)
+                .field("label", model.label)
+                .field("id", model.id)
+                .field("name", model.name)
+                .optional(
+                    "variant",
+                    &model.variant.as_deref().map(LosslessString::from),
+                )
                 .finish()
         })
         .collect();
@@ -98,6 +104,18 @@ mod tests {
         fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
         let value = discover(dir.as_os_str(), Some(&dir)).await;
         assert_eq!(stringify_json(&value), r#"{"status":"ready","models":[]}"#);
+        fs::write(&executable, r#"#!/bin/sh
+case "$3" in
+models) printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'single.v1:free_2    Not a model family' ;;
+usage) printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"test","remaining_fraction":0.5}]}]}}}' ;;
+*) exit 1 ;;
+esac
+"#).unwrap();
+        let value = discover(dir.as_os_str(), Some(&dir)).await;
+        assert_eq!(
+            stringify_json(&value),
+            r#"{"status":"ready","models":[{"slug":"gemini-4-neon-low","label":"Gemini 4 Neon Low","id":"gemini-4-neon","name":"Gemini 4 Neon","variant":"low"},{"slug":"single.v1:free_2","label":"Not a model family","id":"single.v1:free_2","name":"Not a model family"}]}"#,
+        );
         fs::remove_file(executable).unwrap();
         fs::remove_dir(dir).unwrap();
     }

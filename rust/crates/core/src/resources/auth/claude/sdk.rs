@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time:
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::{
     process::{ChildStdin, ChildStdout},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, watch},
 };
 use ycoding_ai::{
     Error as AiError,
@@ -35,7 +35,25 @@ pub(crate) struct Sdk {
     sessions: Arc<Mutex<BTreeMap<ycoding_schema::LosslessString, SessionSlot>>>,
 }
 
-type SessionSlot = Arc<Mutex<Option<Session>>>;
+type SessionSlot = Arc<Slot>;
+
+struct Slot {
+    state: Mutex<Option<Session>>,
+    cancelled: watch::Sender<bool>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cancelled: watch::channel(false).0,
+        }
+    }
+}
+
+async fn wait_cancelled(receiver: &mut watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|cancelled| *cancelled).await;
+}
 
 struct Session {
     process: AgentProcess,
@@ -52,6 +70,16 @@ struct AgentProcess {
     output: BufReader<ChildStdout>,
 }
 impl AgentProcess {
+    async fn interrupt(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self._child.id() {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            let _ = tokio::time::timeout(Duration::from_secs(2), self._child.wait()).await;
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            let _ = self._child.wait().await;
+        }
+    }
+
     async fn send(&mut self, input: serde_json::Value) -> Result<(), Error> {
         let mut input = serde_json::to_vec(&input).map_err(|_| Error::Rejected)?;
         if input.len() as u64 > LIMIT {
@@ -115,6 +143,24 @@ impl AgentProcess {
                 ),
                 Some("turn-request") => {
                     Error::ClaudeAgent("The Claude service rejected the request as invalid")
+                }
+                Some("turn-request-tool-schema") => {
+                    Error::ClaudeAgent("The Claude service rejected a tool input schema")
+                }
+                Some("turn-request-thinking-budget") => {
+                    Error::ClaudeAgent("The Claude service rejected the thinking token budget")
+                }
+                Some("turn-request-output-budget") => Error::ClaudeAgent(
+                    "The Claude service rejected the output token limit (max_tokens)",
+                ),
+                Some("turn-request-model") => {
+                    Error::ClaudeAgent("The Claude service rejected the request's model field")
+                }
+                Some("turn-request-metadata") => {
+                    Error::ClaudeAgent("The Claude service rejected the request metadata")
+                }
+                Some("turn-request-system") => {
+                    Error::ClaudeAgent("The Claude service rejected the system prompt field")
                 }
                 Some("turn-effort") => Error::ClaudeAgent(
                     "The Claude service rejected the selected effort because thinking was disabled",
@@ -329,7 +375,7 @@ impl Sdk {
             if Arc::strong_count(slot) > 1 {
                 return true;
             }
-            slot.try_lock().is_ok_and(|session| {
+            slot.state.try_lock().is_ok_and(|session| {
                 session
                     .as_ref()
                     .is_some_and(|session| session.last_used.elapsed() < Duration::from_secs(1800))
@@ -345,11 +391,25 @@ impl Sdk {
     }
 
     pub(crate) async fn cancel(&self, id: &ycoding_schema::LosslessString) {
-        self.sessions.lock().await.remove(id);
+        let slot = self.sessions.lock().await.remove(id);
+        if let Some(slot) = slot {
+            slot.cancelled.send_replace(true);
+            if let Some(mut session) = slot.state.lock().await.take() {
+                session.process.interrupt().await;
+            }
+        }
     }
 
     pub(super) async fn close(&self) {
-        self.sessions.lock().await.clear();
+        let slots = std::mem::take(&mut *self.sessions.lock().await);
+        for slot in slots.values() {
+            slot.cancelled.send_replace(true);
+        }
+        for slot in slots.values() {
+            if let Some(mut session) = slot.state.lock().await.take() {
+                session.process.interrupt().await;
+            }
+        }
     }
 
     pub(crate) async fn validate(
@@ -541,9 +601,13 @@ impl LanguageAttempt for AgentAttempt {
         Box::pin(async move {
             let actor = self.clone();
             let (parts, stream) = mpsc::channel(16);
+            let slot = match &input.caller {
+                Some(caller) => self.sdk.session(&caller.session_id).await?,
+                None => SessionSlot::default(),
+            };
             tokio::spawn(async move {
                 let operation =
-                    tokio::time::timeout(Duration::from_secs(180), actor.run(input, &parts));
+                    tokio::time::timeout(Duration::from_secs(180), actor.run(input, &parts, slot));
                 tokio::select! {
                     _ = parts.closed() => {}
                     result = operation => match result {
@@ -563,7 +627,10 @@ impl AgentAttempt {
         &self,
         input: ProcessInput,
         parts: &mpsc::Sender<Result<JsonValue, AiError>>,
+        slot: SessionSlot,
     ) -> Result<(), AiError> {
+        let mut cancelled = slot.cancelled.subscribe();
+        let interrupted = || AiError::output("Claude Code session was interrupted");
         let credential_error = || AiError::invalid("Selected Claude Code profile changed");
         let cli_error = |error: Error| AiError::output(error.to_string());
         let incompatible = || {
@@ -590,17 +657,16 @@ impl AgentAttempt {
         if let Some(effort) = &self.effort {
             envelope["effort"] = json!(effort);
         }
-        self.sdk
-            .bind(&self.source, &selected, &mut envelope)
-            .await
-            .map_err(cli_error)?;
+        tokio::select! {
+            _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
+            result = self.sdk.bind(&self.source, &selected, &mut envelope) => result.map_err(cli_error)?,
+        }
         let fingerprint = json!({ "sdk": envelope, "credential": selected.id().as_str(),
             "generation": selected.account_generation() });
-        let slot = match &input.caller {
-            Some(caller) => self.sdk.session(&caller.session_id).await?,
-            None => SessionSlot::default(),
+        let mut slot = tokio::select! {
+            _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
+            slot = slot.state.lock() => slot,
         };
-        let mut slot = slot.lock().await;
         let resume = if let Some(session) = slot.take() {
             if !history.starts_with(&session.history) {
                 return Err(AiError::invalid(
@@ -648,7 +714,13 @@ impl AgentAttempt {
             None
         };
         let mut process = if let Some((mut process, turn)) = resume {
-            process.send(turn).await.map_err(cli_error)?;
+            tokio::select! {
+                _ = wait_cancelled(&mut cancelled) => {
+                    process.interrupt().await;
+                    return Err(interrupted());
+                },
+                result = process.send(turn) => result.map_err(cli_error)?,
+            }
             process
         } else {
             let prompt = initial_prompt(&history).ok_or_else(|| {
@@ -657,12 +729,24 @@ impl AgentAttempt {
             envelope["persistent"] = json!(input.caller.is_some());
             envelope["turn"] = json!({ "prompt": prompt });
             let mut process = self.sdk.open().map_err(cli_error)?;
-            process.send(envelope).await.map_err(cli_error)?;
+            tokio::select! {
+                _ = wait_cancelled(&mut cancelled) => {
+                    process.interrupt().await;
+                    return Err(interrupted());
+                },
+                result = process.send(envelope) => result.map_err(cli_error)?,
+            }
             process
         };
 
         loop {
-            let value = process.receive().await.map_err(cli_error)?;
+            let value = tokio::select! {
+                _ = wait_cancelled(&mut cancelled) => {
+                    process.interrupt().await;
+                    return Err(interrupted());
+                }
+                result = process.receive() => result.map_err(cli_error)?,
+            };
             self.credentials
                 .current_account(&self.selected)
                 .map_err(|_| credential_error())?;
@@ -683,12 +767,28 @@ impl AgentAttempt {
                         last_used: std::time::Instant::now(),
                     });
                 }
-                if parts.send(Ok(encoded)).await.is_err() {
+                let sent = tokio::select! {
+                    _ = wait_cancelled(&mut cancelled) => {
+                        if let Some(mut session) = slot.take() {
+                            session.process.interrupt().await;
+                        }
+                        return Err(interrupted());
+                    },
+                    result = parts.send(Ok(encoded)) => result.is_ok(),
+                };
+                if !sent {
                     *slot = None;
                 }
                 return Ok(());
             }
-            if parts.send(Ok(encoded)).await.is_err() {
+            let sent = tokio::select! {
+                _ = wait_cancelled(&mut cancelled) => {
+                    process.interrupt().await;
+                    return Err(interrupted());
+                },
+                result = parts.send(Ok(encoded)) => result.is_ok(),
+            };
+            if !sent {
                 return Ok(());
             }
         }
@@ -723,6 +823,10 @@ fn initial_prompt(history: &[serde_json::Value]) -> Option<String> {
         "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{previous}\n\nCurrent user request:\n{prompt}"
     ))
 }
+
+#[cfg(test)]
+#[path = "sdk_recovery_tests.rs"]
+mod recovery_tests;
 
 struct AgentProtocol;
 
@@ -837,7 +941,10 @@ impl Protocol for AgentProtocol {
                 object(&[
                     ("name", tool.name.encode()),
                     ("description", tool.description.encode()),
-                    ("inputSchema", tool.input_schema.clone()),
+                    (
+                        "inputSchema",
+                        ycoding_ai::anthropic::tool_input_schema(&tool.input_schema),
+                    ),
                 ])
             })
             .collect();

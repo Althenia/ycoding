@@ -16,6 +16,26 @@ const receive = async () => {
 let phase = "sdk-load";
 class AgentFault extends Error {}
 
+function invalidRequestFault(message) {
+  const fallback = "turn-request";
+  if (message.type !== "assistant" || message.is_api_error_message !== true ||
+      message.api_error_status !== 400 || message.api_error_type !== "invalid_request_error") return fallback;
+  const part = message.message?.content?.[0];
+  if (part?.type !== "text" || typeof part.text !== "string") return fallback;
+  const field = /^API Error: 400 ([a-zA-Z0-9_.-]{1,192}):/.exec(part.text)?.[1];
+  if (!field) return fallback;
+  if (/^tools\.[0-9]+\.custom\.input_schema(?:\.[a-zA-Z0-9_-]+)*$/.test(field)) return "turn-request-tool-schema";
+  switch (field) {
+    case "thinking.budget_tokens":
+    case "thinking.enabled.budget_tokens": return "turn-request-thinking-budget";
+    case "max_tokens": return "turn-request-output-budget";
+    case "model": return "turn-request-model";
+    case "metadata": return "turn-request-metadata";
+    case "system": return "turn-request-system";
+    default: return fallback;
+  }
+}
+
 function providerFault(message) {
   switch (message.error) {
     case "authentication_failed":
@@ -38,7 +58,7 @@ function providerFault(message) {
   if (status === 429) return "turn-rate-limit";
   if (status >= 500 && status < 600) return "turn-provider";
   if (status === 400 || status === 413 || status === 422 || message.error === "invalid_request" ||
-      message.api_error_type === "invalid_request_error") return "turn-request";
+      message.api_error_type === "invalid_request_error") return invalidRequestFault(message);
   if (message.terminal_reason === "turn_setup_failed") return "turn-setup";
   return "turn-result";
 }
@@ -49,6 +69,162 @@ function canonical(value) {
     return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + canonical(value[key])).join(",") + "}";
   }
   return JSON.stringify(value);
+}
+
+const validId = value => typeof value === "string" && value.length > 0 && value.length <= 512;
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const usageFields = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+
+function usageOf(source) {
+  return Object.fromEntries(usageFields.flatMap(key =>
+    Number.isSafeInteger(source?.[key]) && source[key] >= 0 ? [[key, source[key]]] : []));
+}
+
+function publicPart(part) {
+  switch (part.type) {
+    case "text": return part.text;
+    case "thinking": return part.thinking;
+    case "tool_use": return part.input;
+  }
+}
+
+class Step {
+  constructor(id, usage) {
+    if (!validId(id)) throw new AgentFault("turn-stream");
+    this.id = id;
+    this.usage = usageOf(usage);
+    this.aggregateUsage = {};
+    this.blocks = new Map();
+    this.receipts = new Set();
+    this.stopped = false;
+    this.stop = undefined;
+    this.raw = false;
+  }
+
+  start(index, part, tools) {
+    if (!Number.isSafeInteger(index) || index < 0 || this.blocks.has(index)) throw new AgentFault("turn-stream");
+    const type = part.type;
+    if (!["text", "thinking", "tool_use", "redacted_thinking"].includes(type)) throw new AgentFault("turn-tool");
+    const kind = type === "tool_use" ? "tool" : type === "thinking" ? "reasoning" : type;
+    const id = type === "tool_use" ? part.id : `${this.id}:${index}`;
+    const name = type === "tool_use" ? tools.get(part.name) : undefined;
+    if (type === "tool_use" && (!validId(id) || !name || !object(part.input))) throw new AgentFault("turn-tool");
+    const block = { type, kind, id, name, providerName: part.name, initial: publicPart(part), value: "" };
+    this.blocks.set(index, block);
+    if (kind !== "redacted_thinking") {
+      send({ kind: `${kind}-start`, id, name });
+      if (type !== "tool_use") this.append(block, block.initial);
+    }
+    return block;
+  }
+
+  append(block, delta) {
+    if (typeof delta !== "string") throw new AgentFault("turn-stream");
+    if (delta.length === 0) return;
+    block.value += delta;
+    send({ kind: `${block.kind}-delta`, id: block.id, name: block.name, delta });
+  }
+
+  end(block) {
+    if (block.ended || !block.closed || !block.receipt) return;
+    const value = publicPart(block.receipt);
+    if (block.kind === "tool") {
+      let input = block.initial;
+      if (block.value.length) {
+        try { input = JSON.parse(block.value); } catch { throw new AgentFault("turn-tool"); }
+      } else if (!this.raw || Object.keys(input).length === 0) {
+        input = value;
+      }
+      if (!object(value) || canonical(input) !== canonical(value)) throw new AgentFault("turn-tool");
+      if (!block.value.length) this.append(block, JSON.stringify(value));
+      block.input = value;
+    } else if (block.kind !== "redacted_thinking") {
+      if (typeof value !== "string" || !value.startsWith(block.value)) throw new AgentFault("turn-stream");
+      this.append(block, value.slice(block.value.length));
+    }
+    block.ended = true;
+    if (block.kind !== "redacted_thinking") send({ kind: `${block.kind}-end`, id: block.id, name: block.name });
+  }
+
+  stream(event, tools) {
+    if (this.stopped) throw new AgentFault("turn-stream");
+    switch (event.type) {
+      case "content_block_start": this.start(event.index, event.content_block, tools); break;
+      case "content_block_delta": {
+        const block = this.blocks.get(event.index);
+        if (!block || block.closed) throw new AgentFault("turn-stream");
+        const delta = event.delta;
+        if (block.kind === "text" && delta.type === "text_delta") this.append(block, delta.text);
+        else if (block.kind === "reasoning" && delta.type === "thinking_delta") this.append(block, delta.thinking);
+        else if (block.kind === "tool" && delta.type === "input_json_delta") this.append(block, delta.partial_json);
+        else if (!["signature_delta", "citations_delta"].includes(delta.type)) throw new AgentFault("turn-stream");
+        break;
+      }
+      case "content_block_stop": {
+        const block = this.blocks.get(event.index);
+        if (!block || block.closed) throw new AgentFault("turn-stream");
+        block.closed = true;
+        this.end(block);
+        break;
+      }
+      case "message_delta":
+        Object.assign(this.usage, usageOf(event.usage));
+        if (typeof event.delta.stop_reason === "string") this.stop = event.delta.stop_reason;
+        break;
+      case "message_stop":
+        if ([...this.blocks.values()].some(block => !block.closed)) throw new AgentFault("turn-stream");
+        this.stopped = true;
+        break;
+    }
+  }
+
+  aggregate(message, tools) {
+    if (validId(message.uuid)) {
+      if (this.receipts.has(message.uuid)) return;
+      this.receipts.add(message.uuid);
+    }
+    const { content, usage } = message.message;
+    Object.assign(this.aggregateUsage, usageOf(usage));
+    const matches = (block, part) => block.type === part.type && (block.kind !== "tool" ||
+      (block.id === part.id && block.providerName === part.name));
+    const snapshot = this.raw && content.length === this.blocks.size && content.every((part, index) => {
+      const block = this.blocks.get(index);
+      return block && matches(block, part);
+    });
+    for (const [index, part] of content.entries()) {
+      let block;
+      if (snapshot) {
+        block = this.blocks.get(index);
+      } else if (this.raw) {
+        block = [...this.blocks.values()].find(block => !block.receipt && matches(block, part));
+        if (!block && part.type === "tool_use") {
+          block = [...this.blocks.values()].find(block => matches(block, part));
+        }
+      } else {
+        block = this.start(this.blocks.size, part, tools);
+        block.closed = true;
+      }
+      if (!block || (block.receipt && canonical(publicPart(block.receipt)) !== canonical(publicPart(part)))) {
+        throw new AgentFault("turn-stream");
+      }
+      block.receipt = part;
+      this.end(block);
+    }
+  }
+
+  get ready() {
+    return (this.stopped || !this.raw) && this.blocks.size > 0 && [...this.blocks.values()].every(block => block.ended);
+  }
+
+  get output() {
+    if (!this.ready) throw new AgentFault("turn-stream");
+    const blocks = [...this.blocks].sort(([left], [right]) => left - right).map(([, block]) => block);
+    return {
+      text: blocks.filter(block => block.kind === "text").map(block => block.value).join(""),
+      calls: blocks.filter(block => block.kind === "tool"),
+      usage: { ...this.aggregateUsage, ...this.usage },
+    };
+  }
 }
 
 async function run(input) {
@@ -64,10 +240,10 @@ async function run(input) {
   let writer;
   const prompt = new ReadableStream({ start(controller) { writer = controller; } });
   const tools = new Map();
-  const pending = new Map();
-  const byName = new Map();
-  const registrations = new Map();
+  const calls = new Map();
+  const hooksSeen = new Map();
   const prefix = "mcp__ycoding__";
+  const unbound = () => ({ content: [{ type: "text", text: "Unbound tool call" }], isError: true });
   let server;
   let hooks;
   if (input.tools?.length) {
@@ -89,12 +265,10 @@ async function run(input) {
     instance.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: definitions }));
     instance.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       const name = prefix + params.name;
-      const waiting = byName.get(name) ?? [];
-      const index = waiting.findIndex(id => canonical(pending.get(id).input) === canonical(params.arguments ?? {}));
-      const call = index < 0 ? undefined : pending.get(waiting.splice(index, 1)[0]);
-      if (!call || !tools.has(name) || call.name !== name) {
-        return { content: [{ type: "text", text: "Unbound tool call" }], isError: true };
-      }
+      const id = params._meta?.["claudecode/toolUseId"];
+      const hook = hooksSeen.get(id);
+      if (!hook || hook.name !== name || hook.input !== canonical(params.arguments ?? {})) return unbound();
+      const call = calls.get(id) ?? await hook.registered;
       return call.result;
     });
     server = { type: "sdk", name: "ycoding", instance };
@@ -107,18 +281,20 @@ async function run(input) {
           permissionDecisionReason: "Model selection belongs to YCoding" },
       })] }],
       PreToolUse: [{ onFailure: "block", hooks: [async event => {
-      if (!tools.has(event.tool_name)) {
+      const { tool_name: name, tool_use_id: id, tool_input: input } = event;
+      const args = canonical(input);
+      const call = calls.get(id);
+      const previous = hooksSeen.get(id);
+      if (!tools.has(name) || !validId(id) || !object(input) ||
+          (call && (call.providerName !== name || call.args !== args)) ||
+          (previous && (previous.name !== name || previous.input !== args))) {
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
           permissionDecisionReason: "Only tools registered by YCoding are available" } };
       }
-      if (!pending.has(event.tool_use_id)) {
-        let complete;
-        const result = new Promise(resolve => { complete = resolve; });
-        pending.set(event.tool_use_id, { name: event.tool_name, input: event.tool_input, result, complete });
-        const queue = byName.get(event.tool_name) ?? [];
-        queue.push(event.tool_use_id);
-        byName.set(event.tool_name, queue);
-        registrations.get(event.tool_use_id)?.();
+      if (!previous) {
+        let register;
+        const registered = new Promise(resolve => { register = resolve; });
+        hooksSeen.set(id, { name, input: args, registered, register });
       }
       return {};
     }] }] };
@@ -133,6 +309,7 @@ async function run(input) {
       env: {
         CLAUDE_CONFIG_DIR: input.directory,
         CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+        ENABLE_TOOL_SEARCH: "false",
         ...(input.outputTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: input.outputTokens } : {}),
       },
       persistSession: false,

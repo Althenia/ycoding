@@ -1175,27 +1175,52 @@ async fn antigravity_primary_turn_obeys_launch_permission_and_projects_only_the_
 
     let fixture = delegation_filesystem_fixture::Fixture::new();
     let executable = fixture.write("agy", r#"#!/bin/sh
-[ "$4" = exact-model-high ] || exit 9
-printf '%s\n' "$9" >> launched
-case "$9" in
-'--print=Start a conversation.')
-  [ "$#" -eq 9 ] || exit 9 ;;
-'--print=Start another conversation.')
-  [ "$#" -eq 9 ] || exit 9
-  printf '%s\n' '{"status":"SUCCESS","conversation_id":"other-thread","response":"Separate reply."}'
-  exit 0 ;;
-*)
-  [ "$#" -eq 11 ] && [ "${10}" = --conversation ] && [ "${11}" = own-thread ] || exit 9 ;;
+if [ "$3" = models ]; then
+  [ "$#" -eq 3 ] && [ "$1" = --settings ] && [ "$2" = '{"modelProvider":""}' ] || exit 9
+  printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'
+  exit 0
+fi
+[ "$1" = --settings ] && [ "$3" = --model ] && [ "$5" = --output-format ] &&
+[ "$6" = stream-json ] && [ "$7" = --print-timeout ] && [ "$8" = 10m ] &&
+[ "$9" = --disable-slash-commands ] || exit 9
+case "$2" in
+*'"toolPermission":"strict"'*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*) ;;
+*) exit 9 ;;
 esac
-case "$9" in
+case "${10}" in
+'--print=Start another conversation.') [ "$4" = gemini-4-neon ] || exit 9 ;;
+*) [ "$4" = gemini-4-neon-low ] || exit 9 ;;
+esac
+printf '%s\n' "${10}" >> launched
+thread=own-thread
+case "${10}" in
+'--print=Start a conversation.')
+  [ "$#" -eq 10 ] || exit 9 ;;
+'--print=Start another conversation.')
+  [ "$#" -eq 10 ] || exit 9
+  thread=other-thread ;;
+*)
+  [ "$#" -eq 12 ] && [ "${11}" = --conversation ] && [ "${12}" = own-thread ] || exit 9 ;;
+esac
+printf '{"event":"init","conversation_id":"%s","init":{"cwd":"/fixture/project","tools":["view_file","run_command"],"permission_mode":"strict"}}\n' "$thread"
+case "${10}" in
 '--print=Fail after approval.')
-  printf '%s\n' '{"status":"ERROR","conversation_id":"own-thread","response":"Partial response"}'
+  printf '%s\n' '{"event":"result","result":{"status":"ERROR","conversation_id":"own-thread","response":"Partial response"}}'
   exit 1 ;;
 '--print=Wait for cancellation.')
+  printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":1,"step_type":"agent_response","state":"ACTIVE","text_delta":"Streamed before exit."}}'
   printf '%s\n' "$$" > pid
   exec /bin/sleep 30 ;;
+'--print=Start another conversation.')
+  printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","conversation_id":"other-thread","response":"Separate reply."}}'
+  exit 0 ;;
 esac
-printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"Antigravity fixture reply.","steps":[{"type":"tool"}]}'
+printf '%s\n' \
+  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":1,"step_type":"tool","state":"DONE","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"private.txt"},"error":{"type":"PERMISSION_DENIED","message":"Denied"}}}}' \
+  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":2,"step_type":"tool","state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"touch unexpected-output"},"error":{"type":"PERMISSION_DENIED","message":"Denied"}}}}' \
+  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":3,"step_type":"agent_response","state":"ACTIVE","text_delta":"Antigravity "}}' \
+  '{"event":"step_update","step_update":{"conversation_id":"own-thread","step_index":3,"step_type":"agent_response","state":"DONE","text_delta":"fixture reply."}}' \
+  '{"event":"result","result":{"status":"SUCCESS","conversation_id":"own-thread","response":"Antigravity fixture reply.","usage":{"input_tokens":11,"output_tokens":7,"thinking_tokens":2,"cache_read_tokens":0,"total_tokens":18}}}'
 "#);
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = support::store();
@@ -1262,20 +1287,66 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"An
         publish,
     );
     services.guardrails = guardrails.clone();
-    let runner =
-        Arc::new(Local::new(services).with_antigravity(Some(executable), permissions.clone()));
+    let runner = Arc::new(Local::new(services).with_antigravity(
+        Some(executable),
+        Some(fixture.0.clone()),
+        permissions.clone(),
+    ));
     let coordinator = Coordinator::new(runner.clone());
     let id = session::Id::new("ses_agy").unwrap();
     let other = session::Id::new("ses_other_agy").unwrap();
-    let selection =
-        Ref::decode(&parse_json(r#"{"providerID":"agy","id":"exact-model-high"}"#).unwrap())
-            .unwrap();
+    let selection = Ref::decode(
+        &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut high = selection.clone();
+    high.variant = Some("high".into());
+    checkpoint::publish(
+        &service,
+        "ses_agy",
+        "session.model.selected.1",
+        3,
+        r#", "model":{"providerID":"agy","id":"gemini-4-neon-low"}"#,
+    )
+    .await;
+    checkpoint::admit(
+        &service,
+        "ses_agy",
+        "msg_legacy",
+        "Do not retry an old route.",
+        4,
+    )
+    .await;
+    let legacy = coordinator.run(&id).await.unwrap_err();
+    assert!(
+        legacy
+            .to_string()
+            .contains("Select an Antigravity model again"),
+        "{legacy:?}"
+    );
+    assert!(service.pending_list(&id).unwrap().is_empty());
+    assert!(!fixture.0.join("launched").exists());
+    assert!(events.try_recv().is_err());
+
+    for variant in [None, Some("unknown".into())] {
+        let mut invalid = selection.clone();
+        invalid.variant = variant;
+        assert!(
+            runner
+                .switch_model(&coordinator, &id, &invalid, None)
+                .await
+                .is_err()
+        );
+        let still_selected = service.get(&id).unwrap().unwrap().model.unwrap();
+        assert_eq!(still_selected.provider_id.0.as_str(), Some("agy"));
+    }
     runner
         .switch_model(&coordinator, &id, &selection, None)
         .await
         .unwrap();
     runner
-        .switch_model(&coordinator, &other, &selection, None)
+        .switch_model(&coordinator, &other, &high, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1320,11 +1391,18 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"An
         assert_eq!(pending.len(), 1);
         let request = &pending[0];
         assert_eq!(request.action.as_str(), Some("shell"));
-        assert!(
+        assert_eq!(
             request.resources[0]
                 .as_str()
                 .unwrap()
-                .contains("--model exact-model-high")
+                .split_whitespace()
+                .skip_while(|word| *word != "--model")
+                .nth(1),
+            Some(if index == 2 {
+                "gemini-4-neon"
+            } else {
+                "gemini-4-neon-low"
+            }),
         );
         assert!(request.resources[0].as_str().unwrap().contains(prompt));
         assert!(
@@ -1353,10 +1431,15 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"An
         let pid = if index == 5 {
             let pid = tokio::time::timeout(wait, async {
                 loop {
+                    let streamed = service.context(id).unwrap().iter().any(|message| {
+                        matches!(message, session_message::Info::Assistant(assistant)
+                            if assistant.time.completed.is_none() && matches!(assistant.content.as_slice(),
+                                [AssistantContent::Text(text)] if text.text.as_str() == Some("Streamed before exit.")))
+                    });
                     if let Some(pid) = std::fs::read_to_string(fixture.0.join("pid"))
                         .ok()
                         .and_then(|text| text.trim().parse::<i32>().ok())
-                        .filter(|pid| *pid > 1)
+                        .filter(|pid| *pid > 1 && streamed)
                     {
                         break pid;
                     }
@@ -1377,6 +1460,7 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"An
             .unwrap_or_else(|_| panic!("Session did not settle for {prompt}"))
             .unwrap();
         assert_eq!(outcome.is_ok(), success, "{outcome:?}");
+        assert!(!fixture.0.join("unexpected-output").exists());
         assert_eq!(
             launched().lines().count() - before.lines().count(),
             usize::from(decision == "once")
@@ -1406,7 +1490,10 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"An
                 _ => None,
             })
             .unwrap();
-        assert_eq!(assistant.model, selection);
+        assert_eq!(
+            &assistant.model,
+            if index == 2 { &high } else { &selection }
+        );
         assert!(assistant.time.completed.is_some());
         assert_eq!(assistant.error.is_none(), success);
         if success {
@@ -1420,7 +1507,11 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"An
                     tokens.cache.read.get(),
                     tokens.cache.write.get(),
                 ],
-                [0.0; 5],
+                if index == 2 {
+                    [0.0; 5]
+                } else {
+                    [11.0, 5.0, 2.0, 0.0, 0.0]
+                },
             );
             let expected = if index == 2 {
                 "Separate reply."
@@ -1429,6 +1520,11 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"An
             };
             assert!(
                 matches!(assistant.content.as_slice(), [AssistantContent::Text(text)] if text.text.as_str() == Some(expected))
+            );
+        } else if index == 5 {
+            assert!(
+                matches!(assistant.content.as_slice(), [AssistantContent::Text(text)]
+                if text.text.as_str() == Some("Streamed before exit."))
             );
         } else {
             assert!(assistant.content.is_empty());

@@ -22,21 +22,29 @@ use ycoding_schema::{
 };
 use ycoding_store::session::Pending;
 
-const CONVERSATION_STATE: &str = "agy-conversation";
+const CONVERSATION_STATE: &str = "antigravity-conversation";
 
 pub(super) struct Host {
     executable: PathBuf,
+    catalog_directory: Option<PathBuf>,
     policy: LeafPolicy,
 }
 
 pub(super) fn selected(selection: &model::Ref) -> bool {
-    selection.provider_id.0.as_str() == Some(antigravity::AGENT_ID)
+    match selection.provider_id.0.as_str() {
+        Some(antigravity::PROVIDER_ID) => {
+            selection.profile.is_none() && selection.id.as_str() != Some("headless")
+        }
+        Some("agy") => true,
+        _ => false,
+    }
 }
 
 impl Local {
     pub fn with_antigravity(
         mut self,
         executable: Option<PathBuf>,
+        catalog_directory: Option<PathBuf>,
         permissions: Permissions,
     ) -> Self {
         let guardrails = self.0.services.guardrails.clone();
@@ -44,6 +52,7 @@ impl Local {
             .expect("unshared runner")
             .antigravity = executable.map(|executable| Host {
             executable,
+            catalog_directory,
             policy: LeafPolicy {
                 permissions,
                 guardrails,
@@ -52,25 +61,38 @@ impl Local {
         self
     }
 
-    pub(super) fn check_antigravity(&self, selection: &model::Ref) -> Result<(), Error> {
-        antigravity::slug(selection).map_err(model_error)?;
-        if !self
+    pub(super) async fn resolve_antigravity(
+        &self,
+        selection: &model::Ref,
+    ) -> Result<String, Error> {
+        if selection.provider_id.0.as_str() == Some("agy") {
+            return Err(model_error(antigravity::Error::ReselectionRequired));
+        }
+        let host = self
             .0
             .antigravity
             .as_ref()
-            .is_some_and(|host| host.executable.is_absolute() && host.executable.is_file())
-        {
-            return Err(model_error(antigravity::Error::MissingExecutable));
-        }
+            .filter(|host| host.executable.is_absolute() && host.executable.is_file())
+            .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
         if sandbox::Mode::configured(self.0.services.configuration.as_deref())
             == sandbox::Mode::Required
         {
             return Err(error(
-                "model.agy",
+                "model.antigravity",
                 "The runtime has no enforceable shell sandbox for the Antigravity CLI.",
             ));
         }
-        Ok(())
+        let directory = host
+            .catalog_directory
+            .as_deref()
+            .ok_or_else(|| model_error(antigravity::Error::InvalidCatalogLocation))?;
+        let catalog = antigravity::ambient_models(&host.executable, directory)
+            .await
+            .map_err(model_error)?;
+        catalog
+            .resolve(selection)
+            .map(str::to_owned)
+            .map_err(model_error)
     }
 
     pub(super) async fn run_antigravity(
@@ -82,7 +104,7 @@ impl Local {
         input: &Pending,
         mut cancellation: Cancellation,
     ) -> Result<bool, Error> {
-        local.check_antigravity(selection)?;
+        let slug = local.resolve_antigravity(selection).await?;
         let services = &local.0.services;
         let id = &session.id;
         let now = || services.clock.now();
@@ -105,18 +127,18 @@ impl Local {
             .cloned()
             .ok_or_else(|| {
                 error(
-                    "model.agy",
+                    "model.antigravity",
                     "Antigravity CLI step ownership is unavailable.",
                 )
             })?;
         if input.type_.as_str() != Some("user") {
             return Err(error(
-                "model.agy",
+                "model.antigravity",
                 "Antigravity CLI accepts user prompts only.",
             ));
         }
         let data = session_pending::UserData::decode(&input.data)
-            .map_err(|_| error("model.agy", "Antigravity CLI prompt is invalid."))?;
+            .map_err(|_| error("model.antigravity", "Antigravity CLI prompt is invalid."))?;
         let host = local
             .0
             .antigravity
@@ -126,7 +148,7 @@ impl Local {
             || data.agents.is_some_and(|agents| !agents.is_empty())
         {
             return Err(error(
-                "model.agy",
+                "model.antigravity",
                 "Send text without YCoding file or agent attachments to Antigravity CLI.",
             ));
         }
@@ -135,7 +157,7 @@ impl Local {
             .directory
             .as_lossless()
             .as_str()
-            .ok_or_else(|| error("model.agy", "The Session Location path is invalid."))?;
+            .ok_or_else(|| error("model.antigravity", "The Session Location path is invalid."))?;
         let prompt = data
             .text
             .as_str()
@@ -171,6 +193,7 @@ impl Local {
                 if fields.get(&"sessionID".into())
                     != Some(&JsonValue::String(id.as_lossless().clone()))
                     || fields.get(&"workdir".into()) != Some(&JsonValue::String(directory.into()))
+                    || fields.get(&"slug".into()) != Some(&JsonValue::String(slug.as_str().into()))
                 {
                     return None;
                 }
@@ -185,7 +208,7 @@ impl Local {
         let launch = antigravity::Invocation::new(
             &host.executable,
             Path::new(directory),
-            selection,
+            &slug,
             prompt,
             conversation.as_deref(),
             sandbox::Mode::configured(services.configuration.as_deref()),
@@ -195,7 +218,7 @@ impl Local {
             session_id: id.clone(),
             agent: agent.clone(),
             message_id: assistant.clone(),
-            call_id: format!("agy:{}", input.id.as_str().unwrap_or_default()).into(),
+            call_id: format!("antigravity:{}", input.id.as_str().unwrap_or_default()).into(),
             invocation_id: None,
             invocation_settled: None,
             progress: None,
@@ -206,7 +229,7 @@ impl Local {
             .field("workdir", directory)
             .field("model", &selection.id)
             .field("source", "antigravity-cli")
-            .field("authority", "Launch the signed-in Antigravity agent with host-user filesystem, process, and network access. Its tools and hooks use Antigravity's configuration.")
+            .field("authority", "Launch the signed-in Antigravity CLI with host-user filesystem, process, and network access. The session's strict policy denies Antigravity file, shell, web, and MCP tools.")
             .finish() else { unreachable!() };
         let resources = vec![launch.resource.clone().into()];
         host.policy
@@ -245,23 +268,60 @@ impl Local {
                         }),
                 )
             })?;
-        let reply = tokio::select! {
+        work.timing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .started = std::time::Instant::now();
+        let (reply, response) = tokio::select! {
             biased;
             reason = cancellation.cancelled() => {
                 work.cancellation.cancel();
                 return Err(Error::Interrupted(reason));
             }
-            reply = launch.run() => reply.map_err(model_error)?,
+            streamed = async {
+                let mut running = launch.start().await.map_err(model_error)?;
+                let mut text = String::new();
+                let mut append = async |delta: &str| -> Result<(), Error> {
+                    if delta.is_empty() {
+                        return Ok(());
+                    }
+                    if text.is_empty() {
+                        work.timing.lock().unwrap_or_else(|error| error.into_inner()).first_output = Some(std::time::Instant::now());
+                        publish(
+                            &services.store, id, Some(&assistant), "session.text.started",
+                            ObjectEncoder::new().field("ordinal", &0.0).finish(), now(),
+                        ).await?;
+                    }
+                    publish(
+                        &services.store, id, Some(&assistant), "session.text.delta",
+                        ObjectEncoder::new().field("ordinal", &0.0).field("delta", delta).finish(), now(),
+                    ).await?;
+                    text.push_str(delta);
+                    Ok(())
+                };
+                while let Some(update) = running.next().await.map_err(model_error)? {
+                    if let antigravity::Update::Text(delta) = update {
+                        append(&delta).await?;
+                    }
+                }
+                let reply = running.finish().await.map_err(model_error)?;
+                if let Some(final_text) = &reply.final_text {
+                    append(final_text).await?;
+                }
+                if text.trim().is_empty() {
+                    return Err(model_error(antigravity::Error::InvalidResponse));
+                }
+                Ok((reply, text))
+            } => streamed?,
         };
-        publish(
-            &services.store,
-            id,
-            Some(&assistant),
-            "session.text.started",
-            ObjectEncoder::new().field("ordinal", &0.0).finish(),
-            now(),
-        )
-        .await?;
+        work.timing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .ended = Some(std::time::Instant::now());
+        let usage = reply
+            .usage
+            .as_ref()
+            .and_then(crate::session::usage::antigravity);
         publish(
             &services.store,
             id,
@@ -269,7 +329,7 @@ impl Local {
             "session.text.ended",
             ObjectEncoder::new()
                 .field("ordinal", &0.0)
-                .field("text", reply.text.as_str())
+                .field("text", response.as_str())
                 .finish(),
             now(),
         )
@@ -278,7 +338,7 @@ impl Local {
             id,
             Some(&assistant),
             "session.step.ended",
-            super::AttemptUsage::default()
+            work.request_usage(usage.as_ref(), &[])
                 .fields(local.snapshot_end(&work, ObjectEncoder::new().field("finish", "stop")))
                 .finish(),
             now(),
@@ -297,6 +357,7 @@ impl Local {
                         .field("type", CONVERSATION_STATE)
                         .field("sessionID", id)
                         .field("workdir", directory)
+                        .field("slug", slug.as_str())
                         .field("conversationID", reply.conversation.as_str())
                         .finish(),
                 }],
@@ -308,5 +369,5 @@ impl Local {
 }
 
 fn model_error(cause: antigravity::Error) -> Error {
-    error("model.agy", &cause.to_string())
+    error("model.antigravity", &cause.to_string())
 }

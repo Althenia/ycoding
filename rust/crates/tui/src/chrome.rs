@@ -116,6 +116,16 @@ pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value])
     Some(format!("{provider_name}/{name}"))
 }
 
+#[cfg(test)]
+#[test]
+fn antigravity_model_label_uses_display_name() {
+    let model = serde_json::json!({"providerID":"antigravity","id":"gemini-neon","variant":"low"});
+    assert_eq!(
+        model_label(&model, &[], &[]).as_deref(),
+        Some("Antigravity/Gemini Neon")
+    );
+}
+
 fn truncate_path(value: &str, home: Option<&str>, width: usize) -> String {
     let display = match home {
         Some(home) if value.starts_with(&format!("{home}/")) => {

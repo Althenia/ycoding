@@ -2309,6 +2309,7 @@ impl Factory {
             .with_instructions(instruction_context)
             .with_antigravity(
                 ycoding_core::tools::builtin::antigravity::executable(&std::env::var_os("PATH").unwrap_or_default()),
+                std::env::home_dir(),
                 services.permissions.clone(),
             )
             .with_recall(ycoding_core::session::recall::Context {

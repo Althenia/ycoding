@@ -610,7 +610,7 @@ fn switch_failure(id: &session::Id, error: IngressError) -> Failure {
     }
     if let IngressError::Execution(ycoding_core::session::run_coordinator::Error::Runner(error)) =
         &error
-        && error.r#type.as_str() == Some("model.agy")
+        && error.r#type.as_str() == Some("model.antigravity")
     {
         return Failure::InvalidRequest {
             kind: "antigravity-cli",

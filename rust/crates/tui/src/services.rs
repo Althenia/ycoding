@@ -3744,7 +3744,7 @@ mod tests {
                 Response::Connect(crate::connect::Response::Antigravity(
                     ticket.clone(),
                     crate::connect::catalog::decode(
-                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture"}]}),
+                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture","id":"fixture","name":"Fixture"}]}),
                     )
                     .unwrap(),
                 )),
@@ -3835,7 +3835,7 @@ mod tests {
                 &mut app,
                 Response::Connect(Antigravity(
                     ticket.clone(),
-                    decode(json!({"status":"ready","models":[{"slug":"stale-low","label":"Stale (Low)"}]})).unwrap(),
+                    decode(json!({"status":"ready","models":[{"slug":"stale-low","label":"Stale (Low)","id":"stale","name":"Stale","variant":"low"}]})).unwrap(),
                 )),
             );
             assert!(render(&app, size).contains("Loading local models"));
@@ -3927,7 +3927,7 @@ mod tests {
         let [Request::Connect(crate::connect::Request::Antigravity(ticket))] = &requests[..] else {
             panic!("missing CLI request")
         };
-        settle(&mut app, Response::Connect(crate::connect::Response::Antigravity(ticket.clone(), crate::connect::catalog::decode(json!({"status":"ready","models":[{"slug":"fixture-low","label":"Fixture (Low)"},{"slug":"fixture-high","label":"Fixture (High)"}]})).unwrap())));
+        settle(&mut app, Response::Connect(crate::connect::Response::Antigravity(ticket.clone(), crate::connect::catalog::decode(json!({"status":"ready","models":[{"slug":"fixture-low","label":"Fixture (Low)","id":"fixture","name":"Fixture","variant":"low"},{"slug":"fixture-high","label":"Fixture (High)","id":"fixture","name":"Fixture","variant":"high"}]})).unwrap())));
         assert!(matches!(app.modal, Modal::None));
         crate::services::open(&mut app, Command::Connect);
         settle(&mut app, integrations());
@@ -3962,7 +3962,10 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Fixture") && text.contains("agy"), "{text}");
+        assert!(
+            text.contains("Fixture") && text.contains("Antigravity"),
+            "{text}"
+        );
         app.press(Key::Enter, SIZE);
         let panel = crate::model::panel(&app, SIZE).unwrap();
         let text = panel
@@ -3971,11 +3974,11 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Low") && text.contains("High"), "{text}");
+        assert!(text.contains("low") && text.contains("high"), "{text}");
         app.press(Key::Enter, SIZE);
         assert_eq!(
             app.preferred_models[&app.id],
-            json!({"providerID":"agy","id":"fixture-low"})
+            json!({"providerID":"antigravity","id":"fixture","variant":"low"})
         );
     }
 
@@ -4014,7 +4017,7 @@ mod tests {
                 Response::Connect(Antigravity(
                     first.clone(),
                     decode(
-                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture"}]}),
+                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture","id":"fixture","name":"Fixture"}]}),
                     )
                     .unwrap(),
                 )),

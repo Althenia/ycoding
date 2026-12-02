@@ -46,11 +46,17 @@ impl Local {
         let mut diagnostics = diagnostics::calculate(diagnostics::Calculation {
             model: recording.tracked.begin.model.clone(),
             tokens: token_usage::Info::decode(&tokens).map_err(projector::record_error)?,
-            estimated_cost: Usd::new(usage::cost(
+            estimated_cost: usage::estimated_cost(
                 &recording.costs,
                 &tokens,
                 usage::one_hour_cache_writes(settlement.usage.as_ref()),
-            ))
+            )
+            .or_else(|| {
+                (recording.tracked.begin.model.provider_id.0.as_str() != Some("antigravity"))
+                    .then_some(0.0)
+            })
+            .map(Usd::new)
+            .transpose()
             .map_err(projector::record_error)?,
             context_limit: request
                 .model

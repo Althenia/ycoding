@@ -625,7 +625,10 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         .unwrap();
     assert_eq!(
         routes(&shared),
-        BTreeMap::from([("Two".into(), (true, vec!["low".into()]))])
+        BTreeMap::from([
+            ("One".into(), (false, vec!["high".into()])),
+            ("Two".into(), (true, vec!["low".into()])),
+        ])
     );
     std::fs::remove_file(first_directory.join("context-model")).unwrap();
     let mut without_sdk = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
@@ -719,7 +722,8 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         if id == "haiku" {
             assistant_failures.extend([
                 (
-                    serde_json::json!({"error":"unknown", "api_error_status":400}),
+                    serde_json::json!({"error":"unknown", "api_error_status":400,
+                        "text":"API Error: 400 system: fixture-private-provider-detail"}),
                     "rejected the request as invalid",
                 ),
                 (
@@ -727,6 +731,31 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
                     "the selected effort because thinking was disabled",
                 ),
             ]);
+            assistant_failures.extend(
+                [
+                    (
+                        "tools.14.custom.input_schema",
+                        "rejected a tool input schema",
+                    ),
+                    (
+                        "thinking.enabled.budget_tokens",
+                        "rejected the thinking token budget",
+                    ),
+                    ("max_tokens", "rejected the output token limit"),
+                    ("model", "rejected the request's model field"),
+                    ("metadata", "rejected the request metadata"),
+                    ("system", "rejected the system prompt field"),
+                    ("messages.0.content", "rejected the request as invalid"),
+                ]
+                .map(|(field, diagnostic)| {
+                    (
+                        serde_json::json!({"error":"unknown", "is_api_error_message":true,
+                    "api_error_status":400, "api_error_type":"invalid_request_error",
+                    "text":format!("API Error: 400 {field}: fixture-private-provider-detail")}),
+                        diagnostic,
+                    )
+                }),
+            );
         }
         let assistant_error = first_directory.join("assistant-error");
         for (frame, diagnostic) in assistant_failures {
@@ -747,7 +776,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         std::fs::remove_file(assistant_error).unwrap();
 
         if id == "haiku" {
-            use ycoding_ai::llm::FinishReason;
+            use ycoding_ai::llm::{Event, FinishReason};
             let result_file = first_directory.join("turn-result");
             for (frame, finish) in [
                 (
@@ -763,6 +792,23 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
                 let response = service.executor.generate(&request).await.unwrap();
                 assert_eq!(response.text().as_str(), Some("one"));
                 assert_eq!(response.finish_reason, finish);
+                let boundaries = response.events.iter().filter_map(|event| match event {
+                    Event::ReasoningStart(block) => Some(("reasoning start", &block.id)),
+                    Event::ReasoningEnd(block) => Some(("reasoning end", &block.id)),
+                    Event::TextStart(block) => Some(("text start", &block.id)),
+                    Event::TextEnd(block) => Some(("text end", &block.id)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(boundaries.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+                    ["reasoning start", "reasoning end", "text start", "text end"]);
+                assert_eq!(boundaries[0].1, boundaries[1].1);
+                assert_eq!(boundaries[2].1, boundaries[3].1);
+                assert_ne!(boundaries[0].1, boundaries[2].1);
+                let usage = response.usage.unwrap();
+                assert_eq!(usage.input_tokens, Some(10.0));
+                assert_eq!(usage.cache_write_input_tokens, Some(3.0));
+                assert_eq!(usage.cache_read_input_tokens, Some(5.0));
+                assert_eq!(usage.output_tokens, Some(4.0));
             }
             for (receipt, diagnostic) in [
                 (
@@ -915,7 +961,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     let registration = if official_sdk {
         use ycoding_core::tools::registry::{DynamicTool, Options};
         let invoked = calls.clone();
-        let tool = Arc::new(DynamicTool::new(
+        let echo = Arc::new(DynamicTool::new(
             "Fixture echo",
             parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#).unwrap(),
             None,
@@ -931,10 +977,40 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
                 })
             },
         ));
+        let browser_spec =
+            parse_json(include_str!("../src/tools/builtin/browser.tool.json")).unwrap();
+        let ycoding_schema::JsonValue::Object(browser_spec) = browser_spec else {
+            panic!("Browser tool definition must be an object");
+        };
+        let browser_schema = browser_spec.get(&"inputSchema".into()).unwrap().clone();
+        let browser = Arc::new(DynamicTool::new(
+            "Fixture browser",
+            browser_schema,
+            None,
+            None,
+            |_, _| Box::pin(async { panic!("The fixture must not execute browser actions") }),
+        ));
+        let memory = Arc::new(DynamicTool::new(
+            "Fixture memory",
+            parse_json(include_str!(
+                "../src/tools/builtin/memory.input-schema.json"
+            ))
+            .unwrap(),
+            None,
+            None,
+            |_, _| Box::pin(async { panic!("The fixture must not execute memory actions") }),
+        ));
         std::fs::write(profile.join("use-tool"), "").unwrap();
         Some(
             tools
-                .register(vec![("echo".into(), tool)], Options::direct())
+                .register(
+                    vec![
+                        ("echo".into(), echo),
+                        ("browser".into(), browser),
+                        ("memory".into(), memory),
+                    ],
+                    Options::direct(),
+                )
                 .unwrap(),
         )
     } else {
@@ -978,12 +1054,12 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     );
     let pid = std::fs::read_to_string(profile.join("pid")).ok();
     if official_sdk {
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(
-            std::fs::read_to_string(profile.join("tool-result"))
-                .unwrap()
-                .contains("fixture-value")
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let results: Vec<serde_json::Value> = serde_json::from_str(
+            &std::fs::read_to_string(profile.join("tool-result")).unwrap(),
+        ).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.to_string().contains("fixture-value")));
     }
     admit_prompt(&store, "msg_followup", "evt_followup", "Follow up").await;
     tokio::time::timeout(Duration::from_secs(15), coordinator.run(&session))
@@ -1015,7 +1091,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         let replay = std::fs::read_to_string(profile.join("prompt")).unwrap();
         assert!(replay.contains("Previous YCoding conversation"));
         assert!(replay.ends_with("Current user request:\nUse the updated tools"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         std::fs::write(profile.join("hold"), "").unwrap();
         admit_prompt(&store, "msg_stop", "evt_stop", "Hold this fixture").await;
         let running = {

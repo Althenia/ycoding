@@ -51,6 +51,9 @@ impl Failure {
 pub(crate) struct Model {
     pub slug: String,
     pub label: String,
+    pub id: String,
+    pub name: String,
+    pub variant: Option<String>,
 }
 
 impl State {
@@ -134,6 +137,9 @@ pub(crate) fn decode(value: Value) -> Option<Result> {
                     Some(Model {
                         slug: model["slug"].as_str()?.to_owned(),
                         label: model["label"].as_str()?.to_owned(),
+                        id: model["id"].as_str()?.to_owned(),
+                        name: model["name"].as_str()?.to_owned(),
+                        variant: model["variant"].as_str().map(str::to_owned),
                     })
                 })
                 .collect::<Option<_>>()?;

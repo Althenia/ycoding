@@ -1021,7 +1021,7 @@ pub(crate) fn timeline_panel(
     ))
 }
 
-fn panel(
+pub(crate) fn panel(
     title: &str,
     select: &Select,
     options: &[SelectOption],

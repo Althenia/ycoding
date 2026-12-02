@@ -14,71 +14,24 @@ pub(crate) enum Stage {
 
 pub(crate) enum Pick {
     Model(Value),
-    CliOption(String),
     Profile(Value, Option<String>),
     Selection(Value),
 }
 
 pub(crate) fn antigravity_models(models: &[crate::connect::catalog::Model]) -> Vec<Value> {
-    use std::collections::{BTreeMap, HashSet};
-    let mut groups: BTreeMap<&str, Vec<(&str, &str, &str)>> = BTreeMap::new();
-    let mut singles = Vec::new();
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<(&str, &str), Vec<&crate::connect::catalog::Model>> = BTreeMap::new();
     for model in models {
-        let parsed = model
-            .label
-            .strip_suffix(')')
-            .and_then(|label| label.rsplit_once(" ("));
-        match parsed {
-            Some((name, option)) if !name.is_empty() && !option.is_empty() => {
-                groups
-                    .entry(name)
-                    .or_default()
-                    .push((&model.slug, &model.label, option));
-            }
-            _ => singles.push((&*model.slug, &*model.label)),
-        }
+        groups
+            .entry((&model.id, &model.name))
+            .or_default()
+            .push(model);
     }
-    let mut result = Vec::new();
-    for (name, entries) in groups {
-        let mut options = HashSet::new();
-        let bases: HashSet<_> = entries
-            .iter()
-            .filter_map(|(slug, _, option)| {
-                slug.strip_suffix(&format!("-{}", option.to_ascii_lowercase()))
-                    .filter(|base| !base.is_empty())
-            })
-            .collect();
-        let base = (bases.len() == 1).then(|| *bases.iter().next().unwrap());
-        let valid = entries.len() > 1
-            && base.is_some_and(|base| {
-                if models.iter().any(|model| {
-                    model.slug == base && !entries.iter().any(|(slug, _, _)| *slug == base)
-                }) {
-                    return false;
-                }
-                let mut bare = 0;
-                entries.iter().all(|(slug, _, option)| {
-                    if !options.insert(option.to_ascii_lowercase()) {
-                        return false;
-                    }
-                    if *slug == base {
-                        bare += 1;
-                        return bare <= 1;
-                    }
-                    slug.strip_prefix(base)
-                        .is_some_and(|suffix| suffix == format!("-{}", option.to_ascii_lowercase()))
-                })
-            });
-        if valid {
-            result.push(json!({"providerID":"agy", "id":base.unwrap(), "name":name,
-                "enabled":true, "agy":true,
-                "variants":entries.iter().map(|(slug, _, option)| json!({"id":option,"slug":slug})).collect::<Vec<_>>() }));
-        } else {
-            singles.extend(entries.into_iter().map(|(slug, label, _)| (slug, label)));
-        }
-    }
-    result.extend(singles.into_iter().map(|(slug, label)| json!({"providerID":"agy", "id":slug, "name":label, "enabled":true, "agy":true, "slug":slug})));
-    result
+    groups.into_iter().map(|((id, name), entries)| {
+        let mut variants = entries.iter().filter_map(|entry| entry.variant.as_ref().map(|variant| json!({"id":variant,"slug":entry.slug,"label":entry.label}))).collect::<Vec<_>>();
+        variants.sort_by_key(|value| match value["id"].as_str().unwrap_or_default() { "low" => 0, "medium" => 1, "high" => 2, "xhigh" => 3, "max" => 4, _ => 5 });
+        json!({"providerID":"antigravity", "id":id, "name":name, "enabled":true, "agy":true, "variants":variants, "slug":entries.iter().find(|entry| entry.variant.is_none()).map(|entry| &entry.slug)})
+    }).collect()
 }
 
 struct Picker {
@@ -126,10 +79,19 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 ),
                 _ => (choice.title, None),
             };
-            let footer = match &choice.pick {
-                Pick::Model(model) if model["agy"] == true => "agy".into(),
-                Pick::CliOption(slug) => format!("agy · {slug}"),
-                _ => row_metadata(&choice.pick, stage, width, &title),
+            let footer = row_metadata(&choice.pick, stage, width, &title);
+            let current = match &choice.pick {
+                Pick::Selection(value) if matches!(stage, Stage::Variant(..)) => {
+                    let selected = app
+                        .preferred_models
+                        .get(&app.id)
+                        .unwrap_or(&app.transcript.info["model"]);
+                    value["providerID"] == selected["providerID"]
+                        && value["id"] == selected["id"]
+                        && value["variant"].is_string()
+                        && value["variant"] == selected["variant"]
+                }
+                _ => false,
             };
             crate::dialog::SelectOption {
                 title,
@@ -142,7 +104,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 keywords: String::new(),
                 footer,
                 status: false,
-                current: false,
+                current,
             }
         })
         .collect::<Vec<_>>();
@@ -196,6 +158,28 @@ fn render_picker(
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
         return None;
     };
+    if let Stage::Variant(model, _) = stage
+        && model["agy"] == true
+    {
+        let connected = options
+            .iter()
+            .enumerate()
+            .filter_map(|(index, option)| option.current.then_some(index))
+            .collect::<Vec<_>>();
+        let hints: &[(&str, &str)] = if model["slug"].is_string() && !connected.is_empty() {
+            &[("ctrl+u", "Clear selection"), ("⌃t", "cycle")]
+        } else {
+            &[("⌃t", "cycle")]
+        };
+        return Some(crate::history::panel(
+            "Select variant",
+            select,
+            options,
+            size,
+            &connected,
+            hints,
+        ));
+    }
     let title = title(stage, &app.models, &app.providers);
     let height = if size.1 < 16 {
         (viewport + 6) * 2
@@ -598,7 +582,7 @@ pub(crate) async fn refresh_provider_catalog(
 }
 
 fn provider_name(providers: &[Value], provider: &str) -> String {
-    if (provider == "antigravity" || provider == "agy")
+    if provider == "antigravity"
         && !providers
             .iter()
             .any(|entry| field(entry, "id") == Some(provider))
@@ -802,7 +786,9 @@ pub(crate) fn options_with_cli(
                         field(variant, "slug").filter(|slug| !slug.is_empty()),
                     ) {
                         let slug = slug.to_owned();
-                        let mut row = OptionRow::new(name, Pick::CliOption(slug.clone()));
+                        let selection =
+                            json!({"providerID":"antigravity", "id":model["id"], "variant":name});
+                        let mut row = OptionRow::new(name, Pick::Selection(selection));
                         row.keywords = slug;
                         rows.push(row);
                     }
@@ -888,14 +874,34 @@ mod tests {
             .map(|(slug, label)| Model {
                 slug: (*slug).into(),
                 label: (*label).into(),
+                id: slug
+                    .rsplit_once('-')
+                    .filter(|(_, part)| matches!(*part, "low" | "medium" | "high" | "xhigh"))
+                    .map_or(*slug, |(id, _)| id)
+                    .into(),
+                name: label
+                    .rsplit_once(" (")
+                    .filter(|(_, part)| matches!(*part, "Low)" | "Medium)" | "High)" | "XHigh)"))
+                    .map_or(*label, |(name, _)| name)
+                    .into(),
+                variant: slug
+                    .rsplit_once('-')
+                    .filter(|(_, part)| matches!(*part, "low" | "medium" | "high" | "xhigh"))
+                    .map(|(_, part)| part.into()),
             })
             .collect();
         let models = antigravity_models(&fixtures);
-        assert_eq!(models.len(), 6);
+        assert_eq!(models.len(), 8);
         let slugs: std::collections::HashSet<_> = models
             .iter()
-            .flat_map(|model| model["variants"].as_array().unwrap())
-            .map(|variant| variant["slug"].as_str().unwrap())
+            .flat_map(|model| {
+                model["variants"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|variant| variant["slug"].as_str())
+                    .chain(model["slug"].as_str())
+            })
             .collect();
         assert_eq!(slugs, input.iter().map(|(slug, _)| *slug).collect());
         assert_eq!(
@@ -909,10 +915,12 @@ mod tests {
             4
         );
         assert_eq!(
-            models.iter().find(|m| m["name"] == "Orchestrator").unwrap()["variants"]
-                .as_array()
-                .unwrap()
-                .len(),
+            models
+                .iter()
+                .filter(|m| m["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("gemini-pro-orchestrator")))
+                .count(),
             3
         );
         let neon = models
@@ -929,7 +937,7 @@ mod tests {
         );
         assert_eq!(filtered.len(), 1);
         assert!(
-            matches!(&filtered[0].pick, Pick::CliOption(slug) if slug == "gemini-4-neon-xhigh")
+            matches!(&filtered[0].pick, Pick::Selection(value) if value == &json!({"providerID":"antigravity","id":"gemini-4-neon","variant":"xhigh"}))
         );
         let mixed: Vec<_> = [
             ("other-low", "Named (Low)"),
@@ -942,11 +950,18 @@ mod tests {
         .map(|(slug, label)| Model {
             slug: slug.into(),
             label: label.into(),
+            id: slug.into(),
+            name: label.into(),
+            variant: None,
         })
         .collect();
         let separate = antigravity_models(&mixed);
         assert_eq!(separate.len(), 5);
-        assert!(separate.iter().all(|m| m["variants"].is_null()));
+        assert!(
+            separate
+                .iter()
+                .all(|m| m["variants"].as_array().is_some_and(Vec::is_empty))
+        );
     }
 
     fn routed_picker() -> App {

@@ -96,6 +96,9 @@ pub(crate) enum Response {
 
 pub(crate) fn name(integration: &Value) -> String {
     let id = wire::field(integration, "id").unwrap_or_default();
+    if id == "antigravity" {
+        return provider_label(id).to_owned();
+    }
     BUILT_IN
         .iter()
         .find(|(built, _)| *built == id)
@@ -105,6 +108,14 @@ pub(crate) fn name(integration: &Value) -> String {
                 .unwrap_or_default()
                 .to_owned()
         })
+}
+
+pub(crate) fn provider_label(id: &str) -> &str {
+    if id == "antigravity" {
+        "Antigravity"
+    } else {
+        id
+    }
 }
 
 fn methods(integration: &Value) -> Vec<Value> {

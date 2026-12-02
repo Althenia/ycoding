@@ -51,29 +51,50 @@ if (args[0] === "--version") {
   const model = resolve(selected);
   let activeModel = model;
   let toolHook;
+  let echo;
   let toolsRequested = false;
-  const toolId = "fixture-tool";
+  let nextMessage = 0;
+  let messageId;
+  const usage = { input_tokens: 2, output_tokens: 1, cache_creation_input_tokens: 3, cache_read_input_tokens: 5 };
+  const toolIds = ["fixture-tool-0", "fixture-tool-1"];
   const toolInput = { value: "fixture-value" };
+  const toolResult = [];
   const request = (id, request) => send({ type: "control_request", request_id: id, request });
   const mcp = (id, method, params) => request(id, {
     subtype: "mcp_message", server_name: "ycoding", message: { jsonrpc: "2.0", id, method, params },
   });
   const event = event => send({ type: "stream_event", uuid: "stream", session_id: "session", parent_tool_use_id: null, event });
-  const assistant = (served, content) => send({
-    type: "assistant", uuid: "assistant", session_id: "session", parent_tool_use_id: null,
-    message: { model: served, role: "assistant", content },
+  const start = served => {
+    messageId = `message-${nextMessage++}`;
+    event({ type: "message_start", message: { id: messageId, model: served, usage } });
+  };
+  const assistant = (served, content, index) => send({
+    type: "assistant", uuid: `${messageId}-${index}`, session_id: "session", parent_tool_use_id: null,
+    message: { id: messageId, model: served, role: "assistant", content, usage },
   });
+  const stop = reason => {
+    event({ type: "message_delta", delta: { stop_reason: reason }, usage: { output_tokens: 4 } });
+    event({ type: "message_stop" });
+  };
+  const hook = i => request(`fixture-hook-${i}`, { subtype: "hook_callback", callback_id: toolHook,
+    tool_use_id: toolIds[i], input: { hook_event_name: "PreToolUse",
+      tool_name: "mcp__ycoding__" + echo.name, tool_use_id: toolIds[i], tool_input: toolInput } });
   const finish = (served, text) => {
     const result = JSON.parse(localValue("turn-result", "{}"));
-    event({ type: "message_start", message: { model: served } });
-    event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
-    assistant(served, [{ type: "text", text }]);
-    if (result.streamStop) event({ type: "message_delta", delta: { stop_reason: result.streamStop } });
-    event({ type: "message_stop" });
+    start(served);
+    event({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+    event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "fixture reasoning" } });
+    assistant(served, [{ type: "thinking", thinking: "fixture reasoning" }], 0);
+    event({ type: "content_block_stop", index: 0 });
+    event({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+    event({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text } });
+    assistant(served, [{ type: "text", text }], 1);
+    event({ type: "content_block_stop", index: 1 });
+    stop(result.streamStop ?? "end_turn");
     send({ type: "result", uuid: "result", session_id: "session", subtype: "success", is_error: false,
       num_turns: 1, result: text, stop_reason: "end_turn",
       modelUsage: { [served]: {}, ...(named ? { "claude-haiku-4-5-20251001": {} } : {}) },
-      usage: { input_tokens: 2, output_tokens: 1 }, ...result.receipt });
+      usage: { input_tokens: 90, output_tokens: 80 }, ...result.receipt });
   };
   for await (const input of createInterface({ input: process.stdin })) {
     const message = JSON.parse(input);
@@ -86,25 +107,51 @@ if (args[0] === "--version") {
           message: { jsonrpc: "2.0", method: "notifications/initialized" } });
         mcp("fixture-mcp-list", "tools/list", {});
       } else if (request_id === "fixture-mcp-list") {
-        assert.equal(response.mcp_response.result.tools[0].name, "tool_0");
-        event({ type: "message_start", message: { model } });
-        event({ type: "message_stop" });
-        assistant(model, [{ type: "tool_use", id: toolId, name: "mcp__ycoding__tool_0", input: toolInput }]);
-        request("fixture-hook", { subtype: "hook_callback", callback_id: toolHook,
-          tool_use_id: toolId, input: { hook_event_name: "PreToolUse",
-            tool_name: "mcp__ycoding__tool_0", tool_use_id: toolId, tool_input: toolInput } });
-      } else if (request_id === "fixture-hook") {
-        mcp("fixture-tool-call", "tools/call", { name: "tool_0", arguments: toolInput });
-      } else if (request_id === "fixture-tool-call") {
+        const tools = response.mcp_response.result.tools;
+        echo = tools.find(tool => tool.description === "echo: Fixture echo");
+        assert.ok(echo);
+        assert.deepEqual(echo.inputSchema, { type: "object", properties: { value: { type: "string" } } });
+        for (const [name, keyword] of [["browser", "anyOf"], ["memory", "oneOf"]]) {
+          const tool = tools.find(tool => tool.description.startsWith(name + ": "));
+          assert.ok(tool, name);
+          const schema = tool.inputSchema;
+          assert.equal(schema.type, "object", name);
+          for (const root of ["anyOf", "oneOf", "allOf"]) assert.ok(!(root in schema), name);
+          const definition = schema.$ref?.replace("#/$defs/", "");
+          assert.ok(schema.$defs?.[definition]?.[keyword]?.length > 1, name);
+        }
+        start(model);
+        const parts = toolIds.map(id => ({ type: "tool_use", id, name: "mcp__ycoding__" + echo.name, input: toolInput }));
+        for (const [index, part] of parts.entries()) {
+          event({ type: "content_block_start", index, content_block: { ...part, input: {} } });
+          event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: '{"value":' } });
+        }
+        for (const [index, part] of parts.entries()) {
+          event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: '"fixture-value"}' } });
+          assistant(model, [part], index);
+          if (index === 0) assistant(model, [part], index);
+          event({ type: "content_block_stop", index });
+        }
+        stop("tool_use");
+        hook(1);
+      } else if (request_id.startsWith("fixture-hook-")) {
+        const index = Number(request_id.at(-1));
+        mcp(`fixture-tool-call-${index}`, "tools/call", { name: echo.name, arguments: toolInput,
+          _meta: { "claudecode/toolUseId": toolIds[index] } });
+      } else if (request_id.startsWith("fixture-tool-call-")) {
         const result = response.mcp_response.result;
-        writeFileSync(join(directory, "tool-result"), JSON.stringify(result));
-        finish(model, "tool result received");
+        toolResult.push(result);
+        if (request_id.endsWith("1")) hook(0);
+        else {
+          writeFileSync(join(directory, "tool-result"), JSON.stringify(toolResult));
+          finish(model, "tool result received");
+        }
       } else {
         assert.equal(request_id, "fixture-mcp-ack");
       }
     } else if (message.type === "control_request") {
       if (message.request.subtype !== "initialize") {
-        assert.ok(["set_model", "get_context_usage"].includes(message.request.subtype));
+        assert.ok(["set_model", "get_context_usage", "interrupt"].includes(message.request.subtype));
         if (message.request.subtype === "set_model") activeModel = resolve(message.request.model);
         send({ type: "control_response", response: {
           subtype: "success", request_id: message.request_id,
@@ -147,13 +194,15 @@ if (args[0] === "--version") {
       writeFileSync(join(directory, "pid"), String(process.pid));
       const failure = JSON.parse(localValue("assistant-error", "null"));
       if (failure) {
+        const { text = "fixture-private-provider-detail", ...fields } = failure;
         send({ type: "assistant", uuid: "assistant", session_id: "session", parent_tool_use_id: null,
-          ...failure, message: { model: "<synthetic>", role: "assistant",
-            content: [{ type: "text", text: "fixture-private-provider-detail" }] } });
+          ...fields, message: { model: "<synthetic>", role: "assistant",
+            content: [{ type: "text", text }] } });
         continue;
       }
       if (existsSync(join(directory, "hold"))) {
-        event({ type: "message_start", message: { model } });
+        start(model);
+        event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
         event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } });
         continue;
       }

@@ -111,15 +111,21 @@ pub(crate) fn read(
     let diagnostics: Option<session_message::Diagnostics> = object
         .optional("diagnostics")
         .map_err(super::projector::record_error)?;
+    let model: model::Ref = object
+        .field("model")
+        .map_err(super::projector::record_error)?;
+    let estimated_cost = object
+        .optional("cost")
+        .map_err(super::projector::record_error)?;
+    let estimated_cost = if model.provider_id.0.as_str() == Some("antigravity") {
+        estimated_cost
+    } else {
+        Some(estimated_cost.unwrap_or_else(money::Usd::zero))
+    };
     let mut diagnostics = calculate(Calculation {
-        model: object
-            .field("model")
-            .map_err(super::projector::record_error)?,
+        model,
         tokens,
-        estimated_cost: object
-            .optional("cost")
-            .map_err(super::projector::record_error)?
-            .unwrap_or_else(money::Usd::zero),
+        estimated_cost,
         context_limit: diagnostics.as_ref().and_then(|value| value.context_limit),
         context_breakdown: diagnostics
             .as_ref()
@@ -229,7 +235,7 @@ pub(crate) fn has_measured_assistant(
 pub(crate) struct Calculation {
     pub model: model::Ref,
     pub tokens: token_usage::Info,
-    pub estimated_cost: money::Usd,
+    pub estimated_cost: Option<money::Usd>,
     pub context_limit: Option<NonNegativeInt>,
     pub context_breakdown: Option<cache_diagnostics::ContextBreakdown>,
     pub provider_cache: Option<cache_diagnostics::ProviderCache>,
@@ -374,7 +380,7 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
             minimum_tokens: minimum_tokens.map(count_i64).transpose()?,
             below_minimum: minimum_tokens.map(|minimum| eligible < minimum as f64),
         },
-        estimated_cost: Some(input.estimated_cost),
+        estimated_cost: input.estimated_cost,
         requests: None,
         generation_speed: None,
     })

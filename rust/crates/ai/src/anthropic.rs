@@ -12,6 +12,8 @@ use crate::{
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 use ycoding_schema::{JsonValue, LosslessString, llm::ToolContent, parse_json};
 
+pub use crate::tool_schema::anthropic as tool_input_schema;
+
 pub struct AnthropicMessages;
 impl AnthropicMessages {
     pub fn parser(request: &Request) -> Parser {
@@ -252,11 +254,10 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     if !matches!(&tool.input_schema, JsonValue::Object(_)) {
                         return Err(Error::invalid("Tool inputSchema must be a JSON object"));
                     }
-                    let schema =
-                        crate::tool_schema::anthropic(&crate::tool_schema::model_compatibility(
-                            &tool.input_schema,
-                            request.model.tool_schema,
-                        ));
+                    let schema = tool_input_schema(&crate::tool_schema::model_compatibility(
+                        &tool.input_schema,
+                        request.model.tool_schema,
+                    ));
                     Ok(breakpoints.attach(
                         json::object([
                             ("name", s(tool.name.clone())),

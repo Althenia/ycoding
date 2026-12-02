@@ -83,6 +83,48 @@ fn total(service: &Service, boundary: Option<&str>) -> Option<(i64, f64)> {
 }
 
 #[test]
+fn antigravity_cost_distinguishes_missing_and_zero() {
+    let (store, service) = setup();
+    put(
+        &store,
+        "msg_missing_cost",
+        "assistant",
+        0,
+        &assistant(&measured(10, None, None), "antigravity", "gemini-4-neon"),
+    );
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    assert_eq!(
+        service
+            .diagnostics(&id("ses_one"), None, &activity)
+            .unwrap()
+            .unwrap()
+            .estimated_cost,
+        None
+    );
+    put(
+        &store,
+        "msg_zero_cost",
+        "assistant",
+        1,
+        &assistant(
+            &measured(10, Some("0"), None),
+            "antigravity",
+            "gemini-4-neon",
+        ),
+    );
+    assert_eq!(
+        service
+            .diagnostics(&id("ses_one"), None, &activity)
+            .unwrap()
+            .unwrap()
+            .estimated_cost
+            .unwrap()
+            .get(),
+        0.0
+    );
+}
+
+#[test]
 fn selects_the_latest_measured_assistant_before_the_boundary() {
     let (store, service) = setup();
     put(

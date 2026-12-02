@@ -1,6 +1,98 @@
 use ycoding_ai::llm;
 use ycoding_schema::{DomainDecode, JsonValue, ObjectEncoder, model, token_usage};
 
+pub fn antigravity(usage: &llm::Usage) -> Option<llm::Usage> {
+    let valid = |value: f64| {
+        value.is_finite()
+            && (0.0..=9_007_199_254_740_991.0).contains(&value)
+            && value.fract() == 0.0
+    };
+    if [
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.reasoning_tokens,
+        usage.total_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| !valid(value))
+    {
+        return None;
+    }
+    let mut normalized = usage.clone();
+    normalized.non_cached_input_tokens = usage
+        .input_tokens
+        .zip(usage.cache_read_input_tokens)
+        .filter(|(input, read)| read <= input)
+        .map(|(input, read)| input - read);
+    normalized.output_may_include_unreported_reasoning =
+        usage.reasoning_tokens.is_none().then_some(true);
+    Some(normalized)
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::*;
+
+    #[test]
+    fn reported_counts_are_partitioned_once() {
+        let report = llm::Usage {
+            input_tokens: Some(10418.0),
+            output_tokens: Some(589.0),
+            reasoning_tokens: Some(551.0),
+            cache_read_input_tokens: Some(8113.0),
+            total_tokens: Some(11007.0),
+            ..Default::default()
+        };
+        let normalized = antigravity(&report).unwrap();
+        let value = tokens(Some(&normalized));
+        let value = token_usage::Info::decode(&value).unwrap();
+        assert_eq!(
+            (
+                value.input.get(),
+                value.output.get(),
+                value.reasoning.get(),
+                value.cache.read.get(),
+                value.cache.write.get()
+            ),
+            (2305.0, 38.0, 551.0, 8113.0, 0.0)
+        );
+        assert_eq!(normalized.cache_write_input_tokens, None);
+    }
+
+    #[test]
+    fn inconsistent_or_unreported_counts_are_not_guessed() {
+        let report = llm::Usage {
+            input_tokens: Some(10.0),
+            output_tokens: Some(5.0),
+            cache_read_input_tokens: Some(2.0),
+            reasoning_tokens: Some(3.0),
+            ..Default::default()
+        };
+        assert!(antigravity(&report).is_some());
+        assert_eq!(
+            antigravity(&llm::Usage {
+                cache_read_input_tokens: Some(11.0),
+                ..report.clone()
+            })
+            .unwrap()
+            .non_cached_input_tokens,
+            None
+        );
+        let missing = antigravity(&llm::Usage {
+            cache_read_input_tokens: None,
+            reasoning_tokens: None,
+            output_tokens: None,
+            ..report
+        })
+        .unwrap();
+        assert_eq!(missing.non_cached_input_tokens, None);
+        assert_eq!(missing.output_tokens, None);
+        assert_eq!(missing.output_may_include_unreported_reasoning, Some(true));
+    }
+}
+
 pub fn tokens(usage: Option<&llm::Usage>) -> JsonValue {
     ObjectEncoder::new()
         .field(

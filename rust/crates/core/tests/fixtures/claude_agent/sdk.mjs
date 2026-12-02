@@ -65,23 +65,36 @@ export function query({ prompt, options }) {
       apiKeySource: "none", permissionMode: "dontAsk", tools: [], mcp_servers: [] };
     const failurePath = join(directory, "assistant-error");
     if (existsSync(failurePath)) {
-      yield { type: "assistant", ...JSON.parse(readFileSync(failurePath, "utf8")), message: { model: "<synthetic>",
-        content: [{ type: "text", text: "fixture-private-provider-detail" }] } };
+      const { text = "fixture-private-provider-detail", ...fields } = JSON.parse(readFileSync(failurePath, "utf8"));
+      yield { type: "assistant", ...fields, message: { model: "<synthetic>",
+        content: [{ type: "text", text }] } };
       return;
     }
     const resultPath = join(directory, "turn-result");
     const result = existsSync(resultPath) ? JSON.parse(readFileSync(resultPath, "utf8")) : {};
     const served = fallback ? "fixture-fallback" : model;
-    yield { type: "stream_event", event: { type: "message_start", message: { model: served } } };
-    yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: suffix } } };
-    yield { type: "assistant", message: { model: served, content: [{ type: "text", text: suffix }] } };
-    if (result.streamStop) yield { type: "stream_event", event: { type: "message_delta", delta: { stop_reason: result.streamStop } } };
+    const id = value.uuid;
+    const usage = { input_tokens: 2, cache_creation_input_tokens: 3, cache_read_input_tokens: 5, output_tokens: 1 };
+    yield { type: "stream_event", event: { type: "message_start", message: { id, model: served, usage } } };
+    const parts = [{ type: "thinking", thinking: "fixture reasoning", signature: "private signature" }, { type: "text", text: suffix }];
+    for (const [index, part] of parts.entries()) {
+      const reasoning = part.type === "thinking";
+      const key = reasoning ? "thinking" : "text";
+      const block = { type: part.type, [key]: "" };
+      yield { type: "stream_event", event: { type: "content_block_start", index, content_block: block } };
+      for (const value of [part[key].slice(0, 1), part[key].slice(1)]) {
+        yield { type: "stream_event", event: { type: "content_block_delta", index, delta: { type: `${key}_delta`, [key]: value } } };
+      }
+      yield { type: "assistant", message: { id, model: served, usage, content: [part] } };
+      yield { type: "stream_event", event: { type: "content_block_stop", index } };
+    }
+    yield { type: "stream_event", event: { type: "message_delta", delta: { stop_reason: result.streamStop ?? "end_turn" }, usage: { output_tokens: 4 } } };
     yield { type: "stream_event", event: { type: "message_stop" } };
     yield {
       type: "result", subtype: "success", is_error: false, result: suffix,
       num_turns: 1, stop_reason: "end_turn",
       modelUsage: { [served]: {}, ...(named ? { "claude-haiku-4-5-20251001": {} } : {}) },
-      usage: { input_tokens: 2, output_tokens: 1 }, ...result.receipt,
+      usage: { input_tokens: 90, output_tokens: 80 }, ...result.receipt,
     };
     }
   };
@@ -102,6 +115,7 @@ export function query({ prompt, options }) {
         : activeModel,
     }),
     close() {},
+    async interrupt() {},
     [Symbol.asyncIterator]: messages,
   };
 }

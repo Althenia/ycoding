@@ -92,7 +92,7 @@ impl Local {
                 .map_err(|_| error("session.create", "Session model is invalid"))?;
         if let Some(selection) = selection
             .as_ref()
-            .filter(|selection| selection.provider_id.is_retired())
+            .filter(|selection| selection.provider_id.is_retired() && !antigravity::selected(selection))
         {
             return Err(super::model_resolution_error(
                 selection,
@@ -104,7 +104,7 @@ impl Local {
             .as_ref()
             .filter(|selection| antigravity::selected(selection))
         {
-            self.check_antigravity(selection)?;
+            self.resolve_antigravity(selection).await?;
         }
         let binding =
             match selection.filter(|selection| selection.profile.is_some()) {
@@ -365,7 +365,8 @@ impl Local {
                     admission.validate(&self.0.services.store, Some(id))?;
                 }
                 let current = self.require_session(id)?;
-                if target.provider_id.is_retired() {
+                let external = antigravity::selected(target);
+                if target.provider_id.is_retired() && !external {
                     return Err(super::model_resolution_error(
                         target,
                         model::Error::ProviderRetired,
@@ -373,9 +374,8 @@ impl Local {
                     )
                     .into());
                 }
-                let external = antigravity::selected(target);
                 if external {
-                    self.check_antigravity(target)?;
+                    self.resolve_antigravity(target).await?;
                 }
                 if current.model.as_ref() == Some(target) && target.profile.is_none() {
                     return Ok(model_switch::Outcome::Switched);

@@ -666,19 +666,24 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     };
     builder.blank();
     if let Some(value) = diagnostics {
+        let selected = crate::target::model(app);
+        let model = selected.as_ref().unwrap_or(&value["model"]);
         builder.row(
             "Provider",
             &fit(
-                field(&value["model"], "providerID").unwrap_or_default(),
+                field(model, "providerID").unwrap_or_default(),
                 "Provider".len(),
             ),
             TEXT,
         );
         builder.row(
             "Model",
-            &fit(&model_label(&value["model"]), "Model".len()),
+            &fit(field(model, "id").unwrap_or_default(), "Model".len()),
             TEXT,
         );
+        if let Some(variant) = field(model, "variant") {
+            builder.row("Variant", &fit(variant, "Variant".len()), TEXT);
+        }
         let context = &value["context"];
         let text = match (context["total"].as_f64(), context["limit"].as_f64()) {
             (Some(total), Some(limit)) => format!("{} / {}", grouped(total), grouped(limit)),
@@ -825,9 +830,64 @@ fn model_label(model: &Value) -> String {
 
 fn spend_label(model: &Value) -> String {
     match field(model, "providerID") {
-        Some(provider) => format!("{provider}/{}", model_label(model)),
+        Some(provider) => format!(
+            "{}/{}",
+            crate::connect::provider_label(provider),
+            model_label(model)
+        ),
         None => model_label(model),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_spend_label_uses_display_name() {
+    assert_eq!(
+        spend_label(&serde_json::json!({"providerID":"antigravity","id":"neon","variant":"low"})),
+        "Antigravity/neon#low"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_context_shows_selected_code_model_and_variant() {
+    let mut app = App::new(
+        ycoding_client::Location {
+            directory: "/synthetic".into(),
+            workspace_id: None,
+        },
+        crate::launch::Selection::Exact("ses_test".into()),
+    );
+    app.transcript.info = serde_json::json!({"model":{"providerID":"antigravity","id":"gemini-4-neon","variant":"high"}});
+    app.preferred_models.insert(
+        app.id.clone(),
+        serde_json::json!({"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}),
+    );
+    app.diagnostics = Some(
+        serde_json::json!({"model":{"providerID":"antigravity","id":"gemini-4-neon","variant":"high"}}),
+    );
+    let text = render(&app, 50, 50.0, 50)
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Provider") && line.contains("antigravity")),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.contains("Model")
+            && line.contains("gemini-4-neon")
+            && !line.contains("#")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Variant") && line.contains("low")),
+        "{text}"
+    );
 }
 
 pub(crate) fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {

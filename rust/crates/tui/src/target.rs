@@ -61,7 +61,7 @@ pub(crate) fn model(app: &App) -> Option<Value> {
         }
     }
     let preferred = app.preferred_models.get(&None).filter(|_| app.id.is_none());
-    if let Some(model) = preferred.filter(|model| model["providerID"] == "agy") {
+    if let Some(model) = preferred.filter(|model| model["providerID"] == "antigravity") {
         return Some(model.clone());
     }
     let configured = agent(app)
@@ -125,6 +125,14 @@ fn unavailable(app: &App) -> Option<String> {
     let Some(info) = info(app, &selected) else {
         return Some(fallback.into());
     };
+    if selected["providerID"] == "antigravity"
+        && selected["variant"].is_null()
+        && info["slug"].is_null()
+    {
+        return Some(
+            "Select an available Antigravity variant before sending; draft retained.".into(),
+        );
+    }
     let name = field(info, "name")
         .or_else(|| field(&selected, "id"))
         .unwrap_or_default();
@@ -169,16 +177,13 @@ fn valid(app: &App, model: &Value) -> bool {
 }
 
 fn info<'a>(app: &'a App, model: &Value) -> Option<&'a Value> {
-    if model["providerID"] == "agy" {
+    if model["providerID"] == "antigravity" {
         let id = field(model, "id")?;
-        return app.services.antigravity_models.iter().find(|item| {
-            field(item, "slug") == Some(id)
-                || item["variants"].as_array().is_some_and(|variants| {
-                    variants
-                        .iter()
-                        .any(|variant| field(variant, "slug") == Some(id))
-                })
-        });
+        return app
+            .services
+            .antigravity_models
+            .iter()
+            .find(|item| field(item, "id") == Some(id));
     }
     app.models.iter().find(|item| {
         field(item, "providerID") == field(model, "providerID")
