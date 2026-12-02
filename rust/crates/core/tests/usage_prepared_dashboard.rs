@@ -30,6 +30,42 @@ fn status(value: &impl DomainEncode) -> String {
 }
 
 #[test]
+fn canonical_capacity_failure_is_actionable_and_ready_data_survives() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([49; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let _reports = report_support::start(client.clone());
+    let views = usage_view::Service::new(store::Service::new(client.clone()), None);
+    let service = usage_dashboard::Service::new(
+        views.clone(),
+        generation_activity::Service::new(0, 0),
+        Arc::new(|| (1_800_000_000_010, 0)),
+    );
+    let query = input("{}");
+    views.canonical_capacity_blocked(true);
+    assert!(
+        matches!(service.read(domain::Quota::Preparing, &query), domain::Info::Error { message } if message == "YCoding storage budget is exhausted. Reclaim storage and retry Usage.".into())
+    );
+    views.canonical_capacity_blocked(false);
+    assert!(matches!(
+        service.read(domain::Quota::Preparing, &query),
+        domain::Info::Preparing
+    ));
+    prepared_support::publish(&client, &views);
+    service.read(domain::Quota::Preparing, &query);
+    client.analytics().unwrap().prepare_presentations().unwrap();
+    views.canonical_capacity_blocked(true);
+    assert!(matches!(
+        service.read(domain::Quota::Preparing, &query),
+        domain::Info::Ready(_)
+    ));
+}
+
+#[test]
 fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_staged_history() {
     use ycoding_store::{resources::UsageAnalyticsRequestTable, session::Document};
 

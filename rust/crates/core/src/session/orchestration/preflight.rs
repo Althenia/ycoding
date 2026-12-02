@@ -8,7 +8,7 @@ use crate::{
         runner::messages,
         store,
     },
-    tools::policy::permissions::Permissions,
+    tools::{builtin::antigravity, policy::permissions::Permissions},
 };
 use std::sync::Arc;
 use ycoding_schema::coordination::SubagentRequestBlockedReason as Reason;
@@ -84,18 +84,17 @@ impl Preflight {
         let caller = agents
             .resolve(request.caller.as_ref().or(parent.agent.as_ref()))
             .ok_or_else(|| missing("Parent agent is unavailable".into()))?;
-        let rebind = request
-            .model
-            .as_ref()
-            .or(target.model.as_ref())
-            .is_some_and(|selected| selected.profile.is_some());
-        let (selection, binding) = self
-            .select(
-                &parent,
-                request.model.as_ref().or(target.model.as_ref()),
-                rebind,
-            )
-            .map_err(unroutable)?;
+        let explicit = request.model.as_ref().or(target.model.as_ref());
+        if let Some(selection) = explicit.filter(|selection| {
+            selection.provider_id.0.as_str() == Some("antigravity")
+                && selection.id.as_str() == Some("headless")
+        }) {
+            return Err(unroutable(invalid(
+                antigravity::unavailable_reason(&self.credentials, selection).to_string(),
+            )));
+        }
+        let rebind = explicit.is_some_and(|selected| selected.profile.is_some());
+        let (selection, binding) = self.select(&parent, explicit, rebind).map_err(unroutable)?;
         Ok(Prepared {
             agent: target.id.clone(),
             caller_permissions: caller.permissions.clone(),

@@ -67,9 +67,6 @@ impl ycoding_ai::claude_code::Account for SyntheticClaudeAccount {
             })
         })
     }
-    fn billing_sample(&self, _session: &str) -> Option<ycoding_schema::LosslessString> {
-        None
-    }
     fn observe(
         &self,
         _observation: ycoding_schema::provider_usage::Observation,
@@ -135,9 +132,6 @@ fn model(route: &str, base: &str, id: &str) -> Model {
             let mut route = ycoding_ai::claude_code::route(
                 Arc::new(SyntheticClaudeAccount),
                 ycoding_ai::claude_code::Settings {
-                    version: "2.1.289".into(),
-                    entrypoint: "sdk-cli".into(),
-                    user_agent: "claude-cli/2.1.289 (external, sdk-cli)".into(),
                     beta_flags: String::new(),
                     debug_file: None,
                 },

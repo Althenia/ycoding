@@ -93,6 +93,14 @@ impl AccountCatalog {
                 record.models.clear();
             }
         }
+        let anthropic = provider::Id("anthropic".into());
+        if catalog.provider_permitted(&anthropic) {
+            for selected in &saved {
+                if auth::claude::ensure_inference_profile(selected).is_err() {
+                    catalog.account_update(selected, anthropic.clone(), Vec::new());
+                }
+            }
+        }
         for inventory in &self.accounts {
             if !saved.iter().any(|current| {
                 current.id() == inventory.selected.id()
@@ -101,7 +109,15 @@ impl AccountCatalog {
                 continue;
             }
             for record in &inventory.providers {
-                publish(catalog, &inventory.selected, record.clone());
+                if auth::claude::ensure_inference_profile(&inventory.selected).is_err() {
+                    catalog.account_update(
+                        &inventory.selected,
+                        record.provider.id.clone(),
+                        record.models.clone(),
+                    );
+                } else {
+                    publish(catalog, &inventory.selected, record.clone());
+                }
             }
         }
         if !saved
@@ -220,14 +236,6 @@ impl AccountCatalog {
         let baseline = catalog.clone();
         let mut next = Vec::new();
         let mut diagnostics = Vec::new();
-        if catalog.provider_permitted(&provider::Id("anthropic".into()))
-            && let Some(claude) = &self.claude
-            && claude.accounts(now).await.is_err()
-        {
-            diagnostics.push(DiscoveryDiagnostic {
-                provider_id: provider::Id("anthropic".into()),
-            });
-        }
         for selected in &saved {
             let integration = selected.integration_id().as_str().unwrap_or("");
             if !matches!(
@@ -238,6 +246,37 @@ impl AccountCatalog {
                 continue;
             }
             if !catalog.provider_permitted(&provider::Id(integration.into())) {
+                continue;
+            }
+            if auth::claude::ensure_inference_profile(selected).is_err() {
+                let provider_id = provider::Id(integration.into());
+                let record = baseline
+                    .providers
+                    .iter()
+                    .find(|record| record.provider.id == provider_id);
+                let discovered =
+                    match (self.claude.as_ref(), record) {
+                        (Some(store), Some(record)) => match store.sdk() {
+                            Some(sdk) => sdk.discover(store.cli_source(), selected).await.ok().map(
+                                |models| ProviderRecord {
+                                    models,
+                                    ..record.clone()
+                                },
+                            ),
+                            None => None,
+                        },
+                        _ => None,
+                    };
+                if let Some(record) =
+                    discovered.filter(|_| credentials.current_account(selected).is_ok())
+                {
+                    next.push(Inventory {
+                        selected: selected.clone(),
+                        providers: vec![record],
+                    });
+                } else {
+                    diagnostics.push(DiscoveryDiagnostic { provider_id });
+                }
                 continue;
             }
             let prepared = self

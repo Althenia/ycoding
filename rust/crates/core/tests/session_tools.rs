@@ -125,6 +125,7 @@ async fn helper_history_pairs_failed_unfinished_calls_without_changing_stored_to
 #[derive(Clone)]
 enum Reply {
     Text(String),
+    EmptyThenText,
     Rejected,
     Unsettled(String),
     Tool(String),
@@ -164,13 +165,21 @@ impl Server {
                             shared.0.lock().unwrap().push(request.clone()); shared.3.notify_one();
                             let gate = shared.2.lock().unwrap().clone();
                             if let Some(gate) = gate {tokio::select! {_ = gate.notified() => {}, _ = stream.read(&mut buffer) => return}}
-                            let reply = shared.1.lock().unwrap().clone();
+                            let reply = {
+                                let mut reply = shared.1.lock().unwrap();
+                                let current = reply.clone();
+                                if matches!(current, Reply::EmptyThenText) {
+                                    *reply = Reply::Text("Recovered".into());
+                                }
+                                current
+                            };
                             let quote = |text: &str| ycoding_schema::stringify_json(&JsonValue::String(text.into()));
                             let responses = matches!(&request,JsonValue::Object(request) if request.get(&"input".into()).is_some());
                             let terminal = |usage: bool| if responses {let mut response=serde_json::json!({"id":"reply","output":[]});if usage{response["usage"]=serde_json::json!({"input_tokens":12,"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2},"input_tokens_details":{"cached_tokens":4}});}format!("data: {}\n\n",serde_json::json!({"type":"response.completed","response":response}))} else {format!("data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]{} }}\n\ndata: [DONE]\n\n", if usage {",\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7,\"completion_tokens_details\":{\"reasoning_tokens\":2},\"prompt_tokens_details\":{\"cached_tokens\":4}}"} else {""})};
                             let text = |text: &str| if responses {format!("data: {}\n\n",serde_json::json!({"type":"response.output_text.delta","item_id":"msg_reply","delta":text}))} else {format!("data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n", quote(text))};
                             let tool = |name: &str| if responses {let item=serde_json::json!({"id":"item_done","type":"function_call","call_id":"call_done","name":name,"arguments":"{}"});format!("data: {}\n\ndata: {}\n\n{}",serde_json::json!({"type":"response.output_item.added","item":item.clone()}),serde_json::json!({"type":"response.output_item.done","item":item}),terminal(false))} else {format!("data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_done\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n", quote(name))};
                             let (status, mime, body) = match reply {
+                                Reply::EmptyThenText => (200, "text/event-stream", terminal(true)),
                                 Reply::Text(value) => (200, "text/event-stream", format!("{}{}", text(&value), terminal(true))),
                                 Reply::NoUsage(value) => (200, "text/event-stream", format!("{}{}", text(&value), terminal(false))),
                                 Reply::Unsettled(value) => (200, "text/event-stream", text(&value)),
@@ -269,6 +278,7 @@ struct Harness {
     tools: SessionTools,
     forms: Forms,
     models: Arc<Models>,
+    responses_models: Arc<model::Resolver>,
     agents: ycoding_core::resources::domain_state::DomainState<agent::Service>,
     executor: Arc<Executor>,
     execution: Arc<Execution>,
@@ -467,7 +477,7 @@ impl Harness {
                 agents: agents.clone(),
                 models: Arc::new(Models {
                     standalone: None,
-                    models: decision_resolver,
+                    models: decision_resolver.clone(),
                     credentials: models.credentials.clone(),
                     auth: Default::default(),
                     cursor: None,
@@ -496,6 +506,7 @@ impl Harness {
             tools,
             forms,
             models,
+            responses_models: decision_resolver,
             agents,
             executor,
             execution,
@@ -680,6 +691,123 @@ fn answer() -> &'static str {
 }
 fn refusal_answer() -> &'static str {
     r#"{"decisions":{"version":1,"answers":[{"name":"route","type":"refusal","answer":null,"choice":null,"score":null,"confidence":0}]}}"#
+}
+
+#[tokio::test]
+async fn responses_recovery_preserves_decorated_tool_definitions() {
+    let h = Harness::new(TitleMode::Local, "{}").await;
+    h.fixture
+        .authority
+        .store
+        .submit(|tx| {
+            ycoding_store::session::RevisionTable::insert(
+                tx,
+                &ycoding_store::session::Revision {
+                    session_id: "ses_tool".into(),
+                    revision: 0,
+                    parent_revision: None,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activation_event_id: None,
+                    activation_sequence: None,
+                    time_created: 0,
+                },
+            )?;
+            ycoding_store::session::ContextStateTable::insert(
+                tx,
+                &ycoding_store::session::ContextState {
+                    session_id: "ses_tool".into(),
+                    status: "active".into(),
+                    revision: 0,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activated_event_id: None,
+                    time_activated: None,
+                    error_code: None,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    h.server.set(Reply::EmptyThenText);
+    h.prompt("Hello", "cache_recovery").await;
+    let local = Local::new(Services {
+        generation: h.generation.clone(),
+        snapshots: None,
+        store: h.store.clone(),
+        events: ycoding_core::event_feed::Feed::attach(&h.fixture.authority.store.client()),
+        location: h
+            .store
+            .get(&h.context().session_id)
+            .unwrap()
+            .unwrap()
+            .location,
+        models: h.responses_models.clone(),
+        agents: h.agents.clone(),
+        credentials: h.models.credentials.clone(),
+        tools: h.registry.clone(),
+        attachments: h.attachments.clone(),
+        instructions: vec![],
+        analysis: None,
+        clock: h.clock.clone(),
+        executor: h.executor.clone(),
+        compaction: Default::default(),
+        guardrails: h.fixture.policy.guardrails.clone(),
+        helpers: helper::Settings::default(),
+        cursor: None,
+        claude: None,
+        auth: None,
+        skill_resolver: None,
+        configuration: None,
+        image_analyzer: None,
+        extensions: Vec::new(),
+        session_tools: Some(h.tools.clone()),
+    });
+    let coordinator = Coordinator::new(Arc::new(local));
+    within(coordinator.run(&h.context().session_id))
+        .await
+        .unwrap();
+    {
+        let seen = h.server.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let first = get(&seen[0], "tools");
+        let recovery = get(&seen[1], "tools");
+        let JsonValue::Array(tools) = first else {
+            panic!("tools must be an array")
+        };
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| text(get(tool, "name")) == "subagent_report")
+        );
+        let subagent = tools
+            .iter()
+            .find(|tool| text(get(tool, "name")) == "subagent")
+            .unwrap();
+        assert!(text(get(subagent, "description")).contains("Available subagents:"));
+        assert_eq!(
+            get(&seen[1], "tool_choice"),
+            &JsonValue::String("none".into())
+        );
+        assert_eq!(
+            ycoding_schema::stringify_json(first),
+            ycoding_schema::stringify_json(recovery),
+            "encoded tool definitions differ"
+        );
+        let JsonValue::Array(first_input) = get(&seen[0], "input") else {
+            panic!("input must be an array")
+        };
+        let JsonValue::Array(recovery_input) = get(&seen[1], "input") else {
+            panic!("input must be an array")
+        };
+        assert_eq!(text(get(&first_input[0], "role")), "system");
+        assert_eq!(first_input[0], recovery_input[0]);
+    }
+    coordinator.shutdown().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test]
@@ -1345,6 +1473,65 @@ async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceilin
             && ycoding_schema::stringify_json(&event.data).contains("completed")
     ));
     assert!(!h.server.seen.lock().unwrap().is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn antigravity_headless_selection_reports_unavailability_without_launch_or_fallback() {
+    let h = Harness::new(TitleMode::Local, "{}").await;
+    h.models
+        .credentials
+        .create(
+            "cred_fixture".into(),
+            "antigravity".into(),
+            Some("Personal".into()),
+            ycoding_store::resources::Secret::new(
+                parse_json(r#"{"type":"key","key":"fixture"}"#).unwrap(),
+            )
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let events_before = h.unblocked_events().len();
+    for (call, profile, expected) in [
+        (
+            "call_agy_missing",
+            "",
+            "Antigravity headless requires an explicit saved profile.",
+        ),
+        (
+            "call_agy_other",
+            r#", "profile":"Other""#,
+            "The selected Antigravity profile is unavailable.",
+        ),
+        (
+            "call_agy_personal",
+            r#", "profile":"Personal""#,
+            "No verified official Antigravity CLI route is available for the selected profile.",
+        ),
+    ] {
+        let mut context = h.context();
+        context.call_id = call.into();
+        let input = parse_json(&format!(
+            r#"{{"agent":"explore","description":"Review","prompt":"Review",
+                "model":{{"providerID":"antigravity","id":"headless"{profile}}}}}"#
+        ))
+        .unwrap();
+        let result = within(
+            h.registry
+                .materialize(&[])
+                .invoke("subagent", input, context),
+        )
+        .await
+        .unwrap();
+        assert!(result.output.is_none());
+        assert!(h.blocked().iter().any(|event| {
+            event.1 == "explore" && event.2 == "route-unavailable" && event.3 == expected
+        }));
+    }
+    assert_eq!(h.unblocked_events().len(), events_before);
+    assert!(h.server.seen.lock().unwrap().is_empty());
     h.close().await;
 }
 

@@ -135,9 +135,6 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   analytics_retention: ConfigAnalyticsRetention.Info.pipe(Schema.optional).annotate({
     description: "Global-only retention of usage facts by request date and latency samples by receipt date (default days: 30)",
   }),
-  recall: Schema.Struct({
-    automatic_budget_tokens: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)).pipe(Schema.optional),
-  }).pipe(Schema.optional),
   memory: ConfigMemory.Info.pipe(Schema.optional).annotate({
     description: "On-demand workspace knowledge and offline graph configuration",
   }),

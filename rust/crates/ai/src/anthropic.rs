@@ -241,7 +241,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
         remaining: 4,
         dropped: 0,
     };
-    let tools = if request.tool_choice == Some(ToolChoice::None) || request.tools.is_empty() {
+    let tools = if request.tools.is_empty() {
         None
     } else {
         Some(JsonValue::Array(
@@ -501,6 +501,9 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     }
     if let Some(choice) = &request.tool_choice {
         let choice = match choice {
+            ToolChoice::None if !request.tools.is_empty() => {
+                Some(json::object([("type", s("none"))]))
+            }
             ToolChoice::None => None,
             ToolChoice::Auto => Some(json::object([("type", s("auto"))])),
             ToolChoice::Required => Some(json::object([("type", s("any"))])),

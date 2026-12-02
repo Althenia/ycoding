@@ -130,6 +130,25 @@ fn request_lowering_and_catalog_options_reach_wire() {
 }
 
 #[test]
+fn none_choice_retains_function_declarations() {
+    let mut request = request();
+    request.messages.push(Message::user("Hello"));
+    request.tools.push(tool(
+        r#"{"type":"object","properties":{"query":{"type":"string"}}}"#,
+    ));
+    let original = Gemini.lower(&request).unwrap();
+    request.tool_choice = Some(ToolChoice::None);
+    let disabled = Gemini.lower(&request).unwrap();
+    let original: serde_json::Value = serde_json::from_str(&stringify_json(&original)).unwrap();
+    let disabled: serde_json::Value = serde_json::from_str(&stringify_json(&disabled)).unwrap();
+    assert_eq!(original["tools"], disabled["tools"]);
+    assert_eq!(
+        disabled["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+}
+
+#[test]
 fn tools_schema_projection_and_none_choice() {
     let mut request = request();
     request.messages.push(Message::user("Use the tool."));
@@ -147,12 +166,9 @@ fn tools_schema_projection_and_none_choice() {
         );
     }
     request.tool_choice = Some(ToolChoice::None);
-    assert_eq!(
-        Gemini.lower(&request).unwrap(),
-        value(
-            r#"{"contents":[{"role":"user","parts":[{"text":"Use the tool."}]}],"toolConfig":{"functionCallingConfig":{"mode":"NONE"}}}"#
-        )
-    );
+    let lowered = stringify_json(&Gemini.lower(&request).unwrap());
+    assert!(lowered.contains("\"functionDeclarations\""));
+    assert!(lowered.contains(r#""toolConfig":{"functionCallingConfig":{"mode":"NONE"}}"#));
     request.tools.clear();
     assert_eq!(
         Gemini.lower(&request).unwrap(),

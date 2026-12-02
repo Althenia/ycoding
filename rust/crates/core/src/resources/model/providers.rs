@@ -77,6 +77,13 @@ impl ProviderContext {
         if info.provider_id.is_retired() {
             return Err(Error::ProviderRetired);
         }
+        if info.package.as_ref().and_then(|value| value.as_str())
+            == Some(auth::claude::sdk::PACKAGE)
+            || selected
+                .is_some_and(|selected| auth::claude::ensure_inference_profile(selected).is_err())
+        {
+            return super::from_catalog_model_with_claude(info, value, selected, claude);
+        }
         if family(info.package.as_ref().ok_or(Error::UnsupportedPackage)?)?
             == ProviderFamily::Cursor
         {

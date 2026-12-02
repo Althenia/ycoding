@@ -322,15 +322,6 @@ impl Rig {
         replies: Vec<&'static str>,
         tools: impl FnOnce(&Path, &ycoding_store::Client) -> Arc<Registry>,
     ) -> Self {
-        Self::with_mode(fake, replies, tools, Mode::Parallel).await
-    }
-
-    pub async fn with_mode(
-        fake: Arc<Fake>,
-        replies: Vec<&'static str>,
-        tools: impl FnOnce(&Path, &ycoding_store::Client) -> Arc<Registry>,
-        mode: Mode,
-    ) -> Self {
         let root = Root::new();
         let scratch = Root::new();
         let store = file_store(&root);
@@ -378,7 +369,7 @@ impl Rig {
         };
         let engine = Engine::new(
             Settings {
-                mode,
+                mode: Mode::Parallel,
                 steps: 2,
                 recall_limit: 5,
                 ..Settings::default()

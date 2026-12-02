@@ -67,7 +67,7 @@ pub(super) fn project(
         .collect::<BTreeSet<_>>();
     relationships.extend(signals.replacement.iter().cloned());
     let stale_after = match &meta.stale_after {
-        Deadline::Absent | Deadline::NonExpiring => None,
+        Deadline::Absent => None,
         Deadline::At(deadline) => Some(deadline.timestamp() - 1),
         Deadline::Malformed(_) => Some(i64::MIN),
     };

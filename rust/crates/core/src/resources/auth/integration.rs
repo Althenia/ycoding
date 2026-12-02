@@ -677,6 +677,25 @@ impl Registry {
         time: i64,
         rejected_access_token: Option<&LosslessString>,
     ) -> Result<Snapshot, Error> {
+        self.snapshot_inner(connection, time, rejected_access_token, false)
+            .await
+    }
+
+    pub(crate) async fn snapshot_for_inference(
+        &self,
+        connection: connection::Info,
+        time: i64,
+    ) -> Result<Snapshot, Error> {
+        self.snapshot_inner(connection, time, None, true).await
+    }
+
+    async fn snapshot_inner(
+        &self,
+        connection: connection::Info,
+        time: i64,
+        rejected_access_token: Option<&LosslessString>,
+        inference: bool,
+    ) -> Result<Snapshot, Error> {
         if let connection::Info::Env(env) = &connection {
             let value = env
                 .name
@@ -715,6 +734,23 @@ impl Registry {
             });
         };
         ensure_supported(stored.integration_id().as_str().unwrap_or_default())?;
+        if inference && let Err(error) = super::claude::ensure_inference_profile(&stored) {
+            if error != Error::ClaudeCliUnavailable
+                || self
+                    .0
+                    .claude
+                    .as_ref()
+                    .and_then(|host| host.accounts.sdk())
+                    .is_none()
+            {
+                return Err(error);
+            }
+            return Ok(Snapshot {
+                connection,
+                credential: Some(stored),
+                value: None,
+            });
+        }
         if let ycoding_schema::credential::Value::OAuth(value) = stored
             .secret()
             .domain()
@@ -1106,13 +1142,15 @@ impl Registry {
             super::Status::Complete => integration::AttemptStatus::Complete(attempt.time.clone()),
             super::Status::Expired => integration::AttemptStatus::Expired(attempt.time.clone()),
             _ => integration::AttemptStatus::Failed {
-                message: if attempt.status == super::Status::UnknownOutcome {
-                    Error::UnknownOutcome
-                } else {
-                    Error::Rejected
-                }
-                .to_string()
-                .into(),
+                message: attempt.message.clone().unwrap_or_else(|| {
+                    if attempt.status == super::Status::UnknownOutcome {
+                        Error::UnknownOutcome
+                    } else {
+                        Error::Rejected
+                    }
+                    .to_string()
+                    .into()
+                }),
                 time: attempt.time.clone(),
             },
         })
@@ -1258,6 +1296,18 @@ impl Registry {
                 };
                 let attempt = state.attempts.get_mut(id).expect("pending attempt");
                 if let Err(error) = &result {
+                    if matches!(
+                        error,
+                        Error::ClaudeCliMissing
+                            | Error::ClaudeCliProfileUnavailable
+                            | Error::ClaudeCliUnauthenticated
+                            | Error::ClaudeCliNonSubscription
+                            | Error::ClaudeCliIncompatible
+                            | Error::ClaudeCliLoginUnavailable
+                            | Error::ClaudeCliLoginTimedOut
+                    ) {
+                        attempt.message = Some(error.to_string().into());
+                    }
                     attempt.status = if *error == Error::UnknownOutcome {
                         super::Status::UnknownOutcome
                     } else {

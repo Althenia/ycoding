@@ -288,6 +288,7 @@ const BRANCH_MAP: &[(&str, &str)] = &[
 async fn test045_active_tool_manifest_matches_branch_map_and_agent_sets() {
     let world = tool_world();
     let roots = Roots::development(&world.fixture.root).unwrap();
+    roots.seed_user_prompts().unwrap();
     let agents =
         agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound).unwrap();
     let default = agents

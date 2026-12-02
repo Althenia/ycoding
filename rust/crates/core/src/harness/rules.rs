@@ -70,6 +70,14 @@ pub fn authorize(ceiling: &Ceiling, harness: &Harness, edit: &Edit) -> Result<()
         .items
         .get(&edit.component)
         .is_some_and(|items| items.iter().any(|item| item.key == edit.key));
+    if edit.key.starts_with("canonical:")
+        && (edit.key != super::CANONICAL_AGENTS
+            || edit.component != Component::SystemPrompt
+            || !exists
+            || !matches!(edit.op, Op::Set(_)))
+    {
+        return Err(Error::Denied("unsupported canonical resource edit".into()));
+    }
     let named = match edit.component {
         Component::Skills => Some(&ceiling.skills),
         Component::Subagents => Some(&ceiling.agents),

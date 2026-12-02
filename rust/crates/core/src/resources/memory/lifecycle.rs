@@ -47,35 +47,9 @@ pub fn prepare(id: &str, content: &str, authoring: &Authoring<'_>) -> Result<Dra
     if authoring.strict
         && !authoring
             .before
-            .is_some_and(|before| before.content == content)
+            .is_some_and(|before| same_meaning(before, &proposed))
     {
         require_complete(&proposed)?;
-        let old = authoring.before;
-        if !matches!(proposed.doc.yaml["generated"], Yaml::BadValue)
-            && !old.is_some_and(|before| {
-                before.doc.yaml["generated"] == proposed.doc.yaml["generated"]
-            })
-        {
-            return Err(Error::Rejected("generated-is-service-owned"));
-        }
-        if proposed
-            .summary
-            .meta
-            .verified
-            .iter()
-            .any(|event| !old.is_some_and(|before| before.summary.meta.verified.contains(event)))
-        {
-            return Err(Error::Rejected("verified-requires-evidence"));
-        }
-        for key in ["attester", "executor", "computation"] {
-            if !matches!(proposed.doc.yaml[key], Yaml::BadValue)
-                && !old.is_some_and(|before| {
-                    before.doc.yaml[key] == proposed.doc.yaml[key] && same_claim(before, &proposed)
-                })
-            {
-                return Err(Error::Rejected("attestation-is-service-owned"));
-            }
-        }
     }
     let content = stamp(&content, &proposed, authoring)?;
     let duplicate_of = match authoring.before {
@@ -115,15 +89,6 @@ fn require_complete(proposed: &Concept) -> Result<(), Error> {
             source.resource
         ));
     }
-    let ids = sources
-        .iter()
-        .filter_map(|source| source.id.as_deref())
-        .collect::<BTreeSet<_>>();
-    if ids.len() != sources.len() || okf::items(&proposed.doc.yaml["sources"]).iter().any(|source| {
-        !matches!(&source["id"], Yaml::String(id) if id.chars().all(|c| !c.is_whitespace() && c != ']'))
-    }) {
-        return incomplete("source IDs must be distinct strings that can be cited by footnote".into());
-    }
     let cited = references(&proposed.body);
     if let Some(id) = cited.iter().find(|id| {
         !sources
@@ -143,24 +108,11 @@ fn require_complete(proposed: &Concept) -> Result<(), Error> {
             "source {id} is never cited: reference it from a prose claim with a [^{id}] footnote; a definition line, an escaped token, inline code or a fenced block does not count"
         ));
     }
-    let verified = &proposed.doc.yaml["verified"];
-    if !matches!(verified, Yaml::Array(_) | Yaml::Hash(_)) {
-        return incomplete("an explicit verification state is required: use verified: [] when nothing was verified".into());
-    }
-    let events = &proposed.summary.meta.verified;
-    if okf::items(verified).len() != events.len()
-        || events
-            .iter()
-            .enumerate()
-            .any(|(index, event)| events[..index].contains(event))
-    {
-        return incomplete(
-            "verification events must have distinct, valid actors and timestamps".into(),
-        );
-    }
-    match proposed.summary.meta.stale_after {
-        okf::Deadline::At(_) | okf::Deadline::NonExpiring => {}
-        _ => return incomplete("choose exactly one freshness policy: a valid stale_after timestamp or x-ycoding-non-expiring: true".into()),
+    if !matches!(
+        proposed.doc.yaml["verified"],
+        Yaml::Array(_) | Yaml::Hash(_)
+    ) {
+        return incomplete("a managed write needs an explicit verified field: write verified: [] when nothing was verified".into());
     }
     if proposed
         .summary
@@ -419,19 +371,10 @@ fn same_meaning(left: &Concept, right: &Concept) -> bool {
             && mask_links(&left_body) == mask_links(&right_body))
 }
 
-fn same_claim(left: &Concept, right: &Concept) -> bool {
-    without_stamps(left) == without_stamps(right) && layout(&left.body) == layout(&right.body)
-}
-
 fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result<String, Error> {
-    let unchanged = |before: &Concept| {
-        if authoring.strict {
-            same_claim(before, proposed)
-        } else {
-            same_meaning(before, proposed)
-        }
-    };
-    let changed = authoring.before.is_some_and(|before| !unchanged(before));
+    let changed = authoring
+        .before
+        .is_some_and(|before| !same_meaning(before, proposed));
     if changed
         && authoring.before.is_some_and(|before| {
             proposed.summary.meta.verified.iter().any(|event| {
@@ -441,8 +384,7 @@ fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result
     {
         return Err(Error::Rejected("verification-not-older-than-edit"));
     }
-    let human_authored = !authoring.strict
-        && authoring.allow_human_actor
+    let human_authored = authoring.allow_human_actor
         && proposed
             .summary
             .meta
@@ -471,7 +413,9 @@ fn stamp(content: &str, proposed: &Concept, authoring: &Authoring<'_>) -> Result
             ),
         };
     }
-    let preserved = authoring.before.filter(|before| unchanged(before));
+    let preserved = authoring
+        .before
+        .filter(|before| same_meaning(before, proposed));
     match preserved {
         Some(before) if before.doc.yaml["generated"] != proposed.doc.yaml["generated"] => {
             let generated = before

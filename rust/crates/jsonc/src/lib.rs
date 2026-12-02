@@ -1,3 +1,9 @@
+use std::{
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use ycoding_schema::{JsonValue, LosslessString, parse_json, stringify_json};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -388,7 +394,7 @@ impl Parser {
     }
 }
 
-pub(super) fn parse(text: &str) -> Result<JsonValue, String> {
+pub fn parse(text: &str) -> Result<JsonValue, String> {
     let mut scanner = Scanner {
         units: text.encode_utf16().collect(),
         position: 0,
@@ -503,7 +509,7 @@ impl Syntax {
     }
 }
 
-pub(super) fn modify(text: &str, path: &[String], value: &JsonValue) -> Result<String, String> {
+pub fn modify(text: &str, path: &[String], value: &JsonValue) -> Result<String, String> {
     parse(text.trim_start_matches('\u{feff}'))?;
     let units = text.encode_utf16().collect::<Vec<_>>();
     let mut scanner = Scanner {
@@ -625,6 +631,59 @@ pub(super) fn modify(text: &str, path: &[String], value: &JsonValue) -> Result<S
         return Ok(updated);
     }
     Err("Missing path".into())
+}
+
+pub fn edit_file(file: &Path, edits: &[(Vec<String>, JsonValue)]) -> Result<JsonValue, String> {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => "{}".to_owned(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let updated = edits
+        .iter()
+        .try_fold(text, |text, (path, value)| modify(&text, path, value))?;
+    let updated = if updated.ends_with('\n') {
+        updated
+    } else {
+        updated + "\n"
+    };
+    let value = parse(updated.trim_start_matches('\u{feff}'))?;
+    write(file, updated.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
+fn write(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temporary = parent.join(format!(
+        ".{}.{}.{nanos}.tmp",
+        file.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("jsonc"),
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut handle = options.open(&temporary)?;
+    let result = handle
+        .write_all(bytes)
+        .and_then(|()| handle.sync_all())
+        .and_then(|()| fs::rename(&temporary, file));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn pretty(value: &JsonValue, indentation: &str, newline: &str) -> String {

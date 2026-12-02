@@ -29,7 +29,7 @@ impl Service {
 
     pub fn read(&self, quota: domain::Quota, input: &domain::Input) -> domain::Info {
         if self.closed.load(Ordering::Acquire) {
-            return failure();
+            return failure(None);
         }
         let inputs = [&input.daily, &input.monthly, &input.breakdown]
             .into_iter()
@@ -41,15 +41,15 @@ impl Service {
         {
             Ok(Some(prepared)) => prepared,
             Ok(None) => return domain::Info::Preparing,
-            Err(_) => return failure(),
+            Err(error) => return failure(Some(&error)),
         };
         let live = match domain::Live::decode(&self.activity.snapshot((self.clock)().1)) {
             Ok(live) => live,
-            Err(_) => return failure(),
+            Err(_) => return failure(None),
         };
         let mut reports = prepared.reports.into_iter();
         if self.closed.load(Ordering::Acquire) {
-            return failure();
+            return failure(None);
         }
         domain::Info::Ready(Box::new(domain::Ready {
             as_of: prepared.as_of,
@@ -70,8 +70,62 @@ impl Service {
     }
 }
 
-fn failure() -> domain::Info {
+fn failure(error: Option<&ycoding_store::Error>) -> domain::Info {
+    let message = match error {
+        Some(ycoding_store::Error::StorageBudgetExceeded) => {
+            "YCoding storage budget is exhausted. Reclaim storage and retry Usage."
+        }
+        Some(ycoding_store::Error::Record(error))
+            if matches!(
+                error.downcast_ref::<ycoding_store::analytics::Error>(),
+                Some(ycoding_store::analytics::Error::Store(
+                    ycoding_store::Error::StorageBudgetExceeded
+                ))
+            ) =>
+        {
+            "YCoding storage budget is exhausted. Reclaim storage and retry Usage."
+        }
+        Some(ycoding_store::Error::Record(error))
+            if matches!(
+                error.downcast_ref::<ycoding_store::analytics::Error>(),
+                Some(ycoding_store::analytics::Error::StorageBudgetExceeded)
+            ) =>
+        {
+            "Usage analytics storage budget is exhausted. Reclaim analytics storage and retry Usage."
+        }
+        _ => "Usage dashboard preparation failed",
+    };
     domain::Info::Error {
-        message: "Usage dashboard preparation failed".into(),
+        message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_errors_report_the_affected_storage_without_hiding_other_failures() {
+        let analytics = ycoding_store::Error::Record(Box::new(
+            ycoding_store::analytics::Error::StorageBudgetExceeded,
+        ));
+        for (error, expected) in [
+            (
+                &ycoding_store::Error::StorageBudgetExceeded,
+                "YCoding storage budget is exhausted. Reclaim storage and retry Usage.",
+            ),
+            (
+                &analytics,
+                "Usage analytics storage budget is exhausted. Reclaim analytics storage and retry Usage.",
+            ),
+            (
+                &ycoding_store::Error::Rejected("synthetic"),
+                "Usage dashboard preparation failed",
+            ),
+        ] {
+            assert!(
+                matches!(failure(Some(error)), domain::Info::Error { message } if message == expected.into())
+            );
+        }
     }
 }

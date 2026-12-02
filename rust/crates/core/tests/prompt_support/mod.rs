@@ -170,6 +170,10 @@ pub async fn world() -> PromptWorld {
         .unwrap(),
     );
     let context = Context {
+        system_prompt_paths: Some(generate::SystemPromptPaths {
+            configuration: roots.config.clone(),
+            repository: None,
+        }),
         configuration,
         registry: registry.clone(),
         skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
@@ -188,7 +192,9 @@ pub async fn world() -> PromptWorld {
 
 pub async fn effective_prompt(world: &PromptWorld, session: &str, agent_id: &str) -> String {
     let session_id = id(session);
-    let agent = agent::builtin::catalog(world.context.configuration.roots(), Scope::Bound)
+    let roots = world.context.configuration.roots();
+    roots.seed_user_prompts().unwrap();
+    let agent = agent::builtin::catalog(roots, Scope::Bound)
         .unwrap()
         .into_iter()
         .find(|agent| agent.id == agent_id.into())
@@ -215,7 +221,7 @@ pub async fn effective_prompt(world: &PromptWorld, session: &str, agent_id: &str
 }
 
 pub fn assert_swarm(text: &str) {
-    let rule = "Native delegation:\n- When your Session can delegate, run independent assignments together by default. Give each assignment one owner and never duplicate work. Keep indivisible work together.\n- The coordinating Session splits and assigns the work, makes decisions, clears blockers and integrates verified results within its authority. Members and subagents carry out and verify their assignments.\n- Project members use the same approach within their own scope when their Session can delegate.\n- Sequence only real dependencies and writes to the same file, ref or build output. Keep independent work moving while a dependency or approval is pending.\n- Follow the configured route, concurrency limits, Project boundaries and approval gates.";
+    let rule = "Native delegation:\n- When your Session can delegate, run independent assignments together by default. Give each assignment one owner and never duplicate work. Keep indivisible work together.\n- The coordinating Session splits and assigns the work, makes decisions, clears blockers and integrates verified results within its authority. Members and subagents carry out and verify their assignments.\n- Project members use the same approach within their own scope when their Session can delegate.\n- Sequence only real dependencies and writes to the same file, ref or build output. Keep independent work moving while a dependency or approval is pending. When only a background dependency remains, yield without tool calls and rely on its completion notification. Never use `ycoding api session.wait`, sleep, no-op calls, or CLI status loops as a substitute for a completion notification.\n- Follow the configured route, concurrency limits, Project boundaries and approval gates.";
     assert_eq!(
         text.matches(rule).count(),
         1,

@@ -78,6 +78,18 @@ fn walk(
         }
         if metadata.is_file() && kind != Kind::Skill && path.extension().is_some_and(|e| e == "md")
         {
+            use crate::resources::agent::prompts;
+            if kind == Kind::Agent && prompts::is_role_file(&path) {
+                let legacy = ancestors.len() == 2 && directory.ends_with("agents/builtin");
+                let canonical = ancestors.len() == 1
+                    && directory.ends_with("agents")
+                    && read_text(&path)?
+                        .and_then(|text| markdown::parse(&text).ok())
+                        .is_some_and(|prompt| prompts::is_builtin_role(&prompt.data));
+                if legacy || canonical {
+                    continue;
+                }
+            }
             files.push(path);
         }
     }

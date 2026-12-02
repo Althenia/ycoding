@@ -403,6 +403,8 @@ describe("Swarm prompt contract", () => {
       expect(system).toContain("Recorded ownership changes appear as handoffs, and results attach to tasks")
       expect(system).toMatch(/one writer per mutable scope/)
       expect(system).not.toContain("`project send`")
+      const followup = yield* requestFor(otherSessionID, "Check the new task input")
+      expect(systemText(followup)).toBe(system)
     }),
   )
 
@@ -440,6 +442,10 @@ describe("Swarm prompt contract", () => {
       expect(member).toMatch(/Project role: member.*own implementation and verification/)
       expect(member).toMatch(/Delegate only independent work to your own direct subagents/)
       expect(member).toMatch(/Report.*recorded supervisor/)
+      for (const system of [member, child]) {
+        expect(system).not.toContain("create member Sessions at the target repository")
+        expect(system).not.toContain("as a Project member Location")
+      }
       expect(child).toMatch(/Project role: subagent.*bounded result.*owning main Session/)
       expect(child).toContain("no Project authority")
       for (const system of [member, child])

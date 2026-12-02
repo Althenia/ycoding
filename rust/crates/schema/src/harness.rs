@@ -5,6 +5,12 @@ use crate::{
 
 crate::schema::literal_enum_type!(Stage,{Baseline=>"baseline",Propose=>"propose",Probe=>"probe",Compose=>"compose",Adopt=>"adopt"});
 crate::schema::literal_enum_type!(Mode,{Adaptive=>"adaptive",Parallel=>"parallel",Sequential=>"sequential",Disabled=>"disabled"});
+crate::schema::literal_enum_type!(RunOutcome, {
+    Succeeded => "succeeded",
+    PreparationFailed => "preparation-failed",
+    Failed => "failed",
+    Interrupted => "interrupted"
+});
 pub fn outcome(value: &JsonValue, path: &JsonPath) -> Result<LosslessString, DecodeError> {
     domain::bounded_string(value, 1, 64, path)
 }

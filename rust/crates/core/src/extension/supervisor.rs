@@ -113,7 +113,7 @@ pub struct Launch {
     pub cancellation: crate::tools::code_mode::Cancellation,
 }
 impl Launch {
-    fn admit(&self, action: &str, resources: &[String]) -> Result<(), Error> {
+    pub(super) fn admit(&self, action: &str, resources: &[String]) -> Result<(), Error> {
         let action = action.into();
         for resource in resources {
             let resource = resource.as_str().into();
@@ -277,6 +277,13 @@ impl Configuration {
             || self.grants.len() > 64
         {
             return Err(Error::InvalidConfiguration);
+        }
+        if self
+            .executable
+            .extension()
+            .is_some_and(|extension| extension == "rs")
+        {
+            return Err(Error::Permission);
         }
         if self.executable.extension().is_some_and(|extension| {
             ["js", "ts", "mjs", "cjs"]

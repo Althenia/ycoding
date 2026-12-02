@@ -417,6 +417,7 @@ const ROOT: Shape = Shape::Object(&[
     optional(
         "harness",
         Shape::Object(&[
+            optional("enabled", Shape::Bool),
             optional(
                 "mode",
                 Shape::Enum(&["adaptive", "parallel", "sequential", "disabled"]),
@@ -455,10 +456,6 @@ const ROOT: Shape = Shape::Object(&[
             optional("latency_days", POSITIVE),
             optional("incident_days", POSITIVE),
         ]),
-    ),
-    optional(
-        "recall",
-        Shape::Object(&[optional("automatic_budget_tokens", NONNEGATIVE)]),
     ),
     optional(
         "memory",

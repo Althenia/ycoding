@@ -341,16 +341,31 @@ impl Fixture {
 
 #[tokio::test]
 async fn absent_disabled_profile_or_scope_replacement_rejects_existing_factory_before_file_io() {
-    for content in [
-        "{}",
-        r#"{"account_connectors":{"chatgpt":{"enabled":false}}}"#,
-        r#"{"account_connectors":{"chatgpt":{"enabled":true,"profile":"other"}}}"#,
-        r#"{"account_connectors":{"chatgpt":{"enabled":true,"profile":"work","connectors":{"mail":"deny"}}}}"#,
+    // Absent, disabled and foreign-profile configuration also refuse a fresh
+    // factory. A connector-policy replacement retires the captured scope, but
+    // the Library is gated only by `enabled` and `profile`, so a fresh factory
+    // that captures the replaced scope is admitted.
+    for (content, fresh) in [
+        ("{}", false),
+        (
+            r#"{"account_connectors":{"chatgpt":{"enabled":false}}}"#,
+            false,
+        ),
+        (
+            r#"{"account_connectors":{"chatgpt":{"enabled":true,"profile":"other"}}}"#,
+            false,
+        ),
+        (
+            r#"{"account_connectors":{"chatgpt":{"enabled":true,"profile":"work","connectors":{"mail":"deny"}}}}"#,
+            true,
+        ),
     ] {
         let f = Fixture::new().await;
         std::fs::write(f.root.join("project/ycoding.json"), content).unwrap();
         assert!(f.factory.open(f.owner("retired")).await.is_err());
-        assert!(library_factory(f.input()).await.is_err());
+        let replacement = library_factory(f.input()).await;
+        assert_eq!(replacement.is_ok(), fresh, "{content}");
+        drop(replacement);
         assert!(f.routes().is_empty());
         f.finish().await;
     }

@@ -1,5 +1,6 @@
 use super::{history::Entry, key, model_history, store::Service};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
     sync::Arc,
@@ -428,9 +429,6 @@ impl Service {
             return Ok(Pruned::default());
         };
         drop(snapshot);
-        if !self.prepare_history_pruning(now).await? {
-            return Ok(Pruned::default());
-        }
         let target = Arc::new(Target {
             session: id.as_lossless().clone(),
             digest: checkpoint.manifest_digest,
@@ -439,49 +437,80 @@ impl Service {
             job: checkpoint.job,
             state: checkpoint.state,
         });
-        let messages = self
-            .batches(target.clone(), active.clone(), |tx, target, after| {
-                let first = first_user(tx, &target.session)?;
-                let forks = fork_points(tx, &target.session)?;
-                prune_messages(
-                    tx,
-                    &target.session,
-                    target.through,
-                    after,
-                    MESSAGE_BATCH,
-                    |row| {
-                        row.type_.as_str() == Some("compaction")
-                            || first.as_ref() == Some(&row.id)
-                            || forks.contains(&row.id)
-                    },
-                )
-            })
-            .await?;
+        let mut backup_ready = false;
+        let Some(messages) = self
+            .batches(
+                target.clone(),
+                active.clone(),
+                now,
+                &mut backup_ready,
+                |tx, target, after, retain| {
+                    let first = first_user(tx, &target.session)?;
+                    let forks = fork_points(tx, &target.session)?;
+                    prune_messages(
+                        tx,
+                        &target.session,
+                        target.through,
+                        after,
+                        MESSAGE_BATCH,
+                        |row| {
+                            retain(
+                                row.type_.as_str() == Some("compaction")
+                                    || first.as_ref() == Some(&row.id)
+                                    || forks.contains(&row.id),
+                            )
+                        },
+                    )
+                },
+            )
+            .await?
+        else {
+            return Ok(Pruned::default());
+        };
         let plan = Arc::new(event_plan(&self.client.snapshot()?, id, &target, now)?);
         let events = self
-            .batches(target, active, move |tx, target, after| {
-                let mut plan = (*plan).clone();
-                kept_messages(tx, target, &mut plan)?;
-                prune_events(
-                    tx,
-                    &target.session,
-                    plan.floor,
-                    after,
-                    EVENT_BATCH,
-                    |event| !deletable(event, &plan),
-                )
-            })
-            .await?;
+            .batches(
+                target,
+                active,
+                now,
+                &mut backup_ready,
+                move |tx, target, after, retain| {
+                    let mut plan = (*plan).clone();
+                    kept_messages(tx, target, &mut plan)?;
+                    prune_events(
+                        tx,
+                        &target.session,
+                        plan.floor,
+                        after,
+                        EVENT_BATCH,
+                        |event| retain(!deletable(event, &plan)),
+                    )
+                },
+            )
+            .await?
+            .unwrap_or_default();
         if messages > 0 || events > 0 {
             self.reclaim_history().await?;
         }
         Ok(Pruned { messages, events })
     }
 
-    async fn batches<F, S>(&self, target: Arc<Target>, active: F, step: S) -> Result<usize, Error>
+    async fn batches<F, S>(
+        &self,
+        target: Arc<Target>,
+        active: F,
+        now: i64,
+        backup_ready: &mut bool,
+        step: S,
+    ) -> Result<Option<usize>, Error>
     where
         F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
-        S: Fn(&mut Write<'_>, &Target, Option<&IndexCursor>) -> Result<PruneBatch, Error>
+        S: Fn(
+                &mut Write<'_>,
+                &Target,
+                Option<&IndexCursor>,
+                &dyn Fn(bool) -> bool,
+            ) -> Result<PruneBatch, Error>
             + Clone
             + Send
             + 'static,
@@ -490,22 +519,37 @@ impl Service {
         let mut after = None;
         loop {
             let (target, active, step, cursor) =
-                (target.clone(), active.clone(), step.clone(), after.take());
+                (target.clone(), active.clone(), step.clone(), after.clone());
+            let ready = *backup_ready;
             let batch = self
                 .client
                 .submit(move |tx| {
                     if !eligible(tx, &target, &active())? {
                         return Ok(None);
                     }
-                    step(tx, &target, cursor.as_ref()).map(Some)
+                    let found = Cell::new(false);
+                    let batch = step(tx, &target, cursor.as_ref(), &|retain| {
+                        if !ready && !retain {
+                            found.set(true);
+                        }
+                        !ready || retain
+                    })?;
+                    Ok(Some((batch, found.get())))
                 })?
                 .await?;
-            let Some(batch) = batch else {
-                return Ok(deleted);
+            let Some((batch, needs_backup)) = batch else {
+                return Ok(Some(deleted));
             };
+            if needs_backup {
+                if !self.prepare_history_pruning(now).await? {
+                    return Ok(None);
+                }
+                *backup_ready = true;
+                continue;
+            }
             deleted += batch.deleted;
             let Some(next) = batch.next else {
-                return Ok(deleted);
+                return Ok(Some(deleted));
             };
             after = Some(next);
             tokio::task::yield_now().await;

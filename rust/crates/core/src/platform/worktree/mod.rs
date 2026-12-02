@@ -91,22 +91,30 @@ pub fn list(service: &Service, repository: &Repository) -> Result<Vec<Worktree>,
         .collect())
 }
 
+pub fn repository_key(
+    repository: &Repository,
+    operation: &'static str,
+    directory: &Path,
+) -> Result<String, Error> {
+    let common = fs::canonicalize(&repository.common_directory)
+        .map_err(|e| error(operation, directory, e.to_string()))?;
+    let hash: String = digest(&SHA256, path_text(&common, operation)?.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("repo_{hash}"))
+}
+
 pub fn managed_destination(
     data: &Path,
     repository: &Repository,
     name: &str,
 ) -> Result<PathBuf, Error> {
     validate_name(name, data)?;
-    let common = fs::canonicalize(&repository.common_directory)
-        .map_err(|e| error("create", data, e.to_string()))?;
-    let hash: String = digest(&SHA256, path_text(&common, "create")?.as_bytes())
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     Ok(data
         .join("worktrees")
-        .join(format!("repo_{hash}"))
+        .join(repository_key(repository, "create", data)?)
         .join(name))
 }
 

@@ -21,9 +21,6 @@ use ycoding_schema::{
 
 fn settings() -> Settings {
     Settings {
-        version: "2.1.316".into(),
-        entrypoint: "sdk-cli".into(),
-        user_agent: "claude-cli/2.1.316 (external, sdk-cli)".into(),
         beta_flags: String::new(),
         debug_file: None,
     }
@@ -31,8 +28,6 @@ fn settings() -> Settings {
 fn body(raw: &str) -> serde_json::Value {
     serde_json::from_str(&stringify_json(&claude_code::transform_body(
         parse_json(raw).unwrap(),
-        &settings(),
-        None,
     )))
     .unwrap()
 }
@@ -54,7 +49,7 @@ fn markers(value: &serde_json::Value) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() {
+fn managed_headers_keep_auth_and_betas_without_emulating_cli_identity() {
     let incoming = HeaderMap::from_iter([
         (
             reqwest::header::HeaderName::from_static("x-api-key"),
@@ -88,19 +83,21 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
     assert!(headers["authorization"].is_sensitive());
     assert!(!headers.contains_key("x-api-key"));
     assert_eq!(headers["anthropic-version"], "2023-06-01");
-    assert_eq!(headers["x-app"], "cli");
-    assert_eq!(headers["anthropic-dangerous-direct-browser-access"], "true");
-    assert_eq!(
-        headers["user-agent"],
-        "claude-cli/2.1.316 (external, sdk-cli)"
-    );
-    assert_eq!(headers["x-claude-code-session-id"], "ses_fixed");
+    for name in [
+        "x-app",
+        "user-agent",
+        "x-claude-code-session-id",
+        "x-stainless-lang",
+        "anthropic-dangerous-direct-browser-access",
+    ] {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+    assert_eq!(headers["x-session-id"], "ses_fixed");
     assert_eq!(headers["x-client-request-id"].to_str().unwrap().len(), 36);
     assert_eq!(headers["x-stainless-timeout"], "42");
-    assert_eq!(headers["x-stainless-lang"], "js");
     assert_eq!(
         headers["anthropic-beta"],
-        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
+        "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
     );
     let excluded = BTreeSet::from(["interleaved-thinking-2025-05-14".into()]);
     let betas = claude_code::model_betas(
@@ -112,29 +109,15 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
     assert!(!betas.iter().any(|beta| beta.starts_with("effort-")
         || beta.starts_with("context-1m")
         || beta.starts_with("interleaved-")));
-    let expected = [
-        ("x-stainless-lang", "js"),
-        ("x-stainless-runtime", "node"),
-        ("x-stainless-package-version", "0.128.0"),
-        ("x-stainless-runtime-version", "v26.3.0"),
-        ("x-stainless-retry-count", "0"),
-        ("x-stainless-timeout", "600"),
-        (
-            "x-stainless-arch",
-            match std::env::consts::ARCH {
-                "aarch64" => "arm64",
-                "x86_64" => "x64",
-                arch => arch,
-            },
-        ),
-        (
-            "x-stainless-os",
-            match std::env::consts::OS {
-                "macos" => "MacOS",
-                "windows" => "win32",
-                os => os,
-            },
-        ),
+    let identity_headers = [
+        "x-stainless-lang",
+        "x-stainless-runtime",
+        "x-stainless-package-version",
+        "x-stainless-runtime-version",
+        "x-stainless-retry-count",
+        "x-stainless-timeout",
+        "x-stainless-arch",
+        "x-stainless-os",
     ];
     let credentials = Credentials {
         access_token: Secret::new("fixture-access"),
@@ -148,10 +131,10 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
         &BTreeSet::new(),
     )
     .unwrap();
-    for (name, value) in expected {
-        assert_eq!(defaults[name], value, "{name}");
+    for name in identity_headers {
+        assert!(!defaults.contains_key(name), "{name}");
     }
-    let overrides = HeaderMap::from_iter(expected.iter().map(|(name, _)| {
+    let overrides = HeaderMap::from_iter(identity_headers.iter().map(|name| {
         (
             reqwest::header::HeaderName::from_static(name),
             HeaderValue::from_static("explicit-value"),
@@ -165,75 +148,31 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
         &BTreeSet::new(),
     )
     .unwrap();
-    for (name, _) in expected {
+    for name in identity_headers {
         assert_eq!(preserved[name], "explicit-value", "{name}");
     }
 }
 
 #[test]
-fn billing_uses_javascript_code_units_and_durable_sample_across_compaction() {
-    assert_eq!(claude_code::billing_sample(&"hello".into()), "o00".into());
-    assert_eq!(
-        claude_code::billing_sample(&"abc😀de😀fghijklmnop".into())
-            .code_units()
-            .next(),
-        Some(0xde00)
-    );
-    let raw = |text: &str| {
-        parse_json(&serde_json::json!({"model":"claude-opus-5", "messages":[{"role":"user","content":text}]}).to_string()).unwrap()
-    };
-    let before = claude_code::transform_body(
-        raw("original durable user text"),
-        &settings(),
-        Some(&"dur".into()),
-    );
-    let after = claude_code::transform_body(
-        raw("<conversation-checkpoint>compacted</conversation-checkpoint>"),
-        &settings(),
-        Some(&"dur".into()),
-    );
-    let before: serde_json::Value = serde_json::from_str(&stringify_json(&before)).unwrap();
-    let after: serde_json::Value = serde_json::from_str(&stringify_json(&after)).unwrap();
-    assert_eq!(before["system"], after["system"]);
-    assert_eq!(
-        before["system"][0]["text"],
-        "x-anthropic-billing-header: cc_version=2.1.316.0dc; cc_entrypoint=sdk-cli;"
-    );
+fn genuine_system_and_user_roles_are_preserved_without_identity_injection() {
+    let original = serde_json::json!({"model":"claude-opus-5","system":[{"type":"text","text":"Real instructions"}],"messages":[{"role":"user","content":"Real request"}]});
+    let transformed = body(&original.to_string());
+    assert_eq!(transformed, original);
     assert!(
-        !before["system"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("cch=")
-    );
-    assert_ne!(
-        claude_code::transform_body(raw("original durable user text"), &settings(), None),
-        claude_code::transform_body(
-            raw("<conversation-checkpoint>compacted</conversation-checkpoint>"),
-            &settings(),
-            None
-        )
+        body(r#"{"messages":[{"role":"user","content":"Continue"}]}"#)
+            .get("system")
+            .is_none()
     );
 }
 
 #[test]
-fn cached_system_identity_tools_and_history_are_translated_without_ttl_changes() {
+fn cached_system_tools_and_history_keep_ttl_and_roles() {
     for ttl in ["5m", "1h"] {
-        let original = serde_json::json!({"model":"claude-opus-5", "system":[{"type":"text","text":"x-anthropic-billing-header: stale"},{"type":"text","text":format!("{}\n\nstable system",claude_code::IDENTITY),"cache_control":{"type":"ephemeral","ttl":ttl}}], "tools":[{"name":"lookup","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":ttl}}], "messages":[{"role":"user","content":"use lookup"},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}]});
+        let original = serde_json::json!({"model":"claude-opus-5", "system":[{"type":"text","text":"stable system","cache_control":{"type":"ephemeral","ttl":ttl}}], "tools":[{"name":"lookup","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":ttl}}], "messages":[{"role":"user","content":"use lookup"},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}]});
         let transformed = body(&original.to_string());
         assert_eq!(markers(&transformed), markers(&original));
-        assert_eq!(transformed["system"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            transformed["system"][1],
-            serde_json::json!({"type":"text","text":claude_code::IDENTITY})
-        );
-        assert_eq!(
-            transformed["messages"][0]["content"][0]["text"],
-            "stable system"
-        );
-        assert_eq!(
-            transformed["messages"][0]["content"][0]["cache_control"]["ttl"],
-            ttl
-        );
+        assert_eq!(transformed["system"], original["system"]);
+        assert_eq!(transformed["messages"][0], original["messages"][0]);
         assert_eq!(transformed["tools"][0]["name"], "mcp_Lookup");
         assert_eq!(
             transformed["messages"][1]["content"][0]["name"],
@@ -256,7 +195,7 @@ fn haiku_removes_effort_only_and_system_without_user_is_retained() {
         transformed["output_config"],
         serde_json::json!({"format":{"type":"json_schema"}})
     );
-    assert_eq!(transformed["system"][2]["text"], "instructions");
+    assert_eq!(transformed["system"][0]["text"], "instructions");
     let transformed = body(
         r#"{"model":"claude-haiku-4-5","thinking":{"effort":"high"},"output_config":{"effort":"high"}}"#,
     );
@@ -443,7 +382,6 @@ struct FixtureAccount {
     forced: Mutex<Vec<bool>>,
     rotated: Option<&'static str>,
     unavailable: bool,
-    samples: Mutex<Vec<String>>,
     observations: Mutex<Vec<Observation>>,
     observer_fails: bool,
     bindings: Mutex<BTreeSet<String>>,
@@ -496,10 +434,6 @@ impl Account for FixtureAccount {
             })
         })
     }
-    fn billing_sample(&self, session: &str) -> Option<LosslessString> {
-        self.samples.lock().unwrap().push(session.into());
-        (session == "ses_durable").then(|| "dur".into())
-    }
     fn observe(&self, observation: Observation) -> Result<(), claude_code::ObservationError> {
         self.observations.lock().unwrap().push(observation);
         if self.observer_fails {
@@ -510,7 +444,7 @@ impl Account for FixtureAccount {
 }
 
 #[test]
-fn claude_code_keeps_billing_and_marked_prefix_when_runtime_state_changes() {
+fn claude_code_preserves_system_and_marked_prefix_when_runtime_state_changes() {
     let route = claude_code::route(Arc::new(FixtureAccount::default()), settings());
     let mut request = Request::new(route.model("claude-sonnet-4-5"));
     request.system = vec!["Stable instructions".into()];
@@ -1064,7 +998,7 @@ async fn streaming_flow_restores_names_usage_and_best_effort_observation() {
     assert!(
         requests
             .iter()
-            .all(|request| request.contains("x-claude-code-session-id: ses_durable"))
+            .all(|request| !request.contains("x-claude-code-session-id:"))
     );
     let bodies: Vec<serde_json::Value> = requests
         .iter()
@@ -1074,10 +1008,6 @@ async fn streaming_flow_restores_names_usage_and_best_effort_observation() {
     assert_eq!(
         markers(&bodies[0]),
         [serde_json::json!({"type":"ephemeral","ttl":"1h"})]
-    );
-    assert_eq!(
-        *account.samples.lock().unwrap(),
-        ["ses_durable", "ses_durable"]
     );
     assert_eq!(account.observations.lock().unwrap().len(), 2);
 }

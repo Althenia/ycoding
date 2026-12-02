@@ -33,7 +33,6 @@ pub(super) struct Query<'a> {
     pub limit: usize,
     pub type_: Option<&'a str>,
     pub tag: Option<&'a str>,
-    pub automatic: bool,
 }
 
 pub(super) fn rank(
@@ -99,17 +98,22 @@ pub(super) fn rank(
         limit: query.limit,
         ..RecallQuery::default()
     };
-    let ranked = if query.automatic {
-        retriever.search(&request)
-    } else {
-        retriever.search_with(
-            &request,
-            &Calibration {
-                bm25_floor: 0.0,
-                ..Calibration::default()
-            },
-        )
-    };
+    let ranked = retriever.search_with(
+        &request,
+        &Calibration {
+            bm25_floor: 0.0,
+            ..Calibration::default()
+        },
+    );
+    let automatic: HashMap<String, crate::resources::recall::candidate::Candidate> = retriever
+        .search(&RecallQuery {
+            limit: 50,
+            ..request
+        })
+        .candidates
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
     let by_id: HashMap<&str, &Concept> = concepts
         .iter()
         .map(|c| (c.summary.id.as_str(), c))
@@ -123,14 +127,14 @@ pub(super) fn rank(
                 .into_iter()
                 .find_map(|method| candidate.score(method))
                 .map_or(0.0, |score| score.score);
-            Some((concept, score, candidate))
+            Some((concept, score, automatic.get(&candidate.id).cloned()))
         })
-        .map(|(concept, score, candidate)| {
+        .map(|(concept, score, automatic)| {
             Ok(SearchHit {
                 summary: concept.summary.clone(),
                 score,
                 snippet: snippet(&concept.body, &matching)?,
-                candidate,
+                automatic,
             })
         })
         .collect()

@@ -374,6 +374,27 @@ fn chronological_system_updates_and_local_tool_fence() {
 }
 
 #[test]
+fn anthropic_none_keeps_tool_definitions_and_cache_breakpoints() {
+    let route = Route::anthropic();
+    let mut request = Request::new(route.model("claude-opus-5"));
+    request.tools = vec![tool("lookup")];
+    request.messages = vec![Message::user("Hello")];
+    let ordinary: serde_json::Value =
+        serde_json::from_str(&route.prepare(&request).unwrap().encoded_body).unwrap();
+    request.tool_choice = Some(ToolChoice::None);
+    let disabled: serde_json::Value =
+        serde_json::from_str(&route.prepare(&request).unwrap().encoded_body).unwrap();
+    assert_eq!(ordinary["tools"], disabled["tools"]);
+    assert_eq!(ordinary["system"], disabled["system"]);
+    assert_eq!(disabled["tool_choice"], serde_json::json!({"type":"none"}));
+    request.tools.clear();
+    let empty: serde_json::Value =
+        serde_json::from_str(&route.prepare(&request).unwrap().encoded_body).unwrap();
+    assert!(empty.get("tools").is_none());
+    assert!(empty.get("tool_choice").is_none());
+}
+
+#[test]
 fn tool_choice_schema_projection_and_overlays() {
     let mut route = Route::anthropic();
     route.auth = Auth::header("x-api-key", Credential::value("test-secret"));
@@ -397,13 +418,9 @@ fn tool_choice_schema_projection_and_overlays() {
     assert!(route.prepare(&request).is_err());
     request.http.body = None;
     request.tool_choice = Some(ToolChoice::None);
-    assert!(
-        !route
-            .prepare(&request)
-            .unwrap()
-            .encoded_body
-            .contains("\"tools\"")
-    );
+    let disabled = route.prepare(&request).unwrap().encoded_body;
+    assert!(disabled.contains("\"tools\""));
+    assert!(disabled.contains("\"tool_choice\":{\"type\":\"none\"}"));
     request.tool_choice = Some(ToolChoice::Tool("".into()));
     assert!(route.prepare(&request).is_err());
     let debug = format!("{prepared:?} {:?}", route.auth);
@@ -566,6 +583,36 @@ fn public_openai_responses_endpoint_marks_every_candidate_without_prefix_reserve
             assert!(request.system[0].cache.is_some());
         }
     }
+}
+
+#[test]
+fn public_responses_keeps_early_wire_breakpoints_when_recall_changes() {
+    let route = Route::openai_responses();
+    let mut request = gpt_request(route.clone(), None, 70, "implicit");
+    request.tools.push(tool("lookup"));
+    let wire = |request: &Request| -> serde_json::Value {
+        serde_json::from_str(&route.prepare(request).unwrap().encoded_body).unwrap()
+    };
+    let mut recall = Message::user("First repository reference");
+    recall.volatile = true;
+    request.messages.push(recall);
+    let first = wire(&request);
+    request.messages.pop();
+    request.messages.extend([
+        Message::assistant(vec![Part::Text("First answer".into())]),
+        Message::user("Next question"),
+    ]);
+    let mut recall = Message::user("Second repository reference");
+    recall.volatile = true;
+    request.messages.push(recall);
+    let second = wire(&request);
+    let prior = first["input"].as_array().unwrap();
+    assert_eq!(prior.len(), 72);
+    assert_eq!(&second["input"].as_array().unwrap()[..71], &prior[..71]);
+    assert!(prior[70].to_string().contains("prompt_cache_breakpoint"));
+    assert!(!prior[71].to_string().contains("prompt_cache_breakpoint"));
+    assert_eq!(first["tools"], second["tools"]);
+    assert_eq!(second["prompt_cache_options"]["mode"], "explicit");
 }
 
 #[test]

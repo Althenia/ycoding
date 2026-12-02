@@ -485,27 +485,27 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
         (
             Role::Master,
             false,
-            "58a678afc4f5b99b35cc9df579554f1006930fd3c2b9b59904148fe8846c63a7",
+            "e7cb8484e7952beb6e9b2a20d64ced2dea230ef3121bc71ae4144b38f037fdff",
         ),
         (
             Role::Master,
             true,
-            "58a678afc4f5b99b35cc9df579554f1006930fd3c2b9b59904148fe8846c63a7",
+            "e7cb8484e7952beb6e9b2a20d64ced2dea230ef3121bc71ae4144b38f037fdff",
         ),
         (
             Role::Supervisor,
             false,
-            "6d9b365d243ed971967957f0aa12013ab4935f2dbd03abdba2a37b0cd1280819",
+            "d591463b420d04f3e952764315bb59458e9114ae2b6220378dfb56a7aaf4634a",
         ),
         (
             Role::Supervisor,
             true,
-            "6d9b365d243ed971967957f0aa12013ab4935f2dbd03abdba2a37b0cd1280819",
+            "d591463b420d04f3e952764315bb59458e9114ae2b6220378dfb56a7aaf4634a",
         ),
         (
             Role::Executor,
             false,
-            "b31221e82e775fc96373970c10b56e881f9cd59c8664151886cb2b61930420e6",
+            "19f029ca25f6332f93ddf1d4e309865a91a9d854d3b7eeb8ce8a77a9bd5bd7b3",
         ),
         (
             Role::Executor,
@@ -527,7 +527,7 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
             let expected = if coordinating {
                 "c041987d38cfa740ce9e90c29299b41eaa18739ac350226615b89c0276e3d410"
             } else {
-                "b4919c404013baa7fbb2ccb7752d428b16ca9f023f98942167c2de087be39149"
+                "702cc8a3ee2a0bef70ec1f7e800540735233929ac31833b1048770a72c6e5563"
             };
             assert_eq!(
                 digest(&(source.changed)(&previous, &value).unwrap()),
@@ -645,7 +645,6 @@ fn project_owners_and_executors_recover_within_their_roles_before_escalating_unr
         for rule in [
             "Follow explicit directives without arguing; state a verified technical risk plainly once if needed, then execute the chosen direction.",
             "Work fast, reliably, and proactively toward the goal: decide reversible local choices from evidence and exhaust compliant local diagnosis and recovery on errors, conflicts, and failing checks before escalating.",
-            "Use live evidence and permitted tools to settle routine choices within your authority.",
             "Keep independent authorized work moving while an affected lane waits.",
             "Report a blocker only after reasonable recovery, naming the blocked action and target, verified evidence, and the decision or input needed.",
             "Honor explicit pauses and cancellations.",
@@ -656,13 +655,18 @@ fn project_owners_and_executors_recover_within_their_roles_before_escalating_unr
         ] {
             once(&value, rule);
         }
+        let text = value.as_str().unwrap();
+        assert_eq!(
+            text.contains("As the recorded owner, detect stuck, hung or looping work"),
+            role != Role::Executor
+        );
+        assert!(!text.contains("recover stalled or failed owned members"));
         let recovery = if role == Role::Executor {
             "Resolve recoverable conflicts and failing checks before escalating. Drive the assignment to verified completion without waiting for status nudges or extra approvals."
         } else {
             "Have member owners resolve recoverable conflicts and failing checks before escalating. Drive assignments to verified completion without status nudges or extra approvals."
         };
         once(&value, recovery);
-        let text = value.as_str().unwrap();
         assert!(
             text.find(recovery).unwrap()
                 < text

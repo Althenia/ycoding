@@ -198,7 +198,7 @@ fn lower(request: &Request) -> Result<JsonValue, Error> {
             )]),
         );
     }
-    let tools_enabled = !request.tools.is_empty() && request.tool_choice != Some(ToolChoice::None);
+    let tools_enabled = !request.tools.is_empty();
     if tools_enabled {
         let declarations = request
             .tools

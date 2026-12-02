@@ -147,9 +147,14 @@ impl Service {
         let snapshot = match connection {
             Some(connection) => Some(
                 self.integrations
-                    .snapshot(connection, chrono::Utc::now().timestamp_millis())
+                    .snapshot_for_inference(connection, chrono::Utc::now().timestamp_millis())
                     .await
-                    .map_err(|_| unavailable("Generation credentials are unavailable"))?,
+                    .map_err(|error| match error {
+                        super::credential::Error::ClaudeCliUnavailable => {
+                            unavailable(super::auth::claude::CLI_REQUIRED)
+                        }
+                        _ => unavailable("Generation credentials are unavailable"),
+                    })?,
             ),
             None => None,
         };
@@ -168,6 +173,22 @@ impl Service {
                 })
         {
             return Err(profile_error());
+        }
+        if selection
+            .as_ref()
+            .and_then(|selection| selection.profile.as_ref())
+            .is_none()
+            && snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.credential.as_ref())
+                .is_some_and(|row| {
+                    super::auth::claude::ensure_inference_profile(row)
+                        == Err(credential::Error::ClaudeCliUnavailable)
+                })
+        {
+            return Err(unavailable(
+                "Select the named Claude Code profile for this model",
+            ));
         }
         let contextual = catalog
             .for_connection(

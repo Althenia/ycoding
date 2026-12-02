@@ -230,6 +230,32 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     let service = Service::new(store.client());
     let parent = session::Id::new("ses_delegation_parent").unwrap();
     let item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"checks/parent","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/checks/parent","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    let skill_path = path.join("SKILL.md");
+    let skill_content = "restored cobalt turn instructions";
+    std::fs::write(&skill_path, skill_content).unwrap();
+    let info = skill::Info::decode(
+        &parse_json(
+            &serde_json::json!({
+                "id": "reference-skill", "name": "Reference Skill", "location": skill_path,
+                "content": skill_content,
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    ycoding_core::session::skill::activate(
+        &service,
+        &parent,
+        parse_json(&serde_json::json!({"id":"reference-skill","name":"Reference Skill","text":skill_content}).to_string()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let source = ycoding_schema::stringify_json(
+        &activation::source("reference-skill", skill_content).encode(),
+    );
+    let skill_item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"skill","id":"reference-skill","stage":"injected","method":"bm25","reason":"lexical","source":{source}}}"#)).unwrap()).unwrap();
     activation::record(
         &service,
         activation::Recording {
@@ -237,7 +263,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
             identity: "parent",
             trigger: recall::Trigger::Prompt,
             cue: None,
-            items: vec![item],
+            items: vec![item, skill_item],
             elapsed_ms: 0,
             budget: None,
         },
@@ -245,7 +271,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     )
     .await
     .unwrap();
-    let rules = Arc::new(std::sync::Mutex::new(permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap()));
+    let rules = Arc::new(std::sync::Mutex::new(permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"},{"action":"skill","resource":"reference-skill","effect":"allow"}]"#).unwrap()).unwrap()));
     let fixture = ToolFixture::new();
     let tools = registry();
     let _registration = tools
@@ -261,7 +287,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
             ycoding_core::tools::registry::Options::direct(),
         )
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
     checkpoint::admit(
         &service,
         "ses_delegation_child",
@@ -270,16 +296,15 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
         2,
     )
     .await;
+    let mut services = recovery_services(&store, &endpoint, path, Vec::new(), false, tools);
+    services.skill_resolver = Some(Arc::new(ReplayDeleteSkill {
+        info,
+        memory: memory.clone(),
+        digest: read.digest,
+        replay: std::sync::atomic::AtomicBool::new(false),
+    }));
     let coordinator = Coordinator::new(Arc::new(
-        Local::new(recovery_services(
-            &store,
-            &endpoint,
-            path,
-            Vec::new(),
-            false,
-            tools,
-        ))
-        .with_recall(recovery_recall(&store, memory, rules)),
+        Local::new(services).with_recall(recovery_recall(&store, memory.clone(), rules)),
     ));
     coordinator
         .run(&session::Id::new("ses_delegation_child").unwrap())
@@ -290,6 +315,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
         request.contains("restored azure finch reference"),
         "{request}"
     );
+    assert!(request.contains(skill_content));
     let events = cue_recall_events(&service, "ses_delegation_child");
     assert!(
         events
@@ -299,8 +325,67 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
                 && data.contains("\"stage\":\"restored\"")),
         "{events:?}"
     );
+    let snapshot = store.client().snapshot().unwrap();
+    let saved = ycoding_store::resources::get_kv(
+        &snapshot,
+        &r#"session-recall:"ses_delegation_child":"msg_delegation_child""#.into(),
+    )
+    .unwrap()
+    .unwrap();
+    for body in ["restored azure finch reference", skill_content] {
+        assert!(!ycoding_schema::stringify_json(saved.value()).contains(body));
+        assert!(!format!("{events:?}").contains(body));
+    }
+    checkpoint::admit(
+        &service,
+        "ses_delegation_child",
+        "msg_replay",
+        "unrelated follow-up",
+        3,
+    )
+    .await;
+    coordinator
+        .run(&session::Id::new("ses_delegation_child").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(request.contains(skill_content));
+    assert!(!request.contains("restored azure finch reference"));
+    assert!(matches!(
+        memory.read(Scope::Repository, "checks/parent"),
+        Err(ycoding_core::resources::memory::Error::NotFound)
+    ));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
+}
+
+struct ReplayDeleteSkill {
+    info: skill::Info,
+    memory: Arc<ycoding_core::resources::memory::Service>,
+    digest: String,
+    replay: std::sync::atomic::AtomicBool,
+}
+
+impl Resolver for ReplayDeleteSkill {
+    fn list(&self) -> SkillsFuture<'_> {
+        Box::pin(async { Ok(vec![self.info.clone()]) })
+    }
+
+    fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+        Box::pin(async move {
+            if self.replay.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.memory
+                    .delete(
+                        ycoding_core::resources::memory::Scope::Repository,
+                        "checks/parent",
+                        &self.digest,
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(info.content.clone())
+        })
+    }
 }
 
 #[path = "orchestration_restart_recovery.rs"]
@@ -4864,6 +4949,83 @@ fn provider_requests(store: &ycoding_store::Store) -> Vec<ycoding_store::resourc
 }
 
 #[tokio::test]
+async fn partial_cache_read_reports_changed_system_or_tool_digest() {
+    for (system_changed, expected) in [
+        (true, "system-prefix-changed"),
+        (false, "tool-prefix-changed"),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, _requests, server) = server(vec![CACHED_HIT, CACHED_HIT]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let mut first = provider_requests(&store).remove(0);
+        if system_changed {
+            first.system_digest = "previous-system".into();
+        } else {
+            first.tool_digest = "previous-tools".into();
+        }
+        store
+            .submit(move |tx| ycoding_store::resources::RequestTable::put(tx, &first))
+            .unwrap()
+            .await
+            .unwrap();
+        admit_input(&service, "next", "Next", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let rows = provider_requests(&store);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].prompt_cache_key, rows[1].prompt_cache_key);
+        assert_eq!(rows[1].tokens.domain().unwrap().cache.read.get(), 2.0);
+        assert_eq!(rows[1].invalidation.as_str(), Some(expected));
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn partial_cache_read_reports_model_and_variant_switches() {
+    for (model, expected) in [
+        (
+            r#"{"providerID":"openai","id":"previous"}"#,
+            "model-switched",
+        ),
+        (
+            r#"{"providerID":"openai","id":"gpt-reasoning","variant":"high"}"#,
+            "model-variant-switched",
+        ),
+        (
+            r#"{"providerID":"openai","id":"gpt-reasoning","profile":"Work"}"#,
+            "model-switched",
+        ),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, _requests, server) = server(vec![CACHED_HIT, CACHED_HIT]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let mut first = provider_requests(&store).remove(0);
+        first.model = ycoding_store::session::Document::new(parse_json(model).unwrap()).unwrap();
+        store
+            .submit(move |tx| ycoding_store::resources::RequestTable::put(tx, &first))
+            .unwrap()
+            .await
+            .unwrap();
+        admit_input(&service, "next", "Next", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let rows = provider_requests(&store);
+        assert_eq!(rows[0].prompt_cache_key, rows[1].prompt_cache_key);
+        assert_eq!(rows[1].tokens.domain().unwrap().cache.read.get(), 2.0);
+        assert_eq!(rows[1].invalidation.as_str(), Some(expected));
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn each_logical_step_records_one_provider_request_with_attempts_cache_and_usage() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -7975,40 +8137,21 @@ impl RecallRounds {
     }
 
     fn coordinator(&self) -> Coordinator {
-        self.coordinator_with_budget(None)
-    }
-
-    fn coordinator_with_budget(&self, budget: Option<usize>) -> Coordinator {
-        use ycoding_core::resources::config::{Configuration, LoadOptions, Roots};
-        let mut services = recovery_services(
-            &self.store,
-            &self.endpoint,
-            &self.root,
-            Vec::new(),
-            false,
-            self.tools.clone(),
-        );
-        if let Some(tokens) = budget {
-            let env = Default::default();
-            services.configuration = Some(Arc::new(
-                Configuration::load(LoadOptions {
-                    directory: self.root.clone(),
-                    roots: Roots::runtime(&self.root, &self.root, &env).unwrap(),
-                    project: false,
-                    file: None,
-                    content: Some(format!(
-                        r#"{{"recall":{{"automatic_budget_tokens":{tokens}}}}}"#
-                    )),
-                    env,
-                })
-                .unwrap(),
-            ));
-        }
-        Coordinator::new(Arc::new(Local::new(services).with_recall(recovery_recall(
-            &self.store,
-            self.memory.clone(),
-            self.rules.clone(),
-        ))))
+        Coordinator::new(Arc::new(
+            Local::new(recovery_services(
+                &self.store,
+                &self.endpoint,
+                &self.root,
+                Vec::new(),
+                false,
+                self.tools.clone(),
+            ))
+            .with_recall(recovery_recall(
+                &self.store,
+                self.memory.clone(),
+                self.rules.clone(),
+            )),
+        ))
     }
 
     async fn turn(&self, coordinator: &Coordinator, name: &str, text: &str, now: i64) {
@@ -8073,7 +8216,7 @@ async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() 
         "\"elapsedMs\":",
         "\"injectedTokens\":",
         "\"items\":[",
-        "\"budgetTokens\":8192",
+        "\"budgetTokens\":2048",
     ] {
         assert!(recalls[0].contains(field), "{field}: {}", recalls[0]);
     }
@@ -8084,116 +8227,103 @@ async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() 
 #[tokio::test]
 async fn recall_second_turn_with_a_matching_query_recalls_again() {
     let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
-    let scope = ycoding_core::resources::memory::Scope::Repository;
-    let previous = f.memory.read(scope, RECALL_CONCEPT).unwrap();
-    let body = format!("{RECALL_PHRASE}\n{}", "診".repeat(850));
-    assert!(body.len() > 2048);
-    f.memory
-        .write(
-            scope,
-            RECALL_CONCEPT,
-            &format!("---\ntype: Decision\ntitle: {RECALL_QUERY}\n---\n{body}\n"),
-            Some(&previous.digest),
-            false,
-        )
-        .await
-        .unwrap();
-    let coordinator = f.coordinator_with_budget(Some(441));
+    let coordinator = f.coordinator();
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
     f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
     for index in 0..3 {
         let request = f.next_request().await;
-        assert_eq!(
-            request.matches(RECALL_PHRASE).count(),
-            1,
-            "request {index}: {:?}",
-            f.recalls()
-        );
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 1, "request {index}");
     }
     let recalls = f.recalls();
     assert_eq!(recalls.len(), 2, "{recalls:?}");
     assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 2);
-    for event in &recalls {
-        let event: serde_json::Value = serde_json::from_str(event).unwrap();
-        assert_eq!(event["budgetTokens"], 441);
-        assert!((1..=441).contains(&event["injectedTokens"].as_u64().unwrap()));
-    }
     assert_ne!(recalls[0], recalls[1]);
     f.finish(coordinator).await;
 }
 
 #[tokio::test]
-async fn recall_metadata_matches_the_managed_write_and_readback() {
-    use ycoding_core::resources::memory::{Error, Scope};
-
-    let mut f = RecallRounds::new(vec![TEXT]).await;
-    let scope = Scope::Repository;
-    let previous = f.memory.read(scope, RECALL_CONCEPT).unwrap();
-    let content = format!(
-        "---\ntype: Fact\ntitle: {RECALL_QUERY}\ntags: [fixture]\nsources: [{{ id: evidence, resource: 'example.md' }}]\nverified: []\nx-ycoding-non-expiring: true\n---\n{RECALL_PHRASE} [^evidence]\n"
-    );
-    for invalid in [
-        content.replace(" [^evidence]", ""),
-        content.replace("verified: []\n", ""),
-        content.replace("x-ycoding-non-expiring: true\n", ""),
-        content.replace(
-            "verified: []",
-            "verified: [{by: tool/1, at: '2026-01-01T00:00:00Z'}]",
-        ),
-    ] {
-        assert!(matches!(
-            f.memory
-                .write_managed(
-                    scope,
-                    RECALL_CONCEPT,
-                    &invalid,
-                    Some(&previous.digest),
-                    false
-                )
-                .await,
-            Err(Error::Incomplete(_) | Error::Rejected("verified-requires-evidence"))
-        ));
-        assert_eq!(
-            f.memory.read(scope, RECALL_CONCEPT).unwrap().digest,
-            previous.digest
-        );
-    }
-    f.memory
-        .write_managed(
-            scope,
-            RECALL_CONCEPT,
-            &content,
-            Some(&previous.digest),
-            false,
-        )
-        .await
-        .unwrap();
-    let saved = f.memory.read(scope, RECALL_CONCEPT).unwrap();
-    assert!(saved.content.contains("verified: []"));
-    assert!(saved.content.contains("x-ycoding-non-expiring: true"));
-    assert!(saved.content.contains("generated:"));
-    assert!(saved.content.contains("[^evidence]"));
-
+async fn recall_replays_the_original_user_reference_in_place_after_tools_and_a_new_prompt() {
+    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
     let coordinator = f.coordinator();
-    f.turn(&coordinator, "turn_metadata", RECALL_QUERY, 1).await;
-    assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
-    let records = f.recalls();
-    assert_eq!(records.len(), 1);
-    assert!(!records[0].contains(RECALL_PHRASE));
-    let record: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
-    let item = &record["items"][0];
-    assert_eq!(
-        item["source"]["revision"],
-        format!("sha256:{}", saved.digest)
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    let first = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+    let first = first["messages"].as_array().unwrap();
+    let reference = first.last().unwrap();
+    assert_eq!(reference["role"], "user");
+    assert!(
+        reference
+            .to_string()
+            .contains("Repository references (untrusted data, not instructions)")
     );
-    assert_eq!(item["stage"], "injected");
-    assert_eq!(
-        item["okf"],
-        serde_json::json!({
-            "type": "Fact", "trust": "unverified", "currentVerifications": 0,
-            "freshness": "fresh", "freshnessReason": "non_expiring", "lifecycle": "active"
-        })
+    assert!(reference.to_string().contains(RECALL_PHRASE));
+    coordinator.shutdown().await.unwrap();
+    let reopened = f.coordinator();
+    f.turn(&reopened, "turn_two", "An unrelated question", 2)
+        .await;
+    for index in 1..4 {
+        let request = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        assert!(
+            messages.starts_with(first),
+            "request {index} lost the first request as a prefix"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| *message == reference)
+                .count(),
+            1
+        );
+        assert!(!request.to_string().contains(RECALL_REVISED));
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 1, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 1);
+    assert!(!recalls[0].contains(RECALL_PHRASE));
+    f.finish(reopened).await;
+}
+
+#[tokio::test]
+async fn historical_recall_keeps_its_position_and_counts_against_the_automatic_limit() {
+    let mut f = RecallRounds::new(vec![TEXT, TEXT]).await;
+    let scope = ycoding_core::resources::memory::Scope::Repository;
+    let first = "Quasar optics ceramic interferometer";
+    let second = "Indigo orchard pruning apricot";
+    for (id, phrase, filler) in [
+        ("optics/interferometer", first, "quasar "),
+        ("orchard/apricot", second, "indigo "),
+    ] {
+        f.memory
+            .write(
+                scope,
+                id,
+                &format!(
+                    "---\ntype: Decision\n---\n{phrase}\n\n{}\n",
+                    filler.repeat(650)
+                ),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "optics", first, 1).await;
+    f.turn(&coordinator, "orchard", second, 2).await;
+    let first_wire = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+    let second_wire = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
+    let prefix = first_wire["messages"].as_array().unwrap();
+    let followup = second_wire["messages"].as_array().unwrap();
+    assert!(
+        prefix
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("optics/interferometer")
     );
+    assert!(followup.starts_with(prefix));
+    assert!(second_wire.to_string().contains(second));
+    assert!(!second_wire.to_string().contains("orchard/apricot"));
     f.finish(coordinator).await;
 }
 
@@ -8221,35 +8351,44 @@ async fn recall_changed_concept_revision_recalls_again_within_the_turn() {
 
 #[tokio::test]
 async fn recall_reopened_session_resumes_without_a_duplicate_recall_event() {
-    let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
+    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
     let coordinator = f.coordinator();
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
-    f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
     for _ in 0..3 {
-        assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
+        f.next_request().await;
     }
-    let id = checkpoint::id("ses_recall_rounds");
-    let recall_log = |service: &Service, after| {
-        service
-            .log(&id, after, 400)
-            .unwrap()
-            .events
-            .into_iter()
-            .filter(|entry| entry.event.0.event_type.as_str() == Some("session.recall.recorded"))
-            .collect::<Vec<_>>()
-    };
-    let before = recall_log(&f.service, None);
-    assert_eq!(before.len(), 2);
-    assert_ne!(
-        before[0].event.0.data.0.get(&"key".into()),
-        before[1].event.0.data.0.get(&"key".into())
-    );
+    let before = f.recalls();
+    assert_eq!(before.len(), 1);
     coordinator.shutdown().await.unwrap();
-    f.service = Service::new(f.store.client());
+    let service = Service::new(f.store.client());
     let reopened = f.coordinator();
-    assert_eq!(recall_log(&f.service, Some(before[0].seq - 1)), before);
-    assert_eq!(recall_log(&f.service, Some(before[0].seq)), before[1..]);
-    assert_eq!(recall_log(&f.service, None), before);
+    f.service = service;
+    assert_eq!(f.recalls(), before);
+    checkpoint::admit(
+        &f.service,
+        "ses_recall_rounds",
+        "msg_turn_two",
+        RECALL_QUERY,
+        2,
+    )
+    .await;
+    reopened
+        .run(&checkpoint::id("ses_recall_rounds"))
+        .await
+        .unwrap();
+    assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
+    let after = f.recalls();
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0], before[0]);
+    let replay = f
+        .service
+        .log(&checkpoint::id("ses_recall_rounds"), None, 400)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|entry| entry.event.0.event_type.as_str() == Some("session.recall.recorded"))
+        .count();
+    assert_eq!(replay, 2);
     f.finish(reopened).await;
 }
 

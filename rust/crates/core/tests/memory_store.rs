@@ -86,7 +86,7 @@ async fn readonly_missing_storage_exact_retries_and_digest_fence() {
         0
     );
     assert!(!f.path.join("data").exists());
-    let content = "---\ntype: Decision\ntags: [build]\nsources: [{ id: check, resource: repo:///build.md }]\nverified: []\nx-ycoding-non-expiring: true\n---\nUse the local build command.[^check]\n".to_owned();
+    let content = note("Use the local build command.");
     let first = f
         .store
         .write(Scope::Repository, "build/rules", &content, None, false)
@@ -851,7 +851,7 @@ async fn typed_boundary_denies_mutations_and_releases_reservations_on_failure() 
         reservations: Cell::new(0),
         releases: Cell::new(0),
     };
-    let content = "---\ntype: Decision\ntags: [build]\nsources: [{ id: check, resource: repo:///build.md }]\nverified: []\nx-ycoding-non-expiring: true\n---\nUse the local build command.[^check]\n".to_owned();
+    let content = note("Use the local build command.");
     assert!(
         boundary::execute(
             &f.store,

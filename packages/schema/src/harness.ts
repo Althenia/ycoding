@@ -14,6 +14,10 @@ export const Mode = Schema.Literals(["adaptive", "parallel", "sequential", "disa
 })
 export type Mode = typeof Mode.Type
 
+export const RunOutcome = Schema.Literals(["succeeded", "preparation-failed", "failed", "interrupted"]).annotate({
+  identifier: "Harness.RunOutcome",
+})
+
 export const VersionID = id.annotate({ identifier: "Harness.VersionID" })
 export const CandidateID = id.annotate({ identifier: "Harness.CandidateID" })
 export const Outcome = Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(64)).annotate({

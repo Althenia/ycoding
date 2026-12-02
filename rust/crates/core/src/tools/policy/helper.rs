@@ -376,6 +376,10 @@ impl Models {
                 .active(integration)
                 .map_err(|error| error.to_string())?,
         };
+        if let Some(connection) = &connection {
+            crate::resources::auth::claude::ensure_inference_profile(connection)
+                .map_err(|error| error.to_string())?;
+        }
         let resolved = self
             .models
             .resolve(selected, &saved, connection.as_ref())

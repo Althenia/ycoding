@@ -425,6 +425,43 @@ describe("OpenAI Responses route", () => {
     }
   }
 
+  it.effect("preserves retained user input across volatile observations and compaction", () =>
+    Effect.gen(function* () {
+      const wire = (messages: Message[]) => Effect.gen(function* () {
+        const req = LLM.request({
+          model,
+          system: "Stable instructions",
+          messages,
+          providerOptions: { openai: { store: false, promptCacheKey: "fixture-session" } },
+        })
+        const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(req)
+        const transport = yield* OpenAIResponses.route.prepareTransport(prepared.body, req)
+        const http = yield* HttpClientRequest.toWeb(transport.request).pipe(Effect.orDie)
+        return yield* Effect.promise(() => http.json() as Promise<OpenAIResponses.OpenAIResponsesBody>)
+      })
+      const user = Message.user("Investigate the build")
+      const observation = Message.make({ role: "system", content: "One pending review", volatile: true })
+      const next = [Message.assistant("Build inspected"), Message.user("Continue")]
+      const first = yield* wire([user, observation])
+      const second = yield* wire([user, ...next, observation])
+      expect(first.input[1]).toEqual(second.input[1])
+      expect(JSON.stringify(first.input.slice(0, -1))).toBe(JSON.stringify(second.input.slice(0, 2)))
+      expect(JSON.stringify(first.input.at(-1))).toContain("One pending review")
+
+      const checkpoint = Message.assistant([{
+        type: "reasoning",
+        text: "",
+        providerMetadata: { openai: { itemId: "cmp_fixture", compactionEncryptedContent: "sealed" } },
+      }])
+      const history = [user, ...next, checkpoint, Message.user("Resume")]
+      const compacted = yield* wire([...history, observation])
+      expect(compacted.prompt_cache_key).toBe(second.prompt_cache_key)
+      expect(compacted.input[1]).toEqual({ type: "compaction", id: "cmp_fixture", encrypted_content: "sealed" })
+      const appended = yield* wire([...history, ...next])
+      expect(appended.input.slice(0, 3)).toEqual(compacted.input.slice(0, 3))
+    }),
+  )
+
   it.effect("keeps the wrapped-user chronological system fallback before GPT-5.6", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(

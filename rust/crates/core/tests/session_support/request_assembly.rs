@@ -540,6 +540,7 @@ async fn reference_catalog_reaches_the_actual_first_request() {
         .unwrap(),
     );
     let context = ycoding_core::session::instruction_assembly::Context {
+        system_prompt_paths: None,
         configuration: input.configuration.clone().unwrap(),
         registry: input.tools.clone(),
         skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
@@ -673,6 +674,7 @@ async fn reference_add_change_remove_and_unchanged_generation_reach_requests_and
             )
             .unwrap();
         let context = ycoding_core::session::instruction_assembly::Context {
+            system_prompt_paths: None,
             configuration: input.configuration.clone().unwrap(),
             registry: input.tools.clone(),
             skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
@@ -846,6 +848,7 @@ async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_
             .unwrap(),
         );
         let context = ycoding_core::session::instruction_assembly::Context {
+            system_prompt_paths: None,
             configuration: input.configuration.clone().unwrap(), registry: input.tools.clone(),
             skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(&std::env::temp_dir()))), mcp: Arc::downgrade(&mcp), coordination: ycoding_core::coordination::Service::new(store.client(), input.events.clone()),
             references: ycoding_core::resources::domain_state::DomainState::new(reference::Service::from_infos(vec![ycoding_schema::reference::Info::decode(&parse_json(&format!(r#"{{"name":"secret-reference","path":"/secret","hidden":{},{}"source":{{"type":"local","path":"/secret"}}}}"#, case == "hidden", if case == "undescribed" { "" } else { "\"description\":\"secret-description\"," })).unwrap()).unwrap()])),
@@ -869,6 +872,51 @@ async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_
             "{case}"
         );
     }
+}
+
+#[tokio::test]
+async fn responses_replays_recall_at_its_original_position_until_access_is_denied() {
+    let mut f = RecallRounds::new(vec![RESPONSES_TOOL, RESPONSES, RESPONSES]).await;
+    let mut input = services(
+        &f.store,
+        &f.endpoint,
+        "openai",
+        "@ai-sdk/openai",
+        "gpt-5.5",
+        false,
+        r#"{"efficiency":{"openai_responses_state":"stored","openai_responses_continuation":"on"}}"#,
+    );
+    input.tools = f.tools.clone();
+    input.location = ycoding_schema::location::Ref::decode(
+        &parse_json(&serde_json::json!({"directory": f.root}).to_string()).unwrap(),
+    )
+    .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(input).with_recall(recovery_recall(
+        &f.store,
+        f.memory.clone(),
+        f.rules.clone(),
+    ))));
+    f.turn(&coordinator, "responses", RECALL_QUERY, 1).await;
+    let first = wire(f.requests.recv().await.unwrap());
+    let next = wire(f.requests.recv().await.unwrap());
+    assert_eq!(first["store"], true);
+    let prefix = first["input"].as_array().unwrap();
+    let followup = next["input"].as_array().unwrap();
+    assert_eq!(prefix.last().unwrap()["role"], "user");
+    assert!(prefix.last().unwrap().to_string().contains(RECALL_PHRASE));
+    assert!(followup.starts_with(prefix));
+    assert_eq!(followup[prefix.len()]["type"], "function_call");
+    assert_eq!(followup[prefix.len() + 1]["type"], "function_call_output");
+    assert!(next.get("previous_response_id").is_none());
+
+    *f.rules.lock().unwrap() = ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"deny"}]"#).unwrap()).unwrap();
+    f.turn(&coordinator, "denied", "An unrelated follow-up", 2)
+        .await;
+    let denied = wire(f.requests.recv().await.unwrap());
+    assert!(!denied.to_string().contains(RECALL_PHRASE));
+    assert!(denied.get("previous_response_id").is_none());
+    assert_eq!(f.recalls().len(), 1);
+    f.finish(coordinator).await;
 }
 
 #[tokio::test]

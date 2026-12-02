@@ -87,12 +87,19 @@ fn bootstrap_child() {
     }
     if case == "file-error" {
         fs::create_dir_all(&roots.log).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&roots.log, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         options.log_directory = roots.log.join("not-a-directory");
         fs::write(&options.log_directory, "fixture").unwrap();
-        assert!(matches!(
-            observability::install(options),
-            Err(observability::Error::File)
-        ));
+        let expected = if cfg!(unix) {
+            observability::Error::UnsafeDirectory
+        } else {
+            observability::Error::File
+        };
+        assert_eq!(observability::install(options).err(), Some(expected));
         options = Options::new(&roots, "fixture-version", "next /β", false);
     }
     let store = Store::disposable(
@@ -244,6 +251,11 @@ fn naming_permissions_and_append_match_ts() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            dir.file("ycoding.log").parent().unwrap(),
+            fs::Permissions::from_mode(0o1700),
+        )
+        .unwrap();
         fs::set_permissions(dir.file("ycoding.log"), fs::Permissions::from_mode(0o644)).unwrap();
     }
     dir.run("default", &[]);
@@ -253,6 +265,14 @@ fn naming_permissions_and_append_match_ts() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(dir.file("ycoding.log").parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1700,
+        );
         for file in ["ycoding.log", "ycoding-next---.log"] {
             assert_eq!(
                 fs::metadata(dir.file(file)).unwrap().permissions().mode() & 0o777,

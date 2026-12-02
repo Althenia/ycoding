@@ -94,8 +94,6 @@ export const Okf = Schema.Struct({
   type: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(128)),
   trust: Trust,
   freshness: Freshness,
-  freshnessReason: Schema.Literals(["missing_deadline", "invalid_deadline", "non_expiring", "review_due"]).pipe(optional),
-  currentVerifications: NonNegativeInt.pipe(optional),
   lifecycle: Lifecycle,
 }).annotate({ identifier: "Recall.Okf" })
 export type Okf = typeof Okf.Type

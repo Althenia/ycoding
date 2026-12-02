@@ -13,7 +13,8 @@
   "exports": {
     "./*": "./src/*.ts",
     "./v5": "./src/v5/index.ts",
-    "./v5/connection": "./src/v5/connection/index.ts"
+    "./v5/connection": "./src/v5/connection/index.ts",
+    "./v5/moq": "./src/v5/moq.ts"
   },
   "scripts": {
     "build": "bun run script/build.ts",

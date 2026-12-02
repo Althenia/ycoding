@@ -4,24 +4,45 @@ use crate::resources::{
     discovery::{Error, markdown},
 };
 use std::path::Path;
-use ycoding_schema::{DomainDecode, JsonValue, agent, permission, session_scope::Scope};
+use ycoding_schema::{
+    DomainDecode, DomainEncode, JsonValue, agent, permission, session_scope::Scope,
+};
 
 pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
+    catalog_with_repository(roots, scope, None)
+}
+
+pub fn catalog_with_repository(
+    roots: &Roots,
+    scope: Scope,
+    repository: Option<&Path>,
+) -> Result<Vec<agent::Info>, Error> {
+    let prompt = |name: &str| prompts::load(&roots.config, repository, name);
+    let role = |name: &str| prompts::role_document(&roots.config, repository, name);
+    let project = prompt("project.md")?;
+    let main = prompt("main.md")?;
+    let notice = prompt("notice.md")?;
+    let child = prompt("child.md")?;
+    let standalone = if scope == Scope::Standalone {
+        prompt("standalone.md")?
+    } else {
+        String::new()
+    };
     let defaults = defaults(&roots.data, &roots.tmp)?;
-    let mut agents = [
-        ("GSD", include_str!("prompts/GSD.md")),
-        ("architech", include_str!("prompts/architech.md")),
-        ("god", include_str!("prompts/god.md")),
-        ("yangi", include_str!("prompts/yangi.md")),
-        ("occam", include_str!("prompts/occam.md")),
-        ("omoikane", include_str!("prompts/omoikane.md")),
-        ("wittgenstein", include_str!("prompts/wittgenstein.md")),
-        ("zeus", include_str!("prompts/zeus.md")),
-    ]
-    .into_iter()
-    .map(|(id, source)| {
-        let source = markdown::parse(source).expect("embedded agent Markdown");
-        let metadata = source
+    let mut agents = Vec::new();
+    for (id, metadata) in [
+        ("GSD", include_str!("agents/GSD.md")),
+        ("architech", include_str!("agents/architech.md")),
+        ("god", include_str!("agents/god.md")),
+        ("yangi", include_str!("agents/yangi.md")),
+        ("occam", include_str!("agents/occam.md")),
+        ("omoikane", include_str!("agents/omoikane.md")),
+        ("wittgenstein", include_str!("agents/wittgenstein.md")),
+        ("zeus", include_str!("agents/zeus.md")),
+    ] {
+        let source = role(&format!("{id}.md"))?;
+        let metadata = markdown::parse(metadata)
+            .expect("embedded agent Markdown")
             .data
             .fields(&["description", "mode", "color", "request"])
             .expect("embedded agent metadata");
@@ -42,9 +63,11 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
         agent.request.body =
             ycoding_schema::provider::Settings::decode(request.get(&"body".into()).expect("body"))
                 .expect("embedded request body");
+        apply_role_metadata(&mut agent, &source)?;
+        let body = source.content.trim();
         agent.system = Some(
             if scope == Scope::Standalone {
-                let base = source.content.trim();
+                let base = body;
                 let end = base
                     .char_indices()
                     .find_map(|(index, character)| {
@@ -53,17 +76,11 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
                         .then_some(index)
                     })
                     .unwrap_or(base.len());
-                format!("{}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow the latest explicit direction without arguing or insisting, answer a direct question first in definite terms, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.\n\nMake no mistakes. :)\nIn this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.", &base[..end])
+                format!("{}\n\n{}", &base[..end], standalone)
             } else if agent.mode == "primary".into() {
-                [
-                    prompts::PROJECT,
-                    source.content.trim(),
-                    prompts::NOTICE,
-                    prompts::MAIN,
-                ]
-                .join("\n\n")
+                [project.as_str(), body, notice.as_str(), main.as_str()].join("\n\n")
             } else {
-                [prompts::PROJECT, source.content.trim(), prompts::CHILD].join("\n\n")
+                [project.as_str(), body, child.as_str()].join("\n\n")
             }
             .into(),
         );
@@ -79,13 +96,14 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
                     rule("shell", "*", "allow"),
                 ]
             });
-        agent
-    })
-    .collect::<Vec<_>>();
+        agents.push(agent);
+    }
     let mut btw = empty("btw".into());
     btw.name = "BTW".into();
     btw.mode = "subagent".into();
-    btw.system = Some(prompts::BTW.into());
+    let source = role("btw.md")?;
+    apply_role_metadata(&mut btw, &source)?;
+    btw.system = Some(source.content.into());
     btw.permissions.extend(defaults.iter().cloned());
     btw.permissions.extend([
         rule("read", "*", "allow"),
@@ -103,44 +121,77 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
     ]);
     btw.permissions.extend(defaults[4..7].iter().cloned());
     agents.push(btw);
-    agents.extend(
-        [
-            ("compaction", "Compaction", prompts::COMPACTION.to_owned()),
-            ("title", "Title", prompts::TITLE.to_owned()),
-            ("goal", "Goal", prompts::GOAL.to_owned()),
-            ("prediction", "Prediction", prompts::PREDICTION.to_owned()),
-            ("prompt", "Prompt", prompts::PROMPT.to_owned()),
-            ("decision", "Decision", prompts::DECISION.to_owned()),
-            (
-                "yolo-permission",
-                "Yolo Permission",
-                prompts::YOLO_PERMISSION.to_owned(),
-            ),
-            (
-                "yolo-guardrail",
-                "Yolo Guardrail",
-                prompts::YOLO_GUARDRAIL.to_owned(),
-            ),
-            (
-                "yolo-answer",
-                "Yolo Answer",
-                prompts::YOLO_ANSWER.to_owned(),
-            ),
-            ("summary", "Summary", prompts::SUMMARY.to_owned()),
-        ]
-        .into_iter()
-        .map(|(id, name, system)| {
-            let mut agent = empty(id.into());
-            agent.name = name.into();
-            agent.mode = "primary".into();
-            agent.hidden = true;
-            agent.system = Some(system.into());
-            agent.permissions.extend(defaults.iter().cloned());
-            agent.permissions.push(rule("*", "*", "deny"));
-            agent
-        }),
-    );
+    for (id, name) in [
+        ("compaction", "Compaction"),
+        ("title", "Title"),
+        ("goal", "Goal"),
+        ("prediction", "Prediction"),
+        ("prompt", "Prompt"),
+        ("decision", "Decision"),
+        ("yolo-permission", "Yolo Permission"),
+        ("yolo-guardrail", "Yolo Guardrail"),
+        ("yolo-answer", "Yolo Answer"),
+        ("summary", "Summary"),
+    ] {
+        let mut agent = empty(id.into());
+        agent.name = name.into();
+        agent.mode = "primary".into();
+        agent.hidden = true;
+        let source = role(&format!("{id}.md"))?;
+        apply_role_metadata(&mut agent, &source)?;
+        agent.system = Some(source.content.into());
+        agent.permissions.extend(defaults.iter().cloned());
+        agent.permissions.push(rule("*", "*", "deny"));
+        agents.push(agent);
+    }
     Ok(agents)
+}
+
+pub(crate) fn apply_role_metadata(
+    agent: &mut agent::Info,
+    prompt: &markdown::Markdown,
+) -> Result<(), Error> {
+    if !prompts::is_builtin_role(&prompt.data) {
+        // Unmarked files remain ordinary agent overrides in the config layers.
+        return Ok(());
+    }
+    let fields = prompt
+        .data
+        .fields(&["description", "mode", "color", "hidden", "request"])
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    if let Some(mode) = fields.get(&"mode".into())
+        && !matches!(mode, JsonValue::String(mode) if matches!(mode.as_str(), Some("primary" | "subagent" | "all")))
+    {
+        return Err(Error::Invalid(format!(
+            "agents/{}.md: mode must be primary, subagent, or all",
+            agent.id.as_str().unwrap_or_default()
+        )));
+    }
+    let JsonValue::Object(mut encoded) = agent.encode() else {
+        unreachable!()
+    };
+    for key in ["description", "mode", "color", "hidden"] {
+        if let Some(value) = fields.get(&key.into()) {
+            encoded.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(request) = fields.get(&"request".into()) {
+        let request = crate::resources::discovery::object(request)?;
+        for (key, target) in [
+            ("settings", &mut agent.request.settings.0),
+            ("headers", &mut agent.request.headers),
+            ("body", &mut agent.request.body.0),
+        ] {
+            if let Some(values) = request.get(&key.into()) {
+                for (name, value) in crate::resources::discovery::object(values)?.iter() {
+                    target.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        encoded.insert("request".into(), agent.request.encode());
+    }
+    *agent = agent::Info::decode(&JsonValue::Object(encoded))?;
+    Ok(())
 }
 
 fn defaults(data: &Path, tmp: &Path) -> Result<Vec<permission::Rule>, Error> {

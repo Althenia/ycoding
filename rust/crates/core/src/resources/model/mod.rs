@@ -14,7 +14,7 @@ pub use providers::ProviderContext;
 mod route;
 pub use route::{ClaudeHost, from_catalog_model, from_catalog_model_with_claude};
 pub const UPSTREAM_PROVIDER_ID: &str = "opencode"; // YCODING_EXTERNAL_OPENCODE
-pub(crate) const BUILTIN_PROVIDER_IDS: [&str; 3] = ["openai", "anthropic", "openrouter"];
+pub(crate) const BUILTIN_PROVIDER_IDS: [&str; 4] = ["openai", "anthropic", "openrouter", "google"];
 pub fn account_identity(credential: &credential::Info) -> LosslessString {
     let material = super::catalog::object(&[
         ("integrationID", credential.integration_id().encode()),
@@ -41,6 +41,7 @@ pub enum Error {
     ModelUnavailable,
     VariantUnavailable,
     ProfileUnavailable,
+    ClaudeCliUnavailable,
     UnsupportedPackage,
     InvalidSettings,
 }
@@ -51,6 +52,7 @@ impl fmt::Display for Error {
             Self::ModelUnavailable => "Model unavailable",
             Self::VariantUnavailable => "Variant unavailable",
             Self::ProfileUnavailable => "Selected profile is unavailable; select the profile again",
+            Self::ClaudeCliUnavailable => super::auth::claude::CLI_REQUIRED,
             Self::UnsupportedPackage => "Unsupported provider package",
             Self::InvalidSettings => "Invalid provider settings",
         })

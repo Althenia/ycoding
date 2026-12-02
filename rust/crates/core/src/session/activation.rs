@@ -153,6 +153,7 @@ pub struct TraceCue {
 }
 
 pub struct Trace {
+    pub activations: BTreeMap<LosslessString, session_message::Id>,
     pub items: Vec<recall::Item>,
     pub cues: Vec<TraceCue>,
     pub started: std::time::Instant,
@@ -170,6 +171,39 @@ impl Trace {
             items: Vec::new(),
             cues: Vec::new(),
             started: std::time::Instant::now(),
+            activations: BTreeMap::new(),
+        }
+    }
+
+    pub fn resolve_delivery(
+        &mut self,
+        visible: &BTreeMap<&LosslessString, &ycoding_ai::llm::Message>,
+        omitted: &std::collections::BTreeSet<LosslessString>,
+    ) {
+        let restored = matches!(
+            self.trigger(),
+            recall::Trigger::Compaction | recall::Trigger::Recovery
+        );
+        for item in &mut self.items {
+            let Some(message) = self.activations.get(&item.id) else {
+                continue;
+            };
+            if omitted.contains(message.as_lossless()) {
+                item.stage = recall::Stage::Rejected;
+                item.rejection = Some(recall::Rejection::OverBudget);
+                continue;
+            }
+            if item.stage != recall::Stage::Selected {
+                continue;
+            }
+            if let Some(sent) = visible.get(message.as_lossless()) {
+                item.stage = if restored {
+                    recall::Stage::Restored
+                } else {
+                    recall::Stage::Injected
+                };
+                item.tokens = NonNegativeInt::new(super::recall::message_tokens(sent) as i64).ok();
+            }
         }
     }
 
@@ -295,27 +329,19 @@ pub fn recorded(recording: Recording<'_>, now: i64) -> Result<(String, NewEvent)
         .map(|tokens| tokens.get())
         .sum::<i64>();
     let abstained = (outcome == recall::Outcome::Abstained).then(|| abstention(&items));
-    let mut canonical = items
+    let canonical = items
         .iter()
-        .filter(|item| {
-            outcome == recall::Outcome::Abstained
-                || matches!(
-                    item.stage,
-                    recall::Stage::Injected | recall::Stage::Restored
-                )
-        })
         .map(|item| {
             format!(
                 "{}:{}:{}:{}",
                 item.kind.as_str(),
-                item.source.id.to_utf8().unwrap_or_default(),
+                item.id.to_utf8().unwrap_or_default(),
                 item.source.revision.to_utf8().unwrap_or_default(),
                 item.stage.as_str()
             )
         })
-        .collect::<Vec<_>>();
-    canonical.sort_unstable();
-    let canonical = canonical.join("|");
+        .collect::<Vec<_>>()
+        .join("|");
     let key = sha256(&format!(
         "{}|{}|{}|{canonical}",
         recording.identity,
@@ -410,24 +436,49 @@ pub async fn append_once(
     event: NewEvent,
 ) -> Result<bool, Error> {
     let marker = once_key(session, kind, &key);
-    let now = event.created;
+    store
+        .client
+        .submit(move |tx| append_once_in(tx, &marker, event))?
+        .await
+}
+
+fn append_once_in(
+    tx: &mut ycoding_store::Write<'_>,
+    marker: &LosslessString,
+    event: NewEvent,
+) -> Result<bool, Error> {
+    if tx
+        .get::<ycoding_store::resources::KvTable>(&super::key(marker))?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    ycoding_store::resources::set_kv(
+        tx,
+        marker,
+        &ycoding_store::session::Document::new(JsonValue::Bool(true))?,
+        event.created,
+    )?;
+    super::projector::append(tx, &event)?;
+    Ok(true)
+}
+
+pub(super) async fn record_recall_selection(
+    store: &Service,
+    session: session::Id,
+    prompt: session_message::Id,
+    selection: super::recall::replay::Selection,
+    recordings: Vec<(String, NewEvent)>,
+    now: i64,
+) -> Result<(), Error> {
     store
         .client
         .submit(move |tx| {
-            if tx
-                .get::<ycoding_store::resources::KvTable>(&super::key(&marker))?
-                .is_some()
-            {
-                return Ok(false);
+            selection.write(tx, &session, &prompt, now)?;
+            for (key, event) in recordings {
+                append_once_in(tx, &once_key(&session, "recall", &key), event)?;
             }
-            ycoding_store::resources::set_kv(
-                tx,
-                &marker,
-                &ycoding_store::session::Document::new(JsonValue::Bool(true))?,
-                now,
-            )?;
-            super::projector::append(tx, &event)?;
-            Ok(true)
+            Ok(())
         })?
         .await
 }
@@ -444,20 +495,14 @@ pub async fn detect(store: &Service, cue: Cue<'_>, now: i64) -> Result<String, E
     Ok(id)
 }
 
-pub async fn publish(
+pub(super) async fn detect_cues(
     store: &Service,
     session: &session::Id,
     identity: &str,
     message: Option<&session_message::Id>,
-    trace: Trace,
-    budget: usize,
+    trace: &Trace,
     now: i64,
-) -> Result<(), Error> {
-    let trigger = trace.trigger();
-    let restore = matches!(
-        trigger,
-        recall::Trigger::Compaction | recall::Trigger::Recovery
-    );
+) -> Result<Option<String>, Error> {
     let mut cue_id = None;
     for cue in &trace.cues {
         let id = detect(
@@ -474,24 +519,30 @@ pub async fn publish(
         .await?;
         cue_id.get_or_insert(id);
     }
-    if trace.items.is_empty() {
-        return Ok(());
-    }
-    let items = if restore {
-        restored(trace.items)
-    } else {
-        injected(trace.items)
-    };
+    Ok(cue_id)
+}
+
+pub(super) async fn publish(
+    store: &Service,
+    session: &session::Id,
+    identity: &str,
+    cue: Option<&str>,
+    trace: Trace,
+    now: i64,
+) -> Result<(), Error> {
+    let trigger = trace.trigger();
+    let items = trace.items;
     record(
         store,
         Recording {
             session,
             identity,
             trigger,
-            cue: cue_id.as_deref(),
+            cue,
             items,
             elapsed_ms: trace.started.elapsed().as_millis() as i64,
-            budget: Some(budget),
+            budget: (trigger != recall::Trigger::Explicit)
+                .then_some(super::recall::AUTOMATIC_TOKEN_LIMIT),
         },
         now,
     )
@@ -531,6 +582,13 @@ pub fn memory_item(
         },
         okf: None,
         tokens: NonNegativeInt::new(super::context_pressure::estimate(content)).ok(),
+    }
+}
+
+pub fn delivered(item: recall::Item, _budget: usize) -> recall::Item {
+    recall::Item {
+        stage: recall::Stage::Injected,
+        ..item
     }
 }
 
@@ -610,6 +668,46 @@ mod tests {
         assert!(data.contains(r#""outcome":"injected""#));
         assert!(data.contains(r#""injectedTokens":12"#));
         assert!(data.contains(r#""method":"bm25""#));
+    }
+
+    #[test]
+    fn skill_delivery_uses_activation_identity_and_excludes_duplicates_from_usage() {
+        let mut trace = Trace::new();
+        let mut sent = ycoding_ai::llm::Message::user("skill procedure");
+        sent.id = Some("msg_visible".into());
+        for (id, message, rejection) in [
+            ("new", "msg_visible", None),
+            (
+                "resident",
+                "msg_previous",
+                Some(recall::Rejection::Duplicate),
+            ),
+            ("omitted", "msg_omitted", None),
+            ("old", "msg_other_activation", None),
+        ] {
+            let (candidate, _) = ranked(id, Method::Cue, 1.0);
+            trace
+                .items
+                .push(item(&candidate, source(id, "source"), rejection, 12345));
+            trace
+                .activations
+                .insert(id.into(), session_message::Id::new(message).unwrap());
+        }
+        trace.resolve_delivery(
+            &[(sent.id.as_ref().unwrap(), &sent)].into_iter().collect(),
+            &["msg_omitted".into()].into_iter().collect(),
+        );
+        assert_eq!(trace.items[0].stage, recall::Stage::Injected);
+        assert_eq!(
+            trace.items[0].tokens.unwrap().get(),
+            super::super::recall::message_tokens(&sent) as i64
+        );
+        assert_eq!(trace.items[1].rejection, Some(recall::Rejection::Duplicate));
+        assert_eq!(
+            trace.items[2].rejection,
+            Some(recall::Rejection::OverBudget)
+        );
+        assert_eq!(trace.items[3].stage, recall::Stage::Selected);
     }
 
     #[test]

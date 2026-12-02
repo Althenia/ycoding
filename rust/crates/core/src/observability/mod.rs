@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -55,6 +55,7 @@ impl Options {
 pub enum Error {
     AlreadyInstalled,
     File,
+    UnsafeDirectory,
     Random,
     Worker,
 }
@@ -63,6 +64,7 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::AlreadyInstalled => "diagnostic subscriber already installed",
             Self::File => "diagnostic file operation failed",
+            Self::UnsafeDirectory => "diagnostic log directory must be owned by the current user and inaccessible to group and other users",
             Self::Random => "diagnostic identity generation failed",
             Self::Worker => "diagnostic worker failed",
         })
@@ -77,27 +79,69 @@ pub struct Guard {
 }
 
 pub fn install(options: Options) -> Result<Guard, Error> {
+    install_inner(options, false)
+}
+
+pub fn install_with_nonpersistent_fallback(options: Options) -> Result<Guard, Error> {
+    install_inner(options, true)
+}
+
+fn install_inner(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
     if INSTALLED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return Err(Error::AlreadyInstalled);
     }
-    let result = start(options);
+    let result = start(options, allow_nonpersistent);
     if result.is_err() {
         INSTALLED.store(false, Ordering::Release);
     }
     result
 }
 
-fn start(options: Options) -> Result<Guard, Error> {
-    fs::create_dir_all(&options.log_directory).map_err(|_| Error::File)?;
-    #[cfg(unix)]
+#[cfg(unix)]
+pub(crate) fn ensure_log_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&options.log_directory, fs::Permissions::from_mode(0o700))
-            .map_err(|_| Error::File)?;
+        fs::create_dir_all(parent)?;
     }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments and queries the effective process identity.
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            Error::UnsafeDirectory,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_log_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+fn open_log(options: &Options) -> Result<File, Error> {
+    ensure_log_directory(&options.log_directory).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            Error::UnsafeDirectory
+        } else {
+            Error::File
+        }
+    })?;
     let mut open = OpenOptions::new();
     open.create(true).append(true);
     #[cfg(unix)]
@@ -105,13 +149,28 @@ fn start(options: Options) -> Result<Guard, Error> {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(0o600);
     }
-    let file = open.open(config::file(&options)).map_err(|_| Error::File)?;
+    let file = open.open(config::file(options)).map_err(|_| Error::File)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|_| Error::File)?;
     }
+    Ok(file)
+}
+
+fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
+    let (file, persistent): (Box<dyn Write + Send>, bool) = match open_log(&options) {
+        Ok(file) => (Box::new(file), true),
+        Err(Error::UnsafeDirectory) if allow_nonpersistent => {
+            eprintln!(
+                "YCoding diagnostic logging disabled: {}",
+                Error::UnsafeDirectory
+            );
+            (Box::new(io::sink()), false)
+        }
+        Err(error) => return Err(error),
+    };
     let run = identity::<4>()?;
     let redactor = format::Redactor::new(&options.environment);
     let (sender, receiver) = mpsc::sync_channel(4096);
@@ -152,12 +211,17 @@ fn start(options: Options) -> Result<Guard, Error> {
                     .map_err(|_| Error::Worker)?;
                 let mut worker = Worker {
                     file,
-                    print: options
-                        .environment
-                        .get("YCODING_PRINT_LOGS")
-                        .is_some_and(|v| v == "1"),
+                    print: persistent
+                        && options
+                            .environment
+                            .get("YCODING_PRINT_LOGS")
+                            .is_some_and(|v| v == "1"),
                     run: run.clone(),
-                    exporter: otlp::Exporter::new(&options, &run, &worker_shared.redactor),
+                    exporter: if persistent {
+                        otlp::Exporter::new(&options, &run, &worker_shared.redactor)
+                    } else {
+                        None
+                    },
                     shared: worker_shared,
                     subscriber,
                 };
@@ -276,7 +340,7 @@ struct Record {
     trace: Option<(String, String)>,
 }
 struct Worker {
-    file: File,
+    file: Box<dyn Write + Send>,
     print: bool,
     run: String,
     shared: Arc<Shared>,

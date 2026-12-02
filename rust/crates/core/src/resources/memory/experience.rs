@@ -135,7 +135,6 @@ pub fn render(experience: &Experience) -> String {
         }
     }
     lines.push("verified: []".into());
-    lines.push("x-ycoding-non-expiring: true".into());
     lines.extend([
         format!("{CUE}: {}", edit::quote(&experience.cue)),
         format!("{LESSON}: {}", edit::quote(&experience.lesson)),

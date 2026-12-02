@@ -1,4 +1,4 @@
-use super::{Configuration, Entry, Error, LoadOptions, Roots, capabilities, jsonc, roots};
+use super::{Configuration, Entry, Error, LoadOptions, Roots, capabilities, roots};
 use std::{collections::BTreeMap, path::PathBuf};
 use ycoding_schema::JsonValue;
 
@@ -21,7 +21,7 @@ impl Snapshot {
                 Err(error) => return Err(roots::io_error(&path, error)),
             };
             if let Some(text) = &text {
-                let input = jsonc::parse(text).map_err(|_| invalid())?;
+                let input = ycoding_jsonc::parse(text).map_err(|_| invalid())?;
                 let JsonValue::Object(input) = input else {
                     return Err(invalid());
                 };
@@ -36,7 +36,6 @@ impl Snapshot {
                     "guardrails",
                     "coordination",
                     "memory",
-                    "recall",
                     "capabilities",
                     "compaction",
                     "experimental",

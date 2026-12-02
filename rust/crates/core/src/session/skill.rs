@@ -415,7 +415,9 @@ pub async fn activate(
     fields: JsonValue,
     now: i64,
 ) -> Result<(), ycoding_store::Error> {
-    activate_with_origin(store, session_id, fields, now, false).await
+    activate_with_origin(store, session_id, fields, now, false)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) fn automatic_key(
@@ -565,27 +567,7 @@ pub(crate) fn remove_automatic(
     tx: &mut ycoding_store::Write<'_>,
     session_id: &ycoding_schema::session::Id,
 ) -> Result<(), ycoding_store::Error> {
-    use std::ops::Bound;
-    use ycoding_store::{TableSpec, resources::KvTable};
-    let prefix = automatic_prefix(session_id);
-    let mut after = None;
-    loop {
-        let rows = tx.scan::<KvTable>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            128,
-        )?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        after = rows.last().map(KvTable::primary_key);
-        for row in rows
-            .into_iter()
-            .filter(|row| row.key.as_str().is_some_and(|key| key.starts_with(&prefix)))
-        {
-            ycoding_store::resources::remove_kv(tx, &row.key)?;
-        }
-    }
+    ycoding_store::resources::remove_kv_prefix(tx, &automatic_prefix(session_id).into())
 }
 
 pub(crate) fn mark_origin(
@@ -612,7 +594,7 @@ pub(crate) async fn activate_with_origin(
     fields: JsonValue,
     now: i64,
     automatic: bool,
-) -> Result<(), ycoding_store::Error> {
+) -> Result<ycoding_schema::session_message::Id, ycoding_store::Error> {
     let JsonValue::Object(mut data) = fields else {
         return Err(ycoding_store::Error::Rejected(
             "Skill event fields must be an object",
@@ -622,8 +604,10 @@ pub(crate) async fn activate_with_origin(
         "sessionID".into(),
         ycoding_schema::DomainEncode::encode(session_id),
     );
+    let event_id = super::projector::random_event_id()?;
+    let message = ycoding_schema::session_message::Id::from_event(&event_id);
     let event = ycoding_store::session::NewEvent {
-        id: super::projector::random_event_id()?.as_lossless().clone(),
+        id: event_id.as_lossless().clone(),
         aggregate_id: session_id.as_lossless().clone(),
         created: now,
         type_: "session.skill.activated.1".into(),
@@ -636,7 +620,7 @@ pub(crate) async fn activate_with_origin(
             super::projector::append(tx, &event)
         })?
         .await?;
-    Ok(())
+    Ok(message)
 }
 
 pub fn selected(metadata: Option<&JsonObject>) -> Vec<skill::Id> {

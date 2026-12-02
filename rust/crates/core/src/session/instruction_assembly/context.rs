@@ -11,6 +11,7 @@ use ycoding_schema::{
 
 #[derive(Clone)]
 pub struct Context {
+    pub system_prompt_paths: Option<crate::session::generate::SystemPromptPaths>,
     pub configuration: Arc<config::Configuration>,
     pub registry: Arc<Registry>,
     pub skills: Arc<tokio::sync::Mutex<skill::Service>>,

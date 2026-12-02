@@ -249,14 +249,19 @@ async fn exact_keychain_service_missing_only_file_fallback() {
 }
 
 #[tokio::test]
-async fn managed_cli_isolates_environment_submits_once_and_reads_fresh_profile() {
+async fn managed_cli_isolates_environment_submits_once_and_verifies_status() {
     let root = root();
-    let script = r#"import os,json,time,sys
-assert not any(k.startswith(('ANTHROPIC_','CLAUDE_CODE_','AWS_','GOOGLE_','AZURE_','CLAUDE_PROFILE','CLAUDE_AUTH','CLAUDE_BEDROCK','CLAUDE_VERTEX','CLAUDE_FOUNDRY')) or k=='CLAUDE_SECURESTORAGE_CONFIG_DIR' for k in os.environ)
+    let script = r#"import os,json,sys
+assert not any(k.startswith(('ANTHROPIC_','CLAUDE_CODE_','AWS_','GOOGLE_','AZURE_','CLAUDE_PROFILE','CLAUDE_AUTH','CLAUDE_BEDROCK','CLAUDE_VERTEX','CLAUDE_FOUNDRY')) or k in ('CLAUDE_SECURESTORAGE_CONFIG_DIR','USER') for k in os.environ)
+if sys.argv[1:] == ['--version']:
+ print('2.1.332 (Claude Code)')
+ sys.exit(0)
+if sys.argv[1:] == ['--setting-sources','','auth','status']:
+ print(json.dumps({'configDirectory':os.environ['CLAUDE_CONFIG_DIR'],'authMethod':'claude.ai','loggedIn':True}))
+ sys.exit(0)
+assert sys.argv[1:] == ['--setting-sources','','auth','login','--claudeai']
 print("If the browser didn't open, visit: \x1b]8;;https://claude.com/cai/oauth/authorize?state=fixture\x07label\x1b]8;;\x07",flush=True)
 assert sys.stdin.readline() == 'code#state\n'
-with open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'],'.credentials.json'),'w') as f:
- json.dump({'claudeAiOauth':{'accessToken':'fixture-token','refreshToken':'fixture-refresh','expiresAt':int(time.time()*1000)+3600000}},f)
 "#;
     let source = claude::Source::new(root.clone(), None).unwrap();
     let mut attempt = claude::Enrollment::start(
@@ -265,6 +270,7 @@ with open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'],'.credentials.json'),'w')
         &BTreeMap::from([
             ("AWS_PROFILE".into(), "poison".into()),
             ("ANTHROPIC_API_KEY".into(), "poison".into()),
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".into(), "1".into()),
             ("CLAUDE_SECURESTORAGE_CONFIG_DIR".into(), "poison".into()),
         ]),
     )
@@ -277,7 +283,7 @@ with open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'],'.credentials.json'),'w')
     assert!(attempt.submit_code("bad\ncode").await.is_err());
     attempt.submit_code("code#state").await.unwrap();
     assert!(attempt.submit_code("second").await.is_err());
-    assert_eq!(attempt.wait().await.unwrap().access_token, "fixture-token");
+    assert_eq!(attempt.wait().await.unwrap().version(), (2, 1, 332));
     assert_eq!(
         attempt.status(),
         ycoding_core::resources::auth::Status::Complete
@@ -318,8 +324,10 @@ async fn managed_cli_rejects_foreign_url_empty_store_and_nonzero_exit() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn registry_managed_cli_enrollment_persists_only_source_and_emits_after_storage() {
+    use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::{
         auth::integration::{Event, Registry},
         credential::Service,
@@ -328,7 +336,7 @@ async fn registry_managed_cli_enrollment_persists_only_source_and_emits_after_st
     let root = root();
     let source = claude::Source::new(root.clone(), None).unwrap();
     let client = Client::new("http://127.0.0.1:1", "fixture").unwrap();
-    let managed = claude::Store::new(source.clone(), client.clone());
+    let managed = claude::Store::new(source.clone(), client);
     let store = Store::disposable(
         Options::core(),
         Catalog::new(1, resources::TABLES),
@@ -337,19 +345,54 @@ async fn registry_managed_cli_enrollment_persists_only_source_and_emits_after_st
     .unwrap();
     let service = Service::new(store.client());
     let registry = Registry::new(service.clone(), BTreeMap::new());
-    let script = r#"import os,json,time
-print("If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?state=fixture ",flush=True)
-with open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'],'.credentials.json'),'w') as f:
- json.dump({'accessToken':'fixture-access','refreshToken':'fixture-refresh','expiresAt':int(time.time()*1000)+3600000},f)
+    let script = r#"import os,json,sys
+from pathlib import Path
+directory = os.environ['CLAUDE_CONFIG_DIR']
+assert Path(directory).is_absolute() and Path.cwd() == Path(directory)
+if sys.argv[1:] == ['--version']:
+ print('2.1.332 (Claude Code)')
+ sys.exit(0)
+if sys.argv[1:] == ['--setting-sources','','auth','status']:
+ signed_in = 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST' not in os.environ and Path('fixture-login-directory').is_file()
+ if signed_in:
+  assert Path('fixture-login-directory').read_text() == directory
+ method = 'api_key' if signed_in and Path('fixture-external').exists() else 'claude.ai' if signed_in else 'none'
+ print(json.dumps({'configDirectory':directory,'authMethod':method,'loggedIn':signed_in,'diagnostic':'fixture-private-output'}))
+ sys.exit(0 if signed_in else 1)
+assert sys.argv[1:] == ['--setting-sources','','auth','login','--claudeai']
+print("Sign in at:\nhttps://claude.com/cai/oauth/authorize?state=fixture",flush=True)
+code = sys.stdin.readline()
+assert code in ('fixture#state\n', 'fixture#external\n')
+Path('fixture-login-directory').write_text(directory)
+if code == 'fixture#external\n':
+ Path('fixture-external').touch()
 "#;
-    let implementation = managed.implementation(
-        vec!["/usr/bin/python3".into(), "-c".into(), script.into()],
-        BTreeMap::new(),
-    );
+    let executable = root.join("fixture-claude");
+    std::fs::write(executable.with_extension("py"), script).unwrap();
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nexec /usr/bin/python3 \"$0.py\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let implementation =
+        managed.implementation(vec![executable.display().to_string()], BTreeMap::new());
     let registration = registry
         .transform(move |draft| draft.oauth(implementation.clone()))
         .unwrap();
     let mut events = registry.subscribe();
+    let mut next_connection = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if !matches!(event, Event::Updated) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    };
     let attempt = registry
         .connect(
             "anthropic".into(),
@@ -361,22 +404,134 @@ with open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'],'.credentials.json'),'w')
         .await
         .unwrap();
     assert_eq!(attempt.manual_code, Some(true));
+    let provider = "anthropic".into();
+    registry
+        .cancel(&provider, &attempt.attempt_id)
+        .await
+        .unwrap();
+    assert!(service.list(&provider).unwrap().is_empty());
+    let attempt = registry
+        .connect(
+            provider.clone(),
+            "claude-code".into(),
+            ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
+            Some("Work".into()),
+            0,
+        )
+        .await
+        .unwrap();
+    registry
+        .complete(&provider, &attempt.attempt_id, Some("fixture#state"), 1)
+        .await
+        .unwrap();
     assert_eq!(
-        events.recv().await.unwrap(),
+        next_connection().await,
         Event::ConnectionUpdated("anthropic".into())
     );
     let selected = service.list(&"anthropic".into()).unwrap().pop().unwrap();
     let value = selected.secret().domain().unwrap();
+    let profiles = std::fs::read_dir(&root)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.path().is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(profiles.len(), 2);
     assert!(
-        matches!(value,ycoding_schema::credential::Value::OAuth(value) if value.access.as_str() == Some(source.list().await.unwrap()[0].source.as_str()) && value.expires.get() == 9_007_199_254_740_991)
+        profiles
+            .iter()
+            .all(|profile| !profile.path().join(".credentials.json").exists())
     );
-    let resolved = client
-        .prepare_value(&service, selected, 0, Some(&managed), None)
+    assert!(
+        matches!(value,ycoding_schema::credential::Value::OAuth(value) if profiles.iter().any(|profile| value.access.as_str() == profile.file_name().to_str()) && value.expires.get() == 9_007_199_254_740_991)
+    );
+    let directory = |profile: &ycoding_core::resources::credential::Info| {
+        let value = profile.secret().domain().unwrap();
+        claude::profile_directory(
+            &root.canonicalize().unwrap(),
+            claude::credential_source(&value).unwrap(),
+        )
+        .unwrap()
+    };
+    let read_login = |profile| {
+        let path = directory(profile);
+        assert_eq!(
+            std::fs::read_to_string(path.join("fixture-login-directory")).unwrap(),
+            path.to_str().unwrap()
+        );
+        path
+    };
+    let original_directory = read_login(&selected);
+    assert!(
+        source
+            .probe_cli_profile(&selected, &executable)
+            .await
+            .is_ok()
+    );
+    let reconnect = registry
+        .reconnect(
+            provider.clone(),
+            "claude-code".into(),
+            ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
+            selected.id().clone(),
+            2,
+        )
         .await
         .unwrap();
-    assert!(
-        matches!(resolved.domain().unwrap(),ycoding_schema::credential::Value::OAuth(value) if value.access.as_str() == Some("fixture-access"))
+    registry
+        .complete(&provider, &reconnect.attempt_id, Some("fixture#state"), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_connection().await,
+        Event::ConnectionUpdated("anthropic".into())
     );
+    let reconnected = service.list(&provider).unwrap().pop().unwrap();
+    assert_eq!(reconnected.id(), selected.id());
+    assert_eq!(reconnected.label(), selected.label());
+    assert_ne!(read_login(&reconnected), original_directory);
+    std::fs::write(original_directory.join("fixture-external"), "").unwrap();
+    assert!(
+        source
+            .probe_cli_profile(&reconnected, &executable)
+            .await
+            .is_ok()
+    );
+    let attempt = registry
+        .connect(
+            provider.clone(),
+            "claude-code".into(),
+            ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
+            Some("Personal".into()),
+            4,
+        )
+        .await
+        .unwrap();
+    registry
+        .complete(&provider, &attempt.attempt_id, Some("fixture#external"), 5)
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match registry.status(&provider, &attempt.attempt_id).unwrap() {
+                ycoding_schema::integration::AttemptStatus::Pending(_) => {
+                    tokio::task::yield_now().await
+                }
+                ycoding_schema::integration::AttemptStatus::Failed { message, .. } => {
+                    break message;
+                }
+                _ => panic!("external authentication must not complete enrollment"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        message.as_str(),
+        Some(Error::ClaudeCliNonSubscription.to_string().as_str())
+    );
+    assert_eq!(service.list(&provider).unwrap(), [reconnected]);
     registration.dispose().unwrap();
     registry.shutdown().await.unwrap();
     managed.shutdown().await.unwrap();

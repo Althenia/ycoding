@@ -1,4 +1,4 @@
-use super::{config::Configuration, credential, model as routing};
+use super::{auth, config::Configuration, credential, model as routing};
 use crate::tools::policy::{Policy, PolicyEffect, Statement};
 use std::collections::BTreeSet;
 use ycoding_schema::{
@@ -56,7 +56,10 @@ impl Catalog {
         let builtins = routing::BUILTIN_PROVIDER_IDS
             .iter()
             .map(|id| provider::Id((*id).into()))
-            .filter(|id| self.provider_permitted(id));
+            .filter(|id| {
+                self.provider_permitted(id)
+                    && (id.0.as_str() != Some("google") || self.provider_runnable(id))
+            });
         let custom = self
             .compatible_endpoints
             .iter()
@@ -131,6 +134,9 @@ impl Catalog {
                 .into_iter()
                 .map(|snapshot| {
                     let mut info = snapshot.info;
+                    if info.id.0.as_str() == Some("anthropic") {
+                        info.name = "Anthropic".into();
+                    }
                     info.integration_id = Some(
                         ycoding_schema::integration::Id::new(info.id.0.clone())
                             .expect("integration IDs accept strings"),
@@ -328,11 +334,17 @@ impl Catalog {
                 .is_some_and(|package| self.package_runnable(&model.provider_id, package))
     }
     fn package_runnable(&self, id: &provider::Id, package: &provider::Package) -> bool {
-        use routing::ProviderFamily::{Anthropic, Compatible, OpenAI, OpenRouter};
+        use routing::ProviderFamily::{Anthropic, Compatible, Google, OpenAI, OpenRouter};
+        if id.0.as_str() == Some("anthropic")
+            && package.as_str() == Some(auth::claude::sdk::PACKAGE)
+        {
+            return true;
+        }
         match (id.0.as_str(), routing::family(package)) {
             (Some("openai"), Ok(OpenAI))
             | (Some("anthropic"), Ok(Anthropic))
-            | (Some("openrouter"), Ok(OpenRouter)) => true,
+            | (Some("openrouter"), Ok(OpenRouter))
+            | (Some("google"), Ok(Google)) => true,
             (_, Ok(Compatible)) => self.compatible_endpoints.contains(id),
             _ => false,
         }
@@ -502,6 +514,12 @@ impl Catalog {
                 })
                 .collect(),
         );
+        if selected.is_none()
+            && model.package.as_ref().and_then(LosslessString::as_str)
+                == Some(auth::claude::sdk::PACKAGE)
+        {
+            model.enabled = false;
+        }
         model
     }
     pub fn for_connection(
@@ -934,15 +952,24 @@ impl Catalog {
 }
 
 pub(crate) fn credential_matches_model(model: &model::Info, credential: &credential::Info) -> bool {
-    model
-        .package
-        .as_ref()
-        .and_then(|package| routing::family(package).ok())
-        != Some(routing::ProviderFamily::Compatible)
-        || matches!(
-            credential.secret().domain(),
-            Ok(ycoding_schema::credential::Value::Key(_))
-        )
+    if model.package.as_ref().and_then(LosslessString::as_str) == Some(auth::claude::sdk::PACKAGE) {
+        return credential.integration_id().as_str() == Some("anthropic")
+            && credential
+                .secret()
+                .domain()
+                .ok()
+                .is_some_and(|value| auth::claude::credential_source(&value).is_some());
+    }
+    !matches!(
+        model
+            .package
+            .as_ref()
+            .and_then(|package| routing::family(package).ok()),
+        Some(routing::ProviderFamily::Compatible | routing::ProviderFamily::Google)
+    ) || matches!(
+        credential.secret().domain(),
+        Ok(ycoding_schema::credential::Value::Key(_))
+    )
 }
 
 fn selection_ref(value: &JsonValue) -> Result<model::Ref, models_dev::Error> {

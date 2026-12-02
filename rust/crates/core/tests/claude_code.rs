@@ -90,6 +90,558 @@ async fn selected(service: &credential::Service, source: &str, label: &str) -> c
         .await
         .unwrap()
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_preflight_checks_only_the_directory_from_the_stored_credential() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let profiles = Profiles::new();
+    let root = profiles.0.canonicalize().unwrap();
+    let source = claude::Source::new(root.clone(), None).unwrap();
+    for id in [A, B] {
+        std::fs::create_dir(root.join(id)).unwrap();
+    }
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let selected_a = selected(&credentials, A, "first").await;
+    let selected_b = selected(&credentials, B, "second").await;
+    let executable = root.join("fixture-claude");
+    let reply = serde_json::json!({
+        "configDirectory": root.join(A),
+        "authMethod": "claude.ai",
+        "loggedIn": true,
+    });
+    std::fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  --version) printf '2.1.268 (Claude Code)\n' ;;
+  --setting-sources) [ "$#" = 4 ] && [ -z "$2" ] && [ "$3" = auth ] && [ "$4" = status ] || exit 2
+        printf '%s\n' '{reply}' ;;
+  *) exit 3 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        source
+            .probe_cli_profile(&selected_a, &executable)
+            .await
+            .unwrap()
+            .version(),
+        (2, 1, 268)
+    );
+    assert!(
+        source
+            .probe_cli_profile(&selected_b, &executable)
+            .await
+            .is_err()
+    );
+    store.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_preflight_accepts_normalized_spelling_only_for_the_same_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let profiles = Profiles::new();
+    let parent = profiles.0.canonicalize().unwrap();
+    let root = parent.join("profile-e\u{301}");
+    let normalized = parent.join("profile-é");
+    std::fs::create_dir_all(root.join(A)).unwrap();
+    let alternate = normalized.join(A);
+    let same_directory = alternate.exists();
+    if !same_directory {
+        std::fs::create_dir_all(&alternate).unwrap();
+    }
+    let executable = parent.join("fixture-claude");
+    let reply = serde_json::json!({
+        "configDirectory": alternate,
+        "authMethod": "claude.ai",
+        "loggedIn": true,
+        "apiProvider": "firstParty",
+    });
+    std::fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  '--version') printf '%s\n' '2.1.334 (Claude Code)' ;;
+  '--setting-sources  auth status') printf '%s\n' '{reply}' ;;
+  *) exit 3 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = claude::Source::new(root, None).unwrap();
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let stored = selected(&credentials, A, "Work").await;
+    let verified = source.probe_cli_profile(&stored, &executable).await;
+    assert_eq!(verified.is_ok(), same_directory, "{verified:?}");
+    store.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_enrollment_opens_the_same_named_subscription_as_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let profiles = Profiles::new();
+    let root = profiles.0.canonicalize().unwrap();
+    let source = claude::Source::new(root.clone(), None).unwrap();
+    let executable = root.join("fixture-claude");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+[ "$CLAUDE_CONFIG_DIR" = "$PWD" ] || exit 2
+[ -z "${CLAUDE_SECURESTORAGE_CONFIG_DIR+x}${ANTHROPIC_API_KEY+x}" ] || exit 3
+owner=${USER:-fixture-os-user}
+case "$*" in
+  '--setting-sources  auth login --claudeai')
+    printf '%s\n' 'Sign in at: https://claude.com/cai/oauth/authorize?fixture=1'
+    printf '%s' "$owner" > login-owner ;;
+  '--version') printf '%s\n' '2.1.334 (Claude Code)' ;;
+  '--setting-sources  auth status')
+    if [ -f login-owner ] && [ "$(cat login-owner)" = "$owner" ]; then
+      printf '{"configDirectory":"%s","authMethod":"claude.ai","loggedIn":true,"apiProvider":"firstParty"}\n' "$CLAUDE_CONFIG_DIR"
+    else
+      printf '{"configDirectory":"%s","authMethod":"none","loggedIn":false,"apiProvider":"firstParty"}\n' "$CLAUDE_CONFIG_DIR"
+      exit 1
+    fi ;;
+  *) exit 4 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env = BTreeMap::from([
+        ("USER".into(), "fixture-launcher-alias".into()),
+        (
+            "CLAUDE_CONFIG_DIR".into(),
+            root.join(B).display().to_string(),
+        ),
+        ("CLAUDE_SECURESTORAGE_CONFIG_DIR".into(), String::new()),
+        ("ANTHROPIC_API_KEY".into(), "fixture-not-an-api-key".into()),
+    ]);
+    let mut attempt =
+        claude::Enrollment::start(source.clone(), &[executable.display().to_string()], &env)
+            .await
+            .unwrap();
+    assert_eq!(attempt.wait().await.unwrap().version(), (2, 1, 334));
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let stored = selected(&credentials, &attempt.source, "Work").await;
+    let verified = source
+        .probe_cli_profile(&stored, &executable)
+        .await
+        .unwrap();
+    assert_eq!(verified.version(), (2, 1, 334));
+    assert!(!root.join(B).exists());
+    store.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
+    use std::os::unix::fs::PermissionsExt;
+    use ycoding_core::resources::{
+        auth::integration::Registry,
+        catalog::{AccountCatalog, Catalog},
+        generate,
+    };
+    use ycoding_schema::model::{ProfileName, Ref};
+
+    let node = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|directory| directory.join("node"))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        .expect("Node.js is required for the Claude Agent fixture");
+    let profiles = Profiles::new();
+    let root = profiles.0.canonicalize().unwrap();
+    for id in [A, B] {
+        std::fs::create_dir(root.join(id)).unwrap();
+    }
+    let cli_script = root.join("cli.mjs");
+    std::fs::write(&cli_script, include_str!("fixtures/claude_agent/cli.mjs")).unwrap();
+    let executable = root.join("claude");
+    std::fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n",
+            node.display(),
+            cli_script.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let official_sdk = std::env::var_os("YCODING_TEST_CLAUDE_AGENT_SDK");
+    let sdk = official_sdk.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+        let sdk = root.join("sdk");
+        std::fs::create_dir(&sdk).unwrap();
+        std::fs::write(sdk.join("package.json"), r#"{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.332","exports":{"./core":{"default":"./sdk.mjs"}}}"#).unwrap();
+        std::fs::write(sdk.join("sdk.mjs"), include_str!("fixtures/claude_agent/sdk.mjs")).unwrap();
+        sdk
+    });
+    let mut env: BTreeMap<String, String> = [
+        ("YCODING_CLAUDE_NODE".to_owned(), node),
+        ("YCODING_CLAUDE_EXECUTABLE".to_owned(), executable.clone()),
+        ("YCODING_CLAUDE_AGENT_SDK".to_owned(), sdk),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key, value.into_os_string().into_string().unwrap()))
+    .collect();
+    env.insert(
+        "ANTHROPIC_API_KEY".into(),
+        "fixture-conflicting-ambient-key".into(),
+    );
+
+    let fixture = Fixture::new(vec![(200, "0", SUCCESS)]).await;
+    let accounts = profiles.store(&fixture.endpoint).with_cli_environment(&env);
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let api = ycoding_schema::credential::Value::Key(ycoding_schema::credential::Key {
+        key: "fixture-api".into(),
+        metadata: None,
+    });
+    let api = credentials
+        .create(
+            "key".into(),
+            "anthropic".into(),
+            Some("API".into()),
+            ycoding_store::resources::Secret::new(api.encode()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let one = selected(&credentials, A, "One").await;
+    let two = selected(&credentials, B, "Two").await;
+    let saved = credentials.all().unwrap();
+    let provider = provider::Id("anthropic".into());
+    let snapshot =
+        include_str!("../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json")
+            .replace(r#""name": "Anthropic""#, r#""name": "Claude""#);
+    let source = parse_json(&snapshot).unwrap();
+    let mut catalog = Catalog::new(models_dev::normalize(&source).unwrap());
+    assert_eq!(
+        catalog.provider(&provider).unwrap().name.as_str(),
+        Some("Anthropic")
+    );
+    catalog.configure(&[parse_json(&serde_json::json!({
+        "providers": { "anthropic": { "settings": { "baseURL": format!("{}/v1", fixture.endpoint) } } }
+    }).to_string()).unwrap()]).unwrap();
+    let mut inventory = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+    inventory.claude = Some(accounts.clone());
+    assert!(
+        inventory
+            .reconcile(&mut catalog, &credentials, 100, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let get = |profile: &str, id: &str| {
+        catalog.get(
+            &provider,
+            &id.into(),
+            Some(&ProfileName(profile.into())),
+            &saved,
+        )
+    };
+    assert!(get("One", "default").is_none());
+    assert!(get("Two", "fixture-one").is_none());
+    assert!(get("API", "fixture").is_none());
+    assert!(get("API", "claude-budget").is_some());
+    assert!(get("One", "claude-budget").is_none());
+    assert!(!root.join(A).join("prompt").exists());
+    assert!(!root.join(B).join("prompt").exists());
+
+    let accounts_host = host(&store, accounts, credentials.clone());
+    let registry = Registry::prepared(
+        credentials.clone(),
+        env,
+        Default::default(),
+        Some(accounts_host.clone()),
+    );
+    let service = generate::Service {
+        models: Arc::new(model::Resolver::new(catalog.clone())),
+        credentials: credentials.clone(),
+        integrations: registry,
+        executor: Arc::new(Executor::new(Executor::http_client().unwrap())),
+        cursor: None,
+    };
+    let selection = |profile: &str, effort: &str| Ref {
+        provider_id: provider.clone(),
+        id: "fixture".into(),
+        profile: Some(ProfileName(profile.into())),
+        variant: Some(effort.into()),
+    };
+    let generate = |profile: &str, effort: &str| {
+        service.text(generate::Input {
+            prompt: "/fixture @file".into(),
+            model: Some(selection(profile, effort)),
+        })
+    };
+    assert!(generate("Two", "high").await.is_err());
+    assert!(!root.join(B).join("prompt").exists());
+    assert_eq!(generate("One", "high").await.unwrap().as_str(), Some("one"));
+    assert_eq!(generate("Two", "low").await.unwrap().as_str(), Some("two"));
+    assert_eq!(
+        std::fs::read_to_string(root.join(A).join("prompt")).unwrap(),
+        "/fixture @file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(B).join("prompt")).unwrap(),
+        "/fixture @file"
+    );
+    std::fs::write(root.join(B).join("fallback"), "").unwrap();
+    assert!(generate("Two", "low").await.is_err());
+    assert!(fixture.requests.lock().unwrap().is_empty());
+
+    let info = get("One", "fixture").unwrap();
+    assert!(
+        model::from_catalog_model_with_claude(&info, None, Some(&api), Some(&accounts_host))
+            .is_err()
+    );
+    assert_eq!(credentials.current_account(&one).unwrap().id(), one.id());
+    assert_eq!(credentials.current_account(&two).unwrap().id(), two.id());
+
+    use ycoding_core::session::{run_coordinator::Coordinator, store::Service};
+    let (local, _, tools) = runner_fixture(
+        &store,
+        "anthropic",
+        &fixture.endpoint,
+        None,
+        Some(accounts_host.clone()),
+        RunnerOptions {
+            scratch: Some(&root),
+            anthropic_model: "unused",
+            api_key: None,
+            catalog: Some(catalog.clone()),
+        },
+    );
+    let local = Arc::new(local);
+    let coordinator = Arc::new(Coordinator::new(local.clone()));
+    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
+    let sessions = Service::new(store.client());
+    let prior = sessions.get(&session).unwrap().unwrap().model;
+    let select = || {
+        let target = selection("One", "high");
+        let local = &local;
+        let coordinator = &coordinator;
+        let session = &session;
+        async move {
+            local
+                .switch_model(coordinator, session, &target, None)
+                .await
+        }
+    };
+    let profile = root.join(A);
+    let disabled_cli = root.join("claude-disabled");
+    std::fs::rename(&executable, &disabled_cli).unwrap();
+    let missing = select().await.unwrap_err();
+    assert!(format!("{missing:?}").contains("executable is missing"));
+    std::fs::rename(&disabled_cli, &executable).unwrap();
+    std::fs::write(profile.join("signed-out"), "").unwrap();
+    let logged_out = select().await.unwrap_err();
+    assert!(format!("{logged_out:?}").contains("not signed in"));
+    std::fs::remove_file(profile.join("signed-out")).unwrap();
+    let parked = root.join("parked-profile");
+    std::fs::rename(&profile, &parked).unwrap();
+    let stale = select().await.unwrap_err();
+    std::fs::rename(&parked, &profile).unwrap();
+    assert!(
+        format!("{stale:?}").contains("profile directory is unavailable"),
+        "{stale:?}"
+    );
+    for (method, provider) in [("api_key", "firstParty"), ("third_party", "gateway")] {
+        std::fs::write(profile.join("auth-method"), method).unwrap();
+        std::fs::write(profile.join("api-provider"), provider).unwrap();
+        let external = select().await.unwrap_err();
+        assert!(
+            format!("{external:?}").contains("does not use a Claude subscription"),
+            "{external:?}"
+        );
+        assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
+    }
+    std::fs::remove_file(profile.join("auth-method")).unwrap();
+    std::fs::remove_file(profile.join("api-provider")).unwrap();
+    for receipt in [
+        r#"{}"#,
+        r#"{"apiProvider":"firstParty","subscriptionType":"unrecognized"}"#,
+        r#"{"apiProvider":"firstParty","subscriptionType":"Claude API"}"#,
+        r#"{"apiProvider":"firstParty","tokenSource":"CLAUDE_CODE_OAUTH_TOKEN","subscriptionType":"Claude Pro"}"#,
+        r#"{"apiProvider":"firstParty","subscriptionType":"Claude Pro","apiKeySource":"apiKeyHelper"}"#,
+        r#"{"apiProvider":"gateway","tokenSource":"claude.ai"}"#,
+    ] {
+        std::fs::write(profile.join("account-receipt"), receipt).unwrap();
+        let error = select().await.unwrap_err();
+        assert!(format!("{error:?}").contains("did not report the capabilities"));
+        assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
+    }
+    std::fs::remove_file(profile.join("account-receipt")).unwrap();
+    std::fs::write(profile.join("version"), "2.1.267").unwrap();
+    let incompatible = select().await.unwrap_err();
+    assert!(format!("{incompatible:?}").contains("did not report the capabilities"));
+    std::fs::write(profile.join("version"), "2.1.333").unwrap();
+    std::fs::write(profile.join("observed-version"), "2.1.332").unwrap();
+    let changed = select().await.unwrap_err();
+    assert!(format!("{changed:?}").contains("did not report the capabilities"));
+    std::fs::remove_file(profile.join("observed-version")).unwrap();
+    assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
+    std::fs::remove_file(profile.join("prompt")).unwrap();
+    select().await.unwrap();
+    assert_eq!(
+        sessions.get(&session).unwrap().unwrap().model,
+        Some(selection("One", "high"))
+    );
+    let binding = sessions.profile_binding(&session).unwrap().unwrap();
+    assert_eq!(binding.profile, ProfileName("One".into()));
+    assert!(!profile.join("prompt").exists());
+    let calls = Arc::new(AtomicU64::new(0));
+    let registration = if official_sdk.is_some() {
+        use ycoding_core::tools::registry::{DynamicTool, Options};
+        let invoked = calls.clone();
+        let tool = Arc::new(DynamicTool::new(
+            "Fixture echo",
+            parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#).unwrap(),
+            None,
+            None,
+            move |input, _| {
+                let invoked = invoked.clone();
+                Box::pin(async move {
+                    invoked.fetch_add(1, Ordering::SeqCst);
+                    Ok(ycoding_ai::llm::ToolOutput {
+                        structured: input,
+                        content: Vec::new(),
+                    })
+                })
+            },
+        ));
+        std::fs::write(profile.join("use-tool"), "").unwrap();
+        Some(
+            tools
+                .register(vec![("echo".into(), tool)], Options::direct())
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    admit(&store).await;
+    let sent = tokio::time::timeout(Duration::from_secs(15), coordinator.run(&session))
+        .await
+        .expect("Claude fixture completes the first turn");
+    assert!(
+        sent.is_ok(),
+        "first turn: {sent:?}, fixture prompt: {:?}",
+        std::fs::read_to_string(profile.join("prompt"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.join("prompt")).unwrap(),
+        "Answer the prompt"
+    );
+    let pid = std::fs::read_to_string(profile.join("pid")).ok();
+    if official_sdk.is_some() {
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            std::fs::read_to_string(profile.join("tool-result"))
+                .unwrap()
+                .contains("fixture-value")
+        );
+    }
+    admit_prompt(&store, "msg_followup", "evt_followup", "Follow up").await;
+    tokio::time::timeout(Duration::from_secs(15), coordinator.run(&session))
+        .await
+        .expect("Claude fixture completes the follow-up")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(profile.join("prompt")).unwrap(),
+        "Follow up"
+    );
+    assert_eq!(std::fs::read_to_string(profile.join("pid")).ok(), pid);
+    if official_sdk.is_some() {
+        use ycoding_core::session::run_coordinator::{Error, InterruptReason};
+        drop(registration);
+        std::fs::remove_file(profile.join("use-tool")).unwrap();
+        admit_prompt(
+            &store,
+            "msg_new_tools",
+            "evt_new_tools",
+            "Use the updated tools",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(15), coordinator.run(&session))
+            .await
+            .expect("Claude fixture completes after the tool list changes")
+            .unwrap();
+        let restarted_pid = std::fs::read_to_string(profile.join("pid")).unwrap();
+        assert_ne!(Some(restarted_pid.as_str()), pid.as_deref());
+        let replay = std::fs::read_to_string(profile.join("prompt")).unwrap();
+        assert!(replay.contains("Previous YCoding conversation"));
+        assert!(replay.ends_with("Current user request:\nUse the updated tools"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        std::fs::write(profile.join("hold"), "").unwrap();
+        admit_prompt(&store, "msg_stop", "evt_stop", "Hold this fixture").await;
+        let running = {
+            let coordinator = coordinator.clone();
+            let session = session.clone();
+            tokio::spawn(async move { coordinator.run(&session).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(profile.join("prompt"))
+                .ok()
+                .as_deref()
+                != Some("Hold this fixture")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        coordinator
+            .interrupt(&session, InterruptReason::User)
+            .await
+            .unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(Error::Interrupted(InterruptReason::User))
+        ));
+        let pid = restarted_pid;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let output = tokio::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid])
+                    .output()
+                    .await
+                    .unwrap();
+                if !output.status.success()
+                    || String::from_utf8_lossy(&output.stdout)
+                        .trim_start()
+                        .starts_with('Z')
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    coordinator.shutdown().await.unwrap();
+    service.integrations.shutdown().await.unwrap();
+    accounts_host.accounts.shutdown().await.unwrap();
+    accounts_host.quota.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
 fn host(
     store: &ycoding_store::Store,
     accounts: claude::Store,
@@ -101,37 +653,11 @@ fn host(
         credentials,
         sessions: ycoding_core::session::store::Service::new(store.client()),
         settings: ycoding_ai::claude_code::Settings {
-            version: "2.1.289".into(),
-            entrypoint: "sdk-cli".into(),
-            user_agent: "claude-cli/2.1.289 (external, sdk-cli)".into(),
             beta_flags: String::new(),
             debug_file: None,
         },
     }
 }
-fn request(
-    info: &ycoding_schema::model::Info,
-    selected: &credential::Info,
-    host: &ClaudeHost,
-) -> Request {
-    let value = selected.secret().domain().unwrap();
-    let model =
-        model::from_catalog_model_with_claude(info, Some(&value), Some(selected), Some(host))
-            .unwrap();
-    let mut request = Request::new(model);
-    request.cache = Policy::None;
-    request.messages = vec![Message::user("visible user")];
-    request
-        .http
-        .headers
-        .insert("x-ycoding-session".into(), "ses_one".into());
-    request
-        .http
-        .headers
-        .insert("x-session-id".into(), "session-affinity".into());
-    request
-}
-
 struct Fixture {
     endpoint: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -916,7 +1442,7 @@ async fn cold_claude_quota_retry_headers_distinguish_fractional_zero_invalid_and
 }
 
 #[test]
-fn sentinel_and_managed_credentials_require_a_host_and_never_lower_as_uuid_authentication() {
+fn managed_claude_route_fails_closed_while_anthropic_api_key_stays_direct() {
     for package in [
         "aisdk:@ai-sdk/anthropic",
         "@ycoding-ai/ai/providers/anthropic",
@@ -925,15 +1451,21 @@ fn sentinel_and_managed_credentials_require_a_host_and_never_lower_as_uuid_authe
         let value = claude::managed_secret(A).unwrap().domain().unwrap();
         assert!(matches!(
             model::from_catalog_model(&info, Some(&value)),
-            Err(model::Error::ProfileUnavailable)
+            Err(model::Error::ClaudeCliUnavailable)
         ));
         assert!(matches!(
             model::from_catalog_model_with_claude(&info, Some(&value), None, None),
-            Err(model::Error::ProfileUnavailable)
+            Err(model::Error::ClaudeCliUnavailable)
         ));
         assert!(matches!(
             model::from_catalog_model(&info, None),
-            Err(model::Error::ProfileUnavailable)
+            Err(model::Error::ClaudeCliUnavailable)
+        ));
+        let mut alternate = info.clone();
+        alternate.provider_id = provider::Id("github-copilot".into());
+        assert!(matches!(
+            model::from_catalog_model(&alternate, Some(&value)),
+            Err(model::Error::ClaudeCliUnavailable)
         ));
         let key = ycoding_schema::credential::Value::Key(ycoding_schema::credential::Key {
             key: "fixture-api-key".into(),
@@ -983,305 +1515,6 @@ fn source_validation_rejects_unmanaged_reconnect_mismatch_and_expiry_records() {
                 .unwrap();
         assert!(claude::credential_source(&value).is_none());
     }
-}
-
-#[tokio::test]
-async fn integrated_route_refreshes_only_selected_source_and_isolates_account_observations() {
-    let profiles = Profiles::new();
-    profiles.write(A, "fixture-stale-a", FRESH);
-    profiles.write(B, "fixture-b", FRESH);
-    let mut fixture = Fixture::new(vec![
-        (401, "0.99", "{\"error\":{\"message\":\"expired\"}}"),
-        (200, "0", "{\"access_token\":\"fixture-fresh-a\",\"refresh_token\":\"fixture-new-refresh\",\"expires_in\":3600}"),
-        (200, "0.25", SUCCESS),
-        (200, "0.75", SUCCESS),
-    ]).await;
-    let store = support::store();
-    let credentials = credential::Service::new(store.client());
-    let a = selected(&credentials, A, "Personal").await;
-    let b = selected(&credentials, B, "Work").await;
-    let host = host(
-        &store,
-        profiles.store(&fixture.endpoint),
-        credentials.clone(),
-    );
-    let info = info("aisdk:@ai-sdk/anthropic", &fixture.endpoint);
-    let executor = Executor::new(Executor::http_client().unwrap());
-    assert_eq!(
-        executor
-            .generate(&request(&info, &a, &host))
-            .await
-            .unwrap()
-            .text(),
-        "ok".into()
-    );
-    assert_eq!(
-        executor
-            .generate(&request(&info, &b, &host))
-            .await
-            .unwrap()
-            .text(),
-        "ok".into()
-    );
-    fixture.finish().await;
-    let requests = fixture.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4);
-    assert!(requests[0].starts_with("POST /v1/messages?beta=true "));
-    assert!(requests[0].contains("authorization: Bearer fixture-stale-a"));
-    assert!(requests[1].starts_with("POST /v1/oauth/token "));
-    assert!(requests[1].contains("refresh_token=refresh-fixture-stale-a"));
-    assert!(!requests[1].contains("refresh-fixture-b"));
-    assert!(requests[2].contains("authorization: Bearer fixture-fresh-a"));
-    assert!(requests[3].contains("authorization: Bearer fixture-b"));
-    assert_eq!(
-        requests[0].split_once("\r\n\r\n").unwrap().1,
-        requests[2].split_once("\r\n\r\n").unwrap().1
-    );
-    let active = host
-        .quota
-        .get(provider::Id("anthropic".into()), None, false, 1)
-        .await;
-    assert_eq!(active.profile, Some("Work".into()));
-    assert_eq!(active.windows[0].used, Some(75.0));
-    let personal = host
-        .quota
-        .get(provider::Id("anthropic".into()), Some(a.id()), false, 1)
-        .await;
-    assert_eq!(personal.windows[0].used, Some(25.0));
-    assert_eq!(personal.source, "response_headers".into());
-    assert_eq!(
-        credentials.get(a.id()).unwrap().unwrap().secret(),
-        a.secret()
-    );
-    let current = claude::Source::new(profiles.0.clone(), None).unwrap();
-    assert_eq!(
-        current.read(A).await.unwrap().unwrap().refresh_token,
-        "fixture-new-refresh"
-    );
-    assert_eq!(
-        current.read(B).await.unwrap().unwrap().access_token,
-        "fixture-b"
-    );
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
-}
-
-#[tokio::test]
-async fn expiry_refresh_happens_before_messages_and_missing_source_never_borrows_another_profile() {
-    let profiles = Profiles::new();
-    profiles.write(B, "fixture-b", FRESH);
-    let store = support::store();
-    let credentials = credential::Service::new(store.client());
-    let a = selected(&credentials, A, "Personal").await;
-    let mut fixture = Fixture::new(vec![
-        (
-            200,
-            "0",
-            "{\"access_token\":\"fixture-fresh-a\",\"expires_in\":3600}",
-        ),
-        (200, "0.5", SUCCESS),
-    ])
-    .await;
-    let host = host(
-        &store,
-        profiles.store(&fixture.endpoint),
-        credentials.clone(),
-    );
-    let info = info("@ycoding-ai/ai/providers/anthropic", &fixture.endpoint);
-    let executor = Executor::new(Executor::http_client().unwrap());
-    let error = executor
-        .generate(&request(&info, &a, &host))
-        .await
-        .unwrap_err();
-    assert_eq!(error.message, ycoding_ai::claude_code::RECONNECT);
-    assert!(fixture.requests.lock().unwrap().is_empty());
-    profiles.write(A, "fixture-expired-a", 0);
-    executor.generate(&request(&info, &a, &host)).await.unwrap();
-    fixture.finish().await;
-    assert!(fixture.requests.lock().unwrap()[0].starts_with("POST /v1/oauth/token "));
-    assert!(fixture.requests.lock().unwrap()[1].contains("authorization: Bearer fixture-fresh-a"));
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
-}
-
-#[tokio::test]
-async fn route_account_generation_fence_rejects_replacement_before_dispatch_or_observation_reuse() {
-    let profiles = Profiles::new();
-    profiles.write(A, "fixture-a", FRESH);
-    profiles.write(B, "fixture-b", FRESH);
-    let store = support::store();
-    let credentials = credential::Service::new(store.client());
-    let a = selected(&credentials, A, "Personal").await;
-    let mut fixture = Fixture::new(vec![(200, "0.25", SUCCESS)]).await;
-    let host = host(
-        &store,
-        profiles.store(&fixture.endpoint),
-        credentials.clone(),
-    );
-    let info = info("aisdk:@ai-sdk/anthropic", &fixture.endpoint);
-    let old_request = request(&info, &a, &host);
-    let executor = Executor::new(Executor::http_client().unwrap());
-    executor.generate(&old_request).await.unwrap();
-    fixture.finish().await;
-    credentials
-        .create(
-            "ignored".into(),
-            "anthropic".into(),
-            Some("Personal".into()),
-            claude::managed_secret(B).unwrap(),
-            2,
-        )
-        .await
-        .unwrap();
-    let error = executor.generate(&old_request).await.unwrap_err();
-    assert_eq!(error.message, ycoding_ai::claude_code::RECONNECT);
-    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
-    assert!(matches!(
-        model::from_catalog_model_with_claude(
-            &info,
-            Some(&a.secret().domain().unwrap()),
-            Some(&a),
-            Some(&host)
-        ),
-        Err(model::Error::ProfileUnavailable)
-    ));
-    assert!(
-        host.quota
-            .get(provider::Id("anthropic".into()), Some(a.id()), false, 1)
-            .await
-            .windows
-            .is_empty()
-    );
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
-}
-
-#[tokio::test]
-async fn account_replacement_during_refresh_blocks_dispatch_and_during_response_blocks_quota_publication()
- {
-    for refresh in [true, false] {
-        let profiles = Profiles::new();
-        profiles.write(A, "fixture-a", if refresh { 0 } else { FRESH });
-        profiles.write(B, "fixture-b", FRESH);
-        let store = support::store();
-        let credentials = credential::Service::new(store.client());
-        let selected = selected(&credentials, A, "Personal").await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let replacing = credentials.clone();
-        let task = tokio::spawn(async move {
-            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let sent = read_request(&mut socket).await;
-            assert!(sent.starts_with(if refresh {
-                "POST /v1/oauth/token "
-            } else {
-                "POST /v1/messages?beta=true "
-            }));
-            replacing
-                .create(
-                    "ignored".into(),
-                    "anthropic".into(),
-                    Some("Personal".into()),
-                    claude::managed_secret(B).unwrap(),
-                    2,
-                )
-                .await
-                .unwrap();
-            let body = if refresh {
-                "{\"access_token\":\"fixture-new-a\",\"expires_in\":3600}"
-            } else {
-                SUCCESS
-            };
-            socket.write_all(format!("HTTP/1.1 200 Fixture\r\nContent-Length: {}\r\nanthropic-ratelimit-unified-5h-utilization: 0.99\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        });
-        let host = host(&store, profiles.store(&endpoint), credentials.clone());
-        let info = info("aisdk:@ai-sdk/anthropic", &endpoint);
-        let result = Executor::new(Executor::http_client().unwrap())
-            .generate(&request(&info, &selected, &host))
-            .await;
-        if refresh {
-            assert_eq!(
-                result.unwrap_err().message,
-                ycoding_ai::claude_code::RECONNECT
-            );
-        } else {
-            assert_eq!(result.unwrap().text(), "ok".into());
-        }
-        task.await.unwrap();
-        assert!(
-            host.quota
-                .get(
-                    provider::Id("anthropic".into()),
-                    Some(selected.id()),
-                    false,
-                    1
-                )
-                .await
-                .windows
-                .is_empty()
-        );
-        host.accounts.shutdown().await.unwrap();
-        host.quota.shutdown().await.unwrap();
-        credentials.shutdown().await.unwrap();
-        store.shutdown().unwrap();
-    }
-}
-
-#[tokio::test]
-async fn durable_billing_reader_keeps_first_user_before_completed_compaction_and_route_recreation()
-{
-    let store = support::store();
-    store.submit(|tx| {
-        use ycoding_store::session::{Message, MessageTable};
-        MessageTable::insert(tx, &Message { id: "msg_original".into(), session_id: "ses_one".into(), type_: "user".into(), seq: 1, time_created: 1, time_updated: 1, data: parse_json(r#"{"text":"original durable user text","time":{"created":1}}"#).unwrap() })?;
-        MessageTable::insert(tx, &Message { id: "msg_checkpoint".into(), session_id: "ses_one".into(), type_: "compaction".into(), seq: 3, time_created: 3, time_updated: 3, data: parse_json(r#"{"status":"completed","reason":"manual","summary":"checkpoint","recent":"","time":{"created":3}}"#).unwrap() })?;
-        MessageTable::insert(tx, &Message { id: "msg_visible".into(), session_id: "ses_one".into(), type_: "user".into(), seq: 5, time_created: 5, time_updated: 5, data: parse_json(r#"{"text":"visible user","time":{"created":5}}"#).unwrap() })
-    }).unwrap().await.unwrap();
-    let profiles = Profiles::new();
-    profiles.write(A, "fixture-a", FRESH);
-    let credentials = credential::Service::new(store.client());
-    let a = selected(&credentials, A, "Personal").await;
-    let host = host(
-        &store,
-        profiles.store("http://127.0.0.1:1"),
-        credentials.clone(),
-    );
-    let info = info("aisdk:@ai-sdk/anthropic", "http://127.0.0.1:1");
-    let before = request(&info, &a, &host);
-    let mut after = request(&info, &a, &host);
-    after.messages = vec![Message::user(
-        "<conversation-checkpoint>compacted</conversation-checkpoint>",
-    )];
-    let before = before.model.route.prepare(&before).unwrap();
-    let after = after.model.route.prepare(&after).unwrap();
-    assert_eq!(before.route, "anthropic-messages");
-    let before: serde_json::Value = serde_json::from_str(&before.encoded_body).unwrap();
-    let after: serde_json::Value = serde_json::from_str(&after.encoded_body).unwrap();
-    assert_eq!(before["system"], after["system"]);
-    assert_eq!(
-        before["system"][0]["text"],
-        "x-anthropic-billing-header: cc_version=2.1.289.ab8; cc_entrypoint=sdk-cli;"
-    );
-    assert_eq!(
-        host.sessions
-            .context(&ycoding_schema::session::Id::new("ses_one").unwrap())
-            .unwrap()
-            .len(),
-        2
-    );
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
 }
 
 #[path = "session_support/guardrails.rs"]
@@ -1345,6 +1578,7 @@ fn runner(
             scratch: None,
             anthropic_model: "claude-opus-5",
             api_key: None,
+            catalog: None,
         },
     )
     .0
@@ -1354,6 +1588,7 @@ struct RunnerOptions<'a> {
     scratch: Option<&'a std::path::Path>,
     anthropic_model: &'a str,
     api_key: Option<&'a str>,
+    catalog: Option<ycoding_core::resources::catalog::Catalog>,
 }
 
 fn runner_fixture(
@@ -1400,6 +1635,7 @@ fn runner_fixture(
         settings["apiKey"] = api_key.into();
     }
     catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":integration,"model":"gpt-reasoning"},"providers":{integration:{"package":package,"settings":settings,"models":{"gpt-reasoning":{"modelID":model_id}}}}}).to_string()).unwrap()]).unwrap();
+    let catalog = options.catalog.unwrap_or(catalog);
     let clock: Arc<dyn ycoding_core::session::runner::Clock> = Arc::new(WallClock);
     let agents =
         ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
@@ -1456,19 +1692,22 @@ fn runner_fixture(
     (local, agents, tools)
 }
 async fn admit(store: &ycoding_store::Store) {
+    admit_prompt(store, "msg_input", "evt_input", "Answer the prompt").await;
+}
+
+async fn admit_prompt(store: &ycoding_store::Store, message_id: &str, event_id: &str, text: &str) {
     use ycoding_core::session::{pending, store::Service};
+    let input =
+        serde_json::json!({ "type": "user", "data": { "text": text }, "delivery": "steer" });
     Service::new(store.client())
         .admit(pending::Request {
-            id: ycoding_schema::session_message::Id::new("msg_input").unwrap(),
+            id: ycoding_schema::session_message::Id::new(message_id).unwrap(),
             session_id: ycoding_schema::session::Id::new("ses_one").unwrap(),
             input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(
-                    r#"{"type":"user","data":{"text":"Answer the prompt"},"delivery":"steer"}"#,
-                )
-                .unwrap(),
+                &parse_json(&input.to_string()).unwrap(),
             )
             .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_input").unwrap(),
+            event_id: ycoding_schema::event::Id::new(event_id).unwrap(),
             created: 1,
         })
         .await
@@ -1601,27 +1840,102 @@ async fn runner_exchanges_stored_cursor_api_key_before_route_authentication() {
 }
 
 #[tokio::test]
-async fn runner_managed_claude_resolves_source_and_without_host_returns_reconnect_before_http() {
+async fn account_catalog_fences_managed_claude_inventory_and_keeps_api_key_models() {
+    use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
+    use ycoding_schema::model::{Id, ProfileName};
     let profiles = Profiles::new();
-    profiles.write(A, "fixture-claude-token", FRESH);
+    profiles.write(A, "fixture-expired-claude-token", 2);
+    let fixture = Fixture::new(vec![(200, "0.25", SUCCESS)]).await;
+    let accounts = profiles.store(&fixture.endpoint);
     let store = support::store();
     let credentials = credential::Service::new(store.client());
-    selected(&credentials, A, "Personal").await;
-    let mut fixture = Fixture::new(vec![(200, "0.25", SUCCESS)]).await;
-    admit(&store).await;
-    let missing = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(runner(
-        &store,
-        "anthropic",
-        &fixture.endpoint,
-        None,
-        None,
-    )));
-    let outcome = missing
-        .run(&ycoding_schema::session::Id::new("ses_one").unwrap())
-        .await;
-    assert!(outcome.is_err());
+    let api_value = ycoding_schema::credential::Value::Key(ycoding_schema::credential::Key {
+        key: "fixture-api-key".into(),
+        metadata: None,
+    });
+    let api_key = credentials
+        .create(
+            "key".into(),
+            "anthropic".into(),
+            Some("API".into()),
+            ycoding_store::resources::Secret::new(api_value.encode()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let managed = selected(&credentials, A, "Personal").await;
+    let saved = vec![managed.clone(), api_key.clone()];
+    let raw = parse_json(include_str!(
+        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+    ))
+    .unwrap();
+    let mut catalog = Catalog::new(models_dev::normalize(&raw).unwrap());
+    let anthropic = provider::Id("anthropic".into());
+    let model: Id = "claude-budget".into();
+    let baseline = catalog.get(&anthropic, &model, None, &saved).unwrap();
+    catalog.account_update(&managed, anthropic.clone(), vec![baseline.clone()]);
+    let mut inventory = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+    inventory.claude = Some(accounts.clone());
+    let diagnostics = inventory
+        .reconcile(&mut catalog, &credentials, 100, true)
+        .await
+        .unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|entry| entry.provider_id == anthropic)
+    );
+    assert!(
+        catalog
+            .get(
+                &anthropic,
+                &model,
+                Some(&ProfileName("Personal".into())),
+                &saved
+            )
+            .is_none()
+    );
+    assert!(catalog.for_connection(&baseline, Some(&managed)).is_none());
+    assert!(
+        catalog
+            .get(&anthropic, &model, Some(&ProfileName("API".into())), &saved)
+            .is_some()
+    );
+    assert!(catalog.for_connection(&baseline, Some(&api_key)).is_some());
     assert!(fixture.requests.lock().unwrap().is_empty());
-    missing.shutdown().await.unwrap();
+    assert_eq!(
+        credentials.current_account(&managed).unwrap().id(),
+        managed.id()
+    );
+    accounts.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn runner_blocks_managed_claude_before_resolving_tokens_or_falling_back() {
+    let profiles = Profiles::new();
+    profiles.write(A, "fixture-claude-token", FRESH);
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let api_key = ycoding_schema::credential::Value::Key(ycoding_schema::credential::Key {
+        key: "fixture-api-key".into(),
+        metadata: None,
+    });
+    let api_key = ycoding_store::resources::Secret::new(api_key.encode()).unwrap();
+    credentials
+        .create(
+            "key".into(),
+            "anthropic".into(),
+            Some("API".into()),
+            api_key,
+            1,
+        )
+        .await
+        .unwrap();
+    let managed = selected(&credentials, A, "Personal").await;
+    let fixture = Fixture::new(vec![(200, "0.25", SUCCESS)]).await;
+    admit(&store).await;
     let host = host(
         &store,
         profiles.store(&fixture.endpoint),
@@ -1634,532 +1948,16 @@ async fn runner_managed_claude_resolves_source_and_without_host_returns_reconnec
         None,
         Some(host.clone()),
     )));
-    coordinator
+    let failure = coordinator
         .run(&ycoding_schema::session::Id::new("ses_one").unwrap())
         .await
-        .unwrap();
-    fixture.finish().await;
-    let requests = fixture.requests.lock().unwrap().clone();
-    assert!(requests[0].contains("authorization: Bearer fixture-claude-token"));
-    assert!(!requests[0].contains(A));
-    assert!(requests[0].contains("x-anthropic-billing-header"));
-    assert!(requests[0].contains("x-ycoding-session: ses_one"));
-    let affinity = requests[0]
-        .lines()
-        .find_map(|line| line.strip_prefix("x-session-id: "))
-        .unwrap();
-    assert_ne!(affinity, "ses_one");
-    assert!(requests[0].contains("x-claude-code-session-id: ses_one"));
-    let service = ycoding_core::session::store::Service::new(store.client());
-    let assistant = service
-        .context(&ycoding_schema::session::Id::new("ses_one").unwrap())
-        .unwrap()
-        .into_iter()
-        .find_map(|message| {
-            if let ycoding_schema::session_message::Info::Assistant(assistant) = message {
-                Some(assistant)
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    assert_eq!(
-        assistant
-            .diagnostics
-            .unwrap()
-            .provider_cache
-            .unwrap()
-            .mechanism
-            .0
-            .as_str(),
-        Some("anthropic-cache-control")
-    );
-    coordinator.shutdown().await.unwrap();
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
-}
-
-#[tokio::test]
-async fn runner_retries_changed_system_and_tools_without_reexecuting_tool() {
-    use std::sync::atomic::AtomicUsize;
-    use ycoding_core::tools::registry::{DynamicTool, Options};
-    const FIRST: &str = concat!(
-        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
-        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\n",
-        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_once\",\"name\":\"mcp_Echo\",\"input\":{}}}\n\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"once\\\"}\"}}\n\n",
-        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n",
-        "data: {\"type\":\"message_stop\"}\n\n",
-    );
-    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
-    let profiles = Profiles::new();
-    profiles.write(A, "fixture-claude-token", FRESH);
-    let store = support::store();
-    let credentials = credential::Service::new(store.client());
-    selected(&credentials, A, "Personal").await;
-    let mut fixture = Fixture::with_validation(
-        vec![
-            (200, "0", FIRST),
-            (200, "0", SUCCESS),
-            (400, "0", MISMATCH),
-            (200, "0", SUCCESS),
-            (200, "0", SUCCESS),
-        ]
-        .into_iter()
-        .map(|(status, usage, body)| {
-            (
-                status,
-                format!("Content-Type: text/event-stream\r\nanthropic-ratelimit-unified-5h-utilization: {usage}\r\n"),
-                body,
-            )
-        })
-        .collect(),
-        |index, request| {
-            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-            let body: serde_json::Value = serde_json::from_str(body).unwrap();
-            let system = body["system"].to_string();
-            let messages = body["messages"].to_string();
-            let tools = body["tools"].to_string();
-            assert!(system.contains("Claude Code"));
-            if index < 2 {
-                assert!(messages.contains("original system"));
-                assert!(tools.contains("Original echo"));
-            } else {
-                assert!(messages.contains("changed system"));
-                assert!(tools.contains("Changed echo"));
-                assert!(messages.contains("fixture-signature"));
-                assert!(messages.contains("call_once"));
-            }
-            if index >= 3 {
-                assert!(headers.contains("thinking-binding-controls-2026-08-01"));
-                assert_eq!(body["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
-            } else {
-                assert!(!headers.contains("thinking-binding-controls-2026-08-01"));
-                assert!(body["thinking"].get("block_binding").is_none());
-            }
-        },
-    ).await;
-    let host = host(
-        &store,
-        profiles.store(&fixture.endpoint),
-        credentials.clone(),
-    );
-    let (local, agents, tools) = runner_fixture(
-        &store,
-        "anthropic",
-        &fixture.endpoint,
-        None,
-        Some(host.clone()),
-        RunnerOptions {
-            scratch: Some(&profiles.0),
-            anthropic_model: "claude-opus-5-5",
-            api_key: None,
-        },
-    );
-    let mut agent = ycoding_core::resources::agent::empty("build".into());
-    agent.system = Some("original system".into());
-    agents.publish(ycoding_core::resources::agent::Service::new(vec![
-        agent.clone(),
-    ]));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let effect = calls.clone();
-    let registration = tools
-        .register(
-            vec![(
-                "echo".into(),
-                Arc::new(DynamicTool::new(
-                    "Original echo",
-                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)
-                        .unwrap(),
-                    None,
-                    None,
-                    move |input, _| {
-                        let effect = effect.clone();
-                        Box::pin(async move {
-                            effect.fetch_add(1, Ordering::SeqCst);
-                            Ok(ycoding_ai::llm::ToolOutput {
-                                structured: input,
-                                content: Vec::new(),
-                            })
-                        })
-                    },
-                )),
-            )],
-            Options::direct(),
-        )
-        .unwrap();
-    admit(&store).await;
-    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(local));
-    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
-    coordinator.run(&session).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let service = ycoding_core::session::store::Service::new(store.client());
-    let before = service.model_history(&session).unwrap();
-    drop(registration);
-    let effect = calls.clone();
-    let _registration = tools
-        .register(
-            vec![(
-                "echo".into(),
-                Arc::new(DynamicTool::new(
-                    "Changed echo",
-                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)
-                        .unwrap(),
-                    None,
-                    None,
-                    move |input, _| {
-                        let effect = effect.clone();
-                        Box::pin(async move {
-                            effect.fetch_add(1, Ordering::SeqCst);
-                            Ok(ycoding_ai::llm::ToolOutput {
-                                structured: input,
-                                content: Vec::new(),
-                            })
-                        })
-                    },
-                )),
-            )],
-            Options::direct(),
-        )
-        .unwrap();
-    agent.system = Some("changed system".into());
-    agents.publish(ycoding_core::resources::agent::Service::new(vec![agent]));
-    service
-        .admit(ycoding_core::session::pending::Request {
-            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
-            session_id: session.clone(),
-            input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
-                    .unwrap(),
-            )
-            .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
-            created: 2,
-        })
-        .await
-        .unwrap();
-    let outcome = coordinator.run(&session).await;
-    let requests = fixture.requests.lock().unwrap().clone();
-    assert!(requests.len() >= 3);
-    assert!(requests[0].contains("original system"));
-    assert!(requests[2].contains("changed system"));
-    assert!(requests[0].contains("Original echo"));
-    assert!(requests[2].contains("Changed echo"));
-    assert!(requests[2].contains("call_once"));
-    assert!(requests[2].contains("fixture-signature"));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(requests.len(), 4);
-    assert!(outcome.is_ok());
-    let after = service.model_history(&session).unwrap();
-    assert!(after.len() >= before.len());
-    assert_eq!(after[..before.len()], before[..]);
-    service
-        .admit(ycoding_core::session::pending::Request {
-            id: ycoding_schema::session_message::Id::new("msg_later").unwrap(),
-            session_id: session.clone(),
-            input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(
-                    r#"{"type":"user","data":{"text":"Continue again"},"delivery":"steer"}"#,
-                )
-                .unwrap(),
-            )
-            .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_later").unwrap(),
-            created: 3,
-        })
-        .await
-        .unwrap();
-    coordinator.run(&session).await.unwrap();
-    fixture.finish().await;
-    let requests = fixture.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 5);
-    assert_unchanged_retry(&requests[2], &requests[3]);
-    assert_binding_controls(&requests[4]);
-    assert_eq!(beta_set(&requests[3]), beta_set(&requests[4]));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    coordinator.shutdown().await.unwrap();
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
-}
-
-#[tokio::test]
-async fn runner_keeps_unchanged_signed_and_redacted_thinking() {
-    const THINKING: &str = concat!(
-        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
-        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\n",
-        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"fixture-redacted\"}}\n\n",
-        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"first answer\"}}\n\n",
-        "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
-        "data: {\"type\":\"message_stop\"}\n\n",
-    );
-    let profiles = Profiles::new();
-    profiles.write(A, "fixture-claude-token", FRESH);
-    let store = support::store();
-    let credentials = credential::Service::new(store.client());
-    selected(&credentials, A, "Personal").await;
-    let mut fixture = Fixture::new(vec![(200, "0", THINKING), (200, "0", SUCCESS)]).await;
-    let host = host(
-        &store,
-        profiles.store(&fixture.endpoint),
-        credentials.clone(),
-    );
-    admit(&store).await;
-    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(
-        runner_fixture(
-            &store,
-            "anthropic",
-            &fixture.endpoint,
-            None,
-            Some(host.clone()),
-            RunnerOptions {
-                scratch: Some(&profiles.0),
-                anthropic_model: "claude-opus-5-5",
-                api_key: None,
-            },
-        )
-        .0,
-    ));
-    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
-    coordinator.run(&session).await.unwrap();
-    let service = ycoding_core::session::store::Service::new(store.client());
-    service
-        .admit(ycoding_core::session::pending::Request {
-            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
-            session_id: session.clone(),
-            input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
-                    .unwrap(),
-            )
-            .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
-            created: 2,
-        })
-        .await
-        .unwrap();
-    coordinator.run(&session).await.unwrap();
-    fixture.finish().await;
-    let requests = fixture.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].contains("fixture-signature"));
-    assert!(requests[1].contains("fixture-redacted"));
-    for request in &requests {
-        let betas = beta_set(request);
-        assert!(!betas.is_empty());
-        assert!(!betas.contains(BINDING_CONTROL));
-    }
-    assert_eq!(beta_set(&requests[0]), beta_set(&requests[1]));
-    let body: serde_json::Value =
-        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert!(body["thinking"].get("block_binding").is_none());
-    coordinator.shutdown().await.unwrap();
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
-}
-
-#[tokio::test]
-#[rustfmt::skip]
-async fn runner_recovers_bound_thinking_after_history_edit_without_changing_transcript() {
-    const THINKING: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"fixture-redacted\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"first answer\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
-    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
-    let profiles = Profiles::new();
-    profiles.write(A, "fixture-claude-token", FRESH);
-    let store = support::store();
-    let credentials = credential::Service::new(store.client());
-    selected(&credentials, A, "Personal").await;
-    let mut fixture = Fixture::new(vec![
-        (200, "0", THINKING),
-        (400, "0", MISMATCH),
-        (200, "0", SUCCESS),
-    ])
-    .await;
-    let host = host(&store, profiles.store(&fixture.endpoint), credentials.clone());
-    admit(&store).await;
-    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(runner(
-        &store,
-        "anthropic",
-        &fixture.endpoint,
-        None,
-        Some(host.clone()),
-    )));
-    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
-    coordinator.run(&session).await.unwrap();
-    store
-        .submit(|tx| {
-            use ycoding_store::{KeyPart, session::MessageTable, tuple_key};
-            let id = "msg_input".into();
-            let key = tuple_key(&[KeyPart::String(&id)]);
-            let mut message = tx.get::<MessageTable>(&key)?.unwrap();
-            if let ycoding_schema::JsonValue::Object(fields) = &mut message.data {
-                fields.insert(
-                    "text".into(),
-                    ycoding_schema::JsonValue::String("Edited prompt".into()),
-                );
-            }
-            MessageTable::put(tx, &message)
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    let service = ycoding_core::session::store::Service::new(store.client());
-    let before = service.model_history(&session).unwrap();
-    service
-        .admit(ycoding_core::session::pending::Request {
-            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
-            session_id: session.clone(),
-            input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
-                    .unwrap(),
-            )
-            .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
-            created: 2,
-        })
-        .await
-        .unwrap();
-    let outcome = coordinator.run(&session).await;
-    let requests = fixture.requests.lock().unwrap().clone();
-    assert!(requests[1].contains("Edited prompt"));
-    assert!(requests[1].contains("fixture-signature"));
-    assert!(requests[1].contains("fixture-redacted"));
-    assert_eq!(requests.len(), 3);
-    assert!(outcome.is_ok());
-    fixture.finish().await;
-    let after = service.model_history(&session).unwrap();
-    for entry in before {
-        assert!(after.iter().any(|current| current.message == entry.message));
-    }
-    coordinator.shutdown().await.unwrap();
-    host.accounts.shutdown().await.unwrap();
-    host.quota.shutdown().await.unwrap();
-    credentials.shutdown().await.unwrap();
-    store.shutdown().unwrap();
-}
-
-#[tokio::test]
-async fn runner_recovers_bound_thinking_after_history_edit_without_changing_transcript_and_remembers_binding_controls()
- {
-    const THINKING: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"fixture-signature\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"fixture-redacted\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"first answer\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
-    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
-    let profiles = Profiles::new();
-    profiles.write(A, "fixture-claude-token", FRESH);
-    let store = support::store();
-    let credentials = credential::Service::new(store.client());
-    selected(&credentials, A, "Personal").await;
-    let mut fixture = Fixture::validated(
-        vec![
-            (200, "0", THINKING),
-            (400, "0", MISMATCH),
-            (200, "0", SUCCESS),
-            (200, "0", SUCCESS),
-        ],
-        |index, request| {
-            if index >= 2 {
-                assert_binding_controls(request);
-            } else {
-                assert!(!beta_set(request).contains(BINDING_CONTROL));
-            }
-        },
-    )
-    .await;
-    let host = host(
-        &store,
-        profiles.store(&fixture.endpoint),
-        credentials.clone(),
-    );
-    admit(&store).await;
-    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(
-        runner_fixture(
-            &store,
-            "anthropic",
-            &fixture.endpoint,
-            None,
-            Some(host.clone()),
-            RunnerOptions {
-                scratch: Some(&profiles.0),
-                anthropic_model: "claude-opus-5-5",
-                api_key: None,
-            },
-        )
-        .0,
-    ));
-    let session = ycoding_schema::session::Id::new("ses_one").unwrap();
-    coordinator.run(&session).await.unwrap();
-    store
-        .submit(|tx| {
-            use ycoding_store::{KeyPart, session::MessageTable, tuple_key};
-            let id = "msg_input".into();
-            let key = tuple_key(&[KeyPart::String(&id)]);
-            let mut message = tx.get::<MessageTable>(&key)?.unwrap();
-            if let ycoding_schema::JsonValue::Object(fields) = &mut message.data {
-                fields.insert(
-                    "text".into(),
-                    ycoding_schema::JsonValue::String("Edited prompt".into()),
-                );
-            }
-            MessageTable::put(tx, &message)
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    let service = ycoding_core::session::store::Service::new(store.client());
-    let before = service.model_history(&session).unwrap();
-    service
-        .admit(ycoding_core::session::pending::Request {
-            id: ycoding_schema::session_message::Id::new("msg_next").unwrap(),
-            session_id: session.clone(),
-            input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(r#"{"type":"user","data":{"text":"Continue"},"delivery":"steer"}"#)
-                    .unwrap(),
-            )
-            .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_next").unwrap(),
-            created: 2,
-        })
-        .await
-        .unwrap();
-    coordinator.run(&session).await.unwrap();
-    let after = service.model_history(&session).unwrap();
-    assert!(after.len() >= before.len());
-    assert_eq!(after[..before.len()], before[..]);
-    service
-        .admit(ycoding_core::session::pending::Request {
-            id: ycoding_schema::session_message::Id::new("msg_later").unwrap(),
-            session_id: session.clone(),
-            input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(
-                    r#"{"type":"user","data":{"text":"Continue again"},"delivery":"steer"}"#,
-                )
-                .unwrap(),
-            )
-            .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_later").unwrap(),
-            created: 3,
-        })
-        .await
-        .unwrap();
-    coordinator.run(&session).await.unwrap();
-    fixture.finish().await;
-    let requests = fixture.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4);
-    assert!(requests[1].contains("Edited prompt"));
-    assert!(requests[1].contains("fixture-signature"));
-    assert!(requests[1].contains("fixture-redacted"));
-    assert_unchanged_retry(&requests[1], &requests[2]);
-    assert_binding_controls(&requests[3]);
-    assert_eq!(beta_set(&requests[2]), beta_set(&requests[3]));
+        .unwrap_err();
+    assert!(failure.to_string().contains(claude::CLI_REQUIRED));
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    let saved = credentials.current_account(&managed).unwrap();
+    assert_eq!(saved.id(), managed.id());
+    assert_eq!(saved.label().as_str(), Some("Personal"));
+    assert!(saved.active());
     coordinator.shutdown().await.unwrap();
     host.accounts.shutdown().await.unwrap();
     host.quota.shutdown().await.unwrap();
@@ -2213,6 +2011,7 @@ async fn replay_after_top_level_system_and_tools_change(
             scratch: Some(&profiles.0),
             anthropic_model: "claude-opus-5-5",
             api_key: Some("fixture-api-key"),
+            catalog: None,
         },
     );
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2346,9 +2145,6 @@ async fn runner_surfaces_direct_route_signature_error_when_binding_recovery_is_e
 
 fn p1_settings() -> Settings {
     Settings {
-        version: "2.1.316".into(),
-        entrypoint: "sdk-cli".into(),
-        user_agent: "claude-cli/2.1.316 (external, sdk-cli)".into(),
         beta_flags: String::new(),
         debug_file: None,
     }
@@ -2364,9 +2160,6 @@ impl Account for P1Account {
             })
         })
     }
-    fn billing_sample(&self, _session: &str) -> Option<ycoding_schema::LosslessString> {
-        None
-    }
     fn observe(
         &self,
         _observation: ycoding_schema::provider_usage::Observation,
@@ -2379,12 +2172,7 @@ impl Account for P1Account {
 }
 
 #[test]
-fn claude_code_2_1_316_identity_betas_and_billing_fingerprint() {
-    assert_eq!(Settings::default().version, "2.1.316");
-    assert_eq!(
-        Settings::default().user_agent,
-        "claude-cli/2.1.316 (external, sdk-cli)"
-    );
+fn claude_code_account_retains_protocol_betas_without_cli_identity() {
     let incoming = reqwest::header::HeaderMap::from_iter([(
         reqwest::header::HeaderName::from_static("anthropic-beta"),
         reqwest::header::HeaderValue::from_static(
@@ -2402,34 +2190,17 @@ fn claude_code_2_1_316_identity_betas_and_billing_fingerprint() {
         &std::collections::BTreeSet::new(),
     )
     .unwrap();
-    assert_eq!(headers["x-stainless-package-version"], "0.128.0");
-    assert_eq!(
-        headers["user-agent"],
-        "claude-cli/2.1.316 (external, sdk-cli)"
-    );
+    assert!(!headers.contains_key("x-stainless-package-version"));
+    assert!(!headers.contains_key("user-agent"));
     assert_eq!(
         headers["anthropic-beta"],
-        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
-    );
-    let transformed = claude_code::transform_body(
-        parse_json(
-            r#"{"messages":[{"role":"user","isMeta":true,"content":"ignored"},{"role":"user","content":"Reply with OK"}]}"#,
-        )
-        .unwrap(),
-        &p1_settings(),
-        None,
-    );
-    let transformed: serde_json::Value =
-        serde_json::from_str(&stringify_json(&transformed)).unwrap();
-    assert_eq!(
-        transformed["system"][0]["text"],
-        "x-anthropic-billing-header: cc_version=2.1.316.346; cc_entrypoint=sdk-cli;"
+        "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
     );
 }
 
 #[test]
-fn claude_code_profile_identity_is_stable_per_profile_source() {
-    let identity = |source: &'static str| {
+fn claude_code_account_does_not_serialize_profile_as_device_identity() {
+    let body = |source: &'static str| {
         let route = claude_code::route(Arc::new(P1Account(source)), p1_settings());
         let mut request = Request::new(route.model("claude-opus-5"));
         request.cache = Policy::None;
@@ -2439,18 +2210,11 @@ fn claude_code_profile_identity_is_stable_per_profile_source() {
             .headers
             .insert("x-session-id".into(), "ses_parity".into());
         let prepared = request.model.route.prepare(&request).unwrap();
-        let body: serde_json::Value = serde_json::from_str(&prepared.encoded_body).unwrap();
-        serde_json::from_str::<serde_json::Value>(body["metadata"]["user_id"].as_str().unwrap())
-            .unwrap()
+        serde_json::from_str::<serde_json::Value>(&prepared.encoded_body).unwrap()
     };
-    let first = identity("profile-a-u2");
-    assert_eq!(first["account_uuid"], "");
-    assert_eq!(first["session_id"], "ses_parity");
-    let device = first["device_id"].as_str().unwrap();
-    assert_eq!(device.len(), 64);
-    assert!(device.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    assert_eq!(identity("profile-a-u2"), first);
-    assert_ne!(identity("profile-b-u2")["device_id"], first["device_id"]);
+    let first = body("profile-a-u2");
+    assert!(first["metadata"].get("user_id").is_none());
+    assert_eq!(first, body("profile-b-u2"));
 }
 
 #[tokio::test]

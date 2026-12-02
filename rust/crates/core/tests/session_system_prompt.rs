@@ -4,43 +4,14 @@ use ycoding_core::{
 };
 use ycoding_schema::{DomainDecode, model, parse_json};
 
-const BASE: &str = include_str!("../../../../packages/core/src/session/runner/prompt/base.txt");
-const ANTHROPIC: &str =
-    include_str!("../../../../packages/core/src/plugin/system-prompt/anthropic.txt");
-const CODEX: &str = include_str!("../../../../packages/core/src/plugin/system-prompt/codex.txt");
-const GEMINI: &str = include_str!("../../../../packages/core/src/plugin/system-prompt/gemini.txt");
-const GPT: &str = include_str!("../../../../packages/core/src/plugin/system-prompt/gpt.txt");
-const KIMI: &str = include_str!("../../../../packages/core/src/plugin/system-prompt/kimi.txt");
-const META: &str = include_str!("../../../../packages/core/src/plugin/system-prompt/meta.txt");
-const TRINITY: &str =
-    include_str!("../../../../packages/core/src/plugin/system-prompt/trinity.txt");
-
-#[test]
-fn embedded_model_family_prompts_are_byte_identical_to_the_typescript_sources() {
-    for (embedded, source) in [
-        (
-            include_str!("../src/session/system_prompt/anthropic.txt"),
-            ANTHROPIC,
-        ),
-        (
-            include_str!("../src/session/system_prompt/codex.txt"),
-            CODEX,
-        ),
-        (
-            include_str!("../src/session/system_prompt/gemini.txt"),
-            GEMINI,
-        ),
-        (include_str!("../src/session/system_prompt/gpt.txt"), GPT),
-        (include_str!("../src/session/system_prompt/kimi.txt"), KIMI),
-        (include_str!("../src/session/system_prompt/meta.txt"), META),
-        (
-            include_str!("../src/session/system_prompt/trinity.txt"),
-            TRINITY,
-        ),
-    ] {
-        assert_eq!(embedded.as_bytes(), source.as_bytes());
-    }
-}
+const BASE: &str = include_str!("../src/session/system_prompt/base.md");
+const ANTHROPIC: &str = include_str!("../src/session/system_prompt/anthropic.md");
+const CODEX: &str = include_str!("../src/session/system_prompt/codex.md");
+const GEMINI: &str = include_str!("../src/session/system_prompt/gemini.md");
+const GPT: &str = include_str!("../src/session/system_prompt/gpt.md");
+const KIMI: &str = include_str!("../src/session/system_prompt/kimi.md");
+const META: &str = include_str!("../src/session/system_prompt/meta.md");
+const TRINITY: &str = include_str!("../src/session/system_prompt/trinity.md");
 
 #[test]
 fn an_agent_without_a_system_prompt_gets_the_catalog_model_family_prompt_or_the_base_prompt() {
@@ -180,4 +151,98 @@ fn texts(system: Vec<ycoding_ai::llm::TextPart>) -> Vec<String> {
         .into_iter()
         .map(|part| part.text.to_utf8().unwrap())
         .collect()
+}
+
+#[test]
+fn installed_system_prompt_and_canonical_agents_file_feed_the_same_prefix() {
+    use std::fs;
+    use ycoding_core::resources::{config::Roots, instruction_discovery};
+
+    let directory =
+        std::env::temp_dir().join(format!("ycoding-system-prefix-{}", std::process::id()));
+    let roots = Roots::development(&directory).unwrap();
+    roots.initialize().unwrap();
+    let repo = directory.join("repository");
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    let config_prompt = roots.config.join("prompts/gpt.md");
+    assert!(roots.config.join("prompts/base.md").is_file());
+    for name in [
+        "anthropic",
+        "codex",
+        "gemini",
+        "gpt",
+        "kimi",
+        "meta",
+        "trinity",
+    ] {
+        assert!(
+            !roots
+                .config
+                .join("prompts")
+                .join(format!("{name}.md"))
+                .exists()
+        );
+    }
+    fs::write(
+        &config_prompt,
+        "---\nid: gpt\ndescription: Provider instructions\n---\n  Configured provider prompt\r\n\n",
+    )
+    .unwrap();
+    fs::write(repo.join("prompts/gpt.md"), "Repository provider prompt").unwrap();
+    fs::write(
+        roots.config.join("AGENTS.md"),
+        "Original operating guidance",
+    )
+    .unwrap();
+    let sources = instruction_discovery::Options {
+        directory: repo.clone(),
+        project_root: repo.clone(),
+        global_config: roots.config.clone(),
+        project: true,
+        max_bytes: None,
+    };
+    let paths = generate::SystemPromptPaths {
+        configuration: roots.config.clone(),
+        repository: Some(repo.clone()),
+    };
+    let catalog = catalog();
+    let agent = agent::empty("build".into());
+    let build = |initial: String| {
+        generate::system_with_paths(
+            &agent,
+            &catalog,
+            &selection("openai", "gpt-5"),
+            &[],
+            initial.into(),
+            Some(&paths),
+        )
+    };
+    let original = instruction_discovery::observe(&sources);
+    let initial = original.render(None, &sources).unwrap();
+    let outgoing = texts(build(initial).unwrap());
+    assert_eq!(outgoing[0], "  Configured provider prompt\r\n\n");
+    assert!(outgoing[1].contains("Original operating guidance"));
+
+    fs::write(roots.config.join("AGENTS.md"), "Revised operating guidance").unwrap();
+    let instruction_discovery::Observation::Available(previous) = original else {
+        panic!("expected a canonical instruction file");
+    };
+    let update = instruction_discovery::observe(&sources)
+        .render(Some(&previous), &sources)
+        .unwrap();
+    assert!(update.contains("Revised operating guidance"));
+
+    fs::remove_file(&config_prompt).unwrap();
+    assert_eq!(
+        texts(build(update.clone()).unwrap())[0],
+        "Repository provider prompt"
+    );
+    fs::remove_file(repo.join("prompts/gpt.md")).unwrap();
+    assert_eq!(texts(build(update).unwrap())[0], GPT);
+    assert!(config_prompt.is_file());
+    assert!(!roots.config.join("prompts/kimi.md").exists());
+    assert!(!roots.config.join("prompts/meta.md").exists());
+    roots.initialize().unwrap();
+    assert!(config_prompt.is_file());
+    fs::remove_dir_all(directory).unwrap();
 }

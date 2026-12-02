@@ -22,6 +22,11 @@ use tokio::{
 };
 use ycoding_store::resources::Secret;
 
+mod cli;
+pub(crate) mod sdk;
+
+pub use cli::CliProfilePreflight;
+
 #[derive(Clone, PartialEq)]
 pub struct Credentials {
     pub access_token: String,
@@ -73,6 +78,25 @@ impl fmt::Debug for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ClaudeAccount([redacted])")
     }
+}
+
+pub const CLI_REQUIRED: &str =
+    "Claude Code execution requires an available CLI and Agent SDK for the selected profile";
+
+pub(crate) fn ensure_inference_profile(
+    stored: &super::super::credential::Info,
+) -> Result<(), super::super::credential::Error> {
+    use super::super::credential::Error;
+    use ycoding_schema::credential::Value;
+    if stored.integration_id().as_str() == Some("anthropic")
+        && matches!(
+            stored.secret().domain().map_err(|_| Error::InvalidCredential)?,
+            Value::OAuth(value) if value.method_id.as_lossless().as_str() == Some("claude-code")
+        )
+    {
+        return Err(Error::ClaudeCliUnavailable);
+    }
+    Ok(())
 }
 
 pub fn profile_directory(root: &Path, source: &str) -> Result<PathBuf, Error> {
@@ -251,6 +275,44 @@ impl Source {
             },
         )
     }
+    /// Check the managed profile selected by a stored Anthropic credential.
+    ///
+    /// A successful receipt verifies CLI status and directory routing only.
+    /// Model/effort support and identity after relogin require separate evidence.
+    pub async fn probe_cli_profile(
+        &self,
+        stored: &super::super::credential::Info,
+        executable: &Path,
+    ) -> Result<CliProfilePreflight, Error> {
+        self.cli_binding(stored, executable)
+            .await
+            .map(|(_, _, receipt)| receipt)
+    }
+
+    async fn cli_binding(
+        &self,
+        stored: &super::super::credential::Info,
+        executable: &Path,
+    ) -> Result<(PathBuf, PathBuf, CliProfilePreflight), Error> {
+        if stored.integration_id().as_str() != Some("anthropic") {
+            return Err(Error::Rejected);
+        }
+        if !executable.is_absolute() {
+            return Err(Error::ClaudeCliMissing);
+        }
+        let credential = stored.secret().domain().map_err(|_| Error::Rejected)?;
+        let source = credential_source(&credential).ok_or(Error::Rejected)?;
+        let root = tokio::fs::canonicalize(&self.root)
+            .await
+            .map_err(|_| Error::ClaudeCliProfileUnavailable)?;
+        let directory = profile_directory(&root, source)?;
+        let executable = tokio::fs::canonicalize(executable)
+            .await
+            .map_err(|_| Error::ClaudeCliMissing)?;
+        let receipt = cli::probe(&executable, &directory).await?;
+        Ok((directory, executable, receipt))
+    }
+
     async fn raw(&self, source: &str) -> Result<Option<String>, Error> {
         let directory = profile_directory(&self.root, source)?;
         if !entry(&directory, true).await? {
@@ -440,20 +502,33 @@ struct Inner {
     state: Mutex<State>,
 }
 #[derive(Clone)]
-pub struct Store(Arc<Inner>);
+pub struct Store(Arc<Inner>, Option<sdk::Sdk>);
 impl Store {
     pub fn new(source: Source, client: Client) -> Self {
-        Self(Arc::new(Inner {
-            source,
-            client,
-            state: Mutex::new(State {
-                closed: false,
-                cache: BTreeMap::new(),
-                labels: BTreeMap::new(),
-                pending: BTreeMap::new(),
-                tasks: Vec::new(),
+        Self(
+            Arc::new(Inner {
+                source,
+                client,
+                state: Mutex::new(State {
+                    closed: false,
+                    cache: BTreeMap::new(),
+                    labels: BTreeMap::new(),
+                    pending: BTreeMap::new(),
+                    tasks: Vec::new(),
+                }),
             }),
-        }))
+            None,
+        )
+    }
+    pub fn with_cli_environment(mut self, environment: &BTreeMap<String, String>) -> Self {
+        self.1 = sdk::Sdk::from_environment(environment);
+        self
+    }
+    pub(crate) fn sdk(&self) -> Option<&sdk::Sdk> {
+        self.1.as_ref()
+    }
+    pub(crate) fn cli_source(&self) -> &Source {
+        &self.0.source
     }
     pub async fn accounts(&self, time: i64) -> Result<Vec<Account>, Error> {
         let accounts = self.0.source.list().await?;
@@ -658,6 +733,9 @@ impl Store {
         }))
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
+        if let Some(sdk) = self.sdk() {
+            sdk.close().await;
+        }
         let tasks = {
             let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
             state.closed = true;
@@ -702,7 +780,7 @@ pub struct Enrollment {
     pub source: String,
     pub url: String,
     submission: Submission,
-    receiver: watch::Receiver<Option<Result<Credentials, Error>>>,
+    receiver: watch::Receiver<Option<Result<CliProfilePreflight, Error>>>,
     task: Option<JoinHandle<()>>,
     status: Status,
 }
@@ -710,7 +788,7 @@ pub struct Enrollment {
 pub struct Submission {
     stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
     submitted: Arc<AtomicBool>,
-    receiver: watch::Receiver<Option<Result<Credentials, Error>>>,
+    receiver: watch::Receiver<Option<Result<CliProfilePreflight, Error>>>,
 }
 impl Submission {
     pub async fn submit(&self, code: &str) -> Result<(), Error> {
@@ -768,10 +846,16 @@ impl Enrollment {
                 )
             })
             .collect::<String>();
-        let directory = profile_directory(&source.root, &id)?;
+        let program = executable_on_path(command.first().map_or("claude", String::as_str), env)
+            .ok_or(Error::ClaudeCliMissing)?;
+        let prefix = command.iter().skip(1).cloned().collect::<Vec<_>>();
         tokio::fs::create_dir_all(&source.root)
             .await
             .map_err(|_| Error::Rejected)?;
+        let root = tokio::fs::canonicalize(&source.root)
+            .await
+            .map_err(|_| Error::Rejected)?;
+        let directory = profile_directory(&root, &id)?;
         tokio::fs::create_dir(&directory)
             .await
             .map_err(|_| Error::Rejected)?;
@@ -784,25 +868,28 @@ impl Enrollment {
                     .map_err(|_| Error::Rejected)?;
             }
         }
-        let mut child =
-            tokio::process::Command::new(command.first().map_or("claude", String::as_str))
-                .args(command.iter().skip(1))
-                .args(["auth", "login", "--claudeai"])
-                .current_dir(&directory)
-                .env_clear()
-                .envs(env.iter().filter(|(key, _)| !blocked_env(key)))
-                .env("CLAUDE_CONFIG_DIR", &directory)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|_| Error::Rejected)?;
+        let mut login = tokio::process::Command::new(&program);
+        #[cfg(unix)]
+        login.process_group(0);
+        let child = login
+            .args(&prefix)
+            .args(["--setting-sources", "", "auth", "login", "--claudeai"])
+            .current_dir(&directory)
+            .env_clear()
+            .envs(env.iter().filter(|(key, _)| !blocked_env(key)))
+            .env_remove("USER")
+            .env("CLAUDE_CONFIG_DIR", &directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| Error::ClaudeCliMissing)?;
+        let mut child = crate::platform::process::tree::Owned::new(child, cfg!(unix));
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().ok_or(Error::Rejected)?;
         let (url_sender, mut url_receiver) = watch::channel(None);
         let (sender, receiver) = watch::channel(None);
-        let selected = id.clone();
         let task = tokio::spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(120), async {
                 let output = async {
@@ -827,12 +914,12 @@ impl Enrollment {
                     exit = child.wait() => { output.await?; exit }
                 };
                 if !exit.map_err(|_| Error::Rejected)?.success() { return Err(Error::Rejected); }
-                source.read(&selected).await?.filter(|credentials| credentials.expires_at > now().unwrap_or(i64::MAX)).ok_or(Error::Rejected)
+                cli::probe_command(&program, &prefix, &directory).await
             }).await;
             if result.is_err() {
                 let _ = child.kill().await;
             }
-            let result = result.unwrap_or(Err(Error::Rejected));
+            let result = result.unwrap_or(Err(Error::ClaudeCliLoginTimedOut));
             sender.send_replace(Some(result));
         });
         let submission = Submission {
@@ -858,7 +945,10 @@ impl Enrollment {
                 if let Some(task) = attempt.task.take() {
                     task.await.map_err(|_| Error::Rejected)?;
                 }
-                return Err(Error::Rejected);
+                return match attempt.wait().await {
+                    Ok(_) => Err(Error::ClaudeCliLoginUnavailable),
+                    Err(error) => Err(error),
+                };
             }
         }
     }
@@ -868,7 +958,7 @@ impl Enrollment {
         }
         self.submission.submit(code).await
     }
-    pub async fn wait(&mut self) -> Result<Credentials, Error> {
+    pub async fn wait(&mut self) -> Result<CliProfilePreflight, Error> {
         loop {
             let result = self.receiver.borrow_and_update().clone();
             if let Some(result) = result {
@@ -913,6 +1003,22 @@ impl Drop for Enrollment {
         }
     }
 }
+pub(super) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let program = PathBuf::from(name);
+    if program.is_absolute() {
+        return Some(program);
+    }
+    if program.components().count() != 1 {
+        return None;
+    }
+    let search = env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&search)
+        .map(|directory| directory.join(&program))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+}
 fn blocked_env(key: &str) -> bool {
     [
         "ANTHROPIC_",
@@ -931,16 +1037,17 @@ fn blocked_env(key: &str) -> bool {
         || key == "CLAUDE_SECURESTORAGE_CONFIG_DIR"
 }
 fn authorization_url(text: &str) -> Option<String> {
-    let suffix = text
-        .split("If the browser didn't open, visit:")
-        .nth(1)?
+    let suffix = ["If the browser didn't open, visit:", "Sign in at:"]
+        .into_iter()
+        .find_map(|heading| text.split_once(heading).map(|(_, url)| url))?
         .trim_start();
     let suffix = suffix.strip_prefix("\u{1b}]8;;").unwrap_or(suffix);
     let end =
         suffix.find(|value: char| value.is_whitespace() || matches!(value, '\u{7}' | '\u{1b}'))?;
     let url = url::Url::parse(&suffix[..end]).ok()?;
     (url.scheme() == "https"
-        && url.host_str() == Some("claude.com")
+        && matches!(url.host_str(), Some("claude.com" | "claude.ai"))
+        && url.path() == "/cai/oauth/authorize"
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none())
