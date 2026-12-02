@@ -1083,6 +1083,7 @@ function createFixtureStore(): Fixture {
     operation: string,
     input?: Readonly<Record<string, unknown>>,
     targetSessionID = sessionID,
+    targetWorkspaceID?: string,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
     if (operation === "session.attachment.read") {
       const digest = input?.digest
@@ -1189,7 +1190,12 @@ function createFixtureStore(): Fixture {
       "session.command", "session.skill", "session.switchModel", "session.switchAgent",
       "session.subagent.cancel", "session.subagent.answer", "session.team.shell.kill", "session.side-chat.create",
     ].includes(operation)) {
-      mutationRequests.push({ operation, input })
+      mutationRequests.push({
+        operation,
+        input: operation === "session.create" && targetWorkspaceID !== undefined
+          ? { ...input, workspace: targetWorkspaceID }
+          : input,
+      })
     }
     if (operation === "catalog.get") return { status: "ok", value: catalog }
     if (operation === "session.file.find" || operation === "workspace.file.find") {
@@ -1258,8 +1264,9 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: accountParams.get("workspaces") === "empty" || accountParams.get("workspaces") === "recoverable" && !workspacesExposed ? [] : workspaces } }
     }
     if (operation === "session.create") {
-      const workspace = workspaces.find((item) => item.id === input?.workspace)
-      const chosenPath = typeof input?.directory === "string" && input.directory.length > 0 ? input.directory : undefined
+      const workspace = workspaces.find((item) => item.id === targetWorkspaceID)
+      const location = fixtureRecord(input?.location) ? input.location : undefined
+      const chosenPath = typeof location?.directory === "string" && location.directory.length > 0 ? location.directory : undefined
       if (typeof input?.id !== "string" || (workspace === undefined) === (chosenPath === undefined)) return { status: "failed", error: { code: "invalid_message", message: "Choose a known workspace or an absolute path" } }
       const directory = workspace?.directory ?? chosenPath!
       if (accountParams.get("creation") === "failed") return { status: "failed", error: { code: "invalid_message", message: "Workspace directory is unavailable" } }
@@ -1668,7 +1675,7 @@ function createFixtureStore(): Fixture {
         deviceRequests.push({ deviceID, operation, ...(request?.sessionID === undefined ? {} : { sessionID: request.sessionID }), sent: current.kind === "open" })
         if (current.kind !== "open") return { status: "unavailable", reason: "not-connected" }
         requestLog.push({ at: Math.round(performance.now()), operation, ...(request?.input === undefined ? {} : { input: request.input }) })
-        return deviceID === "dev_laptop" ? laptopOutcome(operation, request?.input, request?.sessionID, own) : outcome(operation, request?.input, request?.sessionID)
+        return deviceID === "dev_laptop" ? laptopOutcome(operation, request?.input, request?.sessionID, own) : outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
       },
     }
   }
@@ -1685,7 +1692,7 @@ function createFixtureStore(): Fixture {
       if (!open) return { status: "unavailable", reason: "not-connected" }
       if (requestLatencyMs > 0) await new Promise((resolve) => setTimeout(resolve, requestLatencyMs))
       requestLog.push({ at: Math.round(performance.now()), operation, ...(request?.input === undefined ? {} : { input: operation.startsWith("provider.auth.") ? Object.fromEntries(Object.entries(request.input).filter(([key]) => key !== "key" && key !== "code" && key !== "inputs")) : request.input }) })
-      return outcome(operation, request?.input, request?.sessionID)
+      return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
     },
   }
 
@@ -1709,7 +1716,7 @@ function createFixtureStore(): Fixture {
               if (operation === "session.list") inventoryInputs.push(request?.input ?? {})
               return wire.request(operation, request)
             }
-            if (operation !== "session.guardrail.reply" && operation !== "session.shell.output") return outcome(operation, request?.input, request?.sessionID)
+            if (operation !== "session.guardrail.reply" && operation !== "session.shell.output") return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
             const result = await wire.request(operation, request)
             if (result.status === "ok" && typeof request?.input?.requestID === "string") answered.add(request.input.requestID)
             return result
