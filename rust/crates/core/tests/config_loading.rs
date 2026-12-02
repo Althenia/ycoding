@@ -127,6 +127,7 @@ fn first_boot_creates_only_the_canonical_config_resources() {
     let existing = r#"{"harness":{"enabled":false}}"#;
     fs::write(&configuration, existing).unwrap();
     fs::write(prompts.join("project.md"), "User project prompt").unwrap();
+    let main = fs::read(prompts.join("main.md")).unwrap();
     fs::remove_file(prompts.join("main.md")).unwrap();
     roots.initialize().unwrap();
     assert_eq!(fs::read_to_string(configuration).unwrap(), existing);
@@ -134,16 +135,19 @@ fn first_boot_creates_only_the_canonical_config_resources() {
         fs::read_to_string(prompts.join("project.md")).unwrap(),
         "User project prompt"
     );
-    assert!(!prompts.join("main.md").exists());
+    assert_eq!(fs::read(prompts.join("main.md")).unwrap(), main);
     let agents = ycoding_core::resources::agent::builtin::catalog(
         roots,
         ycoding_schema::session_scope::Scope::Bound,
-    );
+    )
+    .unwrap();
     assert!(
         agents
-            .unwrap_err()
-            .to_string()
-            .contains(prompts.join("main.md").to_str().unwrap())
+            .iter()
+            .filter_map(|agent| agent.system.as_ref())
+            .any(|system| system
+                .as_str()
+                .is_some_and(|text| text.contains("User project prompt")))
     );
     let loaded = Configuration::load(options).unwrap();
     let settings = ycoding_core::session::harness_config::resolve(loaded.values("harness"))

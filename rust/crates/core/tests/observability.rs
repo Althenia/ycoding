@@ -87,12 +87,19 @@ fn bootstrap_child() {
     }
     if case == "file-error" {
         fs::create_dir_all(&roots.log).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&roots.log, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         options.log_directory = roots.log.join("not-a-directory");
         fs::write(&options.log_directory, "fixture").unwrap();
-        assert!(matches!(
-            observability::install(options),
-            Err(observability::Error::File)
-        ));
+        let expected = if cfg!(unix) {
+            observability::Error::UnsafeDirectory
+        } else {
+            observability::Error::File
+        };
+        assert_eq!(observability::install(options).err(), Some(expected));
         options = Options::new(&roots, "fixture-version", "next /β", false);
     }
     let store = Store::disposable(
