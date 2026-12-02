@@ -21,8 +21,10 @@ pulldown-cmark = { version = "=0.13.0", default-features = false }
 ring.workspace = true
 serde = { workspace = true, features = ["alloc"] }
 serde_json.workspace = true
+syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
 thiserror.workspace = true
 tokio.workspace = true
+two-face = { version = "=0.5.3", default-features = false, features = ["syntect-fancy"] }
 url.workspace = true
 vt100 = "0.16"
 

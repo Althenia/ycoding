@@ -1213,35 +1213,12 @@ impl RenderOnce for ReasoningCode {
             Some((content, false)) if content == &self.text => "Copy failed",
             _ => "Copy code",
         };
-        let markdown = if self.language == "JSON" {
-            use crate::reasoning_markdown::{JsonSyntax, Style, json_fence_spans};
-            let system_dark = matches!(
-                window.appearance(),
-                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-            );
-            let palette = crate::presentation::shell_palette(self.theme, system_dark);
-            json_fence_spans(&self.text)
-                .into_iter()
-                .map(|(range, role)| {
-                    let color = role.map(|role| match role {
-                        JsonSyntax::Comment => palette.code_comment,
-                        JsonSyntax::Property => palette.code_property,
-                        JsonSyntax::String => palette.code_string,
-                        JsonSyntax::Number | JsonSyntax::Literal => palette.code_number,
-                    });
-                    (
-                        range,
-                        Style {
-                            color,
-                            italic: role == Some(JsonSyntax::Comment),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let palette = crate::presentation::shell_palette(self.theme, system_dark);
+        let markdown = crate::reasoning_syntax::styled_spans(self.language, &self.text, &palette);
         let wrap_state = state.clone();
         let clipboard = self.text.clone();
         let code_region = format!("{}-code", self.id);
