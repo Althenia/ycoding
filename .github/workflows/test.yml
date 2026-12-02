@@ -441,7 +441,22 @@ jobs:
           if [[ "$DESKTOP_VISUAL_CAPTURE" == "true" ]]; then
             targets+=(--features visual-fixture --example visual_scene)
           fi
-          cargo check --locked --manifest-path rust/Cargo.toml -p ycoding-desktop "${targets[@]}"
+          diagnostics=$(mktemp)
+          trap 'rm -f "$diagnostics"' EXIT
+          if cargo check --locked --manifest-path rust/Cargo.toml -p ycoding-desktop "${targets[@]}" --message-format=json-render-diagnostics > "$diagnostics"; then
+            exit 0
+          else
+            status=$?
+          fi
+          jq -r '
+            select(.reason == "compiler-message" and .message.level == "error")
+            | .message as $diagnostic
+            | [$diagnostic.spans[] | select(.is_primary and (.file_name | startswith("crates/desktop/")))]
+            | if length == 0 then "::error::" else "::error file=rust/\(.[0].file_name),line=\(.[0].line_start)::" end
+              + (($diagnostic.code.code // "rustc") + ": " + $diagnostic.message
+                | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))
+          ' "$diagnostics"
+          exit "$status"
 
       - name: Test native Desktop
         if: steps.desktop-compile.outcome == 'success'
