@@ -36,6 +36,8 @@ pub(super) enum Action {
     GuardrailDetails(usize),
     ChangePolicy(Owner, ui::SessionManage),
     ResetGoalDraft,
+    StageAutonomy(Owner, usize, ui::Autonomy),
+    ResetAutonomyDraft,
 }
 
 pub(super) struct Panel {
@@ -58,6 +60,7 @@ pub(super) struct Panel {
     expanded: Vec<&'static str>,
     guardrail_details: Vec<usize>,
     goal_baseline: Option<(String, String)>,
+    autonomy_draft: Option<(ui::AutonomyModes, ui::AutonomyModes)>,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
 }
 
@@ -88,6 +91,7 @@ impl Panel {
             expanded: Vec::new(),
             guardrail_details: Vec::new(),
             goal_baseline: None,
+            autonomy_draft: None,
             preview: None,
         }
     }
@@ -139,14 +143,19 @@ impl Desktop {
         self.companion.goal_baseline = None;
     }
 
-    fn policy_goal_draft_matches(&self, change: &ui::SessionManage) -> bool {
-        if let ui::SessionManage::SetGoal { text, previous } = change {
-            self.inputs.contains_key(GOAL_FIELD)
-                && self.companion.expanded.contains(&POLICY_TITLE)
-                && self.field_text(GOAL_FIELD).trim() == text
-                && &self.companion.goal_baseline == previous
-        } else {
-            true
+    fn policy_draft_matches(&self, change: &ui::SessionManage) -> bool {
+        match change {
+            ui::SessionManage::SetGoal { text, previous } => {
+                self.inputs.contains_key(GOAL_FIELD)
+                    && self.companion.expanded.contains(&POLICY_TITLE)
+                    && self.field_text(GOAL_FIELD).trim() == text
+                    && &self.companion.goal_baseline == previous
+            }
+            ui::SessionManage::ApplyAutonomy { previous, modes } => {
+                self.companion.expanded.contains(&POLICY_TITLE)
+                    && self.companion.autonomy_draft == Some((*previous, *modes))
+            }
+            _ => true,
         }
     }
 
@@ -252,6 +261,7 @@ impl Desktop {
             self.companion.patch_layout = None;
             self.companion.expanded.clear();
             self.reset_goal_draft();
+            self.companion.autonomy_draft = None;
             self.companion.guardrail_details.clear();
             self.read_companion_tab(false);
         }
@@ -390,6 +400,7 @@ impl Desktop {
                     self.companion.expanded.retain(|item| *item != label);
                     if label == POLICY_TITLE {
                         self.reset_goal_draft();
+                        self.companion.autonomy_draft = None;
                     }
                 } else {
                     self.companion.expanded.push(label);
@@ -400,24 +411,54 @@ impl Desktop {
                 self.reset_goal_draft();
                 None
             }
+            Action::StageAutonomy(owner, category, mode) => {
+                if was_open
+                    && previous == Tab::Context
+                    && self.companion.expanded.contains(&POLICY_TITLE)
+                    && Owner::current(&self.state).as_ref() == Some(&owner)
+                    && let Some(reported) = self
+                        .current_companion_policy()
+                        .and_then(SessionPolicy::modes)
+                {
+                    let (baseline, mut staged) = self
+                        .companion
+                        .autonomy_draft
+                        .unwrap_or((reported, reported));
+                    if baseline == reported
+                        && let Some(choice) = staged.0.get_mut(category)
+                    {
+                        *choice = mode;
+                        self.companion.autonomy_draft = Some((baseline, staged));
+                    }
+                }
+                None
+            }
+            Action::ResetAutonomyDraft => {
+                self.companion.autonomy_draft = None;
+                None
+            }
             Action::ChangePolicy(owner, change) => {
                 if was_open
                     && previous == Tab::Context
-                    && self.policy_goal_draft_matches(&change)
+                    && self.policy_draft_matches(&change)
                     && let Some(intent) =
                         crate::companion::policy_intent(&self.state, &owner, change.clone())
                 {
                     let resets_goal = matches!(&change, ui::SessionManage::StopGoal { .. });
+                    let accept = match &change {
+                        ui::SessionManage::ApplyAutonomy { modes, .. } => modes.accept_label(),
+                        _ => "Confirm",
+                    };
                     self.prompt(
                         "Confirm Session action",
                         &change.prompt(),
-                        &["Cancel", "Confirm"],
+                        &["Cancel", accept],
                         window,
                         cx,
                         move |root, _, _| {
                             if root.companion.state.open
                                 && root.visible_companion_tab() == Tab::Context
-                                && root.policy_goal_draft_matches(&change)
+                                && root.policy_draft_matches(&change)
                                 && crate::companion::policy_intent(&root.state, &owner, change)
                                     .as_ref()
                                     == Some(&intent)
@@ -451,6 +492,7 @@ impl Desktop {
         let tab = self.visible_companion_tab();
         if (was_open && !open) || tab != previous {
             self.reset_goal_draft();
+            self.companion.autonomy_draft = None;
             self.hide_companion_preview();
         }
         if open && (!was_open || tab != previous) {
@@ -593,6 +635,16 @@ impl Desktop {
                     self.reveal_selected_patch();
                 }
             }
+        }
+        if tab == Tab::Context
+            && let Some((baseline, staged)) = self.companion.autonomy_draft
+            && baseline != staged
+            && self
+                .current_companion_policy()
+                .and_then(SessionPolicy::modes)
+                == Some(staged)
+        {
+            self.companion.autonomy_draft = None;
         }
         let goal_field = if tab == Tab::Context
             && !self.state.session_action.busy
@@ -1351,6 +1403,9 @@ impl Desktop {
                     panel = panel.child(view::safe_text(goal));
                 }
                 if let Some(owner) = &self.companion.owner {
+                    if let Some(reported) = policy.modes() {
+                        panel = panel.child(self.companion_autonomy_modes(owner, reported));
+                    }
                     let deferral = ui::SessionManage::SetDeferral {
                         expected: policy.deferred,
                     };
@@ -1423,6 +1478,67 @@ impl Desktop {
             body = body.child(panel);
         }
         body
+    }
+
+    fn companion_autonomy_modes(&self, owner: &Owner, reported: ui::AutonomyModes) -> Div {
+        let (previous, modes) = self
+            .companion
+            .autonomy_draft
+            .unwrap_or((reported, reported));
+        let mut panel = column().gap_1();
+        if previous != reported {
+            return panel.child(self.companion_button(
+                "companion-policy-reload-autonomy",
+                "Reload autonomy",
+                None,
+                Action::ResetAutonomyDraft,
+            ));
+        }
+        if self.state.session_action.busy
+            || self.state.session_action.uncertain.as_deref() == Some(owner.session.as_str())
+        {
+            return panel;
+        }
+        for (index, category) in ["Permissions", "Guardrails", "Answers"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut row = div().flex().flex_wrap().gap_1().child(title(category));
+            for (mode, label) in [
+                (ui::Autonomy::Manual, "Manual"),
+                (ui::Autonomy::Auto, "Auto"),
+                (ui::Autonomy::Yolo, "YOLO"),
+            ] {
+                let sender = self.sender.clone();
+                let owner = owner.clone();
+                row = row.child(gpui_view::action_button(
+                    format!("companion-policy-{category}-{}", mode.value()),
+                    label.into(),
+                    format!("{category} {label}"),
+                    Some(modes.0[index] == mode),
+                    Rc::new(move || {
+                        let _ = sender.send(super::Action::Companion(Action::StageAutonomy(
+                            owner.clone(),
+                            index,
+                            mode,
+                        )));
+                    }),
+                ));
+            }
+            panel = panel.child(row);
+        }
+        let change = ui::SessionManage::ApplyAutonomy { previous, modes };
+        if self.companion.autonomy_draft.is_some()
+            && crate::companion::policy_intent(&self.state, owner, change.clone()).is_some()
+        {
+            panel = panel.child(self.companion_button(
+                "companion-policy-apply-autonomy",
+                "Apply autonomy",
+                None,
+                Action::ChangePolicy(owner.clone(), change),
+            ));
+        }
+        panel
     }
 
     fn companion_section(&self, body: Div, section: &Section, disclosure: bool) -> Div {

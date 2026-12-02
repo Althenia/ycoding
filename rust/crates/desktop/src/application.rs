@@ -1086,6 +1086,7 @@ async fn run(
                                 ui::SessionManage::SetDeferral { expected } => SessionChange::SetDeferral { expected },
                                 ui::SessionManage::StopGoal { text, status } => SessionChange::StopGoal { text, status },
                                 ui::SessionManage::SetGoal { text, previous } => SessionChange::SetGoal { text, previous },
+                                ui::SessionManage::ApplyAutonomy { previous, modes } => SessionChange::ApplyAutonomy { previous, modes },
                                 ui::SessionManage::Delete => SessionChange::Delete,
                                 ui::SessionManage::Compact => SessionChange::Compact,
                                 ui::SessionManage::RedoAt(id) => SessionChange::Redo(id),
@@ -1448,6 +1449,7 @@ async fn run(
                                     state.notice = Some(match change {
                                         ui::SessionManage::StopGoal { .. } => "Session goal stopped.",
                                         ui::SessionManage::SetGoal { .. } => "Session goal updated.",
+                                        ui::SessionManage::ApplyAutonomy { .. } => "Session autonomy updated.",
                                         _ => "Review deferral updated.",
                                     }.into());
                                 }
@@ -3337,6 +3339,16 @@ async fn plain_rows(
     }
 }
 
+fn session_autonomy_modes(value: &Value) -> Result<ui::AutonomyModes, WorkspaceError> {
+    let [permissions, guardrails, answers] = ui::AutonomyModes::KEYS;
+    ui::AutonomyModes::reported([
+        workspace::text(value, permissions)?,
+        workspace::text(value, guardrails)?,
+        workspace::text(value, answers)?,
+    ])
+    .ok_or(workspace::INVALID_DATA)
+}
+
 fn session_goal_fields(response: &Value) -> Result<Option<(&str, &str)>, WorkspaceError> {
     match field(response, "data")?.get("goal") {
         None | Some(Value::Null) => Ok(None),
@@ -3364,6 +3376,10 @@ pub enum SessionChange {
     StopGoal {
         text: String,
         status: String,
+    },
+    ApplyAutonomy {
+        previous: ui::AutonomyModes,
+        modes: ui::AutonomyModes,
     },
     SetGoal {
         text: String,
@@ -3745,11 +3761,44 @@ impl Workspace {
                         json!({"params":params,"payload":{"goal":goal_text}}),
                     )
                     .await?;
-                if session_goal_fields(&response).map_err(not_confirmed)?
-                    != Some((goal_text, "active"))
+                if !session_goal_fields(&response)
+                    .map_err(not_confirmed)?
+                    .is_some_and(|(text, status)| !text.trim().is_empty() && status == "active")
                 {
                     return Err(WorkspaceError::NotConfirmed(
                         "The backend did not confirm the requested active goal. Refresh the Session.",
+                    ));
+                }
+                return Ok(lease.at(None));
+            }
+            SessionChange::ApplyAutonomy { previous, modes } => {
+                let current = self
+                    .read(
+                        &lease,
+                        "session.autonomy.get",
+                        session_scope(id),
+                        session_params(id),
+                    )
+                    .await
+                    .map_err(not_sent)?;
+                let effective = field(field(&current, "data").map_err(not_sent)?, "effective")
+                    .map_err(not_sent)?;
+                if session_autonomy_modes(effective).map_err(not_sent)? != previous {
+                    return Err(WorkspaceError::NotSent(
+                        "Session autonomy changed. Refresh the Session before trying again.",
+                    ));
+                }
+                let [permissions, guardrails, answers] = modes.0.map(ui::Autonomy::value);
+                let response = self.mutate(
+                    &lease, "session.autonomy.set", session_scope(id),
+                    json!({"params":params,"payload":{"permissions":permissions,"guardrails":guardrails,"answers":answers}}),
+                ).await?;
+                if session_autonomy_modes(field(&response, "data").map_err(not_confirmed)?)
+                    .map_err(not_confirmed)?
+                    != modes
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "The backend did not confirm the requested Session autonomy. Refresh the Session.",
                     ));
                 }
                 return Ok(lease.at(None));
@@ -6498,9 +6547,9 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
-    async fn context_set_goal_validates_owned_baseline_and_exact_active_result() {
+    async fn context_set_goal_validates_owned_baseline_and_synthesized_active_result() {
         use workspace_support::{json_domain, operation, request_data, success};
-        for matches_text in [true, false] {
+        for active in [true, false] {
             let client = workspace_support::Script::new(move |request| {
                 Box::pin(async move {
                     let op = operation(&request);
@@ -6509,7 +6558,7 @@ mod workspace_page_tests {
                             (Value::Null, json!({"params":{"sessionID":"ses_policy"}}))
                         }
                         "session.autonomy.set" => (
-                            json!({"text":if matches_text { "New goal" } else { "Different goal" }, "status":"active","iteration":0,"noProgress":0,"maxNoProgress":3}),
+                            json!({"text":"Synthesized objective", "status":if active { "active" } else { "stopped" },"iteration":0,"noProgress":0,"maxNoProgress":3}),
                             json!({"params":{"sessionID":"ses_policy"},"payload":{"goal":"New goal"}}),
                         ),
                         other => panic!("unexpected operation {other}"),
@@ -6562,7 +6611,86 @@ mod workspace_page_tests {
             let result = workspace
                 .manage_session(2, "ses_policy", set("  New goal  ", None))
                 .await;
-            if matches_text {
+            if active {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));
+            }
+            assert_eq!(client.calls().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn context_autonomy_apply_requires_fresh_scoped_modes_and_exact_response() {
+        use workspace_support::{json_domain, operation, success};
+        let previous = ui::AutonomyModes::reported(["manual", "auto", "manual"]).unwrap();
+        let modes = ui::AutonomyModes::reported(["auto", "yolo", "manual"]).unwrap();
+        assert_eq!(modes.accept_label(), "Accept risk & enable YOLO");
+        assert!(
+            modes
+                .confirmation()
+                .starts_with("Change autonomy decisions to auto/yolo/manual? YOLO")
+        );
+        assert_eq!(previous.accept_label(), "Confirm");
+        for matched in [true, false] {
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    let op = operation(&request);
+                    let (expected, permissions, guardrails) = match op.diagnostic_name.as_str() {
+                        "session.autonomy.get" => (
+                            json!({"params":{"sessionID":"ses_policy"}}),
+                            "manual",
+                            "auto",
+                        ),
+                        "session.autonomy.set" => (
+                            json!({"params":{"sessionID":"ses_policy"},"payload":{"permissions":"auto","guardrails":"yolo","answers":"manual"}}),
+                            "auto",
+                            if matched { "yolo" } else { "auto" },
+                        ),
+                        other => panic!("unexpected operation {other}"),
+                    };
+                    assert_eq!(
+                        request.payload,
+                        ycoding_protocol::domain_json::encode(
+                            &op.request_type,
+                            &json_domain(expected),
+                            ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                        )
+                        .unwrap()
+                    );
+                    assert!(matches!(request.scope.target.as_ref(),
+                        Some(ycoding_protocol::v5::scope::Target::Session(id)) if id == "ses_policy"));
+                    Ok(success(
+                        request,
+                        json!({"data":{
+                            "mode":"normal","permissions":permissions,"guardrails":guardrails,"answers":"manual",
+                            "effective":{"permissions":"manual","guardrails":"auto","answers":"manual",
+                                "inherited":{},"deferred":false,"guardrailsEnabled":true}
+                        }}),
+                    ))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(2, client.clone()).unwrap();
+            let apply = |previous| SessionChange::ApplyAutonomy { previous, modes };
+            assert!(
+                workspace
+                    .manage_session(1, "ses_policy", apply(previous))
+                    .await
+                    .is_err()
+            );
+            assert!(client.calls().is_empty());
+            assert!(matches!(
+                workspace
+                    .manage_session(2, "ses_policy", apply(modes))
+                    .await,
+                Err(WorkspaceError::NotSent(_))
+            ));
+            assert_eq!(client.calls().len(), 1);
+            let result = workspace
+                .manage_session(2, "ses_policy", apply(previous))
+                .await;
+            if matched {
                 result.unwrap();
             } else {
                 assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));

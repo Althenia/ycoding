@@ -577,6 +577,10 @@ pub enum SessionManage {
         text: String,
         status: String,
     },
+    ApplyAutonomy {
+        previous: AutonomyModes,
+        modes: AutonomyModes,
+    },
     SetGoal {
         text: String,
         previous: Option<(String, String)>,
@@ -635,6 +639,7 @@ impl SessionManage {
             Self::Defer | Self::SetDeferral { .. } => "defer",
             Self::StopGoal { .. } => "stop goal",
             Self::SetGoal { .. } => "set goal",
+            Self::ApplyAutonomy { .. } => "apply autonomy",
             Self::Delete => "delete",
             Self::Compact => "compact",
             Self::Redo | Self::RedoAt(_) => "redo",
@@ -648,7 +653,11 @@ impl SessionManage {
     pub(crate) fn changes_policy(&self) -> bool {
         matches!(
             self,
-            Self::Defer | Self::SetDeferral { .. } | Self::StopGoal { .. } | Self::SetGoal { .. }
+            Self::Defer
+                | Self::SetDeferral { .. }
+                | Self::StopGoal { .. }
+                | Self::SetGoal { .. }
+                | Self::ApplyAutonomy { .. }
         )
     }
 
@@ -656,6 +665,7 @@ impl SessionManage {
         match self {
             Self::StopGoal { .. } => "Stop the Session goal? Its text will be retained.".into(),
             Self::SetGoal { .. } => "Replace the Session goal with this text?".into(),
+            Self::ApplyAutonomy { modes, .. } => modes.confirmation(),
             Self::SetDeferral { expected: true } => "Disable deferral of unresolved decisions?".into(),
             Self::SetDeferral { expected: false } => "Enable persistent deferral of unresolved decisions?".into(),
             Self::Delete => "Permanently delete this Session and its descendants?".into(),
@@ -1033,6 +1043,51 @@ pub enum Autonomy {
     Manual,
     Auto,
     Yolo,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutonomyModes(pub [Autonomy; 3]);
+
+impl AutonomyModes {
+    pub(crate) const KEYS: [&str; 3] = ["permissions", "guardrails", "answers"];
+
+    pub(crate) fn reported(values: [&str; 3]) -> Option<Self> {
+        let [permissions, guardrails, answers] = values;
+        let parse = |value| match value {
+            "manual" => Some(Autonomy::Manual),
+            "auto" => Some(Autonomy::Auto),
+            "yolo" => Some(Autonomy::Yolo),
+            _ => None,
+        };
+        Some(Self([
+            parse(permissions)?,
+            parse(guardrails)?,
+            parse(answers)?,
+        ]))
+    }
+
+    pub(crate) fn requires_yolo_acceptance(self) -> bool {
+        self.0.contains(&Autonomy::Yolo)
+    }
+
+    pub(crate) fn confirmation(self) -> String {
+        let [permissions, guardrails, answers] = self.0.map(Autonomy::value);
+        let mut prompt =
+            format!("Change autonomy decisions to {permissions}/{guardrails}/{answers}?");
+        if self.requires_yolo_acceptance() {
+            prompt.push_str(" YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?");
+        }
+        prompt
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn accept_label(self) -> &'static str {
+        if self.requires_yolo_acceptance() {
+            "Accept risk & enable YOLO"
+        } else {
+            "Confirm"
+        }
+    }
 }
 
 impl Autonomy {

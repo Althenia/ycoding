@@ -58,6 +58,9 @@ pub(crate) fn policy_intent(
                     .as_ref()
                     .is_some_and(|goal| &goal.0 == text && &goal.1 == status)
         }
+        crate::ui::SessionManage::ApplyAutonomy { previous, .. } => {
+            policy.modes() == Some(*previous)
+        }
         crate::ui::SessionManage::SetGoal { text, previous } => {
             !text.is_empty() && text.trim() == text && &policy.goal == previous
         }
@@ -133,6 +136,11 @@ pub struct SessionPolicy {
 }
 
 impl SessionPolicy {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn modes(&self) -> Option<crate::ui::AutonomyModes> {
+        crate::ui::AutonomyModes::reported([&self.permissions, &self.guardrails, &self.answers])
+    }
+
     pub(crate) fn reported(
         value: &serde_json::Value,
     ) -> Result<Self, crate::workspace::WorkspaceError> {
