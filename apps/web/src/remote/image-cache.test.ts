@@ -87,3 +87,31 @@ test("a foreign device never acquires an image read", async () => {
     expect(requests).toBe(0)
   } finally { store.dispose() }
 })
+
+test("downloads only a verified attachment in the current Session and releases a stale result", async () => {
+  const held = Promise.withResolvers<RemoteRequestOutcome>()
+  const file = { ...image, digest: "32beecb58a128af8248504600bd203dcc676adf41045300485655e6b8780a01d", mime: "text/plain", bytes: 512 }
+  const signal = new AbortController().signal
+  let requests = 0
+  let releases = 0
+  const release = () => { releases++ }
+  const { store } = imageStoreFixture(async () => {
+    requests++
+    if (requests === 3) return held.promise
+    return imageOutcome(new Uint8Array(file.bytes).fill(requests === 1 ? 65 : 66), file.mime, release)
+  })
+  try {
+    await store.selectSession(file.sessionID)
+    expect(await store.loadAttachmentFile({ ...file, sessionID: "ses_b" }, signal).then(() => undefined, rejection)).toBe("Attachment unavailable")
+    expect(requests).toBe(0)
+    const downloaded = await store.loadAttachmentFile(file, signal)
+    expect(downloaded.type).toBe("application/octet-stream")
+    expect(await downloaded.text()).toBe("A".repeat(512))
+    expect(await store.loadAttachmentFile(file, signal).then(() => undefined, rejection)).toBe("Invalid attachment")
+    const pending = store.loadAttachmentFile(file, signal).then(() => undefined, rejection)
+    await store.selectSession("ses_b")
+    held.resolve(imageOutcome(new Uint8Array(file.bytes).fill(65), file.mime, release))
+    expect(await pending).toBe("Attachment unavailable")
+    expect(releases).toBe(3)
+  } finally { store.dispose() }
+})

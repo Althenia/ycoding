@@ -890,6 +890,8 @@ Use `src/ui/icon.tsx` for named currentColor SVG actions, with names for control
 
 ## Content
 
+Transcript file attachments use the existing file chip as a named download action. Keep the filename and size visible, and show read failures alongside the attachment. Download uses the active Session and device.
+
 When New chat refreshes a selected repository, retain the visible selection and editable draft. The helper reports that the repository is being checked, and submission waits for a current inventory. A failed read blocks submission for a selected repository until it can be verified.
 
 Use the existing product copy, reported values and genuine available actions. Do not treat fixture accounts, artificial notifications or placeholder metrics as product features. Unknown data stays unknown; uncertain outcomes are reconciled without replay. Display pending reviews without granting authority through presentation.
