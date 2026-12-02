@@ -11,6 +11,7 @@ pub(crate) enum Command {
     GoalToggle,
     Compact,
     Context,
+    SessionMemory,
     Undo,
     Redo,
     GoalSet,
@@ -23,6 +24,8 @@ pub(crate) enum Command {
     Approval,
     Reviews,
     Pending,
+    RetrySend,
+    DiscardSend,
     Changes,
     RetryChanges,
     Shells,
@@ -43,6 +46,7 @@ pub(crate) enum Command {
     Projects,
     Workspaces,
     Editor,
+    ClearEditorSelection,
     Skills,
     Btw,
     BtwSend,
@@ -55,8 +59,10 @@ pub(crate) enum Command {
     Status,
     Pair,
     Debug,
+    Scrap,
     Dots,
     KeepAwake,
+    RemoteToggle,
     Docs,
     Timeline,
     Daybreak,
@@ -73,6 +79,8 @@ pub(crate) enum Command {
     Scrollbar,
     Grouping,
     Background,
+    Interrupt,
+    Steer,
     Parent,
     NextChild,
     PreviousChild,
@@ -106,6 +114,7 @@ pub(crate) enum Command {
     HalfPageUp,
     HalfPageDown,
     Chrome,
+    IsolatedBrowser,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,11 +126,15 @@ enum Scope {
     SessionSlash,
     SideChat,
     Running,
+    Interruptible,
     Child,
     Drafted,
+    EditorSelection,
     Stashed,
     Older,
     HistoryError,
+    SendRetry,
+    SendRecovery,
     Project,
     ProjectComposer,
     Home,
@@ -162,6 +175,22 @@ const fn described(mut entry: Entry, description: &'static str) -> Entry {
 }
 
 const ENTRIES: &[Entry] = &[
+    entry(
+        Command::RetrySend,
+        "Retry send",
+        "Session",
+        &[],
+        "",
+        Scope::SendRetry,
+    ),
+    entry(
+        Command::DiscardSend,
+        "Discard previous submission recovery",
+        "Session",
+        &[],
+        "",
+        Scope::SendRecovery,
+    ),
     entry(
         Command::Sessions,
         "Switch session",
@@ -617,14 +646,6 @@ const ENTRIES: &[Entry] = &[
         Scope::Session,
     ),
     entry(
-        Command::Context,
-        "Open context breakdown",
-        "Session",
-        &[],
-        "",
-        Scope::SessionPalette,
-    ),
-    entry(
         Command::Undo,
         "Undo previous message",
         "Session",
@@ -719,6 +740,22 @@ const ENTRIES: &[Entry] = &[
         &[],
         "",
         Scope::Session,
+    ),
+    entry(
+        Command::Interrupt,
+        "Interrupt session",
+        "Session",
+        &[],
+        "",
+        Scope::Interruptible,
+    ),
+    entry(
+        Command::Steer,
+        "Send and steer now",
+        "Prompt",
+        &[],
+        "",
+        Scope::Running,
     ),
     entry(
         Command::Background,
@@ -935,6 +972,30 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
+        Command::IsolatedBrowser,
+        "Isolated browser",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::Context,
+        "Open context breakdown",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::SessionMemory,
+        "Session memory",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
         Command::Skills,
         "Skills",
         "Prompt",
@@ -947,6 +1008,14 @@ const ENTRIES: &[Entry] = &[
         "Open diff viewer",
         "VCS",
         &["diff"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Scrap,
+        "Open scrap screen",
+        "Debug",
+        &[],
         "",
         Scope::Always,
     ),
@@ -967,6 +1036,14 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
+        Command::RemoteToggle,
+        "Remote connection",
+        "Remote",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
         Command::Stash,
         "Stash prompt",
         "Prompt",
@@ -983,6 +1060,14 @@ const ENTRIES: &[Entry] = &[
         Scope::Stashed,
     ),
     entry(
+        Command::ClearEditorSelection,
+        "Remove editor context",
+        "Prompt",
+        &[],
+        "",
+        Scope::EditorSelection,
+    ),
+    entry(
         Command::StashList,
         "Stash list",
         "Prompt",
@@ -994,21 +1079,34 @@ const ENTRIES: &[Entry] = &[
 
 const PROMOTED: &[Command] = &[Command::Sessions, Command::Models, Command::Settings];
 
+pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
+    match command {
+        Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
+        Command::Diff => app.settings.builtin_enabled("diff-viewer"),
+        _ => true,
+    }
+}
+
 fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let session = app.id.is_some();
     let reverted = session && crate::actions::reverted(app);
     let side = session && crate::drafting::side_chat(app);
+    let interruptible = app.interruptible();
     let running = session && app.transcript.running;
     let child = session && !side && wire::field(&app.transcript.info, "parentID").is_some();
     let drafted = !app.draft.text().is_empty();
     let stashed = crate::navigate::stashed(app);
     let older = session && app.transcript.before.is_some();
     let failed = session && crate::browse::failed(app);
+    let retry = session && app.can_retry_send();
+    let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always => true,
+        Scope::Always => route_enabled(app, entry.command),
         Scope::Older => older,
         Scope::HistoryError => failed,
+        Scope::SendRetry => retry,
+        Scope::SendRecovery => recover,
         Scope::Project => project,
         Scope::ProjectComposer => project && !side,
         Scope::Session | Scope::SessionPalette => session,
@@ -1016,8 +1114,10 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
         Scope::SessionSlash => false,
         Scope::SideChat => side,
         Scope::Running => running,
+        Scope::Interruptible => interruptible,
         Scope::Child => child,
         Scope::Drafted => drafted,
+        Scope::EditorSelection => app.can_clear_editor_selection(),
         Scope::Stashed => stashed,
         Scope::Home => !session,
     })
@@ -1029,18 +1129,22 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
     let side = session && crate::drafting::side_chat(app);
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always | Scope::SessionPalette => true,
+        Scope::Always | Scope::SessionPalette => route_enabled(app, entry.command),
         Scope::Project => project,
         Scope::Session | Scope::SessionSlash => session,
         Scope::Reverted => reverted,
         Scope::SideChat => side,
         Scope::Home => !session,
         Scope::Running
+        | Scope::Interruptible
         | Scope::Child
         | Scope::Drafted
+        | Scope::EditorSelection
         | Scope::Stashed
         | Scope::Older
         | Scope::HistoryError
+        | Scope::SendRetry
+        | Scope::SendRecovery
         | Scope::ProjectComposer => false,
     })
 }
@@ -1085,7 +1189,10 @@ pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>
                 .collect::<Vec<_>>()
                 .join(" "),
             footer: footer(app, entry),
-            status: matches!(entry.command, Command::Sidebar | Command::KeepAwake),
+            status: matches!(
+                entry.command,
+                Command::Sidebar | Command::KeepAwake | Command::RemoteToggle
+            ),
             current: false,
         })
         .collect();
@@ -1101,6 +1208,7 @@ fn footer(app: &App, entry: &Entry) -> String {
     let shown = crate::keymap::footer(app, entry.command, entry.footer);
     match entry.command {
         Command::KeepAwake => crate::services::palette_status(app),
+        Command::RemoteToggle => crate::services::remote_palette_status(app),
         Command::Projects if app.id.is_none() => String::new(),
         Command::Help if shown == app.keymap.led("⌃x ?") => String::new(),
         _ => shown,
@@ -1226,6 +1334,8 @@ mod tests {
             Some(&"Fork session".to_owned())
         );
         assert!(position("Connect Chrome") > position("Move session"));
+        assert!(position("Isolated browser") > position("Connect Chrome"));
+        assert!(position("Open context breakdown") > position("Isolated browser"));
         assert!(position("Pending decisions").is_some());
     }
 

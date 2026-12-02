@@ -3,6 +3,34 @@ use serde_json::{Value, json};
 use std::{io, io::Write, path::PathBuf};
 use ycoding_client::{Client, Domain, Scope};
 
+pub(crate) fn inline(
+    text: &str,
+    references: &[Value],
+    files: &[crate::clipboard::File],
+    mentions: &[Value],
+) -> Option<Vec<Value>> {
+    let units = text.encode_utf16().count()
+        + references
+            .iter()
+            .map(|file| {
+                file["uri"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .encode_utf16()
+                    .count()
+            })
+            .sum::<usize>()
+        + files
+            .iter()
+            .map(|file| 13 + file.mime.len() + 4 * file.bytes.len().div_ceil(3))
+            .sum::<usize>();
+    (units <= 24_000).then(|| {
+        files.iter().zip(mentions).map(|(file, mention)| {
+            json!({"uri":format!("data:{};base64,{}",file.mime,crate::terminal::base64(&file.bytes)),"name":file.name,"mention":mention})
+        }).collect()
+    })
+}
+
 pub(crate) fn list(messages: &[Value]) -> Vec<(String, String)> {
     messages
         .iter()

@@ -107,7 +107,7 @@ See the [guardrail guide](./docs/guardrails-and-provider-usage.md#session-guardr
 - [Working in the terminal](https://ycoding.althenia.app/docs/usage/tui) and [command line](https://ycoding.althenia.app/docs/usage/cli)
 - [Providers and profiles](https://ycoding.althenia.app/docs/configuration/providers), [agents](https://ycoding.althenia.app/docs/configuration/agents), [MCP](https://ycoding.althenia.app/docs/configuration/mcp), [goal](https://ycoding.althenia.app/docs/configuration/goal), and [autonomous mode](https://ycoding.althenia.app/docs/configuration/autonomous)
 - [Troubleshooting](https://ycoding.althenia.app/docs/troubleshooting) and the [changelog](https://ycoding.althenia.app/changelog)
-- Engineering references: [runtime](./docs/runtime.md), [configuration](./docs/configuration.md), [architecture](./docs/architecture.md), and the [documentation index](./docs/README.md)
+- Engineering references: [runtime](./docs/runtime.md), [configuration](./docs/configuration.md), [architecture](./docs/architecture.md), [recursive harness adaptation](./docs/harness.md), and the [documentation index](./docs/README.md)
 
 <details>
 <summary>Build from source</summary>

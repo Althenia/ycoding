@@ -3134,14 +3134,14 @@ mod tests {
     use crate::terminal::{Ink, Line};
 
     #[test]
-    fn default_dark_themes_ignore_light_terminal_reports_unless_system_selected() {
+    fn unset_and_system_theme_modes_follow_light_terminal_reports() {
         for (name, dark, light) in [
             ("ycoding", 0x15181d, 0xffffff),
             ("one-dark", 0x282c34, 0xfafafa),
             ("one-dark-pro", 0x282c34, 0xfafafa),
         ] {
             for (mode, expected) in [
-                (None, dark),
+                (None, light),
                 (Some("dark"), dark),
                 (Some("light"), light),
                 (Some("system"), light),

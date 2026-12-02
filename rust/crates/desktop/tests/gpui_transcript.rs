@@ -1,9 +1,10 @@
 #![cfg(target_os = "macos")]
 
-use gpui::{Context, TestAppContext, Window, point, prelude::*, px};
+use gpui::{Context, TestAppContext, Window, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 use ycoding_desktop::{
     gpui_view,
+    presentation::{Grouping, Presentation},
     ui::{self, Intent},
 };
 
@@ -11,13 +12,18 @@ type Saved = (u64, String, String, String);
 struct Transcript {
     state: ui::State,
     saved: Rc<RefCell<Vec<Saved>>>,
+    grouping: Grouping,
 }
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let saved = self.saved.clone();
         gpui_view::transcript(
             &self.state,
-            true,
+            Presentation {
+                thinking: true,
+                grouping: self.grouping,
+                ..Default::default()
+            },
             Rc::new(|_: Intent| {}),
             Rc::new(move |revision, session, message, digest| {
                 saved
@@ -42,6 +48,7 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
         value: vec![ui::Message {
             id: "msg_example".into(),
             created: 1,
+            streaming: false,
             author: "Assistant".into(),
             text: "First line\nSecond line é".into(),
             from_user: false,
@@ -52,8 +59,10 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(move |_, _| Transcript {
             state,
             saved: Rc::default(),
+            grouping: Grouping::Auto,
         });
-        cx.simulate_click(point(px(8.), px(36.)), Default::default());
+        let text = cx.debug_bounds("transcript-4-msg_example-0").unwrap();
+        cx.simulate_click(text.center(), Default::default());
         cx.simulate_keystrokes("cmd-a cmd-c");
     }
     assert_eq!(
@@ -90,6 +99,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
         value: vec![ui::Message {
             id: "msg_example".into(),
             created: 1,
+            streaming: false,
             author: "You".into(),
             text: "text".into(),
             from_user: true,
@@ -106,6 +116,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
     let (_, cx) = cx.add_window_view(move |_, _| Transcript {
         state,
         saved: output,
+        grouping: Grouping::Auto,
     });
     cx.update(|window, cx| window.focus_next(cx));
     cx.simulate_keystrokes("enter");
@@ -118,4 +129,53 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
             "digest".into()
         )]
     );
+}
+
+#[gpui::test]
+fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut TestAppContext) {
+    for grouping in [Grouping::Auto, Grouping::Separate] {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: vec![ui::Message {
+                id: "msg_tools".into(),
+                created: 1,
+                streaming: false,
+                author: "Assistant".into(),
+                text: String::new(),
+                from_user: false,
+                parts: ["one", "two"]
+                    .into_iter()
+                    .map(|name| ui::MessagePart::Tool {
+                        id: format!("call_{name}"),
+                        name: name.into(),
+                        status: "completed".into(),
+                        input: "{}".into(),
+                        content: vec![format!("Evidence from {name}")],
+                    })
+                    .collect(),
+            }],
+        });
+        let (_, cx) = cx.add_window_view(move |_, _| Transcript {
+            state,
+            saved: Rc::default(),
+            grouping,
+        });
+        assert!(cx.debug_bounds("tools-4-msg_tools-0-summary").is_some());
+        assert_eq!(
+            cx.debug_bounds("tools-4-msg_tools-1-summary").is_some(),
+            grouping == Grouping::Separate,
+        );
+        assert!(cx.debug_bounds("tools-4-msg_tools-0-evidence").is_none());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("tools-4-msg_tools-0-evidence").is_some());
+        cx.simulate_keystrokes("space");
+        assert!(cx.debug_bounds("tools-4-msg_tools-0-evidence").is_none());
+    }
 }

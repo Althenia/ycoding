@@ -314,7 +314,7 @@ mod tests {
             "Disable file context",
             "Disable diff wrapping",
             "Disable paste summary",
-            "Unlock theme mode",
+            "Lock theme mode",
             "Telemetry: off",
         ] {
             assert!(before.iter().any(|item| item == title), "{title}");
@@ -329,7 +329,6 @@ mod tests {
             palette(&mut app, title);
         }
         assert_eq!(mode(&app), "dark");
-        palette(&mut app, "Unlock theme mode");
         assert_eq!(app.settings.theme_mode(), None);
         app.press(crate::terminal::Key::ThemeMode(true), (110, 50));
         assert_eq!(mode(&app), "light");

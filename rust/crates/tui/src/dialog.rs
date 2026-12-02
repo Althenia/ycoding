@@ -1,3 +1,4 @@
+use crate::keymap::{Keymap, SelectAction};
 use crate::terminal::{self, Editor, Frame, Key, Line};
 use crossterm::style::{Attribute, Color, ContentStyle};
 
@@ -61,6 +62,7 @@ pub(crate) enum Outcome {
 enum Row {
     Pad,
     Blank,
+    Section,
     Heading(usize),
     Option(usize),
 }
@@ -69,6 +71,7 @@ pub(crate) struct View {
     pub order: Vec<usize>,
     pub categories: Vec<String>,
     groups: Vec<(usize, usize, usize)>,
+    section: Option<(usize, String)>,
 }
 
 impl View {
@@ -95,10 +98,12 @@ impl View {
                     ]
                 })
                 .collect::<Vec<_>>();
-            crate::fuzzy::go(&filter.to_lowercase(), &keys, &[2.0, 1.0, 1.0])
-                .into_iter()
-                .map(|index| (index, options[index].category.clone()))
-                .collect()
+            crate::fuzzy::command_rank(&filter.to_lowercase(), &keys, |_, scores, _| {
+                scores[0] * 2.0 + scores[1] + scores[2]
+            })
+            .into_iter()
+            .map(|index| (index, options[index].category.clone()))
+            .collect()
         };
         let mut categories = Vec::<String>::new();
         let mut members = Vec::<Vec<usize>>::new();
@@ -122,6 +127,13 @@ impl View {
             order,
             categories,
             groups,
+            section: None,
+        }
+    }
+
+    pub fn section_before(&mut self, option: usize, title: &str) {
+        if let Some(index) = self.order.iter().position(|&index| index == option) {
+            self.section = Some((index, title.to_owned()));
         }
     }
 
@@ -139,6 +151,13 @@ impl View {
                 if at > 0 {
                     rows.push(Row::Blank);
                 }
+                if self
+                    .section
+                    .as_ref()
+                    .is_some_and(|(index, _)| *index == start)
+                {
+                    rows.push(Row::Section);
+                }
                 rows.push(Row::Heading(group));
                 rows.push(Row::Blank);
             }
@@ -149,29 +168,41 @@ impl View {
 }
 
 impl Select {
+    #[cfg(test)]
     pub fn key(&mut self, key: Key, view: &View, viewport: usize) -> Outcome {
+        static DEFAULT: std::sync::LazyLock<Keymap> = std::sync::LazyLock::new(Keymap::default);
+        self.bound_key(key, &DEFAULT, view, viewport)
+    }
+
+    pub fn bound_key(
+        &mut self,
+        key: Key,
+        keymap: &Keymap,
+        view: &View,
+        viewport: usize,
+    ) -> Outcome {
         let count = view.order.len();
-        let delta = match key {
-            Key::Escape => return Outcome::Close,
-            Key::Enter => {
+        let delta = match keymap.select(&key) {
+            None if matches!(key, Key::Escape) => return Outcome::Close,
+            Some(SelectAction::Submit) => {
                 return view
                     .order
                     .get(self.selected)
                     .map_or(Outcome::None, |&index| Outcome::Submit(index));
             }
-            Key::Up | Key::Ctrl('p') => Some(-1),
-            Key::Down | Key::Ctrl('n') => Some(1),
-            Key::PageUp => Some(-10),
-            Key::PageDown => Some(10),
-            Key::Home => {
+            Some(SelectAction::Previous) => Some(-1),
+            Some(SelectAction::Next) => Some(1),
+            Some(SelectAction::PageUp) => Some(-10),
+            Some(SelectAction::PageDown) => Some(10),
+            Some(SelectAction::Home) => {
                 self.move_to(0, view, viewport, false);
                 None
             }
-            Key::End => {
+            Some(SelectAction::End) => {
                 self.move_to(count.saturating_sub(1), view, viewport, false);
                 None
             }
-            key => {
+            None => {
                 let before = self.filter.text().clone();
                 self.filter.edit(key);
                 if self.filter.text() != before {
@@ -357,6 +388,13 @@ pub(crate) fn select_panel(
         let rows = view.rows();
         for at in select.offset..select.offset + viewport {
             lines.push(match rows.get(at) {
+                Some(Row::Section) => row(
+                    width,
+                    view.section
+                        .iter()
+                        .map(|(_, title)| (3, title.clone(), style(INFO, PANEL, true)))
+                        .collect(),
+                ),
                 Some(Row::Heading(group)) => row(
                     width,
                     vec![(3, view.categories[*group].clone(), style(INFO, PANEL, true))],
@@ -394,10 +432,13 @@ fn option_row(width: usize, content: usize, option: &SelectOption, active: bool)
     } else {
         title_fg
     };
-    let title = truncate(&option.title, 61);
-    let footer_width = terminal::cell_width(&option.footer);
     let right = content.saturating_sub(INSET_RIGHT);
-    let footer_at = right.saturating_sub(footer_width);
+    let footer = terminal::trim_cells(&terminal::safe(&option.footer), right.saturating_sub(8));
+    let footer_at = right.saturating_sub(terminal::cell_width(&footer));
+    let title = terminal::trim_cells(
+        &truncate(&terminal::safe(&option.title), 61),
+        footer_at.saturating_sub(6 + usize::from(!footer.is_empty())),
+    );
     let mut cells = vec![(6, title.clone(), style(title_fg, bg, active))];
     if option.current {
         cells.insert(0, (3, "●".into(), style(title_fg, bg, false)));
@@ -405,12 +446,12 @@ fn option_row(width: usize, content: usize, option: &SelectOption, active: bool)
     if let Some(description) = &option.description {
         let start = 6 + terminal::cell_width(&title);
         let room = footer_at.saturating_sub(start);
-        let text = clip(&format!(" {description}"), room);
+        let text = clip(&format!(" {}", terminal::safe(description)), room);
         cells.push((start, text, style(detail_fg, bg, active)));
     }
-    if !option.footer.is_empty() {
+    if !footer.is_empty() {
         let fg = if option.status { SUBDUED } else { detail_fg };
-        cells.push((footer_at, option.footer.clone(), style(fg, bg, false)));
+        cells.push((footer_at, footer, style(fg, bg, false)));
     }
     let mut line = row(width, cells);
     if active {
@@ -613,6 +654,52 @@ mod tests {
     use super::*;
     use crate::terminal::{Frame, Ink};
     use crate::testing::{encode, fixture};
+
+    #[test]
+    fn narrow_select_keeps_the_shortcut_and_keyboard_selection() {
+        let options = vec![SelectOption {
+            title: "Open the selected Session's full context breakdown".into(),
+            description: Some("Inspect usage and model metadata".into()),
+            category: "Session".into(),
+            keywords: String::new(),
+            footer: "⌃x c".into(),
+            status: false,
+            current: false,
+        }];
+        let select = Select::default();
+        let view = View::new(&options, "", &[]);
+        let size = (32, 24);
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        let frame = Frame {
+            width: size.0,
+            lines: panel.lines,
+            cursor: None,
+        };
+        let mut display =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 24)).unwrap();
+        display
+            .draw(|target| terminal::render_screen(target, &frame, true))
+            .unwrap();
+        let buffer = display.backend().buffer();
+        let row = (0..32)
+            .map(|x| buffer.cell((x, 10)).unwrap().symbol())
+            .collect::<String>();
+        assert!(row.contains("Open the selecte…"), "{row}");
+        assert!(row.ends_with("⌃x c    "), "{row}");
+        assert!(
+            buffer
+                .cell((6, 10))
+                .unwrap()
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        assert_eq!(select.hit(&view, 10, palette_viewport(size.1)), Some(0));
+        let mut select = select;
+        assert!(matches!(
+            select.key(Key::Enter, &view, palette_viewport(size.1)),
+            Outcome::Submit(0)
+        ));
+    }
 
     fn catalog(source: &str, width: usize) -> (Vec<SelectOption>, Vec<usize>) {
         let options = source

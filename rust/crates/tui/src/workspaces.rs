@@ -1,3 +1,4 @@
+use crate::keymap::{Keymap, WorkspaceAction};
 use crate::{
     projects::{
         BACKGROUND, BORDER, Canvas, ERROR, FOCUSED, FOCUSED_TEXT, INFO, PLAIN, QUIET, SPINNER,
@@ -11,9 +12,6 @@ use std::collections::BTreeSet;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use ycoding_client::{Client, Scope};
-
-const HINT: &str =
-    "↑↓ select · enter open · ctrl+d delete copy · ctrl+x forget · ctrl+r refresh · esc back";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
@@ -139,7 +137,14 @@ pub(crate) enum Outcome {
     Unavailable(String),
     Load(Load),
     DeleteCopy(String, String),
+    ForceDeleteCopy(String, String),
     Forget(String, String),
+}
+
+struct DirtyCopy {
+    project: String,
+    directory: String,
+    confirmation: crate::confirm::Confirm,
 }
 
 pub(crate) struct Workspaces {
@@ -153,6 +158,8 @@ pub(crate) struct Workspaces {
     pub recent: Option<Recent>,
     pub armed: Option<(String, String)>,
     pub forgetting: Option<(String, String)>,
+    pending_delete: Option<(String, String, Write)>,
+    dirty_copy: Option<DirtyCopy>,
     generation: u64,
     recent_generation: u64,
     requested: BTreeSet<String>,
@@ -172,6 +179,8 @@ impl Workspaces {
             recent: None,
             armed: None,
             forgetting: None,
+            pending_delete: None,
+            dirty_copy: None,
             generation: 0,
             recent_generation: 0,
             requested: BTreeSet::new(),
@@ -300,7 +309,38 @@ impl Workspaces {
         self.recent = None;
     }
 
+    #[cfg(test)]
     pub fn key(&mut self, key: &Key, width: usize, current: &str) -> Outcome {
+        self.bound_key(key, Keymap::default().workspace(false, key), width, current)
+    }
+
+    pub fn bound_key(
+        &mut self,
+        key: &Key,
+        action: Option<WorkspaceAction>,
+        width: usize,
+        current: &str,
+    ) -> Outcome {
+        if let Some(dirty) = &mut self.dirty_copy {
+            let confirmation = match key {
+                Key::Left => dirty.confirmation.key(&Key::Up),
+                Key::Right => dirty.confirmation.key(&Key::Down),
+                _ => dirty.confirmation.key(key),
+            };
+            if let Some(confirmed) = confirmation
+                && let Some(dirty) = self.dirty_copy.take()
+                && confirmed
+                && self.deletable(&dirty.project, &dirty.directory, current)
+            {
+                self.pending_delete = Some((
+                    dirty.project.clone(),
+                    dirty.directory.clone(),
+                    Write::ForceDeleteCopy,
+                ));
+                return Outcome::ForceDeleteCopy(dirty.project, dirty.directory);
+            }
+            return Outcome::None;
+        }
         let details = width >= 120;
         if let Some((project, directory)) = self.forgetting.clone() {
             match key {
@@ -324,8 +364,11 @@ impl Workspaces {
                     entry.strategy.is_some(),
                 )
             });
-        match key {
-            Key::Ctrl('d') => {
+        match action {
+            Some(WorkspaceAction::Delete) => {
+                if self.pending_delete.is_some() {
+                    return Outcome::None;
+                }
                 let Some((project, directory, true)) = selected else {
                     return Outcome::None;
                 };
@@ -335,36 +378,40 @@ impl Workspaces {
                     return Outcome::None;
                 }
                 self.armed = None;
+                self.pending_delete = Some((key.0.clone(), key.1.clone(), Write::DeleteCopy));
                 Outcome::DeleteCopy(key.0, key.1)
             }
-            Key::Ctrl('x') => {
+            Some(WorkspaceAction::Forget) => {
                 if let Some((project, directory, _)) = selected {
                     self.forgetting = Some((project, directory));
                 }
                 Outcome::None
             }
-            Key::Escape => Outcome::Back,
-            Key::Enter => match self.entries.get(self.selected) {
+            Some(WorkspaceAction::Back) => Outcome::Back,
+            Some(WorkspaceAction::Open) => match self.entries.get(self.selected) {
                 Some(entry) if entry.available => Outcome::Open(entry.directory.clone()),
                 Some(entry) => Outcome::Unavailable(entry.directory.clone()),
                 None => Outcome::None,
             },
-            Key::Up => Outcome::Load(self.select(-1, details)),
-            Key::Down => Outcome::Load(self.select(1, details)),
-            Key::Ctrl('r') => Outcome::Load(self.reload()),
-            Key::Char(ch) if !ch.is_control() => {
-                self.search.push(*ch);
-                Outcome::Load(self.reload())
-            }
-            Key::Paste(text) => {
-                self.search.push_str(&text.replace(['\n', '\r'], " "));
-                Outcome::Load(self.reload())
-            }
-            Key::Backspace if self.search.pop().is_some() => Outcome::Load(self.reload()),
-            _ => Outcome::None,
+            Some(WorkspaceAction::Refresh) => Outcome::Load(self.reload()),
+            None => match key {
+                Key::Up => Outcome::Load(self.select(-1, details)),
+                Key::Down => Outcome::Load(self.select(1, details)),
+                Key::Char(ch) if !ch.is_control() => {
+                    self.search.push(*ch);
+                    Outcome::Load(self.reload())
+                }
+                Key::Paste(text) => {
+                    self.search.push_str(&text.replace(['\n', '\r'], " "));
+                    Outcome::Load(self.reload())
+                }
+                Key::Backspace if self.search.pop().is_some() => Outcome::Load(self.reload()),
+                _ => Outcome::None,
+            },
         }
     }
 
+    #[cfg(test)]
     pub fn render(
         &self,
         size: (usize, usize),
@@ -372,11 +419,38 @@ impl Workspaces {
         current: &str,
         home: Option<&str>,
     ) -> Frame {
+        self.render_with_keys(size, now, current, home, &Keymap::default())
+    }
+
+    pub fn render_with_keys(
+        &self,
+        size: (usize, usize),
+        now: u64,
+        current: &str,
+        home: Option<&str>,
+        keymap: &Keymap,
+    ) -> Frame {
         let (width, height) = size;
         let mut canvas = Canvas::new(size);
         if width < 8 || height < 5 {
             return canvas.frame(None);
         }
+        let key = |action| {
+            keymap
+                .display(action)
+                .replace('⌃', "ctrl+")
+                .replace("escape", "esc")
+        };
+        let back = key("workspaces.back");
+        let open = key("workspaces.open");
+        let delete = key("workspaces.delete");
+        let forget = key("workspaces.forget");
+        let refresh = key("workspaces.refresh");
+        let retry = if refresh.is_empty() {
+            String::new()
+        } else {
+            format!("Press {refresh} to retry")
+        };
         let tick = (now / 80) as usize;
         let right = width - 3;
         let mut at = canvas.text(3, 0, right, "Workspaces", TEXT, true);
@@ -389,7 +463,14 @@ impl Workspaces {
             at = canvas.text(at, 0, right, " · ", QUIET, false);
             canvas.text(at, 0, right, SPINNER[tick % SPINNER.len()], QUIET, false);
         }
-        canvas.text(right - 3, 0, right, "esc", QUIET, false);
+        canvas.text(
+            right.saturating_sub(back.width()),
+            0,
+            right,
+            &back,
+            QUIET,
+            false,
+        );
         let caret = if self.search.is_empty() {
             canvas.text(3, 1, right, "Search workspaces", QUIET, false);
             3
@@ -434,12 +515,7 @@ impl Workspaces {
                     3,
                     &[("Could not load workspaces", ERROR, false)],
                 );
-                line(
-                    &mut canvas,
-                    &mut row,
-                    3,
-                    &[("Press ctrl+r to retry", QUIET, false)],
-                );
+                line(&mut canvas, &mut row, 3, &[(&retry, QUIET, false)]);
             } else if self.entries.is_empty() {
                 line(
                     &mut canvas,
@@ -497,7 +573,7 @@ impl Workspaces {
                     let meta = format!("{} sess {}", entry.sessions, relative(entry.active, now));
                     let path = row_width.saturating_sub(meta.len() + 30).max(4);
                     let label = if destructive {
-                        format!("Press ctrl+d again to delete copy {directory}")
+                        format!("Press {delete} again to delete copy {directory}")
                     } else {
                         format!(
                             "{glyph} {:<8} {:<path$} {meta}",
@@ -526,12 +602,7 @@ impl Workspaces {
                         3,
                         &[("Could not load more workspaces", ERROR, false)],
                     );
-                    line(
-                        &mut canvas,
-                        &mut row,
-                        3,
-                        &[("Press ctrl+r to retry", QUIET, false)],
-                    );
+                    line(&mut canvas, &mut row, 3, &[(&retry, QUIET, false)]);
                 }
             }
         }
@@ -543,7 +614,19 @@ impl Workspaces {
             self.details(&mut canvas, row_width, width, bottom, now, home);
         }
         let available = width - 6;
-        let hint = wrap(HINT, available);
+        let hint = [
+            (&open, "open"),
+            (&delete, "delete copy"),
+            (&forget, "forget"),
+            (&refresh, "refresh"),
+            (&back, "back"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| !key.is_empty())
+        .fold("↑↓ select".to_owned(), |hint, (key, action)| {
+            format!("{hint} · {key} {action}")
+        });
+        let hint = wrap(&hint, available);
         let first = hint.first().cloned().unwrap_or_default();
         let widest = hint
             .iter()
@@ -568,7 +651,38 @@ impl Workspaces {
         {
             crate::confirm::forget_overlay(&mut frame, size, entry.sessions, directory);
         }
+        if let Some(dirty) = &self.dirty_copy {
+            dirty.confirmation.overlay(&mut frame, size);
+        }
         frame
+    }
+
+    fn deletable(&self, project: &str, directory: &str, current: &str) -> bool {
+        directory != current
+            && self.entries.iter().any(|entry| {
+                entry.project == project
+                    && entry.directory == directory
+                    && entry.strategy.is_some()
+                    && entry.available
+            })
+    }
+
+    fn dirty_copy(
+        &mut self,
+        project: &str,
+        directory: &str,
+        files: Option<Vec<String>>,
+        current: &str,
+    ) {
+        if !self.deletable(project, directory, current) {
+            return;
+        }
+        let confirmation = copy_delete_confirmation(directory, files);
+        self.dirty_copy = Some(DirtyCopy {
+            project: project.into(),
+            directory: directory.into(),
+            confirmation,
+        });
     }
 
     fn rows(&self) -> usize {
@@ -695,7 +809,99 @@ pub(crate) async fn page(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Write {
     DeleteCopy,
+    ForceDeleteCopy,
     Forget,
+}
+
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    Failed(String),
+    Dirty(Option<Vec<String>>),
+}
+
+impl From<String> for WriteError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for WriteError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+pub(crate) fn copy_delete_confirmation(
+    directory: &str,
+    files: Option<Vec<String>>,
+) -> crate::confirm::Confirm {
+    let target = truncate(&crate::terminal::safe(directory), 52);
+    let mut message = format!("This working copy has file changes. Delete {target} anyway?");
+    if let Some(files) = files.filter(|files| !files.is_empty()) {
+        for file in files.iter().take(8) {
+            message.push_str(" • ");
+            message.push_str(file);
+        }
+        if files.len() > 8 {
+            message.push_str(&format!(" • {} more", files.len() - 8));
+        }
+    } else {
+        message.push_str(" File details unavailable.");
+    }
+    let mut confirmation = crate::confirm::Confirm::new("Delete working copy?", "Delete", message);
+    confirmation.confirm = false;
+    confirmation
+}
+
+fn force_required(error: &ycoding_client::Error) -> bool {
+    match error {
+        ycoding_client::Error::Server { type_name, payload }
+            if type_name == "ycoding.v5.ProjectCopyError" =>
+        {
+            wire::decode(payload.clone()).is_ok_and(|value| value["data"]["forceRequired"] == true)
+        }
+        _ => false,
+    }
+}
+
+async fn changed_files(client: &Client, directory: &str) -> Option<Vec<String>> {
+    let location = ycoding_client::Location {
+        directory: directory.into(),
+        workspace_id: None,
+    };
+    let response = wire::read(
+        client,
+        "vcs.status",
+        Scope::Location(location),
+        json!({"query":{"location":{"directory":directory}}}),
+    )
+    .await
+    .ok()?;
+    if response["location"]["directory"] != directory
+        || !response["location"]["workspaceID"].is_null()
+    {
+        return None;
+    }
+    Some(
+        response["data"]
+            .as_array()?
+            .iter()
+            .filter_map(|file| {
+                let path = crate::terminal::safe(wire::field(file, "file")?);
+                let status = match wire::field(file, "status")? {
+                    "added" => "A",
+                    "deleted" => "D",
+                    _ => "M",
+                };
+                Some(format!(
+                    "{status} {} +{} -{}",
+                    truncate(&path, 52),
+                    file["additions"].as_u64()?,
+                    file["deletions"].as_u64()?
+                ))
+            })
+            .collect(),
+    )
 }
 
 pub(crate) async fn write(
@@ -704,20 +910,36 @@ pub(crate) async fn write(
     project: &str,
     directory: &str,
     location: &ycoding_client::Location,
-) -> Result<(), String> {
+) -> Result<(), WriteError> {
     match write {
-        Write::DeleteCopy => {
+        Write::DeleteCopy | Write::ForceDeleteCopy => {
             let mut query = json!({"directory":location.directory});
             if let Some(workspace) = &location.workspace_id {
                 query["workspace"] = json!(workspace);
             }
-            read(
-                client,
-                "projectCopy.remove",
-                Scope::Location(location.clone()),
-                json!({"params":{"projectID":project},"query":{"location":query},"payload":{"directory":directory,"force":false}}),
+            let force = write == Write::ForceDeleteCopy;
+            let request = json!({"params":{"projectID":project},"query":{"location":query},"payload":{"directory":directory,"force":force}});
+            let result = tokio::time::timeout(
+                wire::READ_TIMEOUT,
+                client.call(
+                    "projectCopy.remove",
+                    Scope::Location(location.clone()),
+                    wire::encode(request),
+                ),
             )
-            .await?;
+            .await
+            .map_err(|_| WriteError::Failed("Working copy removal was not confirmed".into()))?;
+            match result {
+                Ok(_) => {}
+                Err(error) if !force && force_required(&error) => {
+                    return Err(WriteError::Dirty(changed_files(client, directory).await));
+                }
+                Err(_) => {
+                    return Err(WriteError::Failed(
+                        "Working copy removal was not confirmed".into(),
+                    ));
+                }
+            }
         }
         Write::Forget => {
             read(
@@ -746,9 +968,22 @@ pub(crate) fn settle(
     app: &mut crate::session::App,
     write: Write,
     (project, directory): (&str, &str),
-    result: Result<(), String>,
+    result: Result<(), WriteError>,
 ) {
     use crate::actions::{Variant, toast};
+    let mut pending = false;
+    if let crate::session::Modal::Workspaces(state) = &mut app.modal
+        && state.pending_delete.as_ref().is_some_and(
+            |(expected_project, expected_directory, expected_write)| {
+                expected_project == project
+                    && expected_directory == directory
+                    && *expected_write == write
+            },
+        )
+    {
+        pending = true;
+        state.pending_delete = None;
+    }
     match (write, result) {
         (_, Ok(())) => {
             if let crate::session::Modal::Workspaces(state) = &mut app.modal {
@@ -764,13 +999,19 @@ pub(crate) fn settle(
                 );
             }
         }
-        (Write::DeleteCopy, Err(error)) => toast(
+        (Write::DeleteCopy | Write::ForceDeleteCopy, Err(WriteError::Failed(error))) => toast(
             app,
             Variant::Error,
             Some("Failed to delete project copy"),
             error,
             5000,
         ),
+        (Write::DeleteCopy, Err(WriteError::Dirty(files))) if pending => {
+            if let crate::session::Modal::Workspaces(state) = &mut app.modal {
+                state.dirty_copy(project, directory, files, &app.location.directory);
+            }
+        }
+        (_, Err(WriteError::Dirty(_))) => {}
         (Write::Forget, Err(_)) => toast(
             app,
             Variant::Error,
@@ -1076,6 +1317,109 @@ mod tests {
             Outcome::Load(Load { page: Some(_), .. })
         ));
         assert!(state.entries.is_empty() && state.loading);
+    }
+
+    #[test]
+    fn workspaces_dirty_copy_requires_separate_confirmation_after_typed_rejection() {
+        let typed = |name: &str, force_required: bool| ycoding_client::Error::Server {
+            type_name: name.into(),
+            payload: wire::encode(json!({"name":"ProjectCopyError","data":{
+                "message":"Dirty working copy","forceRequired":force_required
+            }})),
+        };
+        assert!(force_required(&typed("ycoding.v5.ProjectCopyError", true)));
+        assert!(!force_required(&typed(
+            "ycoding.v5.ProjectCopyError",
+            false
+        )));
+        assert!(!force_required(&typed("ycoding.v5.UnknownError", true)));
+
+        let project = "proj_app";
+        let directory = "/srv/copies/app-feature";
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/srv/app".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        let state = run(110, Some(Ok(inventory())), &[Key::Down, Key::Down]);
+        app.modal = crate::session::Modal::Workspaces(state);
+        let attempt = |app: &mut crate::session::App| {
+            let crate::session::Modal::Workspaces(state) = &mut app.modal else {
+                panic!()
+            };
+            assert!(matches!(
+                state.key(&Key::Ctrl('d'), 110, "/srv/app"),
+                Outcome::None
+            ));
+            assert!(matches!(state.key(&Key::Ctrl('d'), 110, "/srv/app"),
+                Outcome::DeleteCopy(owner, path) if owner == project && path == directory));
+            settle(
+                app,
+                Write::DeleteCopy,
+                (project, directory),
+                Err(WriteError::Dirty(Some(vec!["M notes.txt +2 -1".into()]))),
+            );
+        };
+        attempt(&mut app);
+        let crate::session::Modal::Workspaces(state) = &mut app.modal else {
+            panic!()
+        };
+        let frame = state.render((80, 24), 0, "/srv/app", None);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Delete working copy?"))
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("notes.txt"))
+        );
+        assert!(matches!(
+            state.key(&Key::Left, 80, "/srv/app"),
+            Outcome::None
+        ));
+        assert!(matches!(
+            state.key(&Key::Enter, 80, "/srv/app"),
+            Outcome::None
+        ));
+        assert!(state.dirty_copy.is_none());
+
+        attempt(&mut app);
+        let crate::session::Modal::Workspaces(state) = &mut app.modal else {
+            panic!()
+        };
+        assert!(matches!(
+            state.key(&Key::Right, 80, "/srv/app"),
+            Outcome::None
+        ));
+        assert!(matches!(state.key(&Key::Enter, 80, "/srv/app"),
+            Outcome::ForceDeleteCopy(owner, path) if owner == project && path == directory));
+        assert_eq!(
+            state.pending_delete.as_ref().map(|(_, _, write)| *write),
+            Some(Write::ForceDeleteCopy)
+        );
+        settle(
+            &mut app,
+            Write::ForceDeleteCopy,
+            (project, directory),
+            Err(WriteError::Failed("Refused".into())),
+        );
+        let crate::session::Modal::Workspaces(state) = &app.modal else {
+            panic!()
+        };
+        assert!(state.dirty_copy.is_none());
+        assert!(state.pending_delete.is_none());
+        assert!(
+            state
+                .entries
+                .iter()
+                .any(|entry| entry.directory == directory)
+        );
     }
 
     #[test]

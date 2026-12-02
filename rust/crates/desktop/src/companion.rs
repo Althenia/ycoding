@@ -2,8 +2,10 @@ use crate::presentation::{COMPANION_DOCK_MIN_WIDTH, Presentation, PresentationCh
 use crate::ui::{Page, Read, State};
 use crate::workspace::{Activity, FileChange};
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod patch;
 mod reads;
-pub(crate) use reads::{Output, context_report, read};
+pub(crate) use reads::{Output, context_report, read, step_cache};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Owner {
@@ -13,6 +15,11 @@ pub struct Owner {
 }
 
 impl Owner {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn can_retry_context_report(&self, state: &State) -> bool {
+        Self::current(state).as_ref() == Some(self) && matches!(state.chat.context, Read::Failed(_))
+    }
+
     pub(crate) fn current(state: &State) -> Option<Self> {
         if state.page != Page::Chat {
             return None;
@@ -23,6 +30,46 @@ impl Owner {
             session: state.chat.session.as_ref()?.id.clone(),
         })
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn policy_intent(
+    state: &State,
+    owner: &Owner,
+    change: crate::ui::SessionManage,
+) -> Option<crate::ui::Intent> {
+    if Owner::current(state).as_ref() != Some(owner) {
+        return None;
+    }
+    let data = state
+        .companion
+        .as_ref()
+        .filter(|data| &data.owner == owner)?;
+    let Read::Ready(context) = &data.context else {
+        return None;
+    };
+    let policy = context.policy.as_ref().ok()?;
+    let matches_report = match &change {
+        crate::ui::SessionManage::SetDeferral { expected } => policy.deferred == *expected,
+        crate::ui::SessionManage::StopGoal { text, status } => {
+            status != "stopped"
+                && policy
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| &goal.0 == text && &goal.1 == status)
+        }
+        crate::ui::SessionManage::ApplyAutonomy { previous, .. } => {
+            policy.modes() == Some(*previous)
+        }
+        crate::ui::SessionManage::SetGoal { text, previous } => {
+            !text.is_empty() && text.trim() == text && &policy.goal == previous
+        }
+        _ => false,
+    };
+    if !matches_report {
+        return None;
+    }
+    crate::view::manage_session(state, change).ok()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,7 +121,164 @@ pub struct Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
+    pub policy: Result<SessionPolicy, String>,
+    pub guardrails: Result<GuardrailHistory, String>,
     pub sections: Vec<Section>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionPolicy {
+    pub goal: Option<(String, String)>,
+    pub permissions: String,
+    pub guardrails: String,
+    pub answers: String,
+    pub deferred: bool,
+}
+
+impl SessionPolicy {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn modes(&self) -> Option<crate::ui::AutonomyModes> {
+        crate::ui::AutonomyModes::reported([&self.permissions, &self.guardrails, &self.answers])
+    }
+
+    pub(crate) fn reported(
+        value: &serde_json::Value,
+    ) -> Result<Self, crate::workspace::WorkspaceError> {
+        use crate::workspace::{boolean, field, text};
+        let effective = field(value, "effective")?;
+        let mode = |key| {
+            let mode = text(effective, key)?;
+            matches!(mode, "manual" | "auto" | "yolo")
+                .then(|| mode.to_owned())
+                .ok_or(crate::workspace::INVALID_DATA)
+        };
+        let goal = match value.get("goal") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(goal) => Some((text(goal, "text")?.into(), text(goal, "status")?.into())),
+        };
+        Ok(Self {
+            goal,
+            permissions: mode("permissions")?,
+            guardrails: mode("guardrails")?,
+            answers: mode("answers")?,
+            deferred: boolean(effective, "deferred")?,
+        })
+    }
+
+    pub(crate) fn labels(policy: Option<&Self>) -> (String, &'static str, String) {
+        let Some(policy) = policy else {
+            return (
+                "Goal · Unknown".into(),
+                "Unknown",
+                "Approval mode unknown".into(),
+            );
+        };
+        let approval =
+            if policy.permissions != policy.guardrails || policy.guardrails != policy.answers {
+                "Mixed"
+            } else {
+                match policy.permissions.as_str() {
+                    "manual" => "Always Ask",
+                    "auto" => "Auto",
+                    _ => "YOLO",
+                }
+            };
+        let goal = policy.goal.as_ref().map_or("Off", |(_, status)| {
+            if status == "active" {
+                "Active"
+            } else {
+                status.as_str()
+            }
+        });
+        (
+            format!("Goal · {goal}"),
+            approval,
+            format!(
+                "Approval: {approval} · Permissions {}, guardrails {}, answers {} · Defer {}",
+                policy.permissions,
+                policy.guardrails,
+                policy.answers,
+                if policy.deferred { "on" } else { "off" }
+            ),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardrailHistory {
+    pub root: Option<String>,
+    pub decisions: Option<Vec<GuardrailDecision>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardrailDecision {
+    pub created: Option<u64>,
+    pub outcome: &'static str,
+    pub action: Option<String>,
+    pub rules: Vec<String>,
+    pub scope: Option<String>,
+    pub resources: Vec<String>,
+    pub session: Option<String>,
+    pub request: Option<String>,
+    pub authority: Option<String>,
+    pub confidence: Option<f64>,
+    pub source_message: Option<String>,
+    pub tool_call: Option<String>,
+    pub grades: Vec<(Option<String>, Option<String>)>,
+}
+
+impl GuardrailHistory {
+    fn reported(value: &serde_json::Value) -> Self {
+        use serde_json::Value;
+        fn recorded(value: &Value) -> Option<String> {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        }
+        fn recorded_list(value: &Value) -> Vec<String> {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(recorded)
+                .collect()
+        }
+        Self {
+            root: recorded(&value["rootSessionID"]),
+            decisions: value["decisions"].as_array().map(|rows| {
+                rows.iter()
+                    .map(|row| GuardrailDecision {
+                        outcome: match (row["reason"].as_str(), row["reply"].as_str()) {
+                            (Some("expired"), _) => "Expired · did not run",
+                            (Some("cancelled"), _) => "Cancelled · did not run",
+                            (_, Some("once")) => "Allowed once",
+                            (_, Some("always")) => "Always allowed",
+                            (_, Some("reject")) => "Rejected",
+                            _ => "Decision unrecorded",
+                        },
+                        created: row["created"].as_u64(),
+                        action: recorded(&row["action"]),
+                        rules: recorded_list(&row["ruleIDs"]),
+                        scope: recorded(&row["scope"]),
+                        resources: recorded_list(&row["resources"]),
+                        session: recorded(&row["sessionID"]),
+                        request: recorded(&row["requestID"]),
+                        authority: recorded(&row["authority"]),
+                        confidence: row["confidence"].as_f64(),
+                        source_message: recorded(&row["source"]["messageID"]),
+                        tool_call: recorded(&row["source"]["callID"]),
+                        grades: row["grades"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|grade| (recorded(&grade["choice"]), recorded(&grade["evidence"])))
+                            .collect(),
+                    })
+                    .collect()
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,10 +292,114 @@ pub struct ContextReport {
     pub stale: Option<&'static str>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetainedMessage {
+    pub id: String,
+    pub role: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextTranscript {
+    pub retained: Vec<RetainedMessage>,
+    pub cache: Option<StepCache>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StepCache {
+    pub uncached_input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub hit_tenths: Option<u16>,
+}
+
+pub(crate) fn retained_messages(items: &[serde_json::Value]) -> Vec<RetainedMessage> {
+    items
+        .iter()
+        .filter_map(|message| {
+            let role = message["type"].as_str()?;
+            let summary = match role {
+                "user" | "system" | "synthetic" => message["text"].as_str().unwrap_or_default(),
+                "shell" => message["command"].as_str().unwrap_or_default(),
+                _ => role,
+            };
+            let summary =
+                String::from_utf16_lossy(&summary.encode_utf16().take(160).collect::<Vec<_>>());
+            Some(RetainedMessage {
+                id: message["id"].as_str()?.to_owned(),
+                role: role.to_owned(),
+                summary,
+            })
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ContextReport {
+    pub(crate) fn estimated_tokens(&self) -> Option<u128> {
+        if self.stale.is_some() {
+            return None;
+        }
+        let total = self
+            .breakdown
+            .iter()
+            .map(|(_, count)| u128::from(*count))
+            .sum();
+        (total != 0).then_some(total)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Changes {
     pub turns: Vec<Turn>,
     pub partial: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn captured_diff_scope<'a>(
+    files: &'a [FileChange],
+    selected: Option<&str>,
+    single: bool,
+) -> (Option<&'a str>, &'a [FileChange]) {
+    let selection = files
+        .iter()
+        .find(|file| Some(file.path.as_str()) == selected)
+        .or(files.first());
+    let patches: &[FileChange] = if single {
+        selection.map_or(&[], std::slice::from_ref)
+    } else {
+        files
+    };
+    (selection.map(|file| file.path.as_str()), patches)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn full_diff_navigation_width(
+    view: crate::presentation::DiffView,
+    available: f32,
+) -> f32 {
+    use crate::presentation::DiffView;
+
+    match view {
+        DiffView::Auto => (available * 0.22).max(144.),
+        DiffView::Split => 220.,
+        DiffView::Unified => 240.,
+    }
+    .min(available.max(0.))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn captured_patch_index(
+    files: &[FileChange],
+    selection: Option<&str>,
+    single: bool,
+) -> Option<usize> {
+    let (selected, patches) = captured_diff_scope(files, selection, single);
+    patches
+        .iter()
+        .position(|file| Some(file.path.as_str()) == selected)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -227,7 +535,32 @@ pub fn context_label(used: u64, limit: u64) -> String {
     )
 }
 
-fn compact(value: u64) -> String {
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContextLevel {
+    Normal,
+    Warning,
+    Danger,
+}
+
+/// The reported percentage can exceed 100, while the painted ring stays full.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn context_meter(used: u64, limit: u64) -> Option<(f64, u64, ContextLevel)> {
+    if limit == 0 {
+        return None;
+    }
+    let fraction = used as f64 / limit as f64;
+    let level = if fraction >= 0.9 {
+        ContextLevel::Danger
+    } else if fraction >= 0.7 {
+        ContextLevel::Warning
+    } else {
+        ContextLevel::Normal
+    };
+    Some((fraction.min(1.), (fraction * 100.).round() as u64, level))
+}
+
+pub(crate) fn compact(value: u64) -> String {
     let (scaled, suffix) = match value {
         0..1_000 => return value.to_string(),
         1_000..1_000_000 => (value as f64 / 1_000.0, "K"),
@@ -242,6 +575,288 @@ fn compact(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+
+    #[test]
+    fn context_policy_footer_matches_exact_bun_labels() {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-policy-journey.json"
+        ))
+        .unwrap();
+        for fixture in rows {
+            let input = &fixture["input"];
+            let policy = (!input.is_null()).then(|| SessionPolicy::reported(input).unwrap());
+            let (goal, approval, detail) = SessionPolicy::labels(policy.as_ref());
+            assert_eq!(Some(goal.as_str()), fixture["goal"].as_str());
+            assert_eq!(Some(approval), fixture["approval"].as_str());
+            assert_eq!(Some(detail.as_str()), fixture["detail"].as_str());
+        }
+        assert!(
+            SessionPolicy::reported(&serde_json::json!({"effective":{"permissions":"manual"}}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn full_changes_keeps_file_selection_and_applies_selected_only() {
+        let files: Vec<FileChange> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-captured-files.json"
+        ))
+        .unwrap();
+        let (selected, patches) = captured_diff_scope(&files, None, false);
+        assert_eq!(selected, Some("a.ts"));
+        assert_eq!(patches, files);
+        let (selected, patches) = captured_diff_scope(&files, Some("b.ts"), false);
+        assert_eq!(selected, Some("b.ts"));
+        assert_eq!(patches, files);
+        let (selected, patches) = captured_diff_scope(&files, selected, true);
+        assert_eq!(selected, Some("b.ts"));
+        assert_eq!(patches, &files[1..]);
+        let (selected, patches) = captured_diff_scope(&files[..1], selected, true);
+        assert_eq!(selected, Some("a.ts"));
+        assert_eq!(patches, &files[..1]);
+        assert_eq!(captured_diff_scope(&[], selected, true), (None, &[][..]));
+    }
+
+    #[test]
+    fn full_changes_anchors_the_visible_patch_and_reflows_around_the_file_list() {
+        use crate::presentation::DiffView::{Auto, Split, Unified};
+
+        let files: Vec<FileChange> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-captured-files.json"
+        ))
+        .unwrap();
+        assert_eq!(captured_patch_index(&files, Some("b.ts"), false), Some(1));
+        assert_eq!(captured_patch_index(&files, Some("b.ts"), true), Some(0));
+        assert_eq!(
+            captured_patch_index(&files[..1], Some("b.ts"), false),
+            Some(0)
+        );
+        assert_eq!(captured_patch_index(&[], Some("b.ts"), false), None);
+        assert_eq!(full_diff_navigation_width(Unified, 900.), 240.);
+        assert_eq!(full_diff_navigation_width(Split, 900.), 220.);
+        assert_eq!(full_diff_navigation_width(Auto, 600.), 144.);
+        assert_eq!(full_diff_navigation_width(Auto, 1000.), 220.);
+        let patch_width = |width| width - full_diff_navigation_width(Auto, width);
+        assert!(!Auto.uses_split(patch_width(900.)));
+        assert!(Auto.uses_split(patch_width(1000.)));
+    }
+
+    #[test]
+    fn step_cache_reports_only_the_latest_response_and_preserves_missing_ratios() {
+        use serde_json::{Value, json};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-window-journey.json"
+        ))
+        .unwrap();
+        let mut items = fixture["transcript"].as_array().unwrap().clone();
+        assert_eq!(
+            step_cache(&items),
+            Some(StepCache {
+                uncached_input: 4000,
+                output: 600,
+                reasoning: 200,
+                cache_read: 8000,
+                cache_write: 0,
+                hit_tenths: Some(667),
+            })
+        );
+        items.push(json!({"type": "compaction"}));
+        assert!(context_report(&items).unwrap().unwrap().stale.is_some());
+        assert_eq!(step_cache(&items).unwrap().hit_tenths, Some(667));
+
+        items.push(json!({"type":"assistant","tokens":{
+            "input":10,"output":200,"reasoning":100,"cache":{"read":0,"write":5}
+        }}));
+        let latest = items.last_mut().unwrap();
+        assert_eq!(
+            step_cache(std::slice::from_ref(latest)).unwrap().hit_tenths,
+            None
+        );
+        latest["diagnostics"] = json!({"providerCache":{"readReported":true}});
+        assert_eq!(
+            step_cache(std::slice::from_ref(latest)).unwrap().hit_tenths,
+            Some(0)
+        );
+        latest["tokens"]["cache"]["read"] = json!(7);
+        latest["diagnostics"]["providerCache"]["readReported"] = json!(false);
+        assert_eq!(step_cache(&items).unwrap().cache_read, 7);
+        assert_eq!(step_cache(&items).unwrap().hit_tenths, None);
+        assert!(step_cache(&[]).is_none());
+    }
+
+    #[test]
+    fn retained_context_preserves_wire_roles_order_and_bounded_summaries() {
+        let mut fixture: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-retained-transcript.json"
+        ))
+        .unwrap();
+        fixture.push(serde_json::json!({
+            "id": "unicode",
+            "type": "user",
+            "text": format!("{}🧪 rest", "a".repeat(159)),
+        }));
+        let projected = retained_messages(&fixture);
+        let expected = [
+            ("one", "user", "hello"),
+            ("two", "user", "later"),
+            ("system", "system", "system reminder"),
+            ("synthetic", "synthetic", "synthetic selection"),
+            ("shell", "shell", "pwd"),
+            ("assistant", "assistant", "assistant"),
+            ("compact", "compaction", "compaction"),
+        ];
+        assert_eq!(
+            projected[..expected.len()]
+                .iter()
+                .map(|item| (item.id.as_str(), item.role.as_str(), item.summary.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            projected[expected.len()].summary,
+            format!("{}�", "a".repeat(159))
+        );
+        assert!(retained_messages(&[]).is_empty());
+    }
+
+    #[test]
+    fn guardrail_history_keeps_unrecorded_fields_and_termination_reasons() {
+        use serde_json::{Value, json};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-guardrail-journey.json"
+        ))
+        .unwrap();
+        let history = GuardrailHistory::reported(&fixture);
+        assert_eq!(history.root.as_deref(), Some("ses_test"));
+        let decisions = history.decisions.unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].outcome, "Allowed once");
+        assert_eq!(decisions[0].rules, ["synthetic.exec"]);
+        assert_eq!(decisions[0].request.as_deref(), Some("grq_history"));
+        assert_eq!(decisions[0].source_message.as_deref(), Some("msg_response"));
+        assert_eq!(decisions[0].tool_call.as_deref(), Some("call_read"));
+        assert_eq!(decisions[0].action, None);
+        assert_eq!(decisions[0].scope, None);
+        assert!(decisions[0].resources.is_empty());
+        assert_eq!(decisions[0].confidence, None);
+        assert_eq!(decisions[1].outcome, "Rejected");
+        assert_eq!(decisions[1].confidence, Some(0.9));
+        assert_eq!(decisions[1].source_message, None);
+        assert_eq!(GuardrailHistory::reported(&json!({})).decisions, None);
+        assert_eq!(
+            GuardrailHistory::reported(&json!({"decisions":[]})).decisions,
+            Some(Vec::new())
+        );
+        let history = GuardrailHistory::reported(&json!({"decisions":[
+            {"reason":"expired","reply":"reject"},
+            {"reason":"cancelled","reply":"once"},
+            {}
+        ]}));
+        let rows = history.decisions.unwrap();
+        assert_eq!(rows[0].outcome, "Expired · did not run");
+        assert_eq!(rows[1].outcome, "Cancelled · did not run");
+        assert_eq!(rows[2].outcome, "Decision unrecorded");
+    }
+
+    #[test]
+    fn context_report_retry_requires_the_failed_current_session() {
+        use crate::ui;
+
+        let mut state = State {
+            page: Page::Chat,
+            connection: ui::Connection {
+                generation: 4,
+                phase: ui::ConnectionPhase::Ready {
+                    revision: 7,
+                    version: "test".into(),
+                    pid: 1,
+                },
+                ..Default::default()
+            },
+            chat: ui::Chat {
+                session: Some(ui::SessionRow {
+                    id: "session".into(),
+                    title: "Session".into(),
+                    directory: None,
+                    parent_id: None,
+                    activity: 0,
+                    archived: false,
+                    pinned: false,
+                    ordinary: true,
+                    status_known: true,
+                    running: false,
+                    waiting: false,
+                }),
+                context: Read::Failed("Context could not be read".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let owner = Owner::current(&state).expect("connected Session");
+        assert!(owner.can_retry_context_report(&state));
+        let mut data = Snapshot::new(owner.clone());
+        data.context = Read::Ready(Context {
+            policy: Ok(SessionPolicy {
+                goal: Some(("Keep this goal".into(), "active".into())),
+                permissions: "manual".into(),
+                guardrails: "manual".into(),
+                answers: "manual".into(),
+                deferred: false,
+            }),
+            guardrails: Err("not reported".into()),
+            sections: Vec::new(),
+        });
+        state.companion = Some(data);
+        assert!(matches!(
+            policy_intent(&state, &owner, ui::SessionManage::SetDeferral { expected: false }),
+            Some(ui::Intent::ManageSession { revision: 7, session_id, change: ui::SessionManage::SetDeferral { expected: false } })
+                if session_id == "session"
+        ));
+        assert!(
+            policy_intent(
+                &state,
+                &owner,
+                ui::SessionManage::SetDeferral { expected: true }
+            )
+            .is_none()
+        );
+        let stop = |text: &str, status: &str| ui::SessionManage::StopGoal {
+            text: text.into(),
+            status: status.into(),
+        };
+        assert!(policy_intent(&state, &owner, stop("Keep this goal", "active")).is_some());
+        assert!(policy_intent(&state, &owner, stop("Changed goal", "active")).is_none());
+        assert!(policy_intent(&state, &owner, stop("Keep this goal", "stopped")).is_none());
+        let previous = Owner {
+            session: "previous".into(),
+            ..owner.clone()
+        };
+        assert!(!previous.can_retry_context_report(&state));
+        state.connection.generation += 1;
+        assert!(!owner.can_retry_context_report(&state));
+        assert!(
+            policy_intent(
+                &state,
+                &owner,
+                ui::SessionManage::SetDeferral { expected: false }
+            )
+            .is_none()
+        );
+        let owner = Owner::current(&state).expect("reconnected Session");
+        for report in [
+            Read::Loading,
+            Read::Ready(ui::AtRevision {
+                revision: owner.revision,
+                value: None,
+            }),
+            Read::Unavailable,
+        ] {
+            state.chat.context = report;
+            assert!(!owner.can_retry_context_report(&state));
+        }
+    }
 
     #[test]
     fn toggles_persist_the_launch_choice_and_the_ring_targets_context() {
@@ -295,5 +910,53 @@ mod tests {
         assert_eq!(context_label(950, 1_000), "950 · 95%");
         assert_eq!(context_label(12_345, 200_000), "12.3K · 6%");
         assert_eq!(context_label(2_000_000, 4_000_000), "2M · 50%");
+    }
+
+    #[test]
+    fn context_meter_uses_raw_thresholds_and_clamps_only_the_drawing() {
+        use ContextLevel::*;
+        assert_eq!(context_meter(10, 0), None);
+        assert_eq!(context_meter(0, 100), Some((0., 0, Normal)));
+        assert_eq!(context_meter(699, 1000), Some((0.699, 70, Normal)));
+        assert_eq!(context_meter(70, 100), Some((0.7, 70, Warning)));
+        assert_eq!(context_meter(899, 1000), Some((0.899, 90, Warning)));
+        assert_eq!(context_meter(90, 100), Some((0.9, 90, Danger)));
+        assert_eq!(context_meter(125, 100), Some((1., 125, Danger)));
+    }
+
+    #[test]
+    fn context_window_journey_keeps_reported_and_estimated_counts_separate() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-window-journey.json"
+        ))
+        .unwrap();
+        let mut transcript = fixture["transcript"].as_array().unwrap().clone();
+        let report = context_report(&transcript).unwrap().unwrap();
+        assert_eq!(Some(report.used), fixture["reported"].as_u64());
+        assert_eq!(Some(report.limit), fixture["limit"].as_u64());
+        assert_eq!(
+            report.estimated_tokens(),
+            fixture["estimated"].as_u64().map(u128::from)
+        );
+        assert_eq!(
+            report.breakdown,
+            [
+                ("System", 1000),
+                ("Tools", 1000),
+                ("User", 2000),
+                ("Assistant", 600),
+                ("Reasoning", 200),
+                ("Tool calls", 0),
+                ("Other", 0),
+            ]
+        );
+        let (fraction, percentage, _) = context_meter(report.used, report.limit).unwrap();
+        assert_eq!((fraction, percentage), (0.064, 6));
+        transcript.push(serde_json::json!({"type": "compaction"}));
+        let stale = context_report(&transcript).unwrap().unwrap();
+        assert_eq!(stale.estimated_tokens(), None);
+        let mut empty = report;
+        empty.breakdown.iter_mut().for_each(|(_, count)| *count = 0);
+        assert_eq!(empty.estimated_tokens(), None);
     }
 }

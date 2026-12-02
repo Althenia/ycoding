@@ -385,7 +385,7 @@ pub(crate) fn reseal(
     metadata: &Metadata,
     budget: &Budget,
 ) -> Result<(), Error> {
-    verify(&path(database), catalog, metadata, budget)?;
+    verify(&path(database), catalog, metadata, budget, None)?;
     let completion = marker(database);
     let expected = seal(metadata, std::fs::metadata(path(database))?.len());
     let temporary = temporary(&completion);
@@ -399,6 +399,17 @@ pub(crate) fn reseal(
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+pub(crate) fn seal_first_backup(
+    database: &Path,
+    source: &ReadTransaction,
+    catalog: Catalog,
+    metadata: &Metadata,
+    budget: &Budget,
+) -> Result<(), Error> {
+    let (bytes, _locked) = verify(&path(database), catalog, metadata, budget, Some(source))?;
+    publish_marker(&marker(database), &seal(metadata, bytes), budget)
 }
 
 fn suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -432,23 +443,24 @@ impl State {
         let result = (|| {
             let budget = Budget::for_store(source)?;
             if target.try_exists()? {
+                if !completion.try_exists()? {
+                    let snapshot = snapshot()?;
+                    seal_first_backup(source, &snapshot.read, catalog, metadata, &budget)?;
+                    self.verified = true;
+                    return Ok(());
+                }
                 if !std::fs::symlink_metadata(&target)?.is_file() {
                     return Err(Error::Rejected("backup is not a regular file"));
                 }
-                let completed = completion.try_exists()?;
-                if !self.verified || !completed {
-                    verify(&target, catalog, metadata, &budget)?;
+                if !self.verified {
+                    verify(&target, catalog, metadata, &budget, None)?;
                 }
                 let seal = seal(metadata, std::fs::metadata(&target)?.len());
-                if completed {
-                    if !std::fs::symlink_metadata(&completion)?.is_file()
-                        || std::fs::metadata(&completion)?.len() != seal.len() as u64
-                        || std::fs::read(&completion)? != seal
-                    {
-                        return Err(Error::Rejected("backup completion marker mismatch"));
-                    }
-                } else {
-                    publish_marker(&completion, &seal, &budget)?;
+                if !std::fs::symlink_metadata(&completion)?.is_file()
+                    || std::fs::metadata(&completion)?.len() != seal.len() as u64
+                    || std::fs::read(&completion)? != seal
+                {
+                    return Err(Error::Rejected("backup completion marker mismatch"));
                 }
                 self.verified = true;
                 return Ok(());
@@ -589,7 +601,11 @@ fn verify(
     catalog: Catalog,
     metadata: &Metadata,
     budget: &Budget,
-) -> Result<(), Error> {
+    source_rows: Option<&ReadTransaction>,
+) -> Result<(u64, FileBackend), Error> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(Error::Rejected("backup is not a regular file"));
+    }
     let mut source = File::open(path)?;
     let locked = FileBackend::new(source.try_clone()?)?;
     if !locked
@@ -600,7 +616,7 @@ fn verify(
     }
     let temporary = temporary(path);
     let mut file = private_file(&temporary)?;
-    let result = (|| -> Result<(), Error> {
+    let result = (|| -> Result<u64, Error> {
         let bytes = source.metadata()?.len();
         budget.with_growth(bytes, || {
             io::copy(&mut Read::by_ref(&mut source).take(bytes), &mut file)?;
@@ -613,12 +629,16 @@ fn verify(
                 .set_cache_size(CACHE_BYTES)
                 .set_repair_callback(redb::RepairSession::abort),
         )?;
-        verify_candidate(candidate, catalog, metadata)?;
-        Ok(())
+        let candidate = verify_candidate(candidate, catalog, metadata)?;
+        if let Some(source_rows) = source_rows {
+            same_rows(source_rows, &candidate.begin_read()?, catalog)?;
+        }
+        Ok(bytes)
     })();
     let cleanup = std::fs::remove_file(&temporary);
-    result?;
-    Ok(cleanup?)
+    let bytes = result?;
+    cleanup?;
+    Ok((bytes, locked))
 }
 
 fn verify_candidate(
@@ -752,7 +772,13 @@ mod tests {
         let path = dir.join("core.redb");
         let data = [61_u8; 8192];
         std::fs::write(&path, data).unwrap();
-        let short = Budget::new(&path, 16383).unwrap();
+        #[cfg(unix)]
+        let marker_bytes = super::RECOVERY_OWNER.len() as u64;
+        #[cfg(not(unix))]
+        let marker_bytes = 0;
+        let bytes = data.len() as u64;
+        let required = 2 * bytes + marker_bytes;
+        let short = Budget::new(&path, required - 1).unwrap();
         assert!(matches!(
             recover(&path, &short, |_| panic!(
                 "over-budget recovery staged a copy"
@@ -760,14 +786,14 @@ mod tests {
             Err::<(), _>(Error::StorageBudgetExceeded)
         ));
         assert_eq!(std::fs::read(&path).unwrap(), data);
-        let exact = Budget::new(&path, 16384).unwrap();
+        let exact = Budget::new(&path, required).unwrap();
         recover(&path, &exact, |staged| {
-            assert_eq!(exact.used()?, 16384);
+            assert_eq!(exact.used()?, required);
             assert_eq!(std::fs::read(staged)?, data);
             Ok(())
         })
         .unwrap();
-        assert_eq!(exact.used().unwrap(), 8192);
+        assert_eq!(exact.used().unwrap(), bytes);
         assert_eq!(std::fs::read(&path).unwrap(), data);
         std::fs::remove_dir_all(dir).unwrap();
     }

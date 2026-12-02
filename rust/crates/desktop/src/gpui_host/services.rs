@@ -1,0 +1,1047 @@
+use super::*;
+use crate::{
+    gpui_input::SecureInput,
+    management::{
+        CUSTOM_PROVIDER_LABEL, CredentialDefault, property, provider_matches, provider_registry,
+        rows, service_allows, text,
+    },
+    ui::{AttemptAction, CredentialAction, DisplayValue, McpAction, McpSetup, ServiceChange},
+};
+
+#[derive(Clone)]
+pub(super) enum Form {
+    Provider(String),
+    CustomProviders,
+    SelectInput(String, String),
+    ConnectKey(String),
+    Authorize {
+        integration: String,
+        method: String,
+        oauth: bool,
+        inputs: Vec<(String, String)>,
+    },
+    Attempt(String, AttemptAction),
+    OpenAuthorization,
+    DismissAuthorization(String),
+    Credential(String, CredentialAction),
+    WellKnown,
+    Mcp(String, McpAction),
+    McpMode(bool),
+    McpDisabled(bool),
+    AddMcp,
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    provider: Option<String>,
+    custom_providers: bool,
+    choices: std::collections::BTreeMap<String, String>,
+    secure: Option<(String, SecureInput)>,
+    remote_mcp: bool,
+    disabled_mcp: bool,
+    next_poll: Option<std::time::Instant>,
+}
+
+fn optional(text: String) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn active_authorization(attempt: &ui::ServiceAttempt) -> bool {
+    text(&attempt.details, "status") == Some("pending")
+}
+
+impl Desktop {
+    pub(super) fn reset_service_form(&mut self) {
+        self.services = Editor::default();
+        self.inputs
+            .retain(|field, _| !field.starts_with("service-"));
+    }
+
+    pub(super) fn service_tick(&mut self) {
+        if self.system != Some(management::Tab::Providers)
+            || self.state.system_busy
+            || self.state.service_review_required
+            || self.dialog
+        {
+            return;
+        }
+        let Some(attempt) = self
+            .state
+            .service_attempt
+            .as_ref()
+            .filter(|attempt| active_authorization(attempt))
+        else {
+            self.services.next_poll = None;
+            return;
+        };
+        let Some(revision) = self.state.connection.revision() else {
+            return;
+        };
+        if !self.system_current(revision, &self.system_source()) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.services.next_poll.is_none_or(|next| now >= next) {
+            self.services.next_poll = Some(now + Duration::from_secs(2));
+            self.write(Intent::ChangeService {
+                revision,
+                source: self.system_source(),
+                change: ServiceChange::Attempt {
+                    id: attempt.id.clone(),
+                    action: AttemptAction::Refresh,
+                    code: None,
+                },
+            });
+        }
+    }
+
+    pub(super) fn handle_service_form(
+        &mut self,
+        form: Form,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        let change = match form {
+            Form::Provider(id) => {
+                self.inputs.retain(|key, _| {
+                    !key.starts_with("service-") || key == "service-provider-search"
+                });
+                self.services.choices.clear();
+                self.services.secure = None;
+                self.services.custom_providers =
+                    !matches!(id.as_str(), "openai" | "anthropic" | "openrouter");
+                self.services.provider = Some(id);
+                return;
+            }
+            Form::CustomProviders => {
+                self.inputs.retain(|key, _| {
+                    !key.starts_with("service-") || key == "service-provider-search"
+                });
+                self.services.choices.clear();
+                self.services.secure = None;
+                self.services.provider = None;
+                self.services.custom_providers = true;
+                return;
+            }
+            Form::SelectInput(key, value) => {
+                self.services.choices.insert(key, value);
+                return;
+            }
+            Form::McpMode(remote) => {
+                self.services.remote_mcp = remote;
+                return;
+            }
+            Form::McpDisabled(disabled) => {
+                self.services.disabled_mcp = disabled;
+                return;
+            }
+            Form::OpenAuthorization => {
+                if let Some(url) = self
+                    .state
+                    .service_attempt
+                    .as_ref()
+                    .filter(|attempt| active_authorization(attempt))
+                    .and_then(|attempt| text(&attempt.details, "url"))
+                    .and_then(|url| url::Url::parse(url).ok())
+                    .filter(|url| {
+                        matches!(url.scheme(), "https" | "http")
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    })
+                {
+                    cx.open_url(url.as_str());
+                }
+                return;
+            }
+            Form::DismissAuthorization(id) => {
+                let Some(revision) = self.state.connection.revision() else {
+                    return;
+                };
+                let source = self.system_source();
+                let change = ServiceChange::DismissAttempt(id);
+                if self.service_change_current(revision, &source, &change) {
+                    self.write(Intent::ChangeService {
+                        revision,
+                        source,
+                        change,
+                    });
+                }
+                return;
+            }
+            Form::ConnectKey(integration) => {
+                let Some((_, field)) = self
+                    .services
+                    .secure
+                    .as_ref()
+                    .filter(|(id, _)| *id == format!("key-{integration}"))
+                else {
+                    return;
+                };
+                let key = field.take();
+                if key.trim().is_empty() {
+                    field.focus(window, cx);
+                    self.notice = Some("Enter an API key.".into());
+                    return;
+                }
+                ServiceChange::Key {
+                    integration,
+                    key,
+                    label: optional(self.field_text("service-profile")),
+                }
+            }
+            Form::Authorize {
+                integration,
+                method,
+                oauth,
+                inputs,
+            } => {
+                self.services.next_poll = None;
+                ServiceChange::Authorize {
+                    integration,
+                    method,
+                    oauth,
+                    label: optional(self.field_text("service-profile")),
+                    inputs: inputs
+                        .into_iter()
+                        .map(|(key, field)| {
+                            let value = self
+                                .services
+                                .choices
+                                .get(&field)
+                                .cloned()
+                                .unwrap_or_else(|| self.field_text(&field));
+                            (key, value)
+                        })
+                        .collect(),
+                }
+            }
+            Form::Attempt(id, action) => {
+                let code = if action == AttemptAction::Complete {
+                    self.services
+                        .secure
+                        .as_ref()
+                        .filter(|(key, _)| *key == format!("code-{id}"))
+                        .and_then(|(_, field)| optional(field.take()))
+                } else {
+                    None
+                };
+                if action == AttemptAction::Complete
+                    && code.is_none()
+                    && self.state.service_attempt.as_ref().is_some_and(|attempt| {
+                        matches!(
+                            property(&attempt.details, "manualCode"),
+                            Some(DisplayValue::Flag(true))
+                        )
+                    })
+                {
+                    self.notice = Some("Enter the authorization code.".into());
+                    return;
+                }
+                ServiceChange::Attempt { id, action, code }
+            }
+            Form::Credential(id, action) => {
+                let label = if action == CredentialAction::Rename {
+                    let value = optional(self.field_text(&format!("service-label-{id}")));
+                    if value.is_none() {
+                        self.notice = Some("Enter a profile label.".into());
+                        return;
+                    }
+                    value
+                } else {
+                    None
+                };
+                ServiceChange::Credential { id, action, label }
+            }
+            Form::WellKnown => {
+                let url = self.field_text("service-well-known");
+                let Ok(url) = crate::folders::https_url(url.trim()) else {
+                    self.focus_field("service-well-known", window, cx);
+                    self.notice = Some("Use an HTTPS integration URL without credentials.".into());
+                    return;
+                };
+                ServiceChange::WellKnown(url.to_string())
+            }
+            Form::Mcp(name, action) => ServiceChange::Mcp { name, action },
+            Form::AddMcp => {
+                let Some(name) = optional(self.field_text("service-mcp-name")) else {
+                    self.notice = Some("Enter a server name.".into());
+                    return;
+                };
+                let configuration = if self.services.remote_mcp {
+                    let Some(url) = optional(self.field_text("service-mcp-url")) else {
+                        self.notice = Some("Enter an HTTPS server URL.".into());
+                        return;
+                    };
+                    McpSetup::Remote { url }
+                } else {
+                    let command = serde_json::from_str::<Vec<String>>(
+                        &self.field_text("service-mcp-command"),
+                    )
+                    .ok()
+                    .filter(|command| command.first().is_some_and(|part| !part.trim().is_empty()));
+                    let Some(command) = command else {
+                        self.notice =
+                            Some("Enter a JSON array with a program and its arguments.".into());
+                        return;
+                    };
+                    McpSetup::Local {
+                        command,
+                        directory: optional(self.field_text("service-mcp-directory")),
+                    }
+                };
+                ServiceChange::McpAdd {
+                    name,
+                    configuration,
+                    disabled: self.services.disabled_mcp,
+                }
+            }
+        };
+        let Some(revision) = self.state.connection.revision() else {
+            return;
+        };
+        let source = self.system_source();
+        if !self.service_change_current(revision, &source, &change) {
+            self.notice = Some("Refresh the current service inventory before changing it.".into());
+            return;
+        }
+        if matches!(
+            change,
+            ServiceChange::Attempt {
+                action: AttemptAction::Refresh,
+                ..
+            }
+        ) {
+            self.write(Intent::ChangeService {
+                revision,
+                source,
+                change,
+            });
+            return;
+        }
+        let message = match &change {
+            ServiceChange::Key { .. } => "Connect the API key to the selected provider?",
+            ServiceChange::Authorize { .. } => "Start authorization for the selected provider?",
+            ServiceChange::Attempt {
+                action: AttemptAction::Complete,
+                ..
+            } => "Complete this provider authorization?",
+            ServiceChange::Attempt { .. } => "Cancel this provider authorization?",
+            ServiceChange::DismissAttempt(_) => return,
+            ServiceChange::WellKnown(_) => "Add this published integration?",
+            ServiceChange::Credential {
+                action: CredentialAction::Remove,
+                ..
+            } => "Remove the selected provider profile?",
+            ServiceChange::Credential { .. } => "Change the selected provider profile?",
+            ServiceChange::Mcp {
+                action: McpAction::Remove,
+                ..
+            } => "Remove the selected MCP server?",
+            ServiceChange::Mcp { .. } => "Change the selected MCP server connection?",
+            ServiceChange::McpAdd { .. } => "Add this MCP server configuration?",
+        };
+        let retained_focus = match &change {
+            ServiceChange::Key { .. } => Some("service-profile"),
+            ServiceChange::WellKnown(_) => Some("service-well-known"),
+            _ => None,
+        };
+        self.prompt(
+            "Confirm service action",
+            message,
+            &["Cancel", "Confirm"],
+            window,
+            cx,
+            move |root, window, cx| {
+                if root.service_change_current(revision, &source, &change) {
+                    if let Some(field) = retained_focus {
+                        root.focus_field(field, window, cx);
+                    }
+                    root.write(Intent::ChangeService {
+                        revision,
+                        source,
+                        change,
+                    });
+                }
+            },
+        );
+    }
+
+    fn service_change_current(
+        &self,
+        revision: u64,
+        source: &ui::ModelSource,
+        change: &ServiceChange,
+    ) -> bool {
+        self.system_current(revision, source)
+            && !self.state.service_review_required
+            && self.system.and_then(management::Tab::service) == Some(change.service())
+            && view::visible(&self.state.system, Some(revision)).is_some_and(|system| {
+                service_allows(system, self.state.service_attempt.as_ref(), change)
+            })
+    }
+
+    fn service_button(&self, id: &str, label: &str, form: Form, enabled: bool) -> AnyElement {
+        if enabled {
+            self.button(id, label, None, Action::ServiceForm(form))
+                .into_any_element()
+        } else {
+            disabled(label).into_any_element()
+        }
+    }
+
+    fn secure_field(
+        &mut self,
+        id: &str,
+        label: &str,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        if self
+            .services
+            .secure
+            .as_ref()
+            .is_none_or(|(key, _)| key != id)
+        {
+            match SecureInput::new(window, cx, label) {
+                Ok(field) => self.services.secure = Some((id.into(), field)),
+                Err(_) => {
+                    self.services.secure = None;
+                    return div()
+                        .id("secure-field-unavailable")
+                        .role(Role::Alert)
+                        .child("The protected field is unavailable.")
+                        .into_any_element();
+                }
+            }
+        }
+        let Some((_, field)) = &self.services.secure else {
+            return div().into_any_element();
+        };
+        field.set_enabled(enabled);
+        div()
+            .h(px(29.))
+            .w_full()
+            .when(self.appearance_dialog.is_none(), |input| {
+                input.child(field.view())
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn provider_forms(
+        &mut self,
+        system: Option<&ui::SystemView>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let enabled = !self.state.system_busy && !self.state.service_review_required;
+        let search = column()
+            .flex_1()
+            .child(title("Search providers"))
+            .child(self.field(
+                "service-provider-search",
+                "Search providers",
+                "",
+                None,
+                window,
+                cx,
+            ));
+        let refresh = if self.state.system_busy {
+            disabled("Refresh providers").into_any_element()
+        } else {
+            self.button(
+                "refresh-providers",
+                "Refresh providers",
+                None,
+                Action::RefreshSystem(management::Tab::Providers),
+            )
+            .into_any_element()
+        };
+        let header = div()
+            .flex()
+            .items_end()
+            .gap_3()
+            .child(search)
+            .child(div().flex_none().child(refresh));
+        let result = column().child(header);
+        let Some(system) = system else { return result };
+        let mut panel = column().min_w_0();
+        if let Some(attempt) = self.state.service_attempt.clone() {
+            let active = active_authorization(&attempt);
+            panel = panel.child(title("Provider authorization"));
+            for key in ["status", "instructions", "message"] {
+                if let Some(value) = text(&attempt.details, key) {
+                    panel = panel.child(view::safe_text(value));
+                }
+            }
+            if let Some(time) = property(&attempt.details, "time")
+                && let Some(DisplayValue::Number(expires)) = property(time, "expires")
+            {
+                panel = panel.child(format!("Expires at Unix time {}", *expires as u64));
+            }
+            if active && text(&attempt.details, "url").is_some() {
+                panel = panel.child(self.service_button(
+                    "auth-open",
+                    "Open authorization link",
+                    Form::OpenAuthorization,
+                    enabled,
+                ));
+            }
+            if active && attempt.oauth {
+                if matches!(
+                    property(&attempt.details, "manualCode"),
+                    Some(DisplayValue::Flag(true))
+                ) {
+                    panel = panel.child("Authorization code").child(self.secure_field(
+                        &format!("code-{}", attempt.id),
+                        "Authorization code",
+                        enabled,
+                        window,
+                        cx,
+                    ));
+                }
+                panel = panel.child(self.service_button(
+                    "auth-complete",
+                    "Complete authorization",
+                    Form::Attempt(attempt.id.clone(), AttemptAction::Complete),
+                    enabled,
+                ));
+            }
+            if !active {
+                return result.child(panel.child(self.service_button(
+                    "auth-dismiss",
+                    "Dismiss authorization",
+                    Form::DismissAuthorization(attempt.id),
+                    enabled,
+                )));
+            }
+            return result.child(
+                panel
+                    .child(self.service_button(
+                        "auth-refresh",
+                        "Refresh authorization",
+                        Form::Attempt(attempt.id.clone(), AttemptAction::Refresh),
+                        enabled,
+                    ))
+                    .child(self.service_button(
+                        "auth-cancel",
+                        "Cancel authorization",
+                        Form::Attempt(attempt.id, AttemptAction::Cancel),
+                        enabled,
+                    )),
+            );
+        }
+
+        let query = self.field_text("service-provider-search").to_lowercase();
+        let (built_in, custom) = provider_registry(system);
+        let matches_custom_label = custom_label_matches(&query);
+        let provider = self.services.provider.as_deref();
+        let registry = provider_registry_panel(
+            &built_in,
+            &custom,
+            &query,
+            provider,
+            self.services.custom_providers,
+            &self.sender,
+        );
+        let selected = selected_provider(&built_in, &custom, provider);
+        if selected.is_none() {
+            self.services.secure = None;
+        }
+        if self.services.custom_providers {
+            panel = panel.child(title(CUSTOM_PROVIDER_LABEL))
+                .child("Add an endpoint with the terminal’s /connect command or in YCoding configuration on the backend machine. Refresh providers to manage its profiles here.");
+            for row in custom
+                .iter()
+                .filter(|row| matches_custom_label || provider_matches(row.name, row.id, &query))
+            {
+                panel = panel.child(provider_row(
+                    row,
+                    self.services.provider.as_deref(),
+                    &self.sender,
+                ));
+            }
+        }
+        if let Some(entry) = selected {
+            let id = entry.id;
+            let row = entry.value;
+            panel = panel
+                .child(title(&view::safe_text(entry.name)))
+                .child("New profile label (optional)")
+                .child(self.field("service-profile", "New profile label", "", None, window, cx));
+            for (index, method) in rows(property(row, "methods")).iter().enumerate() {
+                let Some(kind) = text(method, "type") else {
+                    continue;
+                };
+                let label = text(method, "label").unwrap_or(kind);
+                match kind {
+                    "key" => {
+                        panel = panel
+                            .child(view::safe_text(label))
+                            .child(self.secure_field(
+                                &format!("key-{id}"),
+                                "API key",
+                                enabled,
+                                window,
+                                cx,
+                            ))
+                            .child(self.service_button(
+                                "provider-key",
+                                "Connect API key",
+                                Form::ConnectKey(id.into()),
+                                enabled,
+                            ));
+                    }
+                    "oauth" | "command" => {
+                        let Some(method_id) = text(method, "id") else {
+                            continue;
+                        };
+                        let mut inputs = Vec::new();
+                        for prompt in rows(property(method, "prompts")) {
+                            let Some(key) = text(prompt, "key") else {
+                                continue;
+                            };
+                            let field = format!("service-prompt-{id}-{method_id}-{key}");
+                            let current = |key: &str| {
+                                let field = format!("service-prompt-{id}-{method_id}-{key}");
+                                self.services
+                                    .choices
+                                    .get(&field)
+                                    .cloned()
+                                    .unwrap_or_else(|| self.field_text(&field))
+                            };
+                            if let Some(condition) = property(prompt, "when")
+                                && let (Some(target), Some(expected)) =
+                                    (text(condition, "key"), text(condition, "value"))
+                                && (current(target) == expected)
+                                    != (text(condition, "op") == Some("eq"))
+                            {
+                                continue;
+                            }
+                            let label = text(prompt, "message").unwrap_or(key);
+                            panel = panel.child(view::safe_text(label));
+                            let options = rows(property(prompt, "options"));
+                            if options.is_empty() {
+                                panel =
+                                    panel.child(self.field(&field, label, "", None, window, cx));
+                            } else {
+                                for (index, option) in options.iter().enumerate() {
+                                    let Some(value) = text(option, "value") else {
+                                        continue;
+                                    };
+                                    panel = panel.child(self.button(
+                                        format!("{field}-{index}"),
+                                        view::safe_text(text(option, "label").unwrap_or(value)),
+                                        Some(current(key) == value),
+                                        Action::ServiceForm(Form::SelectInput(
+                                            field.clone(),
+                                            value.into(),
+                                        )),
+                                    ));
+                                }
+                            }
+                            inputs.push((key.into(), field));
+                        }
+                        panel = panel.child(self.service_button(
+                            &format!("provider-authorize-{index}"),
+                            &view::safe_text(label),
+                            Form::Authorize {
+                                integration: id.into(),
+                                method: method_id.into(),
+                                oauth: kind == "oauth",
+                                inputs,
+                            },
+                            enabled,
+                        ));
+                    }
+                    "env" => {
+                        if let Some(names) = property(method, "names") {
+                            panel = panel.child(format!("Environment · {}", view::display(names)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for connection in rows(property(row, "connections")) {
+                let Some(credential) = text(connection, "id")
+                    .filter(|_| text(connection, "type") == Some("credential"))
+                else {
+                    continue;
+                };
+                let label = text(connection, "label").unwrap_or("Provider credential");
+                let status = CredentialDefault::from_row(connection);
+                panel = panel
+                    .child(title(&view::safe_text(label)))
+                    .child(status.label())
+                    .child(self.field(
+                        &format!("service-label-{credential}"),
+                        "Rename profile",
+                        label,
+                        None,
+                        window,
+                        cx,
+                    ));
+                for (name, action, allowed) in [
+                    (
+                        "Set default",
+                        CredentialAction::Activate,
+                        status.can_set_default(),
+                    ),
+                    ("Rename", CredentialAction::Rename, true),
+                    (
+                        "Refresh credential",
+                        CredentialAction::Refresh,
+                        text(connection, "kind") == Some("oauth"),
+                    ),
+                    ("Remove", CredentialAction::Remove, true),
+                ] {
+                    if allowed {
+                        panel = panel.child(self.service_button(
+                            &format!("credential-{credential}-{name}"),
+                            name,
+                            Form::Credential(credential.into(), action),
+                            enabled,
+                        ));
+                    }
+                }
+            }
+        } else if !self.services.custom_providers {
+            panel = panel.child("Choose a provider to view connection methods.");
+        }
+        if self.services.custom_providers {
+            panel = panel.child(
+                column()
+                    .gap_2()
+                    .p_3()
+                    .child(title("Add published integration"))
+                    .child(self.field(
+                        "service-well-known",
+                        "HTTPS integration URL",
+                        "",
+                        Some(Action::ServiceForm(Form::WellKnown)),
+                        window,
+                        cx,
+                    ))
+                    .child(self.service_button(
+                        "integration-add",
+                        "Add integration",
+                        Form::WellKnown,
+                        enabled,
+                    )),
+            );
+        }
+        result.child(provider_layout(registry, panel))
+    }
+
+    pub(super) fn mcp_forms(
+        &mut self,
+        system: &ui::SystemView,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let enabled = !self.state.system_busy && !self.state.service_review_required;
+        let mut panel = column().gap_2().child(title("MCP servers"));
+        let servers = rows(system.sections.get("MCP servers"));
+        if servers.is_empty() {
+            panel = panel.child("No servers reported.");
+        }
+        for server in servers {
+            let Some(name) = text(server, "name") else {
+                continue;
+            };
+            panel = panel
+                .child(title(&view::safe_text(name)))
+                .child(view::safe_text(
+                    text(server, "status").unwrap_or("Status unreported"),
+                ));
+            if let Some(error) = text(server, "error") {
+                panel = panel.child(view::safe_text(error));
+            }
+            for (label, action) in [
+                ("Connect", McpAction::Connect),
+                ("Disconnect", McpAction::Disconnect),
+                ("Remove", McpAction::Remove),
+            ] {
+                panel = panel.child(self.service_button(
+                    &format!("mcp-{name}-{label}"),
+                    label,
+                    Form::Mcp(name.into(), action),
+                    enabled,
+                ));
+            }
+        }
+        panel = panel
+            .child(title("Add MCP server"))
+            .child("Server name")
+            .child(self.field("service-mcp-name", "MCP server name", "", None, window, cx))
+            .child(self.button(
+                "mcp-local",
+                "Local command",
+                Some(!self.services.remote_mcp),
+                Action::ServiceForm(Form::McpMode(false)),
+            ))
+            .child(self.button(
+                "mcp-remote",
+                "Remote HTTPS",
+                Some(self.services.remote_mcp),
+                Action::ServiceForm(Form::McpMode(true)),
+            ));
+        if self.services.remote_mcp {
+            panel = panel.child("Server URL").child(self.field(
+                "service-mcp-url",
+                "MCP server URL",
+                "",
+                None,
+                window,
+                cx,
+            ));
+        } else {
+            panel = panel
+                .child("Program and arguments (JSON array)")
+                .child(self.field(
+                    "service-mcp-command",
+                    "MCP command and arguments",
+                    "",
+                    None,
+                    window,
+                    cx,
+                ))
+                .child("Working directory (optional)")
+                .child(self.field(
+                    "service-mcp-directory",
+                    "MCP working directory",
+                    "",
+                    None,
+                    window,
+                    cx,
+                ));
+        }
+        panel
+            .child(self.button(
+                "mcp-disabled",
+                "Start disabled",
+                Some(self.services.disabled_mcp),
+                Action::ServiceForm(Form::McpDisabled(!self.services.disabled_mcp)),
+            ))
+            .child(self.service_button("mcp-add", "Add MCP server", Form::AddMcp, enabled))
+    }
+}
+
+fn custom_label_matches(query: &str) -> bool {
+    provider_matches(CUSTOM_PROVIDER_LABEL, "custom-openai-endpoint", query)
+}
+
+fn selected_provider<'a, 'b>(
+    built_in: &'a [management::ProviderEntry<'b>],
+    custom: &'a [management::ProviderEntry<'b>],
+    selected: Option<&str>,
+) -> Option<&'a management::ProviderEntry<'b>> {
+    built_in
+        .iter()
+        .chain(custom)
+        .find(|row| selected == Some(row.id))
+}
+
+fn provider_registry_panel(
+    built_in: &[management::ProviderEntry<'_>],
+    custom: &[management::ProviderEntry<'_>],
+    query: &str,
+    selected: Option<&str>,
+    custom_open: bool,
+    sender: &UnboundedSender<Action>,
+) -> Div {
+    let mut registry = column()
+        .w(gpui::relative(0.33))
+        .flex_none()
+        .pr_3()
+        .scene_probe("provider-registry")
+        .debug_selector(|| "provider-registry".into());
+    let mut matched = false;
+    for row in built_in
+        .iter()
+        .filter(|row| provider_matches(row.name, row.id, query))
+    {
+        matched = true;
+        registry = registry.child(provider_row(row, selected, sender));
+    }
+    if custom_label_matches(query)
+        || custom
+            .iter()
+            .any(|row| provider_matches(row.name, row.id, query))
+    {
+        let sender = sender.clone();
+        registry = registry.child(
+            gpui_view::action_button(
+                "custom-provider".into(),
+                CUSTOM_PROVIDER_LABEL.into(),
+                CUSTOM_PROVIDER_LABEL.into(),
+                Some(custom_open),
+                Rc::new(move || {
+                    let _ = sender.send(Action::ServiceForm(Form::CustomProviders));
+                }),
+            )
+            .w_full()
+            .min_w_0(),
+        );
+    } else if !matched {
+        registry = registry.child("No providers match this search.");
+    }
+    registry
+}
+
+fn provider_layout(registry: Div, detail: Div) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_4()
+        .min_w_0()
+        .scene_probe("provider-discovery")
+        .debug_selector(|| "provider-discovery".into())
+        .child(registry)
+        .child(
+            detail
+                .flex_1()
+                .scene_probe("provider-detail")
+                .debug_selector(|| "provider-detail".into()),
+        )
+}
+
+fn provider_row(
+    row: &management::ProviderEntry<'_>,
+    selected: Option<&str>,
+    sender: &UnboundedSender<Action>,
+) -> gpui::Stateful<Div> {
+    let body = column()
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(view::safe_text(row.name)),
+        )
+        .child(div().text_size(px(12.)).child(view::safe_text(row.id)));
+    let sender = sender.clone();
+    let id = row.id.to_owned();
+    gpui_view::action_button_with_body(
+        format!("provider-{id}"),
+        body,
+        view::safe_text(&format!("{} {id}", row.name)),
+        Some(selected == Some(row.id)),
+        Rc::new(move || {
+            let _ = sender.send(Action::ServiceForm(Form::Provider(id.clone())));
+        }),
+    )
+    .w_full()
+    .min_w_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct ProviderFixture {
+        system: ui::SystemView,
+        search: String,
+        selected: Option<String>,
+        sender: UnboundedSender<Action>,
+    }
+
+    impl Render for ProviderFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (built_in, custom) = provider_registry(&self.system);
+            let selected = self.selected.as_deref();
+            let registry = provider_registry_panel(
+                &built_in,
+                &custom,
+                &self.search,
+                selected,
+                false,
+                &self.sender,
+            );
+            let detail = selected_provider(&built_in, &custom, selected).map_or_else(
+                || column().child("Choose a provider"),
+                |provider| {
+                    let id = format!("selected-{}", provider.id);
+                    column().child(
+                        div()
+                            .debug_selector(|| id)
+                            .child(view::safe_text(provider.name)),
+                    )
+                },
+            );
+            provider_layout(registry, detail).w_full()
+        }
+    }
+
+    #[gpui::test]
+    fn provider_discovery_keeps_columns_and_selection_at_narrow_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let provider = |id: &str, name: &str| {
+            DisplayValue::Fields(BTreeMap::from([
+                ("id".into(), DisplayValue::Text(id.into())),
+                ("name".into(), DisplayValue::Text(name.into())),
+            ]))
+        };
+        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, _| ProviderFixture {
+            system: ui::SystemView {
+                source: ui::ModelSource::Directory(None),
+                sections: BTreeMap::from([(
+                    "Providers".into(),
+                    DisplayValue::List(vec![
+                        provider("openrouter", "Router"),
+                        provider("custom-east", "East compatibility gateway"),
+                        provider("openai", "OpenAI"),
+                    ]),
+                )]),
+                notices: Vec::new(),
+                pairing: None,
+                dots_attachment: None,
+            },
+            search: String::new(),
+            selected: None,
+            sender,
+        });
+        for width in [860., 360.] {
+            cx.simulate_resize(size(px(width), px(600.)));
+            let layout = cx.debug_bounds("provider-discovery").unwrap();
+            let registry = cx.debug_bounds("provider-registry").unwrap();
+            let detail = cx.debug_bounds("provider-detail").unwrap();
+            assert_eq!(registry.top(), detail.top());
+            assert!(registry.right() < detail.left());
+            assert!(detail.size.width > registry.size.width);
+            assert!(detail.right() <= layout.right());
+            for id in ["provider-openai", "provider-openrouter", "custom-provider"] {
+                let choice = cx.debug_bounds(id).unwrap();
+                assert!(choice.left() >= registry.left());
+                assert!(choice.right() <= registry.right());
+            }
+        }
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        let Ok(Action::ServiceForm(Form::Provider(id))) = actions.try_recv() else {
+            panic!("keyboard must activate the first registry row");
+        };
+        assert_eq!(id, "openai");
+        cx.update(|_, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture.selected = Some(id);
+                fixture.search = "east".into();
+                cx.notify();
+            });
+        });
+
+        assert!(cx.debug_bounds("provider-openai").is_none());
+        assert!(cx.debug_bounds("provider-openrouter").is_none());
+        assert!(cx.debug_bounds("selected-openai").is_some());
+        let custom = cx.debug_bounds("custom-provider").unwrap();
+        cx.simulate_click(custom.center(), Default::default());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::ServiceForm(Form::CustomProviders))
+        ));
+        assert!(actions.try_recv().is_err());
+    }
+}

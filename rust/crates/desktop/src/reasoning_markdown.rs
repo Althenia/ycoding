@@ -1,0 +1,289 @@
+use std::ops::Range;
+
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Style {
+    pub strong: bool,
+    pub italic: bool,
+    pub struck: bool,
+    pub monospace: bool,
+    pub link: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Block {
+    Text {
+        text: String,
+        spans: Vec<(Range<usize>, Style)>,
+        links: Vec<Link>,
+    },
+    Code {
+        language: String,
+        text: String,
+    },
+}
+
+pub(crate) fn language_label(language: &str) -> &'static str {
+    match language.trim().to_ascii_lowercase().as_str() {
+        "md" | "markdown" => "Markdown",
+        "ts" | "tsx" | "typescript" => "TypeScript",
+        "js" | "jsx" | "javascript" | "mjs" | "cjs" => "JavaScript",
+        "rs" | "rust" => "Rust",
+        "py" | "python" => "Python",
+        "json" | "jsonc" => "JSON",
+        "sh" | "bash" | "shell" | "zsh" => "Bash",
+        _ => "Code",
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Link {
+    pub range: Range<usize>,
+    pub target: url::Url,
+}
+
+fn allowed_target(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    matches!(url.scheme(), "http" | "https" | "mailto").then_some(url)
+}
+
+#[derive(Default)]
+struct Text {
+    value: String,
+    spans: Vec<(Range<usize>, Style)>,
+    links: Vec<Link>,
+}
+
+impl Text {
+    fn push(&mut self, text: &str, style: Style) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.value.len();
+        self.value.push_str(text);
+        if let Some((last, active)) = self.spans.last_mut()
+            && *active == style
+        {
+            last.end = self.value.len();
+        } else {
+            self.spans.push((start..self.value.len(), style));
+        }
+    }
+
+    fn finish(&mut self, blocks: &mut Vec<Block>) {
+        if !self.value.trim().is_empty() {
+            blocks.push(Block::Text {
+                text: std::mem::take(&mut self.value),
+                spans: std::mem::take(&mut self.spans),
+                links: std::mem::take(&mut self.links),
+            });
+        } else {
+            self.value.clear();
+            self.spans.clear();
+            self.links.clear();
+        }
+    }
+}
+
+pub(crate) fn parse(input: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut paragraph = Text::default();
+    let mut code: Option<(String, String)> = None;
+    let mut lists = Vec::<Option<u64>>::new();
+    let mut active_link = None;
+    let (mut strong, mut italic, mut struck) = (0usize, 0usize, 0usize);
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    for event in Parser::new_ext(input, options) {
+        if let Some((_, source)) = &mut code {
+            match event {
+                Event::End(TagEnd::CodeBlock) => {
+                    let (language, mut text) = code.take().expect("code block");
+                    if text.ends_with('\n') {
+                        text.pop();
+                    }
+                    blocks.push(Block::Code { language, text });
+                }
+                Event::Text(text) => source.push_str(&text),
+                _ => {}
+            }
+            continue;
+        }
+        let style = Style {
+            strong: strong > 0,
+            italic: italic > 0,
+            struck: struck > 0,
+            monospace: false,
+            link: active_link.is_some(),
+        };
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                paragraph.finish(&mut blocks);
+                let language = match &kind {
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("text"),
+                    CodeBlockKind::Indented => "text",
+                };
+                code = Some((language.to_owned(), String::new()));
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                active_link =
+                    allowed_target(&dest_url).map(|target| (paragraph.value.len(), target));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((start, target)) = active_link.take()
+                    && start < paragraph.value.len()
+                {
+                    paragraph.links.push(Link {
+                        range: start..paragraph.value.len(),
+                        target,
+                    });
+                }
+            }
+            Event::Start(Tag::Strong | Tag::Heading { .. }) => strong += 1,
+            Event::End(TagEnd::Strong) => strong = strong.saturating_sub(1),
+            Event::End(TagEnd::Heading(_)) => {
+                strong = strong.saturating_sub(1);
+                paragraph.finish(&mut blocks);
+            }
+            Event::Start(Tag::Emphasis) => italic += 1,
+            Event::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => struck += 1,
+            Event::End(TagEnd::Strikethrough) => struck = struck.saturating_sub(1),
+            Event::Start(Tag::List(start)) => lists.push(start),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                paragraph.finish(&mut blocks);
+                paragraph.push(&"  ".repeat(lists.len().saturating_sub(1)), style);
+                if let Some(Some(number)) = lists.last_mut() {
+                    paragraph.push(&format!("{number}. "), style);
+                    *number = number.saturating_add(1);
+                } else {
+                    paragraph.push("• ", style);
+                }
+            }
+            Event::Start(Tag::BlockQuote(_)) => paragraph.push("│ ", style),
+            Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::HtmlBlock) => {
+                paragraph.finish(&mut blocks);
+            }
+            Event::Code(text) => paragraph.push(
+                &text,
+                Style {
+                    monospace: true,
+                    ..style
+                },
+            ),
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                paragraph.push(&text, style);
+            }
+            Event::SoftBreak => paragraph.push(" ", style),
+            Event::HardBreak => paragraph.push("\n", style),
+            Event::Rule => {
+                paragraph.finish(&mut blocks);
+                paragraph.push("────", style);
+                paragraph.finish(&mut blocks);
+            }
+            Event::TaskListMarker(done) => paragraph.push(if done { "☑ " } else { "☐ " }, style),
+            _ => {}
+        }
+    }
+    paragraph.finish(&mut blocks);
+    blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_fence_language_labels_match_bun_aliases() {
+        for (language, label) in [
+            ("TS", "TypeScript"),
+            ("tsx", "TypeScript"),
+            ("mjs", "JavaScript"),
+            ("rs", "Rust"),
+            ("PY", "Python"),
+            ("jsonc", "JSON"),
+            ("zsh", "Bash"),
+            ("md", "Markdown"),
+            ("unknown", "Code"),
+            ("text", "Code"),
+            ("", "Code"),
+        ] {
+            assert_eq!(language_label(language), label);
+        }
+    }
+
+    #[test]
+    fn reasoning_links_keep_selectable_labels_and_allow_only_web_and_mail_targets() {
+        let blocks = parse(
+            "[**🧪 docs**](https://example.test/a) [mail](mailto:user@example.test) [blocked](javascript:alert) [local](file:///etc/hosts)",
+        );
+        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+            panic!("unexpected blocks {blocks:?}");
+        };
+        assert_eq!(text, "🧪 docs mail blocked local");
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text[links[0].range.clone()], "🧪 docs");
+        assert_eq!(links[0].target.as_str(), "https://example.test/a");
+        assert_eq!(links[1].target.as_str(), "mailto:user@example.test");
+        assert!(spans.iter().any(|(range, style)| {
+            style.link && style.strong && &text[range.clone()] == "🧪 docs"
+        }));
+    }
+
+    #[test]
+    fn reasoning_markdown_keeps_selectable_text_and_exact_fenced_code() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/reasoning-markdown-journey.json"
+        ))
+        .unwrap();
+        let blocks = parse(fixture["source"].as_str().unwrap());
+        let [
+            Block::Text {
+                text: heading,
+                spans: heading_spans,
+                ..
+            },
+            Block::Text { text, spans, .. },
+            Block::Text { text: first, .. },
+            Block::Text { text: second, .. },
+            Block::Code {
+                language,
+                text: code,
+            },
+            Block::Text { text: html, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected Markdown blocks: {blocks:?}");
+        };
+        assert_eq!(heading, "Plan");
+        assert!(heading_spans[0].1.strong);
+        assert_eq!(text, "Bold 🧪 and emphasis with --dry-run; gone.");
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.strong && &text[range.clone()] == "Bold 🧪")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.italic && &text[range.clone()] == "emphasis")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.monospace && &text[range.clone()] == "--dry-run")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.struck && &text[range.clone()] == "gone")
+        );
+        assert_eq!((first.as_str(), second.as_str()), ("1. First", "2. Second"));
+        assert_eq!(Some(language.as_str()), fixture["language"].as_str());
+        assert_eq!(Some(code.as_str()), fixture["code"].as_str());
+        assert_eq!(html.trim(), "<span>literal</span>");
+    }
+}

@@ -34,6 +34,7 @@ const OVERLAY: Color = Color::Rgb {
 pub(crate) struct State {
     dialog: Option<Dialog>,
     pub diff: Option<crate::diff::Diff>,
+    diff_request: u64,
     pub preview: Option<String>,
 }
 
@@ -77,7 +78,7 @@ pub(crate) enum Purpose {
 pub(crate) enum Op {
     Transcript(Purpose),
     Daybreak(Value),
-    Diff(&'static str),
+    Diff { mode: &'static str, request: u64 },
 }
 
 pub(crate) struct Clip {
@@ -206,10 +207,21 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         }
         Command::Daybreak => daybreak(app, None),
         Command::Diff => {
-            app.history.diff = Some(crate::diff::Diff::new());
-            Next::Op(Op::Diff("working"))
+            let (tree, single, view) = app.settings.diff_viewer();
+            app.history.diff = Some(crate::diff::Diff::configured(tree, single, view));
+            app.history.load_diff("working")
         }
         _ => Next::None,
+    }
+}
+
+impl State {
+    fn load_diff(&mut self, mode: &'static str) -> Next {
+        self.diff_request = self.diff_request.wrapping_add(1);
+        Next::Op(Op::Diff {
+            mode,
+            request: self.diff_request,
+        })
     }
 }
 
@@ -489,13 +501,28 @@ fn result_options(path: &str) -> Vec<SelectOption> {
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     if let Some(diff) = app.history.diff.as_mut() {
-        return match diff.key(&key, size) {
+        return match diff.bound_key(&key, size, &app.keymap) {
             crate::diff::Outcome::None => Next::None,
             crate::diff::Outcome::Close => {
                 app.history.diff = None;
                 Next::None
             }
-            crate::diff::Outcome::Reload => Next::Op(Op::Diff(diff.mode)),
+            crate::diff::Outcome::Reload => {
+                let mode = diff.mode;
+                app.history.load_diff(mode)
+            }
+            crate::diff::Outcome::Preference(name, value) => {
+                if let Err(error) = app.settings.update(&["diffs", name], value) {
+                    toast(
+                        app,
+                        Variant::Error,
+                        Some("Could not save diff preference"),
+                        &error,
+                        5000,
+                    );
+                }
+                Next::None
+            }
         };
     }
     let Some(dialog) = app.history.dialog.take() else {
@@ -509,7 +536,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             follow(&mut select, &view, viewport, |at| {
                 targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
             });
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {}
                 Outcome::Submit(index) => match targets[index].clone() {
                     Some((id, text)) => {
@@ -540,7 +567,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let options = message_options();
             let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => Next::None,
                 Outcome::Submit(index) => match MESSAGE_ACTIONS[index] {
                     "Copy message" | "Copy as markdown" => Next::Clip(Clip {
@@ -600,7 +627,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             let options = result_options(&path);
             let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => Next::None,
                 Outcome::Submit(1) => {
                     open(&path);
@@ -635,7 +662,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 key => key,
             };
             let before = select.filter.text().clone();
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {
                     app.history.preview = None;
                     Next::None
@@ -688,7 +715,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             }
             let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {}
                 Outcome::Submit(index) => {
                     crate::cycle::select(app, &input, Some(Some(options[index].title.clone())));
@@ -737,7 +764,7 @@ pub(crate) async fn perform(
     op: Op,
 ) -> Done {
     let result = match (&op, session.as_deref()) {
-        (Op::Diff(mode), _) => {
+        (Op::Diff { mode, .. }, _) => {
             call(
                 client,
                 "vcs.diff",
@@ -776,8 +803,10 @@ pub(crate) async fn perform(
 pub(crate) fn settle(app: &mut App, done: Done) -> Option<Clip> {
     let current = done.session.is_none() || done.session == app.id;
     match (done.op, done.result) {
-        (Op::Diff(mode), result) => {
-            if let Some(diff) = app.history.diff.as_mut()
+        (Op::Diff { mode, request }, result) => {
+            if current
+                && app.history.diff_request == request
+                && let Some(diff) = app.history.diff.as_mut()
                 && diff.mode == mode
             {
                 diff.loaded(result);
@@ -886,7 +915,7 @@ pub(crate) fn copied(app: &mut App, clip: &Clip, result: std::io::Result<()>) {
 
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     if let Some(diff) = &app.history.diff {
-        *frame = diff.render(size, theme(app));
+        *frame = diff.render_with_keys(size, theme(app), &app.keymap);
         return;
     }
     let Some(dialog) = &app.history.dialog else {
@@ -924,11 +953,20 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             &[0],
             &[],
         ),
-        Dialog::Themes(select, _) => {
+        Dialog::Themes(select, fresh) => {
             let options = theme_options(app);
+            let mut select = select.clone();
+            if *fresh {
+                let view = View::new(&options, &select.filter.text(), &[]);
+                select.offset = centered(
+                    select.selected,
+                    options.len(),
+                    dialog::viewport(Layout::Dialog, size, &view),
+                );
+            }
             panel(
                 "Select theme",
-                select,
+                &select,
                 &options,
                 size,
                 &[],
@@ -1731,7 +1769,10 @@ mod tests {
         }
         assert!(matches!(
             app.edit_history(Key::Enter, size),
-            Some(Op::Diff("working"))
+            Some(Op::Diff {
+                mode: "working",
+                request: 1
+            })
         ));
         assert!(engaged(&app));
         assert!(
@@ -1742,7 +1783,10 @@ mod tests {
         settle(
             &mut app,
             Done {
-                op: Op::Diff("working"),
+                op: Op::Diff {
+                    mode: "working",
+                    request: 1,
+                },
                 session: None,
                 result: Ok(json!({"data": []})),
             },
@@ -1752,10 +1796,40 @@ mod tests {
                 .text
                 .contains("No changes to show")
         );
+        assert!(app.edit_history(Key::Char('d'), size).is_none());
+        assert!(app.edit_history(Key::Down, size).is_none());
         assert!(matches!(
-            app.edit_history(Key::Char('d'), size),
-            Some(Op::Diff("branch"))
+            app.edit_history(Key::Enter, size),
+            Some(Op::Diff {
+                mode: "branch",
+                request: 2
+            })
         ));
+        assert!(app.edit_history(Key::Char('d'), size).is_none());
+        assert!(app.edit_history(Key::Up, size).is_none());
+        assert!(matches!(
+            app.edit_history(Key::Enter, size),
+            Some(Op::Diff {
+                mode: "working",
+                request: 3
+            })
+        ));
+        settle(
+            &mut app,
+            Done {
+                op: Op::Diff {
+                    mode: "working",
+                    request: 1,
+                },
+                session: None,
+                result: Err("old result".into()),
+            },
+        );
+        assert!(
+            view::frame(&app, size).lines[2]
+                .text
+                .contains("Loading diff…")
+        );
         app.press(Key::Escape, size);
         assert!(!engaged(&app));
         app.press(Key::Ctrl('x'), size);

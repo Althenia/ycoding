@@ -250,16 +250,16 @@ async fn context(
         }
         Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }}))
     };
-    let (todos, diagnostics, usage, tasks, compact, guardrails) = tokio::join!(
+    let (todos, diagnostics, usage, tasks, compact, guardrails, policy) = tokio::join!(
         load("session.todo.list"),
         load("session.diagnostics"),
         load("session.usage"),
         costs,
         load("session.compaction.list"),
-        load("session.guardrail.status")
+        load("session.guardrail.status"),
+        load("session.autonomy.get")
     );
     let mut sections = vec![
-        section("Guardrail decisions", guardrails.and_then(|data| Ok(json!({"rootSessionID":text(&data,"rootSessionID")?,"decisions":data.get("decisions").cloned().unwrap_or_else(|| json!([]))})))),
         section("Session usage", usage),
         section("Session tasks", todos),
         section("Diagnostics", diagnostics),
@@ -268,7 +268,15 @@ async fn context(
         sections.push(section("Loaded child task costs", tasks));
     }
     sections.push(section("Compaction history", compact));
-    Ok(Context { sections })
+    Ok(Context {
+        policy: policy
+            .and_then(|value| SessionPolicy::reported(&value))
+            .map_err(|error| error.to_string()),
+        guardrails: guardrails
+            .map(|data| GuardrailHistory::reported(&sanitize(&data)))
+            .map_err(|error| error.to_string()),
+        sections,
+    })
 }
 
 pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
@@ -339,6 +347,31 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
         }));
     }
     Ok(None)
+}
+
+pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {
+    let message = items
+        .iter()
+        .rev()
+        .find(|message| message["type"] == "assistant" && message["tokens"].is_object())?;
+    let tokens = &message["tokens"];
+    let cache = &tokens["cache"];
+    let uncached_input = tokens["input"].as_u64()?;
+    let cache_read = cache["read"].as_u64()?;
+    let cache_write = cache["write"].as_u64()?;
+    let eligible = u128::from(uncached_input) + u128::from(cache_read) + u128::from(cache_write);
+    let reported = message["diagnostics"]["providerCache"]["readReported"]
+        .as_bool()
+        .unwrap_or(cache_read > 0);
+    Some(StepCache {
+        uncached_input,
+        output: tokens["output"].as_u64()?,
+        reasoning: tokens["reasoning"].as_u64()?,
+        cache_read,
+        cache_write,
+        hit_tenths: (reported && eligible > 0)
+            .then(|| ((u128::from(cache_read) * 1000 + eligible / 2) / eligible) as u16),
+    })
 }
 
 fn captured(data: &Value) -> Result<Changes> {

@@ -23,12 +23,85 @@ const RIGHT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
+    Projects,
     Subagents,
     Shell,
     SideChats,
 }
 
-const TABS: [Tab; 3] = [Tab::Subagents, Tab::Shell, Tab::SideChats];
+const TABS: [Tab; 4] = [Tab::Projects, Tab::Subagents, Tab::Shell, Tab::SideChats];
+
+fn project_state(app: &App) -> Option<&crate::projects::Projects> {
+    let state = app.inline_projects.as_deref()?;
+    (!side_chat(app)
+        && state.current == app.id
+        && state.project_ref()?.role(app.id.as_deref()?).is_some())
+    .then_some(state)
+}
+
+fn tab_list(app: &App) -> &[Tab] {
+    if project_state(app).is_some() {
+        &TABS
+    } else {
+        &TABS[1..]
+    }
+}
+
+pub(crate) fn project_identity(app: &App) -> Option<(String, Option<String>)> {
+    let project = project_state(app)?.project_ref()?;
+    let identity = match project.role(app.id.as_deref()?)? {
+        crate::projects::ProjectRole::Master => format!("◇ Master of {}", project.name),
+        crate::projects::ProjectRole::Supervisor => format!("↑ Supervisor in {}", project.name),
+        crate::projects::ProjectRole::Member => format!("↑ Member of {}", project.name),
+    };
+    let target = (app.id.as_deref() != Some(project.master.session.as_str()))
+        .then(|| project.master.session.clone());
+    Some((terminal::safe(&identity), target))
+}
+
+pub(crate) fn project_member_step(app: &App, key: &Key) -> Option<String> {
+    let project = project_state(app)?.project_ref()?;
+    let current = app.id.as_deref()?;
+    if project.role(current)? != crate::projects::ProjectRole::Member {
+        return None;
+    }
+    if *key == Key::Up {
+        return Some(project.master.session.clone());
+    }
+    let index = project
+        .members
+        .iter()
+        .position(|member| member.session == current)?;
+    let count = project.members.len();
+    let step = match key {
+        Key::Left => count - 1,
+        Key::Right => 1,
+        _ => return None,
+    };
+    Some(project.members[(index + step) % count].session.clone())
+}
+
+pub(crate) fn toggle_projects(app: &mut App) -> Next {
+    if project_state(app).is_none() || blocked(app) {
+        return Next::None;
+    }
+    if app.composer.tab == Some(Tab::Projects) {
+        return close(app);
+    }
+    app.composer.tab = Some(Tab::Projects);
+    Next::None
+}
+
+pub(crate) fn project_confirmation(app: &App) -> Option<&crate::confirm::Confirm> {
+    (visible(app) == Some(Tab::Projects))
+        .then(|| {
+            project_state(app)?
+                .confirm
+                .as_ref()
+                .map(|(confirm, _)| confirm)
+        })
+        .flatten()
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -122,6 +195,44 @@ pub(crate) enum Next {
     Draft(crate::drafting::Op),
     Shells,
     Output(String),
+    Answer(ChildTarget),
+    ProjectWrite(Box<crate::projects::Write>),
+    ProjectSettings,
+}
+
+pub(crate) fn rail_task_page(app: &mut App, older: bool) -> Option<Op> {
+    if app.composer.loading {
+        return None;
+    }
+    let page = app.composer.page.as_ref()?;
+    if app.id.as_deref() != Some(&page.parent) {
+        return None;
+    }
+    let cursor = if older { &page.older } else { &page.newer };
+    let op = Op::Tasks {
+        parent: page.parent.clone(),
+        cursor: Some(cursor.clone()?),
+        top: false,
+        generation: app.composer.generation,
+    };
+    app.composer.loading = true;
+    Some(op)
+}
+
+pub(crate) const ANSWER: &str = "composer.subagent.answer";
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ChildTarget {
+    pub parent: String,
+    pub child: String,
+    pub question: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChildQuestion {
+    pub target: ChildTarget,
+    pub agent: String,
+    pub text: String,
 }
 
 struct Entry<'a> {
@@ -140,7 +251,7 @@ pub(crate) fn blocked(app: &App) -> bool {
 pub(crate) fn visible(app: &App) -> Option<Tab> {
     app.composer
         .tab
-        .filter(|_| app.id.is_some() && !blocked(app))
+        .filter(|tab| app.id.is_some() && !blocked(app) && tab_list(app).contains(tab))
 }
 
 fn parent(app: &App) -> Option<String> {
@@ -157,29 +268,71 @@ pub(crate) fn worker(app: &App) -> bool {
     field(&app.transcript.info, "parentID").is_some() && !side_chat(app)
 }
 
-pub(crate) fn worker_question(app: &App) -> Option<(String, String, String)> {
+pub(crate) fn worker_question(app: &App) -> Option<ChildQuestion> {
     if !worker(app) {
         return None;
     }
-    let parent = field(&app.transcript.info, "parentID")?;
+    child_question(
+        app,
+        field(&app.transcript.info, "parentID")?,
+        app.id.as_deref()?,
+    )
+}
+
+pub(crate) fn child_question(app: &App, parent: &str, child: &str) -> Option<ChildQuestion> {
     let page = app
         .composer
         .page
         .as_ref()
         .filter(|page| page.parent == parent)?;
-    let task = page
-        .tasks
-        .iter()
-        .find(|task| field(task, "sessionID") == app.id.as_deref() && task["state"] == "waiting")?;
+    let task = page.tasks.iter().find(|task| {
+        field(task, "sessionID") == Some(child)
+            && field(task, "parentID") == Some(parent)
+            && task["state"] == "waiting"
+    })?;
     let question = &task["question"];
     if question["deferred"] == true {
         return None;
     }
-    Some((
-        parent.to_owned(),
-        field(question, "id")?.to_owned(),
-        field(question, "text")?.to_owned(),
-    ))
+    Some(ChildQuestion {
+        target: ChildTarget {
+            parent: parent.to_owned(),
+            child: child.to_owned(),
+            question: field(question, "id")?.to_owned(),
+        },
+        agent: field(task, "agent")?.to_owned(),
+        text: field(question, "text")?.to_owned(),
+    })
+}
+
+pub(crate) fn parent_question(app: &App) -> Option<ChildQuestion> {
+    let parent = app.id.as_deref()?;
+    let entries = entries(app);
+    std::iter::once(selected(app, &entries))
+        .flatten()
+        .chain(entries.iter())
+        .find_map(|entry| child_question(app, parent, entry.id))
+}
+
+pub(crate) fn picker_answer(app: &App) -> Option<Next> {
+    if visible(app) != Some(Tab::Subagents) || app.child_answer_blocked() {
+        return None;
+    }
+    let entries = entries(app);
+    let question = selected(app, &entries)
+        .and_then(|entry| child_question(app, app.id.as_deref()?, entry.id))
+        .filter(|question| !app.child_answer_done(&question.target));
+    Some(question.map_or(Next::None, |question| Next::Answer(question.target)))
+}
+
+pub(crate) fn picker_task(app: &App, id: &str) -> Option<Next> {
+    if visible(app) != Some(Tab::Subagents) {
+        return None;
+    }
+    entries(app)
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| Next::Switch(entry.id.to_owned()))
 }
 
 pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
@@ -195,13 +348,6 @@ pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
         .tasks
         .iter()
         .position(|task| field(task, "sessionID") == Some(current))?;
-    let total = page.summary["total"]
-        .as_u64()
-        .unwrap_or(page.tasks.len() as u64);
-    let right = format!(
-        "{} of {total}  ·  ↑ parent  ← prev  → next",
-        page.offset + index + 1
-    );
     let labels = std::iter::once(&page.tasks[index])
         .chain(
             page.tasks
@@ -217,16 +363,43 @@ pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
             } else {
                 "◦"
             };
-            format!("{marker} {}", field(task, "agent").unwrap_or_default())
+            let label = field(task, "agent")
+                .or_else(|| field(task, "sessionID"))
+                .unwrap_or_default();
+            format!("{marker} {}", terminal::safe(label))
         })
-        .collect::<Vec<_>>()
-        .join("     ");
+        .collect::<Vec<_>>();
+    let position = page.offset + index + 1;
+    let count = page.summary["total"].as_u64().map_or_else(
+        || position.to_string(),
+        |total| format!("{position} of {total}"),
+    );
+    let label_width = terminal::cell_width(&labels[0]);
+    let wide = format!("{count}  ·  ↑ parent  ← prev  → next");
+    let compact = format!("{count} · ↑ ← →");
+    let right = [wide, compact, count]
+        .into_iter()
+        .find(|hint| terminal::cell_width(hint) + label_width.min(10) < width)
+        .unwrap_or_else(|| terminal::trim_cells("↑ ← →", width));
+    let labels = labels.join("     ");
     let available = width.saturating_sub(terminal::cell_width(&right));
     let labels = terminal::trim_cells(&labels, available.saturating_sub(1));
     Some(format!(
         "{labels}{}{right}",
         " ".repeat(available.saturating_sub(terminal::cell_width(&labels)))
     ))
+}
+
+pub(crate) fn worker_speed(app: &App) -> Option<String> {
+    if !worker(app) {
+        return None;
+    }
+    let diagnostics = app.diagnostics.as_ref()?;
+    crate::rail::speed(
+        &diagnostics["generationSpeed"],
+        &app.transcript.info["model"],
+    )
+    .map(|(label, _)| label)
 }
 
 pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
@@ -248,6 +421,9 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
                 .map(|value| format!(" · {value}%"))
                 .unwrap_or_default();
             values.push(("Context", format!("{total} / {limit}{percent}")));
+        }
+        if let Some(speed) = worker_speed(app) {
+            values.push(("Speed", speed));
         }
         if let Some(hit) = diagnostics["cache"]["hitRatio"]
             .as_f64()
@@ -280,7 +456,11 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
             .collect::<String>();
         let data = chunk
             .iter()
-            .map(|(_, value)| format!("{value:<col_width$}"))
+            .map(|(_, value)| {
+                let value = terminal::trim_cells(value, col_width);
+                let padding = col_width.saturating_sub(terminal::cell_width(&value));
+                format!("{value}{}", " ".repeat(padding))
+            })
             .collect::<String>();
         rows.push(Line::new(labels, terminal::Ink::Subdued));
         rows.push(Line::new(data, terminal::Ink::Normal));
@@ -294,7 +474,7 @@ pub(crate) fn toggle(app: &mut App) -> Next {
     }
     if app.composer.tab.is_some()
         || blocked(app)
-        || field(&app.transcript.info, "parentID").is_some()
+        || (field(&app.transcript.info, "parentID").is_some() && project_state(app).is_none())
     {
         app.composer.tab = None;
         return Next::None;
@@ -378,14 +558,28 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
         return None;
     }
     let tab = visible(app)?;
+    if tab == Tab::Projects {
+        let editing = app.inline_projects.as_ref().is_some_and(|state| {
+            state.confirm.is_some()
+                || state.pane.as_ref().is_some_and(|pane| {
+                    pane.mode != crate::project_members::Mode::Members
+                        || pane.form.editing.is_some()
+                })
+        });
+        if editing || !matches!(key, Key::Left | Key::Right | Key::Escape) {
+            return Some(project_key(app, key));
+        }
+    }
     if matches!(key, Key::Up | Key::Down) && prompt_moves(&mut app.draft, key) {
         return Some(Next::None);
     }
     match key {
         Key::Escape => return Some(close(app)),
         Key::Left | Key::Right => {
-            let index = TABS.iter().position(|item| *item == tab).unwrap_or(0);
-            let next = TABS[(index + if *key == Key::Left { 2 } else { 1 }) % 3];
+            let tabs = tab_list(app);
+            let index = tabs.iter().position(|item| *item == tab).unwrap_or(0);
+            let step = if *key == Key::Left { tabs.len() - 1 } else { 1 };
+            let next = tabs[(index + step) % tabs.len()];
             app.composer.tab = Some(next);
             app.composer.selected = None;
             return Some(if next == Tab::Shell {
@@ -397,9 +591,34 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
         _ => {}
     }
     match tab {
+        Tab::Projects => Some(project_key(app, key)),
         Tab::Subagents => subagent_key(app, key),
         Tab::Shell => shell_key(app, key),
         Tab::SideChats => side_key(app, key),
+    }
+}
+
+fn project_key(app: &mut App, key: &Key) -> Next {
+    let Some(state) = &mut app.inline_projects else {
+        return Next::None;
+    };
+    if *key == Key::Char('s')
+        && state.confirm.is_none()
+        && state
+            .pane
+            .as_ref()
+            .is_some_and(|pane| pane.mode == crate::project_members::Mode::Members)
+    {
+        app.composer.tab = None;
+        return Next::ProjectSettings;
+    }
+    match state.key(key) {
+        crate::projects::Outcome::Open(id) => {
+            app.composer.tab = None;
+            Next::Switch(id)
+        }
+        crate::projects::Outcome::Write(write) => Next::ProjectWrite(Box::new(write)),
+        _ => Next::None,
     }
 }
 
@@ -436,16 +655,19 @@ fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
             Next::None
         }
         Key::Enter => entry.map_or(Next::None, |entry| Next::Switch(entry.id.to_owned())),
-        Key::Char('r') => entry
-            .filter(|entry| entry.state == "waiting" && entry.question.is_some())
-            .map_or(Next::None, |entry| Next::Switch(entry.id.to_owned())),
-        Key::Char('p') => entry.map_or(Next::None, |entry| {
-            Next::Op(Op::Pin {
-                parent: parent.clone(),
-                child: entry.id.to_owned(),
-                pinned: !entry.pinned,
+        _ if app
+            .keymap
+            .commands(false, key)
+            .contains(&"session_task_pin_toggle") =>
+        {
+            entry.map_or(Next::None, |entry| {
+                Next::Op(Op::Pin {
+                    parent: parent.clone(),
+                    child: entry.id.to_owned(),
+                    pinned: !entry.pinned,
+                })
             })
-        }),
+        }
         Key::Char('C') => match entry.and_then(|entry| entry.recovery.map(|item| (entry, item))) {
             Some((entry, item)) if !app.composer.recovery.contains_key(item) => {
                 let op = Op::Recover {
@@ -1060,19 +1282,61 @@ fn fill(mut spans: Spans, width: usize, bg: Color) -> Spans {
     spans
 }
 
-pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Line> {
+pub(crate) fn panel(
+    app: &App,
+    width: usize,
+    height: usize,
+    now: u64,
+) -> (Vec<Line>, Option<(u16, u16)>) {
     let Some(tab) = visible(app) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
+    if tab == Tab::Projects {
+        let Some(state) = project_state(app) else {
+            return (Vec::new(), None);
+        };
+        let Some((project, pane)) = state.project_ref().zip(state.pane.as_ref()) else {
+            return (Vec::new(), None);
+        };
+        let view = crate::project_members::View {
+            project,
+            choices: &state.choices,
+            current: app.id.as_deref(),
+            busy: state.busy.is_some(),
+        };
+        let available = height.saturating_sub(15).clamp(3, 16);
+        let requested = if pane.mode == crate::project_members::Mode::Members {
+            project.members.len() + 3
+        } else {
+            available
+        };
+        let mut lines = vec![crate::chrome::line(tabs(app, tab), width, PANEL)];
+        let frame = pane.render_inline(&view, width, available.min(requested), state.at(now));
+        lines.extend(frame.lines);
+        return (lines, frame.cursor.map(|(column, row)| (column, row + 1)));
+    }
     let inner = width.saturating_sub(INSET + RIGHT);
     let viewport = height.saturating_sub(16).clamp(1, 16);
     let top = if height <= 24 { 1 } else { 2 };
     let mut rows: Vec<Spans> = vec![Vec::new(); 3];
+    let mut tasks = BTreeMap::new();
     rows.push(tabs(app, tab));
     rows.push(Vec::new());
+    let answer = app.keymap.display(ANSWER);
+    let pin = app.keymap.display("session_task_pin_toggle");
     let hints = match tab {
+        Tab::Projects => unreachable!("project panel returned above"),
         Tab::Subagents => {
-            let (body, hints) = subagents(app, inner, now);
+            let (body, hints, task_rows) = subagents(app, inner, now, &answer, &pin);
+            let offset = scroll_offset(body.0.len(), body.1, viewport, top);
+            for (row, id) in task_rows {
+                if let Some(row) = (row + top)
+                    .checked_sub(offset)
+                    .filter(|row| *row < viewport)
+                {
+                    tasks.insert(rows.len() + row, id);
+                }
+            }
             rows.extend(scrolled(body, viewport, top));
             rows.push(Vec::new());
             rows.push(vec![text(
@@ -1114,20 +1378,31 @@ pub(crate) fn panel(app: &App, width: usize, height: usize, now: u64) -> Vec<Lin
         );
     }
     rows.push(Vec::new());
-    rows.into_iter()
-        .map(|spans| {
+    let lines = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, spans)| {
             let mut line = vec![gap(INSET)];
             line.extend(spans);
-            crate::chrome::line(line, width, PANEL)
+            let line = crate::chrome::line(line, width, PANEL);
+            if let Some(id) = tasks.remove(&index) {
+                line.action(terminal::Hit::Toggle {
+                    target: "subagent-task".into(),
+                    message: id,
+                    part: String::new(),
+                })
+            } else {
+                line
+            }
         })
-        .collect()
+        .collect();
+    (lines, None)
 }
 
 fn scrolled((body, focus): (Vec<Spans>, usize), viewport: usize, top: usize) -> Vec<Spans> {
+    let offset = scroll_offset(body.len(), focus, viewport, top);
     let mut content = vec![Vec::new(); top];
     content.extend(body);
-    let last = content.len().saturating_sub(viewport);
-    let offset = (top + focus).saturating_sub(viewport / 2).min(last);
     let mut shown = content
         .into_iter()
         .skip(offset)
@@ -1135,6 +1410,12 @@ fn scrolled((body, focus): (Vec<Spans>, usize), viewport: usize, top: usize) -> 
         .collect::<Vec<_>>();
     shown.resize(viewport, Vec::new());
     shown
+}
+
+fn scroll_offset(rows: usize, focus: usize, viewport: usize, top: usize) -> usize {
+    (top + focus)
+        .saturating_sub(viewport / 2)
+        .min((top + rows).saturating_sub(viewport))
 }
 
 pub(crate) fn running(app: &App) -> usize {
@@ -1146,11 +1427,12 @@ pub(crate) fn running(app: &App) -> usize {
 
 fn tabs(app: &App, tab: Tab) -> Spans {
     let mut spans = Vec::new();
-    for (index, item) in TABS.iter().enumerate() {
+    for (index, item) in tab_list(app).iter().enumerate() {
         if index > 0 {
             spans.push(gap(4));
         }
         let label = match item {
+            Tab::Projects => "Projects",
             Tab::Subagents => "Subagents",
             Tab::Shell => "Shell",
             Tab::SideChats => "Side chats",
@@ -1169,15 +1451,22 @@ fn tabs(app: &App, tab: Tab) -> Spans {
                 spans.push(gap(1));
                 spans.push(text(running(app).to_string(), INFO));
             }
-            Tab::SideChats => {}
+            Tab::Projects | Tab::SideChats => {}
         }
     }
     spans
 }
 
-type Hints = Vec<(&'static str, &'static str, usize)>;
+type Hints<'a> = Vec<(&'a str, &'static str, usize)>;
+type TaskRows = Vec<(usize, String)>;
 
-fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) {
+fn subagents<'a>(
+    app: &App,
+    width: usize,
+    now: u64,
+    answer: &'a str,
+    pin: &'a str,
+) -> ((Vec<Spans>, usize), Hints<'a>, TaskRows) {
     let entries = entries(app);
     let parent = parent(app);
     let page = app
@@ -1191,6 +1480,7 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
     let index = selected_index(app, &entries);
     let mut rows = Vec::new();
     let mut focus = 0;
+    let mut task_rows = Vec::new();
     if let Some((_, error)) = app
         .composer
         .error
@@ -1243,6 +1533,7 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
             if chosen {
                 focus = rows.len();
             }
+            task_rows.push((rows.len(), entry.id.to_owned()));
             rows.push(subagent_row(app, entry, chosen, width, now));
             if let Some(item) = entry.recovery {
                 let state = app.composer.recovery.get(item);
@@ -1302,16 +1593,18 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
         }
         rows.push(pager);
     }
-    let mut hints: Hints = Vec::new();
+    let mut hints = Vec::new();
     if let Some(entry) = entries.get(index) {
         hints.push(("Enter", "attach", 3));
         hints.push(("↑↓", "move", 3));
         if cancellable(entry.state) {
             hints.push(("⌃x k", "cancel", 4));
         }
-        hints.push(("p", if entry.pinned { "unpin" } else { "pin" }, 3));
-        if entry.state == "waiting" && entry.question.is_some() {
-            hints.push(("r", "answer", 3));
+        if !pin.is_empty() {
+            hints.push((pin, if entry.pinned { "unpin" } else { "pin" }, 3));
+        }
+        if !answer.is_empty() && matches!(picker_answer(app), Some(Next::Answer(_))) {
+            hints.insert(1, (answer, "answer", 3));
         }
         if entry.recovery.is_some() {
             hints.push(("⇧c", "continue", 3));
@@ -1326,7 +1619,7 @@ fn subagents(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) 
     if !entries.is_empty() || older || newer {
         hints.push(("Esc", "close", 0));
     }
-    ((rows, focus), hints)
+    ((rows, focus), hints, task_rows)
 }
 
 fn clip(value: &str, width: usize) -> String {
@@ -1433,7 +1726,7 @@ pub(crate) fn duration(millis: u64) -> String {
     }
 }
 
-fn shells(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints) {
+fn shells(app: &App, width: usize, now: u64) -> ((Vec<Spans>, usize), Hints<'_>) {
     let shells = shell_order(&app.shells);
     if shells.is_empty() {
         return (
@@ -1707,6 +2000,96 @@ mod tests {
     }
 
     #[test]
+    fn compact_worker_switcher_keeps_identity_and_navigation_visible() {
+        let mut app = app();
+        app.transcript.info =
+            json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker"});
+        apply(
+            &mut app,
+            Outcome::Tasks(
+                "ses_parent".into(),
+                true,
+                0,
+                Ok((
+                    json!({"data":[
+                    {"sessionID":"ses_palette_keyboard","agent":"worker","state":"running"},
+                    {"sessionID":"ses_other","agent":"review","state":"waiting","question":{"id":"q","text":"Need input"}}
+                ],"summary":{"total":2},"cursor":{}}),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
+        let size = (32, 24);
+        let frame = view::frame(&app, size);
+        let mut display =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 24)).unwrap();
+        display
+            .draw(|target| terminal::render_screen(target, &frame, true))
+            .unwrap();
+        let buffer = display.backend().buffer();
+        let switcher = (0..24)
+            .map(|y| {
+                (0..32)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .find(|row| row.contains("1 of 2"))
+            .unwrap();
+        assert!(switcher.contains("◦ worker"), "{switcher}");
+        for key in ['↑', '←', '→'] {
+            assert!(switcher.contains(key), "{switcher}");
+        }
+        app.draft.insert("parent draft");
+        assert!(matches!(
+            app.navigate_key(Key::Right, size),
+            Some(crate::navigate::Op::Sibling { parent, current, forward: true })
+                if parent == "ses_parent" && current == "ses_palette_keyboard"
+        ));
+        assert_eq!(app.draft.text(), "parent draft");
+    }
+
+    #[test]
+    fn child_economics_uses_its_own_live_or_settled_speed_and_fits_narrow_width() {
+        let mut app = app();
+        let model = json!({"providerID":"openai","id":"child-model","profile":"work"});
+        app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25,"model":model});
+        app.diagnostics = Some(json!({"generationSpeed":{
+            "latest":{"model":model,"tokensPerSecond":100,"estimated":true},
+            "live":{"phase":"streaming","sample":{"tokensPerSecond":42,"estimated":true}}
+        }}));
+        assert_eq!(worker_speed(&app).as_deref(), Some("≈ 42 tok/s"));
+        for width in [32, 48, 80, 189] {
+            let lines = economics(&app, width);
+            assert!(lines.iter().any(|line| line.text.contains("Speed")));
+            assert!(lines.iter().any(|line| line.text.contains("≈ 42 tok/s")));
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| terminal::cell_width(&line.text) <= width)
+            );
+        }
+        let copies = |width| {
+            view::frame(&app, (width, 45))
+                .lines
+                .iter()
+                .filter(|line| line.text.contains("≈ 42 tok/s"))
+                .count()
+        };
+        assert_eq!(copies(80), 1);
+        assert_eq!(copies(200), 2);
+        let diagnostics = app.diagnostics.as_mut().unwrap();
+        diagnostics["generationSpeed"]["live"] = json!({"phase":"streaming"});
+        assert_eq!(worker_speed(&app).as_deref(), Some("≈ 100 tok/s"));
+        app.transcript.info["model"]["id"] = json!("other");
+        assert!(worker_speed(&app).is_none());
+        assert!(
+            economics(&app, 48)
+                .iter()
+                .all(|line| !line.text.contains("Speed"))
+        );
+    }
+
+    #[test]
     fn worker_view_displays_reported_economics() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
@@ -1734,6 +2117,36 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
+    }
+
+    #[test]
+    fn picker_answer_keeps_the_parent_route_and_draft() {
+        let mut app = app();
+        app.react(Key::Down, SIZE);
+        let mut waiting = task("ses_child", "waiting", 2);
+        waiting["question"] = json!({"id":"q_child","text":"Which file should I use?"});
+        settle(&mut app, json!([waiting]));
+        app.draft.insert("ordinary parent draft");
+        assert_eq!(
+            app.react(Key::Enter, SIZE),
+            Some(Next::Switch("ses_child".into()))
+        );
+        assert!(!matches!(
+            app.react(Key::Char('r'), SIZE),
+            Some(Next::Switch(_))
+        ));
+        let open = text(&app, SIZE).join("\n");
+        assert!(open.contains("Which file should I use?"));
+        assert!(open.contains("Enter answer"));
+        app.react(Key::Paste("/new literal answer".into()), SIZE);
+        assert!(text(&app, SIZE).join("\n").contains("/new literal answer"));
+        app.react(Key::Escape, SIZE);
+        assert!(
+            text(&app, SIZE)
+                .join("\n")
+                .contains("ordinary parent draft")
+        );
+        assert_eq!(app.draft.text(), "ordinary parent draft");
     }
 
     #[test]
@@ -1993,10 +2406,13 @@ mod tests {
             Some(Next::Switch("ses_d".into()))
         );
         app.react(Key::Down, SIZE);
-        assert_eq!(
-            app.react(Key::Char('r'), SIZE),
-            Some(Next::Switch("ses_c".into()))
-        );
+        assert_eq!(app.react(Key::Char('r'), SIZE), Some(Next::None));
+        assert!(app.inline_child_answer());
+        assert_eq!(app.id.as_deref(), Some("ses_palette_keyboard"));
+        assert_eq!(app.react(Key::Escape, SIZE), Some(Next::None));
+        assert!(!app.inline_child_answer());
+        app.react(Key::Down, SIZE);
+        app.react(Key::Down, SIZE);
         assert_eq!(
             app.react(Key::Char('p'), SIZE),
             Some(Next::Op(Op::Pin {
@@ -2005,6 +2421,20 @@ mod tests {
                 pinned: true,
             }))
         );
+        app.apply_settings(crate::settings::Settings::with(json!({"keybinds": {
+            "session_task_pin_toggle": "t",
+        }})));
+        assert_eq!(app.react(Key::Char('p'), SIZE), Some(Next::None));
+        app.draft.clear();
+        assert_eq!(
+            app.react(Key::Char('t'), SIZE),
+            Some(Next::Op(Op::Pin {
+                parent: "ses_palette_keyboard".into(),
+                child: "ses_c".into(),
+                pinned: true,
+            }))
+        );
+        assert!(text(&app, SIZE).iter().any(|line| line.contains("t pin")));
         app.react(Key::Ctrl('x'), SIZE);
         assert_eq!(
             app.react(Key::Char('k'), SIZE),

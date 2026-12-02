@@ -548,3 +548,20 @@ pub fn event_input(characters: &str, flags: usize, repeat: bool, composing: bool
         default_prevented: false,
     }
 }
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn provider_dialog_escape(composing: bool, modifiers: [bool; 4]) -> bool {
+    !composing && !modifiers.into_iter().any(|pressed| pressed)
+}
+
+#[cfg(test)]
+#[test]
+fn provider_dialog_escape_preserves_modified_and_composing_events() {
+    assert!(provider_dialog_escape(false, [false; 4]));
+    assert!(!provider_dialog_escape(true, [false; 4]));
+    for modifier in 0..4 {
+        let mut modifiers = [false; 4];
+        modifiers[modifier] = true;
+        assert!(!provider_dialog_escape(false, modifiers));
+    }
+}

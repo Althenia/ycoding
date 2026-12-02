@@ -17,7 +17,10 @@ impl Render for Shell {
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| actions.borrow_mut().push(intent));
         let content = gpui_view::chat(
             &self.state,
-            true,
+            ycoding_desktop::presentation::Presentation {
+                thinking: true,
+                ..Default::default()
+            },
             submit.clone(),
             Rc::new(|_, _, _, _| {}),
             Rc::new(|_| {}),
@@ -29,9 +32,17 @@ impl Render for Shell {
             &self.state,
             &self.focus,
             submit.clone(),
-            gpui_view::session_rail(&self.state, false, RailFilter::All, submit, Rc::new(|_| {}))
-                .into_any_element(),
+            gpui_view::session_rail(
+                &self.state,
+                false,
+                RailFilter::All,
+                submit,
+                Rc::new(|_| {}),
+                ycoding_desktop::presentation::shell_palette("dark", true),
+            )
+            .into_any_element(),
             content,
+            ycoding_desktop::presentation::shell_palette("dark", true),
         )
     }
 }
@@ -82,15 +93,15 @@ fn shell_routes_navigation_and_pending_actions_to_the_same_controller(cx: &mut T
     });
     cx.simulate_keystrokes("tab enter");
     cx.simulate_keystrokes("tab shift-tab space");
-    for _ in 0..7 {
-        cx.simulate_keystrokes("tab");
+    for selector in ["new-chat", "Remove-msg_example"] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .expect("visible controller action");
+        cx.simulate_click(bounds.center(), Default::default());
     }
-    cx.simulate_keystrokes("enter");
-    for _ in 0..5 {
-        cx.simulate_keystrokes("tab");
-    }
-    cx.simulate_keystrokes("enter");
     assert!(
-        matches!(&actions.borrow()[..], [Intent::Show(ui::Page::Chat), Intent::Show(ui::Page::Chat), Intent::NewChat, Intent::ChangePendingInput { revision: 7, session_id, message_id, action: ui::PendingInputAction::Remove }] if session_id == "ses_example" && message_id == "msg_example")
+        matches!(&actions.borrow()[..], [Intent::Show(ui::Page::Chat), Intent::Show(ui::Page::Chat), Intent::NewChat, Intent::ChangePendingInput { revision: 7, session_id, message_id, action: ui::PendingInputAction::Remove }] if session_id == "ses_example" && message_id == "msg_example"),
+        "unexpected controller actions: {:?}",
+        actions.borrow(),
     );
 }

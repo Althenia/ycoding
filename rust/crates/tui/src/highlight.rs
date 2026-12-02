@@ -453,6 +453,12 @@ fn ink(stack: &ScopeStack, text: &str) -> Ink {
             || name.starts_with("punctuation.accessor")
         {
             Some(7)
+        } else if index == Some(9)
+            && name.starts_with("punctuation")
+            && text.bytes().all(|byte| byte == b'#')
+        {
+            // Markdown heading markers share the heading capture in the Bun renderer.
+            None
         } else if name.starts_with("punctuation") || name == "meta.brace.round.ts" {
             Some(8)
         } else if name.starts_with("markup.heading") {

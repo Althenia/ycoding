@@ -1,8 +1,8 @@
 use super::{
-    Basis, Budget, Candidate, Ceiling, Completion, Composition, Controller, Detail, Edit, Error,
-    Event, Events, Execution, Experience, Experiences, Mode, Observation, Outcome, Pending,
-    Prepared, Prober, Proposer, Reflection, Replay, Settings, Stage, Strategy, Task, Version,
-    VersionId, Versions, rules, service::effective,
+    Basis, Budget, Candidate, Ceiling, Completion, Component, Composition, Controller, Detail,
+    Edit, Error, Event, Events, Execution, Experience, Experiences, Mode, Observation, Outcome,
+    Pending, Prepared, PriorEvidence, Prober, Proposer, Reflection, Replay, Settings, Stage,
+    Strategy, Task, Version, VersionId, Versions, rules, service::effective,
 };
 use crate::resources::memory::format::sha256;
 use std::{
@@ -30,6 +30,10 @@ pub struct Engine {
     parts: Parts,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     compositions: Mutex<HashMap<session::Id, Composition>>,
+    verify_composition: bool,
+    operator_state: Option<std::path::PathBuf>,
+    #[cfg(target_os = "linux")]
+    canonical: Option<(crate::resources::config::Roots, String)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -50,6 +54,14 @@ struct Run {
 }
 
 impl Run {
+    fn prior(&self) -> PriorEvidence<'_> {
+        PriorEvidence {
+            probes: &self.probes,
+            composition: self.composition.as_ref(),
+            lessons: &self.lessons,
+        }
+    }
+
     fn left(&self) -> Budget {
         Budget {
             tokens: self.budget.tokens.saturating_sub(self.spent.tokens),
@@ -83,7 +95,31 @@ impl Engine {
             parts,
             clock,
             compositions: Mutex::new(HashMap::new()),
+            verify_composition: false,
+            operator_state: None,
+            #[cfg(target_os = "linux")]
+            canonical: None,
         }
+    }
+
+    pub fn with_composition_verification(mut self) -> Self {
+        self.verify_composition = true;
+        self
+    }
+
+    pub fn with_operator_approvals(mut self, state: std::path::PathBuf) -> Self {
+        self.operator_state = Some(state);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_canonical_agents(
+        mut self,
+        roots: crate::resources::config::Roots,
+        repository: String,
+    ) -> Self {
+        self.canonical = Some((roots, repository));
+        self
     }
 
     fn emit(&self, session: &session::Id, stage: Stage, detail: Detail) {
@@ -118,9 +154,25 @@ impl Engine {
     }
 
     async fn run(&self, task: Task, ceiling: Ceiling) -> Result<Prepared, Error> {
-        let origin = self.parts.versions.current().await?;
+        let head = self.parts.versions.current().await?;
         if self.settings.mode == Mode::Disabled {
-            return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", origin, &[]));
+            return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", head, &[]));
+        }
+        if let Some(state) = &self.operator_state {
+            super::approvals::Approvals::read(state)?;
+        }
+        // Carry forward additive safety guidance without inheriting prior task edits.
+        let mut origin = rules::genesis();
+        if let Some(guardrails) = head.harness.items.get(&Component::Guardrails) {
+            if head.harness.items.len() == 1 {
+                origin = head.clone();
+            } else {
+                origin
+                    .harness
+                    .items
+                    .insert(Component::Guardrails, guardrails.clone());
+                origin.id = rules::identify(None, &origin.harness);
+            }
         }
         let budget = effective(&self.settings);
         if exhausted(&budget) {
@@ -147,7 +199,31 @@ impl Engine {
         } else {
             1
         };
+        #[cfg(target_os = "linux")]
+        let canonical = self.canonical.as_ref().and_then(|(roots, repository)| {
+            let bytes = super::resources::snapshot_global_agents(roots).ok()?;
+            let content = String::from_utf8(bytes).ok()?;
+            if content.len() > run.ceiling.max_item_bytes
+                || content.len() > crate::resources::instruction_discovery::DEFAULT_MAX_BYTES
+            {
+                return None;
+            }
+            Some((roots, repository, content))
+        });
         let mut working = origin.clone();
+        #[cfg(target_os = "linux")]
+        if let Some((_, _, content)) = &canonical {
+            working
+                .harness
+                .items
+                .entry(Component::SystemPrompt)
+                .or_default()
+                .push(super::Item {
+                    key: super::CANONICAL_AGENTS.into(),
+                    content: content.clone(),
+                });
+            working.id = rules::identify(working.parent.as_ref(), &working.harness);
+        }
         let mut adopted: Vec<Edit> = Vec::new();
         let mut stopped = (Stage::Compose, "no-improvement");
         for _ in 0..rounds {
@@ -157,11 +233,75 @@ impl Engine {
                     break;
                 }
                 Round::Kept(edits) => {
+                    if edits.iter().any(|edit| edit.key.starts_with("canonical:")) {
+                        let reason = "canonical-unsupported";
+                        if adopted.is_empty()
+                            && self.verify_composition
+                            && let [edit] = edits.as_slice()
+                            && edit.key == super::CANONICAL_AGENTS
+                            && edit.component == Component::SystemPrompt
+                            && let super::Op::Set(after) = &edit.op
+                        {
+                            #[cfg(target_os = "linux")]
+                            if let Some((roots, repository, before)) = &canonical {
+                                let result = super::resources::apply(
+                                    roots,
+                                    super::resources::Proposal {
+                                        repository,
+                                        scope: super::approvals::Scope::User,
+                                        path: "AGENTS.md",
+                                        before: before.as_bytes(),
+                                        after: after.as_bytes(),
+                                    },
+                                )
+                                .and_then(super::resources::Applied::commit);
+                                let reason = match result {
+                                    Ok(()) => {
+                                        self.emit(
+                                            &run.task.session,
+                                            Stage::Adopt,
+                                            Detail::CanonicalAdopted,
+                                        );
+                                        return Ok(Prepared {
+                                            version: origin,
+                                            adopted: vec![],
+                                            baseline: run.baseline,
+                                            probes: run.probes,
+                                            lessons: run.lessons,
+                                        });
+                                    }
+                                    Err(Error::Denied(_)) => "canonical-approval-required",
+                                    Err(Error::Conflict(_)) => "canonical-conflict",
+                                    Err(_) => "canonical-unavailable",
+                                };
+                                let task = run.task.clone();
+                                let lessons = run.lessons.clone();
+                                return Ok(self.skipped(
+                                    Some(run),
+                                    &task,
+                                    Stage::Adopt,
+                                    reason,
+                                    origin,
+                                    &lessons,
+                                ));
+                            }
+                        }
+                        let task = run.task.clone();
+                        let lessons = run.lessons.clone();
+                        return Ok(self.skipped(
+                            Some(run),
+                            &task,
+                            Stage::Adopt,
+                            reason,
+                            origin,
+                            &lessons,
+                        ));
+                    }
                     let harness = rules::admit(&run.ceiling, &working.harness, &edits)?;
                     adopted.extend(edits);
                     working = Version {
-                        id: rules::identify(Some(&origin.id), &harness),
-                        parent: Some(origin.id.clone()),
+                        id: rules::identify(Some(&head.id), &harness),
+                        parent: Some(head.id.clone()),
                         harness,
                         edits: adopted.clone(),
                         created_at: (self.clock)(),
@@ -181,6 +321,13 @@ impl Engine {
         if adopted.is_empty() {
             return Ok(self.skipped(Some(run), &task, stopped.0, stopped.1, origin, &lessons));
         }
+        if let Some(items) = working.harness.items.get_mut(&Component::SystemPrompt) {
+            items.retain(|item| item.key != super::CANONICAL_AGENTS);
+            if items.is_empty() {
+                working.harness.items.remove(&Component::SystemPrompt);
+            }
+        }
+        working.id = rules::identify(working.parent.as_ref(), &working.harness);
         if working.harness == origin.harness {
             return Ok(self.skipped(
                 Some(run),
@@ -191,19 +338,14 @@ impl Engine {
                 &lessons,
             ));
         }
-        match self
-            .parts
-            .versions
-            .publish(working.clone(), &origin.id)
-            .await
-        {
+        match self.parts.versions.publish(working.clone(), &head.id).await {
             Ok(()) => {
                 self.emit(
                     &task.session,
                     Stage::Adopt,
                     Detail::Adopted {
                         version: working.id.clone(),
-                        parent: origin.id,
+                        parent: head.id,
                     },
                 );
                 Ok(Prepared {
@@ -214,17 +356,14 @@ impl Engine {
                     lessons,
                 })
             }
-            Err(Error::Conflict(reason)) => {
-                let current = self.parts.versions.current().await?;
-                Ok(self.skipped(
-                    Some(run),
-                    &task,
-                    Stage::Adopt,
-                    format!("conflict: {reason}"),
-                    current,
-                    &lessons,
-                ))
-            }
+            Err(Error::Conflict(reason)) => Ok(self.skipped(
+                Some(run),
+                &task,
+                Stage::Adopt,
+                format!("conflict: {reason}"),
+                origin,
+                &lessons,
+            )),
             Err(error) => Err(error),
         }
     }
@@ -239,8 +378,8 @@ impl Engine {
             .prober
             .baseline(&run.task, &base.harness, left)
             .await?;
-        run.spent.tokens += baseline.tokens;
-        run.spent.latency_ms += baseline.latency_ms;
+        run.spent.tokens = run.spent.tokens.saturating_add(baseline.tokens);
+        run.spent.latency_ms = run.spent.latency_ms.saturating_add(baseline.latency_ms);
         let insufficient = self.insufficient(&baseline);
         self.emit(
             &run.task.session,
@@ -257,13 +396,7 @@ impl Engine {
         let proposed = self
             .parts
             .proposer
-            .propose(
-                &run.task,
-                base,
-                &baseline,
-                &run.lessons,
-                self.settings.steps,
-            )
+            .propose(&run.task, base, &baseline, run.prior(), self.settings.steps)
             .await?;
         let candidates = screen(proposed, base, &run.ceiling, self.settings.steps);
         self.emit(
@@ -277,16 +410,33 @@ impl Engine {
             return Ok(Round::Stopped(Stage::Propose, "no-candidates"));
         }
         let (probed, executions) = self.probe(run, &replay, candidates).await;
-        if executions.is_empty() {
+        if probed.is_empty() {
+            run.probes.extend(executions);
             return Ok(Round::Stopped(Stage::Probe, "no-probe-results"));
         }
-        run.probes.extend(executions.iter().cloned());
         let proposal = self
             .parts
             .proposer
-            .compose(&run.task, base, &baseline, &executions, &probed)
+            .compose(
+                &run.task,
+                base,
+                &baseline,
+                &executions,
+                &probed,
+                run.prior(),
+            )
             .await?;
-        let (kept, dropped) = judge(&proposal, &probed, &run.ceiling, &base.harness);
+        run.probes.extend(executions);
+        let (mut kept, mut dropped) = judge(&proposal, &probed, &run.ceiling, &base.harness);
+        let verification_failed = self.verify_composition
+            && !kept.is_empty()
+            && !self.verify(run, base, &baseline, &replay, &kept).await?;
+        if verification_failed {
+            dropped.extend(
+                kept.drain(..)
+                    .map(|edit| (edit, "verification-failed".into())),
+            );
+        }
         self.emit(
             &run.task.session,
             Stage::Compose,
@@ -303,11 +453,50 @@ impl Engine {
         composition.kept.extend(kept.iter().cloned());
         composition.dropped.extend(dropped);
         composition.contrasts.extend(proposal.contrasts);
-        Ok(if kept.is_empty() {
+        Ok(if verification_failed {
+            Round::Stopped(Stage::Compose, "verification-failed")
+        } else if kept.is_empty() {
             Round::Stopped(Stage::Compose, "no-improvement")
         } else {
             Round::Kept(kept)
         })
+    }
+
+    async fn verify(
+        &self,
+        run: &mut Run,
+        base: &Version,
+        baseline: &Execution,
+        replay: &Replay,
+        edits: &[Edit],
+    ) -> Result<bool, Error> {
+        let harness = rules::admit(&run.ceiling, &base.harness, edits)?;
+        let candidate = Candidate {
+            id: format!("verify-{}", rules::identify(Some(&base.id), &harness).0),
+            origin: super::Origin::General,
+            base: base.id.clone(),
+            harness,
+            edits: edits.to_vec(),
+        };
+        let (probed, executions) = self.probe(run, replay, vec![candidate]).await;
+        let verified = if probed.is_empty() {
+            false
+        } else {
+            let verdict = self
+                .parts
+                .proposer
+                .compose(&run.task, base, baseline, &executions, &probed, run.prior())
+                .await?;
+            let (kept, _) = judge(&verdict, &probed, &run.ceiling, &base.harness);
+            edits.iter().all(|edit| kept.contains(edit))
+                && verdict
+                    .contrasts
+                    .iter()
+                    .filter(|contrast| edits.contains(&contrast.edit))
+                    .all(|contrast| contrast.worse.is_empty())
+        };
+        run.probes.extend(executions);
+        Ok(verified)
     }
 
     async fn probe(
@@ -316,9 +505,14 @@ impl Engine {
         replay: &Replay,
         candidates: Vec<Candidate>,
     ) -> (Vec<Candidate>, Vec<Execution>) {
+        let concurrency = if self.settings.mode == Mode::Sequential {
+            1
+        } else {
+            self.settings.max_concurrency.max(1)
+        };
         let mut probed = Vec::new();
         let mut executions = Vec::new();
-        for chunk in candidates.chunks(self.settings.max_concurrency.max(1)) {
+        for chunk in candidates.chunks(concurrency) {
             let left = run.left();
             let share = Budget {
                 tokens: left.tokens / chunk.len() as u64,
@@ -344,8 +538,8 @@ impl Engine {
                     ),
                     Ok(execution) => (
                         format!("mismatched-execution: {}", execution.candidate),
-                        0,
-                        0,
+                        execution.tokens,
+                        execution.latency_ms,
                     ),
                     Err(error) => (format!("error: {error}"), 0, 0),
                 };
@@ -359,16 +553,21 @@ impl Engine {
                         latency_ms,
                     },
                 );
-                if let Ok(execution) = result
-                    && execution.candidate == candidate.id
-                {
-                    run.spent.tokens += execution.tokens;
+                if let Ok(execution) = result {
+                    run.spent.tokens = run.spent.tokens.saturating_add(execution.tokens);
                     slowest = slowest.max(execution.latency_ms);
-                    probed.push(candidate.clone());
-                    executions.push(execution);
+                    if execution.candidate == candidate.id {
+                        if matches!(execution.outcome, Outcome::Completed)
+                            && execution.tokens <= share.tokens
+                            && execution.latency_ms <= share.latency_ms
+                        {
+                            probed.push(candidate.clone());
+                        }
+                        executions.push(execution);
+                    }
                 }
             }
-            run.spent.latency_ms += slowest;
+            run.spent.latency_ms = run.spent.latency_ms.saturating_add(slowest);
         }
         (probed, executions)
     }
@@ -514,6 +713,11 @@ fn screen(
             candidate.base == base.id
                 && !candidate.edits.is_empty()
                 && !candidate.id.trim().is_empty()
+                && (candidate.edits.len() == 1
+                    || candidate
+                        .edits
+                        .iter()
+                        .all(|edit| !edit.key.starts_with("canonical:")))
                 && seen.insert(candidate.id.clone())
         })
         .filter_map(|mut candidate| {

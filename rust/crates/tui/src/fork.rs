@@ -15,7 +15,7 @@ pub(crate) enum Choice {
 }
 
 pub(crate) enum Picker {
-    Choosing(Select, Choice),
+    Choosing(Box<Select>, Choice),
     Forking,
 }
 
@@ -143,7 +143,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let view = View::new(&options, &select.filter.text(), &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     crate::history::follow(select, &view, viewport, |at| choices[at] == *chosen);
-    match select.key(key, &view, viewport) {
+    match select.bound_key(key, &app.keymap, &view, viewport) {
         Outcome::Close => app.actions.fork = None,
         Outcome::Submit(index) => {
             let op = match choices[index].clone() {

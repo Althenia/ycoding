@@ -222,6 +222,8 @@ Models, providers, provider usage, tools, permissions, Session guardrails, instr
 
 The Location-scoped Shell records process identity and owed completion notices in the global database. At managed startup, `SessionRestart` reconciles dead shell owners before Server readiness. Protocol reports lost Session notices separately from running and failed work; the CLI maps them to root-family attention without resuming a provider request.
 
+The agent and skill catalogs resolve their normal sources independently of recursive harness adaptation. The native runtime installs Session adaptation hooks only for enabled Git Locations. Generated harness revisions and experiences use the repository key under the XDG data directory. See [recursive harness adaptation](./harness.md).
+
 ## Event flow
 
 Durable events record facts. Projections and read models derive display state from ordered history. Public event streaming and local execution ownership remain separate concerns.

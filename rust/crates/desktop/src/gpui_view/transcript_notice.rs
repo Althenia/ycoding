@@ -244,7 +244,7 @@ mod tests {
                 .size_full()
                 .child(super::super::transcript(
                     &self.0,
-                    false,
+                    crate::presentation::Presentation::default(),
                     Rc::new(|_| {}),
                     Rc::new(|_, _, _, _| {}),
                     None,
@@ -307,6 +307,7 @@ mod tests {
         let message = |id, created| ui::Message {
             id: format!("msg_{id}"),
             created,
+            streaming: false,
             author: String::new(),
             text: String::new(),
             from_user: true,
@@ -419,6 +420,7 @@ mod tests {
         let message = |id: &str, created| ui::Message {
             id: id.into(),
             created,
+            streaming: false,
             author: "You".into(),
             text: "Message".into(),
             from_user: true,

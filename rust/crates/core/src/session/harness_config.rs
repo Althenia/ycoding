@@ -10,6 +10,7 @@ const DEFAULT_ITEMS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
+    pub enabled: bool,
     pub settings: Settings,
     pub ceiling: Ceiling,
 }
@@ -17,6 +18,7 @@ pub struct Resolved {
 impl Default for Resolved {
     fn default() -> Self {
         Self {
+            enabled: true,
             settings: Settings::default(),
             ceiling: Ceiling {
                 max_item_bytes: DEFAULT_ITEM_BYTES,
@@ -24,6 +26,12 @@ impl Default for Resolved {
                 ..Ceiling::default()
             },
         }
+    }
+}
+
+impl Resolved {
+    pub fn active(&self) -> bool {
+        self.enabled && self.settings.mode != Mode::Disabled
     }
 }
 
@@ -112,7 +120,13 @@ fn layer(resolved: Resolved, value: &JsonValue, path: &JsonPath) -> Result<Resol
             }
         }
     };
-    Ok(Resolved { settings, ceiling })
+    Ok(Resolved {
+        enabled: object
+            .optional::<bool>("enabled")?
+            .unwrap_or(resolved.enabled),
+        settings,
+        ceiling,
+    })
 }
 
 pub fn resolve<'a>(

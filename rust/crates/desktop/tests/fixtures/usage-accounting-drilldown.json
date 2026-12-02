@@ -1,0 +1,9 @@
+{
+  "session": "ses_accounting",
+  "input": "msg_prompt",
+  "total": {"requests":3,"tokens":{"input":6,"output":7,"reasoning":0,"cache":{"read":0,"write":0}},"cost":{"known":0.02,"pricedRequests":2,"unpricedRequests":1,"provenance":"current_catalog"}},
+  "main": {"requests":1,"tokens":{"input":4,"output":3,"reasoning":0,"cache":{"read":0,"write":0}},"cost":{"total":0.01,"known":0.01,"pricedRequests":1,"unpricedRequests":0,"provenance":"recorded"}},
+  "children": {"requests":1,"tokens":{"input":1,"output":2,"reasoning":0,"cache":{"read":0,"write":0}},"cost":{"pricedRequests":0,"unpricedRequests":1}},
+  "helpers": [{"source":"prompt","requests":1,"tokens":{"input":1,"output":2,"reasoning":0,"cache":{"read":0,"write":0}},"cost":{"total":0.01,"known":0.01,"pricedRequests":1,"unpricedRequests":0,"provenance":"current_catalog"}}],
+  "expected": ["Prompt generator $0.01","2 priced · 1 unpriced · current-catalog estimate","Incomplete retained history"]
+}

@@ -113,7 +113,7 @@ pub(crate) fn matches(entries: &[Entry], search: &str) -> Vec<usize> {
         .iter()
         .map(|display| display.starts_with(&prefix))
         .collect::<Vec<_>>();
-    crate::fuzzy::rank(search, &items, |index, _, combined| {
+    crate::fuzzy::command_rank(search, &items, |index, _, combined| {
         if boosted[index] {
             combined * 2.0
         } else {

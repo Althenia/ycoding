@@ -522,6 +522,8 @@ fn fold_decoded(
         Some(
             "session.compaction.replaced.1"
             | "session.work.completed.1"
+            | "session.harness.before.1"
+            | "session.harness.after.1"
             | "session.guardrail.approved.1"
             | "session.review.deferred.1"
             | "session.review.decided.1"

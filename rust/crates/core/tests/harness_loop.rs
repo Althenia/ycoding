@@ -308,7 +308,7 @@ async fn a_settled_observation_is_stored_as_okf_with_a_durable_id_and_recalled_i
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_one_of_the_eight_components_reaches_a_later_sessions_guidance() {
+async fn evidence_backed_lessons_reach_later_sessions_across_all_components() {
     bounded(async {
         let mut failures = Vec::new();
         for component in Component::ALL {
@@ -329,13 +329,15 @@ async fn every_one_of_the_eight_components_reaches_a_later_sessions_guidance() {
                 .await;
             let requests = first.rig.provider_requests();
             let system = requests.last().map(system_text).unwrap_or_default();
-            for part in [
-                format!("## Harness {name}\n### item\n{content}"),
-                format!("## Harness {name} experience\n### {cue}\n{lesson}"),
-            ] {
-                if !system.contains(&part) {
-                    failures.push(format!("{component:?}: the later session lacks {part:?}"));
-                }
+            let item = format!("## Harness {name}\n### item\n{content}");
+            let experience = format!("## Harness {name} experience\n### {cue}\n{lesson}");
+            if system.contains(&item) != (component == Component::Guardrails) {
+                failures.push(format!("{component:?}: unexpected carryover for {item:?}"));
+            }
+            if !system.contains(&experience) {
+                failures.push(format!(
+                    "{component:?}: the later session lacks {experience:?}"
+                ));
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
@@ -367,7 +369,12 @@ async fn refused(verdict: Verdict, probes: &[Option<&str>]) {
         .filter(|(kind, _)| kind == "session.harness.evaluated.1")
         .filter_map(|(_, data)| text(data, "skipReason"))
         .collect::<Vec<_>>();
-    assert_eq!(skipped, ["no-improvement"], "{kinds:?}");
+    let expected = if probes.is_empty() {
+        "no-improvement"
+    } else {
+        "no-probe-results"
+    };
+    assert_eq!(skipped, [expected], "{kinds:?}");
     for (id, content) in rig.experiences() {
         let Parsed::Concept(doc) = okf::parse(&content) else {
             panic!("{id} is not an OKF concept")

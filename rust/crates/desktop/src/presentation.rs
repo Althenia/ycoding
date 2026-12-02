@@ -4,6 +4,28 @@ use serde_json::{Value, json};
 pub const COMPANION_DOCK_MIN_WIDTH: f64 = 1181.0;
 pub const THEME_UNLISTED: &str = "Choose a listed theme from Appearance.";
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn appearance_easing(time: f32, exiting: bool) -> f32 {
+    if time <= 0. || time >= 1. {
+        return time.clamp(0., 1.);
+    }
+    // Match the Bun entrance and exit cubic-bezier tokens. Both have y controls 0 and 1.
+    let (x1, x2) = if exiting { (0.4, 1.) } else { (0., 0.2) };
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..20 {
+        let t = (low + high) * 0.5;
+        let u = 1. - t;
+        let x = t * (3. * u * (u * x1 + t * x2) + t * t);
+        if x < time {
+            low = t;
+        } else {
+            high = t;
+        }
+    }
+    let t = (low + high) * 0.5;
+    t * t * (3. - 2. * t)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Grouping {
     Auto,
@@ -21,6 +43,12 @@ pub enum DiffView {
     Auto,
     Split,
     Unified,
+}
+
+impl DiffView {
+    pub fn uses_split(self, patch_width: f32) -> bool {
+        self == Self::Split || self == Self::Auto && patch_width >= 768.
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,6 +240,43 @@ pub fn resolve_theme(id: &str, system_dark: bool) -> (Appearance, Option<&'stati
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellPalette {
+    pub chrome: u32,
+    pub canvas: u32,
+    pub raised: u32,
+    pub terminal: u32,
+    pub ink: u32,
+    pub divider: u32,
+    pub field_edge: u32,
+    pub subtle: u32,
+    pub secondary_ink: u32,
+    pub hover: u32,
+    pub current: u32,
+    pub current_ink: u32,
+    pub focus: u32,
+    pub green_graphic: u32,
+    pub amber_graphic: u32,
+    pub coral_graphic: u32,
+    pub sky_graphic: u32,
+    pub teal_graphic: u32,
+    pub violet_graphic: u32,
+}
+
+include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));
+
+pub fn shell_palette(theme: &str, system_dark: bool) -> ShellPalette {
+    match resolve_theme(theme, system_dark) {
+        (Appearance::Light, Some("onedark")) => ONEDARK_LIGHT,
+        (Appearance::Dark, Some("onedark")) => ONEDARK_DARK,
+        (Appearance::Dark, Some("onedark-pro")) => ONEDARK_PRO,
+        (Appearance::Light, Some("high-contrast")) => HIGH_CONTRAST_LIGHT,
+        (Appearance::Dark, Some("high-contrast")) => HIGH_CONTRAST_DARK,
+        (Appearance::Light, _) => LIGHT,
+        (Appearance::Dark, _) => DARK,
+    }
+}
+
 pub fn theme_command(args: &str) -> Result<Option<&'static str>, &'static str> {
     let args = args.trim();
     if args.is_empty() {
@@ -288,6 +353,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appearance_motion_matches_desktop_cubic_bezier_tokens() {
+        assert_eq!(appearance_easing(0., false), 0.);
+        assert_eq!(appearance_easing(1., true), 1.);
+        for (time, entrance, exit) in [
+            (0.25, 0.577_573, 0.098_627),
+            (0.5, 0.839_245, 0.324_815),
+            (0.75, 0.964_216, 0.630_085),
+        ] {
+            assert!((appearance_easing(time, false) - entrance).abs() < 0.000_01);
+            assert!((appearance_easing(time, true) - exit).abs() < 0.000_01);
+        }
+    }
+
+    #[test]
     fn parsing_keeps_valid_fields_and_defaults_the_rest() {
         assert_eq!(Presentation::parse(None), Presentation::default());
         assert_eq!(
@@ -355,6 +434,65 @@ mod tests {
             PresentationChange::Thinking(true).unsaved(),
             "The display preference applies to this window but could not be saved."
         );
+    }
+
+    #[test]
+    fn shell_palette_matches_all_desktop_design_roles() {
+        let design = include_str!("../../../../packages/desktop/DESIGN.md");
+        let themes = [
+            ("light", Some("light")),
+            ("dark", None),
+            ("onedark-light", Some("onedark-light")),
+            ("onedark-dark", Some("onedark-dark")),
+            ("onedark-pro", Some("onedark-pro-dark")),
+            ("high-contrast-light", Some("high-contrast-light")),
+            ("high-contrast-dark", Some("high-contrast-dark")),
+        ];
+        for (theme, heading) in themes {
+            let (colors, indentation) = if let Some(heading) = heading {
+                (
+                    design
+                        .split_once(&format!("  {heading}:\n    colors:\n"))
+                        .unwrap()
+                        .1,
+                    "      ",
+                )
+            } else {
+                (design.split_once("colors:\n").unwrap().1, "  ")
+            };
+            let palette = shell_palette(theme, false);
+            assert_eq!(palette, shell_palette(theme, true));
+            for (role, value) in [
+                ("plane-chrome", palette.chrome),
+                ("plane-canvas", palette.canvas),
+                ("plane-raised", palette.raised),
+                ("ink", palette.ink),
+                ("line-divider", palette.divider),
+                ("line-subtle", palette.subtle),
+                ("ink-secondary", palette.secondary_ink),
+                ("plane-hover", palette.hover),
+                ("green-tonal", palette.current),
+                ("green-ink", palette.current_ink),
+                ("focus", palette.focus),
+                ("green-graphic", palette.green_graphic),
+                ("amber-graphic", palette.amber_graphic),
+                ("coral-graphic", palette.coral_graphic),
+            ] {
+                let expected = format!("{indentation}{role}: \"#{value:06x}\"");
+                assert!(
+                    colors
+                        .lines()
+                        .take_while(|line| line.starts_with(indentation))
+                        .any(|line| line == expected),
+                    "{theme} must use the documented {role}"
+                );
+            }
+        }
+        assert_eq!(
+            shell_palette("system", false),
+            shell_palette("light", false)
+        );
+        assert_eq!(shell_palette("system", true), shell_palette("dark", true));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub(crate) struct Connect {
     pub integrations: Vec<Value>,
     pub ids: Option<Vec<String>>,
     pub stage: Stage,
+    pub model_origin: Option<u64>,
 }
 
 pub(crate) enum Stage {
@@ -62,6 +63,7 @@ pub(crate) enum Request {
         key: String,
         label: Option<String>,
         credential: Option<String>,
+        model_origin: Option<u64>,
     },
     Credential(&'static str, String, String),
     Authorize(crate::authorize::Request),
@@ -69,7 +71,7 @@ pub(crate) enum Request {
 
 pub(crate) enum Response {
     Loaded(Result<(Vec<Value>, Vec<String>), String>),
-    Key(String, Result<(), String>),
+    Key(String, String, Option<u64>, Result<(), String>),
     Credential(String, String, Result<Value, String>),
     Authorize(crate::authorize::Response),
 }
@@ -317,7 +319,14 @@ pub(crate) fn key(
             connect.stage = stage;
             (true, next)
         }
-        None => (false, next),
+        None => {
+            if let Some(serial) = connect.model_origin
+                && matches!(next, Next::None)
+            {
+                app.cancel_model_integration(serial);
+            }
+            (false, next)
+        }
     }
 }
 
@@ -575,6 +584,7 @@ fn advance(
                         .as_ref()
                         .and_then(|connection| wire::field(connection, "id"))
                         .map(str::to_owned),
+                    model_origin: connect.model_origin,
                 };
                 (
                     Some(Stage::Key {
@@ -706,6 +716,7 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             key,
             label,
             credential,
+            model_origin,
         } => {
             let mut payload = json!({"key":key});
             match (credential, label) {
@@ -721,7 +732,7 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
                 TIMEOUT,
             )
             .await;
-            Response::Key(name, result.map(drop))
+            Response::Key(integration, name, model_origin, result.map(drop))
         }
         Request::Authorize(request) => {
             Response::Authorize(crate::authorize::perform(client, location, request).await)
@@ -749,10 +760,11 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             }
         }
         Response::Loaded(Err(message)) => toast(app, Variant::Error, None, message, 5000),
-        Response::Key(name, Ok(())) => {
-            if current(app).is_some() {
-                app.modal = Modal::None;
+        Response::Key(integration, name, origin, Ok(())) => {
+            if !key_response_owned(app, &integration, origin) {
+                return;
             }
+            connected(app, &integration);
             toast(
                 app,
                 Variant::Success,
@@ -761,7 +773,10 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                 5000,
             );
         }
-        Response::Key(_, Err(message)) => {
+        Response::Key(integration, _, origin, Err(message)) => {
+            if !key_response_owned(app, &integration, origin) {
+                return;
+            }
             if let Some(Stage::Key { error, .. }) = current(app).map(|connect| &mut connect.stage) {
                 *error = Some(if message.is_empty() {
                     "Authentication failed".into()
@@ -805,6 +820,30 @@ pub(crate) fn clickable(app: &App) -> bool {
         Dialog::Connect(connect)
             if matches!(&connect.stage, Stage::Authorize(authorize) if crate::authorize::clickable(authorize))
     )
+}
+
+fn key_response_owned(app: &mut App, integration: &str, origin: Option<u64>) -> bool {
+    if origin.is_some_and(|serial| !app.model_origin_current(serial)) {
+        return false;
+    }
+    match current(app) {
+        Some(dialog) if dialog.model_origin.is_some() || origin.is_some() => {
+            dialog.model_origin == origin
+                && matches!(&dialog.stage, Stage::Key { integration: current, .. }
+                    if wire::field(current, "id") == Some(integration))
+        }
+        _ => origin.is_none(),
+    }
+}
+
+pub(crate) fn connected(app: &mut App, integration: &str) {
+    if let Some(connect) = current(app) {
+        if let Some(serial) = connect.model_origin {
+            app.resume_provider_models(integration.to_owned(), serial);
+        } else {
+            app.modal = Modal::None;
+        }
+    }
 }
 
 fn current(app: &mut App) -> Option<&mut Connect> {

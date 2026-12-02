@@ -15,6 +15,7 @@ crossterm = { version = "=0.28.1", default-features = false, features = ["event-
 arboard = { version = "=3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
 clap = { version = "=4.6.7", features = ["derive"] }
 futures-util.workspace = true
+icu_segmenter.workspace = true
 nucleo-matcher = "=0.3.1"
 pulldown-cmark = { version = "=0.13.0", default-features = false }
 png = "=0.17.16"
@@ -22,7 +23,6 @@ qrcodegen.workspace = true
 ratatui = { version = "=0.30.2", default-features = false, features = ["std"] }
 ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_28"] }
 serde_json.workspace = true
-similar = { version = "=2.7.0", features = ["inline"] }
 syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
 tokio.workspace = true
 tree-sitter.workspace = true

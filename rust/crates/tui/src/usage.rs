@@ -1,5 +1,6 @@
 use crate::{
     dialog::{FOCUSED, FOCUSED_TEXT, PANEL, Panel, Select, SelectOption},
+    keymap::{DIALOG_PROMPT_SUBMIT, Keymap, SelectAction},
     terminal::{Editor, Frame, Ink, Key, Line, cell_width},
     wire,
 };
@@ -8,6 +9,7 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     io,
+    time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
@@ -248,20 +250,38 @@ pub(crate) struct Response {
     result: io::Result<Value>,
 }
 
-pub(crate) async fn read(client: &Client, location: &Location, request: Request) -> Response {
-    let (operation, scope) = match &request {
+fn operation_scope(request: &Request, location: &Location) -> (&'static str, Scope) {
+    match request {
         Request::Incidents { .. } => ("incident.report", Scope::Machine),
         Request::Recent { .. } => ("incident.recent", Scope::Machine),
-        Request::Guidance { clear: true, .. } => {
-            ("incident.guidance.clear", Scope::Location(location.clone()))
+        Request::Guidance { clear, .. } => {
+            let operation = if *clear {
+                "incident.guidance.clear"
+            } else {
+                "incident.guidance.get"
+            };
+            let directory_scope = Location {
+                directory: location.directory.clone(),
+                workspace_id: None,
+            };
+            (operation, Scope::Location(directory_scope))
         }
-        Request::Guidance { .. } => ("incident.guidance.get", Scope::Location(location.clone())),
-        _ => ("usage.dashboard", Scope::Location(location.clone())),
-    };
+        _ => ("usage.dashboard", Scope::Machine),
+    }
+}
+
+pub(crate) async fn read(client: &Client, location: &Location, request: Request) -> Response {
+    let (operation, scope) = operation_scope(&request, location);
     let body = if operation == "usage.dashboard" {
         json!({ "payload": request.payload() })
     } else {
-        json!({ "query": request.payload() })
+        let mut query = request.payload();
+        if matches!(&request, Request::Guidance { .. })
+            && let Some(workspace) = &location.workspace_id
+        {
+            query["location"] = json!({"directory": location.directory, "workspace": workspace});
+        }
+        json!({ "query": query })
     };
     let result = wire::read(client, operation, scope, body)
         .await
@@ -489,6 +509,7 @@ pub(crate) struct Usage {
     range: Range,
     range_error: Option<String>,
     dialog: Option<Dialog>,
+    prompt_leader: Option<Instant>,
     selected: Option<String>,
     report: Report,
     report_token: u64,
@@ -557,6 +578,7 @@ impl Usage {
             range: Range::All,
             range_error: None,
             dialog: None,
+            prompt_leader: None,
             selected: None,
             report: Report::default(),
             report_token: 0,
@@ -951,12 +973,39 @@ impl Usage {
         self.report.preparing = false;
     }
 
-    pub(crate) fn key(&mut self, key: Key) -> Option<Vec<Request>> {
+    pub(crate) fn prompt_open(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Filter(..) | Dialog::Custom(_)))
+    }
+
+    pub(crate) fn prompt_key(
+        &mut self,
+        key: Key,
+        keymap: &Keymap,
+        timeout: Duration,
+    ) -> Vec<Request> {
+        if key != Key::Escape && keymap.uses_leader(DIALOG_PROMPT_SUBMIT) && keymap.leader(&key) {
+            self.prompt_leader = Some(Instant::now());
+            return Vec::new();
+        }
+        let prefixed = self
+            .prompt_leader
+            .take()
+            .is_some_and(|started| started.elapsed() <= timeout);
+        if prefixed && key != Key::Escape && !keymap.dialog_prompt_submit(&key, true) {
+            return Vec::new();
+        }
+        if matches!(key, Key::Click { .. }) {
+            return self.key(key, keymap).unwrap_or_default();
+        }
+        self.dialog_key(key, keymap, prefixed)
+    }
+
+    pub(crate) fn key(&mut self, key: Key, keymap: &Keymap) -> Option<Vec<Request>> {
         if let Key::Click { col, row } = key {
-            return self.click(col, row);
+            return self.click(col, row, keymap);
         }
         if self.dialog.is_some() {
-            return Some(self.dialog_key(key));
+            return Some(self.dialog_key(key, keymap, false));
         }
         let mut requests = Vec::new();
         match key {
@@ -978,8 +1027,8 @@ impl Usage {
         Some(requests)
     }
 
-    fn click(&mut self, col: usize, row: usize) -> Option<Vec<Request>> {
-        if let Some(panel) = self.dialog_panel(self.size.get()) {
+    fn click(&mut self, col: usize, row: usize, keymap: &Keymap) -> Option<Vec<Request>> {
+        if let Some(panel) = self.dialog_panel(self.size.get(), keymap) {
             return Some(self.dialog_click(panel, col, row));
         }
         let hit = self
@@ -992,9 +1041,9 @@ impl Usage {
         match hit {
             None => Some(Vec::new()),
             Some(Click::Back) => None,
-            Some(Click::Refresh) => self.key(Key::Char('r')),
+            Some(Click::Refresh) => self.key(Key::Char('r'), keymap),
             Some(Click::View(view)) => Some(self.select_view(view)),
-            Some(Click::Key(key)) => self.key(key),
+            Some(Click::Key(key)) => self.key(key, keymap),
             Some(Click::Row(key)) => {
                 if self.selected.as_deref() == Some(key.as_str()) {
                     self.open_details();
@@ -1034,14 +1083,18 @@ impl Usage {
                 let Some(index) = select.hit(&list, at, viewport) else {
                     return Vec::new();
                 };
-                select.selected = index;
+                let Some(&group) = list.order.get(index) else {
+                    return Vec::new();
+                };
+                self.dialog = None;
+                self.select_group(group)
             }
-            Some(Dialog::Range(selected)) if (3..3 + RANGES.len()).contains(&at) => {
-                *selected = at - 3;
+            Some(Dialog::Range(_)) if (3..3 + RANGES.len()).contains(&at) => {
+                self.dialog = None;
+                self.select_range(at - 3)
             }
-            _ => return Vec::new(),
+            _ => Vec::new(),
         }
-        self.dialog_key(Key::Enter)
     }
 
     fn select_view(&mut self, view: usize) -> Vec<Request> {
@@ -1167,81 +1220,46 @@ impl Usage {
         }
     }
 
-    fn dialog_key(&mut self, key: Key) -> Vec<Request> {
+    fn dialog_key(&mut self, key: Key, keymap: &Keymap, prefixed: bool) -> Vec<Request> {
         let Some(dialog) = self.dialog.take() else {
             return Vec::new();
         };
-        let incidents = self.incidents.is_some();
         match dialog {
             Dialog::Group(mut select) => {
                 let options = self.group_options();
                 let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
                 let viewport = crate::dialog::dialog_viewport(self.size.get(), &list);
-                match select.key(key, &list, viewport) {
+                match select.bound_key(key, keymap, &list, viewport) {
                     crate::dialog::Outcome::Close => Vec::new(),
-                    crate::dialog::Outcome::Submit(index) if incidents => {
-                        let group = ["model", "agent"][index];
-                        let Some(state) = &mut self.incidents else {
-                            return Vec::new();
-                        };
-                        let changed = state.group != group || state.offset != 0;
-                        state.group = group;
-                        state.offset = 0;
-                        if changed {
-                            self.load_incidents(true)
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    crate::dialog::Outcome::Submit(index) => {
-                        let Some(view) = self.table_view() else {
-                            return Vec::new();
-                        };
-                        self.grouping = Some((view, GROUPS[index].0));
-                        self.page = Some((view, 0));
-                        self.load_report().into_iter().collect()
-                    }
+                    crate::dialog::Outcome::Submit(index) => self.select_group(index),
                     crate::dialog::Outcome::None => {
                         self.dialog = Some(Dialog::Group(select));
                         Vec::new()
                     }
                 }
             }
-            Dialog::Range(selected) => match key {
-                Key::Escape => Vec::new(),
-                Key::Enter if selected == 3 => {
-                    self.dialog = Some(Dialog::Custom(Editor::default()));
-                    Vec::new()
+            Dialog::Range(selected) => {
+                if key == Key::Escape {
+                    return Vec::new();
                 }
-                Key::Enter => [Range::All, Range::Last(7), Range::Last(30)]
-                    .into_iter()
-                    .nth(selected)
-                    .map(|range| self.change_range(range))
-                    .unwrap_or_default(),
-                Key::Up | Key::Ctrl('p') => {
-                    self.dialog = Some(Dialog::Range((selected + RANGES.len() - 1) % RANGES.len()));
-                    Vec::new()
-                }
-                Key::Down | Key::Ctrl('n') => {
-                    self.dialog = Some(Dialog::Range((selected + 1) % RANGES.len()));
-                    Vec::new()
-                }
-                Key::Home => {
-                    self.dialog = Some(Dialog::Range(0));
-                    Vec::new()
-                }
-                Key::End => {
-                    self.dialog = Some(Dialog::Range(RANGES.len() - 1));
-                    Vec::new()
-                }
-                _ => {
-                    self.dialog = Some(Dialog::Range(selected));
-                    Vec::new()
-                }
-            },
+                let last = RANGES.len() - 1;
+                let selected = match keymap.select(&key) {
+                    Some(SelectAction::Submit) => return self.select_range(selected),
+                    Some(SelectAction::Previous) => selected.checked_sub(1).unwrap_or(last),
+                    Some(SelectAction::Next) => (selected + 1) % RANGES.len(),
+                    Some(SelectAction::Home | SelectAction::PageDown) => 0,
+                    Some(SelectAction::End | SelectAction::PageUp) => last,
+                    None => selected,
+                };
+                self.dialog = Some(Dialog::Range(selected));
+                Vec::new()
+            }
             Dialog::Filter(field, mut value) => match key {
                 Key::Escape => Vec::new(),
-                Key::Enter => {
+                key if keymap
+                    .commands(prefixed, &key)
+                    .contains(&DIALOG_PROMPT_SUBMIT) =>
+                {
                     let Some(view) = self.table_view() else {
                         return Vec::new();
                     };
@@ -1262,16 +1280,21 @@ impl Usage {
             },
             Dialog::Custom(mut value) => match key {
                 Key::Escape => Vec::new(),
-                Key::Enter => match Range::parse(&value.text()) {
-                    Some(range) => self.change_range(range),
-                    None => {
-                        match &mut self.incidents {
-                            Some(state) => state.range_error = Some(RANGE_ERROR.into()),
-                            None => self.range_error = Some(RANGE_ERROR.into()),
+                key if keymap
+                    .commands(prefixed, &key)
+                    .contains(&DIALOG_PROMPT_SUBMIT) =>
+                {
+                    match Range::parse(&value.text()) {
+                        Some(range) => self.change_range(range),
+                        None => {
+                            match &mut self.incidents {
+                                Some(state) => state.range_error = Some(RANGE_ERROR.into()),
+                                None => self.range_error = Some(RANGE_ERROR.into()),
+                            }
+                            Vec::new()
                         }
-                        Vec::new()
                     }
-                },
+                }
                 key => {
                     value.edit(key);
                     self.dialog = Some(Dialog::Custom(value));
@@ -1293,6 +1316,18 @@ impl Usage {
         }
     }
 
+    fn select_range(&mut self, selected: usize) -> Vec<Request> {
+        if selected == RANGES.len() - 1 {
+            self.dialog = Some(Dialog::Custom(Editor::default()));
+            return Vec::new();
+        }
+        [Range::All, Range::Last(7), Range::Last(30)]
+            .into_iter()
+            .nth(selected)
+            .map(|range| self.change_range(range))
+            .unwrap_or_default()
+    }
+
     fn change_range(&mut self, range: Range) -> Vec<Request> {
         if let Some(state) = &mut self.incidents {
             state.range = range;
@@ -1305,6 +1340,26 @@ impl Usage {
         };
         self.range = range;
         self.range_error = None;
+        self.page = Some((view, 0));
+        self.load_report().into_iter().collect()
+    }
+
+    fn select_group(&mut self, index: usize) -> Vec<Request> {
+        if let Some(state) = &mut self.incidents {
+            let group = ["model", "agent"][index];
+            let changed = state.group != group || state.offset != 0;
+            state.group = group;
+            state.offset = 0;
+            return if changed {
+                self.load_incidents(true)
+            } else {
+                Vec::new()
+            };
+        }
+        let Some(view) = self.table_view() else {
+            return Vec::new();
+        };
+        self.grouping = Some((view, GROUPS[index].0));
         self.page = Some((view, 0));
         self.load_report().into_iter().collect()
     }
@@ -1583,7 +1638,7 @@ impl Usage {
         }]
     }
 
-    fn dialog_panel(&self, size: (usize, usize)) -> Option<Panel> {
+    fn dialog_panel(&self, size: (usize, usize), keymap: &Keymap) -> Option<Panel> {
         let dialog = self.dialog.as_ref()?;
         let (width, height) = size;
         let panel = width.min(98);
@@ -1683,10 +1738,15 @@ impl Usage {
                 if let Dialog::Filter(..) = dialog {
                     rows.push(Vec::new());
                 }
-                rows.push(vec![
-                    (6, span("Enter", TEXT), None),
-                    (11, span(" confirm", SUBDUED), None),
-                ]);
+                let submit = keymap.dialog_prompt_hint();
+                if submit.is_empty() {
+                    rows.push(Vec::new());
+                } else {
+                    rows.push(vec![
+                        (6, span(&submit, TEXT), None),
+                        (6 + cell_width(&submit), span(" confirm", SUBDUED), None),
+                    ]);
+                }
             }
             Dialog::Group(_) | Dialog::Details { .. } => {}
         }
@@ -1722,7 +1782,7 @@ impl Usage {
             .unwrap_or_default()
     }
 
-    pub(crate) fn frame(&self, size: (usize, usize), now: f64) -> Frame {
+    pub(crate) fn frame(&self, size: (usize, usize), now: f64, keymap: &Keymap) -> Frame {
         self.size.set(size);
         self.now.set(now);
         self.hits.borrow_mut().clear();
@@ -1783,7 +1843,7 @@ impl Usage {
             self.draw_stats(&mut canvas, top, bottom);
         }
         let mut frame = canvas.frame();
-        if let Some(panel) = self.dialog_panel(size) {
+        if let Some(panel) = self.dialog_panel(size, keymap) {
             crate::dialog::overlay(&mut frame, panel);
         }
         frame
@@ -4996,18 +5056,57 @@ mod tests {
             .and_then(|size| size.split_once('x'))
             .map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))
             .unwrap();
+        let keymap = Keymap::default();
         let now = number(&script["now"]);
         let exchanges = script["exchanges"].as_array().unwrap();
         let mut used = vec![false; exchanges.len()];
         let (mut usage, requests) = Usage::open();
         serve(name, exchanges, &mut used, &mut usage, requests);
         for key_name in script["keys"].as_array().unwrap() {
-            usage.frame((width, height), now);
-            let requests = usage.key(key(key_name.as_str().unwrap())).unwrap();
+            usage.frame((width, height), now, &keymap);
+            let requests = usage.key(key(key_name.as_str().unwrap()), &keymap).unwrap();
             serve(name, exchanges, &mut used, &mut usage, requests);
         }
-        let actual = encode(&usage.frame((width, height), now), (0, 0, width, height));
+        let actual = encode(
+            &usage.frame((width, height), now, &keymap),
+            (0, 0, width, height),
+        );
         compare(name, &fixture(&format!("{name}.panel")), &actual)
+    }
+
+    #[test]
+    fn usage_dashboard_reads_the_native_machine_scope() {
+        let location = Location {
+            directory: "/checkout".into(),
+            workspace_id: None,
+        };
+        for request in [
+            Request::Dashboard {
+                token: 1,
+                refresh: false,
+            },
+            Request::Report {
+                token: 1,
+                query: json!({}),
+            },
+            Request::Stats {
+                token: 1,
+                query: json!({}),
+                offset: None,
+            },
+        ] {
+            let (name, scope) = operation_scope(&request, &location);
+            assert_eq!(name, "usage.dashboard");
+            assert!(matches!(scope, Scope::Machine));
+            let descriptor = ycoding_protocol::OPERATIONS
+                .iter()
+                .find(|operation| operation.diagnostic_name == name)
+                .unwrap();
+            assert_eq!(
+                descriptor.scope,
+                ycoding_protocol::v5::ScopeKind::Machine as i32
+            );
+        }
     }
 
     #[test]
@@ -5028,41 +5127,54 @@ mod tests {
 
     #[test]
     fn mouse_leaves_the_route_and_drives_dialogs() {
+        let keymap = Keymap::default();
         let (mut usage, _) = Usage::open();
-        usage.frame((110, 40), 0.0);
-        assert!(usage.key(Key::Click { col: 50, row: 20 }).is_some());
-        assert!(usage.key(Key::Click { col: 100, row: 1 }).is_none());
-        usage.key(Key::Right);
-        usage.key(Key::Right);
-        usage.frame((110, 40), 0.0);
-        usage.key(Key::Char('f'));
+        usage.frame((110, 40), 0.0, &keymap);
         assert!(
             usage
-                .key(Key::Click { col: 20, row: 11 })
+                .key(Key::Click { col: 50, row: 20 }, &keymap)
+                .is_some()
+        );
+        assert!(
+            usage
+                .key(Key::Click { col: 100, row: 1 }, &keymap)
+                .is_none()
+        );
+        usage.key(Key::Right, &keymap);
+        usage.key(Key::Right, &keymap);
+        usage.frame((110, 40), 0.0, &keymap);
+        usage.key(Key::Char('f'), &keymap);
+        assert!(
+            usage
+                .key(Key::Click { col: 20, row: 11 }, &keymap)
                 .unwrap()
                 .is_empty()
         );
         assert!(usage.dialog.is_some());
-        assert!(usage.key(Key::Click { col: 100, row: 1 }).is_some());
+        assert!(
+            usage
+                .key(Key::Click { col: 100, row: 1 }, &keymap)
+                .is_some()
+        );
         assert!(usage.dialog.is_none());
-        usage.key(Key::Char('f'));
-        let requests = usage.key(Key::Click { col: 20, row: 14 }).unwrap();
+        usage.key(Key::Char('f'), &keymap);
+        let requests = usage.key(Key::Click { col: 20, row: 14 }, &keymap).unwrap();
         assert!(usage.dialog.is_none());
         assert_eq!(usage.range.label(), "Last 7 days");
         assert!(
             matches!(requests.as_slice(), [Request::Report { query, .. }] if query["from"].is_number())
         );
-        usage.key(Key::Char('b'));
-        usage.frame((110, 40), 0.0);
-        let requests = usage.key(Key::Click { col: 20, row: 19 }).unwrap();
+        usage.key(Key::Char('b'), &keymap);
+        usage.frame((110, 40), 0.0, &keymap);
+        let requests = usage.key(Key::Click { col: 20, row: 19 }, &keymap).unwrap();
         assert!(usage.dialog.is_none());
         assert!(
             matches!(requests.as_slice(), [Request::Report { query, .. }] if query["group"] == "provider-profile-model")
         );
-        usage.key(Key::Char('b'));
+        usage.key(Key::Char('b'), &keymap);
         assert!(
             usage
-                .key(Key::Click { col: 98, row: 12 })
+                .key(Key::Click { col: 98, row: 12 }, &keymap)
                 .unwrap()
                 .is_empty()
         );
@@ -5111,6 +5223,208 @@ mod tests {
         assert!(matches!(&app.modal, Modal::Usage(usage) if VIEWS[usage.view] == "models"));
         assert!(app.usage(Key::Escape, size).is_none());
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn usage_text_dialogs_honor_prompt_submit_without_remapping_the_range_picker() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(
+            json!({"keybinds":{"dialog.prompt.submit":"f8"}}),
+        ));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+
+        let submit = Key::Function(8, false);
+        let frame_contains = |app: &App, text| {
+            crate::view::frame(app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains(text))
+        };
+        app.usage(Key::Char('p'), size);
+        for character in "openai".chars() {
+            app.usage(Key::Char(character), size);
+        }
+        assert!(frame_contains(&app, "f8 confirm"));
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(frame_contains(&app, "f8 confirm"));
+        let requests = app.usage(submit.clone(), size).unwrap();
+        assert!(
+            matches!(requests.as_slice(), [Request::Report { query, .. }] if query["providerID"] == "openai")
+        );
+        assert!(!frame_contains(&app, "f8 confirm"));
+
+        app.usage(Key::Char('f'), size);
+        app.usage(Key::Up, size);
+        assert!(frame_contains(&app, "Custom UTC range"));
+        assert!(app.usage(submit.clone(), size).unwrap().is_empty());
+        assert!(frame_contains(&app, "Custom UTC range"));
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(frame_contains(&app, "Date range (UTC)"));
+        assert!(frame_contains(&app, "f8 confirm"));
+        for character in "2025-01-01..2025-01-03".chars() {
+            app.usage(Key::Char(character), size);
+        }
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        let requests = app.usage(submit, size).unwrap();
+        assert!(
+            matches!(requests.as_slice(), [Request::Report { query, .. }]
+            if query["from"].as_i64() == Some(1_735_689_600_000)
+                && query["to"].as_i64() == Some(1_735_862_400_000)
+                && query["providerID"] == "openai")
+        );
+        assert!(!frame_contains(&app, "f8 confirm"));
+    }
+
+    #[test]
+    fn usage_filter_and_date_prompts_confirm_with_their_own_leader_override() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(
+            json!({"keybinds":{"dialog.prompt.submit":"<leader>g"}}),
+        ));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+
+        let confirm = |app: &mut App| {
+            assert!(app.usage(Key::Ctrl('x'), size).unwrap().is_empty());
+            app.usage(Key::Char('g'), size).unwrap()
+        };
+        app.usage(Key::Char('p'), size);
+        assert!(
+            crate::view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("⌃x g confirm"))
+        );
+        app.usage(Key::Paste("openai".into()), size);
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(app.usage(Key::Ctrl('x'), size).unwrap().is_empty());
+        assert!(app.usage(Key::Char('r'), size).unwrap().is_empty());
+        assert!(matches!(confirm(&mut app).as_slice(),
+            [Request::Report { query, .. }] if query["providerID"] == "openai"));
+
+        app.usage(Key::Char('f'), size);
+        app.usage(Key::Up, size);
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        app.usage(Key::Paste("2025-01-01..2025-01-03".into()), size);
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(matches!(confirm(&mut app).as_slice(),
+            [Request::Report { query, .. }] if query["providerID"] == "openai"
+                && query["from"].as_i64() == Some(1_735_689_600_000)
+                && query["to"].as_i64() == Some(1_735_862_400_000)));
+    }
+
+    #[test]
+    fn usage_group_dialog_honors_shared_selection_bindings_and_mouse() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(json!({"keybinds":{
+            "dialog.select.next": "f8",
+            "dialog.select.submit": "f9",
+        }})));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+
+        crate::view::frame(&app, size);
+        assert!(app.usage(Key::Char('b'), size).unwrap().is_empty());
+        assert!(app.usage(Key::Down, size).unwrap().is_empty());
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(app.usage(Key::Function(8, false), size).unwrap().is_empty());
+        assert!(
+            matches!(app.usage(Key::Function(9, false), size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["group"] == "provider")
+        );
+
+        assert!(app.usage(Key::Char('b'), size).unwrap().is_empty());
+        crate::view::frame(&app, size);
+        let row = size.1 / 4 + crate::dialog::LIST_TOP;
+        assert!(
+            matches!(app.usage(Key::Click { col: 38, row }, size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["group"] == "model")
+        );
+    }
+
+    #[test]
+    fn usage_range_picker_honors_shared_selection_bindings_and_keeps_pointer_submit() {
+        use crate::{launch::Selection, session::App, settings::Settings};
+        let size = (110, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.apply_settings(Settings::with(json!({"keybinds":{
+            "dialog.select.next": "f8",
+            "dialog.select.submit": "f9",
+            "dialog.select.page_up": "f10",
+        }})));
+        app.usage(Key::Ctrl('x'), size);
+        assert!(app.usage(Key::Char('U'), size).is_some());
+        app.usage(Key::Right, size);
+        app.usage(Key::Right, size);
+        crate::view::frame(&app, size);
+
+        app.usage(Key::Char('f'), size);
+        assert!(app.usage(Key::Down, size).unwrap().is_empty());
+        assert!(app.usage(Key::Enter, size).unwrap().is_empty());
+        assert!(app.usage(Key::Function(8, false), size).unwrap().is_empty());
+        assert!(
+            matches!(app.usage(Key::Function(9, false), size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["from"].is_number())
+        );
+
+        app.usage(Key::Char('f'), size);
+        assert!(
+            app.usage(Key::Function(10, false), size)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(app.usage(Key::Function(9, false), size).unwrap().is_empty());
+        assert!(
+            crate::view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Date range (UTC)"))
+        );
+        app.usage(Key::Escape, size);
+
+        app.usage(Key::Char('f'), size);
+        let row = size.1 / 4 + 3;
+        assert!(
+            matches!(app.usage(Key::Click { col: 38, row }, size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["from"].is_null())
+        );
     }
 
     #[test]

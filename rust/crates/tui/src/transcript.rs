@@ -287,7 +287,11 @@ impl Transcript {
                         self.pending(id).filter(|pending| pending["type"] == "user")
                 {
                     let data = &pending["data"];
-                    self.messages.push(json!({"id":id,"type":"user","text":data["text"],"time":{"created":event["created"]}}));
+                    let mut message = json!({"id":id,"type":"user","text":data["text"],"time":{"created":event["created"]}});
+                    if let Some(files) = data.get("files") {
+                        message["files"] = files.clone();
+                    }
+                    self.messages.push(message);
                     self.promoted.insert(id.to_owned());
                 }
                 self.pending.retain(|item| field(item, "id") != input);

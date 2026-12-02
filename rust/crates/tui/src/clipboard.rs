@@ -2,6 +2,8 @@
 use std::process::Command;
 use std::{io, path::Path};
 
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct File {
     pub name: String,
@@ -74,7 +76,7 @@ fn read_path(path: &Path) -> Option<File> {
         _ => return None,
     };
     let info = std::fs::metadata(path).ok()?;
-    if !info.is_file() || info.len() > 20 * 1024 * 1024 {
+    if !info.is_file() || info.len() > MAX_ATTACHMENT_BYTES as u64 {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -85,7 +87,7 @@ fn read_path(path: &Path) -> Option<File> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(not(target_os = "macos"), test)))]
 fn files_from_paths(paths: &[std::path::PathBuf]) -> Option<Content> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let files: Option<Vec<_>> = paths
@@ -198,9 +200,24 @@ pub(crate) async fn upload(
         )
         .await
         .map_err(|_| io::Error::other("Attachment upload timed out"))?
-        .map_err(|error| io::Error::other(error.to_string()))
+        .map_err(upload_error)
     })
     .await
+}
+
+#[cfg(unix)]
+fn upload_error(error: ycoding_client::Error) -> io::Error {
+    if let ycoding_client::Error::Server { type_name, payload } = &error
+        && matches!(
+            type_name.as_str(),
+            "ycoding.v5.Connector_Error" | "ycoding.v5.InvalidRequestError"
+        )
+        && let Ok(value) = crate::wire::decode(payload.clone())
+        && let Some(message) = crate::wire::field(&value, "message")
+    {
+        return io::Error::other(message.to_owned());
+    }
+    io::Error::other(error)
 }
 
 #[cfg(unix)]
@@ -213,6 +230,7 @@ where
     Fut: std::future::Future<Output = io::Result<ycoding_client::Domain>>,
 {
     use ycoding_client::Domain;
+    const CHUNK_BYTES: usize = 21_000;
     let mut output = Vec::new();
     for file in files {
         if file.bytes.is_empty() {
@@ -231,8 +249,10 @@ where
             &random[20..32]
         );
         let mut uri = None;
-        for (index, data) in file.bytes.chunks(21_000).enumerate() {
-            let last = (index + 1) * 21_000 >= file.bytes.len();
+        for (index, data) in file.bytes.chunks(CHUNK_BYTES).enumerate() {
+            let offset = index * CHUNK_BYTES;
+            let sent = offset + data.len();
+            let last = sent == file.bytes.len();
             let payload = Domain::Object(vec![
                 ("uploadID".encode_utf16().collect(), wire_string(&id)),
                 (
@@ -241,7 +261,7 @@ where
                 ),
                 (
                     "offset".encode_utf16().collect(),
-                    Domain::Number((index * 21_000) as f64),
+                    Domain::Number(offset as f64),
                 ),
                 ("last".encode_utf16().collect(), Domain::Bool(last)),
                 (
@@ -250,10 +270,13 @@ where
                 ),
             ]);
             let request = Domain::Object(vec![("payload".encode_utf16().collect(), payload)]);
-            let response = call(request).await?;
+            let value = crate::wire::decode(call(request).await?)?;
             if last {
-                let value = crate::wire::decode(response)?;
                 uri = value["uri"].as_str().map(str::to_owned);
+            } else if value["received"].as_u64() != Some(sent as u64) {
+                return Err(io::Error::other(
+                    "Attachment upload chunk was not acknowledged",
+                ));
             }
         }
         let expected = format!("ycoding-upload://{id}");
@@ -270,7 +293,12 @@ fn wire_string(value: &str) -> ycoding_client::Domain {
     ycoding_client::Domain::Text(value.encode_utf16().collect())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub(crate) fn read() -> io::Result<Content> {
+    read_macos(None)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn read() -> io::Result<Content> {
     let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
     match clipboard.get().file_list() {
@@ -284,13 +312,7 @@ pub(crate) fn read() -> io::Result<Content> {
     }
     match clipboard.get_image() {
         Ok(image) => return image_file(image),
-        Err(arboard::Error::ContentNotAvailable) =>
-        {
-            #[cfg(target_os = "macos")]
-            if let Some(image) = png_clipboard()? {
-                return Ok(image);
-            }
-        }
+        Err(arboard::Error::ContentNotAvailable) => {}
         Err(error) => return Err(io::Error::other(error)),
     }
     match clipboard.get_text() {
@@ -300,30 +322,7 @@ pub(crate) fn read() -> io::Result<Content> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn png_clipboard() -> io::Result<Option<Content>> {
-    let script = r#"ObjC.import('AppKit'); function run() { const data = $.NSPasteboard.generalPasteboard.dataForType($.NSPasteboardTypePNG); return data.isNil() ? '' : ObjC.unwrap(data.base64EncodedStringWithOptions(0)); }"#;
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", script])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("Clipboard image read failed"));
-    }
-    let encoded = std::str::from_utf8(&output.stdout)
-        .map_err(io::Error::other)?
-        .trim();
-    if encoded.is_empty() {
-        return Ok(None);
-    }
-    let bytes = decode_base64(encoded)?;
-    Ok(Some(Content::Files(vec![File {
-        name: "clipboard.png".into(),
-        mime: "image/png",
-        bytes,
-    }])))
-}
-
-#[cfg(unix)]
+#[cfg(all(unix, any(not(target_os = "macos"), test)))]
 fn image_file(image: arboard::ImageData<'_>) -> io::Result<Content> {
     let width = u32::try_from(image.width).map_err(io::Error::other)?;
     let height = u32::try_from(image.height).map_err(io::Error::other)?;
@@ -345,7 +344,7 @@ fn image_file(image: arboard::ImageData<'_>) -> io::Result<Content> {
             .write_image_data(&image.bytes)
             .map_err(io::Error::other)?;
     }
-    if bytes.len() > 20 * 1024 * 1024 {
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(io::Error::other("Clipboard image too large"));
     }
     Ok(Content::Files(vec![File {
@@ -355,37 +354,49 @@ fn image_file(image: arboard::ImageData<'_>) -> io::Result<Content> {
     }]))
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn read_macos(name: Option<&str>) -> io::Result<Content> {
     let script = r#"
 ObjC.import('AppKit');
 function run(argv) {
-const board = argv.length ? $.NSPasteboard.pasteboardWithName(argv[0]) : $.NSPasteboard.generalPasteboard;
-const only = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
-const files = board.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), only);
-if (!files.isNil() && files.count > 0) {
-  const urls = [];
-  for (let i = 0; i < files.count; i++) urls.push(ObjC.unwrap(files.objectAtIndex(i).absoluteString));
-  return JSON.stringify({text: urls.join('\n')});
-} else {
+  const board = argv.length > 1 ? $.NSPasteboard.pasteboardWithName(argv[1]) : $.NSPasteboard.generalPasteboard;
+  const only = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
+  const files = board.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), only);
+  if (!files.isNil() && files.count > 0) {
+    const urls = [];
+    for (let i = 0; i < files.count; i++) urls.push(ObjC.unwrap(files.objectAtIndex(i).absoluteString));
+    return JSON.stringify({text: urls.join('\n')});
+  }
   let png = board.dataForType($.NSPasteboardTypePNG);
-  if (png.isNil()) {
-    const images = board.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSImage), $.NSDictionary.dictionary);
-    if (!images.isNil() && images.count > 0) {
-      const bitmap = $.NSBitmapImageRep.imageRepWithData(images.objectAtIndex(0).TIFFRepresentation);
+  if (png.isNil() || Number(png.length) === 0) {
+    const types = board.types;
+    const imageTypes = $.NSImage.imageTypes;
+    for (let i = 0; !types.isNil() && i < types.count; i++) {
+      const type = types.objectAtIndex(i);
+      if (!imageTypes.containsObject(type)) continue;
+      const data = board.dataForType(type);
+      if (data.isNil() || Number(data.length) === 0) continue;
+      const image = $.NSImage.alloc.initWithData(data);
+      if (image.isNil()) continue;
+      const tiff = image.TIFFRepresentation;
+      if (tiff.isNil()) continue;
+      const bitmap = $.NSBitmapImageRep.imageRepWithData(tiff);
       if (!bitmap.isNil()) png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+      if (!png.isNil() && png.length > 0) break;
     }
   }
-  if (!png.isNil() && png.length > 0) return JSON.stringify({image: ObjC.unwrap(png.base64EncodedStringWithOptions(0))});
-  else {
-    const text = board.stringForType($.NSPasteboardTypeString);
-    return JSON.stringify({text: text.isNil() ? '' : ObjC.unwrap(text)});
+  if (!png.isNil() && png.length > 0) {
+    if (png.length > Number(argv[0])) return JSON.stringify({imageTooLarge: true});
+    return JSON.stringify({image: ObjC.unwrap(png.base64EncodedStringWithOptions(0))});
   }
-}
+  const text = board.stringForType($.NSPasteboardTypeString);
+  return JSON.stringify({text: text.isNil() ? '' : ObjC.unwrap(text)});
 }
 "#;
     let mut command = Command::new("/usr/bin/osascript");
-    command.args(["-l", "JavaScript", "-e", script]);
+    command
+        .args(["-l", "JavaScript", "-e", script])
+        .arg(MAX_ATTACHMENT_BYTES.to_string());
     if let Some(name) = name {
         command.arg(name);
     }
@@ -396,9 +407,12 @@ if (!files.isNil() && files.count > 0) {
     parse_macos(&output.stdout)
 }
 
-#[cfg(test)]
+#[cfg(target_os = "macos")]
 pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
     let value: serde_json::Value = serde_json::from_slice(output).map_err(io::Error::other)?;
+    if value["imageTooLarge"] == true {
+        return Err(io::Error::other("Clipboard image too large"));
+    }
     if let Some(encoded) = value["image"].as_str() {
         let bytes = decode_base64(encoded)?;
         return Ok(Content::Files(vec![File {
@@ -412,7 +426,7 @@ pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
     ))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut bits = 0u32;
@@ -433,7 +447,7 @@ fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
             count -= 8;
             output.push((bits >> count) as u8);
             bits &= (1 << count) - 1;
-            if output.len() > 20 * 1024 * 1024 {
+            if output.len() > MAX_ATTACHMENT_BYTES {
                 return Err(io::Error::other("Clipboard image too large"));
             }
         }
@@ -477,12 +491,10 @@ mod tests {
 
     #[test]
     fn multiple_file_urls_become_ordered_attachments_and_text_is_preserved() {
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(format!(
-                "clipboard-files-{}",
-                crate::launch::random_hex().unwrap()
-            ));
+        let directory = std::env::temp_dir().join(format!(
+            "clipboard-files-{}",
+            crate::launch::random_hex().unwrap()
+        ));
         std::fs::create_dir_all(&directory).unwrap();
         let first = directory.join("one file.pdf");
         let second = directory.join("two file.png");
@@ -519,11 +531,10 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_named_pasteboard_reads_files_image_and_utf8_text() {
+    fn macos_named_pasteboard_prefers_files_exact_png_converted_image_and_text() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
         let name = crate::session::new_id("ycoding-clipboard-test").unwrap();
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(&name);
+        let directory = std::env::temp_dir().join(&name);
         std::fs::create_dir_all(&directory).unwrap();
         let first = directory.join("one file.pdf");
         let second = directory.join("two file.pdf");
@@ -533,41 +544,53 @@ mod tests {
 ObjC.import('AppKit');
 function run(argv) {
   const board = $.NSPasteboard.pasteboardWithName(argv[0]);
+  const kind = argv[1];
+  const png = $.NSData.alloc.initWithBase64EncodedStringOptions(argv[4], 0);
   board.clearContents;
-  if (argv[1] === 'files') {
+  if (kind === 'files') {
     const urls = $.NSMutableArray.array;
     urls.addObject($.NSURL.fileURLWithPath(argv[2]));
     urls.addObject($.NSURL.fileURLWithPath(argv[3]));
-    board.writeObjects(urls);
-  } else if (argv[1] === 'image' || argv[1] === 'tiff') {
-    const data = $.NSData.alloc.initWithBase64EncodedStringOptions('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 0);
-    if (argv[1] === 'tiff') {
-      const bitmap = $.NSBitmapImageRep.imageRepWithData(data);
-      board.setDataForType(bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypeTIFF, $.NSDictionary.dictionary), $.NSPasteboardTypeTIFF);
-    } else board.setDataForType(data, $.NSPasteboardTypePNG);
-  } else {
-    board.setStringForType('héllo 世界', $.NSPasteboardTypeString);
+    if (!board.writeObjects(urls)) throw Error('Could not write fixture URLs');
   }
+  if (kind === 'files' || kind === 'png') {
+    if (!board.setDataForType(png, $.NSPasteboardTypePNG)) throw Error('Could not write fixture PNG');
+  }
+  if (kind === 'oversized') {
+    const large = $.NSMutableData.dataWithLength(Number(argv[5]) + 1);
+    if (!board.setDataForType(large, $.NSPasteboardTypePNG)) throw Error('Could not write oversized PNG fixture');
+  }
+  if (kind === 'png' || kind === 'text') {
+    const malformed = $('not a TIFF').dataUsingEncoding($.NSUTF8StringEncoding);
+    if (!board.setDataForType(malformed, $.NSPasteboardTypeTIFF)) throw Error('Could not write malformed TIFF fixture');
+  }
+  if (kind === 'tiff') {
+    const bitmap = $.NSBitmapImageRep.imageRepWithData(png);
+    if (!board.setDataForType($.NSData.data, $.NSPasteboardTypePNG) ||
+        !board.setDataForType(bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypeTIFF, $.NSDictionary.dictionary), $.NSPasteboardTypeTIFF)) {
+      throw Error('Could not write TIFF fixture with empty PNG flavor');
+    }
+  }
+  if (!board.setStringForType('héllo 世界', $.NSPasteboardTypeString)) throw Error('Could not write fixture text');
 }
 "#;
-        let set = |kind: &str| {
-            assert!(
-                Command::new("/usr/bin/osascript")
-                    .args(["-l", "JavaScript", "-e", script, &name, kind])
-                    .arg(&first)
-                    .arg(&second)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            read_macos(Some(&name)).unwrap()
+        let set = |kind: &str| -> io::Result<Content> {
+            let output = Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", script, &name, kind])
+                .arg(&first)
+                .arg(&second)
+                .arg(PNG)
+                .arg(MAX_ATTACHMENT_BYTES.to_string())
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ));
+            }
+            read_macos(Some(&name))
         };
-        let files = set("files");
-        let image = set("image");
-        let tiff = set("tiff");
-        let text = set("text");
-        write_macos("{\\rtf héllo 世界}", Some(&name)).unwrap();
-        let copied = read_macos(Some(&name)).unwrap();
+        let [files, image, tiff, text, oversized] =
+            ["files", "png", "tiff", "text", "oversized"].map(set);
         let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
         assert!(
             Command::new("/usr/bin/osascript")
@@ -579,7 +602,7 @@ function run(argv) {
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
         std::fs::remove_dir(directory).unwrap();
-        let Content::Files(files) = files else {
+        let Content::Files(files) = files.unwrap() else {
             panic!("files")
         };
         assert_eq!(
@@ -589,16 +612,19 @@ function run(argv) {
                 .collect::<Vec<_>>(),
             vec![b"one".as_slice(), b"two".as_slice()]
         );
-        let Content::Files(image) = image else {
+        let Content::Files(image) = image.unwrap() else {
             panic!("image")
         };
-        assert!(image[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        let Content::Files(tiff) = tiff else {
-            panic!("tiff")
+        assert_eq!(image[0].bytes, decode_base64(PNG).unwrap());
+        let Content::Files(tiff) = tiff.unwrap() else {
+            panic!("expected a converted image despite the empty PNG flavor")
         };
         assert!(tiff[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(text, Content::Text("héllo 世界".into()));
-        assert_eq!(copied, Content::Text("{\\rtf héllo 世界}".into()));
+        assert_eq!(text.unwrap(), Content::Text("héllo 世界".into()));
+        assert_eq!(
+            oversized.unwrap_err().to_string(),
+            "Clipboard image too large"
+        );
     }
 
     #[test]
@@ -627,11 +653,29 @@ function run(argv) {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_text_copy_round_trips_unicode_on_named_pasteboard() {
+    fn macos_text_copy_round_trips_plain_text_on_named_pasteboard() {
         let name = crate::session::new_id("ycoding-clipboard-write-test").unwrap();
-        let text = "Synthetic héllo 世界 😀\nsecond line";
-        write_macos(text, Some(&name)).unwrap();
-        let copied = read_macos(Some(&name)).unwrap();
+        let texts = ["{\\rtf héllo 世界 😀}\nsecond line\n", ""];
+        let read = r#"
+ObjC.import('AppKit');
+function run(argv) {
+  const board = $.NSPasteboard.pasteboardWithName(argv[0]);
+  const text = board.stringForType($.NSPasteboardTypeString);
+  return JSON.stringify(text.isNil() ? null : ObjC.unwrap(text));
+}
+"#;
+        let copied = texts.map(|text| {
+            write_macos(text, Some(&name))?;
+            let output = Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", read, &name])
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ));
+            }
+            serde_json::from_slice::<String>(&output.stdout).map_err(io::Error::other)
+        });
         let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
         assert!(
             Command::new("/usr/bin/osascript")
@@ -640,7 +684,7 @@ function run(argv) {
                 .unwrap()
                 .success()
         );
-        assert_eq!(copied, Content::Text(text.into()));
+        assert_eq!(copied.map(Result::unwrap), texts);
     }
 
     #[cfg(target_os = "macos")]
@@ -651,9 +695,14 @@ function run(argv) {
             let mut failure = Command::new("/bin/sh");
             failure.args([
                 "-c",
-                "printf clipboard_stdout_marker; printf clipboard_stderr_marker >&2; exit 7",
+                "cat >/dev/null; printf clipboard_stdout_marker; printf clipboard_stderr_marker >&2; exit 7",
             ]);
-            assert!(write_macos_process(failure, "synthetic").is_err());
+            assert_eq!(
+                write_macos_process(failure, "synthetic")
+                    .unwrap_err()
+                    .to_string(),
+                "Clipboard write failed"
+            );
             let mut success = Command::new("/bin/sh");
             success.args(["-c", "cat >/dev/null; exit 0"]);
             assert!(write_macos_process(success, "héllo 世界\n😀").is_ok());
@@ -702,7 +751,7 @@ function run(argv) {
         let file = File {
             name: "image.png".into(),
             mime: "image/png",
-            bytes: vec![7; 21_001],
+            bytes: vec![7; 42_001],
         };
         let calls = Rc::new(RefCell::new(Vec::new()));
         let result = upload_with(&[file], |request| {
@@ -743,7 +792,9 @@ function run(argv) {
                 Ok(if *last {
                     crate::wire::encode(serde_json::json!({"uri":format!("ycoding-upload://{id}")}))
                 } else {
-                    crate::wire::encode(serde_json::json!({"received":bytes.len()}))
+                    crate::wire::encode(
+                        serde_json::json!({"received":*offset as usize + bytes.len()}),
+                    )
                 })
             }
         })
@@ -751,7 +802,11 @@ function run(argv) {
         .unwrap();
         assert_eq!(
             *calls.borrow(),
-            vec![(0, 0, false, 21_000), (1, 21_000, true, 1)]
+            vec![
+                (0, 0, false, 21_000),
+                (1, 21_000, false, 21_000),
+                (2, 42_000, true, 1)
+            ]
         );
         assert_eq!(result[0]["name"], "image.png");
         assert!(
@@ -760,5 +815,55 @@ function run(argv) {
                 .unwrap()
                 .starts_with("ycoding-upload://")
         );
+    }
+
+    #[tokio::test]
+    async fn upload_stops_before_the_next_chunk_after_a_wrong_cumulative_receipt() {
+        let file = File {
+            name: "image.png".into(),
+            mime: "image/png",
+            bytes: vec![7; 42_001],
+        };
+        let mut calls = 0;
+        let error = upload_with(&[file], |_| {
+            calls += 1;
+            std::future::ready(Ok(crate::wire::encode(
+                serde_json::json!({"received":21_000}),
+            )))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            error.to_string(),
+            "Attachment upload chunk was not acknowledged"
+        );
+    }
+
+    #[test]
+    fn upload_error_reports_public_rejection_messages() {
+        use ycoding_client::Error;
+        for (name, message) in [
+            (
+                "ycoding.v5.Connector_Error",
+                "Attachment exceeds the upload size limit",
+            ),
+            (
+                "ycoding.v5.InvalidRequestError",
+                "Invalid attachment upload chunk",
+            ),
+        ] {
+            let error = Error::Server {
+                type_name: name.into(),
+                payload: crate::wire::encode(serde_json::json!({"message":message})),
+            };
+            assert_eq!(upload_error(error).to_string(), message);
+        }
+        let error = Error::Server {
+            type_name: "ycoding.v5.Connector_Error".into(),
+            payload: crate::wire::encode(serde_json::json!({})),
+        };
+        let fallback = error.to_string();
+        assert_eq!(upload_error(error).to_string(), fallback);
     }
 }

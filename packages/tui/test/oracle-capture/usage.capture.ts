@@ -292,6 +292,14 @@ test("models sort name", () => capture("models-name", 160, 40, {}, ["right", "ri
 test("models empty", () => capture("models-empty", 160, 40, { rows: [] }, ["right", "right"]), 40_000)
 test("models error", () => capture("models-error", 160, 40, { reportStatus: "error" }, ["right", "right"]), 40_000)
 test("daily", () => capture("daily", 160, 40, {}, ["right", "right", "right"]), 40_000)
+for (const [name, next] of [
+  ["hourly", 4], ["monthly", 5], ["sessions", 6], ["projects", 7], ["agents", 9], ["prompts", 10],
+] as const) {
+  test(`all views: ${name}`, () => {
+    const keys = next <= 6 ? Array(next).fill("right") : Array(13 - next).fill("left")
+    return capture(name, 110, 40, {}, keys)
+  }, 40_000)
+}
 test("tasks", () => capture("tasks", 160, 40, {}, ["backtab", "backtab"]), 40_000)
 test("nav window", () => capture("nav-tasks", 80, 24, {}, ["backtab", "backtab"]), 40_000)
 test("nav wrap", () => capture("nav-wrap", 110, 40, {}, ["right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right"]), 40_000)

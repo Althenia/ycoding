@@ -1,28 +1,4 @@
-#[path = "../src/commands.rs"]
-#[allow(dead_code)]
-mod commands;
-#[path = "../src/keyboard.rs"]
-#[allow(dead_code)]
-mod keyboard;
-#[path = "../src/management.rs"]
-#[allow(dead_code)]
-mod management;
-#[path = "../src/palette.rs"]
-#[allow(dead_code)]
-mod palette;
-#[path = "../src/presentation.rs"]
-#[allow(dead_code)]
-mod presentation;
-#[path = "../src/slash.rs"]
-#[allow(dead_code)]
-mod slash;
-#[path = "../src/ui.rs"]
-#[allow(dead_code)]
-mod ui;
-#[path = "../src/view.rs"]
-#[allow(dead_code)]
-mod view;
-use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
+use crate::{commands, management, palette, slash, ui, view};
 
 use palette::{
     Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,
@@ -38,6 +14,7 @@ fn untrusted_transcript_actions_are_plain_text_and_unsupported_commands_are_refu
     let message = ui::Message {
         id: "msg_fixture".into(),
         created: 1,
+        streaming: false,
         author: "assistant".into(),
         text: String::new(),
         from_user: false,
@@ -492,6 +469,7 @@ fn composer_suggestions_merge_commands_and_skills_without_duplicates() {
         [
             (SuggestionKind::Local, "/compact", "/compact "),
             (SuggestionKind::Local, "/summarize", "/summarize "),
+            (SuggestionKind::Local, "/companion", "/companion "),
             (SuggestionKind::Local, "/keep-awake", "/keep-awake "),
         ]
     );
@@ -530,8 +508,19 @@ fn composer_suggestions_merge_commands_and_skills_without_duplicates() {
 fn native_effects_cover_navigation_find_models_rail_and_quit() {
     use palette::{Effect, SessionTool, native_actions, shortcut_effect};
     use ui::Intent;
-    let rows = [row("ses_a", "Alpha")];
+    let idle = [row("ses_a", "Alpha")];
+    let mut rows = idle.clone();
+    rows[0].running = true;
     let owner = session_owner("ses_a");
+    let idle_scope = commands::Scope {
+        revision: Some(4),
+        session: Some(&idle[0]),
+    };
+    let idle_actions = native_actions(actions(&context(&idle, Some(&owner))), &idle_scope);
+    assert!(idle_actions.iter().all(|action| !matches!(
+        action.id.as_str(),
+        "session-interrupt" | "command-background"
+    )));
     let scope = commands::Scope {
         revision: Some(4),
         session: Some(&rows[0]),
@@ -548,6 +537,8 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         "command-models",
         "command-archive",
         "command-background",
+        "command-defer",
+        "session-interrupt",
         "command-parent",
         "command-next-child",
         "command-previous-child",
@@ -559,6 +550,8 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         "command-session-actions",
         "command-processes",
         "command-plugins",
+        "command-connect",
+        "command-mcp",
         "command-remote",
         "command-browser",
         "command-stash",
@@ -571,21 +564,29 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         "command-companion",
         "toggle-companion",
         "machine-backend",
+        "check-for-updates",
     ] {
         assert!(ids.contains(&id), "{id}");
     }
-    for id in [
-        "command-help",
-        "command-mcp",
-        "branch-diff",
-        "check-for-updates",
-    ] {
+    for id in ["command-help", "branch-diff"] {
         assert!(!ids.contains(&id), "{id}");
     }
     let effect = |id: &str| {
         let action = list.iter().find(|action| action.id == id).unwrap();
         palette::effect(&action.run, &scope)
     };
+    assert_eq!(
+        effect("check-for-updates"),
+        Some(Effect::Intent(Box::new(Intent::CheckForUpdates)))
+    );
+    assert_eq!(
+        effect("command-connect"),
+        Some(Effect::Panel(management::Tab::Providers))
+    );
+    assert_eq!(
+        effect("command-mcp"),
+        Some(Effect::Panel(management::Tab::Mcp))
+    );
     assert_eq!(
         effect("new-chat"),
         Some(Effect::Intent(Box::new(Intent::NewChat)))
@@ -626,8 +627,44 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
     );
     assert_eq!(
         effect("command-background"),
-        Some(Effect::Note("This Session is not running.".into()))
+        Some(Effect::ManageSession(ui::SessionManage::Background))
     );
+    assert_eq!(
+        effect("session-interrupt"),
+        Some(Effect::Intent(Box::new(Intent::Stop {
+            revision: 4,
+            session_id: "ses_a".into(),
+        })))
+    );
+    assert_eq!(
+        effect("command-defer"),
+        Some(Effect::ManageSession(ui::SessionManage::Defer))
+    );
+    assert!(palette::steer_draft(&idle_scope).is_none());
+    let steer = palette::steer_draft(&scope).unwrap();
+    assert_eq!(
+        palette::effect(&steer.run, &scope),
+        Some(Effect::SteerDraft)
+    );
+    assert_eq!(
+        palette::effect(
+            &steer.run,
+            &commands::Scope {
+                revision: Some(5),
+                ..scope
+            }
+        ),
+        None
+    );
+    let different = row("ses_elsewhere", "Different Session");
+    let changed_owner = commands::Scope {
+        revision: Some(4),
+        session: Some(&different),
+    };
+    for id in ["session-interrupt", "command-background", "command-defer"] {
+        let action = list.iter().find(|action| action.id == id).unwrap();
+        assert_eq!(palette::effect(&action.run, &changed_owner), None);
+    }
     assert_eq!(effect("toggle-animations"), Some(Effect::ToggleAnimations));
     for (id, change) in [
         ("command-archive", ui::SessionManage::Archive),

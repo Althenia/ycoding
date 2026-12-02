@@ -6,11 +6,13 @@ pub(super) struct RequestEditor {
     pub item: ui::PendingRequest,
     values: HashMap<usize, AnswerValue>,
     opener: Option<FocusHandle>,
+    prior_pane: Pane,
+    child_failure: Option<String>,
 }
 
 impl Desktop {
     pub(super) fn open_request(&mut self, key: RequestKey, window: &mut Window, cx: &mut App) {
-        if self.sent_requests.contains(&key) {
+        if self.sent_requests.contains(&key) || self.sent_child_answers.contains(&key) {
             self.notice =
                 Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
             return;
@@ -18,17 +20,55 @@ impl Desktop {
         let Some(item) = key.current(&self.state).cloned() else {
             return;
         };
+        let child = matches!(item.kind, RequestKind::ChildQuestion { .. });
+        if child && view::child_answer_blocked(&self.state) {
+            return;
+        }
+        if child
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|editor| editor.key == key)
+        {
+            if let Some(input) = self.inputs.get("request-field-child") {
+                window.focus(&input.focus_handle(cx), cx);
+            }
+            return;
+        }
+        if !child && self.inline_child_answer_open() {
+            self.suspended_answer = self.request.take();
+            self.suspended_answer_field = self.inputs.remove("request-field-child");
+        }
         self.close_request();
-        self.pane = Pane::Requests;
+        let prior_pane = self.pane;
+        if !child {
+            self.pane = Pane::Requests;
+        }
         self.find = false;
         let opener = window.focused(cx);
         self.request = Some(RequestEditor {
-            key,
+            key: key.clone(),
             item,
             values: HashMap::new(),
             opener,
+            prior_pane,
+            child_failure: None,
         });
-        window.focus(&self.focus, cx);
+        if child {
+            self.field(
+                "request-field-child",
+                "Enter answer",
+                "",
+                Some(Action::Form(key)),
+                window,
+                cx,
+            );
+            if let Some(input) = self.inputs.get("request-field-child") {
+                window.focus(&input.focus_handle(cx), cx);
+            }
+        } else {
+            window.focus(&self.focus, cx);
+        }
     }
 
     pub(super) fn close_request(&mut self) {
@@ -43,6 +83,13 @@ impl Desktop {
             .as_mut()
             .and_then(|request| request.opener.take());
         self.close_request();
+        if let Some(answer) = self.suspended_answer.take() {
+            self.pane = answer.prior_pane;
+            self.request = Some(answer);
+            if let Some(input) = self.suspended_answer_field.take() {
+                self.inputs.insert("request-field-child".into(), input);
+            }
+        }
         window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
     }
 
@@ -53,7 +100,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.sent_requests.contains(&key) {
+        if self.sent_requests.contains(&key) || self.sent_child_answers.contains(&key) {
             return;
         }
         if !self.request.as_ref().is_some_and(|request| {
@@ -62,17 +109,176 @@ impl Desktop {
             self.notice = Some("The request changed. Open it again before answering.".into());
             return;
         }
+        let child = matches!(decision, Decision::ChildQuestion { .. });
         let Some(intent) = view::decide(&self.state, &key, decision) else {
             self.notice =
                 Some("Check the answer fields or refresh this request before submitting.".into());
             return;
         };
         if self.write(intent) {
+            if child {
+                self.sent_child_answers.push(key);
+                if let Some(editor) = &mut self.request {
+                    editor.child_failure = None;
+                }
+                return;
+            }
             self.sent_requests.push(key);
             self.notice =
                 Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
             self.dismiss_request(window, cx);
         }
+    }
+
+    pub(super) fn focus_worker_answer(&mut self, window: &mut Window, cx: &mut App) {
+        if self.state.page != ui::Page::Chat
+            || self.pane != Pane::Transcript
+            || self.request.is_some()
+            || self.palette.is_open()
+            || self.find
+            || self.dialog
+            || self.tools.is_some()
+            || self.system.is_some()
+            || view::child_answer_blocked(&self.state)
+        {
+            return;
+        }
+        let Some((revision, selected)) = self
+            .state
+            .connection
+            .revision()
+            .zip(self.state.chat.session.as_ref().map(|session| &session.id))
+        else {
+            return;
+        };
+        let Some(item) =
+            view::visible(&self.state.chat.requests, Some(revision)).and_then(|items| {
+                items.iter().find(|item| {
+                    &item.owner_session_id == selected
+                        && matches!(item.kind, RequestKind::ChildQuestion { .. })
+                })
+            })
+        else {
+            return;
+        };
+        let key = RequestKey::new(revision, item);
+        if self.prompted_child_answer.as_ref() != Some(&key)
+            && !self.sent_child_answers.contains(&key)
+        {
+            self.prompted_child_answer = Some(key.clone());
+            self.open_request(key, window, cx);
+        }
+    }
+
+    pub(super) fn inline_child_answer_open(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.item.kind, RequestKind::ChildQuestion { .. }))
+    }
+
+    pub(super) fn settle_child_answer(
+        &mut self,
+        result: ui::ChildAnswerResult,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let key = RequestKey {
+            revision: result.revision,
+            owner_session_id: result.owner_session_id,
+            id: result.request_id,
+        };
+        if !self.sent_child_answers.contains(&key) {
+            return;
+        }
+        if matches!(
+            result.outcome,
+            Err(crate::workspace::WorkspaceError::NotSent(_))
+        ) {
+            self.sent_child_answers
+                .retain(|candidate| candidate != &key);
+        }
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|editor| editor.key == key)
+        {
+            match result.outcome {
+                Ok(()) => {
+                    self.notice = Some("Answer accepted".into());
+                    self.dismiss_request(window, cx);
+                }
+                Err(error) => {
+                    if let Some(editor) = &mut self.request {
+                        editor.child_failure = Some(error.to_string());
+                    }
+                }
+            }
+        } else if let Some(editor) = self
+            .suspended_answer
+            .as_mut()
+            .filter(|editor| editor.key == key)
+        {
+            match result.outcome {
+                Ok(()) => {
+                    self.suspended_answer = None;
+                    self.suspended_answer_field = None;
+                }
+                Err(error) => editor.child_failure = Some(error.to_string()),
+            }
+        }
+    }
+
+    pub(super) fn inline_child_answer(&mut self, window: &mut Window, cx: &mut App) -> Option<Div> {
+        let editor = self
+            .request
+            .as_ref()
+            .filter(|editor| matches!(editor.item.kind, RequestKind::ChildQuestion { .. }))?;
+        let key = editor.key.clone();
+        let stale = key.current(&self.state) != Some(&editor.item);
+        let blocked = view::child_answer_blocked(&self.state);
+        let refreshing = matches!(self.state.chat.requests, Read::Loading);
+        let sent = self.sent_child_answers.contains(&key);
+        let failure = editor.child_failure.clone();
+        let question = editor.item.clone();
+        let field = self.field(
+            "request-field-child",
+            "Enter answer",
+            "",
+            Some(Action::Form(key.clone())),
+            window,
+            cx,
+        );
+        if let Some(input) = self.inputs.get("request-field-child") {
+            input.set_editable(!sent && (!blocked || refreshing));
+        }
+        let mut panel = column()
+            .flex_none()
+            .child(gpui_view::ChildQuestion {
+                row: question,
+                editing: true,
+            })
+            .child(field)
+            .child(self.button("cancel-child-answer", "Cancel", None, Action::CloseRequest));
+        if let Some(failure) = failure {
+            panel = panel.child(failure);
+        } else if sent {
+            panel = panel.child("Sending answer…");
+        } else if refreshing {
+            panel = panel.child("Refreshing question…");
+        } else if blocked && !stale {
+            panel = panel.child("Resolve the pending review before answering.");
+        } else if stale {
+            panel = panel.child("The question changed. Your draft is still here.");
+        }
+        if !sent && !blocked && !stale {
+            panel = panel.child(self.button(
+                "send-child-answer",
+                "Send answer",
+                None,
+                Action::Form(key),
+            ));
+        }
+        Some(panel)
     }
 
     pub(super) fn request_choice(&mut self, index: usize, choice: String, multiple: bool) {
@@ -200,6 +406,17 @@ impl Desktop {
                     Decision::Question(answers)
                 })
             }
+            K::ChildQuestion { parent_id } => {
+                let text = self.field_text("request-field-child");
+                if text.trim().is_empty() {
+                    Err(())
+                } else {
+                    Ok(Decision::ChildQuestion {
+                        parent_id: parent_id.clone(),
+                        text,
+                    })
+                }
+            }
             K::Review(R::SubagentQuestion) => {
                 let answer = self.field_text("request-field-0");
                 if answer.trim().is_empty() {
@@ -294,7 +511,9 @@ impl Desktop {
         if key.current(&self.state) != Some(&item) {
             return panel.child("Refreshing request…");
         }
-        if matches!(&item.kind, K::Guardrail { .. }) {
+        if matches!(&item.kind, K::Guardrail { .. })
+            && self.state.chat.selected_session.as_deref() == Some(item.owner_session_id.as_str())
+        {
             for (label, action) in [
                 ("Cancel guardrail request", ui::GuardrailRecovery::Cancel),
                 (
@@ -438,6 +657,7 @@ impl Desktop {
                     ("Reject question", Decision::RejectQuestion)
                 });
             }
+            K::ChildQuestion { .. } => {}
             K::Review(R::SubagentQuestion) => {
                 panel = panel
                     .child(self.field(

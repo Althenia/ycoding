@@ -311,7 +311,7 @@ impl Projects {
         Outcome::Back
     }
 
-    fn open_members(&mut self, mode: Mode) {
+    pub(crate) fn open_members(&mut self, mode: Mode) {
         if self.selected_project().is_none() {
             return;
         }
@@ -716,6 +716,14 @@ impl Projects {
             }
             return self.pane_key(key);
         }
+        if self.view == View::New
+            && *key == Key::Enter
+            && self.form.editing.as_ref().is_some_and(|editing| {
+                editing.key == "name" && editing.editor.text().trim().is_empty()
+            })
+        {
+            return Outcome::None;
+        }
         if self.form.editing.is_some() {
             match self.form.edit_key(key.clone()) {
                 Edit::Commit(field, text) => return self.commit(&field, text),
@@ -1024,7 +1032,7 @@ impl Projects {
                 current: self.current.as_deref(),
                 busy: self.busy == Some(Origin::Pane),
             };
-            return pane.render(canvas, inner, &view, clock, self.loaded_at, home, tick);
+            return pane.render(canvas, inner, &view, (clock, self.loaded_at), home, tick);
         }
         let rows = self.rows();
         let detail = if self.view == View::New && !self.draft.fresh {

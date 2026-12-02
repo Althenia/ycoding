@@ -59,6 +59,8 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
             | "processes"
             | "variants"
             | "background"
+            | "interrupt"
+            | "defer"
             | "archive"
             | "unarchive"
             | "delete"
@@ -99,7 +101,11 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
         "undo" => Effect::SessionTool(SessionTool::Undo),
         "processes" => Effect::Processes,
         "variants" => Effect::Models,
-        "background" if !session.running => Effect::Note(NOT_RUNNING.into()),
+        "background" | "interrupt" if !session.running => Effect::Note(NOT_RUNNING.into()),
+        "interrupt" => intent(Intent::Stop {
+            revision: scope.revision?,
+            session_id: session.id.clone(),
+        }),
         _ => Effect::ManageSession(SessionManage::command(name, args)?),
     })
 }

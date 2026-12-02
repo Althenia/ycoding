@@ -24,9 +24,8 @@ pub trait PageLabel {
     fn label(self) -> &'static str;
 }
 
-pub const PAGES: [Page; 7] = [
+pub const ACTIVITY_DESTINATIONS: [Page; 6] = [
     Page::Chat,
-    Page::Sessions,
     Page::Team,
     Page::Projects,
     Page::Workspaces,
@@ -120,6 +119,7 @@ pub enum ComposerAction {
 pub struct DraftEditor {
     text: String,
     picks: Vec<MentionPick>,
+    images: Vec<crate::ui::DraftImage>,
     draft: Option<Draft>,
     failure: Option<String>,
     pub directory: Option<String>,
@@ -140,8 +140,67 @@ impl DraftEditor {
                 self.awaiting = None;
             }
             self.picks.retain(|pick| text.contains(pick.display()));
+            self.images.retain(|image| text.contains(&image.marker));
             self.text = text;
         }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn paste_image(
+        &mut self,
+        png: std::sync::Arc<[u8]>,
+        caret: usize,
+        selection: usize,
+    ) -> Result<usize, &'static str> {
+        use crate::ui::DraftImage;
+        if self.locked() {
+            return Err("Wait for the current send to settle before pasting an image.");
+        }
+        if png.is_empty() || png.len() > DraftImage::MAX_BYTES {
+            return Err("Clipboard images must be between 1 byte and 20 MiB.");
+        }
+        let start = crate::slash::byte_offset(&self.text, caret);
+        let end = crate::slash::byte_offset(&self.text, caret.saturating_add(selection));
+        let mut text = self.text.clone();
+        text.replace_range(start..end, "");
+        let retained = self
+            .images
+            .iter()
+            .filter(|image| text.contains(&image.marker));
+        if retained.clone().count() >= 20
+            || retained.map(|image| image.png.len()).sum::<usize>() + png.len()
+                > DraftImage::MAX_TOTAL_BYTES
+        {
+            return Err("A draft can hold at most 20 images and 20 MiB of image data.");
+        }
+        let marker = (1..)
+            .map(|index| format!("[Image {index}]"))
+            .find(|marker| !text.contains(marker))
+            .expect("finite draft text");
+        text.insert_str(start, &format!("{marker} "));
+        let caret = crate::slash::utf16_offset(&text, start) + marker.len() + 1;
+        // Drop files whose marker was in the selection before the new marker is added.
+        self.images
+            .retain(|image| text.contains(&image.marker) && image.marker != marker);
+        self.edit(text);
+        self.images.push(DraftImage { marker, png });
+        Ok(caret)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn image_prompt_error(&self) -> Option<&'static str> {
+        if self.has_images() && self.text.starts_with('/') {
+            return Some("Send clipboard images in a message so their text markers are preserved.");
+        }
+        self.images
+            .iter()
+            .any(|image| self.text.matches(&image.marker).count() != 1)
+            .then_some("Keep one occurrence of each pasted image marker before sending.")
     }
 
     pub fn picks(&self) -> &[MentionPick] {
@@ -176,6 +235,7 @@ impl DraftEditor {
         if !self.locked() {
             self.text.clear();
             self.picks.clear();
+            self.images.clear();
             self.awaiting = None;
             self.restored = None;
         }
@@ -199,6 +259,7 @@ impl DraftEditor {
             if *text == self.text {
                 self.text.clear();
                 self.picks.clear();
+                self.images.clear();
                 self.restored = None;
             }
             self.awaiting = None;
@@ -220,6 +281,7 @@ impl DraftEditor {
                 self.failure = None;
                 self.text.clear();
                 self.picks.clear();
+                self.images.clear();
                 self.restored = None;
                 self.model = None;
                 self.autonomy = None;
@@ -313,16 +375,24 @@ impl DraftEditor {
                     .as_ref()
                     .filter(|(owner, _)| owner == &ids.session_id)
                     .map(|(_, draft)| draft.clone());
-                Draft {
+                let mut draft = Draft {
                     revision,
                     attempt: 1,
                     ids,
                     target,
                     text: self.text.clone(),
                     picks: self.picks.clone(),
+                    images: self.images.clone().into(),
                     restored,
                     revert,
-                }
+                    editor: None,
+                };
+                draft.editor = state
+                    .editor_context
+                    .as_ref()
+                    .filter(|report| report.owner.matches(state))
+                    .and_then(|report| report.key(&draft));
+                draft
             }
             _ => return None,
         };
@@ -478,6 +548,19 @@ impl RequestKey {
     }
 }
 
+pub fn child_answer_blocked(state: &State) -> bool {
+    visible(&state.chat.requests, state.connection.revision()).is_none_or(|items| {
+        items.iter().any(|item| {
+            matches!(
+                item.kind,
+                RequestKind::Guardrail { .. }
+                    | RequestKind::Permission { .. }
+                    | RequestKind::Form(_)
+            )
+        })
+    })
+}
+
 pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Intent> {
     let kind = &key.current(state)?.kind;
     let mut decision = decision;
@@ -506,6 +589,18 @@ pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Int
                                 || question.choices.iter().any(|item| item.value == *choice)
                         })
                 })
+        }
+        (
+            RequestKind::ChildQuestion { parent_id },
+            D::ChildQuestion {
+                parent_id: expected,
+                text,
+            },
+        ) => {
+            parent_id == expected
+                && !child_answer_blocked(state)
+                && !text.trim().is_empty()
+                && text.encode_utf16().count() <= 65_536
         }
         (RequestKind::Review(K::SubagentQuestion), D::Review(R::SubagentQuestion(text))) => {
             !text.trim().is_empty()
@@ -728,45 +823,178 @@ pub fn display(value: &DisplayValue) -> String {
     result
 }
 
-pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
+fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<String> {
     use crate::ui::MessagePart;
-    let mut rows = Vec::new();
-    for part in &message.parts {
-        let text = match part {
-            MessagePart::Text(text) => text.clone(),
-            MessagePart::Reasoning(text) if thinking => format!("Thinking:\n{text}"),
-            MessagePart::Reasoning(_) => continue,
-            MessagePart::Tool {
-                id: _,
-                name,
-                status,
-                input,
-                content,
-            } => {
-                let mut text = format!("{name} ({status})");
-                if !input.is_empty() && input != "{}" {
-                    text.push('\n');
-                    text.push_str(input);
-                }
-                for item in content {
-                    text.push('\n');
-                    text.push_str(item);
-                }
-                text
+    Some(match part {
+        MessagePart::Text(text) => text.clone(),
+        MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
+        MessagePart::Reasoning(_) => return None,
+        MessagePart::Tool {
+            name,
+            status,
+            input,
+            content,
+            ..
+        } => {
+            let mut text = format!("{name} ({status})");
+            if !input.is_empty() && input != "{}" {
+                text.push('\n');
+                text.push_str(input);
             }
-            MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
-        };
-        rows.push(text);
-    }
-    let text = if message.parts.is_empty() {
-        message.text.clone()
-    } else {
-        rows.join("\n\n")
-    };
+            for item in content {
+                text.push('\n');
+                text.push_str(item);
+            }
+            text
+        }
+        MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
+    })
+}
+
+fn bounded_transcript_text(text: &str) -> String {
     safe_text(&text.chars().take(16_384).collect::<String>())
         .chars()
         .take(16_384)
         .collect()
+}
+
+#[cfg(test)]
+pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
+    let text = if message.parts.is_empty() {
+        message.text.clone()
+    } else {
+        message
+            .parts
+            .iter()
+            .filter_map(|part| transcript_part(part, thinking))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    bounded_transcript_text(&text)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum TranscriptBlock {
+    Text {
+        index: usize,
+        text: String,
+    },
+    Reasoning {
+        index: usize,
+        text: String,
+        seconds: Option<u64>,
+    },
+    Tools {
+        index: usize,
+        summary: String,
+        evidence: Vec<String>,
+    },
+}
+
+pub(crate) fn transcript_blocks(
+    message: &crate::ui::Message,
+    presentation: crate::presentation::Presentation,
+) -> Vec<TranscriptBlock> {
+    use crate::ui::MessagePart;
+    if message.parts.is_empty() {
+        return vec![TranscriptBlock::Text {
+            index: 0,
+            text: bounded_transcript_text(&message.text),
+        }];
+    }
+
+    let part_kind = |part: &MessagePart| match part {
+        MessagePart::Tool { .. } => 0,
+        MessagePart::Reasoning(_) => 1,
+        _ => 2,
+    };
+    let parts = message
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| match part {
+            MessagePart::Text(text) => !text.trim().is_empty(),
+            MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
+            _ => true,
+        })
+        .collect::<Vec<_>>();
+    let mut blocks = Vec::new();
+    for run in parts.chunk_by(|left, right| part_kind(left.1) == part_kind(right.1)) {
+        let (start, first) = run[0];
+        if matches!(first, MessagePart::Tool { .. }) {
+            let parts = run.iter().map(|(_, part)| *part).collect::<Vec<_>>();
+            let mut ordinal = 0;
+            for group in crate::presentation::tool_disclosures(&parts, presentation.grouping) {
+                let tools = group
+                    .iter()
+                    .filter_map(|part| match part {
+                        MessagePart::Tool { name, status, .. } => Some((name, status)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut summary = if let [(name, status)] = tools.as_slice() {
+                    format!("{name} ({status})")
+                } else {
+                    format!("{} tools", tools.len())
+                };
+                let failed = tools
+                    .iter()
+                    .filter(|(_, status)| matches!(status.as_str(), "error" | "failed"))
+                    .count();
+                if tools.len() > 1 && failed > 0 {
+                    summary.push_str(&format!(" · {failed} failed"));
+                }
+                blocks.push(TranscriptBlock::Tools {
+                    index: run[ordinal].0,
+                    summary: safe_text(&summary),
+                    evidence: group
+                        .iter()
+                        .filter_map(|part| transcript_part(part, false))
+                        .map(|text| bounded_transcript_text(&text))
+                        .collect(),
+                });
+                ordinal += group.len();
+            }
+        } else if let MessagePart::Reasoning(first) = first {
+            let reasoning = run
+                .iter()
+                .filter_map(|(_, part)| match part {
+                    MessagePart::Reasoning(part) => Some(part),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let seconds = first
+                .created
+                .zip(reasoning.last().and_then(|part| part.completed))
+                .map(|(start, end)| {
+                    let elapsed = end.saturating_sub(start);
+                    elapsed / 1000 + u64::from(elapsed % 1000 >= 500)
+                });
+            let text = reasoning
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            blocks.push(TranscriptBlock::Reasoning {
+                index: start,
+                text: bounded_transcript_text(&text),
+                seconds,
+            });
+        } else {
+            let text = run
+                .iter()
+                .filter_map(|(_, part)| transcript_part(part, false))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !text.is_empty() {
+                blocks.push(TranscriptBlock::Text {
+                    index: start,
+                    text: bounded_transcript_text(&text),
+                });
+            }
+        }
+    }
+    blocks
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -1296,10 +1524,107 @@ pub fn pairing<'a>(
     revision: u64,
     source: &ModelSource,
 ) -> Option<&'a crate::ui::Pairing> {
-    if state.connection.revision() != Some(revision) {
+    if state.connection.revision() != Some(revision)
+        || !matches!(source, ModelSource::Session(id) if state.chat.selected_session.as_ref() == Some(id))
+    {
         return None;
     }
     visible(&state.system, Some(revision))
         .filter(|system| &system.source == source)
         .and_then(|system| system.pairing.as_ref())
+}
+
+pub fn current_pairing<'a>(
+    state: &'a State,
+    revision: u64,
+    source: &ModelSource,
+    expected: &crate::ui::Pairing,
+    now: u64,
+) -> Option<&'a crate::ui::Pairing> {
+    pairing(state, revision, source).filter(|issued| *issued == expected && issued.active_at(now))
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_paste_stages_unique_editable_markers_at_utf16_caret() {
+        let mut editor = DraftEditor::default();
+        editor.edit("🌱 next [Image 1]".into());
+        let image = std::sync::Arc::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        assert_eq!(editor.paste_image(image, 3, 5), Ok(13));
+        assert_eq!(editor.text(), "🌱 [Image 2] [Image 1]");
+        assert_eq!(editor.images[0].marker, "[Image 2]");
+        editor.edit("🌱 next [Image 1]".into());
+        assert!(editor.images.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod transcript_projection_tests {
+    use super::*;
+    use crate::{
+        presentation::{Grouping, Presentation},
+        ui::{Message, MessagePart},
+    };
+
+    fn tool(name: &str, status: &str, evidence: &str) -> MessagePart {
+        MessagePart::Tool {
+            id: format!("call_{name}"),
+            name: name.into(),
+            status: status.into(),
+            input: "{}".into(),
+            content: vec![evidence.into()],
+        }
+    }
+
+    #[test]
+    fn transcript_projection_groups_adjacent_tools_and_preserves_evidence_and_boundaries() {
+        let message = Message {
+            id: "msg_test".into(),
+            created: 1,
+            streaming: false,
+            author: "Build".into(),
+            text: String::new(),
+            from_user: false,
+            parts: vec![
+                tool("first", "completed", "first output"),
+                tool("second", "error", "password=forbidden second output"),
+                MessagePart::Text("Prose separates runs.".into()),
+                tool("third", "running", "third output"),
+                MessagePart::Reasoning("Hidden thought".into()),
+                tool("fourth", "completed", "fourth output"),
+            ],
+        };
+        let auto = transcript_blocks(&message, Presentation::default());
+        assert!(matches!(&auto[..], [
+            TranscriptBlock::Tools { index: 0, summary, evidence },
+            TranscriptBlock::Text { index: 2, text },
+            TranscriptBlock::Tools { index: 3, .. },
+            TranscriptBlock::Reasoning { index: 4, text: reasoning, .. },
+            TranscriptBlock::Tools { index: 5, .. },
+        ] if summary == "2 tools · 1 failed"
+            && evidence[0].contains("first output")
+            && evidence[1].contains("second output")
+            && !evidence[1].contains("forbidden")
+            && text == "Prose separates runs."
+            && reasoning == "Hidden thought"));
+        let separate = transcript_blocks(
+            &message,
+            Presentation {
+                grouping: Grouping::Separate,
+                thinking: true,
+                ..Presentation::default()
+            },
+        );
+        assert!(matches!(&separate[..], [
+            TranscriptBlock::Tools { index: 0, summary: first, .. },
+            TranscriptBlock::Tools { index: 1, summary: second, .. },
+            TranscriptBlock::Text { index: 2, .. },
+            TranscriptBlock::Tools { index: 3, .. },
+            TranscriptBlock::Reasoning { index: 4, text, .. },
+            TranscriptBlock::Tools { index: 5, .. },
+        ] if first == "first (completed)" && second == "second (error)" && text.contains("Hidden thought")));
+    }
 }

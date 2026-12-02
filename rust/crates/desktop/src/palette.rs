@@ -60,6 +60,10 @@ pub enum Run {
         kind: &'static str,
         session: String,
     },
+    SteerDraft {
+        revision: u64,
+        session: String,
+    },
     RefreshInteraction,
     RequestChrome,
     RequestMacos,
@@ -75,7 +79,9 @@ impl Run {
             Self::Command { session, .. } | Self::BranchDiff { session } => {
                 Some(session.as_deref())
             }
-            Self::SessionChange { session, .. } => Some(Some(session)),
+            Self::SessionChange { session, .. } | Self::SteerDraft { session, .. } => {
+                Some(Some(session))
+            }
             _ => None,
         }
     }
@@ -107,6 +113,21 @@ fn action(id: &str, group: Group, label: &str, keywords: &str, run: Run) -> Acti
 fn detailed(mut action: Action, detail: &str) -> Action {
     action.detail = Some(detail.into());
     action
+}
+
+pub fn steer_draft(scope: &crate::commands::Scope<'_>) -> Option<Action> {
+    let revision = scope.revision?;
+    let session = scope.session.filter(|session| session.running)?;
+    Some(action(
+        "session-steer-draft",
+        Group::Session,
+        "Send and steer now",
+        "send prompt steer",
+        Run::SteerDraft {
+            revision,
+            session: session.id.clone(),
+        },
+    ))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -220,7 +241,7 @@ const DESTINATIONS: [(&str, &str, Page, &str); 5] = [
     ),
 ];
 
-const SESSION_COMMANDS: [&str; 29] = [
+const SESSION_COMMANDS: &[&str] = &[
     "compact",
     "goal",
     "daybreak",
@@ -233,6 +254,7 @@ const SESSION_COMMANDS: [&str; 29] = [
     "session-actions",
     "processes",
     "background",
+    "defer",
     "variants",
     "find",
     "timeline",
@@ -365,6 +387,9 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
         let label = match name {
             "connect" => "Connect providers",
             "diff" => "Git working-tree diff",
+            "remote" => "Remote connection",
+            "background" => "Background blocking tools",
+            "defer" => "Toggle deferred reviews",
             _ => command.description,
         };
         list.push(detailed(
@@ -618,6 +643,7 @@ pub enum Effect {
     ToggleRail,
     ToggleCompanion,
     ToggleThinking,
+    SteerDraft,
     ToggleAnimations,
     Appearance,
     Theme(&'static str),
@@ -654,6 +680,10 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
             }))
         }),
         Run::Theme(theme) => Some(Effect::Theme(theme)),
+        Run::Command {
+            name: "interrupt" | "background" | "defer",
+            session,
+        } if session.as_deref() != scope.session.map(|row| row.id.as_str()) => None,
         Run::Command { name, .. }
             if matches!(*name, "rename" | "cd" | "daybreak") && scope.session.is_some() =>
         {
@@ -663,9 +693,18 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         Run::SessionChange { kind, .. } => {
             crate::ui::SessionManage::parse(kind).map(Effect::ManageSession)
         }
+        Run::SteerDraft { revision, session }
+            if scope.revision == Some(*revision)
+                && scope
+                    .session
+                    .is_some_and(|row| row.running && &row.id == session) =>
+        {
+            Some(Effect::SteerDraft)
+        }
         Run::ToggleAnimations => Some(Effect::ToggleAnimations),
         Run::ToggleRail => Some(Effect::ToggleRail),
         Run::ToggleCompanion => Some(Effect::ToggleCompanion),
+        Run::CheckForUpdates => Some(Effect::Intent(Box::new(Intent::CheckForUpdates))),
         Run::RefreshInteraction | Run::RequestChrome | Run::RequestMacos
             if scope.revision.is_some() && scope.session.is_some() =>
         {
@@ -688,8 +727,33 @@ pub fn native_actions(actions: Vec<Action>, scope: &crate::commands::Scope<'_>) 
         revision: scope.revision.or(Some(0)),
         session: scope.session,
     };
-    actions
+    let mut available = actions
         .into_iter()
-        .filter(|action| effect(&action.run, &connected).is_some())
-        .collect()
+        .filter(|action| {
+            (!matches!(
+                &action.run,
+                Run::Command {
+                    name: "background",
+                    ..
+                }
+            ) || scope.session.is_some_and(|row| row.running))
+                && effect(&action.run, &connected).is_some()
+        })
+        .collect::<Vec<_>>();
+    if let Some(session) = scope
+        .session
+        .filter(|row| row.running && scope.revision.is_some())
+    {
+        available.push(action(
+            "session-interrupt",
+            Group::Session,
+            "Interrupt session",
+            "stop running interrupt",
+            Run::Command {
+                name: "interrupt",
+                session: Some(session.id.clone()),
+            },
+        ));
+    }
+    available
 }

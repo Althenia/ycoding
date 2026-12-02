@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, ptr::NonNull, rc::Rc, sync::OnceLock};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull, rc::Rc, sync::OnceLock};
 
 use gpui::{App, FocusHandle, Focusable, NativeView, Window, prelude::*};
 use objc2::{
@@ -13,6 +13,7 @@ use objc2::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Changed(String),
+    ImagePasted(Result<std::sync::Arc<[u8]>, &'static str>),
     SelectionChanged { location: usize, length: usize },
     Command { command: InputCommand, shift: bool },
 }
@@ -157,6 +158,110 @@ extern "C" fn command(_: &AnyObject, _: Sel, editor: *mut AnyObject, selector: S
     }))
 }
 
+extern "C" fn paste(editor: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    let editable: Bool = unsafe { msg_send![editor, isEditable] };
+    let composing: Bool = unsafe { msg_send![editor, hasMarkedText] };
+    if editable.as_bool() && !composing.as_bool() {
+        let handler = HANDLERS.with(|handlers| {
+            handlers
+                .borrow()
+                .get(&(editor as *const AnyObject as usize))
+                .cloned()
+        });
+        if let Some(handler) = handler
+            && let Some(image) = pasteboard_image()
+            && handler(InputEvent::ImagePasted(image))
+        {
+            return;
+        }
+    }
+    unsafe {
+        let _: () = msg_send![super(editor, class!(NSTextView)), paste: sender];
+    }
+}
+
+fn pasteboard_image() -> Option<Result<std::sync::Arc<[u8]>, &'static str>> {
+    unsafe {
+        let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        pasteboard_image_from(board)
+    }
+}
+
+unsafe fn pasteboard_image_from(
+    board: *mut AnyObject,
+) -> Option<Result<std::sync::Arc<[u8]>, &'static str>> {
+    const TOO_LARGE: &str = "Clipboard images must be between 1 byte and 20 MiB.";
+    const INVALID: &str = "The clipboard image could not be converted to PNG.";
+    unsafe {
+        if board.is_null() {
+            return None;
+        }
+        let png_kind: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: c"public.png".as_ptr()];
+        let png: *mut AnyObject = msg_send![board, dataForType: png_kind];
+        let png_length: usize = if png.is_null() {
+            0
+        } else {
+            msg_send![png, length]
+        };
+        let data = if png_length != 0 {
+            png
+        } else {
+            let tiff_kind: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: c"public.tiff".as_ptr()];
+            let tiff: *mut AnyObject = msg_send![board, dataForType: tiff_kind];
+            if tiff.is_null() {
+                return None;
+            }
+            let length: usize = msg_send![tiff, length];
+            if length == 0 || length > crate::ui::DraftImage::MAX_BYTES {
+                return Some(Err(TOO_LARGE));
+            }
+            let bitmap: *mut AnyObject =
+                msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+            if bitmap.is_null() {
+                return Some(Err(INVALID));
+            }
+            let pixels_wide: usize = msg_send![bitmap, pixelsWide];
+            let pixels_high: usize = msg_send![bitmap, pixelsHigh];
+            if pixels_wide.saturating_mul(pixels_high) > 25_000_000 {
+                return Some(Err("Clipboard image dimensions are too large."));
+            }
+            let properties: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            // NSPNGFileType is 4 in NSBitmapImageFileType.
+            msg_send![bitmap, representationUsingType: 4_usize, properties: properties]
+        };
+        if data.is_null() {
+            return Some(Err(INVALID));
+        }
+        let length: usize = msg_send![data, length];
+        if length == 0 || length > crate::ui::DraftImage::MAX_BYTES {
+            return Some(Err(TOO_LARGE));
+        }
+        let bytes: *const c_void = msg_send![data, bytes];
+        if bytes.is_null() {
+            return Some(Err(INVALID));
+        }
+        let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), length);
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(Err(INVALID));
+        }
+        Some(Ok(std::sync::Arc::from(bytes)))
+    }
+}
+
+fn composer_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let mut class = ClassBuilder::new(c"YCodingGPUIComposer", class!(NSTextView))
+            .expect("unique composer class");
+        unsafe {
+            class.add_method(sel!(paste:), paste as extern "C" fn(_, Sel, *mut AnyObject));
+        }
+        class.register()
+    })
+}
+
 fn delegate_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
@@ -248,6 +353,13 @@ fn scroll_class() -> &'static AnyClass {
     })
 }
 
+fn native_string(value: &str) -> Retained<AnyObject> {
+    // Foundation's byte initializer takes a const void pointer; objc2 checks the encoding.
+    let string: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+    let bytes = value.as_ptr().cast::<c_void>();
+    unsafe { msg_send![string, initWithBytes: bytes, length: value.len(), encoding: 4usize] }
+}
+
 fn string(value: *mut AnyObject) -> String {
     if value.is_null() {
         return String::new();
@@ -273,7 +385,16 @@ impl Input {
         label: &str,
         handler: Handler,
     ) -> Result<Self, String> {
-        Self::attach(window, cx, label, true, handler)
+        Self::attach_with_paste(window, cx, label, true, false, handler)
+    }
+
+    pub(crate) fn composer(
+        window: &mut Window,
+        cx: &mut App,
+        label: &str,
+        handler: Handler,
+    ) -> Result<Self, String> {
+        Self::attach_with_paste(window, cx, label, true, true, handler)
     }
 
     pub(crate) fn attach(
@@ -283,16 +404,29 @@ impl Input {
         multiline: bool,
         handler: Handler,
     ) -> Result<Self, String> {
+        Self::attach_with_paste(window, cx, label, multiline, false, handler)
+    }
+
+    fn attach_with_paste(
+        window: &mut Window,
+        cx: &mut App,
+        label: &str,
+        multiline: bool,
+        image_paste: bool,
+        handler: Handler,
+    ) -> Result<Self, String> {
         if unsafe { pthread_main_np() } != 1 {
             return Err("Text input must start on the main thread.".into());
         }
-        let editor: Retained<AnyObject> = unsafe { msg_send![class!(NSTextView), new] };
+        let editor_class = if image_paste {
+            composer_class()
+        } else {
+            class!(NSTextView)
+        };
+        let editor: Retained<AnyObject> = unsafe { msg_send![editor_class, new] };
         let scroll: Retained<AnyObject> = unsafe { msg_send![scroll_class(), new] };
         let delegate: Retained<AnyObject> = unsafe { msg_send![delegate_class(), new] };
-        let label_string: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
-        let label_string: Retained<AnyObject> = unsafe {
-            msg_send![label_string, initWithBytes: label.as_ptr(), length: label.len(), encoding: 4usize]
-        };
+        let label_string = native_string(label);
         unsafe {
             let _: () = msg_send![&*editor, setRichText: Bool::NO];
             let _: () = msg_send![&*editor, setAllowsUndo: Bool::YES];
@@ -353,6 +487,15 @@ impl Input {
         let window: *mut AnyObject = unsafe { msg_send![&*self.editor, window] };
         window.cast()
     }
+    #[cfg(feature = "visual-fixture")]
+    pub(crate) fn is_native_first_responder(&self) -> bool {
+        let window = self.native_window().cast::<AnyObject>();
+        if window.is_null() {
+            return false;
+        }
+        let responder: *const AnyObject = unsafe { msg_send![window, firstResponder] };
+        std::ptr::eq(responder, &*self.editor)
+    }
     pub fn text(&self) -> String {
         let value: *mut AnyObject = unsafe { msg_send![&*self.editor, string] };
         string(value)
@@ -362,6 +505,14 @@ impl Input {
             let previous: Bool = msg_send![&*self.editor, isEditable];
             if previous.as_bool() != editable {
                 let _: () = msg_send![&*self.editor, setEditable: Bool::new(editable)];
+            }
+        }
+    }
+    pub(crate) fn clear_undo(&self) {
+        unsafe {
+            let manager: *mut AnyObject = msg_send![&*self.editor, undoManager];
+            if !manager.is_null() {
+                let _: () = msg_send![manager, removeAllActionsWithTarget: &*self.editor];
             }
         }
     }
@@ -389,15 +540,86 @@ impl Input {
         if self.text() == value {
             return true;
         }
-        let text: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
-        let text: Retained<AnyObject> = unsafe {
-            msg_send![text, initWithBytes: value.as_ptr(), length: value.len(), encoding: 4usize]
-        };
+        let text = native_string(value);
         unsafe {
             let _: () = msg_send![&*self.editor, setString: &*text];
         }
         true
     }
+}
+
+pub(crate) struct SecureInput {
+    native: NativeView,
+    field: Retained<AnyObject>,
+}
+
+impl SecureInput {
+    pub(crate) fn new(window: &mut Window, cx: &mut App, label: &str) -> Result<Self, String> {
+        if unsafe { pthread_main_np() } != 1 {
+            return Err("Protected text input must start on the main thread.".into());
+        }
+        let field: Retained<AnyObject> = unsafe { msg_send![class!(NSSecureTextField), new] };
+        let label_string = native_string(label);
+        unsafe {
+            let _: () = msg_send![&*field, setAccessibilityLabel: &*label_string];
+        }
+        let native = unsafe { NativeView::new(NonNull::from(&*field).cast(), window, cx) }
+            .map_err(|error| error.to_string())?;
+        Ok(Self { native, field })
+    }
+
+    pub(crate) fn view(&self) -> impl IntoElement {
+        self.native.clone().into_element().tab_stop(true)
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        unsafe {
+            let _: () = msg_send![&*self.field, setEnabled: Bool::new(enabled)];
+        }
+    }
+
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&gpui::Focusable::focus_handle(&self.native, cx), cx);
+    }
+
+    pub(crate) fn take(&self) -> String {
+        let current: *mut AnyObject = unsafe { msg_send![&*self.field, currentEditor] };
+        let value: *mut AnyObject = unsafe {
+            if current.is_null() {
+                msg_send![&*self.field, stringValue]
+            } else {
+                msg_send![current, string]
+            }
+        };
+        let text = string(value);
+        let empty: Retained<AnyObject> = unsafe { msg_send![class!(NSString), new] };
+        unsafe {
+            if !current.is_null() {
+                let _: () = msg_send![current, setString: &*empty];
+            }
+            let _: () = msg_send![&*self.field, setStringValue: &*empty];
+        }
+        text
+    }
+}
+
+#[doc(hidden)]
+pub fn check_protected_input(window: &mut Window, cx: &mut App) -> Result<(), String> {
+    const SAMPLE: &str = "synthetic placeholder";
+    let input = SecureInput::new(window, cx, "Protected input smoke test")?;
+    let masked: Bool =
+        unsafe { msg_send![&*input.field, isKindOfClass: class!(NSSecureTextField)] };
+    if !masked.as_bool() {
+        return Err("protected field is not an NSSecureTextField".into());
+    }
+    let sample = native_string(SAMPLE);
+    unsafe {
+        let _: () = msg_send![&*input.field, setStringValue: &*sample];
+    }
+    if input.take() != SAMPLE || !input.take().is_empty() {
+        return Err("protected field did not clear after extraction".into());
+    }
+    Ok(())
 }
 
 impl Drop for Input {
@@ -409,6 +631,50 @@ impl Drop for Input {
             handlers
                 .borrow_mut()
                 .remove(&((&*self.editor as *const AnyObject) as usize))
+        });
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn named_pasteboard_preserves_png_and_converts_tiff_without_touching_general_board() {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let board: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            assert!(!board.is_null());
+            let png_type: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: c"public.png".as_ptr()];
+            let tiff_type: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: c"public.tiff".as_ptr()];
+            let base64: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".as_ptr()];
+            let data: Allocated<AnyObject> = msg_send![class!(NSData), alloc];
+            let data: Retained<AnyObject> =
+                msg_send![data, initWithBase64EncodedString: base64, options: 0_usize];
+            let _: isize = msg_send![board, clearContents];
+            let ok: Bool = msg_send![board, setData: &*data, forType: png_type];
+            assert!(ok.as_bool());
+            let png = pasteboard_image_from(board).unwrap().unwrap();
+            let length: usize = msg_send![&*data, length];
+            let bytes: *const c_void = msg_send![&*data, bytes];
+            assert_eq!(
+                &*png,
+                std::slice::from_raw_parts(bytes.cast::<u8>(), length)
+            );
+
+            let bitmap: *mut AnyObject =
+                msg_send![class!(NSBitmapImageRep), imageRepWithData: &*data];
+            assert!(!bitmap.is_null());
+            let properties: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            let tiff: *mut AnyObject =
+                msg_send![bitmap, representationUsingType: 0_usize, properties: properties];
+            let _: isize = msg_send![board, clearContents];
+            let ok: Bool = msg_send![board, setData: tiff, forType: tiff_type];
+            assert!(ok.as_bool());
+            let converted = pasteboard_image_from(board).unwrap().unwrap();
+            assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let _: () = msg_send![board, releaseGlobally];
         });
     }
 }

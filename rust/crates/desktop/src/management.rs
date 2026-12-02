@@ -1,7 +1,56 @@
-use crate::ui::{DisplayRow, DisplayValue, SystemChange, SystemView};
+use crate::ui::{
+    DisplayRow, DisplayValue, Intent, IsolatedBrowserControl, ModelSource, Service, ServiceAttempt,
+    ServiceChange, SystemChange, SystemView,
+};
 
 pub const TITLE: &str = "System and Session tools";
 pub const PLUGINS_NOTE: &str = "Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.";
+const PLUGINS_READ_FAILED: &str = "Plugins could not be read. Refresh to retry.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PluginInventory<'a> {
+    Missing,
+    Empty,
+    Failed,
+    Loaded(Vec<&'a str>),
+}
+
+impl<'a> PluginInventory<'a> {
+    pub fn from_view(view: Option<&'a SystemView>) -> Self {
+        let Some(view) = view else {
+            return Self::Missing;
+        };
+        if view.notices.iter().any(|notice| notice == "Plugins") {
+            return Self::Failed;
+        }
+        match view.sections.get("Plugins") {
+            Some(DisplayValue::List(entries)) if entries.is_empty() => Self::Empty,
+            Some(DisplayValue::List(entries)) => {
+                let ids: Vec<_> = entries
+                    .iter()
+                    .filter_map(|entry| text(entry, "id").filter(|id| !id.is_empty()))
+                    .collect();
+                if ids.is_empty() {
+                    Self::Missing
+                } else {
+                    Self::Loaded(ids)
+                }
+            }
+            _ => Self::Missing,
+        }
+    }
+
+    pub fn message(&self) -> Option<&'static str> {
+        match self {
+            Self::Missing => Some("Not reported"),
+            Self::Empty => Some("No entries reported."),
+            Self::Failed => Some(PLUGINS_READ_FAILED),
+            Self::Loaded(_) => None,
+        }
+    }
+}
+
+pub(crate) const DOTS_COMPUTER_ATTACHMENT: &str = "Computer attachment";
 pub const DOTS_NOTE: &str =
     "Dots access and computer attachment are separate from the remote Session relay.";
 pub const NO_PAIRING: &str = "No pairing secret has been issued in this dialog.";
@@ -15,16 +64,20 @@ pub enum Tab {
     RemotePairing,
     Plugins,
     Dots,
+    Providers,
+    Mcp,
 }
 
 impl Tab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Status,
         Self::AgentsSkills,
         Self::Browser,
         Self::RemotePairing,
         Self::Plugins,
         Self::Dots,
+        Self::Providers,
+        Self::Mcp,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +88,8 @@ impl Tab {
             Self::RemotePairing => "Remote & Pairing",
             Self::Plugins => "Plugins",
             Self::Dots => "Dots",
+            Self::Providers => "Models & Providers",
+            Self::Mcp => "MCP",
         }
     }
 
@@ -46,8 +101,37 @@ impl Tab {
             "remote" | "pair" => Self::RemotePairing,
             "plugins" => Self::Plugins,
             "dots" => Self::Dots,
+            "connect" => Self::Providers,
+            "mcp" | "mcps" => Self::Mcp,
             _ => return None,
         })
+    }
+
+    pub fn service(self) -> Option<Service> {
+        match self {
+            Self::Providers => Some(Service::Providers),
+            Self::Mcp => Some(Service::Mcp),
+            _ => None,
+        }
+    }
+
+    pub fn read_intent(self, revision: u64, source: ModelSource) -> Intent {
+        if self == Self::RemotePairing {
+            Intent::RefreshRemote {
+                revision,
+                source,
+                discard_pairing: false,
+            }
+        } else if let Some(service) = self.service() {
+            Intent::ReadService {
+                revision,
+                source,
+                service,
+                refresh: false,
+            }
+        } else {
+            Intent::ReadSystem { revision, source }
+        }
     }
 
     pub fn key(self, key: &str) -> Option<Self> {
@@ -66,7 +150,7 @@ impl Tab {
     fn sections(self) -> &'static [&'static str] {
         match self {
             Self::Status => &["Connection", "Server URLs"],
-            Self::AgentsSkills => &["Skills", "Session skills"],
+            Self::AgentsSkills => &["Agents", "Skills", "Session skills"],
             Self::Browser => &[
                 "Paired browser",
                 "Paired browser tabs",
@@ -75,7 +159,9 @@ impl Tab {
             ],
             Self::RemotePairing => &["Remote"],
             Self::Plugins => &["Plugins"],
-            Self::Dots => &["Dots"],
+            Self::Dots => &["Dots", DOTS_COMPUTER_ATTACHMENT],
+            Self::Providers => &["Providers"],
+            Self::Mcp => &["MCP servers", "MCP resources", "MCP templates"],
         }
     }
 
@@ -104,7 +190,17 @@ pub struct Body {
 }
 
 pub fn body(view: &SystemView, tab: Tab, session: Option<&str>, busy: bool) -> Body {
-    let notices = view
+    body_with_remote(view, tab, session, busy, None)
+}
+
+pub fn body_with_remote(
+    view: &SystemView,
+    tab: Tab,
+    session: Option<&str>,
+    busy: bool,
+    pending: Option<bool>,
+) -> Body {
+    let mut notices: Vec<_> = view
         .notices
         .iter()
         .filter(|name| tab.owns(name))
@@ -148,15 +244,49 @@ pub fn body(view: &SystemView, tab: Tab, session: Option<&str>, busy: bool) -> B
         Tab::Dots => Some(DOTS_NOTE),
         _ => None,
     };
+    if tab == Tab::RemotePairing
+        && let Some(enabled) = pending
+    {
+        notices.push(
+            if enabled {
+                "Enabling remote access…"
+            } else {
+                "Disabling remote access…"
+            }
+            .into(),
+        );
+    }
     Body {
         notices,
         rows,
         note,
-        controls: controls(view, tab, session.is_some() && !busy, busy),
+        controls: controls(
+            view,
+            tab,
+            session.filter(|_| !busy && pending.is_none()),
+            busy,
+            pending,
+        ),
     }
 }
 
-fn controls(view: &SystemView, tab: Tab, session: bool, busy: bool) -> Vec<Control> {
+pub fn isolated_browser_allows(view: &SystemView, control: IsolatedBrowserControl) -> bool {
+    matches!(view.source, ModelSource::Session(_))
+        && view.sections.get("Isolated browser").is_some_and(|status| {
+            text(status, "mode") == Some("isolated")
+                && text(status, "state") == Some(control.expected_state())
+        })
+}
+
+fn controls(
+    view: &SystemView,
+    tab: Tab,
+    session: Option<&str>,
+    busy: bool,
+    pending: Option<bool>,
+) -> Vec<Control> {
+    let owned = matches!(&view.source, ModelSource::Session(id) if session == Some(id.as_str()));
+    let session = session.is_some();
     let control = |label: &str, change: SystemChange, enabled: bool| Control {
         label: label.into(),
         change,
@@ -176,27 +306,420 @@ fn controls(view: &SystemView, tab: Tab, session: bool, busy: bool) -> Vec<Contr
                 SystemChange::IsolatedBrowserStop,
                 session,
             ),
+            control(
+                "Pause isolated browser",
+                SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Pause),
+                owned && isolated_browser_allows(view, IsolatedBrowserControl::Pause),
+            ),
+            control(
+                "Resume isolated browser",
+                SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Resume),
+                owned && isolated_browser_allows(view, IsolatedBrowserControl::Resume),
+            ),
         ],
         Tab::RemotePairing => {
-            let read = !busy && !view.sections.is_empty();
-            vec![
-                control("Pair browser", SystemChange::BrowserStart, session),
-                control("Enable remote access", SystemChange::RemoteSet(true), read),
-                control(
-                    "Disable remote access",
-                    SystemChange::RemoteSet(false),
-                    read,
-                ),
-            ]
+            let mut controls = vec![control("Pair browser", SystemChange::BrowserStart, session)];
+            if let Some(SystemChange::RemoteSet(enabled)) = remote_action(view, pending) {
+                let label = if enabled {
+                    "Enable remote access"
+                } else {
+                    "Disable remote access"
+                };
+                controls.push(control(label, SystemChange::RemoteSet(enabled), !busy));
+            }
+            controls
+        }
+        Tab::Dots => {
+            let mut controls = Vec::new();
+            if let Some(change) = dots_change(view) {
+                let label = match change {
+                    SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access",
+                    _ => "Disable Dots access",
+                };
+                controls.push(control(label, change, !busy));
+            }
+            if let Some(receipt) = &view.dots_attachment {
+                controls.push(control(
+                    if receipt.attached {
+                        "Detach this computer"
+                    } else {
+                        "Attach this computer"
+                    },
+                    SystemChange::DotsComputer {
+                        receipt: receipt.clone(),
+                        replace_others: false,
+                    },
+                    !busy,
+                ));
+                if !receipt.attached {
+                    controls.push(control(
+                        "Attach and replace other computers",
+                        SystemChange::DotsComputer {
+                            receipt: receipt.clone(),
+                            replace_others: true,
+                        },
+                        !busy,
+                    ));
+                }
+            }
+            controls
         }
         _ => Vec::new(),
+    }
+}
+
+pub fn remote_action(view: &SystemView, pending: Option<bool>) -> Option<SystemChange> {
+    pending
+        .map(|enabled| SystemChange::RemoteSet(!enabled))
+        .or_else(|| remote_change(view))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairingCopy {
+    Copied,
+    Failed,
+}
+
+impl PairingCopy {
+    pub fn write(secret: &str, write: impl FnOnce(&str) -> bool) -> Self {
+        if write(secret) {
+            Self::Copied
+        } else {
+            Self::Failed
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copied => "Pairing secret copied",
+            Self::Failed => "The pairing secret could not be copied.",
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |duration| {
+            duration.as_millis().try_into().unwrap_or(u64::MAX)
+        })
+}
+
+pub fn dots_status_rows(view: &SystemView) -> Vec<(&'static str, String)> {
+    let dots = view.sections.get("Dots");
+    let access = dots.and_then(|status| property(status, "access"));
+    let config = dots.and_then(|status| property(status, "configuration"));
+    let connection = dots.and_then(|status| property(status, "connection"));
+    let computer = view.sections.get(DOTS_COMPUTER_ATTACHMENT);
+    let flag = |item: Option<&DisplayValue>, key, yes: &'static str, no: &'static str| match item
+        .and_then(|item| property(item, key))
+    {
+        Some(DisplayValue::Flag(true)) => yes,
+        Some(DisplayValue::Flag(false)) => no,
+        _ => "Not reported",
+    };
+    let state = |item: Option<&DisplayValue>, key| {
+        item.and_then(|item| text(item, key)).map_or_else(
+            || "Not reported".to_owned(),
+            |state| {
+                let mut chars = state.chars();
+                chars
+                    .next()
+                    .into_iter()
+                    .flat_map(char::to_uppercase)
+                    .chain(chars)
+                    .collect()
+            },
+        )
+    };
+    let mut rows = vec![
+        (
+            "Access",
+            flag(access, "enabled", "Enabled", "Disabled").to_owned(),
+        ),
+        (
+            "Configuration",
+            flag(config, "ready", "Ready", "Not ready").to_owned(),
+        ),
+        ("Dots connection", state(connection, "state")),
+        ("Computer attachment", state(computer, "state")),
+        ("Computer readiness", state(computer, "readiness")),
+        (
+            "Task availability",
+            flag(
+                computer,
+                "usableForTasks",
+                "Can run tasks",
+                "Cannot run tasks",
+            )
+            .to_owned(),
+        ),
+    ];
+    for (label, item, key) in [
+        ("Connection detail", connection, "message"),
+        ("Computer", computer, "name"),
+        ("Attachment detail", computer, "message"),
+    ] {
+        if let Some(value) = item
+            .and_then(|item| text(item, key))
+            .filter(|value| !value.is_empty())
+        {
+            rows.push((label, value.to_owned()));
+        }
+    }
+    if let Some(DisplayValue::Number(revision)) =
+        access.and_then(|status| property(status, "revision"))
+    {
+        rows.push(("Access revision", revision.to_string()));
+    }
+    rows
+}
+
+pub(crate) fn dots_computer_allows(view: &SystemView, change: &SystemChange) -> bool {
+    matches!(change, SystemChange::DotsComputer { receipt, replace_others }
+        if view.dots_attachment.as_ref() == Some(receipt) && (!receipt.attached || !replace_others))
+}
+
+pub fn dots_change(view: &SystemView) -> Option<SystemChange> {
+    let status = view.sections.get("Dots")?;
+    let access = property(status, "access")?;
+    let (Some(DisplayValue::Flag(enabled)), Some(DisplayValue::Number(revision))) =
+        (property(access, "enabled"), property(access, "revision"))
+    else {
+        return None;
+    };
+    if !(0.0..=9_007_199_254_740_991.0).contains(revision) || revision.fract() != 0.0 {
+        return None;
+    }
+    if !enabled
+        && matches!(
+            property(status, "configuration").and_then(|value| property(value, "ready")),
+            Some(DisplayValue::Flag(false))
+        )
+    {
+        return None;
+    }
+    Some(SystemChange::DotsSet {
+        enabled: !enabled,
+        expected_revision: *revision as u64,
+    })
+}
+
+pub fn remote_change(view: &SystemView) -> Option<SystemChange> {
+    let Some(DisplayValue::Fields(fields)) = view.sections.get("Remote") else {
+        return None;
+    };
+    match fields.get("state") {
+        Some(DisplayValue::Text(state)) if state == "off" => Some(SystemChange::RemoteSet(true)),
+        Some(DisplayValue::Text(state))
+            if matches!(state.as_str(), "connecting" | "on" | "error") =>
+        {
+            Some(SystemChange::RemoteSet(false))
+        }
+        _ => None,
+    }
+}
+
+pub fn rows(value: Option<&DisplayValue>) -> &[DisplayValue] {
+    match value {
+        Some(DisplayValue::List(rows)) => rows,
+        _ => &[],
+    }
+}
+
+pub fn property<'a>(value: &'a DisplayValue, key: &str) -> Option<&'a DisplayValue> {
+    match value {
+        DisplayValue::Fields(fields) => fields.get(key),
+        _ => None,
+    }
+}
+
+pub fn text<'a>(value: &'a DisplayValue, key: &str) -> Option<&'a str> {
+    match property(value, key) {
+        Some(DisplayValue::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum CredentialDefault {
+    Default,
+    NotDefault,
+    Unreported,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CredentialDefault {
+    pub(crate) fn from_row(credential: &DisplayValue) -> Self {
+        match property(credential, "active") {
+            Some(DisplayValue::Flag(true)) => Self::Default,
+            Some(DisplayValue::Flag(false)) => Self::NotDefault,
+            _ => Self::Unreported,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::NotDefault => "Not default",
+            Self::Unreported => "Default status not reported",
+        }
+    }
+
+    pub(crate) fn can_set_default(self) -> bool {
+        self != Self::Default
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const CUSTOM_PROVIDER_LABEL: &str = "Custom OpenAI-compatible Endpoint";
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct ProviderEntry<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub value: &'a DisplayValue,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn provider_registry(
+    view: &SystemView,
+) -> (Vec<ProviderEntry<'_>>, Vec<ProviderEntry<'_>>) {
+    let built_ins = [
+        ("openai", "OpenAI"),
+        ("anthropic", "Claude"),
+        ("openrouter", "OpenRouter"),
+    ];
+    let offered = rows(view.sections.get("Providers"));
+    let built_in = built_ins
+        .iter()
+        .filter_map(|&(id, name)| {
+            let value = offered.iter().find(|entry| text(entry, "id") == Some(id))?;
+            Some(ProviderEntry { id, name, value })
+        })
+        .collect();
+    let custom = offered
+        .iter()
+        .filter_map(|value| {
+            let id = text(value, "id")?;
+            if ycoding_schema::provider::is_retired(id)
+                || built_ins.iter().any(|&(known, _)| known == id)
+            {
+                return None;
+            }
+            Some(ProviderEntry {
+                id,
+                name: text(value, "name").unwrap_or(id),
+                value,
+            })
+        })
+        .collect();
+    (built_in, custom)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn provider_matches(name: &str, id: &str, lowercase_query: &str) -> bool {
+    format!("{name} {id}")
+        .to_lowercase()
+        .contains(lowercase_query)
+}
+
+pub fn service_allows(
+    view: &SystemView,
+    attempt: Option<&ServiceAttempt>,
+    change: &ServiceChange,
+) -> bool {
+    use crate::ui::{AttemptAction, CredentialAction};
+    let listed = |name: &str| rows(view.sections.get(name));
+    let providers = listed("Providers");
+    let methods = |owner: &str| {
+        providers
+            .iter()
+            .find(|provider| text(provider, "id") == Some(owner))
+            .map_or(&[][..], |provider| rows(property(provider, "methods")))
+    };
+    let check_text =
+        |text: &str| !text.trim().is_empty() && text.len() <= 65_536 && !text.contains('\0');
+    match change {
+        ServiceChange::Key {
+            integration, key, ..
+        } => {
+            attempt.is_none()
+                && check_text(key)
+                && methods(integration)
+                    .iter()
+                    .any(|method| text(method, "type") == Some("key"))
+        }
+        ServiceChange::Authorize {
+            integration,
+            method,
+            oauth,
+            ..
+        } => {
+            attempt.is_none()
+                && methods(integration).iter().any(|entry| {
+                    text(entry, "id") == Some(method.as_str())
+                        && text(entry, "type") == Some(if *oauth { "oauth" } else { "command" })
+                })
+        }
+        ServiceChange::Attempt { id, action, .. } => {
+            view.sections.contains_key("Providers")
+                && attempt.is_some_and(|attempt| {
+                    attempt.id == *id && (*action != AttemptAction::Complete || attempt.oauth)
+                })
+        }
+        ServiceChange::DismissAttempt(id) => {
+            view.sections.contains_key("Providers")
+                && attempt.is_some_and(|attempt| {
+                    attempt.id == *id
+                        && matches!(text(&attempt.details, "status"), Some("expired" | "failed"))
+                })
+        }
+        ServiceChange::WellKnown(url) => {
+            attempt.is_none() && view.sections.contains_key("Providers") && check_text(url)
+        }
+        ServiceChange::Credential { id, action, label } => {
+            attempt.is_none()
+                && (action != &CredentialAction::Rename || label.as_deref().is_some_and(check_text))
+                && providers
+                    .iter()
+                    .flat_map(|provider| rows(property(provider, "connections")))
+                    .any(|credential| {
+                        text(credential, "type") == Some("credential")
+                            && text(credential, "id") == Some(id)
+                            && (*action != CredentialAction::Refresh
+                                || text(credential, "kind") == Some("oauth"))
+                    })
+        }
+        ServiceChange::Mcp { name, .. } => listed("MCP servers")
+            .iter()
+            .any(|server| text(server, "name") == Some(name)),
+        ServiceChange::McpAdd { name, .. } => {
+            view.sections.contains_key("MCP servers")
+                && check_text(name)
+                && !listed("MCP servers")
+                    .iter()
+                    .any(|server| text(server, "name") == Some(name))
+        }
     }
 }
 
 pub fn prompt(change: &SystemChange) -> String {
     match change {
         SystemChange::RemoteSet(true) => {
-            "Enable remote access to every Session on this backend?".into()
+            "Enable remote access? Connecting grants the machine owner access to every existing and future Session on this backend.".into()
+        }
+        SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access for this backend?".into(),
+        SystemChange::DotsSet { enabled: false, .. } => "Disable Dots access for this backend?".into(),
+        SystemChange::DotsComputer { receipt, replace_others } => {
+            if receipt.attached {
+                "Detach this computer from Dots?".into()
+            } else if *replace_others {
+                "Attach this computer to Dots and replace other computer attachments?".into()
+            } else {
+                "Attach this computer to Dots?".into()
+            }
         }
         SystemChange::RemoteSet(false) => "Disable remote access?".into(),
         SystemChange::BrowserStart => "Start browser pairing for this Session?".into(),
@@ -205,6 +728,12 @@ pub fn prompt(change: &SystemChange) -> String {
             "Start an isolated browser for this Session?".into()
         }
         SystemChange::IsolatedBrowserStop => "Stop the isolated browser for this Session?".into(),
+        SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Pause) => {
+            "Pause the isolated browser for this Session?".into()
+        }
+        SystemChange::IsolatedBrowserControl(IsolatedBrowserControl::Resume) => {
+            "Resume the isolated browser for this Session?".into()
+        }
     }
 }
 
@@ -221,7 +750,7 @@ mod tests {
             "Remote".into(),
             DisplayValue::Fields(BTreeMap::from([(
                 "state".into(),
-                DisplayValue::Text("disabled".into()),
+                DisplayValue::Text("off".into()),
             )])),
         );
         sections.insert("Plugins".into(), DisplayValue::List(Vec::new()));
@@ -230,7 +759,99 @@ mod tests {
             sections,
             notices: vec!["Skills".into(), "Dots".into(), "Server URLs".into()],
             pairing: None,
+            dots_attachment: None,
         }
+    }
+
+    #[test]
+    fn provider_default_status_matches_reported_bun_states() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/provider-profile-status.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let fields = case["credential"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| {
+                    let value = match value {
+                        serde_json::Value::Bool(value) => DisplayValue::Flag(*value),
+                        serde_json::Value::String(value) => DisplayValue::Text(value.clone()),
+                        _ => DisplayValue::Empty,
+                    };
+                    (key.clone(), value)
+                })
+                .collect();
+            let status = CredentialDefault::from_row(&DisplayValue::Fields(fields));
+            assert_eq!(status.label(), case["label"].as_str().unwrap());
+            assert_eq!(
+                status.can_set_default(),
+                case["canSetDefault"].as_bool().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn provider_registry_uses_bun_discovery_order_and_search_identity() {
+        let provider = |id: &str, name: &str| {
+            DisplayValue::Fields(BTreeMap::from([
+                ("id".into(), DisplayValue::Text(id.into())),
+                ("name".into(), DisplayValue::Text(name.into())),
+            ]))
+        };
+        let mut view = view();
+        view.sections.insert(
+            "Providers".into(),
+            DisplayValue::List(vec![
+                provider("openrouter", "Remote OpenRouter"),
+                provider("custom-east", "East"),
+                provider("anthropic", "Anthropic"),
+                provider("muse", "Retired"),
+                provider("openai", "Remote OpenAI"),
+                provider("custom-west", "West"),
+            ]),
+        );
+        let (built_in, custom) = provider_registry(&view);
+        assert_eq!(
+            built_in
+                .iter()
+                .map(|row| (row.id, row.name))
+                .collect::<Vec<_>>(),
+            [
+                ("openai", "OpenAI"),
+                ("anthropic", "Claude"),
+                ("openrouter", "OpenRouter")
+            ],
+        );
+        assert_eq!(
+            custom
+                .iter()
+                .map(|row| (row.id, row.name))
+                .collect::<Vec<_>>(),
+            [("custom-east", "East"), ("custom-west", "West")],
+        );
+        assert_eq!(text(built_in[1].value, "name"), Some("Anthropic"));
+        assert!(provider_matches(
+            built_in[1].name,
+            built_in[1].id,
+            "claude anthropic"
+        ));
+        assert!(provider_matches(
+            custom[1].name,
+            custom[1].id,
+            "custom-west"
+        ));
+        assert!(provider_matches(
+            CUSTOM_PROVIDER_LABEL,
+            "custom-openai-endpoint",
+            "compatible"
+        ));
+        assert!(!provider_matches(
+            custom[1].name,
+            custom[1].id,
+            "custom east"
+        ));
     }
 
     #[test]
@@ -240,11 +861,12 @@ mod tests {
         assert_eq!(Tab::for_command("pair"), Some(Tab::RemotePairing));
         assert_eq!(Tab::for_command("plugins"), Some(Tab::Plugins));
         assert_eq!(Tab::for_command("browser"), Some(Tab::Browser));
-        assert_eq!(Tab::for_command("mcp"), None);
-        assert_eq!(Tab::Status.key("ArrowLeft"), Some(Tab::Dots));
-        assert_eq!(Tab::Dots.key("ArrowRight"), Some(Tab::Status));
+        assert_eq!(Tab::for_command("connect"), Some(Tab::Providers));
+        assert_eq!(Tab::for_command("mcp"), Some(Tab::Mcp));
+        assert_eq!(Tab::Status.key("ArrowLeft"), Some(Tab::Mcp));
+        assert_eq!(Tab::Mcp.key("ArrowRight"), Some(Tab::Status));
         assert_eq!(Tab::Browser.key("Home"), Some(Tab::Status));
-        assert_eq!(Tab::Browser.key("End"), Some(Tab::Dots));
+        assert_eq!(Tab::Browser.key("End"), Some(Tab::Mcp));
         assert_eq!(Tab::Browser.key("Enter"), None);
         assert_eq!(
             Tab::ALL.map(Tab::label),
@@ -254,9 +876,55 @@ mod tests {
                 "Browser",
                 "Remote & Pairing",
                 "Plugins",
-                "Dots"
+                "Dots",
+                "Models & Providers",
+                "MCP"
             ]
         );
+    }
+
+    #[test]
+    fn plugin_inventory_keeps_order_and_distinguishes_empty_missing_and_failed() {
+        let mut state = view();
+        assert_eq!(
+            PluginInventory::from_view(None).message(),
+            Some("Not reported")
+        );
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)).message(),
+            Some("No entries reported.")
+        );
+        state.sections.remove("Plugins");
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)),
+            PluginInventory::Missing
+        );
+
+        let plugin = |id: &str| {
+            DisplayValue::Fields(BTreeMap::from([
+                ("id".into(), DisplayValue::Text(id.into())),
+                ("private".into(), DisplayValue::Text("not displayed".into())),
+            ]))
+        };
+        state.sections.insert(
+            "Plugins".into(),
+            DisplayValue::List(vec![plugin("z"), plugin("a")]),
+        );
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)),
+            PluginInventory::Loaded(vec!["z", "a"])
+        );
+        state.notices.push("Plugins".into());
+        assert_eq!(
+            PluginInventory::from_view(Some(&state)).message(),
+            Some(PLUGINS_READ_FAILED)
+        );
+        assert!(body(&state, Tab::Plugins, None, false).controls.is_empty());
+        let source = ModelSource::Directory(Some("/fixture/worktree".into()));
+        assert!(matches!(
+            Tab::Plugins.read_intent(7, source.clone()),
+            Intent::ReadSystem { revision: 7, source: target } if target == source
+        ));
     }
 
     #[test]
@@ -294,12 +962,56 @@ mod tests {
     }
 
     #[test]
+    fn isolated_browser_controls_require_the_matching_owned_state() {
+        let mut view = view();
+        view.source = ModelSource::Session("ses_a".into());
+        for (state, expected) in [
+            ("ready", Some(IsolatedBrowserControl::Pause)),
+            ("paused", Some(IsolatedBrowserControl::Resume)),
+            ("stopped", None),
+        ] {
+            view.sections.insert(
+                "Isolated browser".into(),
+                DisplayValue::Fields(BTreeMap::from([
+                    ("mode".into(), DisplayValue::Text("isolated".into())),
+                    ("state".into(), DisplayValue::Text(state.into())),
+                ])),
+            );
+            for (session, busy, expected) in [
+                (Some("ses_a"), false, expected),
+                (Some("ses_b"), false, None),
+                (None, false, None),
+                (Some("ses_a"), true, None),
+            ] {
+                let offered = body(&view, Tab::Browser, session, busy)
+                    .controls
+                    .into_iter()
+                    .filter_map(|option| match option.change {
+                        SystemChange::IsolatedBrowserControl(control) if option.enabled => {
+                            Some(control)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(offered, expected.into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
     fn browser_controls_need_a_session_and_remote_toggles_its_state() {
         let mut view = view();
         let browser = body(&view, Tab::Browser, None, false);
         assert!(browser.controls.iter().all(|control| !control.enabled));
         let browser = body(&view, Tab::Browser, Some("ses_a"), false);
-        assert!(browser.controls.iter().all(|control| control.enabled));
+        assert_eq!(
+            browser
+                .controls
+                .iter()
+                .filter(|control| control.enabled)
+                .count(),
+            4
+        );
         let remote = body(&view, Tab::RemotePairing, None, false);
         assert_eq!(
             remote
@@ -307,11 +1019,7 @@ mod tests {
                 .iter()
                 .map(|control| (control.label.as_str(), control.enabled))
                 .collect::<Vec<_>>(),
-            vec![
-                ("Pair browser", false),
-                ("Enable remote access", true),
-                ("Disable remote access", true)
-            ]
+            vec![("Pair browser", false), ("Enable remote access", true)]
         );
         assert_eq!(remote.controls[1].change, SystemChange::RemoteSet(true));
         assert_eq!(
@@ -320,11 +1028,21 @@ mod tests {
         );
         assert_eq!(
             prompt(&remote.controls[1].change),
-            "Enable remote access to every Session on this backend?"
+            "Enable remote access? Connecting grants the machine owner access to every existing and future Session on this backend."
         );
         assert_eq!(
             prompt(&SystemChange::RemoteSet(false)),
             "Disable remote access?"
+        );
+        if let Some(DisplayValue::Fields(fields)) = view.sections.get_mut("Remote") {
+            fields.insert("state".into(), DisplayValue::Text("connecting".into()));
+        }
+        let active = body(&view, Tab::RemotePairing, None, false);
+        assert_eq!(active.controls[1].change, SystemChange::RemoteSet(false));
+        view.sections.remove("Remote");
+        assert_eq!(
+            body(&view, Tab::RemotePairing, None, false).controls.len(),
+            1
         );
         view.pairing = Some(Pairing {
             secret: "secret".into(),
@@ -336,5 +1054,171 @@ mod tests {
             remote.rows.last().unwrap().details,
             DisplayValue::Text("Pairing secret issued · expires 9".into())
         );
+    }
+
+    #[test]
+    fn remote_offer_reverses_pending_preference_without_waiting_for_reported_state() {
+        let view = view();
+        let pending = body_with_remote(&view, Tab::RemotePairing, Some("ses_a"), false, Some(true));
+        assert_eq!(pending.notices, ["Enabling remote access…"]);
+        assert_eq!(pending.controls[1].change, SystemChange::RemoteSet(false));
+        assert!(pending.controls[1].enabled);
+        assert!(!pending.controls[0].enabled);
+        let pending = body_with_remote(&view, Tab::RemotePairing, None, false, Some(false));
+        assert_eq!(pending.notices, ["Disabling remote access…"]);
+        assert_eq!(pending.controls[1].change, SystemChange::RemoteSet(true));
+    }
+
+    #[test]
+    fn settings_services_use_their_own_location_read_and_display_scope() {
+        let source = ModelSource::Directory(Some("/synthetic".into()));
+        for (tab, service) in [
+            (Tab::Providers, Service::Providers),
+            (Tab::Mcp, Service::Mcp),
+        ] {
+            assert_eq!(
+                tab.read_intent(7, source.clone()),
+                Intent::ReadService {
+                    revision: 7,
+                    source: source.clone(),
+                    service,
+                    refresh: false,
+                }
+            );
+        }
+        let mut snapshot = view();
+        snapshot.sections.insert(
+            "Providers".into(),
+            DisplayValue::Text("One provider".into()),
+        );
+        snapshot.sections.insert(
+            "MCP servers".into(),
+            DisplayValue::Text("One MCP server".into()),
+        );
+        let provider = body(&snapshot, Tab::Providers, None, false);
+        let mcp = body(&snapshot, Tab::Mcp, None, false);
+        assert_eq!(provider.rows.len(), 1);
+        assert_eq!(provider.rows[0].title, "Providers");
+        assert_eq!(mcp.rows.len(), 1);
+        assert_eq!(mcp.rows[0].title, "MCP servers");
+    }
+
+    #[test]
+    fn dots_presentation_labels_reported_states_without_receipt_fields() {
+        let mut view = view();
+        let fields = |pairs: &[(&str, DisplayValue)]| {
+            DisplayValue::Fields(
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect(),
+            )
+        };
+        view.sections.insert(
+            "Dots".into(),
+            fields(&[
+                ("access", fields(&[("enabled", DisplayValue::Flag(false))])),
+                (
+                    "configuration",
+                    fields(&[("ready", DisplayValue::Flag(true))]),
+                ),
+                (
+                    "connection",
+                    fields(&[
+                        ("state", DisplayValue::Text("unavailable".into())),
+                        ("message", DisplayValue::Text("No Dots connection".into())),
+                    ]),
+                ),
+            ]),
+        );
+        view.sections.insert(
+            DOTS_COMPUTER_ATTACHMENT.into(),
+            fields(&[
+                ("state", DisplayValue::Text("attached".into())),
+                ("usableForTasks", DisplayValue::Flag(false)),
+                ("name", DisplayValue::Text("Fixture desk".into())),
+                (
+                    "message",
+                    DisplayValue::Text("Waiting for a connection".into()),
+                ),
+                ("target", DisplayValue::Text("do-not-display".into())),
+            ]),
+        );
+        assert_eq!(
+            dots_status_rows(&view),
+            [
+                ("Access", "Disabled"),
+                ("Configuration", "Ready"),
+                ("Dots connection", "Unavailable"),
+                ("Computer attachment", "Attached"),
+                ("Computer readiness", "Not reported"),
+                ("Task availability", "Cannot run tasks"),
+                ("Connection detail", "No Dots connection"),
+                ("Computer", "Fixture desk"),
+                ("Attachment detail", "Waiting for a connection"),
+            ]
+            .map(|(label, value)| (label, value.to_owned()))
+        );
+    }
+
+    #[test]
+    fn dots_access_offer_pins_the_exact_reported_revision() {
+        let mut snapshot = view();
+        snapshot.sections.insert(
+            "Dots".into(),
+            DisplayValue::Fields(BTreeMap::from([(
+                "access".into(),
+                DisplayValue::Fields(BTreeMap::from([
+                    ("enabled".into(), DisplayValue::Flag(false)),
+                    ("revision".into(), DisplayValue::Number(17.0)),
+                ])),
+            )])),
+        );
+        let expected = SystemChange::DotsSet {
+            enabled: true,
+            expected_revision: 17,
+        };
+        assert_eq!(dots_change(&snapshot), Some(expected.clone()));
+        let visible = body(&snapshot, Tab::Dots, None, false);
+        assert_eq!(
+            (
+                visible.controls[0].change.clone(),
+                visible.controls[0].enabled
+            ),
+            (expected, true)
+        );
+        assert!(!body(&snapshot, Tab::Dots, None, true).controls[0].enabled);
+        snapshot.sections.remove("Dots");
+        assert_eq!(dots_change(&snapshot), None);
+    }
+
+    #[test]
+    fn pairing_copy_reports_each_write_without_retaining_a_previous_success() {
+        let sample = "synthetic pairing";
+        for (write_succeeds, expected) in [
+            (false, PairingCopy::Failed),
+            (true, PairingCopy::Copied),
+            (false, PairingCopy::Failed),
+        ] {
+            let observed = PairingCopy::write(sample, |text| {
+                assert_eq!(text, sample);
+                write_succeeds
+            });
+            assert_eq!(observed, expected);
+            assert!(!observed.label().contains(sample));
+        }
+    }
+
+    #[test]
+    fn pairing_expiration_and_debug_do_not_disclose_the_secret() {
+        let sample = "synthetic-pairing-placeholder";
+        let pairing = Pairing {
+            expires_at: 500,
+            secret: sample.into(),
+        };
+        assert!(pairing.active_at(499));
+        assert!(!pairing.active_at(500));
+        assert!(!pairing.active_at(501));
+        assert!(!format!("{pairing:?}").contains(sample));
     }
 }

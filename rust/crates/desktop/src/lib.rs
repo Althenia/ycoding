@@ -4,9 +4,12 @@ pub mod application;
 pub mod attention;
 pub mod backend;
 pub mod client;
+#[cfg(test)]
+mod command_palette_tests;
 pub mod commands;
 pub mod companion;
 pub mod connection;
+pub mod editor_context;
 pub mod folders;
 #[cfg(target_os = "macos")]
 pub mod gpui_host;
@@ -19,11 +22,16 @@ pub mod interaction;
 pub mod keyboard;
 pub mod management;
 pub mod members;
+mod model_picker;
 pub mod palette;
 pub mod pending;
 pub mod preferences;
 pub mod presentation;
+#[cfg(any(target_os = "macos", test))]
+mod reasoning_markdown;
 pub mod resources;
+#[cfg(test)]
+mod session_rail_tests;
 pub mod session_tools;
 pub mod settings;
 pub mod shortcuts;
@@ -31,6 +39,10 @@ pub mod slash;
 pub mod stash;
 pub mod team;
 pub mod ui;
+#[cfg(test)]
+mod ui_state_tests;
+mod updates;
+pub mod usage;
 mod view;
 pub mod workspace;
 

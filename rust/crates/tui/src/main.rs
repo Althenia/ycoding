@@ -67,6 +67,8 @@ mod navigate;
 #[cfg(unix)]
 mod palette;
 #[cfg(unix)]
+mod prediction;
+#[cfg(unix)]
 mod project_form;
 #[cfg(unix)]
 mod project_members;
@@ -82,6 +84,7 @@ mod recall;
 mod services;
 #[cfg(unix)]
 mod session;
+mod session_memory;
 #[cfg(unix)]
 mod settings;
 #[cfg(unix)]

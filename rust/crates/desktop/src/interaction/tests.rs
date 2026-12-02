@@ -378,17 +378,9 @@ async fn native_interaction_calls_carry_the_exact_session_revision_and_generatio
             .unwrap();
         assert_eq!(op.diagnostic_name, format!("session.interaction.{name}"));
         expected["params"] = json!({"sessionID":SESSION});
-        let Domain::Object(received) =
-            domain_json::decode(&op.request_type, &call.payload).unwrap()
-        else {
-            panic!("expected object")
-        };
-        for (key, received) in received {
-            assert_eq!(
-                received,
-                domain(expected[String::from_utf16(&key).unwrap()].clone())
-            );
-        }
+        let expected_payload =
+            domain_json::encode(&op.request_type, &domain(expected), 1024 * 1024).unwrap();
+        assert_eq!(call.payload, expected_payload, "{name} request payload");
     }
 }
 

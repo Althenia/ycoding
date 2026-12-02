@@ -5,6 +5,8 @@ use crate::{
 };
 use serde_json::{Map, Value};
 
+pub(crate) const DIALOG_PROMPT_SUBMIT: &str = "dialog.prompt.submit";
+
 const DEFAULTS: &[(&str, &str)] = &[
     ("command_list", "ctrl+p"),
     ("help_show", "<leader>?"),
@@ -14,22 +16,80 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("session_fork", "none"),
     ("session_rename", "ctrl+r"),
     ("session_share", "none"),
+    ("session_skill_conflict_resolve", "<leader>i"),
     ("session_interrupt", "escape"),
     ("session_compact", "<leader>c"),
     ("session_queued_prompts", "<leader>q"),
     ("session_child_first", "down,<leader>down"),
+    ("session_task_pin_toggle", "p"),
+    (crate::composer::ANSWER, "r"),
     ("swarm_board", "<leader>w"),
     ("project_members", "<leader>p"),
     ("app_exit", "ctrl+c,ctrl+d,<leader>q"),
     ("input_clear", "ctrl+c"),
+    ("input_paste", "ctrl+v,super+v"),
+    ("prompt.autocomplete.prev", "up,ctrl+p"),
+    ("prompt.autocomplete.next", "down,ctrl+n"),
+    ("prompt.autocomplete.hide", "escape"),
+    ("prompt.autocomplete.select", "return"),
+    ("prompt.autocomplete.complete", "tab"),
+    ("prompt_submit", "none"),
+    ("input_submit", "return"),
+    ("input_undo", "ctrl+-,super+z"),
+    ("input_redo", "ctrl+.,super+shift+z"),
+    (
+        "input_newline",
+        "shift+return,ctrl+return,alt+return,ctrl+j",
+    ),
+    ("input_visual_line_home", "alt+a"),
+    ("input_visual_line_end", "alt+e"),
+    ("input_buffer_home", "home"),
+    ("input_buffer_end", "end"),
+    ("input_delete_line", "ctrl+shift+d"),
+    ("input_word_forward", "alt+f,alt+right,ctrl+right"),
+    ("input_word_backward", "alt+b,alt+left,ctrl+left"),
+    ("input_delete_word_forward", "alt+d,alt+delete,ctrl+delete"),
+    ("history_previous", "up"),
+    ("history_next", "down"),
+    ("input_move_up", "up"),
+    ("input_move_down", "down"),
+    ("input_backspace", "backspace,shift+backspace"),
+    ("input_delete", "ctrl+d,delete,shift+delete"),
+    ("dialog.mcp.toggle", "space"),
+    ("dialog.autonomous.mode_previous", "left"),
+    ("dialog.autonomous.mode_next", "right"),
+    ("dialog.autonomous.all_manual", "1"),
+    ("dialog.autonomous.all_yolo", "2"),
+    ("dialog.autonomous.all_auto", "3"),
+    ("dialog.autonomous.default_save", "s"),
+    ("dialog.autonomous.default_reset", "r"),
+    ("shell_output_back", "escape"),
+    ("shell_output_kill", "ctrl+d"),
+    ("input_select_left", "shift+left"),
+    ("input_select_right", "shift+right"),
+    ("input_select_up", "shift+up"),
+    ("input_select_down", "shift+down"),
+    ("input_select_visual_line_home", "alt+shift+a"),
+    ("input_select_visual_line_end", "alt+shift+e"),
+    ("input_select_all", "super+a"),
+    ("input_select_word_forward", "alt+shift+f,alt+shift+right"),
+    ("input_select_word_backward", "alt+shift+b,alt+shift+left"),
+    ("input_select_line_home", "ctrl+shift+a"),
+    ("input_select_line_end", "ctrl+shift+e"),
+    ("input_select_buffer_home", "shift+home"),
+    ("input_select_buffer_end", "shift+end"),
     ("input_move_left", "left,ctrl+b"),
     ("input_move_right", "right,ctrl+f"),
     ("input_line_home", "ctrl+a"),
     ("input_line_end", "ctrl+e"),
     ("input_delete_to_line_start", "ctrl+u"),
     ("input_delete_to_line_end", "ctrl+k"),
-    ("input_delete_word_backward", "ctrl+w"),
+    (
+        "input_delete_word_backward",
+        "ctrl+w,ctrl+backspace,alt+backspace",
+    ),
     ("model_list", "<leader>m"),
+    ("model_provider_list", "ctrl+a"),
     ("model_favorite_toggle", "ctrl+f"),
     ("model_cycle_recent", "f2"),
     ("model_cycle_recent_reverse", "shift+f2"),
@@ -84,6 +144,57 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("app_toggle_file_context", "none"),
     ("app_toggle_diffwrap", "none"),
     ("app_toggle_paste_summary", "none"),
+    ("dialog.select.prev", "up,ctrl+p"),
+    ("dialog.select.next", "down,ctrl+n"),
+    ("dialog.select.page_up", "pageup"),
+    ("dialog.select.page_down", "pagedown"),
+    ("dialog.select.home", "home"),
+    ("dialog.select.end", "end"),
+    ("dialog.select.submit", "return"),
+    (DIALOG_PROMPT_SUBMIT, "return"),
+    ("workspaces.back", "escape"),
+    ("workspaces.open", "return"),
+    ("workspaces.delete", "ctrl+d"),
+    ("workspaces.forget", "ctrl+x"),
+    ("workspaces.refresh", "ctrl+r"),
+    ("docs_open", "none"),
+    ("diff_open", "none"),
+    ("editor_open", "<leader>e"),
+    ("prompt_editor_context_clear", "none"),
+    ("prompt.prediction.accept", "right"),
+    ("theme_list", "<leader>t"),
+    ("status_view", "<leader>s"),
+    ("debug_view", "none"),
+    ("session_export", "<leader>x"),
+    ("session_copy", "none"),
+    ("session_move", "none"),
+    ("dialog.move_session.refresh", "ctrl+r"),
+    ("dialog.move_session.new", "ctrl+m"),
+    ("dialog.move_session.delete", "ctrl+d"),
+    ("dialog.project_copy.generate", "tab"),
+    ("session_timeline", "<leader>g"),
+    ("provider_connect", "none"),
+    ("variant_list", "<leader>v"),
+    ("display_thinking", "none"),
+    ("prompt_skills", "none"),
+    ("session_delete", "ctrl+d"),
+    ("session_archive", "ctrl+a"),
+    ("session_pin_toggle", "ctrl+f"),
+    ("diff_close", "escape,q"),
+    ("diff_toggle", "enter,space"),
+    ("diff_expand", "right"),
+    ("diff_expand_all", "E"),
+    ("diff_collapse", "left"),
+    ("diff_switch_focus", "tab"),
+    ("diff_next_hunk", "]"),
+    ("diff_previous_hunk", "["),
+    ("diff_next_file", "n"),
+    ("diff_previous_file", "p"),
+    ("diff_toggle_file_tree", "b"),
+    ("diff_single_patch", "s"),
+    ("diff_switch_source", "d"),
+    ("diff_toggle_view", "v"),
+    ("diff_help", "?"),
 ];
 
 const COMMANDS: &[(&str, Command)] = &[
@@ -98,7 +209,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("session_queued_prompts", Command::Pending),
     ("session_child_first", Command::Subagents),
     ("swarm_board", Command::SwarmBoard),
-    ("project_members", Command::Projects),
+    ("project_members", Command::ProjectMembers),
     ("app_exit", Command::Exit),
     ("model_list", Command::Models),
     ("model_cycle_recent", Command::ModelCycle),
@@ -153,6 +264,21 @@ const COMMANDS: &[(&str, Command)] = &[
     ("app_toggle_file_context", Command::FileContext),
     ("app_toggle_diffwrap", Command::DiffWrap),
     ("app_toggle_paste_summary", Command::PasteSummary),
+    ("docs_open", Command::Docs),
+    ("diff_open", Command::Diff),
+    ("editor_open", Command::Editor),
+    ("prompt_editor_context_clear", Command::ClearEditorSelection),
+    ("theme_list", Command::Themes),
+    ("status_view", Command::Status),
+    ("debug_view", Command::Debug),
+    ("session_export", Command::Export),
+    ("session_copy", Command::Copy),
+    ("session_move", Command::Move),
+    ("session_timeline", Command::Timeline),
+    ("provider_connect", Command::Connect),
+    ("variant_list", Command::Variants),
+    ("display_thinking", Command::Thinking),
+    ("prompt_skills", Command::Skills),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +296,39 @@ struct Sequence {
     leader: bool,
     stroke: Stroke,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) enum SelectAction {
+    Previous,
+    Next,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Submit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkspaceAction {
+    Back,
+    Open,
+    Delete,
+    Forget,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MovePickerAction {
+    New,
+    Delete,
+    Refresh,
+}
+
+const MOVE_PICKER_ACTIONS: [(&str, MovePickerAction); 3] = [
+    ("dialog.move_session.refresh", MovePickerAction::Refresh),
+    ("dialog.move_session.new", MovePickerAction::New),
+    ("dialog.move_session.delete", MovePickerAction::Delete),
+];
 
 #[derive(Clone, Debug)]
 pub(crate) struct Keymap {
@@ -220,6 +379,120 @@ impl Keymap {
             .filter(|(_, sequences)| sequences.contains(&sequence))
             .map(|(name, _)| *name)
             .collect()
+    }
+
+    pub(crate) fn uses_leader(&self, name: &str) -> bool {
+        self.sequences(name).iter().any(|sequence| sequence.leader)
+    }
+
+    pub(crate) fn move_picker_uses_leader(&self) -> bool {
+        MOVE_PICKER_ACTIONS
+            .iter()
+            .any(|(name, _)| self.uses_leader(name))
+    }
+
+    pub(crate) fn move_picker(&self, leader: bool, key: &Key) -> Option<MovePickerAction> {
+        let commands = self.commands(leader, key);
+        MOVE_PICKER_ACTIONS
+            .into_iter()
+            .find_map(|(name, action)| commands.contains(&name).then_some(action))
+    }
+
+    pub(crate) fn child_answer_uses_leader(&self) -> bool {
+        [
+            "input_submit",
+            "prompt_submit",
+            "input_newline",
+            "input_undo",
+            "input_redo",
+            "input_word_forward",
+            "input_word_backward",
+            "input_delete_word_forward",
+        ]
+        .into_iter()
+        .any(|name| self.uses_leader(name))
+    }
+
+    pub(crate) fn prediction_hint(&self, hide_right: bool) -> String {
+        let hidden = pressed(&Key::Right)
+            .filter(|_| hide_right)
+            .map(|stroke| Sequence {
+                leader: false,
+                stroke,
+            });
+        self.shown("prompt.prediction.accept", hidden.as_slice())
+    }
+
+    pub(crate) fn dialog_prompt_submit(&self, key: &Key, prefixed: bool) -> bool {
+        self.commands(prefixed, key).contains(&DIALOG_PROMPT_SUBMIT)
+    }
+
+    pub(crate) fn dialog_prompt_hint(&self) -> String {
+        self.display(DIALOG_PROMPT_SUBMIT).replace("enter", "Enter")
+    }
+
+    pub(crate) fn select(&self, key: &Key) -> Option<SelectAction> {
+        self.commands(false, key).into_iter().find_map(|name| {
+            Some(match name {
+                "dialog.select.prev" => SelectAction::Previous,
+                "dialog.select.next" => SelectAction::Next,
+                "dialog.select.page_up" => SelectAction::PageUp,
+                "dialog.select.page_down" => SelectAction::PageDown,
+                "dialog.select.home" => SelectAction::Home,
+                "dialog.select.end" => SelectAction::End,
+                "dialog.select.submit" => SelectAction::Submit,
+                _ => return None,
+            })
+        })
+    }
+
+    pub(crate) fn workspace(&self, leader: bool, key: &Key) -> Option<WorkspaceAction> {
+        self.commands(leader, key).into_iter().find_map(|name| {
+            Some(match name {
+                "workspaces.back" => WorkspaceAction::Back,
+                "workspaces.open" => WorkspaceAction::Open,
+                "workspaces.delete" => WorkspaceAction::Delete,
+                "workspaces.forget" => WorkspaceAction::Forget,
+                "workspaces.refresh" => WorkspaceAction::Refresh,
+                _ => return None,
+            })
+        })
+    }
+
+    pub(crate) fn diff_key(&self, key: &Key) -> Option<Key> {
+        if let Some(mapped) = self.commands(false, key).into_iter().find_map(|name| {
+            Some(match name {
+                "diff_close" => Key::Escape,
+                "diff_toggle" => Key::Enter,
+                "diff_expand" => Key::Right,
+                "diff_expand_all" => Key::Char('E'),
+                "diff_collapse" => Key::Left,
+                "diff_switch_focus" => Key::Tab,
+                "diff_next_hunk" => Key::Char(']'),
+                "diff_previous_hunk" => Key::Char('['),
+                "diff_next_file" => Key::Char('n'),
+                "diff_previous_file" => Key::Char('p'),
+                "diff_toggle_file_tree" => Key::Char('b'),
+                "diff_single_patch" => Key::Char('s'),
+                "diff_switch_source" => Key::Char('d'),
+                "diff_toggle_view" => Key::Char('v'),
+                "diff_help" => Key::Char('?'),
+                _ => return None,
+            })
+        }) {
+            return Some(mapped);
+        }
+        match key {
+            Key::Escape
+            | Key::Enter
+            | Key::Left
+            | Key::Right
+            | Key::Tab
+            | Key::Char('q' | ' ' | 'E' | '[' | ']' | 'n' | 'p' | 'b' | 's' | 'd' | 'v' | '?') => {
+                None
+            }
+            _ => Some(key.clone()),
+        }
     }
 
     pub(crate) fn display(&self, name: &str) -> String {
@@ -499,8 +772,23 @@ mod tests {
     fn defaults_follow_the_bun_keybinds() {
         let keys = Keymap::default();
         assert!(keys.leader(&Key::Ctrl('x')));
-        assert_eq!(keys.commands(false, &Key::Ctrl('p')), ["command_list"]);
-        assert_eq!(keys.commands(false, &Key::Tab), ["agent_cycle"]);
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            [
+                "command_list",
+                "prompt.autocomplete.prev",
+                "dialog.select.prev"
+            ]
+        );
+        assert_eq!(
+            keys.commands(false, &Key::Tab),
+            [
+                "prompt.autocomplete.complete",
+                "agent_cycle",
+                "dialog.project_copy.generate",
+                "diff_switch_focus"
+            ]
+        );
         assert_eq!(
             keys.commands(false, &Key::Function(2, true)),
             ["model_cycle_recent_reverse"]
@@ -510,8 +798,17 @@ mod tests {
             ["session_queued_prompts", "app_exit"]
         );
         assert_eq!(keys.commands(true, &Key::Down), ["session_child_first"]);
-        assert_eq!(keys.commands(false, &Key::Down), ["session_child_first"]);
-        assert!(keys.commands(false, &Key::Char('q')).is_empty());
+        assert_eq!(
+            keys.commands(false, &Key::Down),
+            [
+                "session_child_first",
+                "prompt.autocomplete.next",
+                "history_next",
+                "input_move_down",
+                "dialog.select.next"
+            ]
+        );
+        assert_eq!(keys.commands(false, &Key::Char('q')), ["diff_close"]);
         assert_eq!(keys.display("session_child_first"), "↓, ⌃x ↓");
         assert_eq!(keys.display("app_exit"), "⌃c, ⌃d, ⌃x q");
         assert_eq!(keys.display("model_cycle_recent_reverse"), "shift+f2");
@@ -582,8 +879,14 @@ mod tests {
         }));
         assert!(keys.leader(&Key::Ctrl('a')));
         assert!(!keys.leader(&Key::Ctrl('x')));
-        assert!(keys.commands(false, &Key::Ctrl('p')).is_empty());
-        assert_eq!(keys.commands(false, &Key::Ctrl('k')), ["command_list"]);
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            ["prompt.autocomplete.prev", "dialog.select.prev"]
+        );
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('k')),
+            ["command_list", "input_delete_to_line_end"]
+        );
         assert_eq!(keys.commands(true, &Key::Char('K')), ["command_list"]);
         assert!(keys.commands(true, &Key::Char('k')).is_empty());
         assert_eq!(
@@ -599,9 +902,23 @@ mod tests {
         assert_eq!(keys.commands(true, &Key::Char('N')), ["session_new"]);
         assert_eq!(
             keys.commands(false, &Key::Escape),
-            ["session_list", "session_interrupt"]
+            [
+                "session_list",
+                "session_interrupt",
+                "prompt.autocomplete.hide",
+                "shell_output_back",
+                "workspaces.back",
+                "diff_close"
+            ]
         );
-        assert!(keys.commands(false, &Key::Tab).is_empty());
+        assert_eq!(
+            keys.commands(false, &Key::Tab),
+            [
+                "prompt.autocomplete.complete",
+                "dialog.project_copy.generate",
+                "diff_switch_focus"
+            ]
+        );
         assert!(keys.commands(false, &Key::Ctrl('t')).is_empty());
         assert_eq!(keys.display("command_list"), "⌃k, ⌃a shift+k");
         assert_eq!(keys.display("session_list"), "escape");
@@ -622,7 +939,14 @@ mod tests {
             "session_new": {"key": 1},
         }));
         assert!(keys.leader(&Key::Ctrl('x')));
-        assert_eq!(keys.commands(false, &Key::Ctrl('p')), ["command_list"]);
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            [
+                "command_list",
+                "prompt.autocomplete.prev",
+                "dialog.select.prev"
+            ]
+        );
         assert_eq!(keys.commands(true, &Key::Char('l')), ["session_list"]);
         assert_eq!(keys.commands(true, &Key::Char('m')), ["model_list"]);
         assert_eq!(keys.commands(true, &Key::Char('a')), ["agent_list"]);

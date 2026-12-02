@@ -34,6 +34,8 @@ struct State {
     active: Vec<(Configuration, Arc<Extension>)>,
     failures: Vec<(String, Error)>,
     builtins: super::plugin::Builtins,
+    #[cfg(target_os = "linux")]
+    rust: Option<Arc<super::rust_plugin::routing::Routes>>,
     closed: bool,
 }
 
@@ -148,6 +150,70 @@ impl Activation {
         state.builtins = builtins;
         *prepared = true;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn install_rust_plugins(
+        &self,
+        configuration: &crate::resources::config::Configuration,
+        state_root: PathBuf,
+        plugins: Vec<super::rust_plugin::routing::Plugin>,
+    ) -> Result<(), super::rust_plugin::Refusal> {
+        use super::rust_plugin::{Refusal, routing::Routes};
+        use crate::session::harness_config;
+
+        let enabled = harness_config::resolve(configuration.values("harness"))
+            .map_err(|_| Refusal::InvalidDeclaration)?
+            .is_some_and(|settings| settings.active());
+        if !enabled
+            || plugins.iter().any(|plugin| {
+                !configuration
+                    .capabilities
+                    .plugins
+                    .allows(&plugin.declaration.identity.into())
+            })
+        {
+            return Err(Refusal::UnapprovedArtifact);
+        }
+        let mut state = self.state.lock().await;
+        if state.closed || state.rust.is_some() {
+            return Err(Refusal::ConfinementUnavailable);
+        }
+        let routes =
+            Routes::install(plugins, state_root, self.launch.clone(), &self.registry).await?;
+        state.rust = Some(Arc::new(routes));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn publish_rust_event(
+        &self,
+        item: &crate::event_feed::Item,
+        location: &ycoding_schema::location::Ref,
+    ) -> Result<(), super::rust_plugin::Refusal> {
+        use crate::event_feed::Payload;
+        let routes = self.state.lock().await.rust.clone();
+        let Some(routes) = routes else {
+            return Ok(());
+        };
+        let name = match &item.payload {
+            Payload::Ephemeral(event) if event.location.as_ref() == Some(location) => {
+                event.data.name()
+            }
+            Payload::Durable(event) => {
+                let Some((name, _)) = event
+                    .type_
+                    .as_str()
+                    .and_then(|kind| kind.rsplit_once('.'))
+                    .filter(|(_, version)| version.parse::<i64>().is_ok())
+                else {
+                    return Ok(());
+                };
+                name
+            }
+            _ => return Ok(()),
+        };
+        routes.publish(name).await
     }
 
     pub async fn plugin_services(&self, services: super::SessionServices) -> Result<(), Error> {
@@ -381,6 +447,8 @@ impl Activation {
     pub async fn close(&self) {
         let mut state = self.state.lock().await;
         state.closed = true;
+        #[cfg(target_os = "linux")]
+        drop(state.rust.take());
         while let Some(entry) = state.active.last() {
             entry.1.shutdown().await;
             state.active.pop();

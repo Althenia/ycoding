@@ -250,22 +250,22 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_ide_initializes_and_reports_scoped_selection() {
-        use tokio_tungstenite::{
-            accept_hdr_async,
-            tungstenite::handshake::server::{Request, Response},
-        };
+        use crate::tests::InspectHandshake;
+        use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (events, mut received) = mpsc::channel(8);
         let server = async {
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut socket = accept_hdr_async(tcp, |request: &Request, response: Response| {
-                assert_eq!(
-                    request.headers()["x-claude-code-ide-authorization"],
-                    "synthetic"
-                );
-                Ok(response)
-            })
+            let mut socket = accept_hdr_async(
+                tcp,
+                InspectHandshake(|request: &Request| {
+                    assert_eq!(
+                        request.headers()["x-claude-code-ide-authorization"],
+                        "synthetic"
+                    );
+                }),
+            )
             .await
             .unwrap();
             let initial: Value = serde_json::from_str(

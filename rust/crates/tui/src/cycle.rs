@@ -113,8 +113,11 @@ fn save(preference: &Preference) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn toggle_favorite(app: &mut App, model: &Value) {
-    let item = json!({"providerID":model["providerID"],"modelID":model["id"]});
+pub(crate) fn toggle_favorite(app: &mut App, model: &Value, profile: Option<&str>) {
+    let mut item = json!({"providerID":model["providerID"],"modelID":model["id"]});
+    if let Some(profile) = profile {
+        item["profile"] = json!(profile);
+    }
     let pref = preference(app);
     let previous = pref.favorite.clone();
     if let Some(index) = pref

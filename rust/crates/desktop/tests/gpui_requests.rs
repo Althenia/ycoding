@@ -57,3 +57,41 @@ fn request_selection_preserves_its_owner_and_revision(cx: &mut TestAppContext) {
         }]
     );
 }
+
+#[gpui::test]
+fn waiting_child_answer_opens_the_exact_request_with_keyboard(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 7,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.requests = ui::Read::Ready(ui::AtRevision {
+        revision: 7,
+        value: vec![ui::PendingRequest {
+            id: "qst_exact".into(),
+            owner_session_id: "ses_child".into(),
+            title: "general awaiting input".into(),
+            details: ui::DisplayValue::Text("Which option?".into()),
+            kind: ui::RequestKind::ChildQuestion {
+                parent_id: "ses_parent".into(),
+            },
+        }],
+    });
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let output = opened.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Requests {
+        state,
+        opened: output,
+    });
+    cx.update(|window, cx| window.focus_next(cx));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        &*opened.borrow(),
+        &[RequestKey {
+            revision: 7,
+            owner_session_id: "ses_child".into(),
+            id: "qst_exact".into(),
+        }]
+    );
+}

@@ -45,6 +45,24 @@ pub(crate) struct View<'a> {
     pub busy: bool,
 }
 
+const INLINE_ACTIONS: [(char, &str); 5] = [
+    ('a', "[a] Add"),
+    ('n', "[n] New session"),
+    ('x', "[x] Remove"),
+    ('D', "[D] Delete"),
+    ('s', "[s] Settings"),
+];
+
+pub(crate) fn inline_action_key(row: &str, column: usize) -> Option<Key> {
+    INLINE_ACTIONS.iter().find_map(|(key, label)| {
+        let offset = row.find(label)?;
+        let start = crate::terminal::cell_width(&row[..offset]);
+        (start..start + label.len())
+            .contains(&column)
+            .then_some(Key::Char(*key))
+    })
+}
+
 impl Pane {
     pub fn new(project: &Project, current: Option<&str>, mode: Mode) -> Self {
         let index = project
@@ -277,18 +295,138 @@ impl Pane {
         format!("↑↓ member · o/enter open · a add · n new session{remove} · s settings · esc chat")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_inline(
+        &self,
+        view: &View,
+        width: usize,
+        height: usize,
+        clock: u64,
+    ) -> crate::terminal::Frame {
+        let mut canvas = Canvas::filled((width, height), crate::dialog::PANEL);
+        if self.mode != Mode::Members {
+            let caret = self.render(
+                &mut canvas,
+                (0, 0, width, height),
+                view,
+                (clock, None),
+                "",
+                0,
+            );
+            return canvas.frame(caret);
+        }
+        let members = Self::members(view.project);
+        let header = format!("MEMBERS {} + MASTER", view.project.members.len());
+        let meter = view.project.meter_bar();
+        let meter_start = width.saturating_sub(meter.width() + 1);
+        canvas.text(1, 0, meter_start.saturating_sub(1), &header, INFO, true);
+        canvas.text(meter_start, 0, width, &meter, QUIET, false);
+        let selected = self.index.min(members.len().saturating_sub(1));
+        let visible = height.saturating_sub(2);
+        let start = selected.saturating_sub(visible.saturating_sub(1));
+        for (offset, (index, member)) in members
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+            .enumerate()
+        {
+            let row = offset + 1;
+            let focused = index == selected;
+            if focused {
+                canvas.band(0, row, width, FOCUSED);
+            }
+            let foreground = if focused { FOCUSED_TEXT } else { TEXT };
+            let marker = if focused { "▸" } else { " " };
+            let role = if member.session == view.project.master.session {
+                "MASTER"
+            } else {
+                "MEMBER"
+            };
+            let state = format!(
+                "{role} {} {}",
+                member.state.glyph(None),
+                member.state.word()
+            );
+            let status = width.saturating_sub(state.width() + 1);
+            let title = format!("{marker} {}", crate::terminal::safe(&member.title));
+            if width >= 80 {
+                let title_end = status / 2;
+                let used = canvas.text(1, row, title_end, &title, foreground, false);
+                let ago = age_label(clock.saturating_sub(member.last_activity));
+                let meta = format!("{} · {ago}", crate::terminal::safe(&member.directory));
+                canvas.text(
+                    used.max(title_end) + 1,
+                    row,
+                    status.saturating_sub(1),
+                    &meta,
+                    foreground,
+                    false,
+                );
+            } else {
+                canvas.text(1, row, status.saturating_sub(1), &title, foreground, false);
+            }
+            canvas.text(
+                status,
+                row,
+                width,
+                &state,
+                member.state.color(focused),
+                false,
+            );
+        }
+        let action_row = height.saturating_sub(1);
+        let interactive = !view.busy && self.failure.is_none();
+        let actions = if view.busy {
+            "Saving…".into()
+        } else if let Some(error) = &self.failure {
+            crate::terminal::safe(error)
+        } else {
+            INLINE_ACTIONS
+                .iter()
+                .map(|(key, label)| match (*key, self.can_remove(view.project)) {
+                    ('x', false) => "(x) Remove",
+                    ('D', false) => "(D) Delete",
+                    _ => label,
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
+        };
+        canvas.text(1, action_row, width, &actions, QUIET, false);
+        let mut frame = canvas.frame(None);
+        for (line, member) in frame
+            .lines
+            .iter_mut()
+            .skip(1)
+            .take(visible)
+            .zip(members.into_iter().skip(start))
+        {
+            line.hit = Some(crate::terminal::Hit::Toggle {
+                target: "project-member".into(),
+                message: member.session.clone(),
+                part: String::new(),
+            });
+        }
+        if interactive && let Some(line) = frame.lines.get_mut(action_row) {
+            line.hit = Some(crate::terminal::Hit::Toggle {
+                target: "project-member-actions".into(),
+                message: String::new(),
+                part: String::new(),
+            });
+        }
+        frame
+    }
+
     pub fn render(
         &self,
         canvas: &mut Canvas,
         area: (usize, usize, usize, usize),
         view: &View,
-        clock: u64,
-        loaded_at: Option<u64>,
+        timing: (u64, Option<u64>),
         home: &str,
         tick: usize,
     ) -> Option<(u16, u16)> {
         let (x, y, w, h) = area;
+        let (clock, loaded_at) = timing;
         let project = view.project;
         let left = x + 1;
         let right = x + w.saturating_sub(1);

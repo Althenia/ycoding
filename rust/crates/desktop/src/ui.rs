@@ -88,11 +88,23 @@ pub struct AtRevision<T> {
 pub struct State {
     pub connection: Connection,
     pub settings: Settings,
+    pub desktop_update: DesktopUpdates,
+    pub backend_settings: Read<AtRevision<BackendSettings>>,
+    pub backend_settings_busy: bool,
+    pub backend_settings_review: bool,
+    pub backend_settings_notice: Option<String>,
     pub page: Page,
     pub sessions: Read<AtRevision<SessionPage>>,
     pub chat: Chat,
     pub workspace: Read<AtRevision<Vec<DisplayRow>>>,
+    pub usage_query: crate::usage::Query,
+    pub usage_error: Option<String>,
+    pub usage_clear_confirm: Option<crate::usage::GuidanceClear>,
+    pub usage_clear_pending: bool,
+    pub usage: Read<AtRevision<crate::usage::Report>>,
     pub models: Read<AtRevision<ModelCatalog>>,
+    pub model_catalog_epoch: u64,
+    pub recent_models: Option<AtRevision<Vec<(u64, ModelChoice)>>>,
     pub opened_directory: Option<AtRevision<Directory>>,
     pub send: Option<SendResult>,
     pub notice: Option<String>,
@@ -103,12 +115,18 @@ pub struct State {
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
+    pub project_board: Option<ProjectBoardRead>,
     pub system: Read<AtRevision<SystemView>>,
     pub system_busy: bool,
+    pub service_attempt: Option<ServiceAttempt>,
+    pub service_notice: Option<String>,
+    pub service_review_required: bool,
+    pub remote_pending: Option<bool>,
     pub project_busy: bool,
     pub attachment: Option<AttachmentExport>,
     pub session_tool: Option<crate::session_tools::Progress>,
     pub inspector: Option<(u64, crate::inspector::Content)>,
+    pub editor_context: Option<crate::editor_context::Report>,
     pub interaction: Option<crate::interaction::View>,
     pub companion: Option<crate::companion::Snapshot>,
     pub attention_events: Vec<serde_json::Value>,
@@ -143,12 +161,47 @@ pub struct ProjectGroup {
     pub members: Vec<Participant>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectBoardTarget {
+    pub revision: u64,
+    pub group_id: String,
+    pub group_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectBoardRead {
+    pub target: ProjectBoardTarget,
+    pub read: Read<ProjectBoard>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectBoard {
+    pub nodes: Vec<String>,
+    pub tasks: Vec<String>,
+    pub handoffs: Vec<String>,
+    pub reviews: Vec<String>,
+}
+
+impl ProjectBoardTarget {
+    pub(crate) fn matches(&self, state: &State) -> bool {
+        state.page == Page::Projects
+            && state.connection.revision() == Some(self.revision)
+            && crate::view::visible(&state.projects, Some(self.revision)).is_some_and(|groups| {
+                groups
+                    .iter()
+                    .any(|group| group.id == self.group_id && group.revision == self.group_revision)
+            })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Team {
     pub session_id: String,
     pub total: u64,
     pub active: u64,
-    pub more: bool,
+    pub next: Option<String>,
+    pub paging: Read<()>,
+    pub costs_error: Option<String>,
     pub unattributed_shells: usize,
     pub children: Vec<TeamChild>,
     pub shells: Vec<TeamShell>,
@@ -168,6 +221,7 @@ pub struct TeamChild {
     pub updated: Option<u64>,
     pub progress: Option<String>,
     pub question: Option<String>,
+    pub tokens: Option<u64>,
     pub background: bool,
 }
 
@@ -180,27 +234,303 @@ pub struct TeamShell {
     pub pid: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Service {
+    Providers,
+    Mcp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialAction {
+    Activate,
+    Rename,
+    Refresh,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpAction {
+    Connect,
+    Disconnect,
+    Remove,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum McpSetup {
+    Local {
+        command: Vec<String>,
+        directory: Option<String>,
+    },
+    Remote {
+        url: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttemptAction {
+    Refresh,
+    Complete,
+    Cancel,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ServiceAttempt {
+    pub integration: String,
+    pub id: String,
+    pub oauth: bool,
+    pub details: DisplayValue,
+}
+
+impl std::fmt::Debug for ServiceAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceAttempt")
+            .field("oauth", &self.oauth)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ServiceChange {
+    Key {
+        integration: String,
+        key: String,
+        label: Option<String>,
+    },
+    Authorize {
+        integration: String,
+        method: String,
+        oauth: bool,
+        label: Option<String>,
+        inputs: BTreeMap<String, String>,
+    },
+    Attempt {
+        id: String,
+        action: AttemptAction,
+        code: Option<String>,
+    },
+    DismissAttempt(String),
+    WellKnown(String),
+    Credential {
+        id: String,
+        action: CredentialAction,
+        label: Option<String>,
+    },
+    Mcp {
+        name: String,
+        action: McpAction,
+    },
+    McpAdd {
+        name: String,
+        configuration: McpSetup,
+        disabled: bool,
+    },
+}
+
+impl ServiceChange {
+    pub fn service(&self) -> Service {
+        match self {
+            Self::Mcp { .. } | Self::McpAdd { .. } => Service::Mcp,
+            _ => Service::Providers,
+        }
+    }
+}
+
+impl std::fmt::Debug for ServiceChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceChange")
+            .field("service", &self.service())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DesktopUpdate {
+    pub version: String,
+    pub available: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub desktop_artifacts_listed: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DesktopUpdates {
+    pub latest: Option<DesktopUpdate>,
+    pub checking: bool,
+    pub error: Option<String>,
+}
+
+impl DesktopUpdates {
+    pub(crate) fn start(&mut self) -> bool {
+        if self.checking {
+            return false;
+        }
+        self.checking = true;
+        self.error = None;
+        true
+    }
+
+    pub(crate) fn finish(&mut self, result: Result<DesktopUpdate, String>) {
+        self.checking = false;
+        match result {
+            Ok(info) => self.latest = Some(info),
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod desktop_update_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_update_keeps_last_success_until_a_new_check_succeeds() {
+        let result = DesktopUpdate {
+            version: "8.0.0".into(),
+            available: true,
+            release_url: "https://example.test/release".into(),
+            notes: "Synthetic release notes".into(),
+            desktop_artifacts_listed: true,
+        };
+        let mut updates = DesktopUpdates::default();
+        assert!(updates.start());
+        updates.finish(Ok(result.clone()));
+        assert!(updates.start());
+        assert!(!updates.start());
+        assert_eq!(updates.latest.as_ref(), Some(&result));
+
+        updates.finish(Err("Synthetic check failed".into()));
+        assert!(!updates.checking);
+        assert_eq!(updates.error.as_deref(), Some("Synthetic check failed"));
+        assert_eq!(updates.latest.as_ref(), Some(&result));
+
+        assert!(updates.start());
+        assert!(updates.error.is_none());
+        let next = DesktopUpdate {
+            version: "8.1.0".into(),
+            ..result
+        };
+        updates.finish(Ok(next.clone()));
+        assert!(!updates.checking);
+        assert!(updates.error.is_none());
+        assert_eq!(updates.latest, Some(next));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackendSettings {
+    pub source: ModelSource,
+    pub keep_awake: Read<KeepAwake>,
+    pub telemetry: Read<Option<bool>>,
+    pub samples: Read<Vec<LatencySample>>,
+    pub saved_permissions: Read<Vec<SavedPermission>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeepAwake {
+    pub state: String,
+    pub manual: Option<bool>,
+    pub defer_hold: Option<bool>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LatencySample {
+    pub kind: String,
+    pub duration_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedPermission {
+    pub id: String,
+    pub action: String,
+    pub resource: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BackendSettingsChange {
+    KeepAwake(bool),
+    Telemetry(bool),
+    RemovePermission(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SystemView {
     pub source: ModelSource,
     pub sections: BTreeMap<String, DisplayValue>,
     pub notices: Vec<String>,
     pub pairing: Option<Pairing>,
+    pub dots_attachment: Option<DotsAttachment>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DotsAttachment {
+    pub(crate) attached: bool,
+    pub(crate) access_revision: u64,
+    pub(crate) target: Option<DotsTarget>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct DotsTarget(pub(crate) serde_json::Value);
+
+impl std::fmt::Debug for DotsTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DotsTarget(<redacted>)")
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub struct Pairing {
     pub secret: String,
     pub expires_at: u64,
+}
+
+impl Pairing {
+    pub fn active_at(&self, now_ms: u64) -> bool {
+        self.expires_at > now_ms
+    }
+}
+
+impl std::fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pairing")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IsolatedBrowserControl {
+    Pause,
+    Resume,
+}
+
+impl IsolatedBrowserControl {
+    pub fn expected_state(self) -> &'static str {
+        match self {
+            Self::Pause => "ready",
+            Self::Resume => "paused",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SystemChange {
     BrowserStart,
     BrowserForget,
-    IsolatedBrowserStart { url: String },
+    IsolatedBrowserStart {
+        url: String,
+    },
     IsolatedBrowserStop,
+    IsolatedBrowserControl(IsolatedBrowserControl),
     RemoteSet(bool),
+    DotsSet {
+        enabled: bool,
+        expected_revision: u64,
+    },
+    DotsComputer {
+        receipt: DotsAttachment,
+        replace_others: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -239,6 +569,22 @@ pub enum SessionManage {
     Archive,
     Unarchive,
     Background,
+    Defer,
+    SetDeferral {
+        expected: bool,
+    },
+    StopGoal {
+        text: String,
+        status: String,
+    },
+    ApplyAutonomy {
+        previous: AutonomyModes,
+        modes: AutonomyModes,
+    },
+    SetGoal {
+        text: String,
+        previous: Option<(String, String)>,
+    },
     Delete,
     Compact,
     Redo,
@@ -261,6 +607,7 @@ impl SessionManage {
             "archive" => Some(Self::Archive),
             "unarchive" => Some(Self::Unarchive),
             "background" => Some(Self::Background),
+            "defer" => Some(Self::Defer),
             "delete" => Some(Self::Delete),
             _ => None,
         }
@@ -289,6 +636,10 @@ impl SessionManage {
             Self::Archive => "archive",
             Self::Unarchive => "unarchive",
             Self::Background => "background",
+            Self::Defer | Self::SetDeferral { .. } => "defer",
+            Self::StopGoal { .. } => "stop goal",
+            Self::SetGoal { .. } => "set goal",
+            Self::ApplyAutonomy { .. } => "apply autonomy",
             Self::Delete => "delete",
             Self::Compact => "compact",
             Self::Redo | Self::RedoAt(_) => "redo",
@@ -299,8 +650,24 @@ impl SessionManage {
         }
     }
 
+    pub(crate) fn changes_policy(&self) -> bool {
+        matches!(
+            self,
+            Self::Defer
+                | Self::SetDeferral { .. }
+                | Self::StopGoal { .. }
+                | Self::SetGoal { .. }
+                | Self::ApplyAutonomy { .. }
+        )
+    }
+
     pub fn prompt(&self) -> String {
         match self {
+            Self::StopGoal { .. } => "Stop the Session goal? Its text will be retained.".into(),
+            Self::SetGoal { .. } => "Replace the Session goal with this text?".into(),
+            Self::ApplyAutonomy { modes, .. } => modes.confirmation(),
+            Self::SetDeferral { expected: true } => "Disable deferral of unresolved decisions?".into(),
+            Self::SetDeferral { expected: false } => "Enable persistent deferral of unresolved decisions?".into(),
             Self::Delete => "Permanently delete this Session and its descendants?".into(),
             Self::Compact => {
                 "Compact this Session now? Earlier messages are replaced by a summary.".into()
@@ -352,13 +719,16 @@ pub struct SessionRow {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
+    pub selected_session: Option<String>,
     pub session: Option<SessionRow>,
     pub tool_session: Option<crate::session_tools::Session>,
     pub revert: Read<AtRevision<Option<String>>>,
     pub transcript: Read<AtRevision<Vec<Message>>>,
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
+    pub context_transcript: Read<AtRevision<crate::companion::ContextTranscript>>,
     pub transcript_history: Option<TranscriptHistory>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
+    pub child_answer_result: Option<ChildAnswerResult>,
     pub pending_inputs: Read<AtRevision<Vec<PendingInput>>>,
     pub pending_input_busy: bool,
     pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
@@ -410,7 +780,8 @@ pub enum ModelSource {
     Directory(Option<String>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelIdentity {
     pub id: String,
     pub provider_id: String,
@@ -419,6 +790,7 @@ pub struct ModelIdentity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelProfile {
     pub name: String,
+    pub active: bool,
     pub variants: Vec<String>,
 }
 
@@ -427,6 +799,7 @@ pub struct ModelItem {
     pub identity: ModelIdentity,
     pub name: String,
     pub enabled: bool,
+    pub context_limit: u64,
     pub variants: Vec<String>,
     pub profiles: Vec<ModelProfile>,
 }
@@ -435,12 +808,13 @@ pub struct ModelItem {
 pub struct ModelCatalog {
     pub source: ModelSource,
     pub items: Vec<ModelItem>,
-    pub current: Option<ModelIdentity>,
-    pub default: Option<ModelIdentity>,
+    pub current: Option<ModelChoice>,
+    pub default: Option<ModelChoice>,
     pub running: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     pub identity: ModelIdentity,
     pub profile: Option<String>,
@@ -451,6 +825,7 @@ pub struct ModelChoice {
 pub struct Message {
     pub id: String,
     pub created: u64,
+    pub streaming: bool,
     pub author: String,
     pub text: String,
     pub from_user: bool,
@@ -460,7 +835,7 @@ pub struct Message {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessagePart {
     Text(String),
-    Reasoning(String),
+    Reasoning(ReasoningPart),
     Tool {
         id: String,
         name: String,
@@ -474,6 +849,23 @@ pub enum MessagePart {
         digest: String,
         bytes: u64,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReasoningPart {
+    pub text: String,
+    pub created: Option<u64>,
+    pub completed: Option<u64>,
+}
+
+impl From<&str> for ReasoningPart {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            created: None,
+            completed: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -508,6 +900,7 @@ pub enum RequestKind {
     Guardrail { allow_always: bool },
     Form(Vec<FormField>),
     Question(Vec<Question>),
+    ChildQuestion { parent_id: String },
     Review(ReviewKind),
 }
 
@@ -595,6 +988,10 @@ pub enum Decision {
     CancelForm,
     Question(Vec<Vec<String>>),
     RejectQuestion,
+    ChildQuestion {
+        parent_id: String,
+        text: String,
+    },
     Review(ReviewDecision),
 }
 
@@ -619,6 +1016,16 @@ pub struct Answer {
     pub decision: Decision,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChildAnswerResult {
+    pub attempt: u64,
+    pub revision: u64,
+    pub selected_session_id: String,
+    pub owner_session_id: String,
+    pub request_id: String,
+    pub outcome: Result<(), crate::workspace::WorkspaceError>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuardrailRecovery {
     Cancel,
@@ -636,6 +1043,51 @@ pub enum Autonomy {
     Manual,
     Auto,
     Yolo,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutonomyModes(pub [Autonomy; 3]);
+
+impl AutonomyModes {
+    pub(crate) const KEYS: [&str; 3] = ["permissions", "guardrails", "answers"];
+
+    pub(crate) fn reported(values: [&str; 3]) -> Option<Self> {
+        let [permissions, guardrails, answers] = values;
+        let parse = |value| match value {
+            "manual" => Some(Autonomy::Manual),
+            "auto" => Some(Autonomy::Auto),
+            "yolo" => Some(Autonomy::Yolo),
+            _ => None,
+        };
+        Some(Self([
+            parse(permissions)?,
+            parse(guardrails)?,
+            parse(answers)?,
+        ]))
+    }
+
+    pub(crate) fn requires_yolo_acceptance(self) -> bool {
+        self.0.contains(&Autonomy::Yolo)
+    }
+
+    pub(crate) fn confirmation(self) -> String {
+        let [permissions, guardrails, answers] = self.0.map(Autonomy::value);
+        let mut prompt =
+            format!("Change autonomy decisions to {permissions}/{guardrails}/{answers}?");
+        if self.requires_yolo_acceptance() {
+            prompt.push_str(" YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?");
+        }
+        prompt
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn accept_label(self) -> &'static str {
+        if self.requires_yolo_acceptance() {
+            "Accept risk & enable YOLO"
+        } else {
+            "Confirm"
+        }
+    }
 }
 
 impl Autonomy {
@@ -665,6 +1117,26 @@ pub enum DraftTarget {
     Existing,
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub struct DraftImage {
+    pub(crate) marker: String,
+    pub(crate) png: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for DraftImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DraftImage")
+            .field("marker", &self.marker)
+            .field("bytes", &self.png.len())
+            .finish()
+    }
+}
+
+impl DraftImage {
+    pub(crate) const MAX_BYTES: usize = 20 * 1024 * 1024;
+    pub(crate) const MAX_TOTAL_BYTES: usize = Self::MAX_BYTES;
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Draft {
     pub revision: u64,
@@ -673,7 +1145,9 @@ pub struct Draft {
     pub target: DraftTarget,
     pub text: String,
     pub picks: Vec<crate::slash::MentionPick>,
+    pub images: std::sync::Arc<[DraftImage]>,
     pub restored: Option<std::sync::Arc<crate::session_tools::UndoDraft>>,
+    pub editor: Option<crate::editor_context::Key>,
     pub revert: Option<String>,
 }
 
@@ -694,6 +1168,8 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    WatchEditor(Option<crate::editor_context::Owner>),
+    ToggleEditor(crate::editor_context::Owner),
     ReadCompanion(crate::companion::Request),
     CloseCompanion(crate::companion::Owner),
     Interaction(crate::interaction::Owner, crate::interaction::Command),
@@ -713,10 +1189,21 @@ pub enum Intent {
     RetryConnection,
     Disconnect,
     Show(Page),
+    Usage(crate::usage::Control),
     FindSessions(String),
     MoreSessions {
         revision: u64,
         cursor: String,
+    },
+    MoreTeam {
+        revision: u64,
+        master_id: String,
+        cursor: String,
+    },
+    OpenTeamChild {
+        revision: u64,
+        master_id: String,
+        child_id: String,
     },
     SelectSession {
         revision: u64,
@@ -780,15 +1267,43 @@ pub enum Intent {
         parent_id: Option<String>,
         forward: bool,
     },
+    CheckForUpdates,
+    ReadBackendSettings {
+        revision: u64,
+        source: ModelSource,
+    },
+    ChangeBackendSettings {
+        revision: u64,
+        source: ModelSource,
+        change: BackendSettingsChange,
+    },
     ReadSystem {
         revision: u64,
         source: ModelSource,
+    },
+    ReadService {
+        revision: u64,
+        source: ModelSource,
+        service: Service,
+        refresh: bool,
+    },
+    ChangeService {
+        revision: u64,
+        source: ModelSource,
+        change: ServiceChange,
+    },
+    RefreshRemote {
+        revision: u64,
+        source: ModelSource,
+        discard_pairing: bool,
     },
     ManageSystem {
         revision: u64,
         source: ModelSource,
         change: SystemChange,
     },
+    ToggleProjectBoard(ProjectBoardTarget),
+    RetryProjectBoard(ProjectBoardTarget),
     ChangeMember {
         revision: u64,
         change: MemberChange,

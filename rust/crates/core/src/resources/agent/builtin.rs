@@ -7,8 +7,27 @@ use std::path::Path;
 use ycoding_schema::{DomainDecode, JsonValue, agent, permission, session_scope::Scope};
 
 pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
+    catalog_with_repository(roots, scope, None)
+}
+
+pub fn catalog_with_repository(
+    roots: &Roots,
+    scope: Scope,
+    repository: Option<&Path>,
+) -> Result<Vec<agent::Info>, Error> {
+    let prompt = |name: &str| prompts::load(&roots.config, repository, name);
+    let project = prompt("project.md")?;
+    let main = prompt("main.md")?;
+    let notice = prompt("notice.md")?;
+    let child = prompt("child.md")?;
+    let standalone = if scope == Scope::Standalone {
+        prompt("standalone.md")?
+    } else {
+        String::new()
+    };
     let defaults = defaults(&roots.data, &roots.tmp)?;
-    let mut agents = [
+    let mut agents = Vec::new();
+    for (id, metadata) in [
         ("GSD", include_str!("prompts/GSD.md")),
         ("architech", include_str!("prompts/architech.md")),
         ("god", include_str!("prompts/god.md")),
@@ -17,11 +36,11 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
         ("omoikane", include_str!("prompts/omoikane.md")),
         ("wittgenstein", include_str!("prompts/wittgenstein.md")),
         ("zeus", include_str!("prompts/zeus.md")),
-    ]
-    .into_iter()
-    .map(|(id, source)| {
-        let source = markdown::parse(source).expect("embedded agent Markdown");
-        let metadata = source
+    ] {
+        let source = prompt(&format!("{id}.md"))?;
+        let source = markdown::parse(&source).map_err(|error| Error::Invalid(error.to_string()))?;
+        let metadata = markdown::parse(metadata)
+            .expect("embedded agent Markdown")
             .data
             .fields(&["description", "mode", "color", "request"])
             .expect("embedded agent metadata");
@@ -53,17 +72,17 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
                         .then_some(index)
                     })
                     .unwrap_or(base.len());
-                format!("{}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow the latest explicit direction without arguing or insisting, answer a direct question first in definite terms, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.\n\nMake no mistakes. :)\nIn this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.", &base[..end])
+                format!("{}\n\n{}", &base[..end], standalone)
             } else if agent.mode == "primary".into() {
                 [
-                    prompts::PROJECT,
+                    project.as_str(),
                     source.content.trim(),
-                    prompts::NOTICE,
-                    prompts::MAIN,
+                    notice.as_str(),
+                    main.as_str(),
                 ]
                 .join("\n\n")
             } else {
-                [prompts::PROJECT, source.content.trim(), prompts::CHILD].join("\n\n")
+                [project.as_str(), source.content.trim(), child.as_str()].join("\n\n")
             }
             .into(),
         );
@@ -79,13 +98,12 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
                     rule("shell", "*", "allow"),
                 ]
             });
-        agent
-    })
-    .collect::<Vec<_>>();
+        agents.push(agent);
+    }
     let mut btw = empty("btw".into());
     btw.name = "BTW".into();
     btw.mode = "subagent".into();
-    btw.system = Some(prompts::BTW.into());
+    btw.system = Some(prompt("btw.md")?.into());
     btw.permissions.extend(defaults.iter().cloned());
     btw.permissions.extend([
         rule("read", "*", "allow"),
@@ -103,43 +121,27 @@ pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
     ]);
     btw.permissions.extend(defaults[4..7].iter().cloned());
     agents.push(btw);
-    agents.extend(
-        [
-            ("compaction", "Compaction", prompts::COMPACTION.to_owned()),
-            ("title", "Title", prompts::TITLE.to_owned()),
-            ("goal", "Goal", prompts::GOAL.to_owned()),
-            ("prediction", "Prediction", prompts::PREDICTION.to_owned()),
-            ("prompt", "Prompt", prompts::PROMPT.to_owned()),
-            ("decision", "Decision", prompts::DECISION.to_owned()),
-            (
-                "yolo-permission",
-                "Yolo Permission",
-                prompts::YOLO_PERMISSION.to_owned(),
-            ),
-            (
-                "yolo-guardrail",
-                "Yolo Guardrail",
-                prompts::YOLO_GUARDRAIL.to_owned(),
-            ),
-            (
-                "yolo-answer",
-                "Yolo Answer",
-                prompts::YOLO_ANSWER.to_owned(),
-            ),
-            ("summary", "Summary", prompts::SUMMARY.to_owned()),
-        ]
-        .into_iter()
-        .map(|(id, name, system)| {
-            let mut agent = empty(id.into());
-            agent.name = name.into();
-            agent.mode = "primary".into();
-            agent.hidden = true;
-            agent.system = Some(system.into());
-            agent.permissions.extend(defaults.iter().cloned());
-            agent.permissions.push(rule("*", "*", "deny"));
-            agent
-        }),
-    );
+    for (id, name) in [
+        ("compaction", "Compaction"),
+        ("title", "Title"),
+        ("goal", "Goal"),
+        ("prediction", "Prediction"),
+        ("prompt", "Prompt"),
+        ("decision", "Decision"),
+        ("yolo-permission", "Yolo Permission"),
+        ("yolo-guardrail", "Yolo Guardrail"),
+        ("yolo-answer", "Yolo Answer"),
+        ("summary", "Summary"),
+    ] {
+        let mut agent = empty(id.into());
+        agent.name = name.into();
+        agent.mode = "primary".into();
+        agent.hidden = true;
+        agent.system = Some(prompt(&format!("{id}.md"))?.into());
+        agent.permissions.extend(defaults.iter().cloned());
+        agent.permissions.push(rule("*", "*", "deny"));
+        agents.push(agent);
+    }
     Ok(agents)
 }
 

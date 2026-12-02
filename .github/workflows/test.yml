@@ -3,9 +3,18 @@ name: test
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_only:
+        description: Run the existing macOS acceptance job independently
+        type: boolean
+        default: false
+      desktop_visual_capture:
+        description: Capture synthetic Desktop reference scenes on macOS
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.macos_only && '-macos-only' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -99,7 +108,7 @@ jobs:
   source:
     name: source verification (linux)
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -168,7 +177,7 @@ jobs:
   desktop:
     name: desktop frontend verification
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -197,7 +206,7 @@ jobs:
   build:
     name: native and Node builds (${{ matrix.settings.name }})
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -243,6 +252,17 @@ jobs:
         working-directory: packages/cli
         run: bun run script/build.ts --single
 
+      - name: Verify confined Rust plugin initialization
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/harness-delivery-v'
+        timeout-minutes: 5
+        run: |
+          if [[ ! -x /usr/bin/bwrap ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          target=$(cargo metadata --locked --manifest-path rust/Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
+          ./script/test-harness-plugin-linux.sh "$target/release/ycoding-runtime"
+
       - name: Setup Node build runtime
         if: always() && needs.build-inputs.outputs.native != 'false'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -265,7 +285,7 @@ jobs:
   native-windows:
     name: native runtime build (windows)
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -321,7 +341,7 @@ jobs:
   native-clients:
     name: native client verification (linux)
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.macos_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -414,9 +434,124 @@ jobs:
         with:
           cache-profile: clients
 
-      - name: Test native Desktop
+      - name: Install the GPUI toolchain
+        id: gpui-rust
         if: needs.build-inputs.outputs.appkit != 'false'
-        run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop
+        # The pinned GPUI revision uses the upstream 1.100.0 toolchain.
+        run: rustup toolchain install 1.100.0 --profile minimal
+
+      - name: Check native Desktop and acceptance targets
+        id: desktop-compile
+        if: steps.gpui-rust.outcome == 'success'
+        timeout-minutes: 10
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+          DESKTOP_VISUAL_CAPTURE: ${{ inputs.desktop_visual_capture }}
+        run: |
+          targets=(--tests --example appkit_smoke)
+          if [[ "$DESKTOP_VISUAL_CAPTURE" == "true" ]]; then
+            targets+=(--features visual-fixture --example visual_scene)
+          fi
+          cargo check --locked --manifest-path rust/Cargo.toml -p ycoding-desktop "${targets[@]}"
+
+      - name: Test native Desktop
+        if: steps.desktop-compile.outcome == 'success'
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast
+
+      - name: Test native TUI clipboard and PTY redraw
+        if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
+
+      - name: Exercise the main-thread AppKit GPUI window
+        if: ${{ !cancelled() && steps.desktop-compile.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+        run: cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke
+
+      - name: Build the native visual acceptance harness
+        id: desktop-visual-build
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-compile.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
+
+      - name: Verify AppKit Editor keyboard and focus
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" --editor-focus 1000x600
+
+      - name: Verify AppKit Plugins failure and recovery
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" --plugins-recovery 1000x600
+
+      - name: Verify AppKit Incident guidance
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" --usage-journey 1000x600
+
+      - name: Capture the matched AppKit Companion dock
+        id: desktop-companion-capture
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" 1181x645
+
+      - name: Capture synthetic AppKit Desktop scenes
+        id: desktop-visual
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+        run: |
+          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          outcome=0
+          for scene in streaming settings new-chat; do
+            "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
+          done
+          for viewport in 1000x600 1180x900 1181x900; do
+            "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
+          done
+          # Hosted AppKit previously realized only 645 points of content height.
+          # Keep the 900-point targets above and collect explicit matched references too.
+          for scene in streaming settings new-chat; do
+            "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" 1440x645 || outcome=1
+          done
+          "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" 1180x645 || outcome=1
+          for viewport in 1000x600 1440x645; do
+            for scene in context-meter context-breakdown; do
+              "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
+            done
+          done
+          exit "$outcome"
+
+      - name: Summarize synthetic AppKit geometry
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && (steps.desktop-visual.outcome != 'skipped' || steps.desktop-companion-capture.outcome != 'skipped') }}
+        run: python3 script/appkit-scene-summary.py "$RUNNER_TEMP/gpui-scenes" "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload synthetic Desktop scene captures
+        if: ${{ !cancelled() && inputs.desktop_visual_capture && (steps.desktop-visual.outcome != 'skipped' || steps.desktop-companion-capture.outcome != 'skipped') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpui-desktop-scenes
+          path: |
+            ${{ runner.temp }}/gpui-scenes/stitch-*.png
+            ${{ runner.temp }}/gpui-scenes/stitch-*.json
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Save Rust dependencies
         if: always() && needs.build-inputs.outputs.appkit != 'false' && steps.rust.outcome == 'success'

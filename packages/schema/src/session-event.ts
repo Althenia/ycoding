@@ -319,6 +319,20 @@ export const ProviderRequestRecorded = Event.durable({
 })
 export type ProviderRequestRecorded = typeof ProviderRequestRecorded.Type
 
+const HarnessRun = { ...Base, runID: Event.ID.check(Schema.isMaxLength(128)) }
+
+export const HarnessBefore = Event.durable({
+  type: "session.harness.before",
+  ...options,
+  schema: HarnessRun,
+})
+
+export const HarnessAfter = Event.durable({
+  type: "session.harness.after",
+  ...options,
+  schema: { ...HarnessRun, outcome: Harness.RunOutcome },
+})
+
 export const UsageUpdated = Event.ephemeral({
   type: "session.usage.updated",
   schema: {
@@ -1295,6 +1309,8 @@ export const DurableDefinitions = Event.inventory(
   ...Compaction.LegacyDurableDefinitions,
   UsageRecorded,
   ProviderRequestRecorded,
+  HarnessBefore,
+  HarnessAfter,
   ProfileBound,
   GuardrailApproved,
 )
@@ -1307,9 +1323,10 @@ export const Durable = Schema.Union(DurableDefinitions, { mode: "oneOf" }).annot
 export type DurableEvent = typeof Durable.Type
 
 const Public = Schema.Union(Definitions, { mode: "oneOf" })
-export const All = Schema.Union([Public, UsageRecorded, ProviderRequestRecorded, ProfileBound, GuardrailApproved], {
-  mode: "oneOf",
-})
+export const All = Schema.Union(
+  [Public, UsageRecorded, ProviderRequestRecorded, HarnessBefore, HarnessAfter, ProfileBound, GuardrailApproved],
+  { mode: "oneOf" },
+)
 export type Event = typeof All.Type
 export type Type = Event["type"]
 

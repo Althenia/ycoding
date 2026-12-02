@@ -43,13 +43,20 @@ pub trait Controller: Send + Sync {
     fn rollback(&self, to: VersionId) -> Pending<'_, Version>;
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PriorEvidence<'a> {
+    pub probes: &'a [Execution],
+    pub composition: Option<&'a Composition>,
+    pub lessons: &'a [Experience],
+}
+
 pub trait Proposer: Send + Sync {
     fn propose(
         &self,
         task: &Task,
         base: &Version,
         baseline: &Execution,
-        lessons: &[Experience],
+        prior: PriorEvidence<'_>,
         count: usize,
     ) -> Pending<'_, Vec<Candidate>>;
     fn compose(
@@ -59,6 +66,7 @@ pub trait Proposer: Send + Sync {
         baseline: &Execution,
         probes: &[Execution],
         candidates: &[Candidate],
+        prior: PriorEvidence<'_>,
     ) -> Pending<'_, Composition>;
     fn reflect(
         &self,

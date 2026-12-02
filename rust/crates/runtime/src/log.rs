@@ -1038,6 +1038,8 @@ pub fn excluded(type_: &str) -> bool {
             | "session.guardrail.approved.1"
             | "session.usage.recorded.1"
             | "session.provider.request.recorded.1"
+            | "session.harness.before.1"
+            | "session.harness.after.1"
             | "session.compaction.admitted.1"
             | "session.compaction.started.1"
             | "session.compaction.ended.1"

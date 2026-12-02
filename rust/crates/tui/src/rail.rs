@@ -171,9 +171,17 @@ impl Canvas {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Section(Section),
+    Child(String),
+    TaskPage { older: bool },
+    Inactive,
+}
+
 pub(crate) struct Rendered {
     pub lines: Vec<Line>,
-    pub bands: Vec<(usize, Section)>,
+    pub targets: Vec<(usize, Target)>,
     pub max_scroll: usize,
 }
 
@@ -182,7 +190,7 @@ struct Builder {
     rail: f64,
     label_pad: usize,
     rows: Vec<Canvas>,
-    bands: Vec<(usize, Section)>,
+    targets: Vec<(usize, Target)>,
 }
 
 impl Builder {
@@ -233,8 +241,8 @@ impl Builder {
         self.rows.push(Canvas::band(self.cols));
         self.rows.push(middle);
         self.rows.push(Canvas::band(self.cols));
-        self.bands
-            .extend((start..start + 3).map(|row| (row, section)));
+        self.targets
+            .extend((start..start + 3).map(|row| (row, Target::Section(section))));
     }
 
     fn text(&mut self, text: &str, fg: Color, bold: bool, width: usize) {
@@ -293,7 +301,7 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         rail,
         label_pad: usize::from(rail >= 50.0),
         rows: Vec::new(),
-        bands: Vec::new(),
+        targets: Vec::new(),
     };
     let expanded = |section: Section| app.rail.expanded.contains(&section);
     builder.header(
@@ -313,10 +321,18 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     if reviews > 0 {
         builder.row_between("Review", &format!("{reviews} waiting"), WARNING, 1, cols);
     }
-    context(&mut builder, app, expanded(Section::Context));
-    todo(&mut builder, &app.todos, expanded(Section::Todo));
-    subagents(&mut builder, app, expanded(Section::Subagents));
-    mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
+    if app.settings.builtin_enabled("internal:sidebar-context") {
+        context(&mut builder, app, expanded(Section::Context));
+    }
+    if app.settings.builtin_enabled("internal:sidebar-todo") {
+        todo(&mut builder, &app.todos, expanded(Section::Todo));
+    }
+    if app.settings.builtin_enabled("internal:sidebar-subagents") {
+        subagents(&mut builder, app, expanded(Section::Subagents));
+    }
+    if app.settings.builtin_enabled("internal:sidebar-mcp") {
+        mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
+    }
     let viewport = rows.saturating_sub(1);
     let max_scroll = builder.rows.len().saturating_sub(viewport);
     let offset = app.rail.scroll.min(max_scroll);
@@ -339,8 +355,8 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     while lines.len() < rows {
         lines.push(Canvas::new(cols).line());
     }
-    let bands = builder
-        .bands
+    let targets = builder
+        .targets
         .into_iter()
         .filter_map(|(row, section)| {
             row.checked_sub(offset)
@@ -350,37 +366,57 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         .collect();
     Rendered {
         lines,
-        bands,
+        targets,
         max_scroll,
     }
 }
 
 fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
-    let Some(page) = app
+    let page = app
         .composer
         .page
         .as_ref()
-        .filter(|page| app.id.as_deref() == Some(page.parent.as_str()))
-    else {
-        return;
-    };
+        .filter(|page| app.id.as_deref() == Some(page.parent.as_str()));
+    let mut swarm = app
+        .rail_swarm
+        .as_ref()
+        .filter(|swarm| app.id.as_deref() == Some(swarm.owner.as_str()))
+        .map_or_else(Vec::new, |swarm| crate::board::rail_rows(&swarm.data));
+    if swarm.len() < 2 {
+        swarm.clear();
+    }
     let count = |key: &str, test: &dyn Fn(&Value) -> bool| {
-        page.summary[key]
-            .as_u64()
-            .unwrap_or_else(|| page.tasks.iter().filter(|task| test(task)).count() as u64)
+        page.map_or(0, |page| {
+            page.summary[key]
+                .as_u64()
+                .unwrap_or_else(|| page.tasks.iter().filter(|task| test(task)).count() as u64)
+        })
     };
     let question =
         |task: &Value| field(&task["question"], "text").is_some_and(|text| !text.trim().is_empty());
     let total = count("total", &|_| true);
-    if page.tasks.is_empty() && total == 0 {
+    if page.is_none_or(|page| page.tasks.is_empty()) && total == 0 && swarm.is_empty() {
         return;
     }
-    let waiting = count("waiting", &question);
+    let waiting = count("waiting", &question)
+        + swarm.iter().filter(|node| node.bucket == "waiting").count() as u64;
     let running = count("running", &|task| task["state"] == "running");
-    let mut summary = format!("{running}/{total} running");
-    if waiting > 0 {
-        summary.push_str(&format!(" · {waiting} waiting"));
-    }
+    let summary = if swarm.is_empty() {
+        let mut summary = format!("{running}/{total} running");
+        if waiting > 0 {
+            summary.push_str(&format!(" · {waiting} waiting"));
+        }
+        summary
+    } else {
+        crate::board::SWARM_BUCKETS
+            .into_iter()
+            .filter_map(|bucket| {
+                let count = swarm.iter().filter(|node| node.bucket == bucket).count();
+                (count > 0).then(|| format!("{count} {bucket}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
     let attention = waiting > 0;
     builder.banner(
         Section::Subagents,
@@ -393,6 +429,50 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
         return;
     }
     builder.blank();
+    if let Some(page) = page {
+        subagent_tasks(builder, page, total, &question);
+    }
+    if !swarm.is_empty() {
+        let width = builder.cols.saturating_sub(6);
+        builder.text("Swarm", SUBDUED, true, width);
+        for node in swarm {
+            let indent = node.depth.saturating_mul(2).min(width.saturating_sub(12));
+            let label = truncate_graphemes(&crate::terminal::safe(node.title), 80);
+            let state = format!("{} · {}", node.role, node.state);
+            let warning = matches!(node.bucket, "waiting" | "failed" | "blocked");
+            let target = if node.bucket == "blocked" || app.id.as_deref() == Some(node.id) {
+                Target::Inactive
+            } else {
+                Target::Child(node.id.into())
+            };
+            builder.targets.push((builder.rows.len(), target));
+            builder.row_between(
+                &label,
+                &state,
+                if warning { WARNING } else { INFO },
+                3 + indent,
+                builder.cols.saturating_sub(3),
+            );
+            if let Some(detail) = node.detail {
+                let detail = truncate_graphemes(&crate::terminal::safe(detail), 120);
+                for part in words(&detail, width.saturating_sub(indent)) {
+                    let mut canvas = Canvas::new(builder.cols);
+                    canvas.put(3 + indent, &part, WARNING, false);
+                    builder.targets.push((builder.rows.len(), Target::Inactive));
+                    builder.rows.push(canvas);
+                }
+            }
+        }
+    }
+    builder.blank();
+}
+
+fn subagent_tasks(
+    builder: &mut Builder,
+    page: &crate::composer::Page,
+    total: u64,
+    question: &impl Fn(&Value) -> bool,
+) {
     let pinned = page
         .tasks
         .iter()
@@ -445,6 +525,14 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
                 }
             }
         };
+        if let Some(child) = field(task, "sessionID").filter(|child| !child.is_empty())
+            && child != page.parent
+            && field(task, "parentID") == Some(&page.parent)
+        {
+            builder
+                .targets
+                .push((builder.rows.len(), Target::Child(child.into())));
+        }
         builder.row(&label, &value, if blocked { WARNING } else { INFO });
     }
     let more = if page.top {
@@ -453,12 +541,17 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
         0
     };
     if more > 0 {
+        builder
+            .targets
+            .push((builder.rows.len(), Target::TaskPage { older: true }));
         builder.row(&format!("+{more} more"), "older", TEXT);
     }
     if !page.top {
+        builder
+            .targets
+            .push((builder.rows.len(), Target::TaskPage { older: false }));
         builder.row("newer", "top", TEXT);
     }
-    builder.blank();
 }
 
 fn goal(builder: &mut Builder, autonomy: &Value, expanded: bool) {
@@ -732,7 +825,7 @@ fn spend_label(model: &Value) -> String {
     }
 }
 
-fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {
+pub(crate) fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {
     if !history.is_object() {
         return None;
     }

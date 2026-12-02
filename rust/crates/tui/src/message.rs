@@ -485,6 +485,7 @@ struct Frame<'a> {
     shells: &'a [crate::shell::Shell],
     fill: Option<Color>,
     clipped: bool,
+    diff_preference: Option<bool>,
 }
 
 impl Frame<'_> {
@@ -599,6 +600,7 @@ impl Frame<'_> {
 pub(crate) struct Receipt {
     pub label: String,
     pub color: Color,
+    pub retry: bool,
 }
 
 pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
@@ -612,7 +614,7 @@ pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
         use crate::session::SendState;
         let label = match receipt.state {
             SendState::Sent => "✓",
-            _ => receipt.label(),
+            _ => app.send_error.as_deref().unwrap_or_else(|| receipt.label()),
         };
         let color = if matches!(receipt.state, SendState::Uncertain | SendState::Rejected) {
             ERROR
@@ -622,23 +624,27 @@ pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
         return Receipt {
             label: label.into(),
             color,
+            retry: app.can_retry_send(),
         };
     }
     if message["time"]["consumed"].is_number() {
         return Receipt {
             label: "✓✓".into(),
             color: INFO,
+            retry: false,
         };
     }
     if message["delivery"] == "queue" {
         return Receipt {
             label: "✓ Queued".into(),
             color: SUBDUED,
+            retry: false,
         };
     }
     Receipt {
         label: "✓".into(),
         color: SUBDUED,
+        retry: false,
     }
 }
 
@@ -661,6 +667,7 @@ pub(crate) fn user(
         shells: &[],
         fill: None,
         clipped: false,
+        diff_preference: None,
     };
     if text.trim().is_empty() && files.is_empty() {
         return frame.lines;
@@ -770,13 +777,18 @@ pub(crate) fn user(
     bottom.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
     frame.lines.push(bottom.line());
     let mut status = frame.canvas();
-    let label = terminal::cell_width(&receipt.label);
+    let action = if receipt.retry { " · Retry send" } else { "" };
+    let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
+    let label = terminal::trim_cells(&terminal::safe(&receipt.label), action_start);
     status.put(
-        (right + 1).saturating_sub(label),
-        &receipt.label,
+        action_start.saturating_sub(terminal::cell_width(&label)),
+        &label,
         receipt.color,
         false,
     );
+    if receipt.retry {
+        status.put(action_start, action, INFO, false);
+    }
     frame.lines.push(status.line());
     if root {
         frame.blank();
@@ -1076,12 +1088,20 @@ fn output_of(part: &Value) -> Option<String> {
     }
 }
 
+struct PatchLine {
+    kind: char,
+    text: String,
+    old: usize,
+    new: usize,
+    starts_hunk: bool,
+}
+
 struct Patch {
     path: String,
     additions: usize,
     deletions: usize,
     status: &'static str,
-    lines: Vec<(char, String, usize)>,
+    lines: Vec<PatchLine>,
 }
 
 fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> {
@@ -1089,6 +1109,7 @@ fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> 
     let lines = diff.split('\n').collect::<Vec<_>>();
     let (mut old_path, mut new_path) = (None::<String>, None::<String>);
     let (mut hunk, mut found) = (false, false);
+    let mut starts_hunk = false;
     let (mut old_expected, mut new_expected, mut old_used, mut new_used) = (0, 0, 0, 0);
     let (mut additions, mut deletions) = (0, 0);
     let (mut first, mut old_line, mut new_line, mut rows) = (true, 0, 0, Vec::new());
@@ -1126,6 +1147,7 @@ fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> 
             (old_line, new_line) = (old_start, new_start);
             hunk = true;
             found = true;
+            starts_hunk = true;
             continue;
         }
         if hunk
@@ -1152,10 +1174,16 @@ fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> 
             .chars()
             .next()
             .filter(|kind| matches!(kind, ' ' | '-' | '+'))?;
-        let number = if kind == '-' { old_line } else { new_line };
         if first {
-            rows.push((kind, line[1..].to_owned(), number));
+            rows.push(PatchLine {
+                kind,
+                text: line[1..].to_owned(),
+                old: old_line,
+                new: new_line,
+                starts_hunk,
+            });
         }
+        starts_hunk = false;
         if kind != '+' {
             old_used += 1;
             old_line += 1;
@@ -1536,17 +1564,32 @@ fn file_changes(frame: &mut Frame, patches: Vec<Patch>, base: &str, part: &str) 
         let hit = frame.hit(part, &target);
         frame.push(row, Some(hit));
         if open {
-            inline_diff(frame, &file.lines);
+            if uses_inline_split(frame.width, frame.diff_preference) {
+                frame.blank();
+                frame.blank();
+                frame.lines.extend(split_patch_lines(
+                    &file.lines,
+                    &file.path,
+                    frame.width,
+                    !frame.clipped,
+                ));
+                frame.blank();
+                frame.blank();
+            } else {
+                inline_diff(frame, &file.lines);
+            }
         }
     }
 }
 
-fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
+fn inline_diff(frame: &mut Frame, lines: &[PatchLine]) {
     let (left, right) = (1, frame.span().saturating_sub(2));
     frame.blank();
     frame.blank();
-    for (at, (kind, text, number)) in lines.iter().enumerate() {
-        let (fg, row_bg, gutter_bg, body) = match kind {
+    for line in lines {
+        let text = &line.text;
+        let number = if line.kind == '-' { line.old } else { line.new };
+        let (fg, row_bg, gutter_bg, body) = match line.kind {
             '+' => (
                 ADDED,
                 Some(ADDED_ROW),
@@ -1564,52 +1607,7 @@ fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
         let gutter = format!("{number}    ").chars().take(6).collect::<String>();
         let mut content = glyphs(" ", fg, false);
         content.extend(glyphs(&gutter, HINT, false));
-        let pair = if *kind == '-' {
-            let first = lines[..at]
-                .iter()
-                .rposition(|line| line.0 != '-')
-                .map_or(0, |i| i + 1);
-            let next = lines[at..]
-                .iter()
-                .position(|line| line.0 != '-')
-                .map(|i| at + i);
-            next.and_then(|next| lines.get(next + at - first))
-                .filter(|line| line.0 == '+')
-        } else if *kind == '+' {
-            let first = lines[..at]
-                .iter()
-                .rposition(|line| line.0 != '+')
-                .map_or(0, |i| i + 1);
-            let start = lines[..first]
-                .iter()
-                .rposition(|line| line.0 != '-')
-                .map_or(0, |i| i + 1);
-            lines.get(start + at - first).filter(|line| line.0 == '-')
-        } else {
-            None
-        };
-        if let Some(pair) = pair {
-            let (old, new) = if *kind == '-' {
-                (text.trim_start(), pair.1.trim_start())
-            } else {
-                (pair.1.trim_start(), text.trim_start())
-            };
-            content.extend(glyphs(
-                if *kind == '-' { "  - " } else { "  + " },
-                fg,
-                false,
-            ));
-            for (tag, part) in similar::utils::diff_chars(similar::Algorithm::Myers, old, new) {
-                if tag == similar::ChangeTag::Equal
-                    || (*kind == '-' && tag == similar::ChangeTag::Delete)
-                    || (*kind == '+' && tag == similar::ChangeTag::Insert)
-                {
-                    content.extend(glyphs(part, fg, tag != similar::ChangeTag::Equal));
-                }
-            }
-        } else {
-            content.extend(glyphs(&format!("  {body}"), fg, false));
-        }
+        content.extend(glyphs(&format!("  {body}"), fg, false));
         let rows = if frame.clipped { 1 } else { usize::MAX };
         for (index, row) in wrap(&content, right - left)
             .into_iter()
@@ -1629,6 +1627,320 @@ fn inline_diff(frame: &mut Frame, lines: &[(char, String, usize)]) {
     }
     frame.blank();
     frame.blank();
+}
+
+type CapturedSide<'a> = (&'a PatchLine, usize);
+
+fn captured_side(
+    (line, number): CapturedSide<'_>,
+    width: usize,
+    word_wrap: bool,
+    split: bool,
+) -> (Vec<Vec<Glyph>>, Color, Color) {
+    let (foreground, fill, gutter) = match line.kind {
+        '+' => (ADDED, ADDED_ROW, ADDED_GUTTER),
+        '-' => (ERROR, REMOVED_ROW, REMOVED_GUTTER),
+        _ => (SUBDUED, BACKGROUND, GUTTER),
+    };
+    let contents = if line.kind != ' ' && !split {
+        line.text.trim_start()
+    } else {
+        &line.text
+    };
+    let heading = format!(" {number:<6} {} ", line.kind);
+    let body_width = width.saturating_sub(terminal::cell_width(&heading));
+    let mut rows = if body_width == 0 {
+        vec![Vec::new()]
+    } else if word_wrap {
+        wrap(&glyphs(contents, foreground, false), body_width)
+    } else {
+        vec![glyphs(
+            &terminal::trim_cells(&terminal::safe(contents), body_width),
+            foreground,
+            false,
+        )]
+    };
+    if let Some(first) = rows.first_mut() {
+        let mut prefix = glyphs(&heading, HINT, false);
+        prefix.append(first);
+        *first = prefix;
+    }
+    (rows, fill, gutter)
+}
+
+fn paint_captured_row(
+    output: &mut Vec<Line>,
+    width: usize,
+    left: Option<CapturedSide<'_>>,
+    right: Option<CapturedSide<'_>>,
+    split: bool,
+    word_wrap: bool,
+) {
+    let inner = width.saturating_sub(17);
+    let start = 6;
+    let middle = if split { inner / 2 } else { inner };
+    let left = left.map(|side| captured_side(side, middle, word_wrap, split));
+    let right = right.map(|side| captured_side(side, inner - middle, word_wrap, split));
+    let rows = left
+        .as_ref()
+        .map_or(0, |(rows, _, _)| rows.len())
+        .max(right.as_ref().map_or(0, |(rows, _, _)| rows.len()));
+    for index in 0..rows {
+        let mut canvas = Canvas::new(width);
+        for (side, start, end) in [
+            (left.as_ref(), start, start + middle),
+            (right.as_ref(), start + middle, start + inner),
+        ] {
+            if let Some((rows, fill, gutter)) = side
+                && let Some(row) = rows.get(index)
+            {
+                canvas.paint(start, end, *fill);
+                if index == 0 {
+                    canvas.paint(start + 1, (start + 7).min(end), *gutter);
+                }
+                let mut room = end - start;
+                let count = row
+                    .iter()
+                    .take_while(|(text, _, _)| {
+                        let cells = terminal::cell_width(text);
+                        if cells > room {
+                            return false;
+                        }
+                        room -= cells;
+                        true
+                    })
+                    .count();
+                canvas.at(start, &row[..count]);
+            }
+        }
+        output.push(canvas.line());
+    }
+}
+
+type StyledCells = Vec<(crossterm::style::ContentStyle, String)>;
+type SplitSide<'a> = (&'a PatchLine, usize, Option<&'a [crate::highlight::Run]>);
+
+fn split_side(
+    (line, number, syntax): SplitSide<'_>,
+    width: usize,
+    word_wrap: bool,
+) -> Vec<StyledCells> {
+    let (fill, gutter, sign) = match line.kind {
+        '+' => (ADDED_ROW, ADDED_GUTTER, rgb(184, 219, 135)),
+        '-' => (REMOVED_ROW, REMOVED_GUTTER, rgb(226, 106, 117)),
+        _ => (BACKGROUND, BACKGROUND, HINT),
+    };
+    let source = terminal::safe(&line.text);
+    let number = number.to_string();
+    let body_width = width.saturating_sub(number.len() + 4);
+    let rows = if word_wrap {
+        wrap(&glyphs(&source, TEXT, false), body_width)
+            .into_iter()
+            .map(|row| row.into_iter().map(|(text, _, _)| text).collect::<String>())
+            .collect()
+    } else {
+        vec![terminal::trim_cells(&source, body_width)]
+    };
+    let mut offset = 0;
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let mut cells = if index == 0 {
+                vec![
+                    (style(WHITE, gutter, false), " ".into()),
+                    (style(HINT, gutter, false), number.clone()),
+                    (style(sign, gutter, false), format!(" {}", line.kind)),
+                    (style(WHITE, gutter, false), " ".into()),
+                ]
+            } else {
+                vec![(style(WHITE, gutter, false), " ".repeat(number.len() + 4))]
+            };
+            let clipped = !word_wrap && terminal::cell_width(&source) > body_width;
+            let content = if clipped {
+                row.strip_suffix('…').unwrap_or(&row)
+            } else {
+                &row
+            };
+            if let Some(runs) = syntax
+                && let Some(at) = source[offset..].find(content).map(|at| at + offset)
+            {
+                let end = at + content.len();
+                let mut start = 0;
+                for (text, ink) in runs {
+                    let next = start + text.len();
+                    let first = start.max(at);
+                    let last = next.min(end);
+                    if first < last
+                        && let Some(piece) = source.get(first..last)
+                    {
+                        let mut style = crate::theme::semantic_style(style(
+                            ink.fg,
+                            ink.bg.unwrap_or(fill),
+                            ink.bold,
+                        ));
+                        if ink.italic {
+                            style.attributes.set(crossterm::style::Attribute::Italic);
+                        }
+                        if ink.underline {
+                            style
+                                .attributes
+                                .set(crossterm::style::Attribute::Underlined);
+                        }
+                        cells.push((style, piece.to_owned()));
+                    }
+                    start = next;
+                    if start >= end {
+                        break;
+                    }
+                }
+                if clipped {
+                    cells.push((style(TEXT, fill, false), "…".into()));
+                }
+                offset = end;
+            } else {
+                cells.push((style(TEXT, fill, false), row.clone()));
+            }
+            let used = number.len() + 4 + terminal::cell_width(&row);
+            cells.push((
+                style(WHITE, fill, false),
+                " ".repeat(width.saturating_sub(used)),
+            ));
+            cells
+        })
+        .collect()
+}
+
+fn paint_split_row(
+    output: &mut Vec<Line>,
+    width: usize,
+    left: Option<SplitSide<'_>>,
+    right: Option<SplitSide<'_>>,
+    word_wrap: bool,
+) {
+    let inner = width - 17;
+    // The transcript split widget has a five-cell inset before the patch panes.
+    let start = 6;
+    let left_width = inner / 2;
+    let right_width = inner - left_width;
+    let mut left = left
+        .map_or_else(Vec::new, |side| split_side(side, left_width, word_wrap))
+        .into_iter();
+    let mut right = right
+        .map_or_else(Vec::new, |side| split_side(side, right_width, word_wrap))
+        .into_iter();
+    let rows = left.len().max(right.len());
+    let blank = |width| (style(WHITE, BACKGROUND, false), " ".repeat(width));
+    for _ in 0..rows {
+        let mut spans = vec![blank(start)];
+        spans.extend(left.next().unwrap_or_else(|| vec![blank(left_width)]));
+        spans.extend(right.next().unwrap_or_else(|| vec![blank(right_width)]));
+        spans.push(blank(width - start - inner));
+        let mut line = Line::new(
+            spans
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<String>(),
+            Ink::Normal,
+        );
+        line.spans = spans;
+        output.push(line);
+    }
+}
+
+fn captured_split_syntax(
+    path: &str,
+    patch: &[PatchLine],
+    old: bool,
+) -> Option<crate::highlight::Lines> {
+    let filetype = crate::highlight::path(path)?;
+    let source = patch
+        .iter()
+        .filter(|line| line.kind != if old { '+' } else { '-' })
+        .map(|line| terminal::safe(&line.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut lines = crate::highlight::lines(filetype, &source, "ycoding")?;
+    if filetype == "typescript" {
+        // OpenTUI's TypeScript query uses the declaration capture for this storage keyword.
+        for (text, ink) in lines.iter_mut().flatten() {
+            if text == "const" && ink.fg == crate::theme::semantic(1) {
+                ink.italic = true;
+            }
+        }
+    }
+    Some(lines)
+}
+
+fn uses_inline_split(width: usize, preference: Option<bool>) -> bool {
+    width.saturating_sub(17) >= 100 && preference != Some(false)
+}
+
+pub(crate) fn captured_diff(
+    text: &str,
+    path: &str,
+    width: usize,
+    preference: Option<bool>,
+    word_wrap: bool,
+) -> Vec<Line> {
+    let Some(patch) = patch(text, None, None) else {
+        return Vec::new();
+    };
+    if width.saturating_sub(17) < 11 {
+        return Vec::new();
+    }
+    if uses_inline_split(width, preference) {
+        return split_patch_lines(&patch.lines, path, width, word_wrap);
+    }
+    let mut output = Vec::new();
+    for line in &patch.lines {
+        let number = if line.kind == '-' { line.old } else { line.new };
+        paint_captured_row(
+            &mut output,
+            width,
+            Some((line, number)),
+            None,
+            false,
+            word_wrap,
+        );
+    }
+    output
+}
+
+fn split_patch_lines(patch: &[PatchLine], path: &str, width: usize, word_wrap: bool) -> Vec<Line> {
+    let mut output = Vec::new();
+    let old_syntax = captured_split_syntax(path, patch, true);
+    let new_syntax = captured_split_syntax(path, patch, false);
+    let mut previous = old_syntax.as_ref().into_iter().flatten().map(Vec::as_slice);
+    let mut next = new_syntax.as_ref().into_iter().flatten().map(Vec::as_slice);
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    let flush =
+        |output: &mut Vec<Line>, old: &mut Vec<SplitSide<'_>>, new: &mut Vec<SplitSide<'_>>| {
+            let count = old.len().max(new.len());
+            let mut old = old.drain(..);
+            let mut new = new.drain(..);
+            for _ in 0..count {
+                paint_split_row(output, width, old.next(), new.next(), word_wrap);
+            }
+        };
+    for line in patch {
+        if line.starts_hunk || line.kind == ' ' {
+            flush(&mut output, &mut old, &mut new);
+        }
+        match line.kind {
+            '-' => old.push((line, line.old, previous.next())),
+            '+' => new.push((line, line.new, next.next())),
+            _ => paint_split_row(
+                &mut output,
+                width,
+                Some((line, line.old, previous.next())),
+                Some((line, line.new, next.next())),
+                word_wrap,
+            ),
+        }
+    }
+    flush(&mut output, &mut old, &mut new);
+    output
 }
 
 fn block_tool(frame: &mut Frame, label: &str, path: &str, part: &Value, body: &[Vec<Glyph>]) {
@@ -2440,6 +2752,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         shells: &context.app.shells,
         fill: None,
         clipped: !context.app.settings.diff_wrap(),
+        diff_preference: context.app.settings.diff_viewer().2,
     };
     let mut rows: Vec<Row> = Vec::new();
     let mut texts = 0;
@@ -2777,6 +3090,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
         shells: &context.app.shells,
         fill: None,
         clipped: !context.app.settings.diff_wrap(),
+        diff_preference: context.app.settings.diff_viewer().2,
     };
     let kind = field(message, "type").unwrap_or_default();
     if matches!(kind, "system" | "synthetic") && internal(message) {
@@ -3060,6 +3374,60 @@ mod tests {
         assert!(text.iter().any(|row| row == "- parent"));
         assert!(text.iter().any(|row| row == "  - child"));
         assert!(text.iter().any(|row| row == "unfinished"));
+    }
+
+    #[test]
+    fn captured_split_cells_match_the_bun_typescript_receipt() {
+        use crossterm::style::Attribute;
+        let lines = super::captured_diff(
+            "--- a/src/parent.ts\n+++ b/src/parent.ts\n@@ -1 +1 @@\n-export const value = 'old'\n+export const value = 'new'",
+            "src/parent.ts",
+            144,
+            Some(true),
+            false,
+        );
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        let cells = crate::terminal::cells(line, 144);
+        let assert_cell = |text: &str, foreground, background, italic| {
+            assert!(
+                line.text.match_indices(text).any(|(at, _)| {
+                    let start = crate::terminal::cell_width(&line.text[..at]);
+                    let end = start + crate::terminal::cell_width(text);
+                    cells[start..end].iter().all(|(style, _)| {
+                        style.foreground_color == Some(foreground)
+                            && style.background_color == Some(background)
+                            && style.attributes.has(Attribute::Italic) == italic
+                    })
+                }),
+                "missing pinned Bun cells for {text:?}"
+            );
+        };
+        let palette = super::rgb;
+        for (sign, sign_ink, gutter, body, string) in [
+            (
+                " -",
+                palette(226, 106, 117),
+                palette(45, 31, 38),
+                palette(43, 34, 40),
+                "'old'",
+            ),
+            (
+                " +",
+                palette(184, 219, 135),
+                palette(27, 43, 52),
+                palette(29, 43, 43),
+                "'new'",
+            ),
+        ] {
+            assert_cell("1", palette(93, 102, 115), gutter, false);
+            assert_cell(sign, sign_ink, gutter, false);
+            assert_cell("export", palette(157, 124, 216), body, false);
+            assert_cell("const", palette(157, 124, 216), body, true);
+            assert_cell("value", palette(245, 167, 66), body, false);
+            assert_cell("=", palette(86, 182, 194), body, false);
+            assert_cell(string, palette(127, 216, 143), body, false);
+        }
     }
 
     #[test]
@@ -3544,6 +3912,53 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn completed_tool_diff_uses_split_and_refreshes_when_the_preference_changes() {
+        let mut messages = expanding();
+        messages[1]["content"][0]["name"] = json!("fixture_diff");
+        let mut app = snapshot(messages);
+        let wide = (180, 40);
+        let narrow = (115, 40);
+        let settings = |preference: &str| {
+            crate::settings::Settings::with(
+                json!({"session":{"sidebar":"hide"},"diffs":{"view":preference}}),
+            )
+        };
+        app.apply_settings(settings("auto"));
+        let row = view::frame(&app, wide)
+            .lines
+            .iter()
+            .position(|line| line.text.contains("+ src/usage.ts"))
+            .expect("completed tool file stays independently expandable");
+        app.press(Key::Click { row, col: 12 }, wide);
+
+        let paired = |app: &App, size| {
+            let frame = view::frame(app, size);
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("const fresh"))
+            );
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("const stale") && line.text.contains("const fresh"))
+        };
+        assert!(paired(&app, wide));
+        app.apply_settings(settings("unified"));
+        assert!(!paired(&app, wide));
+        app.apply_settings(settings("split"));
+        assert!(paired(&app, wide));
+        assert!(!paired(&app, narrow));
+        assert!(
+            view::frame(&app, wide)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("- src/usage.ts"))
+        );
     }
 
     #[test]

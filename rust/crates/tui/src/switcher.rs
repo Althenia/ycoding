@@ -1,12 +1,12 @@
 use crate::{
-    actions::{Form, Prompt, Variant, failure, toast},
+    actions::{self, Form, Variant, failure, toast},
     chrome::{DESTRUCTIVE_TEXT, ERROR, WARNING},
     dialog::{
         self, FOCUSED, FOCUSED_TEXT, Layout, PANEL, Panel, SUBDUED, Select, SelectOption, TEXT,
         View, style,
     },
     session::{App, Modal},
-    terminal::{self, Editor, Key, Line},
+    terminal::{self, Key, Line},
     wire::{self, field},
 };
 use crossterm::style::{Attribute, Color, ContentStyle};
@@ -27,10 +27,10 @@ const PLAIN: Color = Color::Rgb {
     b: 255,
 };
 const HINTS: [(&str, &str); 4] = [
-    ("ctrl+a", "archive/unarchive"),
-    ("ctrl+f", "pin/unpin"),
-    ("ctrl+d", "delete"),
-    ("ctrl+r", "rename"),
+    ("session_archive", "archive/unarchive"),
+    ("session_pin_toggle", "pin/unpin"),
+    ("session_delete", "delete"),
+    ("session_rename", "rename"),
 ];
 
 #[derive(Default)]
@@ -136,7 +136,7 @@ pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
             let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
             SelectOption {
                 title: if deleting {
-                    "Press ctrl+d again to confirm".into()
+                    format!("Press {} again to confirm", shortcut(app, "session_delete"))
                 } else {
                     title(session).to_owned()
                 },
@@ -277,48 +277,49 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         .as_ref()
         .and_then(|session| field(session, "id"))
         .map(str::to_owned);
-    match (key, target, id) {
-        (Key::Ctrl('d'), Some(_), Some(id)) => {
+    let action = app.keymap.commands(false, &key).into_iter().find(|name| {
+        matches!(
+            *name,
+            "session_archive" | "session_pin_toggle" | "session_delete" | "session_rename"
+        )
+    });
+    match (action, target, id) {
+        (Some("session_delete"), Some(_), Some(id)) => {
             app.switcher.deleting = Some(id.clone());
             if deleting.as_ref() == Some(&id) {
                 return Next::Op(Op::Delete(id));
             }
             Next::None
         }
-        (Key::Ctrl('a'), Some(session), Some(id)) => {
+        (Some("session_archive"), Some(session), Some(id)) => {
             if session["time"]["archived"].is_number() {
                 return Next::Op(Op::Unarchive(id));
             }
             app.switcher.archiving = Some((id, title(&session).to_owned(), true));
             Next::None
         }
-        (Key::Ctrl('f'), Some(session), Some(id)) => {
+        (Some("session_pin_toggle"), Some(session), Some(id)) => {
             Next::Op(if session["time"]["pinned"].is_number() {
                 Op::Unpin(id)
             } else {
                 Op::Pin(id)
             })
         }
-        (Key::Ctrl('r'), Some(session), Some(id)) => {
-            let mut input = Editor::default();
-            input.insert(title(&session));
+        (Some("session_rename"), Some(session), Some(id)) => {
             app.modal = Modal::None;
-            app.actions.prompt = Some(Prompt {
-                form: Form::Rename,
-                input,
-            });
+            actions::open(app, Form::Rename, title(&session));
             app.switcher.renaming = Some(id);
             Next::None
         }
-        (Key::Ctrl('a' | 'd' | 'f' | 'r'), ..) => Next::None,
-        (key, ..) => {
+        (Some(_), ..) => Next::None,
+        (None, ..) => {
             let options = options(app, &filter, crate::session::epoch_millis());
             let view = view(&options);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             let Modal::Sessions(select) = &mut app.modal else {
                 return Next::None;
             };
-            match select.key(key, &view, viewport) {
+            match select.bound_key(key, &app.keymap, &view, viewport) {
                 dialog::Outcome::Close => {
                     app.modal = Modal::None;
                     Next::None
@@ -613,7 +614,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
     }
     panel
         .lines
-        .extend([hints(width, !options.is_empty()), blank(), blank()]);
+        .extend([hints(app, width, !options.is_empty()), blank(), blank()]);
     panel.lines.truncate(room);
     panel
 }
@@ -632,15 +633,29 @@ fn empty(app: &App, filter: &str) -> (&'static str, Color) {
     }
 }
 
-fn hints(width: usize, enabled: bool) -> Line {
+fn shortcut(app: &App, name: &str) -> String {
+    app.keymap.display(name).replace('⌃', "ctrl+")
+}
+
+fn hints(app: &App, width: usize, enabled: bool) -> Line {
     let key = if enabled { TEXT } else { SUBDUED };
-    let mut cells = vec![(6, "⌃f pin".to_owned(), style(PLAIN, PANEL, false))];
-    let mut at = 14;
-    for (label, title) in HINTS {
-        cells.push((at, label.into(), style(key, PANEL, false)));
-        at += label.len() + 1;
-        cells.push((at, title.into(), style(SUBDUED, PANEL, false)));
-        at += title.len() + 2;
+    let mut cells = Vec::new();
+    let mut at = 6;
+    let pin = app.keymap.display("session_pin_toggle");
+    if !pin.is_empty() {
+        let compact = format!("{pin} pin");
+        at += crate::terminal::cell_width(&compact) + 2;
+        cells.push((6, compact, style(PLAIN, PANEL, false)));
+    }
+    for (binding, title) in HINTS {
+        let label = shortcut(app, binding);
+        if label.is_empty() {
+            continue;
+        }
+        let next = at + crate::terminal::cell_width(&label) + 1;
+        cells.push((at, label, style(key, PANEL, false)));
+        cells.push((next, title.into(), style(SUBDUED, PANEL, false)));
+        at = next + title.len() + 2;
     }
     dialog::row(width, cells)
 }

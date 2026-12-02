@@ -2,6 +2,12 @@
 
 This document specifies runtime behavior. Exact types and endpoint names remain owned by Schema and Protocol.
 
+## Session memory view
+
+The native TUI offers **Session memory** from the Session command palette. It samples loaded transcript messages when opened and when the user presses `r`. It estimates the bytes of text and primitive values by category, including tool inputs and outputs, attachment references, and shell output. The estimate stops at 50,000 visited values or a nesting depth of 32. It excludes object overhead, shared storage, unloaded messages, and attachment file contents. Only the active Session transcript is counted as resident.
+
+On Linux the dialog displays current RSS for the TUI process. Heap metrics and platform process metrics that the TUI cannot measure are marked unavailable. The separate runtime process does not contribute to this field. Press `q` or Escape to return to the Session.
+
 ## Aggregate server memory diagnostics
 
 The 30-second diagnostic sampler starts only when the server starts with the existing `YCODING_LOG_LEVEL=DEBUG` setting. Setting that variable on a client does not instrument an already-running server. At Info level this diagnostic sampler is disabled; the 60-second runtime telemetry below remains active. A diagnostic run records one sample immediately, then every 30 seconds, up to 120 samples over 59 minutes 30 seconds. Server-scope shutdown cancels the sampler, including its wait for an unresolved JavaScript module load. A late module completion emits no record and reads no memory counter. The Rust sampler uses compiled native readers and joins its owned worker on shutdown. The sampler retains no sample history in memory; records use the existing private append-only log. Earlier runs and other log records are not deleted.
@@ -261,6 +267,8 @@ Root discovery pages through pins and reads scoped recent roots without enumerat
 The server permanently deletes idle Session families. A family is one root Session (no parent) plus all of its descendants. It is deleted when the newest activity of every member — the later of `time_updated` and the execution-activity timestamp `time_active` — is older than the configured retention, 7 days by default; set it with the global-only [`session_retention.days`](./configuration.md#session-retention) key. Archive state does not affect retention.
 
 A family is kept whole when any member is pinned, has an active goal, is suspended, has an unconsumed pending input, or is executing in this process's `SessionExecution`, or when a Session outside the family is forked from a member.
+
+Native retention checks the family against the cutoff and exemptions before preparing its first pre-prune backup. It rechecks eligibility in the deletion transaction after the backup is verified.
 
 These exemptions govern whole-family deletion. Session-owned record cleanup uses its separate `session_retention.records_days` idle limit and protects locally executing Sessions.
 
@@ -893,9 +901,11 @@ OpenAI-hosted web search URL citations enter the normal assistant text lifecycle
 
 Submitting a TUI prompt or configured command captures its text, attachments, selections, and stable IDs, then releases the editor immediately. The Session data owner performs preparation, admission, and wake independently of the composer component's lifetime. The receipt beneath the submitted bubble reports its state and offers Retry send when attention is needed; a later draft remains editable and is never cleared by an older response. Same-Session submissions preserve prerequisite and admission ordering, while other Sessions progress independently. Local preparation such as clipboard reads retains its cancellable operation indicator; Escape does not undo a durably admitted input.
 
-A terminal paste transfers text only. Press `Ctrl+V` to have the composer read the host clipboard directly, even if the terminal handles `Command+V` itself. On macOS it accepts copied image data and supported files copied in Finder. Pasted local paths also become attachments when they resolve to supported files. The composer keeps attachments in the draft until you submit it. On macOS, copying a selection, message, or export writes plain UTF-8 text to the system pasteboard. Copy also sends OSC 52 when stdout is a terminal, using the corresponding passthrough for tmux or GNU Screen. The TUI reports system clipboard failures even after offering the text to the terminal, because OSC 52 does not confirm the copy.
+A terminal paste transfers text only. Press `Ctrl+V` to have the composer read the host clipboard directly, even if the terminal handles `Command+V` itself. On macOS it accepts copied image data and supported files copied in Finder. Pasted local paths also become attachments when they resolve to supported files. The composer keeps attachments in the draft until you submit it. With a draft selection, Ctrl+C copies the selected text and clears the highlight. macOS also accepts forwarded Command+C and Option+C. Compact pasted text is expanded, and attachments copy as their visible markers. On macOS, copying a selection, message, or export writes plain UTF-8 text to the system pasteboard. Copy also sends OSC 52 when stdout is a terminal, using the corresponding passthrough for tmux or GNU Screen. The TUI reports system clipboard failures even after offering the text to the terminal, because OSC 52 does not confirm the copy.
 
 The local V5 client paces normal frames to the backend's rate window, including attachment chunks. Control frames such as cancellation and credit updates do not use that budget. An upload can take more than one rate window; its chunks must settle before prompt admission starts. A failed upload displays its cause and retains the original contents for explicit retry. A request that never leaves the client is `unsent`; if the connection drops after handoff but before settlement, its outcome is `unknown`. Reconnecting does not replay either request.
+
+In the native macOS Desktop composer, Command-V or Edit → Paste inserts clipboard image data as a numbered `[Image N]` marker. Deleting the marker detaches the image. Paste supports PNG and TIFF image data, and plain text uses the system text editor's normal paste behavior. Send the images in a chat message. Draft stashes require removing or sending pasted images first. Desktop stages the image bytes with the selected Session and confirms the matching managed attachments before waking the Session and clearing the draft. Retry send uses the original message and Session identities. After admission is confirmed, retry only attempts to wake that admitted input.
 
 Missing temporary clipboard images block the first send with re-paste/remove guidance. A second explicit Enter, or `Remove unavailable attachment and send`, removes the missing attachment and sends the retained text. Clipboard subprocesses are bounded and cancellable; temporary image files are uniquely owned and released after managed attachment receipts are retained.
 
@@ -910,6 +920,8 @@ Retrying an already-admitted command ID returns its original pending or projecte
 Shell-mode input uses `session.shell` rather than durable prompt admission. A rejected request keeps the command in the editor with local Retry and Discard commands and error feedback; another Enter during the in-flight request does not queue a second dispatch. Cancellation keeps its own feedback even if the request later fails. The TUI never retries automatically: a lost response may follow backend execution, so the user checks the Session before choosing to retry explicitly. An explicit shell retry does not provide exactly-once execution across an unknown backend outcome.
 
 The full composer ranks matching agent and reference candidates together for `@` autocomplete. Its separate directory and file searches retain limits of eight directories and twenty files. Within file-search results, the strongest fuzzy-match score group for the normalized query and paths comes first, followed by remaining directories and remaining files; ties and each group's backend order are preserved. Empty or unmatched queries keep directories first. These rows are not scored against agent/reference candidates. Mini `@` mentions likewise rank agents and references together while keeping files in their backend order. Mini model startup drops a stored session or saved variant when the resolved model offers no variants, but retains stored variants while the model catalog is unresolved. An explicit CLI variant remains selected even when the catalog has no variant data.
+
+Native chat presents the current managed child question with an explicit Answer action. The answer editor keeps the ordinary prompt draft, gives live guardrail, permission, and form requests precedence, and sends literal text against the named parent, child, and question. A changed question leaves its answer draft visible. An uncertain answer is never retried automatically.
 
 ### Durable runtime observations
 
@@ -1327,7 +1339,7 @@ Core derives skill status by reading sequence pages of skill activations, comple
 
 Clients invoke the durable operation with `POST /api/session/:sessionID/skill/resolve` and JSON payload `{ winner, loser }`. Success returns no content. A missing active conflict returns the stable public `SkillConflictNotFoundError` response without exposing the internal Core error or either skill identifier.
 
-The TUI provides a session-skills dialog, expandable skill content, conflict details, and transcript rows for loaded skills. A completed skill's `Loaded` badge uses the skill accent color; inactive or unavailable state remains visually subdued.
+The TUI provides a session-skills dialog, expandable skill content, conflict details, and transcript rows for loaded skills. A completed skill's `Loaded` badge uses the skill accent color; inactive or unavailable state remains visually subdued. The native Resolve skill conflict shortcut opens the current Session’s active skill pair for an explicit choice. The chooser refreshes the same Session after resolution and requires a fresh read before retrying an uncertain result.
 
 Opening skill details retains the dialog's selection and controller. Content paging uses the modal keymap's navigation bindings, and closing or replacing the dialog disposes its content and restores the invoking focus.
 
@@ -1658,6 +1670,8 @@ A `SubagentSiblingSwitcher` renders at the top of a child session's content area
 - fixed parent, previous-page, and next-page navigation hints plus an overflow count when all chips do not fit.
 
 The parent Session is an ↑-prefixed clickable item in the same strip. The active child uses info-colored text, and a blocked task uses warning-colored text. Arrow navigation lazily replaces the resident page when it crosses a page boundary and wraps only after reaching the corresponding family edge.
+
+In Ratatui, the Up key moves the caret in a nonempty editable composer. Up opens the parent Session from an empty composer or a managed worker whose ordinary draft is hidden.
 
 ### Child-session economics and durable state
 

@@ -1,37 +1,28 @@
-#[path = "../src/slash.rs"]
-#[allow(dead_code)]
-mod slash;
-#[path = "../src/stash.rs"]
-#[allow(dead_code)]
-mod stash;
-#[path = "../src/ui.rs"]
-#[allow(dead_code)]
-mod ui;
-#[path = "../src/view.rs"]
-#[allow(dead_code)]
-mod view;
-
-use std::collections::BTreeMap;
-use ui::{
+use crate::ui::{
     Allow, Answer, AnswerValue, AtRevision, ConnectionPhase, Decision, DisplayValue, DraftIds,
     FieldKind, FormField, Intent, Mode, PendingRequest, Read, RequestKind, Selection, SendOutcome,
     SendResult, State,
 };
-use view::{ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible};
-use ycoding_desktop::{companion, inspector, interaction, preferences, session_tools, workspace};
+use crate::view::{
+    ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible,
+};
+use crate::{slash, stash, ui, view};
+use std::collections::BTreeMap;
 
 #[test]
 fn pairing_copy_requires_current_revision_and_session() {
     let mut state = connected(4);
+    state.chat.selected_session = Some("ses_one".into());
     state.system = Read::Ready(AtRevision {
         revision: 4,
         value: ui::SystemView {
             source: ui::ModelSource::Session("ses_one".into()),
             sections: Default::default(),
             notices: vec![],
+            dots_attachment: None,
             pairing: Some(ui::Pairing {
                 secret: "synthetic".into(),
-                expires_at: 10,
+                expires_at: 42,
             }),
         },
     });
@@ -48,6 +39,17 @@ fn pairing_copy_requires_current_revision_and_session() {
         view::pairing(&state, 4, &ui::ModelSource::Session("ses_two".into())),
         None
     );
+    let source = ui::ModelSource::Session("ses_one".into());
+    let issued = view::pairing(&state, 4, &source).unwrap().clone();
+    assert!(view::current_pairing(&state, 4, &source, &issued, 41).is_some());
+    assert!(view::current_pairing(&state, 4, &source, &issued, 42).is_none());
+    let replacement = ui::Pairing {
+        secret: "replacement".into(),
+        expires_at: 43,
+    };
+    assert!(view::current_pairing(&state, 4, &source, &replacement, 41).is_none());
+    state.chat.selected_session = Some("ses_two".into());
+    assert!(view::current_pairing(&state, 4, &source, &issued, 41).is_none());
     state.connection.phase = ConnectionPhase::Idle;
     assert_eq!(
         view::pairing(&state, 4, &ui::ModelSource::Session("ses_one".into())),
@@ -403,9 +405,11 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_tur
             identity: identity.clone(),
             name: "Model X".into(),
             enabled: false,
+            context_limit: 128_000,
             variants: vec!["low".into()],
             profiles: vec![ui::ModelProfile {
                 name: "Work".into(),
+                active: false,
                 variants: vec!["high".into()],
             }],
         }],
@@ -469,6 +473,7 @@ fn transcript_find_filters_resident_turns_case_insensitively() {
     let row = |id: &str, text: &str| ui::Message {
         id: id.into(),
         created: 1,
+        streaming: false,
         text: text.into(),
         author: "Assistant".into(),
         from_user: false,
@@ -897,4 +902,63 @@ fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result(
         completion_status(&trigger, none.len(), CatalogRead::Ready(catalog), failed),
         Some("No matches")
     );
+}
+
+#[test]
+fn child_answer_action_preserves_literal_text_and_yields_to_live_review() {
+    let mut state = connected(7);
+    let request = PendingRequest {
+        id: "qst_exact".into(),
+        owner_session_id: "ses_child".into(),
+        title: "general awaiting input".into(),
+        details: DisplayValue::Text("Continue?".into()),
+        kind: RequestKind::ChildQuestion {
+            parent_id: "ses_parent".into(),
+        },
+    };
+    let key = RequestKey::new(7, &request);
+    let decision = Decision::ChildQuestion {
+        parent_id: "ses_parent".into(),
+        text: "/goal literal\ncontinue".into(),
+    };
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![request.clone()],
+    });
+    assert_eq!(
+        decide(&state, &key, decision.clone()),
+        Some(Intent::Answer(Answer {
+            revision: 7,
+            owner_session_id: request.owner_session_id.clone(),
+            request_id: request.id.clone(),
+            decision: decision.clone(),
+        }))
+    );
+    assert!(
+        decide(
+            &state,
+            &key,
+            Decision::ChildQuestion {
+                parent_id: "ses_other".into(),
+                text: "wrong parent".into()
+            },
+        )
+        .is_none()
+    );
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![
+            request,
+            PendingRequest {
+                id: "grq_first".into(),
+                owner_session_id: "ses_parent".into(),
+                title: "Approve?".into(),
+                details: DisplayValue::Empty,
+                kind: RequestKind::Guardrail {
+                    allow_always: false,
+                },
+            },
+        ],
+    });
+    assert!(decide(&state, &key, decision).is_none());
 }

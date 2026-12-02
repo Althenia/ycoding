@@ -180,6 +180,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.state.page == Page::Team {
+            self.notice = Some("Open Chat to use Session tools.".into());
+            return;
+        }
         if self.tools.is_some()
             || self.state.page != Page::Chat
             || self.opening_session.is_some()
@@ -330,6 +334,7 @@ impl Desktop {
         match editor.tab {
             Tab::Terminals => self.start_tool(Operation::Terminals),
             Tab::Editor if editor.directory().is_some() => self.start_inspector(Kind::Editor),
+            Tab::Draft => self.open_external_editor(),
             Tab::Undo => self.start_tool(Operation::PreviewUndo),
             Tab::SideChat => {
                 if let (Some(revision), Owner::Session(owner)) = (editor.revision, &editor.owner) {
@@ -341,6 +346,23 @@ impl Desktop {
             }
             _ => {}
         }
+    }
+
+    fn open_external_editor(&mut self) {
+        let Some(editor) = self
+            .tools
+            .as_mut()
+            .filter(|editor| editor.tab == Tab::Draft && !editor.busy() && !self.draft.locked())
+        else {
+            return;
+        };
+        let Some(directory) = editor.directory().map(str::to_owned) else {
+            return;
+        };
+        let text = editor.text();
+        editor.notice = None;
+        editor.error = None;
+        self.start_inspector(Kind::Draft { directory, text });
     }
 
     fn start_inspector(&mut self, kind: Kind) {
@@ -474,8 +496,17 @@ impl Desktop {
         if editor.editing_external
             && let Some((_, outcome)) = editor.inspection(&self.state)
         {
+            let same_draft = !self.draft.locked()
+                && editor
+                    .command
+                    .as_deref()
+                    .is_none_or(|text| text == self.draft.text())
+                && match &editor.owner {
+                    Owner::Session(_) => true,
+                    Owner::NewChat(directory) => directory == &self.draft.directory,
+                };
             match outcome {
-                Inspection::Draft(Some(text)) if !self.draft.locked() => {
+                Inspection::Draft(Some(text)) if same_draft => {
                     let text = text.clone();
                     self.use_tool_draft(text, window, cx);
                     return;
@@ -494,6 +525,9 @@ impl Desktop {
                     editor.notice = Some(notice);
                     if let Some(input) = &editor.input {
                         input.set_editable(true);
+                        if same_draft {
+                            window.focus(&input.focus_handle(cx), cx);
+                        }
                     }
                     return;
                 }
@@ -749,15 +783,7 @@ impl Desktop {
                 }
             }
             Event::UseIdeSelection => {}
-            Event::ExternalEditor if editor.tab == Tab::Draft && !self.draft.locked() => {
-                if let Some(directory) = editor.directory().map(str::to_owned) {
-                    let text = editor.text();
-                    editor.notice = None;
-                    editor.error = None;
-                    self.start_inspector(Kind::Draft { directory, text });
-                }
-            }
-            Event::ExternalEditor => {}
+            Event::ExternalEditor => self.open_external_editor(),
             Event::Purpose(purpose) => editor.purpose = purpose,
             Event::Memory(scope) => {
                 if editor.memory.contains(&scope) {
@@ -1030,12 +1056,13 @@ impl Desktop {
                 )
             })
             .when(busy, |body| {
-                body.child(
-                    div()
-                        .id("session-tool-working")
-                        .role(Role::Status)
-                        .child("Working…"),
-                )
+                body.child(div().id("session-tool-working").role(Role::Status).child(
+                    if editor.editing_external {
+                        "Waiting for the external editor…"
+                    } else {
+                        "Working…"
+                    },
+                ))
             })
             .when(
                 has_session

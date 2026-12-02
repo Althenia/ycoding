@@ -89,8 +89,8 @@ pub(crate) enum Ink {
     Primary,
     Mint,
     Subdued,
+    ElevatedSubdued,
     Warning,
-    Error,
     Composer,
     Selected,
 }
@@ -264,6 +264,20 @@ pub(crate) enum Key {
 }
 
 impl Key {
+    pub(crate) fn is_newline_stroke(&self) -> bool {
+        matches!(self, Self::Ctrl('j'))
+            || matches!(self, Self::Chord(name, mods) if name == "return"
+                && [Mods::SHIFT, Mods::CTRL, Mods::ALT].contains(mods))
+    }
+
+    pub(crate) fn semantic_newline(self) -> Self {
+        if self.is_newline_stroke() {
+            Self::Newline
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn stroke(&self) -> Option<(String, Mods)> {
         let named = |name: &str| Some((name.to_owned(), Mods::NONE));
         match self {
@@ -450,11 +464,6 @@ pub(crate) fn chord(name: &str, mods: Mods) -> Option<Key> {
     if single.is_none() && name != "space" && !KITTY.contains(&name) {
         return None;
     }
-    if name == "return" && [Mods::SHIFT, Mods::CTRL, Mods::ALT].contains(&mods)
-        || name == "j" && mods == Mods::CTRL
-    {
-        return Some(Key::Newline);
-    }
     if mods == Mods::NONE
         && let Some(key) = plain(name)
     {
@@ -578,7 +587,7 @@ fn escape(raw: &[u8], expired: bool) -> Scan {
             None if !expired => Scan::Wait,
             _ => Scan::Read(1, Some(Key::Escape)),
         },
-        b'\r' | b'\n' => Scan::Read(2, Some(Key::Newline)),
+        b'\r' | b'\n' => Scan::Read(2, chord("return", Mods::ALT)),
         0x08 | 0x7f => Scan::Read(2, chord("backspace", Mods::ALT)),
         0x00 => control(b' '),
         0x01..=0x1a => control(b'a' + next - 1),
@@ -916,7 +925,7 @@ impl Decoder {
                 self.raw.remove(0);
                 keys.extend(match first {
                     b'\r' => Some(Key::Enter),
-                    b'\n' => Some(Key::Newline),
+                    b'\n' => Some(Key::Ctrl('j')),
                     b'\t' => Some(Key::Tab),
                     0x08 | 0x7f => Some(Key::Backspace),
                     0x00 => chord("space", Mods::CTRL),
@@ -1395,8 +1404,8 @@ fn colors(ink: Ink) -> (crossterm::style::Color, crossterm::style::Color) {
         Ink::Mint => (rgb(103, 215, 164), background),
         Ink::Primary => (primary, background),
         Ink::Subdued => (rgb(152, 162, 179), background),
+        Ink::ElevatedSubdued => (rgb(152, 162, 179), rgb(29, 33, 40)),
         Ink::Warning => (rgb(240, 190, 98), background),
-        Ink::Error => (rgb(239, 125, 132), background),
         Ink::Composer => (text, rgb(29, 33, 40)),
         Ink::Selected => (chrome, primary),
     }
@@ -1827,7 +1836,10 @@ mod tests {
             assert_eq!(decode(bytes), [stroke(name)], "{name}");
         }
         assert_eq!(decode(b"\x1b[1;2Z"), [Key::BackTab]);
-        assert_eq!(decode(b"\x1b[27;2;13~"), [Key::Newline]);
+        assert_eq!(
+            decode(b"\x1b[27;2;13~"),
+            [Key::Chord("return".into(), Mods::SHIFT)]
+        );
     }
 
     #[test]
@@ -1858,7 +1870,7 @@ mod tests {
         ] {
             assert_eq!(decode(bytes), [stroke(name)], "{name}");
         }
-        assert_eq!(decode(b"\x1b\r"), [Key::Newline]);
+        assert_eq!(decode(b"\x1b\r"), [Key::Chord("return".into(), Mods::ALT)]);
         let mut decoder = Decoder::default();
         assert!(decoder.feed(b"\x1b", false).is_empty());
         assert_eq!(decoder.feed(b"", true), [Key::Escape]);
@@ -1903,10 +1915,10 @@ mod tests {
             (b"\x1b[57414u", Key::Enter),
             (b"\x1b[0;;228u", Key::Char('\u{e4}')),
             (b"\x1b[9;2u", Key::BackTab),
-            (b"\x1b[13;2u", Key::Newline),
-            (b"\x1b[13;3u", Key::Newline),
-            (b"\x1b[13;5u", Key::Newline),
-            (b"\x1b[106;5u", Key::Newline),
+            (b"\x1b[13;2u", Key::Chord("return".into(), Mods::SHIFT)),
+            (b"\x1b[13;3u", Key::Chord("return".into(), Mods::ALT)),
+            (b"\x1b[13;5u", Key::Chord("return".into(), Mods::CTRL)),
+            (b"\x1b[106;5u", Key::Ctrl('j')),
         ] {
             assert_eq!(decode(bytes), [key], "{bytes:?}");
         }

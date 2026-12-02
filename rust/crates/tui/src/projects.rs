@@ -297,6 +297,7 @@ pub(crate) struct Member {
     pub state: State,
     pub directory: String,
     pub driven_by: Option<String>,
+    pub owner: Option<String>,
     pub last_activity: u64,
 }
 
@@ -311,6 +312,7 @@ impl Member {
                 .unwrap_or_default()
                 .to_owned(),
             driven_by: value["drivenBy"]["title"].as_str().map(str::to_owned),
+            owner: wire::field(&value["owner"], "sessionID").map(str::to_owned),
             last_activity: value["lastActivity"].as_u64().unwrap_or(0),
         })
     }
@@ -330,7 +332,30 @@ pub(crate) struct Project {
     pub delegated: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectRole {
+    Master,
+    Supervisor,
+    Member,
+}
+
 impl Project {
+    pub(crate) fn role(&self, session: &str) -> Option<ProjectRole> {
+        if self.master.session == session {
+            Some(ProjectRole::Master)
+        } else if self.members.iter().any(|member| member.session == session) {
+            Some(ProjectRole::Member)
+        } else if self
+            .members
+            .iter()
+            .any(|member| member.owner.as_deref() == Some(session))
+        {
+            Some(ProjectRole::Supervisor)
+        } else {
+            None
+        }
+    }
+
     pub fn parse(value: &Value) -> Option<Self> {
         Some(Self {
             id: wire::field(value, "id")?.to_owned(),
@@ -950,6 +975,7 @@ pub(crate) struct Snapshot {
     pub roots: Vec<Choice>,
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) enum Master {
     Session(String),
     Directory(String, Option<String>),
@@ -957,6 +983,7 @@ pub(crate) enum Master {
     Unconfirmed,
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) enum Write {
     Create {
         name: String,

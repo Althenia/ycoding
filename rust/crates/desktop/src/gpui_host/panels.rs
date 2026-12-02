@@ -1,14 +1,19 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn settings_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
+    pub(super) fn settings_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        palette: presentation::ShellPalette,
+    ) -> Div {
         let state = self.state.clone();
-        let mut panel = column().child(title("Backend"));
+        let mut machine = column().child(title("Machine"));
         for (mode, label) in [
             (Mode::Shared, "Use a shared backend"),
             (Mode::Own, "Start my own backend"),
         ] {
-            panel = panel.child(
+            machine = machine.child(
                 self.button(
                     label,
                     label,
@@ -22,7 +27,7 @@ impl Desktop {
         }
         if view::shared_endpoint_visible(state.page, self.connection.mode) {
             let endpoint = self.connection.endpoint.clone();
-            panel = panel
+            machine = machine
                 .child("Shared endpoint (leave blank for managed discovery)")
                 .child(self.field(
                     "endpoint",
@@ -48,7 +53,7 @@ impl Desktop {
         } else {
             "Connect"
         };
-        panel = panel.child(
+        machine = machine.child(
             if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed) {
                 self.button("connect", connect, None, Action::Connect)
                     .into_any_element()
@@ -60,53 +65,67 @@ impl Desktop {
             phase,
             ui::ConnectionPhase::Idle | ui::ConnectionPhase::Disconnecting
         ) {
-            panel = panel.child(self.button(
+            machine = machine.child(self.button(
                 "disconnect",
                 "Disconnect",
                 None,
                 Action::Intent(Intent::Disconnect),
             ));
         }
+        let mode = state.connection.mode.unwrap_or(state.settings.mode);
+        machine = machine.child(match mode {
+            Mode::Own => "Closing Desktop stops its private backend.",
+            Mode::Shared => "Closing Desktop leaves its shared backend running.",
+        });
+        machine = machine.child(self.backend_settings_panel(&state));
+        let wide = window.viewport_size().width >= px(1280.);
+        let machine = settings_primary_card(
+            "settings-machine",
+            "Machine & Backend",
+            machine,
+            palette,
+            wide,
+        );
+        let updates = settings_primary_card(
+            "settings-updates",
+            "Updates",
+            desktop_update_panel(
+                &state.desktop_update,
+                &self.updates_focus,
+                self.sender.clone(),
+            ),
+            palette,
+            wide,
+        )
+        .anchor_scroll(Some(self.updates_anchor.clone()));
+        let mut panel = column().child(
+            column()
+                .gap_4()
+                .when(wide, |row| row.flex_row().items_start())
+                .child(machine)
+                .child(updates),
+        );
         panel = panel.child(title("Appearance"));
-        let mut themes = div().flex().flex_wrap().gap_1();
-        for (theme, name, _) in palette::THEMES {
-            themes = themes.child(self.button(
-                theme,
-                name,
-                Some(self.appearance.theme == theme),
-                Action::Presentation(PresentationChange::Theme(theme)),
-            ));
-        }
         panel = panel
-            .child(themes)
+            .child(
+                self.button(
+                    "open-appearance",
+                    "Open Appearance",
+                    None,
+                    Action::OpenAppearance,
+                )
+                .track_focus(&self.settings_appearance_focus),
+            )
             .child(self.button(
                 "animations",
                 "Motion",
                 Some(self.appearance.animations),
                 Action::Presentation(PresentationChange::Animations(!self.appearance.animations)),
             ))
-            .child(self.button(
-                "thinking",
-                "Show reasoning",
-                Some(self.appearance.thinking),
-                Action::Presentation(PresentationChange::Thinking(!self.appearance.thinking)),
+            .child(session_display_choices(
+                self.appearance,
+                self.sender.clone(),
             ));
-        use crate::presentation::CompanionLaunch;
-        panel = panel.child(title("Session companion at launch"));
-        for (choice, label) in [
-            (
-                CompanionLaunch::Auto,
-                "Open when the window is wide enough to dock",
-            ),
-            (CompanionLaunch::Hide, "Closed"),
-        ] {
-            panel = panel.child(self.button(
-                label,
-                label,
-                Some(self.appearance.companion == choice),
-                Action::Presentation(PresentationChange::CompanionLaunch(choice)),
-            ));
-        }
         panel = panel.child(title("Attention"));
         if let Some(notice) = self.attention_output.authorization.notice() {
             panel = panel.child(notice);
@@ -225,10 +244,196 @@ impl Desktop {
         if let Some(error) = self.shortcuts.error() {
             panel = panel.child(view::safe_text(error));
         }
-        panel.child(title(management::TITLE)).children(
-            management::Tab::ALL
-                .map(|tab| self.button(tab.label(), tab.label(), None, Action::System(tab))),
-        )
+        panel
+            .child(title("Models & Providers"))
+            .child(
+                self.button(
+                    "settings-providers",
+                    "Open providers",
+                    None,
+                    Action::System(management::Tab::Providers),
+                )
+                .track_focus(&self.settings_service_focus[0]),
+            )
+            .child(title("MCP"))
+            .child(
+                self.button(
+                    "settings-mcp",
+                    "Open MCP servers",
+                    None,
+                    Action::System(management::Tab::Mcp),
+                )
+                .track_focus(&self.settings_service_focus[1]),
+            )
+            .child(title(management::TITLE))
+            .children(
+                management::Tab::ALL
+                    .into_iter()
+                    .filter(|tab| tab.service().is_none())
+                    .map(|tab| self.button(tab.label(), tab.label(), None, Action::System(tab))),
+            )
+    }
+
+    pub(super) fn focus_updates(&self, window: &mut Window, cx: &mut App) {
+        if !self.updates_focus.is_focused(window) {
+            window.focus(&self.updates_focus, cx);
+            self.updates_anchor.scroll_to(window, cx);
+        }
+    }
+
+    fn backend_settings_panel(&self, state: &State) -> Div {
+        use ui::BackendSettingsChange;
+        let mut panel = column()
+            .gap_1()
+            .child(title("Backend settings"))
+            .child(self.button(
+                "refresh-backend-settings",
+                "Refresh backend settings",
+                None,
+                Action::BackendSettingsRefresh,
+            ));
+        if let Some(notice) = &state.backend_settings_notice {
+            panel = panel.child(
+                div()
+                    .id("backend-settings-status")
+                    .role(Role::Status)
+                    .child(view::safe_text(notice)),
+            );
+        }
+        if state.backend_settings_busy {
+            panel = panel.child(
+                div()
+                    .id("backend-settings-working")
+                    .role(Role::Status)
+                    .child("Applying change…"),
+            );
+        }
+
+        let Some(current) = view::visible(&state.backend_settings, state.connection.revision())
+            .filter(|settings| settings.source == self.system_source())
+        else {
+            return panel.child(view::unavailable(
+                &state.backend_settings,
+                "Backend settings",
+            ));
+        };
+
+        let enabled = !state.backend_settings_busy && !state.backend_settings_review;
+        panel = panel.child(title("Keep machine awake"));
+        panel = match &current.keep_awake {
+            Read::Ready(value) => {
+                let state = match (value.state.as_str(), value.manual) {
+                    ("unsupported", _) => "Keep awake is unsupported on this machine.",
+                    ("error", _) => "Keep awake is unavailable.",
+                    (_, Some(true)) => "Manual keep awake is on.",
+                    (_, Some(false)) => "Manual keep awake is off.",
+                    (_, None) => "Keep awake is unavailable.",
+                };
+                let mut region = column().child(state);
+                if let Some(message) = &value.message {
+                    region = region.child(view::safe_text(message));
+                }
+                if value.defer_hold == Some(true) {
+                    region = region.child("A Session deferral is keeping the machine awake.");
+                }
+                if enabled
+                    && let Some(manual) = value.manual
+                    && matches!(value.state.as_str(), "on" | "off")
+                {
+                    region = region.child(self.button(
+                        "manual-keep-awake",
+                        "Manual keep awake",
+                        Some(manual),
+                        Action::BackendSettingsChange(BackendSettingsChange::KeepAwake(!manual)),
+                    ));
+                }
+                panel.child(region)
+            }
+            Read::Failed(error) => panel.child(view::safe_text(error)),
+            _ => panel,
+        };
+        panel = panel.child(title("Latency diagnostics"));
+        panel = match &current.telemetry {
+            Read::Ready(consent) => {
+                let mut region = column().child(match consent {
+                    Some(true) => "Retention enabled",
+                    Some(false) => "Retention disabled",
+                    None => "Consent undecided",
+                });
+                if enabled {
+                    for (allow, label) in [
+                        (true, "Allow latency diagnostics"),
+                        (false, "Do not allow latency diagnostics"),
+                    ] {
+                        if *consent != Some(allow) {
+                            region = region.child(self.button(
+                                label,
+                                label,
+                                None,
+                                Action::BackendSettingsChange(BackendSettingsChange::Telemetry(
+                                    allow,
+                                )),
+                            ));
+                        }
+                    }
+                }
+                panel.child(region)
+            }
+            Read::Failed(error) => panel.child(view::safe_text(error)),
+            _ => panel,
+        };
+        match &current.samples {
+            Read::Ready(samples) if samples.is_empty() => {
+                panel = panel.child("No latency samples reported.")
+            }
+            Read::Ready(samples) => {
+                for sample in samples {
+                    let kind = view::safe_text(&sample.kind);
+                    panel = panel.child(
+                        sample
+                            .duration_ms
+                            .map_or_else(|| kind.clone(), |ms| format!("{kind} · {ms:.1} ms")),
+                    );
+                }
+            }
+            Read::Failed(error) => panel = panel.child(view::safe_text(error)),
+            _ => {}
+        }
+        panel = panel.child(title("Saved permissions"));
+        if state.chat.session.is_none() {
+            panel = panel.child(self.button(
+                "permission-folder",
+                "Choose working folder",
+                None,
+                Action::ChooseFolder,
+            ));
+        }
+        match &current.saved_permissions {
+            Read::Ready(items) if items.is_empty() => panel.child("No saved permissions."),
+            Read::Ready(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let label = format!(
+                        "{} · {}",
+                        view::safe_text(&item.action),
+                        view::safe_text(&item.resource)
+                    );
+                    panel = panel.child(label);
+                    if enabled {
+                        panel = panel.child(self.button(
+                            format!("permission-remove-{index}"),
+                            "Remove saved permission",
+                            None,
+                            Action::BackendSettingsChange(BackendSettingsChange::RemovePermission(
+                                item.id.clone(),
+                            )),
+                        ));
+                    }
+                }
+                panel
+            }
+            Read::Failed(error) => panel.child(view::safe_text(error)),
+            _ => panel,
+        }
     }
 
     pub(super) fn sessions_panel(&self, state: &State) -> Div {
@@ -409,6 +614,92 @@ impl Desktop {
         }
     }
 
+    pub(super) fn select_model(&mut self, choice: ui::ModelChoice) {
+        self.model = Some(choice.identity);
+        self.profile = choice.profile;
+        self.variant = choice.variant;
+    }
+
+    fn staged_model_choice(&self) -> Option<&ui::ModelChoice> {
+        let (revision, directory, choice) = self.draft.model.as_ref()?;
+        (Some(*revision) == self.state.connection.revision() && directory == &self.draft.directory)
+            .then_some(choice)
+    }
+
+    fn model_prior<'a>(
+        &'a self,
+        catalog: &'a ui::ModelCatalog,
+    ) -> Option<(&'a ui::ModelIdentity, Option<&'a str>, Option<&'a str>)> {
+        if let Some(identity) = &self.model {
+            return Some((identity, self.profile.as_deref(), self.variant.as_deref()));
+        }
+        let choice = match catalog.source {
+            ui::ModelSource::Session(_) => catalog.current.as_ref(),
+            ui::ModelSource::Directory(_) => {
+                self.staged_model_choice().or(catalog.default.as_ref())
+            }
+        }?;
+        Some((
+            &choice.identity,
+            choice.profile.as_deref(),
+            choice.variant.as_deref(),
+        ))
+    }
+
+    fn recent_models(&self) -> &[(u64, ui::ModelChoice)] {
+        self.state
+            .recent_models
+            .as_ref()
+            .filter(|recent| Some(recent.revision) == self.state.connection.revision())
+            .map_or(&[], |recent| recent.value.as_slice())
+    }
+
+    pub(super) fn model_key(&mut self, command: InputCommand) {
+        let Some(catalog) = view::visible(&self.state.models, self.state.connection.revision())
+            .filter(|catalog| catalog.source == self.model_source())
+        else {
+            return;
+        };
+        let rows = crate::model_picker::rows(
+            &catalog.items,
+            self.recent_models(),
+            &self.field_text("model-search"),
+        );
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let current = self
+            .model_cursor
+            .as_ref()
+            .and_then(|key| rows.iter().position(|row| row.key() == *key));
+        let index = match command {
+            InputCommand::Up => current
+                .filter(|index| *index > 0)
+                .map_or(last, |index| index - 1),
+            InputCommand::Down => current
+                .filter(|index| *index < last)
+                .map_or(0, |index| index + 1),
+            InputCommand::Home => 0,
+            InputCommand::End => last,
+            InputCommand::Enter => {
+                let row = &rows[current.unwrap_or(0)];
+                let choice =
+                    crate::model_picker::choose(row.item, self.model_prior(catalog), row.recent);
+                self.select_model(choice);
+                return;
+            }
+            _ => return,
+        };
+        let headers = rows[..=index]
+            .iter()
+            .filter(|row| row.heading.is_some())
+            .count();
+        let all_heading = usize::from(rows[..=index].iter().any(|row| row.recent.is_none()));
+        self.model_cursor = Some(rows[index].key());
+        self.model_scroll
+            .scroll_to_item(index + headers + all_heading);
+    }
+
     pub(super) fn models_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
         let state = self.state.clone();
         let revision = state.connection.revision();
@@ -427,23 +718,29 @@ impl Desktop {
         };
         let mut panel = column().child(title("Models"));
         if let Some(current) = &catalog.current {
-            panel = panel.child(format!("Current model: {}", identity(current)));
+            panel = panel.child(format!(
+                "Current model: {} · {}",
+                identity(&current.identity),
+                view::safe_text(current.profile.as_deref().unwrap_or("provider default")),
+            ));
         }
         if let Some(default) = &catalog.default {
-            panel = panel.child(format!("Backend default: {}", identity(default)));
+            panel = panel.child(format!(
+                "Backend default: {} · {}",
+                identity(&default.identity),
+                view::safe_text(default.profile.as_deref().unwrap_or("provider default")),
+            ));
         }
-        if let Some((_, _, choice)) = &self.draft.model
+        if let Some(choice) = self.staged_model_choice()
             && matches!(source, ui::ModelSource::Directory(_))
         {
-            let attributes = choice
-                .profile
-                .iter()
-                .chain(choice.variant.iter())
-                .map(|value| format!(" · {}", view::safe_text(value)))
-                .collect::<String>();
+            let profile = view::safe_text(choice.profile.as_deref().unwrap_or("provider default"));
+            let variant = choice.variant.as_deref().map_or(String::new(), |value| {
+                format!(" · {}", view::safe_text(value))
+            });
             panel = panel
                 .child(format!(
-                    "New chat model: {}{attributes}",
+                    "New chat model: {} · {profile}{variant}",
                     identity(&choice.identity)
                 ))
                 .child(self.button(
@@ -461,44 +758,108 @@ impl Desktop {
             window,
             cx,
         ));
-        let query = self.field_text("model-search").trim().to_lowercase();
-        let items = catalog
+        let query = self.field_text("model-search");
+        let rows = crate::model_picker::rows(&catalog.items, self.recent_models(), &query);
+        let prior = self.model_prior(catalog);
+        let mut list = div()
+            .id("model-options")
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .max_h(px(270.))
+            .overflow_y_scroll()
+            .track_scroll(&self.model_scroll);
+        let mut all_heading = false;
+        for row in &rows {
+            if row.recent.is_none() && !all_heading {
+                list = list.child(title("All Models").flex_none());
+                all_heading = true;
+            }
+            if let Some(heading) = row.heading {
+                list = list.child(title(&view::safe_text(heading)).flex_none());
+            }
+            let item = row.item;
+            let choice = crate::model_picker::choose(item, prior, row.recent);
+            let profile = match choice.profile.as_deref() {
+                Some(name) if item.profiles.iter().any(|profile| profile.name == name) => {
+                    view::safe_text(name)
+                }
+                Some(name) => format!("{} (unavailable)", view::safe_text(name)),
+                None if item.enabled => "provider default".to_owned(),
+                None if row.recent.is_some() => "provider default (unavailable)".to_owned(),
+                None if item.profiles.is_empty() => "Unavailable".to_owned(),
+                None => "Choose profile".to_owned(),
+            };
+            let context = crate::model_picker::context(item, choice.profile.as_deref());
+            let key = row.key();
+            let cursor = self.model_cursor.as_ref() == Some(&key);
+            let selected = prior.is_some_and(|(model, name, _)| {
+                model == &item.identity && name == choice.profile.as_deref()
+            });
+            let name = format!(
+                "{} · {}",
+                view::safe_text(&item.name),
+                view::safe_text(&item.identity.id)
+            );
+            let accessible = format!(
+                "{} · {} · {context} · {profile}",
+                view::safe_text(&item.name),
+                identity(&item.identity)
+            );
+            let sender = self.sender.clone();
+            list = list.child(
+                gpui_view::action_button_with_body(
+                    format!("model-{key:?}"),
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap_x_2()
+                                .max_w(gpui::relative(0.72))
+                                .min_w_0()
+                                .child(div().flex_none().whitespace_nowrap().child(context))
+                                .child(div().max_w_full().min_w_0().truncate().child(profile)),
+                        ),
+                    accessible,
+                    Some(selected),
+                    Rc::new(move || {
+                        let _ = sender.send(Action::Model(choice.clone()));
+                    }),
+                )
+                .flex_none()
+                .tab_stop(false)
+                .when(cursor, |row| row.underline()),
+            );
+        }
+        panel = if rows.is_empty() {
+            panel.child("No matching models.")
+        } else {
+            panel.child(list)
+        };
+        let Some(item) = catalog
             .items
             .iter()
-            .filter(|item| {
-                [&item.name, &item.identity.provider_id, &item.identity.id]
-                    .iter()
-                    .any(|value| value.to_lowercase().contains(&query))
-            })
-            .collect::<Vec<_>>();
-        if items.is_empty() {
-            return panel.child("No matching models.");
-        }
-        for (index, item) in items.iter().enumerate() {
-            let selected = self.model.as_ref() == Some(&item.identity);
-            panel = panel.child(self.button(
-                format!("model-{index}"),
-                format!(
-                    "{} · {}",
-                    view::safe_text(&item.name),
-                    identity(&item.identity)
-                ),
-                Some(selected),
-                Action::Model((!selected).then(|| item.identity.clone())),
-            ));
-        }
-        let Some(item) = items
-            .into_iter()
             .find(|item| self.model.as_ref() == Some(&item.identity))
         else {
             return panel;
         };
-        if !item.profiles.is_empty() {
+        if !item.profiles.is_empty() || self.profile.is_some() {
             panel = panel.child(title("Profile"));
+            if let Some(profile) = &self.profile
+                && !item.profiles.iter().any(|item| &item.name == profile)
+            {
+                panel = panel.child(format!("{} (unavailable)", view::safe_text(profile)));
+            }
             if item.enabled {
                 panel = panel.child(self.button(
                     "no-profile",
-                    "No profile",
+                    "Use provider default",
                     Some(self.profile.is_none()),
                     Action::Profile(None),
                 ));
@@ -565,12 +926,26 @@ impl Desktop {
         cx: &mut App,
     ) -> Div {
         let state = self.state.clone();
-        let mut panel = column().child(title(management::TITLE)).child(self.button(
-            "close-system",
-            "Close system tools",
-            None,
-            Action::CloseSystem,
-        ));
+        let providers = tab == management::Tab::Providers;
+        let heading = if providers {
+            "Connect providers"
+        } else {
+            management::TITLE
+        };
+        let mut panel = column()
+            .when(providers, |panel| {
+                panel.w_full().max_w(px(880.)).mx_auto().p_3()
+            })
+            .child(title(heading))
+            .child(
+                self.button(
+                    "close-system",
+                    "Close system tools",
+                    None,
+                    Action::CloseSystem,
+                )
+                .track_focus(&self.system_close_focus),
+            );
         let tabs = div()
             .flex()
             .flex_wrap()
@@ -583,32 +958,117 @@ impl Desktop {
                     Action::System(item),
                 )
             }));
-        panel = panel.child(tabs).child(self.button(
-            "refresh-system",
-            "Refresh status",
-            None,
-            Action::System(tab),
-        ));
+        panel = panel.child(tabs).when(!providers, |panel| {
+            if state.system_busy
+                || (tab == management::Tab::RemotePairing && state.remote_pending.is_some())
+            {
+                panel.child(disabled("Refresh status"))
+            } else {
+                panel.child(self.button(
+                    "refresh-system",
+                    "Refresh status",
+                    None,
+                    Action::RefreshSystem(tab),
+                ))
+            }
+        });
+        if tab.service().is_some() && state.chat.session.is_none() {
+            panel = panel.child(self.button(
+                "service-folder",
+                "Choose working folder",
+                None,
+                Action::ChooseFolder,
+            ));
+        }
         let Some((revision, system)) = state.connection.revision().and_then(|revision| {
             view::visible(&state.system, Some(revision))
                 .filter(|system| system.source == self.system_source())
                 .map(|system| (revision, system))
         }) else {
-            return panel.child(view::unavailable(&state.system, management::TITLE));
+            if providers {
+                panel = panel.child(self.provider_forms(None, window, cx));
+            }
+            panel = panel.child(view::unavailable(&state.system, heading));
+            if tab == management::Tab::Plugins {
+                panel = panel.child(plugins_panel(management::PluginInventory::Missing));
+            }
+            return panel;
         };
-        let body = management::body(
+        if tab == management::Tab::Plugins {
+            return panel.child(plugins_panel(management::PluginInventory::from_view(Some(
+                system,
+            ))));
+        }
+        let issued_pairing = view::pairing(&state, revision, &system.source)
+            .filter(|pairing| !self.pairing_suppressed(revision, &system.source, pairing));
+        let body = management::body_with_remote(
             system,
             tab,
             state.chat.session.as_ref().map(|row| row.id.as_str()),
             state.system_busy,
+            state.remote_pending,
         );
-        for note in body.notices.into_iter().chain(body.note.map(str::to_owned)) {
-            panel = panel.child(note);
+        for (index, note) in body
+            .notices
+            .into_iter()
+            .chain(body.note.map(str::to_owned))
+            .enumerate()
+        {
+            panel = panel.child(
+                div()
+                    .id(format!("system-notice-{index}"))
+                    .role(Role::Status)
+                    .child(note),
+            );
+        }
+        if tab.service().is_some() {
+            if let Some(notice) = &state.service_notice {
+                panel = panel.child(
+                    div()
+                        .id("service-status")
+                        .role(Role::Status)
+                        .child(view::safe_text(notice)),
+                );
+            }
+            if state.system_busy {
+                panel = panel.child(
+                    div()
+                        .id("service-working")
+                        .role(Role::Status)
+                        .child("Applying service action…"),
+                );
+            }
+            panel = match tab {
+                management::Tab::Providers => {
+                    panel.child(self.provider_forms(Some(system), window, cx))
+                }
+                management::Tab::Mcp => panel.child(self.mcp_forms(system, window, cx)),
+                _ => panel,
+            };
+        }
+        if tab == management::Tab::Dots {
+            for (label, value) in management::dots_status_rows(system) {
+                panel = panel.child(
+                    column()
+                        .gap_1()
+                        .child(title(label))
+                        .child(view::safe_text(&value)),
+                );
+            }
         }
         for row in body.rows {
-            panel = panel
-                .child(title(&view::safe_text(&row.title)))
-                .child(view::display(&row.details));
+            if tab == management::Tab::Dots
+                || matches!(row.title.as_str(), "Providers" | "MCP servers")
+            {
+                continue;
+            }
+            panel = panel.child(title(&view::safe_text(&row.title))).child(
+                if row.title == "Pairing" && issued_pairing.is_none() {
+                    management::NO_PAIRING.into()
+                } else {
+                    view::display(&row.details)
+                },
+            );
         }
         for control in body.controls {
             if !control.enabled {
@@ -628,32 +1088,77 @@ impl Desktop {
                     cx,
                 ));
             }
+            let id = if matches!(&control.change, ui::SystemChange::RemoteSet(_)) {
+                "remote-connection".to_owned()
+            } else {
+                control.label.clone()
+            };
             panel = panel.child(self.button(
-                control.label.clone(),
+                id,
                 control.label,
                 None,
                 Action::SystemChange(revision, system.source.clone(), control.change),
             ));
         }
-        if system.pairing.is_some()
+        if matches!(
+            tab,
+            management::Tab::Browser | management::Tab::RemotePairing
+        ) && issued_pairing.is_some_and(|pairing| !pairing.active_at(management::now_ms()))
+        {
+            panel = panel.child(
+                div()
+                    .id("pairing-expired")
+                    .role(Role::Status)
+                    .child("Pair again to issue a new secret."),
+            );
+        }
+        if let Some(pairing) =
+            issued_pairing.filter(|pairing| pairing.active_at(management::now_ms()))
             && matches!(
                 tab,
                 management::Tab::Browser | management::Tab::RemotePairing
             )
         {
+            let revealed = self.pairing_revealed(revision, &system.source, pairing);
             panel = panel
+                .child(if revealed {
+                    view::safe_text(&pairing.secret)
+                } else {
+                    "••••••••••••••••".into()
+                })
+                .child(format!(
+                    "Expires {}",
+                    crate::usage::utc_timestamp(pairing.expires_at)
+                ))
                 .child(self.button(
                     "show-pairing",
-                    "Reveal pairing secret",
-                    None,
-                    Action::Pairing(revision, system.source.clone(), false),
+                    if revealed {
+                        "Hide pairing secret"
+                    } else {
+                        "Reveal pairing secret"
+                    },
+                    Some(revealed),
+                    Action::Pairing(revision, system.source.clone(), pairing.clone(), false),
                 ))
                 .child(self.button(
                     "copy-pairing",
                     "Copy pairing secret",
                     None,
-                    Action::Pairing(revision, system.source.clone(), true),
+                    Action::Pairing(revision, system.source.clone(), pairing.clone(), true),
                 ));
+            if let Some(feedback) = self.pairing_copy_feedback(revision, &system.source, pairing) {
+                let role = if feedback == management::PairingCopy::Copied {
+                    Role::Status
+                } else {
+                    Role::Alert
+                };
+                panel = panel.child(
+                    div()
+                        .id("pairing-copy-feedback")
+                        .role(role)
+                        .child(feedback.label()),
+                );
+            }
         }
         panel
     }
@@ -691,5 +1196,1043 @@ impl Desktop {
         }
         panel = panel.child(scroll_panel("command-list", list));
         panel
+    }
+}
+
+fn settings_primary_card(
+    id: &'static str,
+    label: &'static str,
+    body: Div,
+    palette: presentation::ShellPalette,
+    wide: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .scene_probe(id)
+        .role(Role::Group)
+        .aria_label(label)
+        .min_w_0()
+        .when(wide, |card| card.flex_1())
+        .when(!wide, |card| card.w_full())
+        .p_5()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(palette.subtle))
+        .bg(rgb(palette.raised))
+        .child(body)
+}
+
+fn desktop_update_panel(
+    updates: &ui::DesktopUpdates,
+    focus: &FocusHandle,
+    sender: mpsc::UnboundedSender<Action>,
+) -> Div {
+    let checking = updates.checking;
+    let check = sender.clone();
+    let mut panel = column()
+        .gap_1()
+        .child(title("Updates"))
+        .child(format!(
+            "Current Desktop version {}",
+            crate::application::APP_VERSION
+        ))
+        .child(
+            gpui_view::action_button(
+                "check-for-desktop-updates".into(),
+                "Check for updates".into(),
+                "Check for updates".into(),
+                None,
+                Rc::new(move || {
+                    if !checking {
+                        let _ = check.send(Action::Intent(Intent::CheckForUpdates));
+                    }
+                }),
+            )
+            .track_focus(focus)
+            .when(checking, |button| {
+                button
+                    .opacity(0.6)
+                    .aria_description("Unavailable while checking")
+            }),
+        );
+    if let Some(release) = &updates.latest {
+        let status = if release.available {
+            format!("Update available · v{}", release.version)
+        } else {
+            format!(
+                "No newer Desktop release reported · v{} is latest",
+                release.version
+            )
+        };
+        panel = panel.child(
+            div()
+                .id("desktop-update-result")
+                .debug_selector(|| "desktop-update-result".into())
+                .role(Role::Status)
+                .child(status),
+        );
+        if release.available && !release.desktop_artifacts_listed {
+            panel = panel.child(
+                "This release does not list both the Desktop archive and its checksum manifest.",
+            );
+        }
+        if !release.notes.is_empty() {
+            panel = panel.child(view::safe_text(&release.notes));
+        }
+        panel = panel.child(gpui_view::action_button(
+            "desktop-release-page".into(),
+            "Open release page".into(),
+            "Open release page".into(),
+            None,
+            Rc::new(move || {
+                let _ = sender.send(Action::OpenDesktopRelease);
+            }),
+        ));
+    } else if !checking && updates.error.is_none() {
+        panel = panel.child("Not checked yet");
+    }
+    if checking {
+        panel = panel.child(
+            div()
+                .id("desktop-update-checking")
+                .role(Role::Status)
+                .child("Checking for updates…"),
+        );
+    }
+    if let Some(error) = &updates.error {
+        panel = panel.child(
+            div()
+                .id("desktop-update-error")
+                .debug_selector(|| "desktop-update-error".into())
+                .role(Role::Alert)
+                .child(view::safe_text(error)),
+        );
+    }
+    panel
+}
+
+fn session_display_choices(
+    appearance: presentation::Presentation,
+    sender: mpsc::UnboundedSender<Action>,
+) -> Div {
+    use presentation::{CompanionLaunch, Grouping};
+    let mut panel = column().child(title("Session display"));
+    for (name, options) in [
+        (
+            "Reasoning",
+            [
+                (
+                    "reasoning-expanded",
+                    "Expanded",
+                    PresentationChange::Thinking(true),
+                ),
+                (
+                    "reasoning-collapsed",
+                    "Collapsed",
+                    PresentationChange::Thinking(false),
+                ),
+            ],
+        ),
+        (
+            "Tool calls",
+            [
+                (
+                    "tool-calls-grouped",
+                    "Group consecutive calls",
+                    PresentationChange::Grouping(Grouping::Auto),
+                ),
+                (
+                    "tool-calls-separate",
+                    "Show each call separately",
+                    PresentationChange::Grouping(Grouping::Separate),
+                ),
+            ],
+        ),
+        (
+            "Session companion at launch",
+            [
+                (
+                    "companion-launch-docked",
+                    "Open when the window is wide enough to dock it",
+                    PresentationChange::CompanionLaunch(CompanionLaunch::Auto),
+                ),
+                (
+                    "companion-launch-closed",
+                    "Closed",
+                    PresentationChange::CompanionLaunch(CompanionLaunch::Hide),
+                ),
+            ],
+        ),
+    ] {
+        let mut choices = div()
+            .id(name)
+            .role(Role::RadioGroup)
+            .aria_label(name)
+            .flex()
+            .flex_wrap()
+            .gap_1();
+        for (id, label, change) in options {
+            let sender = sender.clone();
+            choices = choices.child(
+                gpui_view::action_button(
+                    id.into(),
+                    label.into(),
+                    label.into(),
+                    Some(change.apply(appearance) == appearance),
+                    Rc::new(move || {
+                        let _ = sender.send(Action::Presentation(change));
+                    }),
+                )
+                .role(Role::RadioButton)
+                .max_w_full(),
+            );
+        }
+        panel = panel.child(title(name)).child(choices);
+    }
+    panel
+}
+
+pub(super) struct AppearanceDialog {
+    opener: Option<FocusHandle>,
+    themes: [FocusHandle; palette::THEMES.len()],
+    close: FocusHandle,
+    motion: FocusHandle,
+    scroll: ScrollHandle,
+    targets: AppearanceTargets,
+    animate_open: bool,
+    pub(super) closing: bool,
+}
+
+const APPEARANCE_EXIT: Duration = Duration::from_millis(140);
+const APPEARANCE_SCROLL_TARGETS: usize = palette::THEMES.len() + 1;
+type AppearanceTargets =
+    Rc<RefCell<[Option<gpui::Bounds<gpui::Pixels>>; APPEARANCE_SCROLL_TARGETS]>>;
+
+fn reveal_appearance_target(
+    scroll: &ScrollHandle,
+    targets: &AppearanceTargets,
+    index: usize,
+) -> bool {
+    let Some(target) = targets.borrow()[index] else {
+        return false;
+    };
+    let viewport = scroll.bounds();
+    let delta = if target.top() < viewport.top() {
+        viewport.top() - target.top()
+    } else if target.bottom() > viewport.bottom() {
+        viewport.bottom() - target.bottom()
+    } else {
+        return true;
+    };
+    let mut offset = scroll.offset();
+    offset.y += delta;
+    scroll.set_offset(offset);
+    true
+}
+
+fn appearance_target_probe(targets: AppearanceTargets, index: usize) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, _, _| targets.borrow_mut()[index] = Some(bounds),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+impl AppearanceDialog {
+    fn open(
+        opener: Option<FocusHandle>,
+        appearance: presentation::Presentation,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let dialog = Self {
+            opener,
+            themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            close: cx.focus_handle().tab_stop(true),
+            motion: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
+            targets: Default::default(),
+            animate_open: appearance.animations && !cx.reduce_motion(),
+            closing: false,
+        };
+        let selected = palette::THEMES
+            .iter()
+            .position(|(id, _, _)| *id == appearance.theme)
+            .unwrap_or(0);
+        window.focus(&dialog.themes[selected], cx);
+        let scroll = dialog.scroll.clone();
+        let targets = dialog.targets.clone();
+        let focused = dialog.themes[selected].clone();
+        window.on_next_frame(move |window, _| {
+            if focused.is_focused(window) && !reveal_appearance_target(&scroll, &targets, selected)
+            {
+                window.on_next_frame(move |window, _| {
+                    if focused.is_focused(window) {
+                        reveal_appearance_target(&scroll, &targets, selected);
+                    }
+                });
+            }
+        });
+        dialog
+    }
+
+    fn restore_focus(self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+        window.focus(self.opener.as_ref().unwrap_or(fallback), cx);
+    }
+}
+
+impl Desktop {
+    pub(super) fn open_appearance(
+        &mut self,
+        opener: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.appearance_dialog = Some(AppearanceDialog::open(opener, self.appearance, window, cx));
+    }
+
+    pub(super) fn close_appearance(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        let Some(dialog) = &mut self.appearance_dialog else {
+            return;
+        };
+        if dialog.closing {
+            return;
+        }
+        if !self.appearance.animations || cx.reduce_motion() {
+            self.finish_appearance_close(window, cx);
+            return;
+        }
+        dialog.closing = true;
+        cx.spawn_in(window, async move |root, cx| {
+            cx.background_executor().timer(APPEARANCE_EXIT).await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if let Some(desktop) = &mut root.0 {
+                    desktop.finish_appearance_close(window, cx);
+                    desktop.update_inputs();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_appearance_close(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(dialog) = self.appearance_dialog.take() {
+            dialog.restore_focus(&self.focus, window, cx);
+        }
+    }
+}
+
+pub(super) fn appearance_panel(
+    dialog: &AppearanceDialog,
+    appearance: presentation::Presentation,
+    system_dark: bool,
+    notice: Option<&str>,
+    sender: mpsc::UnboundedSender<Action>,
+) -> Div {
+    use gpui::AnimationExt as _;
+    let colors = presentation::shell_palette(appearance.theme, system_dark);
+    let dark = presentation::resolve_theme(appearance.theme, system_dark).0
+        == presentation::Appearance::Dark;
+    let (near_opacity, far_opacity) = if dark { (0.35, 0.5) } else { (0.08, 0.12) };
+    let elevation = vec![
+        gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(near_opacity))
+            .blur_radius(px(2.)),
+        gpui::BoxShadow::new(px(0.), px(12.), gpui::black().opacity(far_opacity))
+            .blur_radius(px(32.))
+            .spread_radius(px(-8.)),
+    ];
+    let keyboard = sender.clone();
+    let backdrop = sender.clone();
+    let scroll = dialog.scroll.clone();
+    let targets = dialog.targets.clone();
+    let focus_order: Vec<_> = std::iter::once(&dialog.close)
+        .chain(&dialog.themes)
+        .chain(std::iter::once(&dialog.motion))
+        .cloned()
+        .collect();
+    let selected = gpui_view::action_button(
+        "appearance-animations".into(),
+        if appearance.animations {
+            "Animations on"
+        } else {
+            "Animations off"
+        }
+        .into(),
+        "Animations".into(),
+        Some(appearance.animations),
+        Rc::new({
+            let sender = sender.clone();
+            move || {
+                let _ = sender.send(Action::Presentation(PresentationChange::Animations(
+                    !appearance.animations,
+                )));
+            }
+        }),
+    )
+    .debug_selector(|| "appearance-animations".into())
+    .track_focus(&dialog.motion)
+    .relative()
+    .child(appearance_target_probe(
+        dialog.targets.clone(),
+        APPEARANCE_SCROLL_TARGETS - 1,
+    ));
+    let close = gpui_view::action_button(
+        "appearance-close".into(),
+        "Close".into(),
+        "Close Appearance".into(),
+        None,
+        Rc::new({
+            let sender = sender.clone();
+            move || {
+                let _ = sender.send(Action::CloseAppearance);
+            }
+        }),
+    )
+    .debug_selector(|| "appearance-close".into())
+    .track_focus(&dialog.close);
+    let modal = column()
+        .id("appearance-dialog")
+        .gap_0()
+        .relative()
+        .occlude()
+        .debug_selector(|| "appearance-dialog".into())
+        .role(Role::Dialog)
+        .aria_label("Appearance")
+        .w(px(560.))
+        .max_w_full()
+        .max_h_full()
+        .min_h_0()
+        .rounded_lg()
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(colors.subtle))
+        .bg(rgb(colors.raised))
+        .shadow(elevation)
+        .on_key_down(move |event, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            if modifiers.alt || modifiers.control || modifiers.platform {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" if !modifiers.shift => {
+                    let _ = keyboard.send(Action::CloseAppearance);
+                }
+                "tab" => {
+                    let current = focus_order
+                        .iter()
+                        .position(|focus| focus.is_focused(window));
+                    let next = match (current, modifiers.shift) {
+                        (Some(index), true) => (index + focus_order.len() - 1) % focus_order.len(),
+                        (Some(index), false) => (index + 1) % focus_order.len(),
+                        (None, true) => focus_order.len() - 1,
+                        (None, false) => 0,
+                    };
+                    window.focus(&focus_order[next], cx);
+                    if let Some(index) = next.checked_sub(1) {
+                        reveal_appearance_target(&scroll, &targets, index);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .scene_probe("appearance-heading")
+                .debug_selector(|| "appearance-heading".into())
+                .flex_none()
+                .flex()
+                .h(px(40.))
+                .px_4()
+                .border_b_1()
+                .border_color(rgb(colors.divider))
+                .justify_between()
+                .items_center()
+                .child(title("Appearance"))
+                .child(close),
+        )
+        .child(
+            div()
+                .id("appearance-themes")
+                .debug_selector(|| "appearance-themes".into())
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .track_scroll(&dialog.scroll)
+                .child(
+                    column()
+                        .p_4()
+                        .gap_3()
+                        .child(color_scheme_choices(
+                            appearance.theme,
+                            sender,
+                            &dialog.themes,
+                            Some(&dialog.targets),
+                        ))
+                        .when_some(notice, |body, notice| {
+                            body.child(
+                                div()
+                                    .id("appearance-notice")
+                                    .role(Role::Alert)
+                                    .child(view::safe_text(notice)),
+                            )
+                        })
+                        .child(selected),
+                ),
+        );
+    let modal = if dialog.closing {
+        modal
+            .with_animation(
+                "appearance-exit",
+                gpui::Animation::new(APPEARANCE_EXIT)
+                    .with_easing(|time| presentation::appearance_easing(time, true)),
+                |modal, progress| modal.top(px(8. * progress)).opacity(1. - progress),
+            )
+            .into_any_element()
+    } else if dialog.animate_open && appearance.animations {
+        modal
+            .with_animation(
+                "appearance-enter",
+                gpui::Animation::new(Duration::from_millis(220))
+                    .with_easing(|time| presentation::appearance_easing(time, false)),
+                |modal, progress| modal.top(px(8. * (1. - progress))),
+            )
+            .into_any_element()
+    } else {
+        modal.into_any_element()
+    };
+    let backdrop = div()
+        .id("appearance-backdrop")
+        .debug_selector(|| "appearance-backdrop".into())
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui::rgba((colors.terminal << 8) | 140))
+        .on_click(move |_, _, _| {
+            let _ = backdrop.send(Action::CloseAppearance);
+        });
+    let backdrop = if dialog.closing {
+        backdrop
+            .with_animation(
+                "appearance-backdrop-exit",
+                gpui::Animation::new(APPEARANCE_EXIT)
+                    .with_easing(|time| presentation::appearance_easing(time, true)),
+                |backdrop, progress| backdrop.opacity(1. - progress),
+            )
+            .into_any_element()
+    } else {
+        backdrop.into_any_element()
+    };
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .text_color(rgb(colors.ink))
+        .child(backdrop)
+        .child(modal)
+}
+
+fn color_scheme_choices(
+    selected: &str,
+    sender: mpsc::UnboundedSender<Action>,
+    focus: &[FocusHandle; palette::THEMES.len()],
+    targets: Option<&AppearanceTargets>,
+) -> Div {
+    let mut choices = div().flex().flex_wrap().gap_2();
+    for (index, ((theme, name, description), focus)) in
+        palette::THEMES.into_iter().zip(focus).enumerate()
+    {
+        let mut preview = div().flex().gap_1();
+        for &system_dark in if theme == "system" {
+            &[false, true][..]
+        } else {
+            &[false][..]
+        } {
+            let colors = presentation::shell_palette(theme, system_dark);
+            preview = preview.child(
+                div()
+                    .flex()
+                    .w(px(84.))
+                    .h(px(24.))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(gpui::rgb(colors.subtle))
+                    .bg(gpui::rgb(colors.canvas))
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .border_r_1()
+                            .border_color(gpui::rgb(colors.subtle))
+                            .bg(gpui::rgb(colors.chrome)),
+                    )
+                    .child(
+                        div()
+                            .self_center()
+                            .ml_2()
+                            .w(px(32.))
+                            .h(px(2.))
+                            .bg(gpui::rgb(colors.ink)),
+                    ),
+            );
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(preview)
+            .child(name)
+            .child(div().text_sm().child(description));
+        let sender = sender.clone();
+        choices = choices.child(
+            gpui_view::action_button_with_body(
+                format!("color-scheme-{theme}"),
+                body,
+                format!("{name}. {description}"),
+                Some(selected == theme),
+                Rc::new(move || {
+                    let _ = sender.send(Action::Presentation(PresentationChange::Theme(theme)));
+                }),
+            )
+            .debug_selector(|| format!("color-scheme-{theme}"))
+            .track_focus(focus)
+            .relative()
+            .when_some(targets, |button, targets| {
+                button.child(appearance_target_probe(targets.clone(), index))
+            })
+            .w(px(220.))
+            .max_w_full(),
+        );
+    }
+    div().flex().flex_col().gap_1().child("Color scheme").child(
+        choices
+            .id("appearance-schemes")
+            .role(Role::Group)
+            .aria_label("Desktop theme"),
+    )
+}
+
+fn plugins_panel(inventory: management::PluginInventory<'_>) -> Div {
+    let mut panel = column().p_3().child(title("Plugins"));
+    if let Some(message) = inventory.message() {
+        let role = if inventory == management::PluginInventory::Failed {
+            Role::Alert
+        } else {
+            Role::Status
+        };
+        let probe = match inventory {
+            management::PluginInventory::Missing => "plugin-inventory-missing",
+            management::PluginInventory::Empty => "plugin-inventory-empty",
+            management::PluginInventory::Failed => "plugin-inventory-failed",
+            management::PluginInventory::Loaded(_) => {
+                unreachable!("reported inventory has no message")
+            }
+        };
+        panel = panel.child(
+            div()
+                .id("plugin-inventory-status")
+                .scene_probe(probe)
+                .debug_selector(|| "plugin-inventory-status".into())
+                .role(role)
+                .child(message),
+        );
+    } else if let management::PluginInventory::Loaded(ids) = inventory {
+        for (index, id) in ids.into_iter().enumerate() {
+            panel = panel.child(
+                column()
+                    .gap_1()
+                    .p_2()
+                    .scene_probe(&format!("plugin-inventory-row-{index}"))
+                    .debug_selector(move || format!("plugin-inventory-row-{index}"))
+                    .child(title("Id"))
+                    .child(view::safe_text(id)),
+            );
+        }
+    }
+    panel.child(
+        div()
+            .id("plugin-inventory-note")
+            .child(management::PLUGINS_NOTE),
+    )
+}
+
+#[cfg(test)]
+mod plugins_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn plugin_panel_draws_ordered_rows_and_replaces_them_with_status(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture(management::PluginInventory<'static>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use management::PluginInventory::{Empty, Failed, Loaded, Missing};
+                plugins_panel(match &self.0 {
+                    Loaded(ids) => Loaded(ids.clone()),
+                    Empty => Empty,
+                    Missing => Missing,
+                    Failed => Failed,
+                })
+            }
+        }
+        let (fixture, cx) = cx.add_window_view(|_, _| {
+            Fixture(management::PluginInventory::Loaded(vec![
+                "synthetic-z",
+                "synthetic-a",
+            ]))
+        });
+        cx.simulate_resize(size(px(360.), px(420.)));
+        let first = cx.debug_bounds("plugin-inventory-row-0").unwrap();
+        let second = cx.debug_bounds("plugin-inventory-row-1").unwrap();
+        assert!(first.bottom() <= second.top());
+        assert!(cx.debug_bounds("plugin-inventory-status").is_none());
+
+        cx.update(|_, cx| {
+            fixture.update(cx, |panel, cx| {
+                panel.0 = management::PluginInventory::Empty;
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("plugin-inventory-row-0").is_none());
+        assert!(cx.debug_bounds("plugin-inventory-status").is_some());
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn desktop_update_control_keeps_focus_and_prior_result_through_failure_and_retry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture {
+            updates: ui::DesktopUpdates,
+            focus: FocusHandle,
+            actions: mpsc::UnboundedSender<Action>,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                desktop_update_panel(&self.updates, &self.focus, self.actions.clone())
+            }
+        }
+
+        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
+            updates: ui::DesktopUpdates {
+                latest: Some(ui::DesktopUpdate {
+                    version: "8.0.0".into(),
+                    available: true,
+                    release_url: "https://example.test/release".into(),
+                    notes: "Synthetic release notes".into(),
+                    desktop_artifacts_listed: true,
+                }),
+                ..Default::default()
+            },
+            focus: cx.focus_handle().tab_stop(true),
+            actions,
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Intent(Intent::CheckForUpdates))
+        ));
+        let busy = cx.debug_bounds("check-for-desktop-updates").unwrap();
+
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                assert!(fixture.focus.is_focused(window));
+                assert!(fixture.updates.start());
+                cx.notify();
+            })
+        });
+        assert_eq!(cx.debug_bounds("check-for-desktop-updates").unwrap(), busy);
+        assert!(cx.debug_bounds("desktop-update-result").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.simulate_click(busy.center(), Default::default());
+        assert!(sent.try_recv().is_err());
+
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                assert!(fixture.focus.is_focused(window));
+                fixture
+                    .updates
+                    .finish(Err("Synthetic check failure".into()));
+                cx.notify();
+            })
+        });
+        assert!(cx.debug_bounds("desktop-update-error").is_some());
+        assert!(cx.debug_bounds("desktop-update-result").is_some());
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Intent(Intent::CheckForUpdates))
+        ));
+    }
+
+    #[gpui::test]
+    fn session_display_choices_emit_explicit_keyboard_and_pointer_values(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture(mpsc::UnboundedSender<Action>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                session_display_choices(presentation::Presentation::default(), self.0.clone())
+            }
+        }
+
+        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Thinking(true)))
+        ));
+
+        for (id, expected) in [
+            (
+                "tool-calls-separate",
+                PresentationChange::Grouping(presentation::Grouping::Separate),
+            ),
+            (
+                "companion-launch-docked",
+                PresentationChange::CompanionLaunch(presentation::CompanionLaunch::Auto),
+            ),
+            (
+                "companion-launch-closed",
+                PresentationChange::CompanionLaunch(presentation::CompanionLaunch::Hide),
+            ),
+        ] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(bounds.center(), Default::default());
+            let Ok(Action::Presentation(change)) = actions.try_recv() else {
+                panic!("choice did not emit a display change: {id}");
+            };
+            assert_eq!(change, expected);
+        }
+    }
+
+    #[gpui::test]
+    fn settings_color_scheme_choices_activate_from_keyboard_and_pointer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Appearance {
+            sender: mpsc::UnboundedSender<Action>,
+            focus: [FocusHandle; palette::THEMES.len()],
+        }
+
+        impl Render for Appearance {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                color_scheme_choices("system", self.sender.clone(), &self.focus, None)
+            }
+        }
+
+        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (_, cx) = cx.add_window_view(move |_, cx| Appearance {
+            sender,
+            focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+        });
+        cx.simulate_resize(gpui::size(px(420.), px(600.)));
+        let system = cx.debug_bounds("color-scheme-system").unwrap();
+        let light = cx.debug_bounds("color-scheme-light").unwrap();
+        assert!(light.top() >= system.bottom());
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Theme("system")))
+        ));
+
+        cx.simulate_click(light.center(), Default::default());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Theme("light")))
+        ));
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn appearance_escape_returns_focus_to_the_remounted_opener(cx: &mut gpui::TestAppContext) {
+        struct Fixture {
+            opener: FocusHandle,
+            fallback: FocusHandle,
+            dialog: Option<AppearanceDialog>,
+            actions: mpsc::UnboundedSender<Action>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if let Some(dialog) = &self.dialog {
+                    appearance_panel(
+                        dialog,
+                        presentation::Presentation::default(),
+                        false,
+                        None,
+                        self.actions.clone(),
+                    )
+                    .into_any_element()
+                } else {
+                    let actions = self.actions.clone();
+                    gpui_view::action_button(
+                        "appearance-focus-opener".into(),
+                        "Open Appearance".into(),
+                        "Open Appearance".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = actions.send(Action::OpenAppearance);
+                        }),
+                    )
+                    .track_focus(&self.opener)
+                    .into_any_element()
+                }
+            }
+        }
+
+        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
+            opener: cx.focus_handle().tab_stop(true),
+            fallback: cx.focus_handle(),
+            dialog: None,
+            actions,
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(sent.try_recv(), Ok(Action::OpenAppearance)));
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture.dialog = Some(AppearanceDialog::open(
+                    Some(fixture.opener.clone()),
+                    presentation::Presentation {
+                        animations: false,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                ));
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("alt-escape ctrl-escape shift-escape cmd-escape");
+        assert!(sent.try_recv().is_err());
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture
+                    .dialog
+                    .take()
+                    .unwrap()
+                    .restore_focus(&fixture.fallback, window, cx);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(sent.try_recv(), Ok(Action::OpenAppearance)));
+    }
+
+    #[gpui::test]
+    fn appearance_dialog_bounds_and_keyboard_commands(cx: &mut gpui::TestAppContext) {
+        struct Fixture {
+            dialog: AppearanceDialog,
+            appearance: presentation::Presentation,
+            actions: mpsc::UnboundedSender<Action>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                appearance_panel(
+                    &self.dialog,
+                    self.appearance,
+                    false,
+                    None,
+                    self.actions.clone(),
+                )
+            }
+        }
+
+        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
+            dialog: AppearanceDialog {
+                opener: None,
+                themes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+                close: cx.focus_handle().tab_stop(true),
+                motion: cx.focus_handle().tab_stop(true),
+                scroll: ScrollHandle::new(),
+                targets: Default::default(),
+                animate_open: false,
+                closing: false,
+            },
+            appearance: presentation::Presentation {
+                theme: "light",
+                ..Default::default()
+            },
+            actions,
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(600.)));
+        assert_eq!(
+            cx.debug_bounds("appearance-dialog").unwrap().size.width,
+            px(560.)
+        );
+        assert_eq!(
+            cx.debug_bounds("appearance-heading").unwrap().size.height,
+            px(40.)
+        );
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| {
+                window.focus(&fixture.dialog.themes[1], cx)
+            });
+        });
+        cx.simulate_keystrokes("right alt-right ctrl-right shift-right cmd-right");
+        assert!(sent.try_recv().is_err());
+        cx.simulate_keystrokes("tab enter");
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Theme("dark")))
+        ));
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        cx.update(|window, cx| {
+            fixture.update(cx, |fixture, cx| window.focus(&fixture.dialog.close, cx))
+        });
+        cx.simulate_keystrokes("shift-tab");
+        let body = cx.debug_bounds("appearance-themes").unwrap();
+        let motion_center = cx.debug_bounds("appearance-animations").unwrap().center();
+        assert!(motion_center.y >= body.top() && motion_center.y < body.bottom());
+        cx.simulate_keystrokes("shift-tab");
+        let last_theme = format!("color-scheme-{}", palette::THEMES.last().unwrap().0);
+        let theme_center = cx.debug_bounds(&last_theme).unwrap().center();
+        assert!(theme_center.y >= body.top() && theme_center.y < body.bottom());
+        cx.update(|_, cx| {
+            fixture.update(cx, |fixture, cx| {
+                fixture.dialog.scroll.scroll_to_bottom();
+                cx.notify();
+            })
+        });
+        let motion = cx.debug_bounds("appearance-animations").unwrap();
+        let body = cx.debug_bounds("appearance-themes").unwrap();
+        assert!(motion.center().y >= body.top() && motion.center().y < body.bottom());
+        cx.simulate_click(motion.center(), Default::default());
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Action::Presentation(PresentationChange::Animations(false)))
+        ));
+        let close = cx.debug_bounds("appearance-close").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        let backdrop = cx.debug_bounds("appearance-backdrop").unwrap();
+        assert_eq!(backdrop.size, gpui::size(px(1000.), px(600.)));
+        cx.simulate_click(gpui::point(px(12.), px(12.)), Default::default());
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        assert!(sent.try_recv().is_err());
     }
 }

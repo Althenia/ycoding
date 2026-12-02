@@ -1,4 +1,6 @@
-use crate::ui::{Intent, Team, TeamChild};
+use crate::ui::{Intent, Page, Read, State, Team, TeamChild};
+use crate::workspace::{INVALID_DATA, WorkspaceError, array, field, integer, text};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const TITLE: &str = "Master-Session Team View";
@@ -86,13 +88,84 @@ impl TeamView {
         let id = list[next].session_id.clone();
         self.select(team, &id)
     }
+}
 
-    pub fn open(&self, team: &Team, revision: Option<u64>) -> Option<Intent> {
-        Some(Intent::SelectSession {
-            revision: revision?,
-            session_id: self.selected(team)?.session_id.clone(),
-        })
+pub(crate) fn current(state: &State) -> Option<(&Team, u64)> {
+    if state.page != Page::Team {
+        return None;
     }
+    let revision = state.connection.revision()?;
+    let master = &state.chat.session.as_ref()?.id;
+    let team = crate::view::visible(&state.team, Some(revision))?;
+    (&team.session_id == master).then_some((team, revision))
+}
+
+pub(crate) fn open_child(team: &Team, revision: u64, child: &TeamChild) -> Intent {
+    Intent::OpenTeamChild {
+        revision,
+        master_id: team.session_id.clone(),
+        child_id: child.session_id.clone(),
+    }
+}
+
+pub(crate) fn append(team: &mut Team, mut page: Team) {
+    team.paging = Read::Ready(());
+    if page.next.is_some() && page.next == team.next {
+        team.paging =
+            Read::Failed("The backend repeated the same page cursor. Refresh Team.".into());
+        page.next = None;
+    }
+    team.total = page.total;
+    team.active = page.active;
+    team.next = page.next;
+    team.unattributed_shells = page.unattributed_shells;
+    if page.costs_error.is_some() {
+        team.costs_error = page.costs_error;
+    }
+    for child in page.children {
+        if let Some(prior) = team
+            .children
+            .iter_mut()
+            .find(|row| row.session_id == child.session_id)
+        {
+            *prior = child;
+        } else {
+            team.children.push(child);
+        }
+    }
+    for shell in page.shells {
+        if let Some(prior) = team.shells.iter_mut().find(|row| row.id == shell.id) {
+            *prior = shell;
+        } else {
+            team.shells.push(shell);
+        }
+    }
+}
+
+pub(crate) fn costs(data: &Value, ids: &[&str]) -> Result<BTreeMap<String, u64>, WorkspaceError> {
+    let mut result = BTreeMap::new();
+    for row in array(field(data, "tasks")?)? {
+        let session = text(row, "sessionID")?;
+        if !ids.contains(&session) {
+            return Err(INVALID_DATA);
+        }
+        let tokens = field(field(row, "total")?, "tokens")?;
+        let cache = field(tokens, "cache")?;
+        let total = [
+            integer(tokens, "input")?,
+            integer(tokens, "output")?,
+            integer(tokens, "reasoning")?,
+            integer(cache, "read")?,
+            integer(cache, "write")?,
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or(INVALID_DATA)?;
+        if result.insert(session.to_owned(), total).is_some() {
+            return Err(INVALID_DATA);
+        }
+    }
+    Ok(result)
 }
 
 pub fn children(team: &Team) -> impl Iterator<Item = &TeamChild> + Clone {
@@ -207,12 +280,19 @@ pub fn count(value: u64) -> String {
     out
 }
 
+fn tokens(child: &TeamChild) -> String {
+    child.tokens.map_or_else(
+        || TOKENS_UNREPORTED.into(),
+        |value| format!("{} tokens", crate::companion::compact(value)),
+    )
+}
+
 pub fn row(child: &TeamChild, now: u64) -> [String; 4] {
     [
         format!("{} · {}", agent(child), state_label(&child.status)),
         child.title.clone(),
         format!("{} · {}", model(child), effort(child)),
-        format!("{} · {}", elapsed(child, now), TOKENS_UNREPORTED),
+        format!("{} · {}", elapsed(child, now), tokens(child)),
     ]
 }
 
@@ -229,7 +309,7 @@ pub fn detail(team: &Team, child: &TeamChild, now: u64) -> Vec<(&'static str, St
         ("Effort / Profile", effort(child)),
         (
             "Elapsed / Tokens",
-            format!("{} · {}", elapsed(child, now), TOKENS_UNREPORTED),
+            format!("{} · {}", elapsed(child, now), tokens(child)),
         ),
         (
             "Last Progress Line",
@@ -304,13 +384,13 @@ mod tests {
         assert!(!view.key(&team, "ArrowRight", 2));
         assert!(!view.select(&team, "ses_missing"));
         assert_eq!(
-            view.open(&team, Some(4)),
-            Some(Intent::SelectSession {
+            open_child(&team, 4, view.selected(&team).unwrap()),
+            Intent::OpenTeamChild {
                 revision: 4,
-                session_id: "ses_d".into()
-            })
+                master_id: "ses_master".into(),
+                child_id: "ses_d".into()
+            }
         );
-        assert_eq!(view.open(&team, None), None);
         let other = Team {
             session_id: "ses_other".into(),
             children: vec![child("ses_x", "running"), child("ses_d", "running")],
@@ -382,5 +462,44 @@ mod tests {
         assert_eq!(duration(125_400), "2m 5s");
         assert_eq!(count(0), "0");
         assert_eq!(count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn team_pages_update_overlapping_children_and_keep_reported_costs() {
+        let data = serde_json::json!({"tasks":[{"sessionID":"ses_second","total":{"tokens":{"input":1000,"output":200,"reasoning":80,"cache":{"read":18,"write":2}}}}]});
+        let counts = costs(&data, &["ses_second", "ses_third"]).unwrap();
+        assert_eq!(counts.get("ses_second"), Some(&1300));
+        assert_eq!(counts.get("ses_third"), None);
+        assert!(costs(&data, &["ses_other_team"]).is_err());
+
+        let mut team = Team {
+            session_id: "ses_master".into(),
+            next: Some("team-next".into()),
+            children: vec![
+                child("ses_first", "running"),
+                child("ses_second", "running"),
+            ],
+            ..Default::default()
+        };
+        let mut second = child("ses_second", "completed");
+        second.tokens = Some(counts["ses_second"]);
+        let page = Team {
+            session_id: team.session_id.clone(),
+            total: 3,
+            active: 1,
+            children: vec![second, child("ses_third", "completed")],
+            ..Default::default()
+        };
+        append(&mut team, page);
+        assert_eq!(
+            summary(Some(&team)),
+            "3 loaded of 3 reported direct subagents · 1 active"
+        );
+        assert_eq!(team.next, None);
+        assert_eq!(&row(&team.children[1], 9_000)[3], "2.5 s · 1.3K tokens");
+        assert_eq!(
+            &row(&team.children[2], 9_000)[3],
+            "2.5 s · Tokens unreported"
+        );
     }
 }
