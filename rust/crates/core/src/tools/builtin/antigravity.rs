@@ -92,6 +92,7 @@ async fn run(
             "--mode",
             "plan",
             "--sandbox",
+            "--disable-slash-commands",
             "--output-format",
             "json",
             "--print-timeout",
@@ -237,12 +238,12 @@ mod tests {
         let fixture = Fixture::new();
         let executable = fixture.executable(
             r#"
-[ "$#" -eq 9 ] &&
+[ "$#" -eq 10 ] &&
 [ "$1" = "--mode" ] && [ "$2" = "plan" ] &&
-[ "$3" = "--sandbox" ] && [ "$4" = "--output-format" ] &&
-[ "$5" = "json" ] && [ "$6" = "--print-timeout" ] &&
-[ "$7" = "60s" ] && [ "$8" = "-p" ] &&
-[ "$9" = "Describe a color; without tools." ] || exit 9
+[ "$3" = "--sandbox" ] && [ "$4" = "--disable-slash-commands" ] &&
+[ "$5" = "--output-format" ] && [ "$6" = "json" ] &&
+[ "$7" = "--print-timeout" ] && [ "$8" = "60s" ] &&
+[ "$9" = "-p" ] && [ "${10}" = "Describe a color; without tools." ] || exit 9
 printf '%s\n' '{"status":"SUCCESS","response":"Blue."}'
 "#,
         );
