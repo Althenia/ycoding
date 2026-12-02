@@ -50,6 +50,13 @@ pub(crate) struct Link {
     pub target: url::Url,
 }
 
+impl Link {
+    pub(crate) fn label<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.range.clone())
+            .filter(|label| !label.trim().is_empty())
+    }
+}
+
 fn allowed_target(raw: &str) -> Option<url::Url> {
     let url = url::Url::parse(raw).ok()?;
     matches!(url.scheme(), "http" | "https" | "mailto").then_some(url)
@@ -419,6 +426,24 @@ mod tests {
         ] {
             assert_eq!(language_label(language), label);
         }
+    }
+
+    #[test]
+    fn keyboard_labels_preserve_unicode_and_exclude_unsafe_link_targets() {
+        let blocks = parse(
+            "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+        );
+        let [Block::Text { text, links, .. }] = blocks.as_slice() else {
+            panic!("expected one reasoning paragraph");
+        };
+        assert_eq!(
+            links
+                .iter()
+                .filter_map(|link| link.label(text))
+                .collect::<Vec<_>>(),
+            ["🧪 source", "✉ mail"]
+        );
+        assert_eq!(links[0].label("short"), None);
     }
 
     #[test]
