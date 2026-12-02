@@ -502,7 +502,7 @@ struct Inner {
     state: Mutex<State>,
 }
 #[derive(Clone)]
-pub struct Store(Arc<Inner>, Option<sdk::Sdk>);
+pub struct Store(Arc<Inner>, Result<sdk::Sdk, &'static str>);
 impl Store {
     pub fn new(source: Source, client: Client) -> Self {
         Self(
@@ -517,15 +517,18 @@ impl Store {
                     tasks: Vec::new(),
                 }),
             }),
-            None,
+            Err("Claude Agent SDK is not configured"),
         )
     }
-    pub fn with_cli_environment(mut self, environment: &BTreeMap<String, String>) -> Self {
-        self.1 = sdk::Sdk::from_environment(environment);
+    pub async fn with_cli_environment(mut self, environment: &BTreeMap<String, String>) -> Self {
+        self.1 = sdk::Sdk::from_environment(environment).await;
         self
     }
     pub(crate) fn sdk(&self) -> Option<&sdk::Sdk> {
-        self.1.as_ref()
+        self.1.as_ref().ok()
+    }
+    pub(crate) fn sdk_unavailable(&self) -> Option<&'static str> {
+        self.1.as_ref().err().copied()
     }
     pub(crate) fn cli_source(&self) -> &Source {
         &self.0.source

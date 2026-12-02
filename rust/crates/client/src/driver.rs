@@ -36,6 +36,7 @@ pub(crate) struct Owner {
 struct Stop {
     requested: Mutex<bool>,
     notify: Notify,
+    same_contract: AtomicBool,
 }
 
 impl Stop {
@@ -63,6 +64,9 @@ impl Drop for WakeOnDrop<'_> {
 }
 
 impl Owner {
+    pub(crate) fn has_matching_contract(&self) -> bool {
+        self.stop.same_contract.load(Ordering::Acquire)
+    }
     pub(crate) fn stopping(&self) -> bool {
         *self.stop.lock()
     }
@@ -176,6 +180,7 @@ struct Driver {
     streams: HashMap<String, Stream>,
     budget: Arc<Semaphore>,
     close: Option<Close>,
+    stop: Arc<Stop>,
 }
 
 pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Owner, Error> {
@@ -195,7 +200,7 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
     std::thread::Builder::new()
         .name("ycoding-v5-client".into())
         .spawn(move || {
-            runtime.block_on(run(carrier, source_epoch, receive, wake, ready, &stop));
+            runtime.block_on(run(carrier, source_epoch, receive, wake, ready, stop));
             let _ = retire.send_replace(true);
         })
         .map_err(|_| Error::Transport("could not start the protocol owner"))?;
@@ -211,7 +216,7 @@ async fn run(
     mut commands: mpsc::Receiver<Command>,
     wake: Arc<Notify>,
     ready: oneshot::Sender<Result<(), Error>>,
-    stop: &Stop,
+    stop: Arc<Stop>,
 ) {
     let config = Config {
         local_role: v5::PeerRole::LocalClient,
@@ -249,11 +254,12 @@ async fn run(
         streams: HashMap::new(),
         budget: Arc::new(Semaphore::new(limits::EVENT_QUEUE_BYTES as usize)),
         close: None,
+        stop: stop.clone(),
     };
     let result = tokio::select! {
         biased;
         _ = stop.wait() => Ok(()),
-        result = driver.drive(&mut carrier, &mut commands, &wake, stop) => result,
+        result = driver.drive(&mut carrier, &mut commands, &wake, &stop) => result,
     };
     commands.close();
     let close = driver.finish(result.err());
@@ -492,7 +498,15 @@ impl Driver {
             if ready.source_epoch != self.source_epoch.as_ref() {
                 return Err(Error::IdentityMismatch);
             }
-            Some(ready.connection_epoch.clone())
+            Some((
+                ready.connection_epoch.clone(),
+                ready
+                    .contract_digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+                    == ycoding_protocol::CONTRACT_DIGEST,
+            ))
         } else {
             None
         };
@@ -527,7 +541,12 @@ impl Driver {
             .iter()
             .any(|decision| matches!(decision, Decision::Established))
         {
-            self.connection_epoch = Some(ready_epoch.ok_or(Error::Protocol(ProtocolError::Epoch))?);
+            let (epoch, same_contract) =
+                ready_epoch.ok_or(Error::Protocol(ProtocolError::Epoch))?;
+            self.connection_epoch = Some(epoch);
+            self.stop
+                .same_contract
+                .store(same_contract, Ordering::Release);
         }
         self.apply(decisions, bytes.len())?;
         if let Some(class) = receipt {

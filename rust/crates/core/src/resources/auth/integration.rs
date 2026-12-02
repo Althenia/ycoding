@@ -650,6 +650,21 @@ impl Registry {
             ycoding_schema::credential::Value::OAuth(value) if value.expires.get() <= time => {
                 (connection::CredentialStatus::Expired, None)
             }
+            ycoding_schema::credential::Value::OAuth(value)
+                if row.integration_id().as_str() == Some("anthropic")
+                    && value.method_id.as_lossless().as_str() == Some("claude-code") =>
+            {
+                (
+                    connection::CredentialStatus::Connected,
+                    self.0
+                        .claude
+                        .as_ref()
+                        .map_or(Some(super::claude::CLI_REQUIRED), |host| {
+                            host.accounts.sdk_unavailable()
+                        })
+                        .map(LosslessString::from),
+                )
+            }
             _ => (connection::CredentialStatus::Connected, None),
         }
     }

@@ -40,6 +40,7 @@ struct Peer {
     last_tiny: u64,
     normal_sent: u64,
     normal_credit: u64,
+    mismatch_digest: bool,
 }
 
 impl Peer {
@@ -92,7 +93,9 @@ impl Peer {
     async fn flush(&mut self) {
         while let Some(prepared) = self.connection.prepare_handoff(self.now) {
             let mut frame = prepared.frame().clone();
-            if let Some(v5::frame::Body::Ready(ready)) = &mut frame.body {
+            if let Some(v5::frame::Body::Ready(ready)) = &mut frame.body
+                && self.mismatch_digest
+            {
                 ready.contract_digest.fill(0xa9);
             }
             let bytes = frame.encode_to_vec();
@@ -230,6 +233,14 @@ impl Peer {
 }
 
 async fn boot(health_source: &str, server_source: &str) -> (Result<Client, Error>, Peer) {
+    boot_with_digest(health_source, server_source, true).await
+}
+
+async fn boot_with_digest(
+    health_source: &str,
+    server_source: &str,
+    mismatch_digest: bool,
+) -> (Result<Client, Error>, Peer) {
     let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
     let url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
         .parse()
@@ -272,6 +283,7 @@ async fn boot(health_source: &str, server_source: &str) -> (Result<Client, Error
         last_tiny: 0,
         normal_sent: 0,
         normal_credit: 0,
+        mismatch_digest,
     };
     let (client, ()) = tokio::join!(
         timeout(
@@ -426,7 +438,10 @@ async fn ready_pins_authenticated_health_getters_but_digest_is_diagnostic() {
     let accepted = accepted.unwrap();
     assert_eq!(accepted.source_epoch(), SOURCE);
     assert_eq!(accepted.version(), "test-v5");
+    assert!(!accepted.has_matching_contract());
     assert_eq!(accepted.pid(), PID);
+    let (matching, _peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    assert!(matching.unwrap().has_matching_contract());
     let (rejected, _peer) = boot(SOURCE, "source-foreign").await;
     assert!(matches!(rejected, Err(Error::IdentityMismatch)));
 }

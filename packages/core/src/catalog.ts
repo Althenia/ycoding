@@ -4,6 +4,7 @@ import { makeLocationNode } from "./effect/app-node"
 import { isDeepStrictEqual } from "node:util"
 import { Array, Context, Effect, Layer, Option, Order, pipe } from "effect"
 import { Catalog } from "@ycoding-ai/schema/catalog"
+import { Model } from "@ycoding-ai/schema/model"
 import { CatalogModel } from "./model"
 import { Provider } from "./provider"
 import { EventRuntime } from "./event"
@@ -92,6 +93,18 @@ export interface Interface extends State.Transformable<Draft> {
 }
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/Catalog") {}
+
+export const profileLimits = (catalog: Interface) => Effect.gen(function* () {
+  const models = yield* catalog.model.available()
+  return yield* Effect.forEach(models.flatMap((model) => (model.profiles ?? []).map((profile) => ({ model, profile }))), ({ model, profile }) =>
+    Effect.gen(function* () {
+      const selected = yield* catalog.model.get(model.providerID, model.id, profile.name)
+      if (!selected) return yield* Effect.die(new Error("Model profile is unavailable"))
+      return { providerID: model.providerID, modelID: model.id, profile: profile.name,
+        ...(selected.limit.context > 0 ? { context: selected.limit.context } : {}) } satisfies Model.ProfileLimit
+    }),
+  )
+})
 
 const make = (
   integrations: Pick<Integration.Interface, "list">,

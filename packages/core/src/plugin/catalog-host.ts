@@ -127,6 +127,7 @@ export const make = Effect.fn("PluginCatalogHost.make")(function* (): Effect.fn.
       },
       model: {
         get: (providerID, modelID) => catalog.model.get(Provider.ID.make(providerID), CatalogModel.ID.make(modelID)),
+        profileLimits: () => response(Catalog.profileLimits(catalog)),
         list: () => response(catalog.model.available()),
         default: () =>
           response(

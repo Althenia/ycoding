@@ -789,17 +789,23 @@ export interface MessageApi<E = never> {
   readonly capturedInputs: MessageCapturedInputsOperation<E>
 }
 
-type Endpoint8_0Request = Parameters<RawClient["server.model"]["model.list"]>[0]
+type Endpoint8_0Request = Parameters<RawClient["server.model"]["model.profileLimits"]>[0]
 export type Endpoint8_0Input = { readonly location?: Endpoint8_0Request["query"]["location"] }
-export type Endpoint8_0Output = EffectValue<ReturnType<RawClient["server.model"]["model.list"]>>
-export type ModelListOperation<E = never> = (input?: Endpoint8_0Input) => Effect.Effect<Endpoint8_0Output, E>
+export type Endpoint8_0Output = EffectValue<ReturnType<RawClient["server.model"]["model.profileLimits"]>>
+export type ModelProfileLimitsOperation<E = never> = (input?: Endpoint8_0Input) => Effect.Effect<Endpoint8_0Output, E>
 
-type Endpoint8_1Request = Parameters<RawClient["server.model"]["model.default"]>[0]
+type Endpoint8_1Request = Parameters<RawClient["server.model"]["model.list"]>[0]
 export type Endpoint8_1Input = { readonly location?: Endpoint8_1Request["query"]["location"] }
-export type Endpoint8_1Output = EffectValue<ReturnType<RawClient["server.model"]["model.default"]>>
-export type ModelDefaultOperation<E = never> = (input?: Endpoint8_1Input) => Effect.Effect<Endpoint8_1Output, E>
+export type Endpoint8_1Output = EffectValue<ReturnType<RawClient["server.model"]["model.list"]>>
+export type ModelListOperation<E = never> = (input?: Endpoint8_1Input) => Effect.Effect<Endpoint8_1Output, E>
+
+type Endpoint8_2Request = Parameters<RawClient["server.model"]["model.default"]>[0]
+export type Endpoint8_2Input = { readonly location?: Endpoint8_2Request["query"]["location"] }
+export type Endpoint8_2Output = EffectValue<ReturnType<RawClient["server.model"]["model.default"]>>
+export type ModelDefaultOperation<E = never> = (input?: Endpoint8_2Input) => Effect.Effect<Endpoint8_2Output, E>
 
 export interface ModelApi<E = never> {
+  readonly profileLimits: ModelProfileLimitsOperation<E>
   readonly list: ModelListOperation<E>
   readonly default: ModelDefaultOperation<E>
 }

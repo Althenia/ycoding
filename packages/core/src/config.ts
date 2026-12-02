@@ -31,6 +31,7 @@ import { ConfigExperimental } from "./config/experimental"
 import { ConfigFormatter } from "./config/formatter"
 import { ConfigGoal } from "./config/goal"
 import { ConfigGuardrail } from "./config/guardrail"
+import { ConfigHarness } from "./config/harness"
 import { ConfigImageAnalyzer } from "./config/image-analyzer"
 import { ConfigLSP } from "./config/lsp"
 import { ConfigMCP } from "./config/mcp"
@@ -124,6 +125,16 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   }),
   compaction: ConfigCompaction.Info.pipe(Schema.optional).annotate({
     description: "Conversation compaction behavior",
+  }),
+  harness: Schema.optionalKey(ConfigHarness.Info).annotate({
+    description: "Adaptive harness mode, budgets and capability ceilings",
+  }),
+  prediction: Schema.optionalKey(Schema.Struct({
+    enabled: Schema.optionalKey(Schema.Boolean),
+    memory: Schema.optionalKey(Schema.Boolean),
+  })).annotate({ description: "Next-message prediction settings" }),
+  extensions: Schema.optionalKey(Schema.Array(Schema.Json)).annotate({
+    description: "Extension configuration entries",
   }),
   goal: ConfigGoal.Info.pipe(Schema.optional).annotate({
     description: "Goal Mode behavior: stall_timeout_seconds stops a goal-family tool call or provider stream with no progress for that long (default 600)",

@@ -157,6 +157,8 @@ import type {
   MessageListOutput,
   MessageCapturedInputsInput,
   MessageCapturedInputsOutput,
+  ModelProfileLimitsInput,
+  ModelProfileLimitsOutput,
   ModelListInput,
   ModelListOutput,
   ModelDefaultInput,
@@ -1612,6 +1614,18 @@ export function make(options: ClientOptions) {
         ),
     },
     model: {
+      profileLimits: (input?: ModelProfileLimitsInput, requestOptions?: RequestOptions) =>
+        request<ModelProfileLimitsOutput>(
+          {
+            method: "GET",
+            path: `/api/model/profile-limits`,
+            query: { location: input?.["location"] },
+            successStatus: 200,
+            declaredStatuses: [503, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
       list: (input?: ModelListInput, requestOptions?: RequestOptions) =>
         request<ModelListOutput>(
           {

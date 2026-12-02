@@ -47,6 +47,25 @@ async function listFiles(directory: string, prefix = ""): Promise<string[]> {
 }
 
 describe("web build asset publisher", () => {
+  test("publishes native harness, prediction and extensions configuration", async () => {
+    const { fixture, outdir } = await makeFixture({ label: "native-config" })
+    try {
+      await buildWebAssets({ root: fixture, outdir })
+      const schema = JSON.parse(await Bun.file(path.join(outdir, "ycoding.schema.json")).text())
+      const root = schema.$defs[schema.$ref.slice("#/$defs/".length)]
+      expect(Object.keys(root.properties).sort()).toEqual([
+        "$schema", "account_connectors", "agents", "analytics_retention", "attachments", "autonomy", "autoupdate", "capabilities", "commands", "compaction", "coordination", "default_agent", "dots", "efficiency", "enterprise", "experimental", "extensions", "formatter", "goal", "guardrails", "harness", "image_analyzer", "instruction_max_bytes", "instructions", "lsp", "mcp", "memory", "model", "model_fallbacks", "permissions", "plugins", "prediction", "provider_usage", "providers", "references", "session_retention", "share", "shell", "shell_memory_limit_mb", "shell_sandbox", "skills", "snapshots", "tool_output", "username", "watcher",
+      ])
+      const harness = schema.$defs["Config.Harness"]
+      expect(harness.additionalProperties).toBe(false)
+      expect(harness.properties.mode.enum).toEqual(["adaptive", "parallel", "sequential", "disabled"])
+      expect(harness.properties.max_depth.allOf).toContainEqual({ minimum: 1, maximum: 255 })
+      expect(Object.keys(harness.properties)).toEqual(["enabled", "mode", "steps", "max_concurrency", "max_depth", "max_tokens", "max_latency_ms", "min_signals", "recall_limit", "ceiling"])
+      expect(Object.keys(schema.$defs["Config.Harness.Ceiling"].properties)).toEqual(["skills", "agents", "plugins", "scripts", "max_item_bytes", "max_items"])
+    } finally {
+      await fs.rm(fixture, { recursive: true, force: true })
+    }
+  })
   test("rejects the retired second-shell CLI option without changing the build", async () => {
     const { fixture, outdir } = await makeFixture({ label: "retired-option" })
     try {

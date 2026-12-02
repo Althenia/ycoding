@@ -16,6 +16,7 @@ pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("provider.refresh", provider_refresh)?;
     dispatcher.handle("model.default", model_default)?;
     dispatcher.handle("model.list", model_list)?;
+    dispatcher.handle("model.profileLimits", model_profile_limits)?;
     dispatcher.handle("agent.list", agent_list)?;
     dispatcher.handle("command.list", command_list)?;
     dispatcher.handle("config.diagnostics", diagnostics)?;
@@ -195,6 +196,37 @@ async fn model_list(
                 .map(catalog_convert::model)
                 .collect::<Result<_, _>>()?,
         },
+    })
+}
+
+async fn model_profile_limits(
+    invocation: Invocation,
+    request: v5::ModelProfileLimitsRequest,
+) -> Result<v5::ModelProfileLimitsResult, Failure> {
+    let (location, services) = services(&invocation, &request.query)?;
+    let saved = invocation
+        .core()?
+        .credentials
+        .all()
+        .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
+    let catalog = services.models.catalog();
+    let mut items = Vec::new();
+    for entry in catalog.available(&saved) {
+        for profile in entry.profiles.as_deref().unwrap_or_default() {
+            let selected = catalog
+                .get(&entry.provider_id, &entry.id, Some(&profile.name), &saved)
+                .ok_or_else(|| Failure::Unavailable("Model profile is unavailable".into()))?;
+            items.push(v5::ModelProfileLimit {
+                provider_id: convert::wire(&entry.provider_id.0),
+                model_id: convert::wire(&entry.id),
+                profile: convert::wire(&profile.name.0),
+                context: (selected.limit.context.get() > 0).then_some(selected.limit.context.get()),
+            });
+        }
+    }
+    Ok(v5::ModelProfileLimitsResult {
+        location: convert::location_info(&location),
+        data: v5::ModelProfileLimitsResultData { items },
     })
 }
 

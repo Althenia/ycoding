@@ -263,12 +263,18 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         model::{ProfileName, Ref},
     };
 
+    let bun = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|directory| directory.join("bun"))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        .expect("Bun is required for the Claude Agent fixture");
     let node = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .map(|directory| directory.join("node"))
         .find(|candidate| candidate.is_absolute() && candidate.is_file())
-        .expect("Node.js is required for the Claude Agent fixture");
+        .expect("Node.js is required only for the synthetic CLI");
     let profiles = Profiles::new();
     let root = profiles.0.canonicalize().unwrap();
     let cli_script = root.join("cli.mjs");
@@ -284,18 +290,33 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let official_sdk = std::env::var_os("YCODING_TEST_CLAUDE_AGENT_SDK");
-    let sdk = official_sdk.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-        let sdk = root.join("sdk");
-        std::fs::create_dir(&sdk).unwrap();
+    let official_sdk = std::env::var_os("YCODING_TEST_OFFICIAL_CLAUDE_AGENT_SDK").is_some();
+    let runtime_bun = if official_sdk {
+        bun
+    } else {
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let global = root.join("global");
+        let sdk = global.join("node_modules/@anthropic-ai/claude-agent-sdk");
+        std::fs::create_dir_all(&sdk).unwrap();
         std::fs::write(sdk.join("package.json"), r#"{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.332","exports":{"./core":{"default":"./sdk.mjs"}}}"#).unwrap();
-        std::fs::write(sdk.join("sdk.mjs"), include_str!("fixtures/claude_agent/sdk.mjs")).unwrap();
-        sdk
-    });
+        std::fs::write(
+            sdk.join("sdk.mjs"),
+            include_str!("fixtures/claude_agent/sdk.mjs"),
+        )
+        .unwrap();
+        let executable = bin.join("bun");
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\nif [ \"$*\" = '--no-env-file pm ls --global @anthropic-ai/claude-agent-sdk' ]; then\n  printf '%s node_modules\\n' \"{}\"\n  exit 0\nfi\nexec \"{}\" \"$@\"\n", global.display(), bun.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable
+    };
     let mut env: BTreeMap<String, String> = [
-        ("YCODING_CLAUDE_NODE".to_owned(), node),
+        ("PATH".to_owned(), runtime_bun.parent().unwrap().to_owned()),
         ("YCODING_CLAUDE_EXECUTABLE".to_owned(), executable.clone()),
-        ("YCODING_CLAUDE_AGENT_SDK".to_owned(), sdk),
     ]
     .into_iter()
     .map(|(key, value)| (key, value.into_os_string().into_string().unwrap()))
@@ -306,7 +327,10 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     );
 
     let fixture = Fixture::new(vec![(200, "0", SUCCESS)]).await;
-    let accounts = profiles.store(&fixture.endpoint).with_cli_environment(&env);
+    let accounts = profiles
+        .store(&fixture.endpoint)
+        .with_cli_environment(&env)
+        .await;
     let store = support::store();
     let credentials = credential::Service::new(store.client());
     let api = ycoding_schema::credential::Value::Key(ycoding_schema::credential::Key {
@@ -319,6 +343,19 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
             "anthropic".into(),
             Some("API".into()),
             ycoding_store::resources::Secret::new(api.encode()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    credentials
+        .create(
+            "other-key".into(),
+            "anthropic".into(),
+            Some("API alternate".into()),
+            ycoding_store::resources::Secret::new(
+                parse_json(r#"{"type":"key","key":"fixture-api-alternate"}"#).unwrap(),
+            )
+            .unwrap(),
             1,
         )
         .await
@@ -399,6 +436,23 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     let (one, first_directory) = linked("One", false);
     let (two, second_directory) = linked("Two", true);
     assert_ne!(first_directory, second_directory);
+    for directory in [&first_directory, &second_directory] {
+        std::fs::write(
+            directory.join(".env"),
+            "ANTHROPIC_API_KEY=fixture-dotenv-key\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("bunfig.toml"),
+            "preload = [\"./preload.mjs\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("preload.mjs"),
+            "throw new Error('profile preload ran');\n",
+        )
+        .unwrap();
+    }
     let provider = provider::Id("anthropic".into());
     let discovery = models_dev::Service::new(models_dev::Options {
         source: "offline".into(),
@@ -487,7 +541,21 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     assert!(get("Two", "fixture-one").is_none());
     assert!(get("API", "fixture").is_none());
     assert!(get("API", "claude-budget").is_some());
-    assert!(get("One", "claude-budget").is_none());
+    assert!(get("One", "claude-budget").is_some());
+    assert!(get("Two", "claude-budget").is_none());
+    let budget = available
+        .iter()
+        .filter(|model| model.provider_id == provider && model.id == "claude-budget".into())
+        .collect::<Vec<_>>();
+    assert_eq!(budget.len(), 1);
+    let budget_profiles = routes(budget[0]);
+    assert_eq!(
+        budget_profiles[&ycoding_schema::LosslessString::from("One")].1,
+        vec![ycoding_schema::model::VariantId::from("high")]
+    );
+    assert!(budget_profiles.contains_key(&ycoding_schema::LosslessString::from("API")));
+    assert!(budget_profiles.contains_key(&ycoding_schema::LosslessString::from("API alternate")));
+    assert!(!available.iter().any(|model| model.id == "budget".into()));
     assert!(!first_directory.join("prompt").exists());
     assert!(!second_directory.join("prompt").exists());
     std::fs::write(second_directory.join("signed-out"), "").unwrap();
@@ -612,8 +680,12 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     let session = ycoding_schema::session::Id::new("ses_one").unwrap();
     let sessions = Service::new(store.client());
     let prior = sessions.get(&session).unwrap().unwrap().model;
+    let target = Ref {
+        id: "claude-budget".into(),
+        ..selection("One", "high")
+    };
     let select = || {
-        let target = selection("One", "high");
+        let target = target.clone();
         let local = &local;
         let coordinator = &coordinator;
         let session = &session;
@@ -680,13 +752,13 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     select().await.unwrap();
     assert_eq!(
         sessions.get(&session).unwrap().unwrap().model,
-        Some(selection("One", "high"))
+        Some(target.clone())
     );
     let binding = sessions.profile_binding(&session).unwrap().unwrap();
     assert_eq!(binding.profile, ProfileName("One".into()));
     assert!(!profile.join("prompt").exists());
     let calls = Arc::new(AtomicU64::new(0));
-    let registration = if official_sdk.is_some() {
+    let registration = if official_sdk {
         use ycoding_core::tools::registry::{DynamicTool, Options};
         let invoked = calls.clone();
         let tool = Arc::new(DynamicTool::new(
@@ -723,12 +795,35 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         "first turn: {sent:?}, fixture prompt: {:?}",
         std::fs::read_to_string(profile.join("prompt"))
     );
+    let messages = ycoding_store::session::messages(
+        &store.snapshot().unwrap(),
+        session.as_lossless(),
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Unbounded,
+        ycoding_store::IndexOrder::Ascending,
+        None,
+        10,
+    )
+    .unwrap();
+    let reply = if official_sdk {
+        "tool result received"
+    } else {
+        "one"
+    };
+    assert!(messages.iter().any(|row| {
+        use ycoding_schema::session_message::{AssistantContent, Info};
+        matches!(row.record.info(), Ok(Info::Assistant(message))
+        if message.model == target && message.error.is_none()
+            && message.content.iter().any(|part| {
+                    matches!(part, AssistantContent::Text(text) if text.text.as_str() == Some(reply))
+            }))
+    }));
     assert_eq!(
         std::fs::read_to_string(profile.join("prompt")).unwrap(),
         "Answer the prompt"
     );
     let pid = std::fs::read_to_string(profile.join("pid")).ok();
-    if official_sdk.is_some() {
+    if official_sdk {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
             std::fs::read_to_string(profile.join("tool-result"))
@@ -746,7 +841,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         "Follow up"
     );
     assert_eq!(std::fs::read_to_string(profile.join("pid")).ok(), pid);
-    if official_sdk.is_some() {
+    if official_sdk {
         use ycoding_core::session::run_coordinator::{Error, InterruptReason};
         drop(registration);
         std::fs::remove_file(profile.join("use-tool")).unwrap();
@@ -2114,12 +2209,20 @@ async fn anthropic_configured_catalog_and_api_key_failures_still_block_publicati
 
 #[tokio::test]
 async fn account_catalog_fences_managed_claude_inventory_and_keeps_api_key_models() {
+    use ycoding_core::resources::auth::integration::Registry;
     use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
+    use ycoding_schema::connection::{CredentialKind, CredentialStatus, Info};
     use ycoding_schema::model::{Id, ProfileName};
     let profiles = Profiles::new();
     profiles.write(A, "fixture-expired-claude-token", 2);
     let fixture = Fixture::new(vec![(200, "0.25", SUCCESS)]).await;
-    let accounts = profiles.store(&fixture.endpoint);
+    let accounts = profiles
+        .store(&fixture.endpoint)
+        .with_cli_environment(&BTreeMap::from([(
+            "YCODING_CLAUDE_NODE".into(),
+            profiles.0.join("missing-node").to_str().unwrap().into(),
+        )]))
+        .await;
     let store = support::store();
     let credentials = credential::Service::new(store.client());
     let api_value = ycoding_schema::credential::Value::Key(ycoding_schema::credential::Key {
@@ -2143,6 +2246,16 @@ async fn account_catalog_fences_managed_claude_inventory_and_keeps_api_key_model
     ))
     .unwrap();
     let mut catalog = Catalog::new(models_dev::normalize(&raw).unwrap());
+    let registry = Registry::prepared(
+        credentials.clone(),
+        Default::default(),
+        Default::default(),
+        Some(host(&store, accounts.clone(), credentials.clone())),
+    );
+    let endpoints = catalog.clone();
+    let _registered = registry
+        .transform(move |draft| draft.register_endpoints(&endpoints))
+        .unwrap();
     let anthropic = provider::Id("anthropic".into());
     let model: Id = "claude-budget".into();
     let baseline = catalog.get(&anthropic, &model, None, &saved).unwrap();
@@ -2171,11 +2284,38 @@ async fn account_catalog_fences_managed_claude_inventory_and_keeps_api_key_model
             .is_some()
     );
     assert!(catalog.for_connection(&baseline, Some(&api_key)).is_some());
+    let integration = registry.get(&"anthropic".into()).unwrap().unwrap();
+    let connected = integration
+        .connections
+        .iter()
+        .filter_map(|connection| match connection {
+            Info::Credential(info) => Some(info),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(connected.iter().any(|info| {
+        info.label.as_str() == Some("Personal")
+            && info.kind == Some(CredentialKind::Oauth)
+            && info.status == Some(CredentialStatus::Connected)
+            && info.message.as_ref().and_then(|message| message.as_str())
+                == Some(if cfg!(unix) {
+                    "The configured Node.js executable is unavailable"
+                } else {
+                    "Claude Code model execution requires macOS or Linux"
+                })
+    }));
+    assert!(connected.iter().any(|info| {
+        info.label.as_str() == Some("API")
+            && info.kind == Some(CredentialKind::Key)
+            && info.status == Some(CredentialStatus::Connected)
+            && info.message.is_none()
+    }));
     assert!(fixture.requests.lock().unwrap().is_empty());
     assert_eq!(
         credentials.current_account(&managed).unwrap().id(),
         managed.id()
     );
+    registry.shutdown().await.unwrap();
     accounts.shutdown().await.unwrap();
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();

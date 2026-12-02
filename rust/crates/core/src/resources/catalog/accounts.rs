@@ -257,19 +257,20 @@ impl AccountCatalog {
                     .providers
                     .iter()
                     .find(|record| record.provider.id == provider_id);
-                let discovered =
-                    match (self.claude.as_ref(), record) {
-                        (Some(store), Some(record)) => match store.sdk() {
-                            Some(sdk) => sdk.discover(store.cli_source(), selected).await.ok().map(
-                                |models| ProviderRecord {
-                                    models,
-                                    ..record.clone()
-                                },
-                            ),
-                            None => None,
-                        },
-                        _ => None,
-                    };
+                let discovered = match (self.claude.as_ref(), record) {
+                    (Some(store), Some(record)) => match store.sdk() {
+                        Some(sdk) => sdk
+                            .discover(store.cli_source(), selected, &record.models)
+                            .await
+                            .ok()
+                            .map(|models| ProviderRecord {
+                                models,
+                                ..record.clone()
+                            }),
+                        None => None,
+                    },
+                    _ => None,
+                };
                 if let Some(record) =
                     discovered.filter(|_| credentials.current_account(selected).is_ok())
                 {

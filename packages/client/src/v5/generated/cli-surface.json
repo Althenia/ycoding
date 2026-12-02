@@ -479,6 +479,11 @@
     ]
   },
   {
+    "method": "model.profileLimits",
+    "operation": "model.profileLimits",
+    "operationID": 2085
+  },
+  {
     "method": "model.list",
     "operation": "model.list",
     "operationID": 2043

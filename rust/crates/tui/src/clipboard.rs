@@ -207,6 +207,14 @@ pub(crate) async fn upload(
 
 #[cfg(unix)]
 fn upload_error(error: ycoding_client::Error) -> io::Error {
+    if matches!(
+        error,
+        ycoding_client::Error::Unsent
+            | ycoding_client::Error::Unknown
+            | ycoding_client::Error::Transport(_)
+    ) {
+        return io::Error::new(io::ErrorKind::ConnectionAborted, error);
+    }
     if let ycoding_client::Error::Server { type_name, payload } = &error
         && matches!(
             type_name.as_str(),
@@ -841,6 +849,22 @@ function run(argv) {
     }
 
     #[test]
+    fn upload_error_distinguishes_connection_loss_from_request_failure() {
+        use ycoding_client::Error;
+        for error in [
+            Error::Unsent,
+            Error::Unknown,
+            Error::Transport("test closed"),
+        ] {
+            assert_eq!(upload_error(error).kind(), io::ErrorKind::ConnectionAborted);
+        }
+        assert_eq!(
+            upload_error(Error::Domain("malformed response")).kind(),
+            io::ErrorKind::Other
+        );
+    }
+
+    #[test]
     fn upload_error_reports_public_rejection_messages() {
         use ycoding_client::Error;
         for (name, message) in [
@@ -857,7 +881,9 @@ function run(argv) {
                 type_name: name.into(),
                 payload: crate::wire::encode(serde_json::json!({"message":message})),
             };
-            assert_eq!(upload_error(error).to_string(), message);
+            let error = upload_error(error);
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(error.to_string(), message);
         }
         let error = Error::Server {
             type_name: "ycoding.v5.Connector_Error".into(),

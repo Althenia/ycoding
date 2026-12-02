@@ -90,6 +90,7 @@ import type {
   MessageListInput,
   ModelDefaultInput,
   ModelListInput,
+  ModelProfileLimitsInput,
   PermissionCreateInput,
   PermissionGetInput,
   PermissionListInput,
@@ -663,6 +664,11 @@ export const methodCoverage = [
     operation: "session.capturedInputs",
     operationID: 4080,
     cliResultPath: ["data"],
+  },
+  {
+    method: "model.profileLimits",
+    operation: "model.profileLimits",
+    operationID: 2085,
   },
   {
     method: "model.list",
@@ -2162,6 +2168,13 @@ export function bind(transport: LocalTransport) {
         ),
     },
     model: {
+      profileLimits: (input?: ModelProfileLimitsInput, requestOptions?: RequestOptions) =>
+        transport.call<Awaited<ReturnType<Client["model"]["profileLimits"]>>>(
+          { method: "model.profileLimits", operationID: 2085, resultPath: [], empty: false },
+          { query: { location: input?.["location"] } },
+          input,
+          requestOptions,
+        ),
       list: (input?: ModelListInput, requestOptions?: RequestOptions) =>
         transport.call<Awaited<ReturnType<Client["model"]["list"]>>>(
           { method: "model.list", operationID: 2043, resultPath: [], empty: false },

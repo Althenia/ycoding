@@ -55,7 +55,6 @@ pub(crate) struct Model {
 
 impl State {
     pub fn items(&self) -> Vec<Item> {
-        let limitation = "Headless execution blocked: account identity and isolation unverified.";
         let message = match self {
             Self::Loading(_) => "Loading local models…",
             Self::Settled(Result::Missing) => "agy was not found on an absolute PATH entry.",
@@ -68,7 +67,7 @@ impl State {
             }
             Self::Settled(Result::Ready { .. }) => "Connected · agy. Models are in Select model.",
         };
-        vec![item("Back").details(vec![message.into(), limitation.into()])]
+        vec![item("Back").details(vec![message.into()])]
     }
 
     pub fn spec<'a>(&self, items: &'a [Item]) -> Spec<'a> {

@@ -28,7 +28,8 @@ export function query({ prompt, options }) {
       ? readFileSync(join(directory, "version"), "utf8").trim()
       : "2.1.332";
   const messages = async function* () {
-    assert.equal(options.model, "fixture");
+    const budget = options.model === "budget" && suffix === "one";
+    assert.ok(budget || options.model === "fixture");
     assert.equal(options.effort, suffix === "one" ? "high" : "low");
     const reader = prompt.getReader();
     while (true) {
@@ -38,7 +39,7 @@ export function query({ prompt, options }) {
     assert.equal(value.message.role, "user");
     assert.equal(options.includePartialMessages, true);
     writeFileSync(join(directory, "prompt"), value.message.content);
-    const served = fallback ? "fixture-fallback" : resolved;
+    const served = fallback ? "fixture-fallback" : budget ? "claude-budget" : resolved;
     yield { type: "stream_event", event: { type: "message_start", message: { model: served } } };
     yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: suffix } } };
     yield { type: "assistant", message: { model: served, content: [{ type: "text", text: suffix }] } };
@@ -63,6 +64,8 @@ export function query({ prompt, options }) {
         { value: "fixture", displayName: suffix, resolvedModel: resolved,
           supportedEffortLevels: [suffix === "one" ? "high" : "low"] },
         { value: resolved, displayName: resolved },
+        ...(suffix === "one" ? [{ value: "budget", displayName: "Budget",
+          resolvedModel: "claude-budget", supportedEffortLevels: ["high"] }] : []),
       ],
     }),
     setModel: async () => {},

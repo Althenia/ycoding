@@ -44,20 +44,24 @@ pub(super) struct Globals {
 }
 
 impl Globals {
+    pub(super) fn claude_accounts(home: &std::path::Path) -> Result<auth::claude::Store, Failure> {
+        Ok(auth::claude::Store::new(
+            auth::claude::Source::system(home.join(".claude"))
+                .map_err(|_| unavailable("Claude account source"))?,
+            auth::Client::provider("anthropic", env!("CARGO_PKG_VERSION"))
+                .map_err(|_| unavailable("Claude account store"))?,
+        ))
+    }
+
     pub fn start(
         client: Client,
         production: &Production,
         credentials: credential::Service,
         events: Feed,
         git: Arc<git::Service>,
-        reports: bool,
-        ready: Option<tokio::sync::watch::Receiver<bool>>,
+        composition: Composition,
+        accounts: auth::claude::Store,
     ) -> Result<Arc<Self>, Failure> {
-        let composition = if reports {
-            Composition::start_reports(client.clone(), production.analytics.clone(), ready)?
-        } else {
-            Composition::start()?
-        };
         let catalog = Arc::new(
             catalog::models_dev::Service::new(production.catalog.clone())
                 .map_err(|_| unavailable("model catalog"))?,
@@ -80,13 +84,6 @@ impl Globals {
             providers: Some(providers.clone()),
             ..Default::default()
         };
-        let accounts = auth::claude::Store::new(
-            auth::claude::Source::system(production.configuration.roots.home.join(".claude"))
-                .map_err(|_| unavailable("Claude account source"))?,
-            auth::Client::provider("anthropic", env!("CARGO_PKG_VERSION"))
-                .map_err(|_| unavailable("Claude account store"))?,
-        )
-        .with_cli_environment(&production.configuration.env);
         let quota =
             model::quota::Service::new(credentials.clone(), model::quota::Endpoints::provider())
                 .map_err(|_| unavailable("provider usage"))?

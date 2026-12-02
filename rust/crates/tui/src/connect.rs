@@ -515,7 +515,6 @@ fn advance(
             match methods.key(key, &spec("Connect Antigravity", &items), size) {
                 Outcome::Close => (Some(Stage::List(services)), Next::None),
                 Outcome::Submit(0) => {
-                    app.services.antigravity_models.clear();
                     let request = Arc::new(());
                     (
                         Some(Stage::AntigravitySubscription {
@@ -954,13 +953,16 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             if !accepted {
                 return;
             }
-            app.services.antigravity_models = match &result {
-                catalog::Result::Ready { models } => crate::model::antigravity_models(models),
-                _ => Vec::new(),
-            };
-            let connected = !app.services.antigravity_models.is_empty();
+            if let catalog::Result::Ready { models } = &result {
+                app.services.antigravity_models = crate::model::antigravity_models(models);
+                if !app.services.antigravity_models.is_empty() {
+                    connected(app, "antigravity");
+                    return;
+                }
+            }
+            app.services.antigravity_models.clear();
             if let Some(connect) = current(app) {
-                connect.cli_connected = connected;
+                connect.cli_connected = false;
                 if let Stage::AntigravitySubscription { catalog, .. } = &mut connect.stage {
                     *catalog = catalog::State::Settled(result);
                 }
@@ -1058,7 +1060,11 @@ fn key_response_owned(app: &mut App, integration: &str, origin: Option<u64>) -> 
 pub(crate) fn connected(app: &mut App, integration: &str) {
     if let Some(connect) = current(app) {
         if let Some(serial) = connect.model_origin {
-            app.resume_provider_models(integration.to_owned(), serial);
+            if integration == "antigravity" {
+                app.cancel_model_integration(serial);
+            } else {
+                app.resume_provider_models(integration.to_owned(), serial);
+            }
         } else {
             app.modal = Modal::None;
         }

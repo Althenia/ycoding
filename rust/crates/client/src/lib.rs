@@ -157,6 +157,10 @@ impl Client {
         &self.version
     }
 
+    pub fn has_matching_contract(&self) -> bool {
+        self.owner.has_matching_contract()
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }

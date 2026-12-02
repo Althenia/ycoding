@@ -3670,6 +3670,56 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_ready_returns_to_the_origin_and_preserves_discovery() {
+        for from_models in [false, true] {
+            let mut app = crate::browse::sample();
+            if from_models {
+                app.return_to_models();
+                app.press(Key::Ctrl('a'), SIZE);
+            } else {
+                app = opened(Command::Connect, SIZE);
+            }
+            settle(&mut app, integrations());
+            keys(
+                &mut app,
+                &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+                SIZE,
+            );
+            key(&mut app, Key::Enter, SIZE);
+            let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+                panic!("expected lookup")
+            };
+            let [Request::Connect(crate::connect::Request::Antigravity(ticket))] = &requests[..]
+            else {
+                panic!("expected catalog")
+            };
+            settle(
+                &mut app,
+                Response::Connect(crate::connect::Response::Antigravity(
+                    ticket.clone(),
+                    crate::connect::catalog::decode(
+                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture"}]}),
+                    )
+                    .unwrap(),
+                )),
+            );
+            assert!(!app.services.antigravity_models.is_empty());
+            if from_models {
+                assert!(matches!(app.modal, Modal::Models { .. }));
+                let panel = crate::model::panel(&app, SIZE).unwrap();
+                assert!(
+                    panel
+                        .lines
+                        .iter()
+                        .any(|line| line.text.contains("not runnable"))
+                );
+            } else {
+                assert!(matches!(app.modal, Modal::None));
+            }
+        }
+    }
+
+    #[test]
     fn antigravity_subscription_catalog_settles_without_a_profile() {
         for size in [(40, 24), SIZE] {
             let mut app = opened(Command::Connect, size);
@@ -3713,7 +3763,6 @@ mod tests {
             let frame = render(&app, size);
             for text in [
                 "Antigravity CLI",
-                "isolation",
                 "Loading local models",
                 "Local CLI configuration",
                 "Back",
@@ -3727,19 +3776,10 @@ mod tests {
             };
             settle(
                 &mut app,
-                Response::Connect(Antigravity(
-                    ticket.clone(),
-                    decode(json!({"status": "ready", "models": [
-                        {"slug": "fixture-high", "label": "Fixture High"}
-                    ]}))
-                    .unwrap(),
-                )),
+                Response::Connect(Antigravity(ticket.clone(), Result::Missing)),
             );
             let frame = render(&app, size);
-            assert!(
-                frame.contains("Connected") && !frame.contains("Fixture High"),
-                "{frame}"
-            );
+            assert!(frame.contains("agy was not found"), "{frame}");
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
@@ -3847,16 +3887,7 @@ mod tests {
             panic!("missing CLI request")
         };
         settle(&mut app, Response::Connect(crate::connect::Response::Antigravity(ticket.clone(), crate::connect::catalog::decode(json!({"status":"ready","models":[{"slug":"fixture-low","label":"Fixture (Low)"},{"slug":"fixture-high","label":"Fixture (High)"}]})).unwrap())));
-        let connected = render(&app, SIZE);
-        assert!(connected.contains("Connected"), "{connected}");
-        key(&mut app, Key::Escape, SIZE);
-        key(&mut app, Key::Escape, SIZE);
-        let root = render(&app, SIZE);
-        assert!(
-            root.contains("Linked · agy") && root.contains("✓"),
-            "{root}"
-        );
-        key(&mut app, Key::Escape, SIZE);
+        assert!(matches!(app.modal, Modal::None));
         crate::services::open(&mut app, Command::Connect);
         settle(&mut app, integrations());
         let reopened = render(&app, SIZE);
@@ -3906,6 +3937,79 @@ mod tests {
         let previous = app.preferred_models.clone();
         app.press(Key::Enter, SIZE);
         assert_eq!(app.preferred_models, previous);
+    }
+
+    #[test]
+    fn antigravity_current_failed_recheck_invalidates_previous_discovery() {
+        use crate::connect::{Response::Antigravity, catalog::decode};
+        for (failed, message) in [
+            (
+                json!({"status":"unavailable","reason":"authentication_required"}),
+                "Sign in with agy",
+            ),
+            (json!({"status":"ready","models":[]}), "No models reported"),
+            (
+                json!({"status":"unavailable","reason":"invalid_listing"}),
+                "unrecognized model list",
+            ),
+            (json!({"status":"missing"}), "agy was not found"),
+        ] {
+            let mut app = opened(Command::Connect, SIZE);
+            settle(&mut app, integrations());
+            keys(
+                &mut app,
+                &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+                SIZE,
+            );
+            key(&mut app, Key::Enter, SIZE);
+            let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+                panic!("missing lookup")
+            };
+            let [Request::Connect(crate::connect::Request::Antigravity(first))] = &requests[..]
+            else {
+                panic!("missing request")
+            };
+            settle(
+                &mut app,
+                Response::Connect(Antigravity(
+                    first.clone(),
+                    decode(
+                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture"}]}),
+                    )
+                    .unwrap(),
+                )),
+            );
+            crate::services::open(&mut app, Command::Connect);
+            settle(&mut app, integrations());
+            keys(
+                &mut app,
+                &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+                SIZE,
+            );
+            key(&mut app, Key::Enter, SIZE);
+            let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+                panic!("missing retry")
+            };
+            let [Request::Connect(crate::connect::Request::Antigravity(retry))] = &requests[..]
+            else {
+                panic!("missing retry request")
+            };
+            settle(
+                &mut app,
+                Response::Connect(Antigravity(first.clone(), decode(failed.clone()).unwrap())),
+            );
+            assert!(render(&app, SIZE).contains("Loading local models"));
+            assert!(!app.services.antigravity_models.is_empty());
+            settle(
+                &mut app,
+                Response::Connect(Antigravity(retry.clone(), decode(failed.clone()).unwrap())),
+            );
+            assert!(app.services.antigravity_models.is_empty());
+            assert!(render(&app, SIZE).contains(message));
+            key(&mut app, Key::Enter, SIZE);
+            key(&mut app, Key::Escape, SIZE);
+            assert!(!render(&app, SIZE).contains("Linked · agy"));
+        }
     }
 
     #[test]

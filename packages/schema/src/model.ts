@@ -97,6 +97,14 @@ export const Profile = Schema.Struct({
   daybreak: Schema.Array(Daybreak).pipe(optional),
 }).annotate({ identifier: "Model.Profile" })
 
+export const ProfileLimit = Schema.Struct({
+  providerID: Provider.ID,
+  modelID: ID,
+  profile: ProfileName,
+  context: Schema.Int.pipe(optional),
+}).annotate({ identifier: "Model.ProfileLimit" })
+export type ProfileLimit = typeof ProfileLimit.Type
+
 export const API = Schema.Literals(["chat", "responses"]).annotate({
   identifier: "Model.API",
 })

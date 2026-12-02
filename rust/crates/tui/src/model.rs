@@ -389,15 +389,33 @@ impl Pick {
 }
 
 fn context_window(model: &Value, profile: Option<&str>) -> String {
-    let available = match profile {
+    let limit = match profile {
         Some(name) => profiles(model)
-            .any(|entry| field(entry, "name") == Some(name) && entry["active"] == true),
-        None => model["enabled"] == true,
+            .find(|entry| field(entry, "name") == Some(name))
+            .and_then(|entry| entry["context"].as_u64())
+            .filter(|value| *value > 0),
+        None if profiles(model).next().is_some() => {
+            let mut first = None;
+            let mut missing = false;
+            for context in
+                profiles(model).map(|entry| entry["context"].as_u64().filter(|value| *value > 0))
+            {
+                match context {
+                    Some(value) if first.is_some_and(|first| first != value) => {
+                        return "Varies".into();
+                    }
+                    Some(value) => first = Some(value),
+                    None => missing = true,
+                }
+            }
+            if missing { None } else { first }
+        }
+        None if model["enabled"] == true => model["limit"]["context"]
+            .as_u64()
+            .filter(|value| *value > 0),
+        None => None,
     };
-    let Some(limit) = model["limit"]["context"]
-        .as_u64()
-        .filter(|limit| available && *limit > 0)
-    else {
+    let Some(limit) = limit else {
         return "Unavailable".into();
     };
     for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
@@ -487,6 +505,33 @@ pub(crate) struct ProviderCatalog {
     pub(crate) providers: Vec<Value>,
 }
 
+fn profile_limits_result(
+    result: Result<ycoding_client::Domain, ycoding_client::Error>,
+) -> std::io::Result<Vec<Value>> {
+    match result {
+        Ok(value) => {
+            let mut value = crate::wire::decode(value)?;
+            value["data"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .ok_or_else(|| std::io::Error::other("Invalid model profile limits"))
+        }
+        Err(ycoding_client::Error::Server { type_name, payload })
+            if type_name == "ycoding.v5.ConnectorError" =>
+        {
+            let payload = crate::wire::decode(payload)?;
+            if payload["code"].as_str() == Some("unknown_operation") {
+                Ok(Vec::new())
+            } else {
+                Err(std::io::Error::other("model.profileLimits was rejected"))
+            }
+        }
+        Err(error) => Err(std::io::Error::other(format!(
+            "model.profileLimits failed: {error}"
+        ))),
+    }
+}
+
 pub(crate) async fn refresh_provider_catalog(
     client: &ycoding_client::Client,
     location: &ycoding_client::Location,
@@ -504,7 +549,51 @@ pub(crate) async fn refresh_provider_catalog(
             .map(std::mem::take)
             .ok_or_else(|| std::io::Error::other("Invalid provider model catalog"))
     };
-    let (models, providers) = tokio::try_join!(read("model.list"), read("provider.list"))?;
+    let limits = async {
+        if !client.has_matching_contract() {
+            return Ok(Vec::new());
+        }
+        let result = tokio::time::timeout(
+            crate::wire::READ_TIMEOUT,
+            client.call(
+                "model.profileLimits",
+                ycoding_client::Scope::Location(location.clone()),
+                crate::wire::encode(json!({"query":{}})),
+            ),
+        )
+        .await
+        .map_err(|_| std::io::Error::other("model.profileLimits timed out"))?;
+        profile_limits_result(result)
+    };
+    let (mut models, providers, limits) =
+        tokio::try_join!(read("model.list"), read("provider.list"), limits)?;
+    let limits = limits
+        .into_iter()
+        .filter_map(|limit| {
+            Some((
+                (
+                    limit["providerID"].as_str()?.to_owned(),
+                    limit["modelID"].as_str()?.to_owned(),
+                    limit["profile"].as_str()?.to_owned(),
+                ),
+                limit.get("context")?.clone(),
+            ))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    for entry in &mut models {
+        let provider = entry["providerID"].as_str().unwrap_or_default().to_owned();
+        let id = entry["id"].as_str().unwrap_or_default().to_owned();
+        if let Some(profiles) = entry["profiles"].as_array_mut() {
+            for profile in profiles {
+                if let Some(context) = profile["name"]
+                    .as_str()
+                    .and_then(|name| limits.get(&(provider.clone(), id.clone(), name.to_owned())))
+                {
+                    profile["context"] = context.clone();
+                }
+            }
+        }
+    }
     Ok(ProviderCatalog { models, providers })
 }
 
@@ -856,7 +945,7 @@ mod tests {
             crate::launch::Selection::Exact("ses_model".into()),
         );
         app.models = vec![
-            json!({"providerID":"acme","id":"canonical","name":"Canonical","enabled":true,"limit":{"context":123456,"output":8192},"profiles":[{"name":"team-east","active":true},{"name":"team-west","active":false}]}),
+            json!({"providerID":"acme","id":"canonical","name":"Canonical","enabled":true,"limit":{"context":123456,"output":8192},"profiles":[{"name":"team-east","active":true,"context":123456},{"name":"team-west","active":false,"context":123456}]}),
             json!({"providerID":"other","id":"fallback","name":"Fallback","enabled":true,"limit":{"context":1000000,"output":4096}}),
         ];
         app.providers = vec![
@@ -887,6 +976,70 @@ mod tests {
             .draw(|target| crate::terminal::render_screen(target, &frame, false))
             .unwrap();
         display.backend().buffer().clone()
+    }
+
+    #[test]
+    fn named_profiles_show_context_when_default_route_is_disabled() {
+        let mut app = routed_picker();
+        let model = json!({"providerID":"anthropic","id":"claude-haiku-5-5", "name":"Claude Haiku 5.5", "enabled":false,
+            "limit":{"context":1000000,"output":128000},
+            "profiles":[{"name":"Personal","active":true,"context":1000000},{"name":"Work","active":false,"context":1000000}]});
+        app.models = vec![model.clone()];
+        app.providers = vec![json!({"id":"anthropic","name":"Anthropic"})];
+        let text = rendered_picker(&app, (110, 28)).join("\n");
+        assert!(text.contains("1M"), "{text}");
+        app.modal = Modal::Models {
+            selected: 0,
+            filter: Editor::default(),
+            stage: Stage::Profile(model.clone()),
+        };
+        let text = rendered_picker(&app, (110, 28)).join("\n");
+        assert!(
+            text.contains("1M · Personal") && text.contains("1M · Work"),
+            "{text}"
+        );
+        let mut mixed = model.clone();
+        mixed["profiles"][1]["context"] = json!(200000);
+        assert_eq!(context_window(&mixed, None), "Varies");
+        assert_eq!(context_window(&mixed, Some("Personal")), "1M");
+        assert_eq!(context_window(&mixed, Some("Work")), "200K");
+        mixed["profiles"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("context");
+        assert_eq!(context_window(&mixed, None), "Unavailable");
+        assert_eq!(context_window(&mixed, Some("Work")), "Unavailable");
+        mixed["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"name":"Unknown","active":false}));
+        mixed["profiles"][2]["context"] = json!(200000);
+        assert_eq!(context_window(&mixed, None), "Varies");
+    }
+
+    #[test]
+    fn profile_limits_only_tolerate_old_server_unknown_operation() {
+        let rejection = |name: &str, code: &str| ycoding_client::Error::Server {
+            type_name: name.into(),
+            payload: crate::wire::encode(json!({"code":code,"message":"synthetic"})),
+        };
+        assert!(
+            profile_limits_result(Err(rejection(
+                "ycoding.v5.ConnectorError",
+                "unknown_operation"
+            )))
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            profile_limits_result(Err(rejection(
+                "ycoding.v5.ConnectorError",
+                "internal_error"
+            )))
+            .is_err()
+        );
+        assert!(profile_limits_result(Err(rejection("other.Error", "unknown_operation"))).is_err());
+        assert!(profile_limits_result(Ok(crate::wire::encode(json!({"data":"bad"})))).is_err());
     }
 
     fn rendered_picker(app: &App, size: (usize, usize)) -> Vec<String> {

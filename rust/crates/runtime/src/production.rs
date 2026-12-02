@@ -329,15 +329,27 @@ impl Core {
         let events = Feed::attach(&client);
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
         let globals_started = Instant::now();
-        let globals = match globals::Globals::start(
-            client.clone(),
-            &production,
-            credentials.clone(),
-            events.clone(),
-            git.clone(),
-            true,
-            ready.clone(),
-        ) {
+        let globals = match async {
+            let accounts = globals::Globals::claude_accounts(&production.configuration.roots.home)?
+                .with_cli_environment(&production.configuration.env)
+                .await;
+            let composition = composition::Composition::start_reports(
+                client.clone(),
+                production.analytics.clone(),
+                ready.clone(),
+            )?;
+            globals::Globals::start(
+                client.clone(),
+                &production,
+                credentials.clone(),
+                events.clone(),
+                git.clone(),
+                composition,
+                accounts,
+            )
+        }
+        .await
+        {
             Ok(globals) => globals,
             Err(error) => {
                 let parent = context.parent_owner();

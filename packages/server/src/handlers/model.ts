@@ -12,6 +12,14 @@ export const ModelHandler = HttpApiBuilder.group(Api, "server.model", (handlers)
   Effect.gen(function* () {
     return handlers
       .handle(
+        "model.profileLimits",
+        Effect.fn(function* () {
+          yield* LocationAnnouncements.read("catalog")
+          const catalog = yield* Catalog.Service
+          return yield* response(Catalog.profileLimits(catalog))
+        }),
+      )
+      .handle(
         "model.list",
         Effect.fn(function* () {
           yield* LocationAnnouncements.read("catalog")

@@ -482,8 +482,17 @@ fn fixture_with(
         credentials.clone(),
         feed.clone(),
         git.clone(),
-        reports,
-        None,
+        if reports {
+            composition::Composition::start_reports(
+                client.clone(),
+                roots.data.join("analytics"),
+                None,
+            )
+        } else {
+            composition::Composition::start()
+        }
+        .unwrap(),
+        globals::Globals::claude_accounts(&roots.home).unwrap(),
     )
     .unwrap();
     let factory_options = config::LoadOptions {
@@ -2179,15 +2188,22 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
             ripgrep: "rg".into(),
             meeting: false,
         };
-        let globals = globals::Globals::start(
+        let globals = composition::Composition::start_reports(
             client.clone(),
-            &production,
-            credentials.clone(),
-            Feed::attach(&client),
-            Arc::new(git::Service::new(16 * 1024 * 1024)),
-            true,
+            production.analytics.clone(),
             None,
-        );
+        )
+        .and_then(|composition| {
+            globals::Globals::start(
+                client.clone(),
+                &production,
+                credentials.clone(),
+                Feed::attach(&client),
+                Arc::new(git::Service::new(16 * 1024 * 1024)),
+                composition,
+                globals::Globals::claude_accounts(&production.configuration.roots.home)?,
+            )
+        });
         (globals, credentials)
     };
     let report = |sessions: &Service| {
@@ -2639,8 +2655,13 @@ async fn telemetry_housekeeping_prunes_expired_latency_samples_at_start_and_join
         credentials.clone(),
         f.feed.clone(),
         Arc::new(git::Service::new(16 * 1024 * 1024)),
-        true,
-        None,
+        composition::Composition::start_reports(
+            client.clone(),
+            f.roots.data.join("analytics"),
+            None,
+        )
+        .unwrap(),
+        globals::Globals::claude_accounts(&f.roots.home).unwrap(),
     )
     .unwrap();
     Arc::get_mut(&mut f.factory).unwrap().globals = globals.clone();

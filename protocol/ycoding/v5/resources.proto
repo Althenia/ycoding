@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 2000 last: 2084 };
+option (ycoding.v5.operation_range) = { first: 2000 last: 2085 };
 
 enum Agent_Info_mode {
   AGENT_INFO_MODE_SUBAGENT = 1 [(ycoding.v5.domain_label) = "subagent"];
@@ -2101,6 +2101,26 @@ message model_list_Request {
   required LocationQuery query = 1;
 }
 
+message model_profileLimits_Request {
+  required LocationQuery query = 1;
+}
+
+message model_profileLimits_Result {
+  required Location_Info location = 1;
+  required model_profileLimits_Result_data data = 2;
+}
+
+message model_profileLimits_Result_data {
+  repeated Model_ProfileLimit items = 1;
+}
+
+message Model_ProfileLimit {
+  required LosslessString providerID = 1;
+  required LosslessString modelID = 2;
+  required LosslessString profile = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/model.ts#Model.ProfileName" utf16_min: 1 }];
+  optional int64 context = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/model.ts#Model.ProfileLimit" integer_min: "-9007199254740991" integer_max: "9007199254740991" }];
+}
+
 message model_list_Result {
   required Location_Info location = 1;
   required model_list_Result_data data = 2;
@@ -3495,6 +3515,22 @@ service server_mcp {
 }
 
 service server_model {
+  rpc model_profileLimits(model_profileLimits_Request) returns (model_profileLimits_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2085
+      diagnostic_name: "model.profileLimits"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      scope: LOCATION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: SECRET
+    };
+  }
   rpc model_default(model_default_Request) returns (model_default_Result) {
     option (ycoding.v5.operation) = {
       operation_id: 2042

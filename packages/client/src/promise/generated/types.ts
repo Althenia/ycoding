@@ -1043,6 +1043,8 @@ export type TelemetryConsentState = { consent?: TelemetryConsent; noticeVersion:
 
 export type ModelRef = { id: string; providerID: string; variant?: string; profile?: ModelProfileName }
 
+export type ModelProfileLimit = { providerID: string; modelID: string; profile: ModelProfileName; context?: number }
+
 export type ProviderRequest = {
   settings: ProviderSettings
   headers: { [x: string]: string }
@@ -8526,6 +8528,17 @@ export type MessageCapturedInputsInput = {
 }
 
 export type MessageCapturedInputsOutput = SessionCapturedChangesPage
+
+export type ModelProfileLimitsInput = {
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+}
+
+export type ModelProfileLimitsOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: Array<ModelProfileLimit>
+}
 
 export type ModelListInput = {
   readonly location?: {

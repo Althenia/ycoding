@@ -43,6 +43,8 @@ if (args[0] === "--version") {
   assert.equal(process.env.ANTHROPIC_API_KEY, undefined);
   const suffix = readFileSync(join(directory, "account-label"), "utf8");
   const resolved = "fixture-" + suffix;
+  const budget = args.includes("--model=budget") && suffix === "one";
+  const model = budget ? "claude-budget" : resolved;
   let toolHook;
   let toolsRequested = false;
   const toolId = "fixture-tool";
@@ -77,9 +79,9 @@ if (args[0] === "--version") {
         mcp("fixture-mcp-list", "tools/list", {});
       } else if (request_id === "fixture-mcp-list") {
         assert.equal(response.mcp_response.result.tools[0].name, "tool_0");
-        event({ type: "message_start", message: { model: resolved } });
+        event({ type: "message_start", message: { model } });
         event({ type: "message_stop" });
-        assistant(resolved, [{ type: "tool_use", id: toolId, name: "mcp__ycoding__tool_0", input: toolInput }]);
+        assistant(model, [{ type: "tool_use", id: toolId, name: "mcp__ycoding__tool_0", input: toolInput }]);
         request("fixture-hook", { subtype: "hook_callback", callback_id: toolHook,
           tool_use_id: toolId, input: { hook_event_name: "PreToolUse",
             tool_name: "mcp__ycoding__tool_0", tool_use_id: toolId, tool_input: toolInput } });
@@ -88,7 +90,7 @@ if (args[0] === "--version") {
       } else if (request_id === "fixture-tool-call") {
         const result = response.mcp_response.result;
         writeFileSync(join(directory, "tool-result"), JSON.stringify(result));
-        finish(resolved, "tool result received");
+        finish(model, "tool result received");
       } else {
         assert.equal(request_id, "fixture-mcp-ack");
       }
@@ -114,18 +116,20 @@ if (args[0] === "--version") {
             { value: "fixture", displayName: suffix, resolvedModel: resolved,
               supportedEffortLevels: [suffix === "one" ? "high" : "low"] },
             { value: resolved, displayName: resolved },
+            ...(suffix === "one" ? [{ value: "budget", displayName: "Budget",
+              resolvedModel: "claude-budget", supportedEffortLevels: ["high"] }] : []),
           ],
         },
       } });
     } else {
       assert.equal(message.type, "user");
       assert.equal(message.client_composed, true);
-      assert.ok(args.includes("--model=fixture"));
+      assert.ok(budget || args.includes("--model=fixture"));
       assert.ok(args.includes("--effort=" + (suffix === "one" ? "high" : "low")));
       writeFileSync(join(directory, "prompt"), message.message.content);
       writeFileSync(join(directory, "pid"), String(process.pid));
       if (existsSync(join(directory, "hold"))) {
-        event({ type: "message_start", message: { model: resolved } });
+        event({ type: "message_start", message: { model } });
         event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } });
         continue;
       }
@@ -137,7 +141,7 @@ if (args[0] === "--version") {
         });
         continue;
       }
-      const served = existsSync(join(directory, "fallback")) ? "fixture-fallback" : resolved;
+      const served = existsSync(join(directory, "fallback")) ? "fixture-fallback" : model;
       finish(served, suffix);
     }
   }

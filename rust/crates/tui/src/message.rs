@@ -2334,7 +2334,37 @@ fn tool(frame: &mut Frame, part: &Value, base: &str) {
                 &lifecycle.status(),
             );
         }
-        "todowrite" => block_tool(frame, &format!("◆ {name}"), "", part, &[]),
+        "todowrite" => {
+            let mut body = Vec::new();
+            for item in state["structured"]["todos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let (marker, color) = match field(item, "status") {
+                    Some("completed") => ("ok", SUCCESS),
+                    Some("in_progress") => ("..", WARNING),
+                    Some("cancelled") => ("xx", ERROR),
+                    _ => ("--", SUBDUED),
+                };
+                let text = field(item, "content").unwrap_or_default();
+                for (index, line) in wrap_text(
+                    text,
+                    if marker == "ok" { SUBDUED } else { color },
+                    false,
+                    frame.span().saturating_sub(8),
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    let mut row = glyphs(if index == 0 { marker } else { "  " }, color, false);
+                    row.extend(glyphs("  ", SUBDUED, false));
+                    row.extend(line);
+                    body.push(row);
+                }
+            }
+            block_tool(frame, &format!("◆ {name}"), "", part, &body)
+        }
         "execute" => execute(frame, part),
         _ => activity_tool(frame, part),
     }
@@ -2865,6 +2895,27 @@ pub(crate) fn tool_visible(part: &Value, root: bool) -> bool {
     true
 }
 
+pub(crate) fn completed_todo(part: &Value) -> bool {
+    field(part, "type") == Some("tool")
+        && field(part, "name") == Some("todowrite")
+        && part["state"]["status"] == "completed"
+}
+
+pub(crate) fn latest_todo(messages: &[Value]) -> Option<(&str, &str)> {
+    messages.iter().rev().find_map(|message| {
+        let message_id = field(message, "id")?;
+        message["content"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find_map(|part| {
+                completed_todo(part)
+                    .then(|| Some((message_id, field(part, "id")?)))
+                    .flatten()
+            })
+    })
+}
+
 fn structured_patches_completed(part: &Value) -> Vec<Patch> {
     if part["state"]["status"] == "completed"
         && matches!(field(part, "name"), Some("edit" | "patch" | "apply_patch"))
@@ -2880,6 +2931,7 @@ pub(crate) struct Assistant<'a> {
     pub active_find: Option<&'a crate::find::Match>,
     pub markdown_cache: &'a mut MarkdownCache,
     pub root: bool,
+    pub latest_todo: Option<(&'a str, &'a str)>,
     pub closing: bool,
     pub now: u64,
     pub still: bool,
@@ -3080,6 +3132,14 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             }
             Row::Tool(part) => {
                 if !tool_visible(part, context.root) {
+                    continue;
+                }
+                if completed_todo(part)
+                    && context.latest_todo.is_some_and(|latest| {
+                        Some(latest.0) != field(message, "id")
+                            || Some(latest.1) != field(part, "id")
+                    })
+                {
                     continue;
                 }
                 frame.blank();
@@ -3372,14 +3432,30 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
         }
         "skill" => {
             frame.blank();
-            let name = field(message, "name").unwrap_or_default();
-            frame.badge = Some(SURFACE);
-            frame.activity(
-                ("ok", SUCCESS),
-                &glyphs(&format!("Skill \"{name}\""), TEXT, false),
-                &glyphs(" Loaded ", SUCCESS, false),
-            );
-            frame.badge = None;
+            let mut detail = String::new();
+            if let Some(directory) = field(message, "directory") {
+                detail.push_str(&format!("Directory: {}\n", safe_detail(directory)));
+            }
+            for (key, label) in [
+                ("skills", "Conflicting skills"),
+                ("instructions", "Conflicting instructions"),
+            ] {
+                let values = message["conflicts"][key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(safe_detail)
+                    .collect::<Vec<_>>();
+                if !values.is_empty() {
+                    detail.push_str(&format!("{label}: {}\n", values.join(", ")));
+                }
+            }
+            detail.push_str(field(message, "text").unwrap_or_default());
+            let part = serde_json::json!({"id":field(message, "id").unwrap_or_default(), "name":"skill", "state":{"status":"completed", "input":{"name":field(message, "name").or_else(|| field(message, "skill")).unwrap_or_default()}, "content":[{"type":"text", "text":detail}]}});
+            let start = frame.lines.len();
+            tool(&mut frame, &part, "");
+            tool_details(&mut frame, &part, start);
         }
         "agent-switched" => {
             frame.blank();
@@ -3741,6 +3817,77 @@ mod tests {
         );
         assert!(group.lines.iter().any(|line| line.text.contains("one.rs")));
         assert!(group.lines.iter().any(|line| line.text.contains("needle")));
+    }
+
+    #[test]
+    fn transcript_todo_and_skill_rendering() {
+        let todos = json!([{ "content":"Child work", "status":"in_progress", "priority":"high" }, { "content":"Finished work", "status":"completed", "priority":"medium" }]);
+        let messages = json!([
+            {"id":"old", "type":"assistant", "content":[{"id":"old-todo", "type":"tool", "name":"todowrite", "state":{"status":"completed", "input":{"todos":[{"content":"Stale work", "status":"pending"}]}, "structured":{"todos":[{"content":"Stale work", "status":"pending"}]}}}]},
+            {"id":"new", "type":"assistant", "content":[{"id":"new-todo", "type":"tool", "name":"todowrite", "state":{"status":"completed", "input":{"todos":todos}, "structured":{"todos":todos}}}]},
+            {"id":"skill-message", "type":"skill", "skill":"example", "name":"example", "text":"Real skill body", "time":{"created":10}}
+        ]);
+        let mut app = app(messages);
+        app.todos = vec![json!({"content":"Parent work", "status":"pending"})];
+        let mut cache = super::MarkdownCache::default();
+        for root in [true, false] {
+            let mut context = super::Assistant {
+                app: &app,
+                active_find: None,
+                markdown_cache: &mut cache,
+                root,
+                latest_todo: super::latest_todo(&app.transcript.messages),
+                closing: false,
+                now: 100,
+                still: true,
+            };
+            let old = super::assistant(&mut context, &app.transcript.messages[0], 100);
+            let current = super::assistant(&mut context, &app.transcript.messages[1], 100);
+            let text = current
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>();
+            assert!(
+                text.contains("Child work") && text.contains("Finished work"),
+                "{text}"
+            );
+            assert!(!text.contains("Parent work"), "{text}");
+            assert!(!old.iter().any(|line| line.text.contains("Stale work")));
+            let skill = super::other(&context, &app.transcript.messages[2], 100);
+            let text = skill
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>();
+            assert!(
+                text.contains("Skill \"example\"")
+                    && text.contains("done")
+                    && text.contains("Loaded"),
+                "{text}"
+            );
+            assert!(skill.iter().any(|line| line.hit.is_some()));
+            assert!(!text.contains("ms"));
+        }
+        app.expanded_changes.insert(super::Hit::Toggle {
+            message: "skill-message".into(),
+            part: "skill-message".into(),
+            target: "tool-detail".into(),
+        });
+        let context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: false,
+            latest_todo: super::latest_todo(&app.transcript.messages),
+            closing: false,
+            now: 100,
+            still: true,
+        };
+        let expanded = super::other(&context, &app.transcript.messages[2], 100);
+        assert!(
+            expanded
+                .iter()
+                .any(|line| line.text.contains("Real skill body"))
+        );
     }
 
     #[test]

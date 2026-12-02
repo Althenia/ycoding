@@ -69,6 +69,7 @@ export const resourceIDs = {
   "dots.thread.requests": 2082,
   "dots.thread.respond": 2083,
   "mcp.app.view": 2084,
+  "model.profileLimits": 2085,
 } as const
 
 export type ResourceField = {
@@ -275,7 +276,7 @@ export function resourceProto(sharedFile = false, allocation: WireAllocation = w
     (
       'syntax = "proto2";\npackage ycoding.v5;\nimport "ycoding/v5/foundation.proto";\nimport "ycoding/v5/operations.proto";\n' +
       (sharedFile ? "" : 'import "ycoding/v5/shared.proto";\n') +
-      (sharedFile ? "\n" : "\noption (ycoding.v5.operation_range) = { first: 2000 last: 2084 };\n\n") +
+      (sharedFile ? "\n" : "\noption (ycoding.v5.operation_range) = { first: 2000 last: 2085 };\n\n") +
       Array.from(contract.enums)
         .filter(([name]) => shared.has(name) === sharedFile)
         .map(
@@ -301,7 +302,7 @@ export function resourceProto(sharedFile = false, allocation: WireAllocation = w
                 .filter((operation) => operation.group === group)
                 .map(
                   (operation) =>
-                    `  rpc ${operation.rpc}(${operation.request}) returns (${operation.result}) {\n    option (ycoding.v5.operation) = {\n      operation_id: ${operation.id}\n      diagnostic_name: ${JSON.stringify(operation.name)}\n${operation.errors.map((error) => `      error_types: "ycoding.v5.${error}"`).join("\n")}\n      roles: LOCAL_CLIENT\n${connectorRoles(operation.name)}      scope: ${resourceScope(operation.name)}\n      mutation: ${operation.method === "GET" || operation.name === "usage.dashboard" ? "READ" : "MUTATION"}\n      settlement: COMPLETED\n      paging: ${operation.name === "usage.report" || operation.name === "incident.report" ? "OFFSET" : operation.name === "project.inventory" ? "CURSOR" : "UNPAGED"}\n      streaming: TYPED_BULK\n      sensitivity: ${["agent.list", "model.list", "model.default", "provider.list", "provider.get", "integration.connect.key", "integration.oauth.connect", "integration.oauth.complete"].includes(operation.name) ? "SECRET" : "PRIVATE"}\n    };\n  }`,
+                    `  rpc ${operation.rpc}(${operation.request}) returns (${operation.result}) {\n    option (ycoding.v5.operation) = {\n      operation_id: ${operation.id}\n      diagnostic_name: ${JSON.stringify(operation.name)}\n${operation.errors.map((error) => `      error_types: "ycoding.v5.${error}"`).join("\n")}\n      roles: LOCAL_CLIENT\n${connectorRoles(operation.name)}      scope: ${resourceScope(operation.name)}\n      mutation: ${operation.method === "GET" || operation.name === "usage.dashboard" ? "READ" : "MUTATION"}\n      settlement: COMPLETED\n      paging: ${operation.name === "usage.report" || operation.name === "incident.report" ? "OFFSET" : operation.name === "project.inventory" ? "CURSOR" : "UNPAGED"}\n      streaming: TYPED_BULK\n      sensitivity: ${["agent.list", "model.list", "model.default", "model.profileLimits", "provider.list", "provider.get", "integration.connect.key", "integration.oauth.connect", "integration.oauth.complete"].includes(operation.name) ? "SECRET" : "PRIVATE"}\n    };\n  }`,
                 )
                 .join("\n")}\n}`,
           ).join("\n\n")) +

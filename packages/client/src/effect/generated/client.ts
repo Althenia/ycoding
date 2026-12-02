@@ -999,17 +999,26 @@ const Endpoint7_1 = (raw: RawClient["server.message"]) => (input: Endpoint7_1Inp
 
 const adaptGroup7 = (raw: RawClient["server.message"]) => ({ list: Endpoint7_0(raw), capturedInputs: Endpoint7_1(raw) })
 
-type Endpoint8_0Request = Parameters<RawClient["server.model"]["model.list"]>[0]
+type Endpoint8_0Request = Parameters<RawClient["server.model"]["model.profileLimits"]>[0]
 type Endpoint8_0Input = { readonly location?: Endpoint8_0Request["query"]["location"] }
 const Endpoint8_0 = (raw: RawClient["server.model"]) => (input?: Endpoint8_0Input) =>
-  raw["model.list"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError))
+  raw["model.profileLimits"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError))
 
-type Endpoint8_1Request = Parameters<RawClient["server.model"]["model.default"]>[0]
+type Endpoint8_1Request = Parameters<RawClient["server.model"]["model.list"]>[0]
 type Endpoint8_1Input = { readonly location?: Endpoint8_1Request["query"]["location"] }
 const Endpoint8_1 = (raw: RawClient["server.model"]) => (input?: Endpoint8_1Input) =>
+  raw["model.list"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError))
+
+type Endpoint8_2Request = Parameters<RawClient["server.model"]["model.default"]>[0]
+type Endpoint8_2Input = { readonly location?: Endpoint8_2Request["query"]["location"] }
+const Endpoint8_2 = (raw: RawClient["server.model"]) => (input?: Endpoint8_2Input) =>
   raw["model.default"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError))
 
-const adaptGroup8 = (raw: RawClient["server.model"]) => ({ list: Endpoint8_0(raw), default: Endpoint8_1(raw) })
+const adaptGroup8 = (raw: RawClient["server.model"]) => ({
+  profileLimits: Endpoint8_0(raw),
+  list: Endpoint8_1(raw),
+  default: Endpoint8_2(raw),
+})
 
 type Endpoint9_0Request = Parameters<RawClient["server.generate"]["generate.text"]>[0]
 type Endpoint9_0Input = {

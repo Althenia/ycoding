@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "ecd657030f6ae6863853b699e30d4d31e27a3485d06f72cd4dc1ea0df2a88813"
+export const CONTRACT_DIGEST = "9b7dc1c226a7b4bd4fcf868b8142853961782ec3776e58f40c9e300ced14b8a1"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -80166,6 +80166,99 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.LocationQuery",
+      },
+    ],
+  },
+  "ycoding.v5.model_profileLimits_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "query",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LocationQuery",
+      },
+    ],
+  },
+  "ycoding.v5.model_profileLimits_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "location",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Location_Info",
+      },
+      {
+        tag: 2,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.model_profileLimits_Result_data",
+      },
+    ],
+  },
+  "ycoding.v5.model_profileLimits_Result_data": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "items",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.Model_ProfileLimit",
+      },
+    ],
+  },
+  "ycoding.v5.Model_ProfileLimit": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "providerID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "modelID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 3,
+        name: "profile",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          domainObligations: ["packages/schema/src/model.ts#Model.ProfileName"],
+        },
+      },
+      {
+        tag: 4,
+        name: "context",
+        type: 3,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "-9007199254740991",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/schema/src/model.ts#Model.ProfileLimit"],
+        },
       },
     ],
   },

@@ -808,8 +808,13 @@ fn paste(frame: &mut Frame, x: usize, y: usize, rows: Vec<Vec<(ContentStyle, Str
     }
 }
 
-fn toast_rows(toast: &Toast, width: usize) -> Vec<Vec<(ContentStyle, String)>> {
-    let accent = toast.variant.color();
+fn toast_rows(
+    variant: Variant,
+    title: Option<&str>,
+    message: &str,
+    width: usize,
+) -> Vec<Vec<(ContentStyle, String)>> {
+    let accent = variant.color();
     let border = style(accent, OVERLAY, false);
     let inner = width.saturating_sub(2);
     let room = inner.saturating_sub(4);
@@ -824,8 +829,8 @@ fn toast_rows(toast: &Toast, width: usize) -> Vec<Vec<(ContentStyle, String)>> {
         ]
     };
     let empty = || fill(String::new(), style(TEXT, OVERLAY, false));
-    let mut heading = toast.variant.label().to_owned();
-    if let Some(title) = &toast.title {
+    let mut heading = variant.label().to_owned();
+    if let Some(title) = title {
         heading.push_str(" · ");
         heading.push_str(title);
     }
@@ -835,8 +840,7 @@ fn toast_rows(toast: &Toast, width: usize) -> Vec<Vec<(ContentStyle, String)>> {
         style(accent, OVERLAY, true),
     ));
     rows.push(empty());
-    for line in toast
-        .message
+    for line in message
         .split('\n')
         .flat_map(|paragraph| crate::projects::wrap(paragraph, room))
     {
@@ -847,6 +851,27 @@ fn toast_rows(toast: &Toast, width: usize) -> Vec<Vec<(ContentStyle, String)>> {
     rows
 }
 
+pub(crate) fn overlay_toast(
+    frame: &mut Frame,
+    size: (usize, usize),
+    variant: Variant,
+    title: Option<&str>,
+    message: &str,
+) {
+    if size.0 == 0 {
+        return;
+    }
+    let right = 2.min(size.0.saturating_sub(1));
+    let width = TOAST_WIDTH.min(size.0 - right);
+    let x = size.0 - right - width;
+    paste(
+        frame,
+        x,
+        TOAST_TOP,
+        toast_rows(variant, title, message, width),
+    );
+}
+
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     if let Some(toast) = app
         .actions
@@ -854,10 +879,13 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
         .as_ref()
         .filter(|toast| toast.until > Instant::now())
     {
-        let right = 2.min(size.0.saturating_sub(1));
-        let width = TOAST_WIDTH.min(size.0 - right).max(1);
-        let x = size.0 - right - width;
-        paste(frame, x, TOAST_TOP, toast_rows(toast, width));
+        overlay_toast(
+            frame,
+            size,
+            toast.variant,
+            toast.title.as_deref(),
+            &toast.message,
+        );
     }
     if let Some(prompt) = &app.actions.prompt {
         let submit = match prompt.form {

@@ -76,6 +76,7 @@ export function fromPromise(plugin: Plugin) {
             },
             model: {
               get: (providerID, modelID) => run(host.catalog.model.get(providerID, modelID)),
+              profileLimits: (input) => run(host.catalog.model.profileLimits(input)),
               list: (input) => run(host.catalog.model.list(input)),
               default: (input) =>
                 run(host.catalog.model.default(input)).then((result) => ({ ...result, data: result.data ?? null })),

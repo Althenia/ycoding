@@ -2333,6 +2333,30 @@ mod tests {
     }
 
     #[test]
+    fn subagent_picker_key_and_mouse_request_child_navigation() {
+        for mouse in [false, true] {
+            let mut app = app();
+            app.react(Key::Down, SIZE);
+            settle(&mut app, json!([task("ses_child", "running", 1)]));
+            app.draft.insert("parent draft");
+            let key = if mouse {
+                let frame = view::frame(&app, SIZE);
+                let (row, col) = frame
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .find_map(|(row, line)| line.text.find("Task ses_child").map(|col| (row, col)))
+                    .unwrap();
+                Key::Click { row, col }
+            } else {
+                Key::Enter
+            };
+            assert_eq!(app.react(key, SIZE), Some(Next::Switch("ses_child".into())));
+            assert_eq!(app.draft.text(), "parent draft");
+        }
+    }
+
+    #[test]
     fn picker_answer_keeps_the_parent_route_and_draft() {
         let mut app = app();
         app.react(Key::Down, SIZE);

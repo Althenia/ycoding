@@ -16,12 +16,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    task::JoinSet,
+    task::{AbortHandle, JoinSet},
     time::{Interval, MissedTickBehavior, interval, sleep, timeout},
 };
 use ycoding_client::{Client, Error, Location, Scope, Subscription};
 
 const RECONNECT: Duration = Duration::from_secs(1);
+const UPLOAD_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_LIMIT: usize = 1024;
 const APPROVAL_CATEGORIES: [&str; 3] = ["permissions", "guardrails", "answers"];
 const YOLO_RISK: &str = "Each YOLO category disables its blockers. With all categories in YOLO, all blockers are disabled: hard, catastrophic and destructive guardrails, permission blocks, and all questions, including free-text and open questions. Progression is aggressive. You accept full responsibility for its actions.";
@@ -148,6 +149,9 @@ pub(crate) struct App {
     forms_fresh: bool,
     pub decision_draft: Option<DecisionDraft>,
     pub receipt: Option<Submission>,
+    upload: Option<PendingUpload>,
+    upload_attempt: u64,
+    parked_uploads: BTreeMap<String, (PendingUpload, Submission, String)>,
     receipt_refreshed: bool,
     pub(crate) send_error: Option<String>,
     pub leader: Option<Instant>,
@@ -349,9 +353,17 @@ pub(crate) struct Submission {
     admitted: Option<Value>,
 }
 
+struct PendingUpload {
+    session: String,
+    location: Location,
+    restarted: bool,
+    job: Option<AbortHandle>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SendState {
     Uploading,
+    AwaitingUploadReconnect(Instant),
     Admitting,
     NeedWake,
     Waking,
@@ -367,6 +379,7 @@ impl Submission {
     pub fn label(&self) -> &'static str {
         match self.state {
             SendState::Uploading => "Uploading attachments…",
+            SendState::AwaitingUploadReconnect(_) => "Waiting to reconnect · prompt not sent",
             SendState::Admitting => "Sending",
             SendState::NeedWake | SendState::Waking => "Admitted · waking Session",
             SendState::Sent if self.prompt.delivery == Delivery::Queue => "✓ Queued",
@@ -628,7 +641,7 @@ enum Reply {
         Option<String>,
         io::Result<crate::clipboard::Content>,
     ),
-    Uploaded(String, String, String, io::Result<Vec<Value>>),
+    Uploaded(u64, io::Result<Vec<Value>>),
 }
 
 type InventoryPage = (Vec<crate::workspaces::Entry>, Option<String>);
@@ -636,8 +649,7 @@ type InventoryPage = (Vec<crate::workspaces::Entry>, Option<String>);
 struct Chrome {
     branch: Option<String>,
     agents: Option<Vec<Value>>,
-    providers: Option<Vec<Value>>,
-    models: Option<Vec<Value>>,
+    catalog: io::Result<crate::model::ProviderCatalog>,
     commands: Option<Vec<Value>>,
     skills: Option<Vec<Value>>,
     default: Option<Value>,
@@ -658,11 +670,10 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
             .ok()
         }
     };
-    let (branch, agents, providers, models, default, commands, skills) = tokio::join!(
+    let (branch, agents, catalog, default, commands, skills) = tokio::join!(
         list("vcs.branch"),
         list("agent.list"),
-        list("provider.list"),
-        list("model.list"),
+        crate::model::refresh_provider_catalog(client, location),
         list("model.default"),
         list("command.list"),
         list("skill.list"),
@@ -673,8 +684,7 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
     Chrome {
         branch: branch.and_then(|value| wire::field(&value["data"], "current").map(str::to_owned)),
         agents: items(agents),
-        providers: items(providers),
-        models: items(models),
+        catalog,
         commands: items(commands),
         skills: items(skills),
         default: default.map(|mut value| value["data"]["selection"].take()),
@@ -1102,32 +1112,119 @@ impl App {
             self.prompt_history = None;
             self.history_draft = None;
         }
-        if submission.prompt.stage_files {
+        self.upload = None;
+        if submission.prompt.stage_files
+            && let Some(session) = self.id.clone()
+        {
             submission.state = SendState::Uploading;
+            self.upload_attempt = self.upload_attempt.wrapping_add(1);
+            self.upload = Some(PendingUpload {
+                session,
+                location: self.location.clone(),
+                restarted: false,
+                job: None,
+            });
         }
         self.receipt = Some(submission);
         self.busy = Some(Mutation::Admitted);
     }
 
-    fn upload_settled(
-        &mut self,
-        id: &str,
-        epoch: &str,
-        submission_id: &str,
-        result: io::Result<Vec<Value>>,
-    ) -> Option<Call> {
-        if self.id.as_deref() != Some(id) || self.epoch != epoch {
+    fn current_upload(&self, attempt: u64) -> bool {
+        self.online
+            && self.upload_attempt == attempt
+            && self.busy == Some(Mutation::Admitted)
+            && self.upload.as_ref().is_some_and(|upload| {
+                self.id.as_ref() == Some(&upload.session) && self.location == upload.location
+            })
+            && self.receipt.as_ref().is_some_and(|receipt| {
+                receipt.state == SendState::Uploading && receipt.epoch == self.epoch
+            })
+    }
+
+    fn upload_failed(&mut self, reason: impl Into<String>) {
+        if let Some(receipt) = &mut self.receipt {
+            if receipt.state == SendState::Uploading {
+                self.busy = None;
+            }
+            receipt.state = SendState::Rejected;
+            self.send_error = Some(reason.into());
+        }
+    }
+
+    fn upload_disconnected(&mut self, now: Instant) {
+        let Some(upload) = &mut self.upload else {
+            return;
+        };
+        if let Some(job) = upload.job.take() {
+            job.abort();
+        }
+        let Some(receipt) = &mut self.receipt else {
+            return;
+        };
+        if receipt.state != SendState::Uploading {
+            return;
+        }
+        if upload.restarted {
+            self.upload_failed(
+                "Connection lost again while uploading attachments; prompt was not sent",
+            );
+        } else {
+            receipt.state = SendState::AwaitingUploadReconnect(now + UPLOAD_RECONNECT_TIMEOUT);
+        }
+    }
+
+    fn expire_upload_reconnect(&mut self, now: Instant) {
+        if self.receipt.as_ref().is_some_and(|receipt| {
+            matches!(receipt.state, SendState::AwaitingUploadReconnect(until) if now >= until)
+        }) {
+            self.upload_failed("Could not reconnect in time to upload attachments; prompt was not sent");
+        }
+    }
+
+    fn resume_upload(&mut self) -> bool {
+        self.expire_upload_reconnect(Instant::now());
+        let (Some(upload), Some(receipt)) = (&self.upload, &self.receipt) else {
+            return false;
+        };
+        if !matches!(receipt.state, SendState::AwaitingUploadReconnect(_)) || !self.can_write() {
+            return false;
+        }
+        if receipt.epoch != self.epoch
+            || self.id.as_ref() != Some(&upload.session)
+            || self.location != upload.location
+        {
+            self.upload_failed("The connection target changed; prompt was not sent");
+            return false;
+        }
+        if self.transcript.info["time"]["archived"].is_number() {
+            self.upload_failed("This Session is archived; prompt was not sent");
+            return false;
+        }
+        if !self.forms_fresh || !self.decisions.is_empty() {
+            return false;
+        }
+        let upload = self.upload.as_mut().expect("upload awaiting reconnect");
+        let receipt = self
+            .receipt
+            .as_mut()
+            .expect("upload receipt awaiting reconnect");
+        upload.restarted = true;
+        receipt.state = SendState::Uploading;
+        self.upload_attempt = self.upload_attempt.wrapping_add(1);
+        self.busy = Some(Mutation::Admitted);
+        true
+    }
+
+    fn upload_settled(&mut self, attempt: u64, result: io::Result<Vec<Value>>) -> Option<Call> {
+        if !self.current_upload(attempt) {
             return None;
         }
-        let submission = self.receipt.as_mut().filter(|receipt| {
-            receipt.id == submission_id && receipt.state == SendState::Uploading
-        })?;
+        self.upload.as_mut()?.job = None;
+        let submission = self.receipt.as_mut()?;
         match result {
             Ok(mut files) => {
                 if files.len() != submission.prompt.files.len() {
-                    submission.state = SendState::Rejected;
-                    self.busy = None;
-                    self.send_error = Some("Attachment upload was not confirmed".into());
+                    self.upload_failed("Attachment upload was not confirmed");
                     return None;
                 }
                 for (file, mention) in files.iter_mut().zip(&submission.prompt.mentions) {
@@ -1135,12 +1232,11 @@ impl App {
                 }
                 submission.prompt.uploaded.extend(files);
                 submission.state = SendState::Admitting;
-                Some(submission.admission(id))
+                let upload = self.upload.take()?;
+                Some(submission.admission(&upload.session))
             }
             Err(error) => {
-                self.busy = None;
-                submission.state = SendState::Rejected;
-                self.send_error = Some(format!("Attachment upload failed: {error}"));
+                self.upload_failed(format!("Attachment upload failed: {error}"));
                 None
             }
         }
@@ -1352,6 +1448,9 @@ impl App {
             forms_fresh: false,
             decision_draft: None,
             receipt: None,
+            upload: None,
+            upload_attempt: 0,
+            parked_uploads: BTreeMap::new(),
             receipt_refreshed: false,
             send_error: None,
             leader: None,
@@ -1765,8 +1864,12 @@ impl App {
             self.modal = Modal::None;
             return;
         }
+        self.park_upload();
         self.draft.reset_edit_history();
         if let Some(previous) = self.id.replace(id.clone()) {
+            if self.composer.tab == Some(crate::composer::Tab::Subagents) {
+                self.composer.tab = None;
+            }
             self.saved.insert(
                 previous.clone(),
                 std::mem::replace(&mut self.draft, Editor::tracked()),
@@ -1780,6 +1883,16 @@ impl App {
             self.draft = draft;
         }
         self.reset();
+        if self
+            .parked_uploads
+            .get(&id)
+            .is_some_and(|(upload, _, _)| upload.location == self.location)
+            && let Some((upload, receipt, error)) = self.parked_uploads.remove(&id)
+        {
+            self.upload = Some(upload);
+            self.receipt = Some(receipt);
+            self.send_error = Some(error);
+        }
         self.selection = Selection::Exact(id);
     }
 
@@ -1794,6 +1907,7 @@ impl App {
     }
 
     fn landing(&mut self) {
+        self.park_upload();
         self.draft.reset_edit_history();
         if let Some(previous) = self.id.take() {
             self.saved.insert(
@@ -1806,6 +1920,28 @@ impl App {
         self.mcp.clear();
         self.reset();
         self.selection = Selection::Home;
+    }
+
+    fn park_upload(&mut self) {
+        let Some(mut upload) = self.upload.take() else {
+            return;
+        };
+        if let Some(job) = upload.job.take() {
+            job.abort();
+        }
+        if let Some(mut receipt) = self.receipt.take() {
+            if receipt.state == SendState::Uploading {
+                self.busy = None;
+            }
+            if receipt.state != SendState::Uncertain {
+                receipt.state = SendState::Rejected;
+            }
+            let error = self.send_error.take().unwrap_or_else(|| {
+                "Left the Session before attachments finished uploading; prompt was not sent".into()
+            });
+            self.parked_uploads
+                .insert(upload.session.clone(), (upload, receipt, error));
+        }
     }
 
     fn apply_inline_projects(&mut self, snapshot: &crate::projects::Snapshot) {
@@ -2011,15 +2147,9 @@ impl App {
         self.clipboard_pending = false;
         self.clipboard_notice = None;
         let operation = self.busy.take();
+        self.upload_disconnected(Instant::now());
         if let Some(submission) = &mut self.receipt {
             match submission.state {
-                SendState::Uploading => {
-                    submission.state = SendState::Rejected;
-                    self.send_error = Some(
-                        "Disconnected before the attachment upload finished; prompt was not sent"
-                            .into(),
-                    );
-                }
                 SendState::Admitting | SendState::Waking => submission.state = SendState::Uncertain,
                 _ => {}
             }
@@ -4262,6 +4392,18 @@ impl App {
             }
             Command::DiscardSend => {
                 if self.has_send_recovery() {
+                    if self
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.state == SendState::Uploading)
+                    {
+                        self.busy = None;
+                    }
+                    if let Some(upload) = self.upload.take()
+                        && let Some(job) = upload.job
+                    {
+                        job.abort();
+                    }
                     self.receipt = None;
                     self.send_error = None;
                     self.status(
@@ -4891,6 +5033,28 @@ impl App {
     }
 
     fn reconcile_receipt(&mut self, authoritative: bool) {
+        if self.upload.is_some() {
+            if (authoritative || self.fresh)
+                && self.receipt.as_ref().is_some_and(|receipt| {
+                    self.transcript.pending(&receipt.id).is_some()
+                        || self.transcript.find(&receipt.id).is_some()
+                })
+            {
+                if let Some(job) = self.upload.as_mut().and_then(|upload| upload.job.take()) {
+                    job.abort();
+                }
+                if let Some(receipt) = self.receipt.as_mut() {
+                    if receipt.state == SendState::Uploading {
+                        self.busy = None;
+                    }
+                    receipt.state = SendState::Uncertain;
+                }
+                self.receipt_refreshed = false;
+                self.send_error =
+                    Some("A prompt with this ID already exists; not resending".into());
+            }
+            return;
+        }
         if let Some(receipt) = &mut self.receipt {
             if self.transcript.find(&receipt.id).is_some_and(|message| {
                 message["type"] == "user"
@@ -4940,9 +5104,13 @@ impl App {
     }
 
     pub(crate) fn has_send_recovery(&self) -> bool {
-        self.busy.is_none()
-            && self.receipt.as_ref().is_some_and(|receipt| {
-                matches!(receipt.state, SendState::Rejected | SendState::Uncertain)
+        self.receipt
+            .as_ref()
+            .is_some_and(|receipt| match receipt.state {
+                SendState::Uploading => self.upload.is_some(),
+                SendState::AwaitingUploadReconnect(_) => true,
+                SendState::Rejected | SendState::Uncertain => self.busy.is_none(),
+                _ => false,
             })
     }
 
@@ -4954,9 +5122,13 @@ impl App {
         self.receipt
             .as_ref()
             .is_some_and(|receipt| match receipt.state {
-                SendState::Rejected => true,
+                SendState::Rejected => self.upload.as_ref().is_none_or(|upload| {
+                    self.id.as_ref() == Some(&upload.session) && self.location == upload.location
+                }),
                 SendState::Uncertain
-                    if self.receipt_refreshed && receipt.prompt.skill.is_none() =>
+                    if self.upload.is_none()
+                        && self.receipt_refreshed
+                        && receipt.prompt.skill.is_none() =>
                 {
                     if let Some(admitted) = &receipt.admitted {
                         self.transcript.pending(&receipt.id).is_some_and(|pending| {
@@ -5166,6 +5338,7 @@ async fn while_waiting<F: Future>(
             output=&mut future=>return Ok(Some(output)),
             event=terminal.event(ticks)=>{
                 let event=event?;
+                app.expire_upload_reconnect(Instant::now());
                 if event.tick && (app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false) {app.attention_player.apply(crate::attention::Effect::Stop);}
                 let dimensions=terminal.size()?;
                 app.presentation_time.get_or_insert_with(epoch_millis);
@@ -5616,14 +5789,7 @@ fn launch_submission(
         .as_ref()
         .expect("receipt installed before dispatch");
     if stage {
-        let client = client.clone();
-        let epoch = receipt.epoch.clone();
-        let id = receipt.id.clone();
-        let files = receipt.prompt.files.clone();
-        jobs.spawn(async move {
-            let result = crate::clipboard::upload(&client, &session, &files).await;
-            Reply::Uploaded(session, epoch, id, result)
-        });
+        spawn_upload(app, jobs, client);
         return;
     }
     write(
@@ -5632,6 +5798,20 @@ fn launch_submission(
         Mutation::Admitted,
         receipt.admission(&session),
     );
+}
+
+fn spawn_upload(app: &mut App, jobs: &mut JoinSet<Reply>, client: &Client) {
+    let (Some(upload), Some(receipt)) = (&mut app.upload, &app.receipt) else {
+        return;
+    };
+    let attempt = app.upload_attempt;
+    let session = upload.session.clone();
+    let files = receipt.prompt.files.clone();
+    let client = client.clone();
+    upload.job = Some(jobs.spawn(async move {
+        let result = crate::clipboard::upload(&client, &session, &files).await;
+        Reply::Uploaded(attempt, result)
+    }));
 }
 
 fn editor_context_call(session: &str, id: String, text: String) -> Call {
@@ -6130,6 +6310,9 @@ async fn connected(
             syncing = true;
             app.fresh = false;
         }
+        if app.resume_upload() {
+            spawn_upload(app, &mut jobs, client);
+        }
         if app.can_write() {
             if let Some(id) = app.id.clone()
                 && let Some(change) = app.setup_autonomy.remove(&id)
@@ -6282,10 +6465,17 @@ async fn connected(
                 service_jobs(&mut jobs, client, &app.location, requests);
             }
             result=jobs.join_next(), if !jobs.is_empty()=>{
-                let Some(Ok(result))=result else {return Ok(Flow::Lost);};
+                let result = match result {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) if error.is_cancelled() => continue,
+                    _ => return Ok(Flow::Lost),
+                };
                 match result {
-                    Reply::Uploaded(id,epoch,submission,result)=>{
-                        if let Some(call)=app.upload_settled(&id,&epoch,&submission,result) {
+                    Reply::Uploaded(attempt,result)=>{
+                        if app.current_upload(attempt) && result.as_ref().is_err_and(|error| error.kind()==io::ErrorKind::ConnectionAborted) {
+                            return Ok(Flow::Lost);
+                        }
+                        if let Some(call)=app.upload_settled(attempt,result) {
                             write(&mut jobs,client,Mutation::Admitted,call);
                         }
                     }
@@ -6339,10 +6529,9 @@ async fn connected(
                     Reply::Chrome(data)=>{
                         reading_chrome = false;
                         app.branch = data.branch;
-                        app.catalog.settle(data.agents.is_some() && data.models.is_some() && data.default.is_some(), data.default);
+                        app.catalog.settle(data.agents.is_some() && data.catalog.is_ok() && data.default.is_some(), data.default);
                         if let Some(agents) = data.agents { app.agents = agents; }
-                        if let Some(providers) = data.providers { app.providers = providers; }
-                        if let Some(models) = data.models { app.models = models; }
+                        match data.catalog { Ok(catalog) => { app.providers = catalog.providers; app.models = catalog.models; }, Err(error) => app.status(format!("Model catalog unavailable: {error}"), true) }
                         if let Some(commands) = data.commands { app.commands = commands; }
                         if let Some(skills) = data.skills { app.skill_catalog = skills; }
                     }
@@ -6885,7 +7074,7 @@ async fn connected(
                         Action::Create(_)=>app.status("Waiting for Location or Session state; no Session was created",false),
                         Action::Home(directory)=>return Ok(Flow::Home(directory)),
                         Action::Landing=>{
-                            if app.receipt.as_ref().is_some_and(|item|!matches!(item.state,SendState::Sent)) {
+                            if app.upload.is_none() && app.receipt.as_ref().is_some_and(|item|!matches!(item.state,SendState::Sent)) {
                                 app.status("Resolve the current send receipt before switching Sessions",true);
                             } else {
                                 return Ok(Flow::Landing);
@@ -7288,6 +7477,279 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
+    async fn staged_prompt_recovers_after_upload_disconnect() {
+        use ycoding_client::Domain;
+        let mut app = staged_prompt_app();
+        let first = app.upload_attempt;
+        let files = app.receipt.as_ref().unwrap().prompt.files.clone();
+        let original_text = app.receipt.as_ref().unwrap().text().to_owned();
+        let mut chunks = 0;
+        let mut old_ids = BTreeSet::new();
+        let interrupted = crate::clipboard::upload_with(&files, |request| {
+            let Domain::Object(request) = request else {
+                panic!("upload request")
+            };
+            let Domain::Object(payload) = &request[0].1 else {
+                panic!("upload payload")
+            };
+            old_ids.insert(upload_chunk_id(payload));
+            chunks += 1;
+            std::future::ready(if chunks == 1 {
+                Ok(wire::encode(json!({"received":21_000})))
+            } else {
+                Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+            })
+        })
+        .await;
+        assert_eq!(chunks, 2);
+        assert!(interrupted.is_err());
+        app.disconnected("Connection lost");
+        let frame = image_frame(&app);
+        assert!(frame.contains("Waiting to reconnect"), "{frame}");
+        assert!(frame.contains("clipboard.png"));
+        assert!(frame.contains("notes.txt"));
+        assert!(!app.resume_upload());
+
+        app.draft.insert("separate draft");
+        app.online = true;
+        assert!(!app.resume_upload());
+        establish_staged_prompt(&mut app);
+        assert!(!app.resume_upload());
+        app.forms_fresh = true;
+        assert!(app.resume_upload());
+        assert!(!app.resume_upload());
+        let second = app.upload_attempt;
+        let retained = app.receipt.as_ref().unwrap().prompt.files.clone();
+        assert_eq!(*retained, *files);
+        assert!(
+            app.upload_settled(first, Ok(vec![json!("stale")]))
+                .is_none()
+        );
+
+        let mut chunks = BTreeMap::<String, Vec<u8>>::new();
+        let uploaded = crate::clipboard::upload_with(&retained, |request| {
+            let Domain::Object(request) = request else {
+                panic!("upload request")
+            };
+            let Domain::Object(payload) = &request[0].1 else {
+                panic!("upload payload")
+            };
+            let id = upload_chunk_id(payload);
+            assert!(!old_ids.contains(&id));
+            let mut data = None;
+            let mut offset = None;
+            let mut last = None;
+            for (name, value) in payload {
+                match (String::from_utf16(name).unwrap().as_str(), value) {
+                    ("data", Domain::Bytes(bytes)) => data = Some(bytes),
+                    ("offset", Domain::Number(value)) => offset = Some(*value),
+                    ("last", Domain::Bool(value)) => last = Some(*value),
+                    _ => {}
+                }
+            }
+            let accumulated = chunks.entry(id.clone()).or_default();
+            assert_eq!(offset, Some(accumulated.len() as f64));
+            accumulated.extend(data.unwrap());
+            let reply = if last.unwrap() {
+                json!({"uri":format!("ycoding-upload://{id}")})
+            } else {
+                json!({"received":accumulated.len()})
+            };
+            std::future::ready(Ok(wire::encode(reply)))
+        })
+        .await
+        .unwrap();
+        let admission = app.upload_settled(second, Ok(uploaded.clone())).unwrap();
+        assert_eq!(admission.operation, "session.prompt");
+        assert_eq!(admission.scope, Scope::Session("ses_test".into()));
+        let payload = image_wire(admission);
+        assert_eq!(payload["id"], "msg_image");
+        assert_eq!(payload["delivery"], "queue");
+        assert_eq!(payload["resume"], false);
+        assert_eq!(payload["text"], original_text);
+        for (index, file) in files.iter().enumerate() {
+            let sent = &payload["files"][index];
+            assert_eq!(sent["name"], file.name);
+            let id = sent["uri"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("ycoding-upload://")
+                .unwrap();
+            assert_eq!(chunks[id], file.bytes);
+        }
+        assert!(app.upload_settled(second, Ok(uploaded)).is_none());
+        assert_eq!(app.draft.text(), "separate draft");
+        app.disconnected("Admission acknowledgement lost");
+        establish_staged_prompt(&mut app);
+        assert!(!app.resume_upload());
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Uncertain);
+    }
+
+    #[cfg(unix)]
+    fn upload_chunk_id(payload: &[(Vec<u16>, ycoding_client::Domain)]) -> String {
+        let (_, ycoding_client::Domain::Text(id)) = payload
+            .iter()
+            .find(|(name, _)| String::from_utf16(name).unwrap() == "uploadID")
+            .unwrap()
+        else {
+            panic!("upload identity")
+        };
+        String::from_utf16(id).unwrap()
+    }
+
+    fn staged_prompt_app() -> App {
+        let mut app = image_app("Review ");
+        let mut files = app.draft.attachments();
+        files[0].bytes.resize(42_001, 0xA5);
+        files.push(crate::clipboard::File {
+            name: "notes.txt".into(),
+            mime: "text/plain",
+            bytes: b"original notes".to_vec(),
+        });
+        app.draft.clear();
+        app.draft.insert("Review ");
+        app.paste_content(crate::clipboard::Content::Files(files));
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Queue, &[], &[]).unwrap();
+        assert!(prompt.stage_files);
+        app.begin_submission(
+            Submission {
+                id: "msg_image".into(),
+                prompt,
+                state: SendState::Admitting,
+                epoch: app.epoch.clone(),
+                admitted: None,
+            },
+            true,
+        );
+        app
+    }
+
+    fn establish_staged_prompt(app: &mut App) {
+        let epoch = app.epoch.clone();
+        let id = app.id.clone().unwrap();
+        app.establish(Synchronized {
+            snapshot: json!({"sourceEpoch":epoch,"session":{"id":id,"location":{"directory":app.location.directory}},
+                "watermark":{"aggregateID":id,"seq":0},"messages":[]}),
+            autonomy: Value::Null,
+            pending: Vec::new(),
+            decisions: Vec::new(),
+            running: false,
+        }, &epoch, &id).unwrap();
+    }
+
+    #[test]
+    fn staged_prompt_does_not_restart_after_target_change_or_reconnect_deadline() {
+        for change in ["epoch", "location", "deadline"] {
+            let mut app = staged_prompt_app();
+            app.disconnected("Connection lost");
+            let SendState::AwaitingUploadReconnect(deadline) = app.receipt.as_ref().unwrap().state
+            else {
+                panic!("upload must await reconnect");
+            };
+            match change {
+                "epoch" => app.epoch = "different runtime".into(),
+                "location" => app.location.directory = "/elsewhere".into(),
+                "deadline" => app.expire_upload_reconnect(deadline),
+                _ => unreachable!(),
+            }
+            app.online = true;
+            establish_staged_prompt(&mut app);
+            app.forms_fresh = true;
+            assert!(!app.resume_upload(), "{change}");
+            assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Rejected);
+            assert_eq!(app.can_retry_send(), change != "location");
+            assert!(
+                app.send_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("prompt was not sent")
+            );
+        }
+    }
+
+    #[test]
+    fn staged_prompt_resumes_only_once_and_can_be_discarded_while_pending() {
+        let mut app = staged_prompt_app();
+        app.disconnected("Connection lost");
+        app.online = true;
+        establish_staged_prompt(&mut app);
+        app.forms_fresh = true;
+        assert!(app.resume_upload());
+        let restarted = app.upload_attempt;
+        app.disconnected("Connection lost again");
+        app.online = true;
+        establish_staged_prompt(&mut app);
+        app.forms_fresh = true;
+        assert!(!app.resume_upload());
+        assert!(app.upload_settled(restarted, Ok(vec![])).is_none());
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Rejected);
+        assert!(app.can_retry_send());
+
+        for disconnected in [true, false] {
+            let mut app = staged_prompt_app();
+            let attempt = app.upload_attempt;
+            if disconnected {
+                app.disconnected("Connection lost");
+            }
+            assert!(app.has_send_recovery());
+            assert!(!app.can_retry_send());
+            app.draft.insert("another draft");
+            assert!(matches!(app.run(Command::DiscardSend, 110), Action::None));
+            assert_eq!(app.draft.text(), "another draft");
+            assert!(app.receipt.is_none());
+            assert!(app.busy.is_none());
+            app.online = true;
+            establish_staged_prompt(&mut app);
+            app.forms_fresh = true;
+            assert!(!app.resume_upload());
+            assert!(app.upload_settled(attempt, Ok(vec![])).is_none());
+        }
+    }
+
+    #[test]
+    fn staged_prompt_is_retained_without_resending_after_leaving_its_session() {
+        let mut app = staged_prompt_app();
+        let attempt = app.upload_attempt;
+        let files = app.receipt.as_ref().unwrap().prompt.files.clone();
+        app.disconnected("Connection lost");
+        app.draft.insert("other unsent text");
+        app.landing();
+        assert!(app.receipt.is_none());
+        app.switch("ses_new".into());
+        app.online = true;
+        establish_staged_prompt(&mut app);
+        app.forms_fresh = true;
+        assert!(!app.resume_upload());
+        assert!(app.upload_settled(attempt, Ok(vec![])).is_none());
+
+        app.switch("ses_test".into());
+        establish_staged_prompt(&mut app);
+        assert!(!app.resume_upload());
+        let receipt = app.retry_receipt().unwrap();
+        assert_eq!(receipt.id, "msg_image");
+        assert_eq!(*receipt.prompt.files, *files);
+        assert_eq!(app.draft.text(), "other unsent text");
+    }
+
+    #[test]
+    fn staged_prompt_does_not_resend_an_id_already_visible_after_reconnect() {
+        let mut app = staged_prompt_app();
+        app.disconnected("Connection lost");
+        app.online = true;
+        establish_staged_prompt(&mut app);
+        app.forms_fresh = true;
+        app.transcript.record_pending(
+            json!({"id":"msg_image","sessionID":"ses_test","type":"user",
+            "delivery":"queue","data":{"text":"different prompt"}}),
+        );
+        app.reconcile_receipt(true);
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Uncertain);
+        assert!(!app.resume_upload());
+        assert!(!app.can_retry_send());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
     async fn image_upload_failure_renders_the_receipt_and_retries_beside_a_new_draft() {
         use ycoding_client::Domain;
         use ycoding_protocol::{domain_json, limits};
@@ -7312,9 +7774,7 @@ mod tests {
         app.begin_submission(submission, true);
         assert!(
             app.upload_settled(
-                "ses_test",
-                &epoch,
-                "msg_image",
+                app.upload_attempt,
                 Err(io::Error::other("Upload limit exceeded"))
             )
             .is_none()
@@ -7395,7 +7855,7 @@ mod tests {
         assert_eq!(pieces, 2);
         app.begin_submission(receipt, false);
         let call = app
-            .upload_settled("ses_test", &epoch, "msg_image", Ok(uploaded))
+            .upload_settled(app.upload_attempt, Ok(uploaded))
             .unwrap();
         let payload = image_wire(call);
         assert_eq!(payload["id"], "msg_image");
@@ -7407,10 +7867,7 @@ mod tests {
                 .starts_with("ycoding-upload://")
         );
         assert_eq!(app.draft.text(), "new independent draft");
-        assert!(
-            app.upload_settled("ses_test", &epoch, "msg_image", Ok(vec![]))
-                .is_none()
-        );
+        assert!(app.upload_settled(app.upload_attempt, Ok(vec![])).is_none());
     }
 
     #[test]
@@ -8020,12 +8477,41 @@ mod tests {
             },
             Selection::Exact("ses_parent".into()),
         );
-        app.composer.tab = Some(crate::composer::Tab::Subagents);
+        let size = (110, 30);
+        app.online = true;
+        app.fresh = true;
+        assert!(matches!(app.edit(Key::Down, size), Action::None));
+        assert_eq!(app.composer.tab, Some(crate::composer::Tab::Subagents));
+        let Some(crate::composer::Op::Tasks {
+            parent,
+            top,
+            generation,
+            ..
+        }) = crate::composer::due(&mut app)
+        else {
+            panic!("Team task read");
+        };
+        crate::composer::apply(
+            &mut app,
+            crate::composer::Outcome::Tasks(
+                parent,
+                top,
+                generation,
+                Ok((
+                    json!({"data":[{"sessionID":"ses_child","parentID":"ses_parent","agent":"worker","state":"running"}],"summary":{"total":1},"cursor":{}}),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
         app.draft.insert("parent draft");
-        app.switch("ses_child".into());
+        let Action::Switch(child) = app.edit(Key::Enter, size) else {
+            panic!("selecting the worker should switch Sessions");
+        };
+        assert_eq!(child, "ses_child");
+        app.switch(child);
         assert!(app.composer.tab.is_none());
         app.switch("ses_parent".into());
-        assert_eq!(app.composer.tab, Some(crate::composer::Tab::Subagents));
+        assert!(app.composer.tab.is_none());
         assert_eq!(app.draft.text(), "parent draft");
     }
 
@@ -9052,6 +9538,7 @@ mod tests {
         app.draft.clear();
         let size = (80, 24);
         let now = Instant::now();
+        let footer = view::frame(&app, size).lines.last().unwrap().text.clone();
 
         for _ in 0..8 {
             assert!(matches!(
@@ -9068,13 +9555,13 @@ mod tests {
             Action::None
         ));
         assert_eq!(app.quit_hint(now), Some("Press Ctrl+C again to exit"));
+        let frame = view::frame(&app, size);
+        assert_eq!(frame.lines.last().unwrap().text, footer);
         assert!(
-            view::frame(&app, size)
+            frame
                 .lines
-                .last()
-                .unwrap()
-                .text
-                .contains("Press Ctrl+C")
+                .iter()
+                .any(|line| line.text.contains("Press Ctrl+C"))
         );
         let later = now + Duration::from_secs(3);
         assert!(app.quit_hint(later).is_none());
@@ -10826,14 +11313,14 @@ mod tests {
             epoch: app.epoch.clone(),
             admitted: None,
         };
-        let epoch = app.epoch.clone();
+        let epoch = submission.epoch.clone();
         let mut mentions = submission.prompt.mentions.clone();
         let mut submission = submission;
         submission.prompt.stage_files = true;
         submission.prompt.uploaded.clear();
         app.begin_submission(submission, true);
         let call = app
-            .upload_settled("ses_test", &epoch, "msg_test", Ok(uploaded))
+            .upload_settled(app.upload_attempt, Ok(uploaded))
             .unwrap();
         assert_eq!(call.operation, "session.prompt");
         assert_eq!(
@@ -11046,6 +11533,7 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.online = true;
         app.epoch = "old".into();
         app.draft.insert("hello ");
         app.draft.attach(vec![crate::clipboard::File {
@@ -11065,13 +11553,8 @@ mod tests {
         submission.prompt.uploaded.clear();
         app.begin_submission(submission, true);
         assert!(
-            app.upload_settled(
-                "ses_test",
-                "old",
-                "msg_original",
-                Err(io::Error::other("refused"))
-            )
-            .is_none()
+            app.upload_settled(app.upload_attempt, Err(io::Error::other("refused")))
+                .is_none()
         );
         assert_eq!(
             app.receipt.as_ref().unwrap().prompt.files[0].bytes,

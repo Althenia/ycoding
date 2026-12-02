@@ -583,11 +583,34 @@ async fn model_profiles_defaults_and_unavailable_preferences_preserve_canonical_
             .await
             .unwrap();
         let mut catalog = base_catalog();
+        let personal = world()
+            .core
+            .credentials
+            .create(
+                "catalog-personal".into(),
+                "fixture-auth".into(),
+                Some("Personal".into()),
+                Secret::new(
+                    credential::Value::Key(credential::Key {
+                        key: "synthetic-personal".into(),
+                        metadata: None,
+                    })
+                    .encode(),
+                )
+                .unwrap(),
+                2,
+            )
+            .await
+            .unwrap();
         catalog.account_update(
             &work,
             provider::Id("fixture".into()),
             catalog.providers[0].models.clone(),
         );
+        let mut personal_models = catalog.providers[0].models.clone();
+        personal_models[0].limit.context =
+            ycoding_core::ycoding_schema::schema::Int::new(200_000).unwrap();
+        catalog.account_update(&personal, provider::Id("fixture".into()), personal_models);
         catalog.set_default(Some(ycoding_core::ycoding_schema::model::Ref {
             provider_id: provider::Id("fixture".into()),
             id: "code".into(),
@@ -610,6 +633,35 @@ async fn model_profiles_defaults_and_unavailable_preferences_preserve_canonical_
         )
         .await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let limits: v5::ModelProfileLimitsResult = ask(
+            &mut client,
+            "model.profileLimits",
+            location_scope("/project"),
+            v5::ModelProfileLimitsRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        assert_eq!(
+            limits
+                .data
+                .items
+                .iter()
+                .find(|p| units(&p.profile) == "Work")
+                .unwrap()
+                .context,
+            Some(4096)
+        );
+        assert_eq!(
+            limits
+                .data
+                .items
+                .iter()
+                .find(|p| units(&p.profile) == "Personal")
+                .unwrap()
+                .context,
+            Some(200_000)
+        );
         let defaults: v5::ModelDefaultResult = ask(
             &mut client,
             "model.default",

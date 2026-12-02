@@ -16,6 +16,16 @@ export const makeModelGroup = <
 ) =>
   HttpApiGroup.make("server.model")
     .add(
+      HttpApiEndpoint.get("model.profileLimits", "/api/model/profile-limits", {
+        query: LocationQuery,
+        success: Location.response(Schema.Array(Model.ProfileLimit)),
+        error: ServiceUnavailableError,
+      })
+        .middleware(catalogLocationMiddleware)
+        .annotateMerge(locationQueryOpenApi)
+        .annotateMerge(OpenApi.annotations({ identifier: "model.profileLimits", summary: "List model profile limits" })),
+    )
+    .add(
       HttpApiEndpoint.get("model.list", "/api/model", {
         query: LocationQuery,
         success: Location.response(Schema.Array(Model.Info)),

@@ -113,6 +113,7 @@ struct CachedMessage {
     time: Option<u64>,
     receipt: Option<(String, Color, bool)>,
     active_part: Option<String>,
+    todo_key: Option<(bool, Option<String>)>,
     markdown: crate::message::MarkdownCache,
     lines: Arc<[Line]>,
 }
@@ -154,6 +155,7 @@ pub(crate) fn captured_picker_rows(
 }
 
 fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
+    let latest_todo = crate::message::latest_todo(&app.transcript.messages);
     let mut messages = app.transcript.messages.iter().collect::<Vec<_>>();
     for entry in crate::recall::resident_entries(app) {
         let created = entry["time"]["created"].as_u64().unwrap_or_default();
@@ -291,12 +293,23 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             let receipt = crate::message::receipt(app, message);
             (receipt.label, receipt.color, receipt.retry)
         });
+        let todo_key = message["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(crate::message::completed_todo))
+            .then(|| {
+                (
+                    latest_todo.is_some(),
+                    latest_todo
+                        .and_then(|(message, part)| (message == id).then(|| part.to_owned())),
+                )
+            });
         let cached = cache.messages.get(id).filter(|entry| {
             message["type"] != "compaction"
                 && entry.message == *message
                 && entry.closing == closing
                 && entry.time == time
                 && entry.receipt == receipt
+                && entry.todo_key == todo_key
                 && entry.active_part.as_deref() == selected.map(|found| found.part.as_str())
         });
         let lines = if let Some(entry) = cached {
@@ -313,7 +326,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 (root, closing),
                 now,
                 width,
-                selected,
+                (selected, latest_todo),
                 &mut markdown,
             )
             .into();
@@ -325,6 +338,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                     time,
                     receipt,
                     active_part: selected.map(|found| found.part.clone()),
+                    todo_key,
                     markdown,
                     lines: Arc::clone(&lines),
                 },
@@ -463,7 +477,7 @@ fn message_lines(
     (root, closing): (bool, bool),
     now: u64,
     width: usize,
-    active_find: Option<&crate::find::Match>,
+    (active_find, latest_todo): (Option<&crate::find::Match>, Option<(&str, &str)>),
     markdown_cache: &mut crate::message::MarkdownCache,
 ) -> Vec<Line> {
     let width = width + 2;
@@ -474,6 +488,7 @@ fn message_lines(
         now,
         still: app.transcript.still || !app.settings.animations(),
         active_find,
+        latest_todo,
         markdown_cache,
     };
     match field(message, "type") {
@@ -1146,10 +1161,14 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     if let Some(age) = reconnect {
         frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
     }
-    if let Some(hint) = app.quit_hint(now)
-        && let Some(footer) = frame.lines.last_mut()
-    {
-        *footer = Line::new(terminal::trim_cells(hint, size.0), Ink::Warning);
+    if let Some(hint) = app.quit_hint(now) {
+        crate::actions::overlay_toast(
+            &mut frame,
+            size,
+            crate::actions::Variant::Warning,
+            None,
+            hint,
+        );
     }
     if crate::system::mode(app) == "light" {
         crate::theme::apply_light(&mut frame, crate::history::theme(app));
@@ -3305,6 +3324,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn quit_confirmation_uses_the_toast_without_replacing_the_footer() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        let size = (100, 30);
+        let baseline = frame(&app, size);
+        assert_eq!(app.probe(terminal::Key::CtrlCPress, size), "none");
+        let actual = frame(&app, size);
+        assert_eq!(
+            actual.lines.last().unwrap().text,
+            baseline.lines.last().unwrap().text
+        );
+        assert_eq!(actual.cursor, baseline.cursor);
+        assert!(
+            actual
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Press Ctrl+C again to exit"))
+        );
+        assert!(
+            actual
+                .lines
+                .iter()
+                .any(|line| line.text.contains("! Warning"))
+        );
+        assert_eq!(app.probe(terminal::Key::Char('x'), size), "none");
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .all(|line| !line.text.contains("Press Ctrl+C again to exit"))
+        );
+    }
+
+    #[test]
     fn autonomous_panel_centers_reference_cells_and_keeps_home() {
         let mut app = App::new(
             ycoding_client::Location {
@@ -4522,6 +4582,44 @@ mod tests {
     }
 
     #[test]
+    fn cached_transcript_replaces_the_previous_completed_todo() {
+        for parent in [Value::Null, json!("ses_parent")] {
+            let mut app = App::new(
+                ycoding_client::Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
+                crate::launch::Selection::Exact("ses_test".into()),
+            );
+            app.fresh = true;
+            app.transcript.running = true;
+            app.transcript.clock = Some(1000);
+            app.transcript.info = json!({"parentID": parent});
+            app.transcript.messages = vec![
+                json!({"id":"old", "type":"assistant", "content":[{"id":"old-todo", "type":"tool", "name":"todowrite", "state":{"status":"completed", "input":{"todos":[{"content":"Old task", "status":"pending"}]}, "structured":{"todos":[{"content":"Old task", "status":"pending"}]}}}]}),
+                json!({"id":"unrelated", "type":"assistant", "content":[{"type":"text", "text":"Unrelated message"}]}),
+            ];
+            let text = |app: &App| {
+                frame(app, (110, 40))
+                    .lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert!(text(&app).contains("Old task"));
+            let before = app.transcript_layout.borrow().constructed;
+            app.transcript.messages.push(json!({"id":"new", "type":"assistant", "content":[{"id":"new-todo", "type":"tool", "name":"todowrite", "state":{"status":"completed", "input":{"todos":[{"content":"New task", "status":"pending"}]}, "structured":{"todos":[{"content":"New task", "status":"pending"}]}}}]}));
+            let warm = text(&app);
+            assert!(!warm.contains("Old task"));
+            assert!(warm.contains("New task"));
+            assert_eq!(app.transcript_layout.borrow().constructed - before, 2);
+            *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+            assert_eq!(warm, text(&app));
+        }
+    }
+
+    #[test]
     fn cached_transcript_matches_fresh_frames_across_rendering_changes() {
         let mut app = App::new(
             ycoding_client::Location {
@@ -4730,14 +4828,14 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_a".into()),
         );
-        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,false),0,20,None,&mut Default::default()).is_empty());
+        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,false),0,20,(None,None),&mut Default::default()).is_empty());
         let lines = message_lines(
             &app,
             &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"decision","state":{"status":"completed","content":"secret"}},{"type":"text","text":"Reply"}]}),
             (true, false),
             0,
             70,
-            None,
+            (None, None),
             &mut Default::default(),
         );
         let text = lines

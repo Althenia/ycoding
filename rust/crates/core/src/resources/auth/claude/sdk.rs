@@ -25,7 +25,8 @@ const LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Sdk {
-    node: PathBuf,
+    runtime: PathBuf,
+    bun: bool,
     executable: PathBuf,
     module: PathBuf,
     sessions: Arc<Mutex<BTreeMap<ycoding_schema::LosslessString, SessionSlot>>>,
@@ -89,24 +90,108 @@ struct Discovered {
 }
 
 impl Sdk {
-    pub(super) fn from_environment(env: &BTreeMap<String, String>) -> Option<Self> {
+    pub(super) async fn from_environment(
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self, &'static str> {
         // Unix process groups let cancellation stop the SDK and CLI together.
         if !cfg!(unix) {
-            return None;
+            return Err("Claude Code model execution requires macOS or Linux");
         }
-        let path = |name| env.get(name).map(PathBuf::from).filter(|p| p.is_absolute());
-        Some(Self {
-            node: super::executable_on_path(
-                env.get("YCODING_CLAUDE_NODE")
-                    .map_or("node", String::as_str),
-                env,
-            )?,
+        let (program, bun, unavailable) = match env.get("YCODING_CLAUDE_NODE") {
+            Some(node) => (
+                node.as_str(),
+                false,
+                "The configured Node.js executable is unavailable",
+            ),
+            None => ("bun", true, "Bun is unavailable for the Claude Agent SDK"),
+        };
+        let runtime = super::executable_on_path(program, env)
+            .filter(|path| path.is_file())
+            .ok_or(unavailable)?;
+        let module = match env.get("YCODING_CLAUDE_AGENT_SDK") {
+            Some(value) => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() || !path.join("package.json").is_file() {
+                    return Err("YCODING_CLAUDE_AGENT_SDK does not name an installed package");
+                }
+                path
+            }
+            None if bun => {
+                let home = env
+                    .get("HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                    .filter(|home| home.is_absolute() && home.is_dir())
+                    .ok_or("Bun's global SDK installation is unavailable")?;
+                let mut command = tokio::process::Command::new(&runtime);
+                command
+                    .args([
+                        "--no-env-file",
+                        "pm",
+                        "ls",
+                        "--global",
+                        "@anthropic-ai/claude-agent-sdk",
+                    ])
+                    .current_dir("/")
+                    .env_clear()
+                    .env("HOME", home)
+                    .envs(env.iter().filter(|(key, _)| {
+                        matches!(key.as_str(), "XDG_CONFIG_HOME" | "BUN_INSTALL")
+                    }))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                command.process_group(0);
+                let listing = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut child = crate::platform::process::tree::Owned::new(
+                        command.spawn().ok()?,
+                        cfg!(unix),
+                    );
+                    let stdout = child.stdout.take()?;
+                    let mut listing = String::new();
+                    let size = stdout.take(LIMIT).read_to_string(&mut listing).await.ok()?;
+                    if size as u64 == LIMIT || !child.wait().await.ok()?.success() {
+                        return None;
+                    }
+                    Some(listing)
+                })
+                .await
+                .ok()
+                .flatten();
+                let path = listing
+                    .and_then(|listing| {
+                        listing
+                            .lines()
+                            .next()?
+                            .rsplit_once(" node_modules")
+                            .map(|(root, _)| PathBuf::from(root))
+                    })
+                    .filter(|root| root.is_absolute())
+                    .ok_or("Bun's global SDK installation is unavailable")?
+                    .join("node_modules/@anthropic-ai/claude-agent-sdk");
+                if !path.join("package.json").is_file() {
+                    return Err("Claude Agent SDK is not installed in Bun's global packages");
+                }
+                path
+            }
+            None => runtime
+                .parent()
+                .and_then(std::path::Path::parent)
+                .map(|prefix| prefix.join("lib/node_modules/@anthropic-ai/claude-agent-sdk"))
+                .filter(|path| path.join("package.json").is_file())
+                .ok_or("Claude Agent SDK is not installed for the configured Node.js")?,
+        };
+        Ok(Self {
+            runtime,
+            bun,
             executable: env
                 .get("YCODING_CLAUDE_EXECUTABLE")
                 .map(PathBuf::from)
                 .or_else(|| super::executable_on_path("claude", env))
                 .unwrap_or_default(),
-            module: path("YCODING_CLAUDE_AGENT_SDK")?,
+            module,
             sessions: Default::default(),
         })
     }
@@ -118,9 +203,9 @@ impl Sdk {
         mut input: serde_json::Value,
         duration: Duration,
     ) -> Result<serde_json::Value, Error> {
-        let directory = self.bind(source, selected, &mut input).await?;
+        self.bind(source, selected, &mut input).await?;
         tokio::time::timeout(duration, async {
-            let mut process = self.open(directory)?;
+            let mut process = self.open()?;
             process.send(input).await?;
             process.receive().await
         })
@@ -133,7 +218,7 @@ impl Sdk {
         source: &Source,
         selected: &credential::Info,
         input: &mut serde_json::Value,
-    ) -> Result<PathBuf, Error> {
+    ) -> Result<(), Error> {
         let (directory, executable, preflight) =
             source.cli_binding(selected, &self.executable).await?;
         let (major, minor, patch) = preflight.version();
@@ -141,14 +226,17 @@ impl Sdk {
         input["claude"] = json!(executable);
         input["sdk"] = json!(self.module);
         input["version"] = json!(format!("{major}.{minor}.{patch}"));
-        Ok(directory)
+        Ok(())
     }
 
-    fn open(&self, directory: PathBuf) -> Result<AgentProcess, Error> {
-        let mut command = tokio::process::Command::new(&self.node);
+    fn open(&self) -> Result<AgentProcess, Error> {
+        let mut command = tokio::process::Command::new(&self.runtime);
+        if self.bun {
+            command.args(["--no-install", "--no-env-file"]);
+        }
         command
             .args(["--input-type=module", "-e", include_str!("agent.mjs")])
-            .current_dir(directory)
+            .current_dir("/")
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -202,7 +290,8 @@ impl Sdk {
         selected: &credential::Info,
         info: &model::Info,
     ) -> Result<(), Error> {
-        let input = json!({ "model": info.id.as_str(), "resolved": info.model_id.as_str(), "effort": effort(info) });
+        let selector = selector(info).ok_or(Error::ClaudeCliIncompatible)?;
+        let input = json!({ "model": selector, "resolved": info.model_id.as_str(), "effort": effort(info) });
         let mut input = input;
         if effort(info).is_none() {
             input
@@ -224,54 +313,81 @@ impl Sdk {
         &self,
         source: &Source,
         selected: &credential::Info,
+        baseline: &[model::Info],
     ) -> Result<Vec<model::Info>, models_dev::Error> {
         let result = self
             .request(source, selected, json!({}), Duration::from_secs(30))
             .await
             .map_err(|_| models_dev::Error::Request)?;
-        let models: Models =
+        let mut models: Models =
             serde_json::from_value(result).map_err(|_| models_dev::Error::Request)?;
-        let mut ids = std::collections::BTreeSet::new();
+        let mut selectors = BTreeMap::new();
+        for row in &models.models {
+            if row.id.is_empty()
+                || row.name.is_empty()
+                || row.resolved.is_empty()
+                || selectors
+                    .insert(row.id.as_str(), row.resolved.as_str())
+                    .is_some()
+            {
+                return Err(models_dev::Error::InvalidSource);
+            }
+        }
+        let shared = baseline
+            .iter()
+            .filter_map(|model| {
+                let id = model.id.as_str()?;
+                (model.model_id.as_str() == Some(id)
+                    && selectors.get(id).is_none_or(|resolved| *resolved == id))
+                .then_some(id)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
         models
             .models
-            .into_iter()
-            .map(|row| {
-                if row.id.is_empty()
-                    || row.name.is_empty()
-                    || row.resolved.is_empty()
-                    || !ids.insert(row.id.clone())
+            .sort_by(|a, b| (a.id != a.resolved, &a.id).cmp(&(b.id != b.resolved, &b.id)));
+        let mut discovered = BTreeMap::new();
+        for row in models.models {
+            let id = if shared.contains(row.resolved.as_str()) {
+                &row.resolved
+            } else {
+                &row.id
+            };
+            let std::collections::btree_map::Entry::Vacant(entry) = discovered.entry(id.clone())
+            else {
+                continue;
+            };
+            let mut info = empty_model(provider::Id("anthropic".into()), id.clone().into())?;
+            info.name = row.name.into();
+            info.model_id = row.resolved.into();
+            info.package = Some(PACKAGE.into());
+            let mut settings = ycoding_schema::JsonObject::new();
+            settings.insert("claudeAgentSelector".into(), row.id.encode());
+            info.settings = Some(provider::Settings(settings));
+            if let Some(context) = row.context {
+                info.limit.context = ycoding_schema::schema::Int::new(context)
+                    .map_err(|_| models_dev::Error::InvalidSource)?;
+            }
+            info.capabilities.tools = true;
+            info.capabilities.input.push("text".into());
+            info.capabilities.output.push("text".into());
+            let mut efforts = std::collections::BTreeSet::new();
+            for effort in row.efforts {
+                if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+                    && efforts.insert(effort.clone())
                 {
-                    return Err(models_dev::Error::InvalidSource);
+                    let mut settings = ycoding_schema::JsonObject::new();
+                    settings.insert("claudeAgentEffort".into(), effort.encode());
+                    info.variants.push(model::Variant {
+                        id: effort.into(),
+                        settings: Some(provider::Settings(settings)),
+                        headers: None,
+                        body: None,
+                    });
                 }
-                let mut info = empty_model(provider::Id("anthropic".into()), row.id.into())?;
-                info.name = row.name.into();
-                info.model_id = row.resolved.into();
-                info.package = Some(PACKAGE.into());
-                if let Some(context) = row.context {
-                    info.limit.context = ycoding_schema::schema::Int::new(context)
-                        .map_err(|_| models_dev::Error::InvalidSource)?;
-                }
-                info.capabilities.tools = true;
-                info.capabilities.input.push("text".into());
-                info.capabilities.output.push("text".into());
-                let mut efforts = std::collections::BTreeSet::new();
-                for effort in row.efforts {
-                    if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
-                        && efforts.insert(effort.clone())
-                    {
-                        let mut settings = ycoding_schema::JsonObject::new();
-                        settings.insert("claudeAgentEffort".into(), effort.encode());
-                        info.variants.push(model::Variant {
-                            id: effort.into(),
-                            settings: Some(provider::Settings(settings)),
-                            headers: None,
-                            body: None,
-                        });
-                    }
-                }
-                Ok(info)
-            })
-            .collect()
+            }
+            entry.insert(info);
+        }
+        Ok(discovered.into_values().collect())
     }
 }
 
@@ -279,6 +395,13 @@ fn effort(info: &model::Info) -> Option<&str> {
     info.settings
         .as_ref()
         .and_then(|settings| settings.0.get(&"claudeAgentEffort".into()))
+        .and_then(crate::resources::catalog::models_dev::text)
+}
+
+fn selector(info: &model::Info) -> Option<&str> {
+    info.settings
+        .as_ref()
+        .and_then(|settings| settings.0.get(&"claudeAgentSelector".into()))
         .and_then(crate::resources::catalog::models_dev::text)
 }
 
@@ -294,6 +417,7 @@ pub(crate) fn model(
     let sdk = host.accounts.sdk().cloned().ok_or(ClaudeCliUnavailable)?;
     let source = host.accounts.cli_source().clone();
     let effort = effort(info).map(str::to_owned);
+    let selector = selector(info).ok_or(ClaudeCliUnavailable)?.to_owned();
     let resolved = info
         .model_id
         .as_str()
@@ -309,6 +433,7 @@ pub(crate) fn model(
         credentials: host.credentials.clone(),
         selected: selected.clone(),
         effort,
+        selector,
         resolved,
     }));
     let mut model = route.model(info.id.clone());
@@ -323,6 +448,7 @@ struct AgentAttempt {
     credentials: credential::Service,
     selected: credential::Info,
     effort: Option<String>,
+    selector: String,
     resolved: String,
 }
 
@@ -375,13 +501,12 @@ impl AgentAttempt {
             .and_then(|body| body.remove("history"))
             .and_then(|history| history.as_array().cloned())
             .ok_or_else(history_error)?;
-        envelope["model"] = json!(input.model.as_str().ok_or_else(incompatible)?);
+        envelope["model"] = json!(self.selector);
         envelope["resolved"] = json!(self.resolved);
         if let Some(effort) = &self.effort {
             envelope["effort"] = json!(effort);
         }
-        let directory = self
-            .sdk
+        self.sdk
             .bind(&self.source, &selected, &mut envelope)
             .await
             .map_err(cli_error)?;
@@ -447,7 +572,7 @@ impl AgentAttempt {
             })?;
             envelope["persistent"] = json!(input.caller.is_some());
             envelope["turn"] = json!({ "prompt": prompt });
-            let mut process = self.sdk.open(directory).map_err(cli_error)?;
+            let mut process = self.sdk.open().map_err(cli_error)?;
             process.send(envelope).await.map_err(cli_error)?;
             process
         };

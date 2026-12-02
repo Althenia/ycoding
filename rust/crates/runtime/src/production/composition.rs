@@ -75,6 +75,7 @@ struct Inputs {
 }
 
 impl Composition {
+    #[cfg(test)]
     pub fn start() -> Result<Self, Failure> {
         Self::build(None)
     }
