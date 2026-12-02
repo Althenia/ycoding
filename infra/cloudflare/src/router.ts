@@ -26,7 +26,7 @@ import {
   type MeResponse,
   type PushKeyResponse,
   type PushTestResponse,
-} from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/remote/index"
 import { sendTestPush } from "./push/send"
 import type { PushStore } from "./push/store"
 import type { AuthRejection, AuthService } from "./auth/service"
@@ -38,7 +38,7 @@ import { authorizationUrl, exchangeCode, verifyIdToken } from "./auth/google"
 import { createJwksCache, type JwksCache } from "./auth/jwks"
 import type { createInviteService } from "./invite/service"
 import { moqAttachmentProtocol } from "./relay/moq-attachment-wire"
-import { MOQ_SUBPROTOCOL } from "../../../packages/protocol/src/v5/moq"
+import { MOQ_SUBPROTOCOL } from "../../../apps/shared/src/protocol/v5/moq"
 import {
   apiError,
   clearCookie,

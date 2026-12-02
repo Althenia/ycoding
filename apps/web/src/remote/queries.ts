@@ -1,5 +1,5 @@
 import { QueryClient, queryOptions, skipToken } from "@tanstack/solid-query"
-import type { CoordinationBoard } from "../../../../packages/client/src/promise/generated/types"
+import type { CoordinationBoard } from "./presentation/contracts"
 import type {
   RemoteIncidentGuidance,
   RemoteIncidentGuidanceInput,

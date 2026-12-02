@@ -1,6 +1,6 @@
 import { expect, jest, test } from "bun:test"
-import { ControlSchema, QuotaPaceStatus, StatusSchema, create } from "../../../packages/protocol/src/v5"
-import { quotaToWire } from "../../../packages/remote/src/index"
+import { ControlSchema, QuotaPaceStatus, StatusSchema, create } from "../../../apps/shared/src/protocol/v5"
+import { quotaToWire } from "../../../apps/shared/src/remote/index"
 import { closeDelayMs } from "../src/relay/binary-adapter"
 import { withDevice } from "./support/device-relay"
 

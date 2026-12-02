@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { Frame } from "../../../packages/protocol/src/v5"
+import type { Frame } from "../../../apps/shared/src/protocol/v5"
 import { harness } from "./support/relay"
 
 function offlineNotices(frames: readonly { frame?: Frame }[]) {

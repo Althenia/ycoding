@@ -1,4 +1,4 @@
-import { staleAfterMs } from "../../../../packages/schema/src/guardrail"
+import { staleAfterMs } from "./guardrail"
 
 export function guardrailWaiting(created: number | undefined, now: number): { readonly label: string; readonly stale: boolean } | undefined {
   if (created === undefined || !Number.isFinite(created)) return undefined

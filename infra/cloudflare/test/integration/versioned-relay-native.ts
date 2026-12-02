@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { createRemoteTransport, type RemoteTransportRequest } from "../../../../apps/web/src/remote/transport"
 import { deltaChunk, finishChunk } from "../../../../packages/ai/test/lib/openai-chunks"
-import { WireLimit } from "../../../../packages/remote/src/index"
+import { WireLimit } from "../../../../apps/shared/src/remote/index"
 import { startRustRuntime } from "./rust-runtime"
 import {
   browserHeaders,

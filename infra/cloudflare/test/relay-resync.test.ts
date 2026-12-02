@@ -17,10 +17,10 @@ import {
   event_unsubscribe_RequestSchema,
   session_log_RequestSchema,
   session_log_ResultSchema,
-} from "../../../packages/protocol/src/v5"
-import type { Connection } from "../../../packages/protocol/src/v5/connection"
-import { defaultBudgets } from "../../../packages/protocol/src/v5/connection"
-import { frameReservation } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import type { Connection } from "../../../apps/shared/src/protocol/v5/connection"
+import { defaultBudgets } from "../../../apps/shared/src/protocol/v5/connection"
+import { frameReservation } from "../../../apps/shared/src/remote/index"
 import { harness } from "./support/relay"
 
 test.each([

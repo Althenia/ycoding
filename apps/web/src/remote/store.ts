@@ -1,8 +1,8 @@
 import { replaceEqualDeep } from "@tanstack/solid-query"
 import { RemoteLimits, isRemoteLatencySample, isRemoteReviewItemID, noticeSequence, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import type { OperationName as RemoteOperation } from "./wire-views"
-import { SessionEvent } from "../../../../packages/schema/src/session-event"
-import { Mcp } from "../../../../packages/schema/src/mcp"
+import durableVersions from "../../../shared/src/protocol/public-durable-versions.json"
+import { isAppView, type AppView } from "./mcp-app"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import type { DeviceAliasResponse } from "@ycoding-ai/remote"
 import { displayDeviceName } from "./device-alias"
@@ -351,7 +351,7 @@ export type RemoteStore = {
   readonly loadOversizedMessage: (messageID: string) => Promise<void>
   readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
   readonly loadAttachmentFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string; readonly bytes: number }, signal: AbortSignal) => Promise<Blob>
-  readonly loadMcpApp: (sessionID: string, messageID: string, callID: string) => Promise<Mcp.AppView | undefined>
+  readonly loadMcpApp: (sessionID: string, messageID: string, callID: string) => Promise<AppView | undefined>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
   readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
   readonly runCommand: (input: { readonly command: string; readonly arguments?: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
@@ -419,8 +419,7 @@ type HydrationWindow = {
   readonly streamed: ReadonlyMap<string, string>
 }
 
-const publicDurableVersions = new Map<string, number>(SessionEvent.PublicDurableDefinitions.map((definition) =>
-  [definition.type, definition.durable.version] as const))
+const publicDurableVersions = new Map<string, number>(Object.entries(durableVersions))
 
 function sessionLogPosition(event: unknown, sessionID: string): number | null | undefined {
   if (typeof event !== "object" || event === null || Array.isArray(event)) return undefined
@@ -2871,6 +2870,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     readonly admittedFrom: number
     readonly deviceID: string
     readonly files?: readonly FileAttachmentInput[]
+    readonly stagedText?: boolean
     readonly prerequisites: readonly { readonly operation: RemoteOperation; readonly input: Readonly<Record<string, unknown>>; readonly force?: boolean; completed: boolean; attempted: boolean }[]
     uploaded?: readonly FileAttachmentInput[]
     uploadedAt?: number
@@ -2973,7 +2973,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           finishMutation(progress.mutation.id, "failed", "The selected Session or machine changed before the send was admitted.")
           return
         }
-        const input = { ...progress.mutation.input, ...(progress.files === undefined ? {} : { files: progress.uploaded }) }
+        const input = { ...progress.mutation.input, ...(progress.files === undefined ? {} : { files: progress.stagedText ? progress.uploaded?.slice(0, -1) : progress.uploaded }),
+          ...(progress.stagedText ? { text: "", textUpload: progress.uploaded?.at(-1)?.uri } : {}) }
         if (progress.prerequisites.length === 0 && progress.mutation.kind !== "skill") prepared.resolve()
         const admission = await request({ ...progress.mutation, state: "sending", phase: "admitting" }, { sessionID, input })
         if (progress.mutation.kind === "prompt" && admission.status === "ok") latency.recordClient("prompt.admit", monotonicNow() - progress.admittedFrom)
@@ -2989,20 +2990,21 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return run
   }
 
-  const acceptSend = (mutation: PendingMutation, input: { readonly files?: readonly FileAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => {
+  const acceptSend = (mutation: PendingMutation, input: { readonly files?: readonly FileAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean; readonly stagedText?: string }) => {
     if (!placementReady(mutation.sessionID)) return false
     const view = container.state.view ?? createSessionView(mutation.sessionID)
     const progress: SendProgress = {
       mutation,
       admittedFrom: monotonicNow(),
       deviceID: container.state.activeDeviceID!,
-      files: input.files,
+      files: input.stagedText === undefined ? input.files : [...input.files ?? [], { uri: `data:text/plain;base64,${input.stagedText}`, name: "prompt.txt" }],
+      stagedText: input.stagedText !== undefined,
       prerequisites: [
         ...(input.agent !== undefined ? [{ operation: "session.switchAgent" as const, input: { agent: input.agent } }] : []),
         ...(input.model !== undefined
           ? [{ operation: "session.switchModel" as const, input: { model: input.model }, ...(input.forceModelSwitch ? { force: true } : {}) }] : []),
       ].map((step) => ({ ...step, completed: false, attempted: false })),
-      uploadsReady: input.files === undefined,
+      uploadsReady: input.files === undefined && input.stagedText === undefined,
     }
     sends.set(mutation.id, progress)
     if ((mutation.kind === "prompt" || mutation.kind === "command") && pendingRead?.sessionID === mutation.sessionID) pendingRead.retained.add(mutation.id)
@@ -3917,7 +3919,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (transport !== owner || owner.status().kind !== "open" || selectionToken !== token || container.state.activeSessionID !== sessionID || outcome.status !== "ok") return undefined
       const value = outcome.value
       if (!value || typeof value !== "object" || !("data" in value)) return undefined
-      return Mcp.isAppView(value.data) ? value.data : undefined
+      return isAppView(value.data) ? value.data : undefined
     },
     loadAttachmentFile: async (input, signal) => {
       const owner = transport
@@ -4046,11 +4048,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const payload = { text, delivery,
         ...(input.agents === undefined ? {} : { agents: input.agents }),
         ...(input.skills?.length ? { metadata: { skills: input.skills.map((id) => ({ id })) } } : {}) }
-      if (!requestFits("session.prompt", sessionID, payload, input.files)) return false
+      let stagedText: string | undefined
+      try {
+        assertRemoteRequestSize("session.prompt", sessionID, { ...payload, ...(input.files === undefined ? {} : { files: input.files.map((file) => file.uri.startsWith("data:") ? { ...file, uri: `ycoding-upload://${"x".repeat(36)}` } : file) }) })
+      } catch {
+        const bytes = new TextEncoder().encode(text)
+        if (new TextDecoder().decode(bytes) !== text) {
+          setState({ uploadError: "The message contains invalid Unicode and cannot be staged." })
+          return false
+        }
+        if (bytes.length > RemoteLimits.maxAttachmentBytes) {
+          setState({ uploadError: "Prompt text must be 20 MiB or smaller." })
+          return false
+        }
+        stagedText = Array.from({ length: Math.ceil(bytes.length / 21000) }, (_, index) => btoa(String.fromCharCode(...bytes.subarray(index * 21000, (index + 1) * 21000)))).join("")
+        if (!requestFits("session.prompt", sessionID, { ...payload, text: "", textUpload: `ycoding-upload://${"x".repeat(36)}` }, input.files)) return false
+      }
       const messageID = createMessageID()
       const accepted = acceptSend({ id: messageID, kind: "prompt", label: delivery === "queue" ? "Queued prompt" : "Prompt", state: "sending", phase: "preparing",
         created: now(), sessionID, operation: "session.prompt", input: { id: messageID, ...payload,
-          ...(input.files === undefined ? {} : { files: input.files }) } }, input)
+          ...(input.files === undefined ? {} : { files: input.files }) } }, { ...input, stagedText })
       if (accepted && queuedDraft !== undefined && queuedDraft.trim() === text) {
         const queued = container.state.queuedPromptDrafts
         setState({ queuedPromptDrafts: Object.fromEntries(Object.entries(queued ?? {}).filter(([id]) => id !== sessionID)) })

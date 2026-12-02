@@ -1,4 +1,4 @@
-import { coordinationPushAllows, parsePushEndpoint, quotaKey, type PushTestResponse, type RemoteAlertDetail, type RemoteNoticeCategory, type RemoteQuota } from "../../../../packages/remote/src/index"
+import { coordinationPushAllows, parsePushEndpoint, quotaKey, type PushTestResponse, type RemoteAlertDetail, type RemoteNoticeCategory, type RemoteQuota } from "../../../../apps/shared/src/remote/index"
 import { base64UrlEncode, cryptoBytes } from "../auth/crypto"
 import { encryptWebPushPayload, vapidJwt } from "./crypto"
 import type { PushStore, PushSubscription } from "./store"

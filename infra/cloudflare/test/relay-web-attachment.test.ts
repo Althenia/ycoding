@@ -18,10 +18,10 @@ import {
   session_attachment_read_RequestSchema,
   session_attachment_read_ResultSchema,
   WireLimit,
-} from "../../../packages/protocol/src/v5"
-import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../packages/protocol/src/v5/moq"
-import type { Frame } from "../../../packages/protocol/src/v5"
-import { frameReservation, RemoteWebSocketPath } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../apps/shared/src/protocol/v5/moq"
+import type { Frame } from "../../../apps/shared/src/protocol/v5"
+import { frameReservation, RemoteWebSocketPath } from "../../../apps/shared/src/remote/index"
 import { createMoqAttachmentWire, moqAttachmentProtocol } from "../src/relay/moq-attachment-wire"
 import { harness } from "./support/relay"
 

@@ -10,8 +10,21 @@ import {
   session_list_ResultSchema,
   session_snapshot_ResultSchema,
   PublicEventSchema,
+  parseClientMessage,
+  serializeRequest,
 } from "@ycoding-ai/remote"
 import { readWireMessage, writeWireMessage, prepareRemoteRequest } from "./wire"
+
+test("staged prompt text passes relay validation and v5 request encoding", () => {
+  const textUpload = "ycoding-upload://00000000-0000-4000-8000-000000000000"
+  const frame = { type: "request" as const, id: "req_1", operation: "session.prompt" as const, sessionID: "ses_browser", input: { id: "msg_1", text: "", textUpload } }
+  expect(parseClientMessage(serializeRequest(frame)).ok).toBe(true)
+  const prepared = prepareRemoteRequest(frame.operation, { sessionID: frame.sessionID, input: frame.input })
+  expect(readWireMessage(prepared.codec.request.schema, prepared.codec.request.decode(prepared.payload))).toMatchObject({ payload: frame.input })
+  for (const invalid of ["", "ycoding-upload://not-a-uuid", "ycoding-upload://00000000-0000-1000-8000-000000000000", "data:text/plain;base64,WA==", 1]) {
+    expect(parseClientMessage(serializeRequest({ ...frame, input: { ...frame.input, textUpload: invalid } })).ok).toBe(false)
+  }
+})
 
 test("global Dots and the Usage dashboard use machine-scoped v5 requests", () => {
   for (const [operation, input] of [

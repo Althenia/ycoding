@@ -1,6 +1,6 @@
 import { For, Show, createSignal, createUniqueId, type JSX } from "solid-js"
-import { recallDetails, recallSummary, type RecallEntry, type RecallItemDetail, type RecallTarget } from "../../../../../packages/client/src/cue-recall"
-import { lifecycleDetails, lifecycleSummary, type LifecycleEntry } from "../../../../../packages/client/src/lifecycle"
+import { recallDetails, recallSummary, type RecallEntry, type RecallItemDetail, type RecallTarget } from "../presentation/cue-recall"
+import { lifecycleDetails, lifecycleSummary, type LifecycleEntry } from "../../../../shared/src/client/lifecycle"
 import { Collapsible } from "../../ui/collapsible"
 import { Icon } from "../../ui/icon"
 

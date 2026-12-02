@@ -15,7 +15,7 @@ import {
   FrameSchema,
   remotePayloadCodecs,
   type TypedPayload,
-} from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
 import { startRustRuntime } from "./rust-runtime"
 import { openWeb, runtimeBinding } from "./versioned-relay-native"
 import { registration, type Check } from "./versioned-relay-peers"

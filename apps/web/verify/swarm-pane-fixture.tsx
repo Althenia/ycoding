@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
-import fixture from "../../../packages/protocol/test/fixtures/swarm-execution.json"
+import fixture from "../test/swarm-execution.json"
 import { applySwarmEvent, emptySwarmLedger, swarmExecution } from "../src/remote/coordination"
 import { SwarmPane } from "../src/remote/ui/swarm-pane"
 import "../src/styles/tokens.css"

@@ -67,7 +67,7 @@
       "packages/httpapi-codegen",
       "packages/plugin",
       "packages/protocol",
-      "packages/remote",
+      "apps/shared",
       "packages/schema",
       "packages/script",
       "packages/server",

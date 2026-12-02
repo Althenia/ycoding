@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString, type Page } from "./cdp"
-import { summarizeCapturedChanges } from "../../../packages/client/src/file-change-summary"
+import { summarizeCapturedChanges } from "../src/remote/presentation/file-change-summary"
 
 const port = 4424
 const executable = process.env.YCODING_WEB_CHROME

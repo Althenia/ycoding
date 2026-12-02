@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString } from "./cdp"
 import { chooseWorkspace } from "./workspace-controls"
-import { listPage, parseListQuery } from "../../../packages/cli/src/remote-operations"
+import { sessionPage } from "../test/session-pages"
 import { startRelayDouble } from "../test/relay-double"
 
 const port = 4377
@@ -41,7 +41,7 @@ async function orderedRelay() {
     if (request.operation === "session.status") return { ok: true, value: { running: [], attention: [...state.waiting] } }
     if (request.operation !== "session.list") return "default"
     if (state.rejectAnchor && request.input?.around !== undefined) return { ok: false, code: "invalid_message", message: 'Unknown input field "around"' }
-    return { ok: true, value: listPage(sessions, parseListQuery({ ...request.input, workspace: undefined }), new Set(), state.waiting) }
+    return { ok: true, value: sessionPage(sessions, request.input, new Set(), state.waiting) }
   } })
   return { sessions, state, relay }
 }

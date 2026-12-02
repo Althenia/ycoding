@@ -36,10 +36,10 @@ import {
   QuotaPaceResultSchema,
   QuotaPaceStatus,
   operations,
-} from "../../../../packages/protocol/src/v5"
-import type { Frame, Notice, Presentation, Scope, OperationDescriptor, BulkStart, QuotaPace } from "../../../../packages/protocol/src/v5"
-import type { ConnectionSnapshot, Decision } from "../../../../packages/protocol/src/v5/connection"
-import { Connection, ReservationBudget } from "../../../../packages/protocol/src/v5/connection"
+} from "../../../../apps/shared/src/protocol/v5"
+import type { Frame, Notice, Presentation, Scope, OperationDescriptor, BulkStart, QuotaPace } from "../../../../apps/shared/src/protocol/v5"
+import type { ConnectionSnapshot, Decision } from "../../../../apps/shared/src/protocol/v5/connection"
+import { Connection, ReservationBudget } from "../../../../apps/shared/src/protocol/v5/connection"
 import {
   RelayLimits,
   RemoteLimits,
@@ -51,8 +51,8 @@ import {
   receiveBinary,
   frameReservation,
   remoteEventTypes,
-} from "../../../../packages/remote/src/index"
-import type { RemoteNotice, RemoteAlertDetail, RemoteQuota } from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
+import type { RemoteNotice, RemoteAlertDetail, RemoteQuota } from "../../../../apps/shared/src/remote/index"
 import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome, QuotaPushEvent } from "../push/send"
 import type { PushSubscription } from "../push/store"

@@ -21,7 +21,7 @@ import {
   encodeLossless,
   session_attachment_read_RequestSchema,
   session_attachment_read_ResultSchema,
-} from "../../../../packages/protocol/src/v5"
+} from "../../../../apps/shared/src/protocol/v5"
 import { createD1AuthStore } from "../../src/auth/d1-store"
 import { createAuthService } from "../../src/auth/service"
 import type { WorkerEnv } from "../../src/env"

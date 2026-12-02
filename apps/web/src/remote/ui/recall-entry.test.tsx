@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { renderToString } from "solid-js/web"
-import { foldRecallEvents } from "../../../../../packages/client/src/cue-recall"
-import { foldLifecycleEvents } from "../../../../../packages/client/src/lifecycle"
+import { foldRecallEvents } from "../presentation/cue-recall"
+import { foldLifecycleEvents } from "../../../../shared/src/client/lifecycle"
 import { LifecycleBody, LifecycleEntryView, RecallBody, RecallEntryView } from "./recall-entry"
 
 const injected = (id: string, extra: Record<string, unknown> = {}) => ({

@@ -1,10 +1,10 @@
 import type { WebSocketOptions } from "bun"
-import { FrameSchema, LedgerClass, PeerRole, ResultSchema, TypedPayloadSchema, WireLimit, create, encodeStrict, operations } from "../../../../packages/protocol/src/v5"
-import type { Frame } from "../../../../packages/protocol/src/v5"
-import { Connection } from "../../../../packages/protocol/src/v5/connection"
-import type { Decision, Options } from "../../../../packages/protocol/src/v5/connection"
-import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../../packages/protocol/src/v5/moq"
-import { createRemoteConnection, frameReservation, handoffBinary, receiveBinary, remoteEventTypes } from "../../../../packages/remote/src/index"
+import { FrameSchema, LedgerClass, PeerRole, ResultSchema, TypedPayloadSchema, WireLimit, create, encodeStrict, operations } from "../../../../apps/shared/src/protocol/v5"
+import type { Frame } from "../../../../apps/shared/src/protocol/v5"
+import { Connection } from "../../../../apps/shared/src/protocol/v5/connection"
+import type { Decision, Options } from "../../../../apps/shared/src/protocol/v5/connection"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../../apps/shared/src/protocol/v5/moq"
+import { createRemoteConnection, frameReservation, handoffBinary, receiveBinary, remoteEventTypes } from "../../../../apps/shared/src/remote/index"
 
 const NativeSocket = WebSocket as typeof WebSocket & { new (url: string, options: WebSocketOptions): WebSocket }
 

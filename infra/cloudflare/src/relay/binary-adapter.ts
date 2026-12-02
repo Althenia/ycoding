@@ -1,6 +1,6 @@
-import { FailureCategory, WireLimit } from "../../../../packages/protocol/src/v5"
-import { RemoteWebSocketPath } from "../../../../packages/remote/src/index"
-import { MOQ_SUBPROTOCOL, MoqCarrier, type MoqCarrierState, type MoqReceive } from "../../../../packages/protocol/src/v5/moq"
+import { FailureCategory, WireLimit } from "../../../../apps/shared/src/protocol/v5"
+import { RemoteWebSocketPath } from "../../../../apps/shared/src/remote/index"
+import { MOQ_SUBPROTOCOL, MoqCarrier, type MoqCarrierState, type MoqReceive } from "../../../../apps/shared/src/protocol/v5/moq"
 import { randomToken } from "../auth/crypto"
 import type { AuthService } from "../auth/service"
 import {

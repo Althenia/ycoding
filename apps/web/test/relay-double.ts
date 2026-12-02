@@ -878,7 +878,7 @@ function respond(peer: BinarySocket, dispatch: Extract<Decision, { type: "dispat
         ? "UnauthorizedError"
         : result.code === "not_found" || result.code === "session_not_allowed"
           ? "SessionNotFoundError"
-          : result.code === "invalid_message"
+          : result.code === "invalid_message" || (result.code === "internal_error" && !errors.has("ycoding.v5.UnknownError") && errors.has("ycoding.v5.InvalidRequestError"))
             ? "InvalidRequestError"
             : "UnknownError"
     if (!errors.has(`ycoding.v5.${tag}`)) {
@@ -889,7 +889,7 @@ function respond(peer: BinarySocket, dispatch: Extract<Decision, { type: "dispat
       _tag: tag,
       message: result.message,
       sessionID: dispatch.request.scope?.target.case === "session" ? dispatch.request.scope.target.value : undefined,
-      kind: "payload",
+      kind: result.code === "internal_error" ? "unavailable" : "payload",
       ref: "fixture",
     })
     return

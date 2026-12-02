@@ -1,5 +1,5 @@
-import { FrameSchema, decodeStrict } from "../../../../packages/protocol/src/v5"
-import { MoqCarrier } from "../../../../packages/protocol/src/v5/moq"
+import { FrameSchema, decodeStrict } from "../../../../apps/shared/src/protocol/v5"
+import { MoqCarrier } from "../../../../apps/shared/src/protocol/v5/moq"
 import production, { DeviceRelay as ProductionRelay, PreviewDirectory } from "../../src/index"
 import type { WorkerEnv } from "../../src/env"
 

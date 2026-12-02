@@ -24,9 +24,9 @@ import {
   session_list_RequestSchema,
   session_list_ResultSchema,
   type Frame,
-} from "../../../packages/protocol/src/v5"
-import { defaultBudgets, type Decision } from "../../../packages/protocol/src/v5/connection"
-import { frameReservation, handoffBinary } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import { defaultBudgets, type Decision } from "../../../apps/shared/src/protocol/v5/connection"
+import { frameReservation, handoffBinary } from "../../../apps/shared/src/remote/index"
 import { attachmentBytes, attachmentLimitBytes, closeDelayMs } from "../src/relay/binary-adapter"
 import { moqSubprotocol, withDevice, type DeviceFixture, type DevicePeer } from "./support/device-relay"
 

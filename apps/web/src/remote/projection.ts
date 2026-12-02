@@ -6,12 +6,12 @@
  * guessed. Nothing here invents content the agent did not send.
  */
 
-import { ToolInvocation } from "../../../../packages/schema/src/tool-invocation"
-import type { Form } from "../../../../packages/schema/src/form"
-import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "../../../../packages/client/src/tool-display"
-import { emptyRecall, foldRecallEvent, recallVisible, type RecallEntry, type RecallState } from "../../../../packages/client/src/cue-recall"
-import { emptyLifecycle, foldLifecycleEvent, lifecycleVisible, type LifecycleEntry, type LifecycleState } from "../../../../packages/client/src/lifecycle"
-import { isInternalTranscriptEnvelope } from "../../../../packages/client/src/transcript-visibility"
+import { ToolInvocation } from "./presentation/tool-invocation"
+import type { FormAnswer, FormAssessment, FormField, FormFieldAssessment, FormInfo, FormOptionGrade, FormReplySource, FormWhen } from "./presentation/contracts"
+import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "./presentation/tool-display"
+import { emptyRecall, foldRecallEvent, recallVisible, type RecallEntry, type RecallState } from "./presentation/cue-recall"
+import { emptyLifecycle, foldLifecycleEvent, lifecycleVisible, type LifecycleEntry, type LifecycleState } from "../../../shared/src/client/lifecycle"
+import { isInternalTranscriptEnvelope } from "./presentation/transcript-visibility"
 import { RemoteLimits, isSessionID, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
 import { autonomyCategories, autonomyLabels, readAutonomyMode, type AutonomyCategory, type AutonomyModes, type EffectiveAutonomyView } from "./autonomy"
 import { parseUnifiedPatch } from "./file-change-diff"
@@ -344,10 +344,10 @@ export type RemoteMessageView =
       readonly created: number
     }
 
-export type FormFieldView = Form.Field
-type FormWhenView = Form.When
-export type FormAnswerView = Form.Answer
-export type FormView = Omit<Form.Info, "id" | "fields"> & { readonly id: string; readonly fields: readonly FormFieldView[] }
+export type FormFieldView = FormField
+type FormWhenView = FormWhen
+export type FormAnswerView = FormAnswer
+export type FormView = Omit<FormInfo, "id" | "fields" | "metadata"> & { readonly metadata?: Readonly<Record<string, unknown>>; readonly id: string; readonly fields: readonly FormFieldView[] }
 
 export type PendingRequestView =
   | {
@@ -1533,7 +1533,7 @@ export function reviewItemsInScope(view: Pick<SessionView, "id" | "review">): re
   return view.review?.items.filter((item) => item.rootSessionID === view.id || item.sessionID === view.id) ?? []
 }
 
-/** Reads the browser-safe structural projection of `Form.Info` without importing runtime code. */
+/** Reads the browser-safe structural projection of `FormInfo` without importing runtime code. */
 export function readForms(value: unknown): readonly FormView[] {
   if (!Array.isArray(value)) return []
   return value.flatMap((item): readonly FormView[] => {
@@ -1548,16 +1548,16 @@ export function readForms(value: unknown): readonly FormView[] {
   })
 }
 
-export function readFormAssessment(value: unknown): Form.Assessment | undefined {
+export function readFormAssessment(value: unknown): FormAssessment | undefined {
   const record = recordField(value)
   if (!record || (record.mode !== "manual" && record.mode !== "auto" && record.mode !== "yolo") ||
     typeof record.sourceSessionID !== "string" || !Array.isArray(record.fields)) return undefined
-  const fields = record.fields.flatMap((value: unknown): Form.FieldAssessment[] => {
+  const fields = record.fields.flatMap((value: unknown): FormFieldAssessment[] => {
     const field = recordField(value)
     if (!field || typeof field.key !== "string" ||
       (field.status !== "pending" && field.status !== "assessed" && field.status !== "unavailable" && field.status !== "not_assessed") ||
       typeof field.reason !== "string" || !field.reason.trim() || field.reason.length > 500) return []
-    const grades = Array.isArray(field.grades) ? field.grades.flatMap((value: unknown): Form.OptionGrade[] => {
+    const grades = Array.isArray(field.grades) ? field.grades.flatMap((value: unknown): FormOptionGrade[] => {
       const grade = recordField(value)
       if (!grade || typeof grade.choice !== "string" || typeof grade.confidence !== "number" || !Number.isFinite(grade.confidence) ||
         grade.confidence < 0 || grade.confidence > 1 || typeof grade.evidence !== "string" || !grade.evidence.trim() || grade.evidence.length > 500) return []
@@ -1576,7 +1576,6 @@ export function readFormAssessment(value: unknown): Form.Assessment | undefined 
   return fields.length === record.fields.length ? { mode: record.mode, sourceSessionID: record.sourceSessionID, fields } : undefined
 }
 
-type FormReplySource = (typeof Form.ReplySource)["Encoded"]
 type DotsClientReplySource = Extract<FormReplySource, { kind: "dots-client" }>
 type DotsNativeReplySource = Extract<FormReplySource, { kind: "dots-native" }>
 export type FormReplySourceView = Exclude<FormReplySource, DotsClientReplySource | DotsNativeReplySource>

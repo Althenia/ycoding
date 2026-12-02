@@ -5,7 +5,7 @@ import { boundedCleanupInterval, cleanupIntervalMs, maxCleanupIntervalMs, minCle
 import { sha256Hex } from "../src/auth/crypto"
 import { clearCookie, readCookie, setCookie } from "../src/http"
 import { createRouter, type RelayNamespace } from "../src/router"
-import { RemoteWebSocketPath, deviceSignaturePayload, type RemotePublicKey } from "../../../packages/remote/src/index"
+import { RemoteWebSocketPath, deviceSignaturePayload, type RemotePublicKey } from "../../../apps/shared/src/remote/index"
 import { createMemoryAuthStore } from "./support/memory-store"
 import {
   googleFetch,

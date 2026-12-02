@@ -37,6 +37,8 @@ export async function uploadAttachments(input: {
       if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? "Attachment upload lost its machine connection." : outcome.error.message)
       if (last && (typeof outcome.value !== "object" || outcome.value === null || Reflect.get(outcome.value, "uri") !== `ycoding-upload://${uploadID}`))
         throw new Error("The machine did not confirm the attachment upload.")
+      if (!last && (typeof outcome.value !== "object" || outcome.value === null || Reflect.get(outcome.value, "received") !== offset + data.byteLength))
+        throw new Error("The attachment upload acknowledgement did not match.")
       offset += data.byteLength
       input.onProgress?.(file.name ?? "Attachment", Math.round(end / payload.length * 100))
     }

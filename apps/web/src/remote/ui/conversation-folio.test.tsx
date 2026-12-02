@@ -6,7 +6,7 @@ import { createRemoteHttp } from "../http"
 import { applySessionEvent, createSessionView, type PendingRequestView, type RemoteMessageView } from "../projection"
 import { createRemoteStore } from "../store"
 import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
-import { foldRecallEvents } from "../../../../../packages/client/src/cue-recall"
+import { foldRecallEvents } from "../presentation/cue-recall"
 
 function render(view: () => JSX.Element, running = false): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")

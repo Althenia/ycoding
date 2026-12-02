@@ -8,7 +8,7 @@
  */
 
 import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
-import { toolDisplayName } from "../../../../packages/client/src/tool-display"
+import { toolDisplayName } from "./presentation/tool-display"
 import { approvalModeWord, autonomyTone, type AutonomyMode } from "./autonomy"
 import type { KeepAwakeState } from "./keep-awake"
 import type { ProviderAuthState } from "./provider-auth"
@@ -182,7 +182,7 @@ export function formInputState(form: FormView, draft: FormDraft) {
     if (field.type !== "external" && field.when !== undefined && !field.when.every((when) => {
       const value = state.answer[when.key]
       if (value === undefined) return false
-      const equal = Array.isArray(value) ? value.includes(when.value) : value === when.value
+      const equal = Array.isArray(value) ? typeof when.value === "string" && value.includes(when.value) : value === when.value
       return when.op === "eq" ? equal : !equal
     })) return state
     const value = Object.hasOwn(draft, field.key) ? draft[field.key] : field.type === "external" ? undefined : field.default

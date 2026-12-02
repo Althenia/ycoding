@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers"
 import { randomToken } from "../auth/crypto"
-import { RemoteCloseCode, RemoteLimits, isSessionID, parseAgentMessage, parsePreviewInput, parsePreviewOrigins, type RemotePriorityMode } from "../../../../packages/remote/src/index"
+import { RemoteCloseCode, RemoteLimits, isSessionID, parseAgentMessage, parsePreviewInput, parsePreviewOrigins, type RemotePriorityMode } from "../../../../apps/shared/src/remote/index"
 import { createD1AuthStore } from "../auth/d1-store"
 import { createAuthService } from "../auth/service"
 import type { WorkerEnv } from "../env"

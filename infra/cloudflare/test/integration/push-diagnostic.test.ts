@@ -4,7 +4,7 @@ import { generateVapidKeys } from "../../script/vapid-keys"
 import { sha256Hex } from "../../src/auth/crypto"
 import { vapidJwt } from "../../src/push/crypto"
 import { inspectPushRequest, inspectPushResponse, parsePushDiagnostic } from "./push-diagnostic"
-import { parsePushSubscription } from "../../../../packages/remote/src/index"
+import { parsePushSubscription } from "../../../../apps/shared/src/remote/index"
 
 test("the actual Chrome bootstrap returns only endpoint and served-key hashes for receiver correlation", async () => {
   const source = await Bun.file(new URL("./chrome-push.ts", import.meta.url)).text()

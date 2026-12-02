@@ -33,7 +33,7 @@ import { createSession, password, startServer } from "../../../../packages/cli/t
 import { createLocalServer } from "../../../../packages/cli/src/remote-local"
 import { RemoteAgent } from "../../../../packages/cli/src/remote-bridge"
 import { CloudflareRemoteTransport } from "../../../../packages/cli/src/remote-transport"
-import { RemoteLimits, RemoteWebSocketPath, parsePushTestResponse, parseRelayToAgentMessage, quotaKey } from "../../../../packages/remote/src/index"
+import { RemoteLimits, RemoteWebSocketPath, parsePushTestResponse, parseRelayToAgentMessage, quotaKey } from "../../../../apps/shared/src/remote/index"
 import {
   enroll,
   generateDeviceKey,

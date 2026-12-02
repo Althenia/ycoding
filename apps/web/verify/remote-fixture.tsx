@@ -29,7 +29,7 @@ import type {
 import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame } from "@ycoding-ai/remote"
 import { remoteScenario, type WireSession } from "./remote-scenarios"
 import { createProviderAuthFixture } from "./provider-auth-fixture"
-import type { Form } from "../../../packages/schema/src/form"
+import type { FormAssessment } from "../src/remote/presentation/contracts"
 import { noResend } from "../test/transport-fence"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
@@ -446,7 +446,7 @@ const transcriptProbe = accountParams.get("transcriptProbe") === "1"
 const responseProbe = accountParams.get("responseProbe") === "1"
 const childQuestion = accountParams.get("childQuestion") === "1"
 const questionFlow = accountParams.get("questionFlow") === "1"
-let questionAssessment: Form.Assessment | undefined = accountParams.get("questionGrades") === "1" ? {
+let questionAssessment: FormAssessment | undefined = accountParams.get("questionGrades") === "1" ? {
   mode: "yolo", sourceSessionID: sessionID,
   fields: [{ key: "q0", status: "pending", reason: "Answers evaluator is assessing the options." }],
 } : undefined
@@ -732,7 +732,7 @@ type Fixture = {
   readonly transcriptRefresh: () => Promise<void>
   readonly readingTail: (kind: "progress" | "decisions" | "settle" | "epoch") => Promise<void>
   readonly responseSnapshot: (messages: readonly unknown[], captured: RemoteCapturedChangesPage["data"], running: boolean) => Promise<void>
-  readonly assessQuestion: (assessment: Form.Assessment) => void
+  readonly assessQuestion: (assessment: FormAssessment) => void
 }
 
 function createFixtureStore(): Fixture {

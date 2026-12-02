@@ -3,7 +3,7 @@ import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import type { FormAnswerView, FormFieldView, FormView } from "../projection"
 import { formInputState, safeFormLink, type FormDraft } from "../view-model"
-import type { Form } from "../../../../../packages/schema/src/form"
+import type { FormFieldAssessment, FormOptionGrade } from "../presentation/contracts"
 import { readFormAssessment, readFormReplySource } from "../projection"
 
 export type FormReview = { readonly busy: boolean; readonly submit: (answer: FormAnswerView) => void; readonly dismiss: () => void }
@@ -63,7 +63,7 @@ function FormFieldInput(props: {
   readonly name: string
   readonly value: () => FormDraft[string]
   readonly update: (value: FormDraft[string]) => void
-  readonly assessment: () => Form.FieldAssessment | undefined
+  readonly assessment: () => FormFieldAssessment | undefined
 }): JSX.Element {
   const field = props.field
   const text = () => typeof props.value() === "string" || typeof props.value() === "number" ? String(props.value()) : ""
@@ -126,7 +126,7 @@ function FormFieldInput(props: {
   </>
 }
 
-function OptionGrade(props: { readonly grade: () => Form.OptionGrade | undefined }): JSX.Element {
+function OptionGrade(props: { readonly grade: () => FormOptionGrade | undefined }): JSX.Element {
   return <Show when={props.grade()}>{(grade) => <span class="request__note question__grade">confidence {grade().confidence} · {grade().evidence}</span>}</Show>
 }
 
