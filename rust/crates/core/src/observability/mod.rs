@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -55,6 +55,7 @@ impl Options {
 pub enum Error {
     AlreadyInstalled,
     File,
+    UnsafeDirectory,
     Random,
     Worker,
 }
@@ -63,6 +64,7 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::AlreadyInstalled => "diagnostic subscriber already installed",
             Self::File => "diagnostic file operation failed",
+            Self::UnsafeDirectory => "diagnostic log directory must be owned by the current user and inaccessible to group and other users",
             Self::Random => "diagnostic identity generation failed",
             Self::Worker => "diagnostic worker failed",
         })
@@ -90,14 +92,48 @@ pub fn install(options: Options) -> Result<Guard, Error> {
     result
 }
 
-fn start(options: Options) -> Result<Guard, Error> {
-    fs::create_dir_all(&options.log_directory).map_err(|_| Error::File)?;
-    #[cfg(unix)]
+#[cfg(unix)]
+pub(crate) fn ensure_log_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&options.log_directory, fs::Permissions::from_mode(0o700))
-            .map_err(|_| Error::File)?;
+        fs::create_dir_all(parent)?;
     }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments and queries the effective process identity.
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            Error::UnsafeDirectory,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_log_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+fn start(options: Options) -> Result<Guard, Error> {
+    ensure_log_directory(&options.log_directory).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            Error::UnsafeDirectory
+        } else {
+            Error::File
+        }
+    })?;
     let mut open = OpenOptions::new();
     open.create(true).append(true);
     #[cfg(unix)]

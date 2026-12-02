@@ -244,6 +244,11 @@ fn naming_permissions_and_append_match_ts() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            dir.file("ycoding.log").parent().unwrap(),
+            fs::Permissions::from_mode(0o1700),
+        )
+        .unwrap();
         fs::set_permissions(dir.file("ycoding.log"), fs::Permissions::from_mode(0o644)).unwrap();
     }
     dir.run("default", &[]);
@@ -253,6 +258,14 @@ fn naming_permissions_and_append_match_ts() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(dir.file("ycoding.log").parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1700,
+        );
         for file in ["ycoding.log", "ycoding-next---.log"] {
             assert_eq!(
                 fs::metadata(dir.file(file)).unwrap().permissions().mode() & 0o777,
