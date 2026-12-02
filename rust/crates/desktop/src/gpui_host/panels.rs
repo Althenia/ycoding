@@ -1428,8 +1428,10 @@ pub(super) struct AppearanceDialog {
     swipe_start: Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
     animate_open: bool,
     pub(super) closing: bool,
+    resting_height: Rc<std::cell::Cell<Option<gpui::Pixels>>>,
 }
 
+const APPEARANCE_WIDTH: f32 = 560.;
 const APPEARANCE_EXIT: Duration = Duration::from_millis(140);
 const APPEARANCE_SCROLL_TARGETS: usize = palette::THEMES.len() + 1;
 type AppearanceTargets =
@@ -1483,6 +1485,7 @@ impl AppearanceDialog {
             swipe_start: Default::default(),
             animate_open: appearance.animations && !cx.reduce_motion(),
             closing: false,
+            resting_height: Default::default(),
         };
         let selected = palette::THEMES
             .iter()
@@ -1549,6 +1552,39 @@ impl Desktop {
         if let Some(dialog) = self.appearance_dialog.take() {
             dialog.restore_focus(&self.focus, window, cx);
         }
+    }
+}
+
+fn appearance_motion_frame(
+    modal: Div,
+    resting_height: &Rc<std::cell::Cell<Option<gpui::Pixels>>>,
+    progress: f32,
+    exiting: bool,
+) -> Div {
+    let motion = presentation::appearance_motion(progress, exiting);
+    let modal = modal
+        .w(px(APPEARANCE_WIDTH * motion.scale))
+        .max_w(gpui::relative(motion.scale))
+        .top(px(motion.offset_y))
+        .opacity(motion.opacity);
+    // GPUI lays out the animated frame and its hitboxes together. Measure intrinsic
+    // height on the first frame and at rest, rather than sampling a contracted frame.
+    if motion.scale < 1.
+        && let Some(height) = resting_height.get()
+    {
+        modal
+            .h(height * motion.scale)
+            .max_h(gpui::relative(motion.scale))
+    } else {
+        let resting_height = resting_height.clone();
+        modal.child(
+            gpui::canvas(
+                move |bounds, _, _| resting_height.set(Some(bounds.size.height)),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
 }
 
@@ -1683,8 +1719,6 @@ pub(super) fn appearance_panel(
         .debug_selector(|| "appearance-dialog".into())
         .role(Role::Dialog)
         .aria_label("Appearance")
-        .w(px(560.))
-        .max_w_full()
         .max_h_full()
         .min_h_0()
         .rounded_lg()
@@ -1766,13 +1800,17 @@ pub(super) fn appearance_panel(
                         .child(selected),
                 ),
         );
+    let resting_height = dialog.resting_height.clone();
+    let motion_frame = move |modal, progress, exiting| {
+        appearance_motion_frame(modal, &resting_height, progress, exiting)
+    };
     let modal = if dialog.closing {
         modal
             .with_animation(
                 "appearance-exit",
                 gpui::Animation::new(APPEARANCE_EXIT)
                     .with_easing(|time| presentation::appearance_easing(time, true)),
-                |modal, progress| modal.top(px(8. * progress)).opacity(1. - progress),
+                move |modal, progress| motion_frame(modal, progress, true),
             )
             .into_any_element()
     } else if dialog.animate_open && appearance.animations {
@@ -1781,11 +1819,11 @@ pub(super) fn appearance_panel(
                 "appearance-enter",
                 gpui::Animation::new(Duration::from_millis(220))
                     .with_easing(|time| presentation::appearance_easing(time, false)),
-                |modal, progress| modal.top(px(8. * (1. - progress))),
+                move |modal, progress| motion_frame(modal, progress, false),
             )
             .into_any_element()
     } else {
-        modal.into_any_element()
+        motion_frame(modal, 1., false).into_any_element()
     };
     let backdrop = div()
         .id("appearance-backdrop")
@@ -2224,6 +2262,33 @@ mod appearance_tests {
     }
 
     #[gpui::test]
+    fn appearance_motion_shrinks_the_centered_frame(cx: &mut gpui::TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let modal = div()
+                    .relative()
+                    .h(px(400.))
+                    .debug_selector(|| "motion-card".into());
+                let height = Rc::new(std::cell::Cell::new(Some(px(400.))));
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(appearance_motion_frame(modal, &height, 0., false))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.simulate_resize(gpui::size(px(1000.), px(600.)));
+        let frame = cx.debug_bounds("motion-card").unwrap();
+        assert!((f32::from(frame.size.width) - 551.6).abs() <= 1.);
+        assert!((f32::from(frame.size.height) - 394.).abs() <= 1.);
+        assert!((f32::from(frame.center().x) - 500.).abs() <= 1.);
+        assert!((f32::from(frame.center().y) - 308.).abs() <= 1.);
+    }
+
+    #[gpui::test]
     fn appearance_dialog_bounds_and_keyboard_commands(cx: &mut gpui::TestAppContext) {
         struct Fixture {
             dialog: AppearanceDialog,
@@ -2255,6 +2320,7 @@ mod appearance_tests {
                 swipe_start: Default::default(),
                 animate_open: false,
                 closing: false,
+                resting_height: Default::default(),
             },
             appearance: presentation::Presentation {
                 theme: "light",
