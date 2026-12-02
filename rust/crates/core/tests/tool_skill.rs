@@ -574,9 +574,17 @@ async fn skill_tool_is_advertised_with_the_ts_contract_and_follows_the_permissio
         )
         .unwrap();
     let definitions = registry.materialize(&[]).definitions;
-    assert_eq!(definitions.len(), 1);
-    let definition = &definitions[0];
-    assert_eq!(definition.name.as_str(), Some("skill"));
+    assert_eq!(
+        definitions
+            .iter()
+            .filter_map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>(),
+        ["skill", "execute"]
+    );
+    let definition = definitions
+        .iter()
+        .find(|definition| definition.name.as_str() == Some("skill"))
+        .unwrap();
     assert_eq!(
         definition.description.as_str().unwrap(),
         "Load a specialized skill when the task at hand matches one of the available skills in the instructions.\n\nUse this tool to inject the skill's instructions and resources into the current conversation. The output may contain detailed workflow guidance as well as references to scripts, files, etc. in the same directory as the skill.\n\nThe skill ID must match one of the available skills in the instructions."
@@ -634,7 +642,7 @@ async fn skill_tool_loads_authorized_skills_and_rejects_denied_unknown_and_inact
             )
             .await
         ),
-        "Unable to load skill missing"
+        "Local skill missing was not found in the configured skill roots"
     );
     assert_eq!(
         failure(
@@ -645,7 +653,7 @@ async fn skill_tool_loads_authorized_skills_and_rejects_denied_unknown_and_inact
             )
             .await
         ),
-        "Unable to load skill effect"
+        "Skill effect is not active in this Session. Call the skill tool with only its ID before reading a resource."
     );
     fixture.deny("skill", "effect");
     assert_eq!(
@@ -657,7 +665,71 @@ async fn skill_tool_loads_authorized_skills_and_rejects_denied_unknown_and_inact
             )
             .await
         ),
-        "Unable to load skill effect"
+        "Permission policy rejected loading skill effect"
+    );
+    fixture.cleanup();
+}
+
+#[tokio::test]
+async fn discovered_claude_skill_resources_require_explicit_activation_and_use_the_winning_root() {
+    use served::*;
+    use ycoding_core::resources::config::Entry;
+    let fixture = ToolFixture::new();
+    let id = "claude-subagent-routing";
+    let path = "references/routing-policy.md";
+    let claude = fixture.root.join(".claude");
+    let agents = fixture.root.join(".agents");
+    for (root, content) in [(&claude, "Claude fixture"), (&agents, "Agents fixture")] {
+        let skill = root.join("skills").join(id);
+        fs::create_dir_all(skill.join("references")).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            format!(
+                "---\nname: {id}\ndescription: Disposable skill fixture\n---\n\nRead {path}.\n"
+            ),
+        )
+        .unwrap();
+        fs::write(skill.join(path), content).unwrap();
+    }
+    let catalog = Catalog::from_entries(
+        &[
+            Entry::AgentsDirectory(agents),
+            Entry::ClaudeDirectory(claude),
+        ],
+        &fixture.root,
+        &fixture.root,
+        &fixture.root.join("cache"),
+    )
+    .unwrap();
+    let mcp = Arc::new(empty_mcp(&fixture));
+    let tool = tool(&fixture, catalog, &mcp);
+    let absent = serde_json::json!({"id": "absent-fixture", "resource": path});
+    assert_eq!(
+        failure(call(&tool, fixture.context(), absent).await),
+        "Local skill absent-fixture was not found in the configured skill roots",
+    );
+    let input = serde_json::json!({"id": id, "resource": path});
+    assert!(failure(call(&tool, fixture.context(), input.clone()).await).contains("is not active"));
+    let loaded = call(&tool, fixture.context(), serde_json::json!({"id": id}))
+        .await
+        .unwrap();
+    let sessions = Sessions::new(fixture.authority.store.client());
+    record(&sessions, "first", 100, id, &loaded.structured).await;
+    let resource = call(&tool, fixture.context(), input.clone()).await.unwrap();
+    assert!(text(&resource).contains("Agents fixture"));
+    let missing = serde_json::json!({"id": id, "resource": "references/missing.md"});
+    assert_eq!(
+        failure(call(&tool, fixture.context(), missing.clone()).await),
+        "Resource references/missing.md was not found in active skill claude-subagent-routing",
+    );
+    fixture.deny("read", "*");
+    assert_eq!(
+        failure(call(&tool, fixture.context(), input).await),
+        "Could not authorize reading references/routing-policy.md for skill claude-subagent-routing",
+    );
+    assert_eq!(
+        failure(call(&tool, fixture.context(), missing).await),
+        "Could not authorize reading references/missing.md for skill claude-subagent-routing",
     );
     fixture.cleanup();
 }
