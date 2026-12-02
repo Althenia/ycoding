@@ -592,14 +592,32 @@ pub(crate) struct ProviderEntry<'a> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const BUILTIN_PROVIDER_NAMES: &[(&str, &str)] = &[
+    ("openai", "OpenAI"),
+    ("anthropic", "Anthropic"),
+    ("openrouter", "OpenRouter"),
+];
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn provider_display_name<'a>(id: &'a str, view: Option<&'a SystemView>) -> &'a str {
+    BUILTIN_PROVIDER_NAMES
+        .iter()
+        .find(|(known, _)| *known == id)
+        .map(|(_, label)| *label)
+        .or_else(|| {
+            rows(view?.sections.get("Providers"))
+                .iter()
+                .find(|entry| text(entry, "id") == Some(id))
+                .and_then(|entry| text(entry, "name"))
+        })
+        .unwrap_or(id)
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn provider_registry(
     view: &SystemView,
 ) -> (Vec<ProviderEntry<'_>>, Vec<ProviderEntry<'_>>) {
-    let built_ins = [
-        ("openai", "OpenAI"),
-        ("anthropic", "Anthropic"),
-        ("openrouter", "OpenRouter"),
-    ];
+    let built_ins = BUILTIN_PROVIDER_NAMES;
     let offered = rows(view.sections.get("Providers"));
     let built_in = built_ins
         .iter()

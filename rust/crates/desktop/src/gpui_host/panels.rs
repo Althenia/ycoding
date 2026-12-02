@@ -585,6 +585,9 @@ impl Desktop {
     }
 
     pub(super) fn apply_model(&mut self) {
+        if self.model_profile_pending {
+            return;
+        }
         let Some(revision) = self.state.connection.revision() else {
             return;
         };
@@ -615,6 +618,19 @@ impl Desktop {
     }
 
     pub(super) fn select_model(&mut self, choice: ui::ModelChoice) {
+        let Some(item) = view::visible(&self.state.models, self.state.connection.revision())
+            .filter(|catalog| catalog.source == self.model_source())
+            .and_then(|catalog| {
+                catalog
+                    .items
+                    .iter()
+                    .find(|item| item.identity == choice.identity)
+            })
+        else {
+            return;
+        };
+        self.model_profile_pending = crate::model_picker::needs_profile(item, &choice);
+        self.model_cursor = Some(crate::model_picker::Key::from(&choice.identity));
         self.model = Some(choice.identity);
         self.profile = choice.profile;
         self.variant = choice.variant;
@@ -655,6 +671,9 @@ impl Desktop {
     }
 
     pub(super) fn model_key(&mut self, command: InputCommand) {
+        if self.model.is_some() {
+            return;
+        }
         let Some(catalog) = view::visible(&self.state.models, self.state.connection.revision())
             .filter(|catalog| catalog.source == self.model_source())
         else {
@@ -712,35 +731,29 @@ impl Desktop {
         let identity = |model: &ui::ModelIdentity| {
             format!(
                 "{} / {}",
-                view::safe_text(&model.provider_id),
+                view::safe_text(management::provider_display_name(
+                    &model.provider_id,
+                    view::visible(&state.system, revision),
+                )),
                 view::safe_text(&model.id)
             )
         };
         let mut panel = column().child(title("Models"));
         if let Some(current) = &catalog.current {
-            panel = panel.child(format!(
-                "Current model: {} · {}",
-                identity(&current.identity),
-                view::safe_text(current.profile.as_deref().unwrap_or("provider default")),
-            ));
+            panel = panel.child(format!("Current model: {}", identity(&current.identity),));
         }
         if let Some(default) = &catalog.default {
-            panel = panel.child(format!(
-                "Backend default: {} · {}",
-                identity(&default.identity),
-                view::safe_text(default.profile.as_deref().unwrap_or("provider default")),
-            ));
+            panel = panel.child(format!("Backend default: {}", identity(&default.identity),));
         }
         if let Some(choice) = self.staged_model_choice()
             && matches!(source, ui::ModelSource::Directory(_))
         {
-            let profile = view::safe_text(choice.profile.as_deref().unwrap_or("provider default"));
             let variant = choice.variant.as_deref().map_or(String::new(), |value| {
                 format!(" · {}", view::safe_text(value))
             });
             panel = panel
                 .child(format!(
-                    "New chat model: {} · {profile}{variant}",
+                    "New chat model: {}{variant}",
                     identity(&choice.identity)
                 ))
                 .child(self.button(
@@ -750,98 +763,99 @@ impl Desktop {
                     Action::DefaultModel,
                 ));
         }
-        panel = panel.child("Search models").child(self.field(
-            "model-search",
-            "Search models",
-            "",
-            None,
-            window,
-            cx,
-        ));
-        let query = self.field_text("model-search");
-        let rows = crate::model_picker::rows(&catalog.items, self.recent_models(), &query);
-        let prior = self.model_prior(catalog);
-        let mut list = div()
-            .id("model-options")
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .max_h(px(270.))
-            .overflow_y_scroll()
-            .track_scroll(&self.model_scroll);
-        let mut all_heading = false;
-        for row in &rows {
-            if row.recent.is_none() && !all_heading {
-                list = list.child(title("All Models").flex_none());
-                all_heading = true;
-            }
-            if let Some(heading) = row.heading {
-                list = list.child(title(&view::safe_text(heading)).flex_none());
-            }
-            let item = row.item;
-            let choice = crate::model_picker::choose(item, prior, row.recent);
-            let profile = match choice.profile.as_deref() {
-                Some(name) if item.profiles.iter().any(|profile| profile.name == name) => {
-                    view::safe_text(name)
+        if self.model.is_none() {
+            panel = panel.child("Search models").child(self.field(
+                "model-search",
+                "Search models",
+                "",
+                None,
+                window,
+                cx,
+            ));
+            let query = self.field_text("model-search");
+            let rows = crate::model_picker::rows(&catalog.items, self.recent_models(), &query);
+            let prior = self.model_prior(catalog);
+            let mut list = div()
+                .id("model-options")
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .max_h(px(270.))
+                .overflow_y_scroll()
+                .track_scroll(&self.model_scroll);
+            let mut all_heading = false;
+            for row in &rows {
+                if row.recent.is_none() && !all_heading {
+                    list = list.child(title("All Models").flex_none());
+                    all_heading = true;
                 }
-                Some(name) => format!("{} (unavailable)", view::safe_text(name)),
-                None if item.enabled => "provider default".to_owned(),
-                None if row.recent.is_some() => "provider default (unavailable)".to_owned(),
-                None if item.profiles.is_empty() => "Unavailable".to_owned(),
-                None => "Choose profile".to_owned(),
+                if let Some(heading) = row.heading {
+                    let display = management::provider_display_name(
+                        heading,
+                        view::visible(&state.system, revision),
+                    );
+                    list = list.child(title(&view::safe_text(display)).flex_none());
+                }
+                let item = row.item;
+                let choice = crate::model_picker::choose(item, prior, row.recent);
+                let context = item
+                    .enabled
+                    .then(|| crate::model_picker::context(item, None))
+                    .filter(|text| text != "Context unavailable");
+                let key = row.key();
+                let cursor = self.model_cursor.as_ref() == Some(&key);
+                let selected = prior.is_some_and(|(model, _, _)| model == &item.identity);
+                let name = format!(
+                    "{} · {}",
+                    view::safe_text(&item.name),
+                    view::safe_text(&item.identity.id)
+                );
+                let name = if row.recent.is_some() {
+                    format!(
+                        "{} / {name}",
+                        view::safe_text(management::provider_display_name(
+                            &item.identity.provider_id,
+                            view::visible(&state.system, revision),
+                        )),
+                    )
+                } else {
+                    name
+                };
+                let accessible = format!(
+                    "{} · {}",
+                    view::safe_text(&item.name),
+                    identity(&item.identity)
+                );
+                let sender = self.sender.clone();
+                list = list.child(
+                    gpui_view::action_button_with_body(
+                        format!("model-{key:?}"),
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(name))
+                            .when_some(context, |row, context| {
+                                row.child(div().flex_none().whitespace_nowrap().child(context))
+                            }),
+                        accessible,
+                        Some(selected),
+                        Rc::new(move || {
+                            let _ = sender.send(Action::Model(choice.clone()));
+                        }),
+                    )
+                    .flex_none()
+                    .tab_stop(false)
+                    .when(cursor, |row| row.underline()),
+                );
+            }
+            panel = if rows.is_empty() {
+                panel.child("No matching models.")
+            } else {
+                panel.child(list)
             };
-            let context = crate::model_picker::context(item, choice.profile.as_deref());
-            let key = row.key();
-            let cursor = self.model_cursor.as_ref() == Some(&key);
-            let selected = prior.is_some_and(|(model, name, _)| {
-                model == &item.identity && name == choice.profile.as_deref()
-            });
-            let name = format!(
-                "{} · {}",
-                view::safe_text(&item.name),
-                view::safe_text(&item.identity.id)
-            );
-            let accessible = format!(
-                "{} · {} · {context} · {profile}",
-                view::safe_text(&item.name),
-                identity(&item.identity)
-            );
-            let sender = self.sender.clone();
-            list = list.child(
-                gpui_view::action_button_with_body(
-                    format!("model-{key:?}"),
-                    div()
-                        .flex()
-                        .min_w_0()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_x_2()
-                                .max_w(gpui::relative(0.72))
-                                .min_w_0()
-                                .child(div().flex_none().whitespace_nowrap().child(context))
-                                .child(div().max_w_full().min_w_0().truncate().child(profile)),
-                        ),
-                    accessible,
-                    Some(selected),
-                    Rc::new(move || {
-                        let _ = sender.send(Action::Model(choice.clone()));
-                    }),
-                )
-                .flex_none()
-                .tab_stop(false)
-                .when(cursor, |row| row.underline()),
-            );
+            return panel;
         }
-        panel = if rows.is_empty() {
-            panel.child("No matching models.")
-        } else {
-            panel.child(list)
-        };
         let Some(item) = catalog
             .items
             .iter()
@@ -849,8 +863,19 @@ impl Desktop {
         else {
             return panel;
         };
-        if !item.profiles.is_empty() || self.profile.is_some() {
-            panel = panel.child(title("Profile"));
+        panel = panel
+            .child(
+                self.button(
+                    "back-to-models",
+                    "Back to models",
+                    None,
+                    Action::BackToModels,
+                )
+                .track_focus(&self.model_stage_focus),
+            )
+            .child(title(&view::safe_text(&item.name)));
+        if self.model_profile_pending || usize::from(item.enabled) + item.profiles.len() > 1 {
+            panel = panel.child(title("Select profile"));
             if let Some(profile) = &self.profile
                 && !item.profiles.iter().any(|item| &item.name == profile)
             {
@@ -872,6 +897,9 @@ impl Desktop {
                     Action::Profile(Some(profile.name.clone())),
                 ));
             }
+        }
+        if self.model_profile_pending {
+            return panel;
         }
         let variants = view::variants(item, self.profile.as_deref());
         if let Some(variants) = variants.as_ref().filter(|values| !values.is_empty()) {

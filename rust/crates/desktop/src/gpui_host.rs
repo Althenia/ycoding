@@ -160,6 +160,7 @@ enum Action {
     Model(ui::ModelChoice),
     ModelKey(InputCommand),
     CloseModels,
+    BackToModels,
     Profile(Option<String>),
     Variant(Option<String>),
     ApplyModel,
@@ -222,6 +223,8 @@ struct Desktop {
     pin_mode: bool,
     model: Option<ui::ModelIdentity>,
     model_cursor: Option<crate::model_picker::Key>,
+    model_profile_pending: bool,
+    model_stage_focus: FocusHandle,
     model_scroll: ScrollHandle,
     model_return_focus: Option<FocusHandle>,
     profile: Option<String>,
@@ -491,6 +494,8 @@ impl Desktop {
             pin_mode: false,
             model: None,
             model_cursor: None,
+            model_profile_pending: false,
+            model_stage_focus: cx.focus_handle().tab_stop(true),
             model_scroll: ScrollHandle::new(),
             model_return_focus: None,
             profile: None,
@@ -1393,6 +1398,8 @@ impl Desktop {
             Action::Pane(pane) => {
                 if pane == Pane::Models && self.pane != Pane::Models {
                     self.model_return_focus = window.focused(cx);
+                    self.model = None;
+                    self.model_cursor = None;
                     self.focus_field("model-search", window, cx);
                 } else if pane != Pane::Models {
                     self.model_return_focus = None;
@@ -1715,8 +1722,10 @@ impl Desktop {
                 }
             }
             Action::Model(choice) => {
-                self.model_cursor = None;
                 self.select_model(choice);
+                if self.model.is_some() {
+                    window.focus(&self.model_stage_focus, cx);
+                }
             }
             Action::ModelKey(InputCommand::Escape) | Action::CloseModels => {
                 if self.pane == Pane::Models {
@@ -1731,11 +1740,21 @@ impl Desktop {
             Action::ModelKey(command) => {
                 if self.pane == Pane::Models {
                     self.model_key(command);
+                    if self.model.is_some() {
+                        window.focus(&self.model_stage_focus, cx);
+                    }
                 }
             }
+            Action::BackToModels => {
+                self.model = None;
+                self.focus_field("model-search", window, cx);
+            }
             Action::Profile(profile) => {
+                if self.profile != profile {
+                    self.variant = None;
+                }
                 self.profile = profile;
-                self.variant = None;
+                self.model_profile_pending = false;
             }
             Action::Variant(variant) => self.variant = variant,
             Action::ApplyModel => self.apply_model(),
