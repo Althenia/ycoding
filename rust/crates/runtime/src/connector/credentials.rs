@@ -29,8 +29,9 @@ impl Enrolled {
             .split_once(':')
             .expect("normalized origins carry a scheme");
         format!(
-            "{}:{rest}/ws/v5/agent",
-            if scheme == "https" { "wss" } else { "ws" }
+            "{}:{rest}{}",
+            if scheme == "https" { "wss" } else { "ws" },
+            ycoding_moq::AGENT_PATH
         )
     }
 }

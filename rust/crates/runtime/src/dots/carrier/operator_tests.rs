@@ -51,10 +51,10 @@ fn next_ok(calls: Arc<AtomicUsize>) -> Prepare {
 
 #[test]
 fn embedded_skill_matches_the_pinned_digest() {
-    assert_eq!(SKILL.len(), 30_366);
+    assert_eq!(SKILL.len(), 29_937);
     assert_eq!(
         sha256(SKILL),
-        "241dae490283dd37951d7e415d290d2876bf3cf45b55004f4489b455ab2383b9"
+        "594b7e86dc02c51b4ae4f3577693e2f496928c2da56fad713023022750bb83b8"
     );
     assert!(SKILL.ends_with('\n'));
 }
@@ -149,39 +149,40 @@ async fn ensure_propagates_a_blocked_ancestor_read_failure() {
     assert_eq!(error.kind(), read.kind());
 }
 
+// A dangling symlink reads as missing for every caller, root included, so these
+// failure paths do not depend on permission bits that privileged users bypass.
 #[cfg(unix)]
 #[tokio::test]
 async fn ensure_propagates_a_directory_creation_failure() {
-    use std::os::unix::fs::PermissionsExt;
     let directory = Directory::new();
-    std::fs::create_dir(directory.data()).unwrap();
+    let parent = directory.skill().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+    let target = directory.0.join("missing");
+    std::os::unix::fs::symlink(&target, &parent).unwrap();
     let missing = std::fs::read(directory.skill()).unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
-    let original = std::fs::metadata(directory.data()).unwrap().permissions();
-    std::fs::set_permissions(directory.data(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let probe = std::fs::create_dir(directory.data().join("probe"));
-    let outcome = ensure(directory.data()).await;
-    std::fs::set_permissions(directory.data(), original).unwrap();
-    assert_eq!(probe.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    let probe = std::fs::create_dir_all(&parent).unwrap_err();
+    let error = ensure(directory.data()).await.unwrap_err();
+    assert_ne!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(error.kind(), probe.kind());
+    assert_eq!(std::fs::read_link(&parent).unwrap(), target);
+    assert!(!target.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ensure_propagates_a_write_failure() {
     let directory = Directory::new();
     std::fs::create_dir_all(directory.skill().parent().unwrap()).unwrap();
-    std::fs::write(directory.skill(), "synthetic stale operator skill\n").unwrap();
-    let original = std::fs::metadata(directory.skill()).unwrap().permissions();
-    let mut readonly = original.clone();
-    readonly.set_readonly(true);
-    std::fs::set_permissions(directory.skill(), readonly).unwrap();
-    let outcome = ensure(directory.data()).await;
-    std::fs::set_permissions(directory.skill(), original).unwrap();
-    assert!(outcome.is_err());
-    assert_eq!(
-        std::fs::read(directory.skill()).unwrap(),
-        b"synthetic stale operator skill\n"
-    );
+    let target = directory.0.join("missing").join("SKILL.md");
+    std::os::unix::fs::symlink(&target, directory.skill()).unwrap();
+    let missing = std::fs::read(directory.skill()).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    let probe = std::fs::write(directory.skill(), SKILL).unwrap_err();
+    let error = ensure(directory.data()).await.unwrap_err();
+    assert_eq!(error.kind(), probe.kind());
+    assert_eq!(std::fs::read_link(directory.skill()).unwrap(), target);
+    assert!(!target.parent().unwrap().exists());
 }
 
 #[tokio::test]

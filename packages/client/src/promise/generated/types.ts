@@ -2545,14 +2545,7 @@ export type SessionCueDetected = {
   data: { sessionID: string; cueID: string; kind: RecallCueKind; subject?: string; messageID?: string }
 }
 
-export type RecallOkf = {
-  type: string
-  trust: RecallTrust
-  freshness: RecallFreshness
-  freshnessReason?: "missing_deadline" | "invalid_deadline" | "non_expiring" | "review_due"
-  currentVerifications?: number
-  lifecycle: RecallLifecycle
-}
+export type RecallOkf = { type: string; trust: RecallTrust; freshness: RecallFreshness; lifecycle: RecallLifecycle }
 
 export type SessionLifecycleRecorded = {
   id: string

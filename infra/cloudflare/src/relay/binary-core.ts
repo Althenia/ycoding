@@ -57,15 +57,10 @@ import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome, QuotaPushEvent } from "../push/send"
 import type { PushSubscription } from "../push/store"
 import type { QuotaReservation } from "./quota-claims"
+import { admitContentRead, authorizeRelayPeer, pendingBulkStart, relayPeerAlive } from "./read-admission"
+import type { RelayAuthority, RelayConnection } from "./read-admission"
 
-export type RelayConnection = {
-  readonly connectionID: string
-  readonly role: "agent" | "client"
-  readonly ownerID: string
-  readonly deviceID: string
-  readonly browserSessionID: string
-  readonly credentialExpiresAt: number
-}
+export type { RelayAuthority, RelayConnection } from "./read-admission"
 export type PeerSnapshot = {
   readonly connectionID: string
   readonly seenAt: number
@@ -86,9 +81,6 @@ export type DeviceSnapshot = {
 }
 export type RelaySnapshot = { readonly device: DeviceSnapshot; readonly peers: PeerSnapshot[] }
 export type OfflineCheck = { readonly ownerID: string; readonly deviceID: string; readonly closedAt: number }
-export type RelayAuthority =
-  | { readonly ok: true; readonly ownerID: string }
-  | { readonly ok: false; readonly reason: string }
 export type QuotaDelivery = {
   readonly subscriptions: (ownerID: string) => Promise<readonly PushSubscription[]>
   readonly reserve: (
@@ -157,6 +149,7 @@ type HttpRead = {
   controller: ReadableStreamDefaultController<Uint8Array>
   signal: AbortSignal
   abort: () => void
+  onFailure?: () => void
   closed: boolean
   bodyEnded: boolean
 }
@@ -183,9 +176,10 @@ export function createRelay(deps: RelayDeps) {
   let pushWindow = deps.monotonic()
   let pushCount = 0
   const summarized = new Set<PushEvent["category"]>()
+  const authority = { peers, deps, drop }
 
   function alive(peer: Peer) {
-    return peers.get(peer.identity.connectionID) === peer && peer.connection.state !== "closed"
+    return relayPeerAlive(peers, peer)
   }
   function decisions(peer: Peer, entries: readonly Decision[]) {
     for (const entry of entries) {
@@ -313,11 +307,6 @@ export function createRelay(deps: RelayDeps) {
       bulkWaiters.add(check)
     })
   }
-  function pendingBulkStart(admission: Admission) {
-    return [...forwards].find(
-      (forward) => forward.to === admission.peer && forward.key === `bulkStart:${admission.clientTransferID}`,
-    )
-  }
   function stopHttp(admission: Admission, error?: Error) {
     const read = httpReads.get(admission)
     if (!read || read.closed) return
@@ -326,6 +315,7 @@ export function createRelay(deps: RelayDeps) {
     read.signal.removeEventListener("abort", read.abort)
     budget.release(RelayLimits.peerMetadataBytes)
     sealHttp(read, error)
+    if (error) read.onFailure?.()
     notifyBulk()
   }
   function sealHttp(read: HttpRead, error?: Error) {
@@ -426,30 +416,8 @@ export function createRelay(deps: RelayDeps) {
     }
     notifyBulk()
   }
-  async function authorize(peer: Peer) {
-    if (!alive(peer)) return false
-    if (deps.now() >= peer.identity.credentialExpiresAt) {
-      drop(peer, 4401, "DIRECTION")
-      return false
-    }
-    const authority =
-      peer.identity.role === "agent"
-        ? await deps.authorizeAgentCommand(peer.identity.deviceID)
-        : await deps.authorizeClientCommand(peer.identity.browserSessionID, peer.identity.deviceID)
-    if (!alive(peer)) return false
-    if (deps.now() >= peer.identity.credentialExpiresAt) {
-      drop(peer, 4401, "DIRECTION")
-      return false
-    }
-    if (!authority.ok || authority.ownerID !== peer.identity.ownerID) {
-      drop(
-        peer,
-        !authority.ok && ["revoked_session", "expired_session"].includes(authority.reason) ? 4401 : 4403,
-        "DIRECTION",
-      )
-      return false
-    }
-    return true
+  function authorize(peer: Peer) {
+    return authorizeRelayPeer(peer, authority)
   }
   function queued(peer: Peer, body: Frame["body"]) {
     if (!alive(peer)) return false
@@ -640,19 +608,21 @@ export function createRelay(deps: RelayDeps) {
       const id = decodeCompatible(event_unsubscribe_RequestSchema, admission.dispatch.request.payload).subscriptionId
       const subscription = peer.subscriptions.get(id)
       if (
-        !subscription ||
-        subscription.scope.target.case !== "session" ||
         admission.dispatch.request.scope?.target.case !== "session" ||
-        subscription.scope.target.value !== admission.dispatch.request.scope.target.value
+        (subscription && (subscription.scope.target.case !== "session" ||
+          subscription.scope.target.value !== admission.dispatch.request.scope.target.value))
       ) {
         drop(peer, 4403, "DIRECTION")
         return
       }
-      peer.subscriptions.delete(id)
-      budget.release(RelayLimits.forwardingMetadataBytes)
-      decisions(peer, peer.connection.releaseSubscription(id, deps.monotonic(), "send"))
-      decisions(peer, peer.connection.takeDecisions())
-      sendInterestSnapshot(peer)
+      // StreamEnd can retire this peer's interest while its unsubscribe is in flight.
+      if (subscription) {
+        peer.subscriptions.delete(id)
+        budget.release(RelayLimits.forwardingMetadataBytes)
+        decisions(peer, peer.connection.releaseSubscription(id, deps.monotonic(), "send"))
+        decisions(peer, peer.connection.takeDecisions())
+        sendInterestSnapshot(peer)
+      }
       reply(
         admission,
         event_unsubscribe_ResultSchema.typeName,
@@ -964,7 +934,7 @@ export function createRelay(deps: RelayDeps) {
           admission.cancelled ||
           !alive(peer) ||
           !alive(admission.peer) ||
-          !pendingBulkStart(admission) ||
+          !pendingBulkStart(forwards, admission) ||
           httpReads.has(admission),
       )
     }
@@ -1660,98 +1630,66 @@ export function createRelay(deps: RelayDeps) {
       }
     },
     connection: (connectionID: string) => peers.get(connectionID)?.connection,
-    async readContent(request: Request, message: boolean) {
-      const epoch = request.headers.get("x-ycoding-connection-epoch")
-      const requestID = request.headers.get("x-ycoding-request-id")
-      const transferID = request.headers.get("x-ycoding-transfer-id")
-      const peer = [...peers.values()].find(
-        (peer) =>
-          peer.identity.role === "client" &&
-          peer.identity.ownerID === request.headers.get("x-ycoding-owner") &&
-          peer.identity.deviceID === request.headers.get("x-ycoding-device") &&
-          peer.identity.browserSessionID === request.headers.get("x-ycoding-browser-session") &&
-          peer.connection.connectionEpoch === epoch,
-      )
-      const admission = requestID ? peer?.requests.get(requestID) : undefined
-      const start = admission?.start
-      if (
-        !peer ||
-        !admission ||
-        !start ||
-        admission.cancelled ||
-        admission.clientTransferID !== transferID ||
-        httpReads.has(admission) ||
-        pendingBulkStart(admission)?.handed === undefined ||
-        !(await authorize(peer))
-      )
-        return new Response("HTTP transfer is not owned by this connection", { status: 409 })
-      const scope = admission.dispatch.request.scope?.target
-      const operation = admission.dispatch.operation.diagnosticName
-      if (
-        scope?.case !== "session" ||
-        scope.value !== request.headers.get("x-ycoding-target-session") ||
-        operation !== (message ? "session.message" : "session.attachment.read")
-      )
-        return new Response("Invalid HTTP transfer target", { status: 400 })
-      const messageParams = message
-        ? decodeCompatible(session_message_RequestSchema, admission.dispatch.request.payload).params
-        : undefined
-      const attachmentParams = message
-        ? undefined
-        : decodeCompatible(session_attachment_read_RequestSchema, admission.dispatch.request.payload).params
-      const target = decodeLossless(messageParams ? messageParams.messageID! : attachmentParams!.digest!)
-      if (
-        decodeLossless((messageParams ?? attachmentParams)!.sessionID!) !== scope.value ||
-        target !== request.headers.get(message ? "x-ycoding-target-message" : "x-ycoding-target-digest")
-      )
-        return new Response("Invalid HTTP transfer target", { status: 400 })
-      if (
-        !alive(peer) ||
-        admission.cancelled ||
-        request.signal.aborted ||
-        httpReads.has(admission) ||
-        pendingBulkStart(admission)?.handed === undefined
-      )
-        return new Response("HTTP transfer is unavailable", { status: 409 })
-      if (start.chunkCount !== Number((start.byteCount + 65535n) / 65536n))
-        return new Response("Invalid HTTP piece declaration", { status: 400 })
-      if (!budget.reserve(RelayLimits.peerMetadataBytes))
-        return new Response("HTTP reservation exceeded", { status: 503 })
-      decisions(peer, peer.connection.attachHttpBulk(transferID, deps.monotonic()))
-      if (!alive(peer)) {
-        budget.release(RelayLimits.peerMetadataBytes)
-        return new Response(null, { status: 503 })
-      }
-      let controller!: ReadableStreamDefaultController<Uint8Array>
-      const body = new ReadableStream<Uint8Array>({
-        start(value) {
-          controller = value
+    readContent(request: Request, message: boolean, onFailure?: () => void) {
+      return admitContentRead(
+        request,
+        message,
+        authority,
+        httpReads,
+        forwards,
+        (admission, message) => {
+          const messageParams = message
+            ? decodeCompatible(session_message_RequestSchema, admission.dispatch.request.payload).params
+            : undefined
+          const attachmentParams = message
+            ? undefined
+            : decodeCompatible(session_attachment_read_RequestSchema, admission.dispatch.request.payload).params
+          return {
+            target: decodeLossless(messageParams ? messageParams.messageID! : attachmentParams!.digest!),
+            sessionID: decodeLossless((messageParams ?? attachmentParams)!.sessionID!),
+          }
         },
-        cancel() {
-          cancelHttp(admission)
+        ({ peer, admission, start, epoch, transferID }) => {
+          if (!budget.reserve(RelayLimits.peerMetadataBytes))
+            return new Response("HTTP reservation exceeded", { status: 503 })
+          decisions(peer, peer.connection.attachHttpBulk(transferID, deps.monotonic()))
+          if (!alive(peer)) {
+            budget.release(RelayLimits.peerMetadataBytes)
+            return new Response(null, { status: 503 })
+          }
+          let controller!: ReadableStreamDefaultController<Uint8Array>
+          const body = new ReadableStream<Uint8Array>({
+            start(value) {
+              controller = value
+            },
+            cancel() {
+              cancelHttp(admission)
+            },
+          })
+          const abort = () => cancelHttp(admission)
+          httpReads.set(admission, {
+            admission,
+            controller,
+            signal: request.signal,
+            abort,
+            onFailure,
+            closed: false,
+            bodyEnded: false,
+          })
+          request.signal.addEventListener("abort", abort, { once: true })
+          notifyBulk()
+          return new Response(body, {
+            headers: {
+              "content-type": admission.mime ?? "application/x-protobuf",
+              "content-length": String(start.byteCount),
+              "cache-control": "no-store, no-transform",
+              "content-encoding": "identity",
+              "x-ycoding-connection-epoch": epoch,
+              "x-ycoding-transfer-id": transferID,
+            },
+          })
         },
-      })
-      const abort = () => cancelHttp(admission)
-      httpReads.set(admission, {
-        admission,
-        controller,
-        signal: request.signal,
-        abort,
-        closed: false,
-        bodyEnded: false,
-      })
-      request.signal.addEventListener("abort", abort, { once: true })
-      notifyBulk()
-      return new Response(body, {
-        headers: {
-          "content-type": admission.mime ?? "application/x-protobuf",
-          "content-length": String(start.byteCount),
-          "cache-control": "no-store, no-transform",
-          "content-encoding": "identity",
-          "x-ycoding-connection-epoch": epoch!,
-          "x-ycoding-transfer-id": transferID,
-        },
-      })
+      )
     },
     agentConnected: () => agent?.connection.state === "established",
     async attach(connection: RelayConnection) {
@@ -1799,6 +1737,12 @@ export function createRelay(deps: RelayDeps) {
     },
     handleClientMessage: (connectionID: string, data: string | ArrayBuffer) => message("client", connectionID, data),
     handleAgentMessage: (connectionID: string, data: string | ArrayBuffer) => message("agent", connectionID, data),
+    /** Closes a peer whose carrier failed with the v5 application-protocol close for its lifecycle state. */
+    fail(connectionID: string, category: FailureCategory.MALFORMED | FailureCategory.LIMIT) {
+      const peer = peers.get(connectionID)
+      if (peer) decisions(peer, peer.connection.close(category))
+      flushAll()
+    },
     detach(connectionID: string) {
       const peer = peers.get(connectionID)
       if (peer) drop(peer, 1000, "EPOCH")

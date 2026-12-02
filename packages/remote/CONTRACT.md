@@ -40,8 +40,8 @@ vocabulary changes the contract for all three at once.
 | `DELETE` | `/api/devices/revoked` | browser session | same-origin required | Remove every revoked device record of this account |
 | `GET` | `/ws/v4/client` | browser session cookie | same-origin required | Browser/phone relay connection |
 | `GET` | `/ws/v4/agent` | device access token | not required | Local agent relay connection |
-| `GET` | `/ws/v5/client` | browser session cookie | same-origin required | Binary browser relay connection |
-| `GET` | `/ws/v5/agent` | device access token | not required | Binary native connector relay connection |
+| `GET` | `/moq/v5/client` | browser session cookie | same-origin required | v5 browser relay connection: MoQ draft-16 over QMux WebSocket (`qmux-01.moqt-16`) |
+| `GET` | `/moq/v5/agent` | device access token | not required | v5 native connector relay connection: MoQ draft-16 over QMux WebSocket (`qmux-01.moqt-16`) |
 | `GET` | `/api/remote/devices/:deviceID/sessions/:sessionID/messages/:messageID` | browser session cookie | same-origin required | Read one projected message |
 | `GET` | `/api/remote/devices/:deviceID/sessions/:sessionID/attachments/:digest` | browser session cookie | same-origin required | Read one Session attachment |
 | `GET` | `/health` | none | not required | Database liveness probe |
@@ -98,12 +98,12 @@ JavaScript cannot set it):
   `DELETE /api/devices/revoked`) require a present, exactly matching
   `Origin` (`https://<host>` for `https`, `http://<host>` on localhost
   development) and additionally reject `Sec-Fetch-Site: cross-site`.
-- Browser WebSocket upgrades at `/ws/v4/client` and `/ws/v5/client` require an exact same-origin
+- Browser WebSocket upgrades at `/ws/v4/client` and `/moq/v5/client` require an exact same-origin
   `Origin`; a missing `Origin` is rejected.
 - `/api/auth/google/start` and `/api/auth/google/callback` are navigations and
   require no `Origin`; they are protected by the one-use transaction cookie,
   `state`, PKCE, and the ID token binding.
-- Agent routes (`POST /api/devices/enroll|challenge|token|refresh`, `/ws/v4/agent`, `/ws/v5/agent`)
+- Agent routes (`POST /api/devices/enroll|challenge|token|refresh`, `/ws/v4/agent`, `/moq/v5/agent`)
   carry no browser cookie and never require an `Origin`; they are rate limited.
 
 `GET /api/*` responses and authentication responses are `Cache-Control: no-store`. No `GET` route writes
@@ -247,9 +247,10 @@ than trusting the connection's upgrade state for its lifetime.
 
 ### 3.1 Connections
 
-- `/ws/v4/client` and `/ws/v5/client` require a valid browser session cookie, a present same-origin `Origin`, and a `device` query that names a non-revoked device belonging to the signed-in owner.
-- `/ws/v4/agent` and `/ws/v5/agent` require `Authorization: Bearer <accessToken>`. The token must be an unexpired, unrevoked `access` credential for a non-revoked device.
-- The Worker derives the owner and device from authorization. Version 4 uses the existing `<ownerID>:<deviceID>` Durable Object; version 5 uses `v5:<ownerID>:<deviceID>`. Neither object pairs peers or forwards frames across versions. Missing or unsupported versions return `404` before upgrade.
+- `/ws/v4/client` and `/moq/v5/client` require a valid browser session cookie, a present same-origin `Origin`, and a `device` query that names a non-revoked device belonging to the signed-in owner.
+- `/ws/v4/agent` and `/moq/v5/agent` require `Authorization: Bearer <accessToken>`. The token must be an unexpired, unrevoked `access` credential for a non-revoked device.
+- A v5 upgrade must offer exactly `Sec-WebSocket-Protocol: qmux-01.moqt-16`; the `101` response selects exactly that token. Any other offer, including a list that contains it, returns `400` before authentication and no socket is created. v4 upgrades offer no subprotocol.
+- The Worker derives the owner and device from authorization. Version 4 uses the existing `<ownerID>:<deviceID>` Durable Object; version 5 uses `v5:<ownerID>:<deviceID>`. Neither object pairs peers or forwards frames across versions. Missing or unsupported versions, including the raw-protobuf paths `/ws/v5/client` and `/ws/v5/agent`, return `404` before upgrade.
 - The worker strips every inbound `x-ycoding-*` header and re-derives trusted relay
   headers itself. Browser-supplied internal headers are never honored.
 - Device access tokens cannot authenticate a client socket. Browser cookies cannot authenticate an agent socket. Missing or invalid authentication returns `401`; a missing or foreign client `Origin` and a device belonging to another owner return `403`.
@@ -269,11 +270,23 @@ than trusting the connection's upgrade state for its lifetime.
 
 ### 3.1a Binary v5
 
-Each WebSocket message contains one binary `ycoding.v5.Frame`. The canonical connection rules, roles and operations are defined by `packages/protocol/src/v5` and the matching Rust protocol. The relay rejects text, malformed frames and invalid version or role negotiation before dispatching an operation. The v4 socket rejects binary frames and retains the JSON contract below.
+Each v5 relay socket is one MoQ Transport draft-16 session over QMux WebSocket, as specified in [`specs/moq-transport.md`](../../specs/moq-transport.md). The runtime connector and the browser are initiators; the relay is the responder on both legs and starts its carrier when it accepts the upgrade. Each MoQ object carries exactly one complete binary `ycoding.v5.Frame`. The relay terminates MoQ per socket, applies v5 authorization and forwarding to the decoded Frames, and encodes every outgoing Frame onto the other leg's carrier; it never forwards MoQ objects opaquely. The carrier queues Frames until the peer's subscription is accepted; handing a Frame to the carrier is not v5 consumption, and v5 credits remain the only delivery authority.
+
+The canonical connection rules, roles and operations are defined by `packages/protocol/src/v5` and the matching Rust protocol. The relay rejects a text WebSocket message, a carrier failure, a malformed Frame and invalid version or role negotiation before dispatching an operation: it sends the QMux `CONNECTION_CLOSE` for the v5 application-protocol close (`1008` before establishment, `1002` after) and then closes the WebSocket with that code. A v5 close with code `c` is sent as QMux `CONNECTION_CLOSE` with application error `c + 64`; the relay closes the WebSocket with `c` 250 ms later unless the peer closes first, and ignores further input on that socket. A peer's QMux close is answered with the relay's QMux close and handled as that peer's WebSocket close. The v4 socket rejects binary frames and retains the JSON contract below.
+
+The relay Durable Object keeps v5 sockets across hibernation. Each socket's attachment holds its identity and its MoQ carrier state, and, when every forward has settled and no carrier is pending, the relay snapshot of that generation. A carrier is pending while it holds a partially received record or object, output blocked by flow control, or Frames queued before the peer subscribed; the relay treats that as work in progress and keeps a one-second retry timer armed so the object stays awake until the carrier drains. The serialized attachment is measured before it is stored and must fit the platform limit of 16,384 bytes; a relay snapshot that does not fit leaves only the identity and carrier state. A wake restores each carrier from its attachment and continues the original sockets. A wake that finds no restorable relay snapshot, or a carrier with pending or inconsistent state, closes the affected sockets with `1012`.
+
+The relay forwards the sessionless Dots operations `dots.get`, `dots.set`, `dots.attach`, `dots.detach` and `dots.remove` between the browser and the connector. The conversation operations (`dots.threads`, `dots.task.updates`, `dots.thread.*` and `dots.resume`) are not remote-client operations; a browser that requests one is closed with `1002` and the connector never receives it.
+
+An authorized Session unsubscribe retires only that socket’s interest. It succeeds when the stream has already ended. An active subscription must match the requested Session. The client accepts frames already in flight until the successful unsubscribe reply, including the stream’s final event batch and StreamEnd.
 
 The v5 frame and Hello or Ready body must name the same contract revision as the receiving peer. A revision mismatch closes the socket before dispatch and reports the local and peer versions. The authenticated role must also match. Peers that differ only in contract digest connect and log the two digests once per connection. Add optional fields and operations within a revision without changing existing wire shapes. Unknown optional fields are ignored. An unknown operation or request variant returns a typed `unknown_operation` error for that request and leaves the socket available for other operations.
 
 A v5 message or attachment read starts on the authenticated WebSocket as `session.message` or `session.attachment.read`. An HTTP bulk declaration carries a connection epoch, request ID and transfer ID. The browser sends those values as `connectionEpoch`, `requestID` and `transferID` on the matching Session content URL. Each value must occur once. The binary relay validates the declaration against the live connection, browser session, device, Session and content ID. A request with incomplete or invalid selectors never falls back to v4. Requests without any of those selectors retain the v4 JSON read behavior.
+
+A Web attachment read upgrades `GET /api/remote/devices/{deviceID}/sessions/{sessionID}/attachments/{digest}` with the same three selectors. The browser offers only `Sec-WebSocket-Protocol: qmux-01.moqt-16` and requires that exact token in the `101` response. The upgrade uses the same-origin browser session cookie and `Origin`, not an agent credential. The upgrade and HTTP body compete for a single live attachment admission. A different owner cannot open it, and a stale or occupied admission returns `409` without a socket. Existing HTTP callers keep their body route; the browser's MoQ reader does not fall back to it.
+
+After draft-16 SETUP, the browser subscribes to namespace `ycoding/attachment` and the track named by the client-side `transferID`. Group `0`, subgroup `0`, contains the attachment bytes in consecutive object order. The v5 bulk reader starts after the relay accepts the subscription and returns v5 consumption credit on the original control socket. The v5 declaration supplies length and MIME type. The reader waits for a clean MoQ group FIN, successful publisher termination, the exact declared byte count, and successful v5 `BulkEnd` before giving the image to the app. Closing the MoQ socket after clean EOF does not cancel v5 settlement. An interruption before EOF, cancellation, or Durable Object eviction retires the pending transfer. A fresh `session.attachment.read` gets new request and transfer selectors. The browser never reopens the old binding or replays a sent command write. Agent attachment declarations and pieces still use the authenticated v5 control socket.
 
 `GET /api/me` and `GET /api/devices` return v4 `online` status by default. `?relay=5` selects v5 presence with the same response schema.
 

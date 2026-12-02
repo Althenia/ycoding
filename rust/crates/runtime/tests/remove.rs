@@ -4,8 +4,9 @@ use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
 use tokio::time::timeout;
-use ycoding_core::ycoding_schema::{parse_json, session};
-use ycoding_core::ycoding_store::session::NewEvent;
+use ycoding_core::ycoding_schema::{JsonValue, LosslessString, parse_json, session};
+use ycoding_core::ycoding_store::resources;
+use ycoding_core::ycoding_store::session::{Document, NewEvent};
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
@@ -68,6 +69,74 @@ async fn session_remove_deletes_the_family_and_reports_unknown_sessions() {
                 .error_types
                 .contains(&again.type_name)
         );
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("test exceeded its time bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_remove_succeeds_beside_more_unrelated_settings_than_one_transaction_reads() {
+    timeout(Duration::from_secs(120), async {
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let world = world();
+        world
+            .core
+            .sessions
+            .create(NewEvent {
+                id: "evt_create_bulky".into(),
+                aggregate_id: "ses_bulky".into(),
+                created: 5,
+                type_: "session.created.2".into(),
+                data: parse_json(
+                    r#"{"sessionID":"ses_bulky","projectID":"prj_one","location":{"directory":"/project"},"title":"Bulky","created":5}"#,
+                )
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        let removed_marker: LosslessString = r#"skill-automatic:"ses_bulky":cue:test"#.into();
+        let kept_marker: LosslessString = r#"skill-automatic:"ses_bulky_two":cue:test"#.into();
+        let unrelated = |n: usize| LosslessString::from(format!("unrelated:{n:05}"));
+        for start in (0..70_000).step_by(10_000) {
+            let (removed_marker, kept_marker) = (removed_marker.clone(), kept_marker.clone());
+            world
+                .store
+                .submit(move |tx| {
+                    let value = Document::new(JsonValue::Bool(true))?;
+                    for key in (start..start + 10_000)
+                        .map(unrelated)
+                        .chain([removed_marker, kept_marker])
+                    {
+                        resources::set_kv(tx, &key, &value, 1)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+        }
+
+        let removed: v5::SessionRemoveResult = success(
+            client
+                .call(
+                    "session.remove",
+                    session_scope("ses_bulky"),
+                    remove_request("ses_bulky"),
+                )
+                .await,
+        );
+
+        assert_eq!(removed.data, v5::Empty {});
+        let id = session::Id::new("ses_bulky").unwrap();
+        assert!(world.core.sessions.get(&id).unwrap().is_none());
+        let snapshot = world.store.snapshot().unwrap();
+        assert!(resources::get_kv(&snapshot, &removed_marker).unwrap().is_none());
+        assert!(resources::get_kv(&snapshot, &kept_marker).unwrap().is_some());
+        for n in [0, 69_999] {
+            assert!(resources::get_kv(&snapshot, &unrelated(n)).unwrap().is_some());
+        }
         server.shutdown().await.unwrap();
     })
     .await

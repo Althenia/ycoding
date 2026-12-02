@@ -512,13 +512,44 @@ pub fn delete(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
             delete_task(tx, &row.record.session_id)?;
         }
     }
-    remove_children::<NotificationTable>(tx, |row| &row.parent_id == id)?;
     remove_index_prefix::<MessageTable>(tx, "session_message_session_seq_idx", &prefix)?;
     remove_index_prefix::<PendingTable>(tx, "session_pending_session_admitted_seq_idx", &prefix)?;
     remove_index_prefix::<TodoTable>(tx, "session_todo_session_idx", &prefix)?;
     tx.delete::<TodoStateTable>(&prefix)?;
     remove_primary_prefix::<FileChangeTable>(tx, &prefix)?;
-    remove_children::<JobTable>(tx, |row| &row.session_id == id)?;
+    for status in ["pending", "ended", "failed"] {
+        remove_index_prefix::<JobTable>(
+            tx,
+            "session_compaction_job_recovery_idx",
+            &tuple_key(&[
+                KeyPart::String(&status.into()),
+                KeyPart::Null,
+                KeyPart::String(id),
+            ]),
+        )?;
+    }
+    let running = tuple_key(&[KeyPart::String(&"running".into())]);
+    let mut after = None;
+    loop {
+        let rows = tx.index_range::<JobTable>(
+            "session_compaction_job_recovery_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&running),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: 128,
+            },
+        )?;
+        if rows.is_empty() {
+            break;
+        }
+        after = rows.last().map(|row| row.cursor.clone());
+        for row in rows.into_iter().filter(|row| &row.record.session_id == id) {
+            tx.delete::<JobTable>(&JobTable::primary_key(&row.record))?;
+        }
+    }
     remove_primary_prefix::<ExclusionTable>(tx, &prefix)?;
     tx.delete::<ContextStateTable>(&prefix)?;
     remove_primary_prefix::<RevisionTable>(tx, &prefix)?;

@@ -91,6 +91,9 @@ async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
     let directory = Directory::new();
     let (runtime, mut client) = open(&directory).await;
     assert_no_sessions(&mut client).await;
+    let prompts = directory.0.join("config/ycoding/prompts");
+    assert!(prompts.join("project.md").is_file());
+    assert!(prompts.join("base.md").is_file());
     stop(runtime, client);
     let log = fs::read_to_string(directory.0.join("data/ycoding/log/ycoding.log")).unwrap();
     let stage = |name| {
@@ -110,6 +113,241 @@ async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
             .take(ready)
             .any(|line| line.contains("location services booted"))
     );
+}
+
+#[tokio::test]
+async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_customizations() {
+    use ycoding_core::ycoding_store::{backup, project, session::SessionTable};
+
+    let directory = Directory::new();
+    let config = directory.0.join("config/ycoding");
+    let prompts = config.join("prompts");
+    fs::create_dir_all(&prompts).unwrap();
+    let settings = config.join("ycoding.jsonc");
+    let custom = prompts.join("main.md");
+    let original_settings = b"{\n  // Retain this comment\n  \"default_agent\": \"god\"\n}\n";
+    let custom_prompt = b"Use the synthetic installation's customized role prompt.\n";
+    fs::write(&settings, original_settings).unwrap();
+    fs::write(&custom, custom_prompt).unwrap();
+    let legacy = prompts.join("base.txt");
+    let legacy_prompt = b"Use the synthetic installation's provider prompt.\r\n";
+    fs::write(&legacy, legacy_prompt).unwrap();
+
+    let target = directory.0.join("data/ycoding/core.redb");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let existing_directories = {
+        use std::os::unix::fs::PermissionsExt;
+        let log = target.with_file_name("log");
+        fs::create_dir(&log).unwrap();
+        let paths = [
+            (config.clone(), 0o750),
+            (prompts.clone(), 0o750),
+            (log, 0o1700),
+        ];
+        for (path, mode) in &paths {
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        paths
+    };
+    let catalog = native::catalog(native::DatabaseKind::Core);
+    let store = Store::initialize(
+        &target,
+        Options::core(),
+        catalog,
+        Metadata::new([41; 16], 1),
+    )
+    .unwrap();
+    let placement = directory.0.to_string_lossy().into_owned();
+    store
+        .submit(move |tx| {
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: "prj_one".into(),
+                    worktree: placement.clone().into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 0,
+                    time_updated: 0,
+                    time_initialized: None,
+                    sandboxes: Vec::new(),
+                    commands: None,
+                },
+            )?;
+            let mut row = support::record("ses_existing_install");
+            row.directory = placement.into();
+            row.time_updated = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            SessionTable::insert(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        store.prepare_pruning(0, |_| Ok(u64::MAX)).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+    let backup_files = [backup::path(&target), backup::marker(&target)];
+    let original_backup = backup_files.each_ref().map(|path| fs::read(path).unwrap());
+    let location = directory.0.to_str().unwrap();
+    let scope = support::wire::location_scope(location);
+    let agents_request = v5::AgentListRequest {
+        query: support::wire::query(location, None),
+    }
+    .encode_to_vec();
+
+    for _ in 0..2 {
+        let (runtime, mut client) = open(&directory).await;
+        let agents: v5::AgentListResult = success(
+            client
+                .call("agent.list", scope.clone(), agents_request.clone())
+                .await,
+        );
+        assert!(
+            agents
+                .data
+                .items
+                .iter()
+                .any(|agent| support::units(&agent.id) == "god")
+        );
+        let listed: v5::SessionListResult = success(
+            client
+                .call(
+                    "session.list",
+                    machine(),
+                    v5::SessionListRequest {
+                        query: v5::SessionsQuery::default(),
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        assert_eq!(listed.data.data.items.len(), 1);
+        stop(runtime, client);
+        assert_eq!(fs::read(&settings).unwrap(), original_settings);
+        assert_eq!(fs::read(&custom).unwrap(), custom_prompt);
+        assert!(prompts.join("project.md").is_file());
+        let canonical = fs::read_to_string(prompts.join("base.md")).unwrap();
+        assert_eq!(
+            ycoding_core::resources::discovery::markdown::parse(&canonical)
+                .unwrap()
+                .content
+                .as_bytes(),
+            legacy_prompt
+        );
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read(config.join(".legacy-prompts-v1/base.txt/base.txt")).unwrap(),
+            legacy_prompt
+        );
+        assert_eq!(native_identity(&target), [41; 16]);
+        assert_eq!(
+            backup_files.each_ref().map(|path| fs::read(path).unwrap()),
+            original_backup
+        );
+    }
+
+    let missing = prompts.join("project.md");
+    let seed = fs::read(&missing).unwrap();
+    fs::remove_file(&missing).unwrap();
+    let commands = config.join("commands");
+    fs::remove_dir(&commands).unwrap();
+    let (mut runtime, url, password, instance) = super::service(&directory, "latest");
+    let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+    let mut client = Client::open(address, &[("authorization", basic(&password))])
+        .await
+        .unwrap();
+    let _: v5::AgentListResult = success(client.call("agent.list", scope, agents_request).await);
+    drop(client);
+    assert_eq!(
+        super::request(
+            &url,
+            "/api/service/stop",
+            Some(&password),
+            Some(&format!("{{\"instanceID\":\"{instance}\"}}")),
+        )
+        .1,
+        "{\"accepted\":true}",
+    );
+    assert!(runtime.wait().success());
+    assert_eq!(fs::read(&missing).unwrap(), seed);
+    assert_eq!(fs::read(&custom).unwrap(), custom_prompt);
+    assert!(commands.is_dir());
+
+    fs::remove_file(&missing).unwrap();
+    fs::create_dir(&missing).unwrap();
+    let output = directory
+        .command("test-v1", "latest")
+        .args(["serve", "--stdio", "--port", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("regular file") && diagnostic.contains("project.md"),
+        "{diagnostic}"
+    );
+    assert!(missing.is_dir());
+    #[cfg(unix)]
+    for (path, mode) in existing_directories {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_succeeds_without_logging_to_an_unsafe_legacy_directory() {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = Directory::new();
+    let log = directory.0.join("data/ycoding/log");
+    fs::create_dir_all(&log).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o755)).unwrap();
+    let existing = log.join("ycoding.log");
+    fs::write(&existing, b"existing log fixture\n").unwrap();
+    let config = directory.0.join("config/ycoding");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("ycoding.jsonc"), b"{}\n").unwrap();
+
+    let mut command = directory.command("test-v1", "latest");
+    command.env("YCODING_PRINT_LOGS", "1");
+    let mut runtime = Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
+    let ready = ycoding_core::ycoding_schema::parse_json(&runtime.ready()).unwrap();
+    assert!(launcher::string(&ready, "url").starts_with("http://"));
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    let mut diagnostic = String::new();
+    runtime
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut diagnostic)
+        .unwrap();
+    assert!(
+        diagnostic.contains("diagnostic log directory")
+            && diagnostic.contains("inaccessible to group and other users"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("server startup"));
+    assert!(config.join("prompts/project.md").is_file());
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"existing log fixture\n");
 }
 
 fn bun_source(source: &Path) -> Child {

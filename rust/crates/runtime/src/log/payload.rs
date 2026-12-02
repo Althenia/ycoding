@@ -1005,12 +1005,6 @@ const RECALL_REJECTION: &[(&str, i32)] = &[
 ];
 const RECALL_TRUST: &[(&str, i32)] = &[("trusted", 1), ("unverified", 2)];
 const RECALL_FRESHNESS: &[(&str, i32)] = &[("fresh", 1), ("stale", 2), ("unknown", 3)];
-const RECALL_FRESHNESS_REASON: &[(&str, i32)] = &[
-    ("missing_deadline", 1),
-    ("invalid_deadline", 2),
-    ("non_expiring", 3),
-    ("review_due", 4),
-];
 const RECALL_LIFECYCLE: &[(&str, i32)] = &[
     ("active", 1),
     ("draft", 2),
@@ -1083,12 +1077,6 @@ pub(super) fn recall_items(json: J) -> R<v5::RecallItems> {
                             r#type: text(okf, "type")?,
                             trust: literal(okf, "trust", RECALL_TRUST)?,
                             freshness: literal(okf, "freshness", RECALL_FRESHNESS)?,
-                            freshness_reason: opt_literal(
-                                okf,
-                                "freshnessReason",
-                                RECALL_FRESHNESS_REASON,
-                            )?,
-                            current_verifications: opt_count(okf, "currentVerifications")?,
                             lifecycle: literal(okf, "lifecycle", RECALL_LIFECYCLE)?,
                         })
                     })
@@ -1121,7 +1109,6 @@ mod tests {
 
     #[test]
     fn literal_tables_cover_every_wire_enumeration_value() {
-        agrees("ycoding.v5.Recall_FreshnessReason", RECALL_FRESHNESS_REASON);
         agrees("ycoding.v5.SessionLogItemValue62_data_via", VIA);
         agrees("ycoding.v5.SessionLogItemValue62_data_actor", ACTOR);
         agrees("ycoding.v5.SessionLogItemValue55_data_actor", ACTOR);
@@ -1129,36 +1116,6 @@ mod tests {
             "ycoding.v5.SessionLogItemValue23_data_source",
             CONTEXT_SOURCE,
         );
-    }
-
-    #[test]
-    fn recall_payload_preserves_optional_okf_freshness_reason_and_count() {
-        use prost::Message;
-
-        let project = |extra: &str| {
-            let json = parse_json(&format!(
-                r#"[{{"kind":"memory","id":"alpha","stage":"injected","method":"exact","reason":"exact-title","source":{{"id":"memory:repository/alpha","revision":"abc"}},"okf":{{"type":"Decision","trust":"unverified","freshness":"unknown","lifecycle":"active"{extra}}}}}]"#
-            ))
-            .unwrap();
-            recall_items(J(&json))
-        };
-        for (extra, reason, count) in [
-            ("", None, None),
-            (
-                r#", "freshnessReason":"missing_deadline", "currentVerifications":0"#,
-                Some(1),
-                Some(0),
-            ),
-            (r#", "currentVerifications":2"#, None, Some(2)),
-        ] {
-            let bytes = project(extra).unwrap().encode_to_vec();
-            let decoded = v5::RecallItems::decode(bytes.as_slice()).unwrap();
-            let okf = decoded.items[0].okf.as_ref().unwrap();
-            assert_eq!(okf.freshness_reason, reason);
-            assert_eq!(okf.current_verifications, count);
-        }
-        assert!(project(r#", "freshnessReason":"invalid""#).is_err());
-        assert!(project(r#", "currentVerifications":9007199254740992"#).is_err());
     }
 
     #[test]

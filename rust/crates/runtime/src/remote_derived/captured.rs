@@ -165,18 +165,18 @@ pub async fn list(
         None => 0,
     };
     let mut page = Vec::new();
+    let mut page_chars = 2usize;
     for group in groups.iter().skip(offset) {
-        if page.len() >= 100
-            || !page.is_empty()
-                && chars(&JsonValue::Array(
-                    page.iter()
-                        .chain(std::iter::once(group))
-                        .map(group_json)
-                        .collect(),
-                )) > MAX_CHARS
-        {
+        if page.len() >= 100 {
             break;
         }
+        let next_chars = page_chars
+            .saturating_add(usize::from(!page.is_empty()))
+            .saturating_add(chars(&group_json(group)));
+        if !page.is_empty() && next_chars > MAX_CHARS {
+            break;
+        }
+        page_chars = next_chars;
         page.push(group.clone());
     }
     let next = offset + page.len();
@@ -785,7 +785,15 @@ fn group_json(group: &v5::ConnectorCapturedGroup) -> JsonValue {
         _ => "modified",
     };
     let scalar = |value: &v5::LosslessString| {
-        JsonValue::String(convert::domain(value).expect("constructed captured field"))
+        let value = match value.encoding.as_ref().expect("constructed captured field") {
+            v5::lossless_string::Encoding::Utf8(value) => LosslessString::from(value.as_str()),
+            v5::lossless_string::Encoding::Utf16LeUnits(bytes) => {
+                let (units, remainder) = bytes.as_chunks::<2>();
+                assert!(remainder.is_empty(), "constructed captured field");
+                LosslessString::from_utf16(units.iter().copied().map(u16::from_le_bytes).collect())
+            }
+        };
+        JsonValue::String(value)
     };
     let files = group
         .files

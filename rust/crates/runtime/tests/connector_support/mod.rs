@@ -2,7 +2,7 @@
 
 use axum::{
     Router,
-    extract::{State, WebSocketUpgrade, ws},
+    extract::{State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -105,7 +105,7 @@ impl Relay {
             first,
         });
         let router = Router::new()
-            .route("/ws/v5/agent", get(upgrade))
+            .route(ycoding_moq::AGENT_PATH, get(upgrade))
             .with_state(shared.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -237,12 +237,23 @@ async fn upgrade(
     if attempt == 0 && matches!(shared.first, FirstConnection::RefuseUpgrade) {
         return (StatusCode::SERVICE_UNAVAILABLE, "fixture upgrade body").into_response();
     }
-    upgrade.on_upgrade(move |socket| async move {
-        let runtime = tokio::runtime::Handle::current();
-        let owner = shared.clone();
-        let task = tokio::task::spawn_blocking(move || runtime.block_on(drive(socket, owner)));
-        shared.tasks.lock().unwrap().push(task);
-    })
+    if !ycoding_moq::offers_subprotocol(&headers) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    upgrade
+        .protocols([ycoding_moq::SUBPROTOCOL])
+        .on_upgrade(move |socket| async move {
+            let Ok(carrier) =
+                ycoding_moq::accept_websocket(socket, ycoding_protocol::limits::CLIENT_FRAME_BYTES)
+                    .await
+            else {
+                return;
+            };
+            let runtime = tokio::runtime::Handle::current();
+            let owner = shared.clone();
+            let task = tokio::task::spawn_blocking(move || runtime.block_on(drive(carrier, owner)));
+            shared.tasks.lock().unwrap().push(task);
+        })
 }
 
 fn reserve(epoch: &str, body: v5::frame::Body) -> u64 {
@@ -257,7 +268,7 @@ fn reserve(epoch: &str, body: v5::frame::Body) -> u64 {
     .encoded_len() as u64
 }
 
-async fn drive(mut socket: ws::WebSocket, shared: Arc<Shared>) {
+async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
     let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
     let epoch = format!("relay-connection-{generation}");
     let mut machine = Connection::new(
@@ -305,11 +316,7 @@ async fn drive(mut socket: ws::WebSocket, shared: Arc<Shared>) {
                 }
             }
             let bytes = frame.encode_to_vec();
-            if socket
-                .send(ws::Message::Binary(bytes.clone().into()))
-                .await
-                .is_err()
-            {
+            if !socket.send(bytes.clone()) {
                 break;
             }
             if matches!(&frame.body, Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Credit(credit)) })) if credit.ledger == v5::LedgerClass::Bulk as i32)
@@ -355,10 +362,10 @@ async fn drive(mut socket: ws::WebSocket, shared: Arc<Shared>) {
                     cancels.insert(id, reply);
                 },
                 Some(Command::Close(code)) => {
-                    let _ = socket.send(ws::Message::Close(Some(ws::CloseFrame { code, reason: "stand-in close".into() }))).await;
-                    break;
+                    socket.close(code, "stand-in close").await;
+                    return shared.frames.send(Seen { generation, frame: None }).await.unwrap_or(());
                 },
-                Some(Command::Raw(frame)) => { socket.send(ws::Message::Binary(frame.encode_to_vec().into())).await.unwrap(); },
+                Some(Command::Raw(frame)) => { assert!(socket.send(frame.encode_to_vec())); },
                 Some(Command::Body(body)) => {
                     let reserved = reserve(&epoch, body.clone());
                     machine.enqueue(body, reserved, started.elapsed().as_millis() as u64).unwrap();
@@ -369,15 +376,15 @@ async fn drive(mut socket: ws::WebSocket, shared: Arc<Shared>) {
                 None => break,
             },
             next = socket.recv() => {
-                let bytes = match next { Some(Ok(ws::Message::Binary(bytes))) => bytes, Some(Ok(ws::Message::Ping(_) | ws::Message::Pong(_))) => continue, _ => break };
+                let bytes = match next { ycoding_moq::Incoming::Frame(bytes) => bytes, _ => break };
                 let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
                 shared.frames.send(Seen { generation, frame: Some(frame.clone()) }).await.unwrap();
                 if generation == 1
                     && let FirstConnection::CloseBeforeReady(code) = shared.first
                     && matches!(frame.body, Some(v5::frame::Body::Hello(_)))
                 {
-                    socket.send(ws::Message::Close(Some(ws::CloseFrame { code, reason: "stand-in close".into() }))).await.unwrap();
-                    break;
+                    socket.close(code, "stand-in close").await;
+                    return shared.frames.send(Seen { generation, frame: None }).await.unwrap_or(());
                 }
                 let Some(token) = machine.admit_incoming(bytes.len() as u64) else { break; };
                 let ordinal = frame.delivery_ordinal;

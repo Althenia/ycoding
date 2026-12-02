@@ -8,7 +8,6 @@ import {
   Model_RefSchema,
   SessionAutonomySetSchema,
   SessionsQuerySchema,
-  Recall_OkfSchema,
   PublicEventSchema,
   PublicEvent_catalog_updatedSchema,
   PublicEvent_catalog_updated_metadataEntrySchema,
@@ -119,15 +118,6 @@ test("REQ-WIRE-004 converts typed public events into the existing domain shape",
     metadata: { "\ud800": 0.125 },
     data: {},
   })
-})
-
-test("recall wire data preserves verification and freshness separately", () => {
-  const type = Recall_OkfSchema.typeName
-  const legacy = { type: "Fact", trust: "unverified", freshness: "unknown", lifecycle: "active" }
-  const current = { ...legacy, freshnessReason: "missing_deadline", currentVerifications: 0 }
-  for (const okf of [legacy, current]) {
-    expect(decodeDomain(type, encodeDomain(type, okf))).toEqual(okf)
-  }
 })
 
 test("REQ-WIRE-004 rejects unsafe integer conversion rather than rounding", () => {

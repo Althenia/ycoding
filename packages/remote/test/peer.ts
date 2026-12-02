@@ -1,4 +1,6 @@
 import { Connection } from "@ycoding-ai/protocol/v5/connection"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "@ycoding-ai/protocol/v5/moq"
+import type { MoqClose } from "@ycoding-ai/protocol/v5/moq"
 import type { WebSocketOptions } from "bun"
 import type { Decision, Options } from "@ycoding-ai/protocol/v5/connection"
 import {
@@ -24,9 +26,14 @@ import {
 
 const NativeSocket = WebSocket as typeof WebSocket & { new (url: string, options: WebSocketOptions): WebSocket }
 
+/** A MoQ initiator speaking v5 as a browser client or runtime agent. */
 export class TestPeer {
   readonly connection: Connection
   readonly socket: WebSocket
+  carrier?: MoqCarrier
+  /** The peer's MoQ session close, when it sent one. */
+  moqClose?: MoqClose
+  started = false
   readonly queue: { frame?: Frame; decision: Decision }[] = []
   readonly raw: Frame[] = []
   readonly ready: Promise<void>
@@ -54,21 +61,37 @@ export class TestPeer {
             now: performance.now(),
             budgets,
           })
-    this.socket = new NativeSocket(url, { headers })
+    this.socket = new NativeSocket(url, { headers, protocols: [MOQ_SUBPROTOCOL] })
     this.socket.binaryType = "arraybuffer"
+    const start = () => {
+      this.started = true
+      this.connection.start(performance.now())
+      if (!hello) {
+        this.flush()
+        return
+      }
+      const prepared = this.connection.prepareHandoff(performance.now())!
+      const bytes = encodeStrict(FrameSchema, hello(prepared.frame))
+      this.connection.handoff(prepared, encodeStrict(FrameSchema, prepared.frame).length, performance.now())
+      this.transmit(this.carrier!.send(bytes))
+    }
     this.ready = new Promise((resolve, reject) => {
       this.socket.addEventListener(
         "open",
         () => {
-          this.connection.start(performance.now())
-          if (!hello) {
-            this.flush()
+          if (this.socket.protocol !== MOQ_SUBPROTOCOL) {
+            reject(new Error("Relay did not select the MoQ subprotocol"))
+            this.socket.close()
             return
           }
-          const prepared = this.connection.prepareHandoff(performance.now())!
-          const bytes = encodeStrict(FrameSchema, hello(prepared.frame))
-          this.connection.handoff(prepared, encodeStrict(FrameSchema, prepared.frame).length, performance.now())
-          this.socket.send(bytes)
+          this.carrier = MoqCarrier.create({
+            side: "initiator",
+            maxIncomingFrameBytes:
+              role === PeerRole.REMOTE_CLIENT
+                ? this.connection.budgets.serverFrameBytes
+                : this.connection.budgets.clientFrameBytes,
+          })
+          this.transmit(this.carrier.start())
         },
         { once: true },
       )
@@ -91,7 +114,7 @@ export class TestPeer {
         (event) => {
           this.collect(this.connection.restart(performance.now()))
           clearInterval(this.timer)
-          resolve({ code: event.code, reason: event.reason })
+          resolve({ code: this.moqClose?.code ?? event.code, reason: this.moqClose?.reason ?? event.reason })
           this.notify()
         },
         { once: true },
@@ -99,24 +122,32 @@ export class TestPeer {
     )
     this.socket.addEventListener("message", (event) => {
       try {
-        const incoming = receiveBinary(this.connection, event.data, performance.now())
-        if (incoming.frame) this.raw.push(incoming.frame)
-        if (this.raw.length > 256) this.raw.shift()
-        this.collect(incoming.decisions, incoming.frame)
-        if (
-          this.autoConsume &&
-          !incoming.decisions.some((decision) => decision.type === "assetMetadata" || decision.type === "resync") &&
-          incoming.frame &&
-          ["request", "result", "control"].includes(incoming.frame.body.case ?? "") &&
-          incoming.frame.ledger === LedgerClass.NORMAL &&
-          this.connection.state !== "closed"
-        )
-          this.collect(this.connection.consume(LedgerClass.NORMAL, incoming.frame.deliveryOrdinal, performance.now()))
+        if (!this.carrier || !(event.data instanceof ArrayBuffer)) throw new Error("Peer received a non-MoQ message")
+        const received = this.carrier.receive(new Uint8Array(event.data))
+        this.transmit(received.send)
+        if (received.failure) throw new Error(`Peer carrier ${received.failure} failure`)
+        if (received.close) this.moqClose = received.close
+        if (received.ready && !this.started) start()
+        for (const bytes of received.frames) {
+          const incoming = receiveBinary(this.connection, bytes, performance.now())
+          if (incoming.frame) this.raw.push(incoming.frame)
+          if (this.raw.length > 256) this.raw.shift()
+          this.collect(incoming.decisions, incoming.frame)
+          if (
+            this.autoConsume &&
+            !incoming.decisions.some((decision) => decision.type === "assetMetadata" || decision.type === "resync") &&
+            incoming.frame &&
+            ["request", "result", "control"].includes(incoming.frame.body.case ?? "") &&
+            incoming.frame.ledger === LedgerClass.NORMAL &&
+            this.connection.state !== "closed"
+          )
+            this.collect(this.connection.consume(LedgerClass.NORMAL, incoming.frame.deliveryOrdinal, performance.now()))
+        }
         this.flush()
         this.notify()
       } catch (error) {
         this.failures.push(error instanceof Error ? error : new Error("Peer failure"))
-        this.socket.close(1012, "EPOCH")
+        this.hangUp(1012, "EPOCH")
         this.notify()
       }
     })
@@ -128,8 +159,17 @@ export class TestPeer {
   }
 
   flush() {
-    if (this.socket.readyState !== 1 || this.connection.state === "closed") return
-    this.collect(handoffBinary(this.connection, (bytes) => this.socket.send(new Uint8Array(bytes)), performance.now()))
+    const carrier = this.carrier
+    if (this.socket.readyState !== 1 || !carrier || !this.started || this.connection.state === "closed") return
+    this.collect(handoffBinary(this.connection, (bytes) => this.transmit(carrier.send(bytes)), performance.now()))
+  }
+  transmit(messages: readonly Uint8Array<ArrayBuffer>[]) {
+    for (const message of messages) this.socket.send(message)
+  }
+  hangUp(code: number, reason: string) {
+    if (this.socket.readyState !== 1) return
+    if (this.carrier) this.transmit(this.carrier.close(code, reason))
+    this.socket.close(code, reason)
   }
   request(name: string, scope: Scope, payload: Uint8Array) {
     const operation = operations.find((item) => item.diagnosticName === name)!
@@ -214,12 +254,12 @@ export class TestPeer {
   }
   stop() {
     clearInterval(this.timer)
-    if (this.socket.readyState === 1) this.socket.close(1000, "EPOCH")
+    this.hangUp(1000, "EPOCH")
   }
   private collect(decisions: readonly Decision[], frame?: Frame) {
     for (const decision of decisions) {
       if (decision.type === "closed") {
-        if (this.socket.readyState === 1) this.socket.close(decision.code, "LIMIT")
+        this.hangUp(decision.code, "LIMIT")
         continue
       }
       if (decision.type === "ready") continue

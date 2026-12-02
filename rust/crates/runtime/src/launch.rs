@@ -36,6 +36,11 @@ pub const EXIT_USAGE: u8 = 2;
 
 pub const USAGE: &str = "\
 Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | --stdio] [--cors <origin>] [--meeting]
+       ycoding-runtime harness report <paired-json-file>
+       ycoding-runtime harness validate <user|repository> <resource> <before-file> <after-file>
+       ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>
+       ycoding-runtime harness rollback <transaction-id> <before-file> <after-file>
+       ycoding-runtime harness plugin-init <identity> <binary>
 
 Options:
   --hostname <host>  Bind hostname or IP address (default 127.0.0.1)
@@ -235,13 +240,95 @@ pub enum Parsed {
     Help,
     Version(String),
     Paths(String),
+    HarnessReport(PathBuf),
+    HarnessPluginInit {
+        roots: Box<config::Roots>,
+        identity: String,
+        binary: PathBuf,
+    },
+    HarnessAdopt {
+        roots: Box<config::Roots>,
+        operation: HarnessOperation,
+        before: PathBuf,
+        after: PathBuf,
+    },
+}
+
+#[derive(Debug)]
+pub enum HarnessOperation {
+    Adopt {
+        scope: String,
+        path: String,
+        validate_only: bool,
+    },
+    Rollback {
+        transaction: String,
+    },
 }
 
 pub fn parse_launch(
     args: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Parsed, LaunchError> {
-    let mut position = usize::from(args.first().is_some_and(|arg| arg == "serve"));
+    if let [group, action, file] = args
+        && group == "harness"
+        && action == "report"
+    {
+        return Ok(Parsed::HarnessReport(PathBuf::from(file)));
+    }
+    let resolve_version = || {
+        env("YCODING_VERSION")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                option_env!("YCODING_VERSION")
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .to_string()
+            })
+    };
+    let plugin_init = match args {
+        [group, action, identity, binary] if group == "harness" && action == "plugin-init" => {
+            Some((identity, binary))
+        }
+        _ => None,
+    };
+    let adoption = if plugin_init.is_none() && args.first().is_some_and(|arg| arg == "harness") {
+        match args {
+            [_, action, scope, path, before, after]
+                if matches!(action.as_str(), "adopt" | "validate")
+                    && matches!(scope.as_str(), "user" | "repository") =>
+            {
+                Some((
+                    HarnessOperation::Adopt {
+                        scope: scope.clone(),
+                        path: path.clone(),
+                        validate_only: action == "validate",
+                    },
+                    before,
+                    after,
+                ))
+            }
+            [_, action, transaction, before, after] if action == "rollback" => Some((
+                HarnessOperation::Rollback {
+                    transaction: transaction.clone(),
+                },
+                before,
+                after,
+            )),
+            _ => {
+                return Err(LaunchError::Usage(
+                    "invalid harness operation or arguments".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let mut position = if adoption.is_some() || plugin_init.is_some() {
+        args.len()
+    } else {
+        usize::from(args.first().is_some_and(|arg| arg == "serve"))
+    };
     let mut hostname = None::<String>;
     let mut port = None::<u16>;
     let mut cors = Vec::new();
@@ -278,13 +365,7 @@ pub fn parse_launch(
         }
         match flag {
             "-h" | "--help" => return Ok(Parsed::Help),
-            "-V" | "--version" => {
-                return Ok(Parsed::Version(
-                    env("YCODING_VERSION")
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
-                ));
-            }
+            "-V" | "--version" => return Ok(Parsed::Version(resolve_version())),
             "--hostname" => hostname = Some(take(&mut position)?),
             "--frontend-executable" => {
                 let value = take(&mut position)?;
@@ -328,9 +409,7 @@ pub fn parse_launch(
     } else {
         Mode::Default
     };
-    let version = env("YCODING_VERSION")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let version = resolve_version();
     let channel = env("YCODING_CHANNEL")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "local".to_string());
@@ -378,6 +457,21 @@ pub fn parse_launch(
         roots.log = roots.data.join("log");
         roots.repos = roots.data.join("repos");
         roots.bin = roots.cache.join("bin");
+    }
+    if let Some((identity, binary)) = plugin_init {
+        return Ok(Parsed::HarnessPluginInit {
+            roots: Box::new(roots),
+            identity: identity.to_owned(),
+            binary: PathBuf::from(binary),
+        });
+    }
+    if let Some((operation, before, after)) = adoption {
+        return Ok(Parsed::HarnessAdopt {
+            roots: Box::new(roots),
+            operation,
+            before: PathBuf::from(before),
+            after: PathBuf::from(after),
+        });
     }
     let config_dir = roots.config.clone();
     let state_dir = roots.state.clone();
@@ -566,7 +660,7 @@ fn production_environment(
         .collect()
 }
 
-pub fn health_json(identity: &Identity) -> String {
+pub fn health_json(identity: &Identity, moq_port: u16, certificates: &[String]) -> String {
     let mut object = JsonObject::new();
     object.insert(LosslessString::from("healthy"), JsonValue::Bool(true));
     object.insert(
@@ -581,6 +675,21 @@ pub fn health_json(identity: &Identity) -> String {
         LosslessString::from("sourceEpoch"),
         JsonValue::String(LosslessString::from(identity.source_epoch.as_str())),
     );
+    let mut moq = JsonObject::new();
+    moq.insert(
+        LosslessString::from("port"),
+        JsonValue::Number(f64::from(moq_port)),
+    );
+    moq.insert(
+        LosslessString::from("certificateSha256"),
+        JsonValue::Array(
+            certificates
+                .iter()
+                .map(|digest| JsonValue::String(LosslessString::from(digest.as_str())))
+                .collect(),
+        ),
+    );
+    object.insert(LosslessString::from("moq"), JsonValue::Object(moq));
     stringify_json(&JsonValue::Object(object))
 }
 
@@ -733,22 +842,23 @@ fn run_bootstrap(
             }
         }
     }
-    let mut diagnostics =
-        match ycoding_core::observability::install(ycoding_core::observability::Options::new(
+    let mut diagnostics = match ycoding_core::observability::install_with_nonpersistent_fallback(
+        ycoding_core::observability::Options::new(
             &config.roots,
             &config.version,
             &config.channel,
             config.channel == "local",
-        )) {
-            Ok(diagnostics) => diagnostics,
-            Err(error) => {
-                return runtime.block_on(boot_failure(
-                    config,
-                    managed.as_mut(),
-                    BootFailure::Retained(message(error)),
-                ));
-            }
-        };
+        ),
+    ) {
+        Ok(diagnostics) => diagnostics,
+        Err(error) => {
+            return runtime.block_on(boot_failure(
+                config,
+                managed.as_mut(),
+                BootFailure::Retained(message(error)),
+            ));
+        }
+    };
     let mut memory = match ycoding_core::observability::memory::start(diagnostics.debug_enabled()) {
         Ok(memory) => memory,
         Err(error) => {
@@ -1496,9 +1606,12 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Incumbent::Unclaimed,
         Err(_) => return Incumbent::Foreign,
     };
-    let (Some(password), Some(url)) = (
-        json_string(&registration, "password"),
+    let (Some(password), Some(url), Some(pid), Some(version), Some(epoch)) = (
+        json_string(&registration, "password").filter(|value| !value.is_empty()),
         json_string(&registration, "url"),
+        json_u64(&registration, "pid").filter(|pid| (1..=u64::from(u32::MAX)).contains(pid)),
+        json_string(&registration, "version").filter(|value| !value.is_empty()),
+        json_string(&registration, "id").filter(|value| !value.is_empty()),
     ) else {
         return Incumbent::Foreign;
     };
@@ -1519,7 +1632,7 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
         Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
         _ => return Incumbent::Foreign,
     };
-    let Some(port) = url.port_or_known_default() else {
+    let Some(port) = url.port_or_known_default().filter(|port| *port != 0) else {
         return Incumbent::Foreign;
     };
     let address = std::net::SocketAddr::new(ip, port);
@@ -1536,16 +1649,20 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
         return Incumbent::Foreign;
     }
     let health = match probe_health(address, &password).await {
-        HealthProbe::Unclaimed => return Incumbent::Unclaimed,
+        HealthProbe::Unclaimed => {
+            return if read_json_file(&file).as_ref() == Some(&registration) {
+                Incumbent::Unclaimed
+            } else {
+                Incumbent::Foreign
+            };
+        }
         HealthProbe::Foreign => return Incumbent::Foreign,
         HealthProbe::Native(health) => health,
     };
-    if json_u64(&registration, "pid") == Some(health.pid)
-        && health.pid != 0
-        && json_string(&registration, "version").as_deref() == Some(health.version.as_str())
+    if pid == health.pid
+        && version == health.version
         && health.version == config.version
-        && json_string(&registration, "id").as_deref() == Some(health.source_epoch.as_str())
-        && !health.source_epoch.is_empty()
+        && epoch == health.source_epoch
         && (config.password_generated || password == config.password)
         && config
             .port

@@ -207,12 +207,12 @@ async fn wait_state(control: &Control, state: State) {
 #[test]
 fn relay_origin_and_authenticated_device_fail_closed_before_transport() {
     let enrolled = Enrolled::new("https://RELAY.invalid:443/", "device-a".into()).unwrap();
-    assert_eq!(enrolled.url(), "wss://relay.invalid/ws/v5/agent");
+    assert_eq!(enrolled.url(), "wss://relay.invalid/moq/v5/agent");
     assert_eq!(
         Enrolled::new("http://127.0.0.1:8787", "device-a".into())
             .unwrap()
             .url(),
-        "ws://127.0.0.1:8787/ws/v5/agent"
+        "ws://127.0.0.1:8787/moq/v5/agent"
     );
     assert!(Enrolled::new("https://relay.invalid", String::new()).is_err());
     for origin in [

@@ -226,7 +226,7 @@ test("legacy discovery takes precedence over an endpoint", async () => {
   })
   try {
     await client.transport.ready()
-    expect(urls).toEqual(["ws://127.0.0.1:12345/ws/v5/local"])
+    expect(urls).toEqual(["ws://127.0.0.1:12345/moq/v5/local"])
   } finally {
     client.transport.close()
   }
@@ -252,7 +252,7 @@ test("REQ-WIRE-002 constructs one authenticated socket and waits for exact Ready
   try {
     expect(await client.health.get()).toEqual({ healthy: true, version: "v", pid: 1, sourceEpoch: "source-1" })
     expect(connections).toEqual([
-      { url: "ws://127.0.0.1:12345/ws/v5/local", headers: { Authorization: "Basic Zml4dHVyZS1vd25lcjo=" } },
+      { url: "ws://127.0.0.1:12345/moq/v5/local", headers: { Authorization: "Basic Zml4dHVyZS1vd25lcjo=" } },
     ])
     expect(client.transport.connectionEpoch).toBe("connection-1")
     expect(JSON.parse(JSON.stringify(client)).transport).toEqual({})
@@ -1472,14 +1472,15 @@ test("REQ-WIRE-009 resendUnsent never resends a cancelled request or a transmitt
 })
 
 const receivedResync = (peer: ScriptedPeer) => new Promise<void>((resolve) => {
-  const listener = (incoming: Event) => {
-    if (!(incoming instanceof MessageEvent) || !(incoming.data instanceof ArrayBuffer)) return
-    const frame = decodeStrict(FrameSchema, new Uint8Array(incoming.data))
+  const deliver = peer.socket.deliver.bind(peer.socket)
+  peer.socket.deliver = (bytes) => {
+    deliver(bytes)
+    const frame = decodeStrict(FrameSchema, bytes)
     if (frame.body.case !== "control" || frame.body.value.kind.case !== "resyncRequired") return
-    peer.socket.removeEventListener("message", listener)
-    resolve()
+    peer.socket.deliver = deliver
+    // Its MoQ records reach the client in microtasks queued by deliver, ahead of this one.
+    queueMicrotask(resolve)
   }
-  peer.socket.addEventListener("message", listener)
 })
 
 test("REQ-WIRE-011 scoped ResyncRequired follows earlier events and leaves other scopes delivering", async () => {

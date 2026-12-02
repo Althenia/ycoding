@@ -333,6 +333,120 @@ fn resource_revision_and_session_cascades_remove_all_foreign_children() {
     );
 }
 
+#[test]
+fn session_delete_succeeds_beside_more_unrelated_provider_rows_than_one_transaction_reads() {
+    const UNRELATED: i64 = 70_000;
+    const BATCH: i64 = 2_000;
+    let store = store();
+    store
+        .submit(|tx| {
+            resources::StateBlobTable::put(tx, &blob())?;
+            resources::StateLinkTable::put(tx, &link())?;
+            resources::RequestTable::put(tx, &request("request", 0))?;
+            resources::UsageTable::put(tx, &usage())?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let unrelated_request = |n: i64| resources::Request {
+        session_id: "other".into(),
+        ..request(&format!("other-{n}"), n)
+    };
+    let unrelated_usage = |n: i64| resources::Usage {
+        session_id: "other".into(),
+        model_key: format!("p:{n}").into(),
+        ..usage()
+    };
+    let unrelated_link = |n: i64| resources::StateLink {
+        session_id: "other".into(),
+        message_id: format!("other-{n}").into(),
+        ..link()
+    };
+    for start in (0..UNRELATED).step_by(BATCH as usize) {
+        store
+            .submit(move |tx| {
+                for n in start..start + BATCH {
+                    resources::RequestTable::put(tx, &unrelated_request(n))?;
+                    resources::UsageTable::put(tx, &unrelated_usage(n))?;
+                    resources::StateLinkTable::put(tx, &unrelated_link(n))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    assert!(
+        store
+            .submit(|tx| session::delete(tx, &"s".into()))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot
+            .get::<session::SessionTable>(&tuple_key(&[KeyPart::String(&"s".into())]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<resources::RequestTable>(&resources::RequestTable::primary_key(&request(
+                "request", 0
+            )))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<resources::UsageTable>(&resources::UsageTable::primary_key(&usage()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<resources::StateLinkTable>(&resources::StateLinkTable::primary_key(&link()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<resources::StateBlobTable>(&tuple_key(&[KeyPart::String(&hash())]))
+            .unwrap()
+            .is_some()
+    );
+    for n in [0, UNRELATED - 1] {
+        assert!(
+            snapshot
+                .get::<resources::RequestTable>(&resources::RequestTable::primary_key(
+                    &unrelated_request(n)
+                ))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            snapshot
+                .get::<resources::UsageTable>(&resources::UsageTable::primary_key(
+                    &unrelated_usage(n)
+                ))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            snapshot
+                .get::<resources::StateLinkTable>(&resources::StateLinkTable::primary_key(
+                    &unrelated_link(n)
+                ))
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
 fn credential() -> resources::Credential {
     resources::Credential {
         id: odd(),

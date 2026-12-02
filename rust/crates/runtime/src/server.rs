@@ -12,7 +12,10 @@ use axum::{
         ConnectInfo, Path, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, rejection::WebSocketUpgradeRejection},
     },
-    http::{HeaderMap, StatusCode, Uri, header::WWW_AUTHENTICATE},
+    http::{
+        HeaderMap, HeaderValue, StatusCode, Uri,
+        header::{AUTHORIZATION, WWW_AUTHENTICATE},
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -32,13 +35,20 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use ycoding_moq::{Carrier, LOCAL_PATH, Listener, SUBPROTOCOL};
 use ycoding_protocol::limits;
 
-const ROUTE: &str = "/ws/v5/local";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct Moq {
+    port: u16,
+    certificates: Vec<String>,
+}
 
 pub(crate) struct Shared {
     interaction: Option<Arc<ycoding_core::platform::interaction::chrome::Transport>>,
+    moq: Moq,
     pub dispatcher: Dispatcher,
     pub environment: Arc<Environment>,
     pub shutdown: watch::Sender<bool>,
@@ -61,6 +71,7 @@ pub struct Server {
     address: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<io::Result<()>>,
+    moq: JoinHandle<()>,
     drained: mpsc::Receiver<()>,
 }
 
@@ -69,6 +80,7 @@ pub(crate) struct Managed {
     auth: crate::LocalAuth,
     cors: Vec<String>,
     address: SocketAddr,
+    moq: Moq,
     shutdown: watch::Sender<bool>,
     stage: Mutex<Stage>,
 }
@@ -97,6 +109,7 @@ impl Managed {
             services,
             dispatcher,
             self.address,
+            self.moq.clone(),
             self.shutdown.clone(),
             drain.clone(),
         )?);
@@ -144,6 +157,7 @@ pub(crate) async fn serve_managed(
 ) -> io::Result<(Server, Arc<Managed>)> {
     check_runtime()?;
     let address = listener.local_addr()?;
+    let (moq, native) = bind_moq(address)?;
     let (shutdown, stopped) = watch::channel(false);
     let (drain, drained) = mpsc::channel(1);
     let managed = Arc::new(Managed {
@@ -151,11 +165,16 @@ pub(crate) async fn serve_managed(
         auth,
         cors,
         address,
+        moq,
         shutdown: shutdown.clone(),
         stage: Mutex::new(Stage::Starting(drain)),
     });
+    let accepting = tokio::spawn(accept_native(native, stopped.clone(), {
+        let managed = managed.clone();
+        move || managed.current().ok()
+    }));
     let router = Router::new()
-        .route(ROUTE, get(managed_upgrade))
+        .route(LOCAL_PATH, get(managed_upgrade))
         .route("/api/browser/connect", get(managed_browser))
         .route(
             ycoding_core::platform::interaction::chrome::CONNECT_PATH,
@@ -167,7 +186,9 @@ pub(crate) async fn serve_managed(
         .route("/api/service/stop", post(managed_stop))
         .with_state(managed.clone());
     Ok((
-        start(listener, router, address, shutdown, stopped, drained),
+        start(
+            listener, router, address, shutdown, stopped, accepting, drained,
+        ),
         managed,
     ))
 }
@@ -184,11 +205,16 @@ pub async fn serve_with(
 ) -> io::Result<Server> {
     check_runtime()?;
     let address = listener.local_addr()?;
+    let (moq, native) = bind_moq(address)?;
     let (shutdown, stopped) = watch::channel(false);
     let (drain, drained) = mpsc::channel(1);
-    let shared = shared(services, dispatcher, address, shutdown.clone(), drain)?;
+    let shared = shared(services, dispatcher, address, moq, shutdown.clone(), drain)?;
+    let accepting = tokio::spawn(accept_native(native, stopped.clone(), {
+        let shared = shared.clone();
+        move || Some(shared.clone())
+    }));
     let router = Router::new()
-        .route(ROUTE, get(upgrade))
+        .route(LOCAL_PATH, get(upgrade))
         .route("/api/browser/connect", get(crate::browser_stream::upgrade))
         .route(
             ycoding_core::platform::interaction::chrome::CONNECT_PATH,
@@ -199,7 +225,72 @@ pub async fn serve_with(
         .route("/health", get(health))
         .route("/api/service/stop", post(stop))
         .with_state(shared);
-    Ok(start(listener, router, address, shutdown, stopped, drained))
+    Ok(start(
+        listener, router, address, shutdown, stopped, accepting, drained,
+    ))
+}
+
+fn bind_moq(address: SocketAddr) -> io::Result<(Moq, Listener)> {
+    let listener = Listener::bind(address.ip())
+        .map_err(|error| io::Error::other(format!("MoQ listener: {error}")))?;
+    Ok((
+        Moq {
+            port: listener.port(),
+            certificates: listener.certificate_sha256().to_vec(),
+        },
+        listener,
+    ))
+}
+
+async fn accept_native(
+    mut listener: Listener,
+    mut stopped: watch::Receiver<bool>,
+    current: impl Fn() -> Option<Arc<Shared>> + Send + 'static,
+) {
+    loop {
+        let request = tokio::select! {
+            request = listener.accept() => request,
+            _ = stopped.wait_for(|stopped| *stopped) => None,
+        };
+        let Some(request) = request else {
+            return;
+        };
+        let Some(shared) = current() else {
+            request.reject(1012, "starting");
+            continue;
+        };
+        let mut headers = HeaderMap::new();
+        if let Some(token) = request
+            .token()
+            .and_then(|token| HeaderValue::from_bytes(token).ok())
+        {
+            headers.insert(AUTHORIZATION, token);
+        }
+        if !shared.environment.services.auth.authorized(&headers) {
+            request.reject(4401, "unauthorized");
+            continue;
+        }
+        tokio::spawn(async move {
+            if let Ok(carrier) = request.accept(limits::CLIENT_FRAME_BYTES).await {
+                spawn_connection(carrier, shared);
+            }
+        });
+    }
+}
+
+fn spawn_connection(carrier: Carrier, shared: Arc<Shared>) {
+    let shutdown = shared.shutdown.subscribe();
+    let drain = shared.drain.clone();
+    let runtime = Handle::current();
+    let spawned = std::thread::Builder::new()
+        .name("ycoding-v5-connection".into())
+        .spawn(move || {
+            runtime.block_on(connection::run(carrier, shared, shutdown));
+            drop(drain);
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "v5 connection thread was not started");
+    }
 }
 
 fn check_runtime() -> io::Result<()> {
@@ -216,6 +307,7 @@ fn shared(
     services: Services,
     dispatcher: Dispatcher,
     address: SocketAddr,
+    moq: Moq,
     shutdown: watch::Sender<bool>,
     drain: mpsc::Sender<()>,
 ) -> io::Result<Arc<Shared>> {
@@ -233,6 +325,7 @@ fn shared(
     };
     Ok(Arc::new(Shared {
         interaction,
+        moq,
         dispatcher,
         environment: Arc::new(Environment {
             services,
@@ -255,6 +348,7 @@ fn start(
     address: SocketAddr,
     shutdown: watch::Sender<bool>,
     mut stopped: watch::Receiver<bool>,
+    moq: JoinHandle<()>,
     drained: mpsc::Receiver<()>,
 ) -> Server {
     let task = tokio::spawn(
@@ -271,6 +365,7 @@ fn start(
         address,
         shutdown,
         task,
+        moq,
         drained,
     }
 }
@@ -300,6 +395,9 @@ impl Server {
         };
         if let Err(error) = stopped {
             errors.push(error);
+        }
+        if timeout(SHUTDOWN_GRACE, &mut self.moq).await.is_err() {
+            self.moq.abort();
         }
         let drained = timeout(SHUTDOWN_GRACE, self.drained.recv())
             .await
@@ -346,6 +444,7 @@ async fn health(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respon
     health_response(
         &shared.environment.services.identity,
         &shared.environment.services.auth,
+        &shared.moq,
         &headers,
         StatusCode::OK,
     )
@@ -362,17 +461,25 @@ async fn managed_health(State(managed): State<Arc<Managed>>, headers: HeaderMap)
             return health_response(
                 &managed.identity,
                 &managed.auth,
+                &managed.moq,
                 &headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
             );
         }
     };
-    health_response(&managed.identity, &managed.auth, &headers, status)
+    health_response(
+        &managed.identity,
+        &managed.auth,
+        &managed.moq,
+        &headers,
+        status,
+    )
 }
 
 fn health_response(
     identity: &Identity,
     auth: &crate::LocalAuth,
+    moq: &Moq,
     headers: &HeaderMap,
     status: StatusCode,
 ) -> Response {
@@ -390,7 +497,7 @@ fn health_response(
     let mut response = (
         status,
         [("content-type", "application/json")],
-        crate::launch::health_json(identity),
+        crate::launch::health_json(identity, moq.port, &moq.certificates),
     )
         .into_response();
     if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -659,21 +766,16 @@ async fn upgrade(
         )
             .into_response();
     }
+    if !ycoding_moq::offers_subprotocol(&headers) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     upgrade
-        .max_message_size(limits::CLIENT_FRAME_BYTES as usize)
-        .max_frame_size(limits::CLIENT_FRAME_BYTES as usize)
+        .protocols([SUBPROTOCOL])
         .on_upgrade(move |socket| async move {
-            let shutdown = shared.shutdown.subscribe();
-            let drain = shared.drain.clone();
-            let runtime = Handle::current();
-            let spawned = std::thread::Builder::new()
-                .name("ycoding-v5-connection".into())
-                .spawn(move || {
-                    runtime.block_on(connection::run(socket, shared, shutdown));
-                    drop(drain);
-                });
-            if let Err(error) = spawned {
-                tracing::warn!(%error, "v5 connection thread was not started");
+            if let Ok(carrier) =
+                ycoding_moq::accept_websocket(socket, limits::CLIENT_FRAME_BYTES).await
+            {
+                spawn_connection(carrier, shared);
             }
         })
 }

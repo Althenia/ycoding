@@ -461,6 +461,8 @@ fn maintain_usage(
     incoming: Receiver,
     runtime: Handle,
 ) {
+    let mut capacity_blocked = false;
+    let mut retry_at = None;
     loop {
         if wake.stopped.load(Ordering::Acquire) {
             break;
@@ -475,14 +477,6 @@ fn maintain_usage(
             }
             continue;
         };
-        use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
-        match facts::seed_batch(client) {
-            Ok(Maintenance::Pending) => {
-                wake.notify();
-            }
-            Ok(Maintenance::Complete) => {}
-            Err(error) => tracing::error!("Usage fact backfill failed ({error})"),
-        }
         if let Some(locations) = source
             .locations
             .get()
@@ -510,17 +504,56 @@ fn maintain_usage(
                 }
             }
         }
+        if let Some(deadline) = retry_at
+            && std::time::Instant::now() < deadline
+        {
+            if !wait_for_capacity_retry(&incoming, wake, deadline) {
+                break;
+            }
+            continue;
+        }
+        use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
+        match facts::seed_batch(client) {
+            Ok(Maintenance::Pending) => {
+                wake.notify();
+            }
+            Ok(Maintenance::Complete) => {}
+            Err(error) => tracing::error!("Usage fact backfill failed ({error})"),
+        }
         let result = match ycoding_core::ycoding_store::usage_cells::maintain(client) {
             Ok(false) => continue,
-            Ok(true) => source.views.publish(),
+            Ok(true) => {
+                source.views.canonical_capacity_blocked(false);
+                source.views.publish()
+            }
             Err(error) => Err(error),
         };
         match result {
-            Ok(false) => {}
+            Ok(false) => {
+                capacity_blocked = false;
+                retry_at = None;
+            }
             Err(error) => {
+                if capacity_error(&error) {
+                    if canonical_capacity_error(&error) {
+                        source.views.canonical_capacity_blocked(true);
+                    }
+                    if !capacity_blocked {
+                        tracing::error!(
+                            "Usage publication failed ({error}); storage capacity is exhausted"
+                        );
+                    }
+                    capacity_blocked = true;
+                    retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                    continue;
+                }
+                capacity_blocked = false;
+                retry_at = None;
                 tracing::error!("Usage publication failed ({error}); reads remain unavailable")
             }
             Ok(true) => {
+                capacity_blocked = false;
+                retry_at = None;
                 wake.notify_presentations();
                 if let Some(locations) = source
                     .locations
@@ -627,6 +660,43 @@ fn maintain_usage(
     }
 }
 
+fn capacity_error(error: &ycoding_core::ycoding_store::Error) -> bool {
+    use ycoding_core::ycoding_store::{Error, analytics};
+    match error {
+        Error::StorageBudgetExceeded => true,
+        Error::Record(source) => matches!(
+            source.downcast_ref::<analytics::Error>(),
+            Some(
+                analytics::Error::StorageBudgetExceeded
+                    | analytics::Error::Store(Error::StorageBudgetExceeded)
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn canonical_capacity_error(error: &ycoding_core::ycoding_store::Error) -> bool {
+    use ycoding_core::ycoding_store::{Error, analytics};
+    match error {
+        Error::StorageBudgetExceeded => true,
+        Error::Record(source) => matches!(
+            source.downcast_ref::<analytics::Error>(),
+            Some(analytics::Error::Store(Error::StorageBudgetExceeded))
+        ),
+        _ => false,
+    }
+}
+
+fn wait_for_capacity_retry(incoming: &Receiver, wake: &Wake, deadline: std::time::Instant) -> bool {
+    if wake.stopped.load(Ordering::Acquire) {
+        return false;
+    }
+    !matches!(
+        incoming.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ) && !wake.stopped.load(Ordering::Acquire)
+}
+
 impl Drop for Composition {
     fn drop(&mut self) {
         let _ = self.close();
@@ -637,6 +707,51 @@ impl Drop for Composition {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn capacity_retry_processes_wakes_and_exits_on_shutdown() {
+        let (sender, incoming) = std::sync::mpsc::sync_channel(1);
+        let (mirror, _) = std::sync::mpsc::sync_channel(1);
+        let (presentations, _) = std::sync::mpsc::sync_channel(1);
+        let wake = Wake {
+            sender: sender.clone(),
+            mirror,
+            presentations,
+            stopped: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        };
+        let (result, finished) = std::sync::mpsc::channel();
+        let worker_wake = wake.clone();
+        let worker = std::thread::spawn(move || {
+            result
+                .send(wait_for_capacity_retry(
+                    &incoming,
+                    &worker_wake,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                ))
+                .unwrap();
+        });
+        sender.send(()).unwrap();
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        );
+        worker.join().unwrap();
+        wake.stopped.store(true, Ordering::Release);
+        let (_sender, incoming) = std::sync::mpsc::sync_channel(1);
+        assert!(!wait_for_capacity_retry(
+            &incoming,
+            &wake,
+            std::time::Instant::now() + std::time::Duration::from_secs(30)
+        ));
+        assert!(capacity_error(
+            &ycoding_core::ycoding_store::Error::StorageBudgetExceeded
+        ));
+        assert!(!capacity_error(
+            &ycoding_core::ycoding_store::Error::Rejected("synthetic")
+        ));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn synchronous_acquisition_keeps_async_owners_alive_and_joins_them() {

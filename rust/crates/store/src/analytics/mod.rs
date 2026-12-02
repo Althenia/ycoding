@@ -561,15 +561,19 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
-        self.check_storage()?;
         if state.failed {
+            self.check_storage()?;
             return Err(Error::Preparation);
         }
-        Ok(state
+        let publication = state
             .publication
             .as_ref()
             .filter(|value| value.current(&self.0.store))
-            .map(|value| value.data.clone()))
+            .map(|value| value.data.clone());
+        if publication.is_none() {
+            self.check_storage()?;
+        }
+        Ok(publication)
     }
     pub fn observe_presentations(
         &self,
@@ -593,15 +597,19 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
-        self.check_storage()?;
         if state.failed {
+            self.check_storage()?;
             return Err(Error::Preparation);
         }
-        Ok(state
+        let revision = state
             .publication
             .as_ref()
             .filter(|value| value.source_current(&self.0.store))
-            .map(|value| value.revision.clone()))
+            .map(|value| value.revision.clone());
+        if revision.is_none() {
+            self.check_storage()?;
+        }
+        Ok(revision)
     }
 
     pub fn presentation(
@@ -628,8 +636,8 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
-        self.check_storage()?;
         if state.failed {
+            self.check_storage()?;
             return Err(Error::Preparation);
         }
         if key.len() > ROW_BYTES {
@@ -641,6 +649,7 @@ impl Handle {
             .filter(|value| value.source_current(&self.0.store))
             .cloned()
         else {
+            self.check_storage()?;
             return Ok(None);
         };
         state.sequence = state.sequence.wrapping_add(1);
@@ -846,6 +855,12 @@ impl Handle {
 
     pub fn fail_usage(&self) -> Result<(), Error> {
         let mut usage = self.usage_stage()?;
+        if usage
+            .published()
+            .is_ok_and(|value| value.source_current(&self.0.store))
+        {
+            return Ok(());
+        }
         usage.failed();
         self.update_usage(&usage)
     }
@@ -882,7 +897,10 @@ impl Handle {
 
     pub fn abort_usage(&self, build: UsageBuild, failed: bool) -> Result<(), Error> {
         let mut usage = self.usage_stage()?;
-        usage.abort(build, failed)?;
+        let current = usage
+            .published()
+            .is_ok_and(|value| value.source_current(&self.0.store));
+        usage.abort(build, failed && !current)?;
         self.update_usage(&usage)
     }
 

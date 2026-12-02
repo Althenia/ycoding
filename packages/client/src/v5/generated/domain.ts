@@ -1494,12 +1494,6 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "5": "archived",
     "6": "unknown",
   },
-  "ycoding.v5.Recall_FreshnessReason": {
-    "1": "missing_deadline",
-    "2": "invalid_deadline",
-    "3": "non_expiring",
-    "4": "review_due",
-  },
   "ycoding.v5.SessionLogItemValue78_type": {
     "1": "session.lifecycle.recorded",
   },

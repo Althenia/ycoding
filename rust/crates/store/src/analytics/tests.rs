@@ -544,6 +544,87 @@ fn cleanup_preserves_active_checkpoint_and_recovery_wals() {
 }
 
 #[test]
+fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (root, store, _worker) = setup();
+    let engine = Engine::start(store.client(), root.0.join("derived"), SOURCES).unwrap();
+    engine.rebuild().unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let versions = snapshot.versions(&[Facts::NAME, Consent::NAME]).unwrap();
+    let epoch = std::sync::Arc::new(Mutex::new(0));
+    let fence = crate::analytics::UsageStageFence {
+        delivery: crate::analytics::UsageStageFence::capture_delivery(&snapshot, &store.client())
+            .unwrap()
+            .unwrap(),
+        source_versions: versions.clone(),
+        epoch: epoch.clone(),
+        expected_epoch: 0,
+        price_epochs: std::sync::Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+    };
+    let build = engine.begin_usage(fence).unwrap();
+    engine.publish_usage(build, versions).unwrap();
+    let revision = engine.prepared_revision().unwrap().unwrap();
+    let make = |revision: ycoding_schema::LosslessString| crate::analytics::UsagePresentation {
+        summary: None,
+        reports: vec![],
+        revision,
+        as_of: ycoding_schema::schema::NonNegativeInt::new(1).unwrap(),
+        price_refs: vec![],
+    };
+    let cached = make(revision.clone());
+    assert!(
+        engine
+            .request_presentation("cached".into(), false, move || Ok(cached))
+            .unwrap()
+            .is_none()
+    );
+    engine.prepare_presentations().unwrap();
+    engine.0.storage_exhausted.store(true, Ordering::Release);
+    assert_eq!(engine.prepared_revision().unwrap(), Some(revision.clone()));
+    assert!(engine.usage_data().unwrap().is_some());
+    assert!(
+        engine
+            .request_presentation("cached".into(), false, || unreachable!())
+            .unwrap()
+            .is_some()
+    );
+    let fresh = make(revision);
+    assert!(
+        engine
+            .request_presentation("fresh".into(), false, move || Ok(fresh))
+            .unwrap()
+            .is_none()
+    );
+    engine.prepare_presentations().unwrap();
+    assert!(
+        engine
+            .request_presentation("fresh".into(), false, || unreachable!())
+            .unwrap()
+            .is_some()
+    );
+    *epoch.lock().unwrap() = 1;
+    engine.fail_usage().unwrap();
+    assert!(engine.prepared_revision().unwrap().is_some());
+    assert!(
+        engine
+            .request_presentation("cached".into(), false, || unreachable!())
+            .unwrap()
+            .is_some()
+    );
+    put(&store, 1, 10);
+    assert!(matches!(
+        engine.usage_data(),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert!(matches!(
+        engine.prepared_revision(),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn native_storage_budget_blocks_wal_and_spill_with_a_shared_root() {
     let (root, _store, _worker) = setup();
     let derived = root.0.join("derived");

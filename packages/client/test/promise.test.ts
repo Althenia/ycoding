@@ -213,7 +213,7 @@ test("exposes every standard HTTP API group", () => {
     "decision",
     "sessionInteraction",
   ])
-  expect(Object.keys(client.coordination)).toEqual(["settings", "list", "create", "get", "update", "delete", "attach", "detach"])
+  expect(Object.keys(client.coordination)).toEqual(["settings", "list", "create", "get", "update", "delete", "attach", "detach", "board"])
   expect(Object.keys(client.dots)).toEqual(["get", "set", "attach", "detach", "remove", "threads", "task", "thread", "resume"])
   expect(Object.keys(client.keepAwake)).toEqual(["get", "set"])
   expect(Object.keys(client.autonomyDefaults)).toEqual(["get", "set"])

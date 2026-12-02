@@ -643,7 +643,7 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
         let observed_early = early.clone();
         let observed_url = local_url.clone();
         let router = Router::new().route("/api/devices/{operation}", auth).route(
-            "/ws/v5/agent",
+            "/moq/v5/agent",
             get(move || {
                 let socket = observed_socket.clone();
                 let early = observed_early.clone();

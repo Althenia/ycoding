@@ -57,7 +57,7 @@ test("detail exposes trigger, cue, methods, relevance, provenance, trust, freshn
     { label: "method", value: "cue, rrf" },
     { label: "budget", value: "340 of 2048 tokens" },
   ])
-  const [first] = detail.items
+  const [first, second] = detail.items
   expect(first!.title).toBe("memory build/linker")
   expect(first!.rows).toEqual([
     { label: "method", value: "rrf" },
@@ -96,7 +96,7 @@ test("a cue whose recall abstains is a transcript row that reads No match with t
   const duplicate = { ...skill, stage: "rejected", rejection: "duplicate" }
   const missed = entry({ outcome: "abstained", abstention: "no_match", items: [duplicate], injectedTokens: 0 })
   expect(recallVisible(missed)).toBe(true)
-  expect(recallSummary(missed)).toMatchObject({ title: "No match · command cargo build", memories: 0, skills: 0, label: "No match · command cargo build · 18 ms · ~0 tokens · rust-build: duplicate" })
+  expect(recallSummary(missed)).toMatchObject({ title: "No match · command cargo build", memories: 0, skills: 0, label: "No match · command cargo build · 18 ms · ~0 tokens" })
   expect(recallDetails(missed).header).toContainEqual({ label: "outcome", value: "no match · no_match" })
   expect(recallDetails(missed).withheld.map((item) => item.title)).toEqual(["skill rust-build"])
   const budget = entry({ outcome: "abstained", abstention: "out_of_budget", items: [{ ...skill, stage: "rejected", rejection: "over_budget" }], injectedTokens: 0 })
@@ -137,4 +137,23 @@ test("a cue arriving after its record does not attach, and control characters ar
   const detail = recallDetails(hostile)
   expect(detail.items[0]!.title).toBe("memory a\\u0007b")
   expect(detail.items[0]!.rows).toContainEqual({ label: "reason", value: "x\\u001b[2Jy" })
+})
+
+test("explicit loads report their origin and already-present skills consume no automatic budget", () => {
+  const view = entry({
+    trigger: "explicit", cueID: undefined, methods: ["explicit"], injectedTokens: 8090,
+    items: [
+      { ...skill, method: "explicit", tokens: 8090 },
+      { ...skill, id: "resident", method: "explicit", stage: "rejected", rejection: "duplicate" },
+    ],
+  })
+  expect(recallSummary(view).title).toBe("Loaded 1 skill: rust-build")
+  const details = recallDetails(view)
+  expect(details.header.some((row) => row.label === "budget")).toBe(false)
+  expect(details.withheld[0]?.rows).toContainEqual({ label: "outcome", value: "already present" })
+  expect(recallDetails(entry({ items: [{ ...skill, stage: "rejected", rejection: "over_budget" }] })).withheld[0]?.rows)
+    .toContainEqual({ label: "outcome", value: "rejected · over budget" })
+  const reuse = { ...view, outcome: "abstained" as const, items: view.items.slice(1), injectedTokens: 0 }
+  expect(recallSummary(reuse).title).toBe("Already present")
+  expect(recallDetails(reuse).header).toContainEqual({ label: "outcome", value: "already present" })
 })

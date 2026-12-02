@@ -9,7 +9,7 @@ use crate::{
     Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write, analytics,
     session, tuple_key,
 };
-use std::{cell::RefCell, collections::BTreeSet, ops::Bound};
+use std::{collections::BTreeSet, ops::Bound};
 use ycoding_schema::{LosslessString, domain};
 
 pub fn set_kv(
@@ -44,6 +44,29 @@ pub fn get_kv(
 }
 pub fn remove_kv(tx: &mut Write<'_>, key_: &LosslessString) -> Result<bool, Error> {
     tx.delete::<KvTable>(&key(key_))
+}
+pub fn remove_kv_prefix(tx: &mut Write<'_>, prefix: &LosslessString) -> Result<(), Error> {
+    let start = key(prefix);
+    let units: Vec<u16> = prefix.code_units().collect();
+    loop {
+        let keys: Vec<_> = tx
+            .scan::<KvTable>(Bound::Included(start.as_slice()), Bound::Unbounded, 128)?
+            .iter()
+            .take_while(|row| {
+                row.key
+                    .code_units()
+                    .take(units.len())
+                    .eq(units.iter().copied())
+            })
+            .map(KvTable::primary_key)
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        for stored in keys {
+            tx.delete::<KvTable>(&stored)?;
+        }
+    }
 }
 
 pub fn seed_latency_sequence(tx: &mut Write<'_>, high_water: i64) -> Result<i64, Error> {
@@ -207,22 +230,60 @@ pub fn delete_state_blob(tx: &mut Write<'_>, digest: &LosslessString) -> Result<
 }
 fn release_state_links(
     tx: &mut Write<'_>,
+    session: &LosslessString,
     matches: impl Fn(&StateLink) -> bool,
 ) -> Result<(), Error> {
-    let released = RefCell::new(BTreeSet::new());
-    crate::project::remove_children::<StateLinkTable>(tx, |row| {
-        let matched = matches(row);
-        if matched {
-            released.borrow_mut().insert(row.blob_digest.clone());
+    let mut released = BTreeSet::new();
+    visit_session_rows::<StateLinkTable>(tx, session, |tx, row| {
+        if matches(&row) {
+            tx.delete::<StateLinkTable>(&StateLinkTable::primary_key(&row))?;
+            released.insert(row.blob_digest);
         }
-        matched
+        Ok(())
     })?;
-    for digest in released.into_inner() {
-        if state_blob_references(tx, &digest)? == 0 {
+    for digest in released {
+        if tx
+            .index::<StateLinkTable>(
+                "session_provider_state_link_blob_idx",
+                &key(&digest),
+                None,
+                1,
+            )?
+            .is_empty()
+        {
             tx.delete::<StateBlobTable>(&key(&digest))?;
         }
     }
     Ok(())
+}
+fn visit_session_rows<T: TableSpec>(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+    mut visit: impl FnMut(&mut Write<'_>, T::Record) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let prefix = key(session);
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = tx.scan::<T>(
+            after
+                .as_deref()
+                .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
+            Bound::Unbounded,
+            128,
+        )?;
+        after = page.last().map(T::primary_key);
+        let mut owned = 0;
+        for row in page
+            .into_iter()
+            .take_while(|row| T::primary_key(row).starts_with(&prefix))
+        {
+            owned += 1;
+            visit(tx, row)?;
+        }
+        if owned < 128 {
+            return Ok(());
+        }
+    }
 }
 pub fn rebase_state(
     tx: &mut Write<'_>,
@@ -248,11 +309,10 @@ pub fn rebase_state(
             return Ok(());
         }
         after = messages.last().map(|row| row.cursor.clone());
-        release_state_links(tx, |row| {
-            &row.session_id == session
-                && messages
-                    .iter()
-                    .any(|message| message.record.id == row.message_id)
+        release_state_links(tx, session, |row| {
+            messages
+                .iter()
+                .any(|message| message.record.id == row.message_id)
         })?;
     }
 }
@@ -443,12 +503,37 @@ pub(crate) fn remove_session_children(
     id: &LosslessString,
 ) -> Result<(), Error> {
     tx.delete::<SequenceTable>(&key(&request_sequence(id)?))?;
-    release_state_links(tx, |row| &row.session_id == id)?;
+    release_state_links(tx, id, |_| true)?;
     tx.delete::<ContinuationGenerationTable>(&key(id))?;
     tx.delete::<ContinuationTable>(&key(id))?;
     remove_kv(tx, &claude_binding_key(id))?;
-    remove_sources::<RequestTable>(tx, "session_provider_request", |row| &row.session_id == id)?;
-    remove_sources::<UsageTable>(tx, "session_usage", |row| &row.session_id == id)?;
+    let prefix = key(id);
+    loop {
+        let requests = tx.index_range::<RequestTable>(
+            "session_provider_request_session_request_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: None,
+                limit: 128,
+            },
+        )?;
+        if requests.is_empty() {
+            break;
+        }
+        for request in requests {
+            delete_source::<RequestTable>(
+                tx,
+                "session_provider_request",
+                &RequestTable::primary_key(&request.record),
+            )?;
+        }
+    }
+    visit_session_rows::<UsageTable>(tx, id, |tx, usage| {
+        delete_source::<UsageTable>(tx, "session_usage", &UsageTable::primary_key(&usage)).map(drop)
+    })?;
     super::source_changed(tx, "session", key(id), true)
 }
 pub(crate) fn remove_revision_children(
@@ -456,9 +541,7 @@ pub(crate) fn remove_revision_children(
     id: &LosslessString,
     revision: i64,
 ) -> Result<(), Error> {
-    release_state_links(tx, |row| {
-        &row.session_id == id && row.context_revision == revision
-    })?;
+    release_state_links(tx, id, |row| row.context_revision == revision)?;
     crate::project::remove_children::<ContinuationGenerationTable>(tx, |row| {
         &row.session_id == id && row.context_revision == revision
     })?;

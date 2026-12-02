@@ -1,13 +1,22 @@
 use std::process::ExitCode;
 use ycoding_runtime::launch::{
-    EXIT_FAILURE, EXIT_OK, EXIT_USAGE, LaunchError, Mode, Parsed, USAGE, parse_launch,
-    record_startup_error, run_inherited,
+    EXIT_FAILURE, EXIT_OK, EXIT_USAGE, HarnessOperation, LaunchError, Mode, Parsed, USAGE,
+    parse_launch, record_startup_error, run_inherited,
 };
 
+mod antigravity_catalog;
+mod harness_report;
 mod resources_stdio;
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--ycoding-internal-antigravity-models-v1"] {
+        return ExitCode::from(if antigravity_catalog::run().is_ok() {
+            EXIT_OK
+        } else {
+            EXIT_FAILURE
+        });
+    }
     if args == ["--ycoding-internal-resources-v1"] {
         return ExitCode::from(if resources_stdio::run().is_ok() {
             EXIT_OK
@@ -78,11 +87,186 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Parsed::HarnessReport(path) => match harness_report::run(&path) {
+            Ok(()) => ExitCode::from(EXIT_OK),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
+        Parsed::HarnessPluginInit {
+            roots,
+            identity,
+            binary,
+        } => match initialize_plugin(&roots, &identity, &binary) {
+            Ok(()) => ExitCode::from(EXIT_OK),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
+        Parsed::HarnessAdopt {
+            roots,
+            operation,
+            before,
+            after,
+        } => match adopt_resource(&roots, operation, &before, &after) {
+            Ok(()) => ExitCode::from(EXIT_OK),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
         Parsed::Paths(paths) => {
             println!("{paths}");
             ExitCode::from(EXIT_OK)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn initialize_plugin(
+    roots: &ycoding_core::resources::config::Roots,
+    identity: &str,
+    binary: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ycoding_core::{
+        extension::rust_plugin::{API_VERSION, Declaration},
+        harness::approvals::Approvals,
+        resources::config,
+        session::harness_config,
+    };
+
+    let configuration = config::Configuration::load(config::LoadOptions {
+        directory: std::env::current_dir()?,
+        roots: roots.clone(),
+        project: true,
+        file: None,
+        content: None,
+        env: std::env::vars().collect(),
+    })?;
+    if !harness_config::resolve(configuration.values("harness"))?
+        .is_some_and(|settings| settings.active())
+    {
+        return Err("plugin initialization requires enabled Harness²".into());
+    }
+    Declaration {
+        identity,
+        api_version: API_VERSION,
+        load_seq: 0,
+        init: "init",
+        config: &[],
+        capabilities: &[],
+        hooks: &[],
+        tools: &[],
+    }
+    .initialize_file(&Approvals::read(&roots.state)?, binary)
+    .map_err(|reason| format!("Rust plugin initialization refused: {reason:?}").into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn initialize_plugin(
+    _: &ycoding_core::resources::config::Roots,
+    _: &str,
+    _: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("native Rust plugin initialization is unavailable on this platform".into())
+}
+
+#[cfg(target_os = "linux")]
+fn adopt_resource(
+    roots: &ycoding_core::resources::config::Roots,
+    operation: HarnessOperation,
+    before: &std::path::Path,
+    after: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    use ycoding_core::{
+        harness::{
+            approvals::Scope,
+            resources::{Proposal, apply, rollback_committed, validate},
+        },
+        platform::{git, worktree},
+        resources::config,
+        session::harness_config,
+    };
+
+    let directory = std::env::current_dir()?;
+    let configuration = config::Configuration::load(config::LoadOptions {
+        directory: directory.clone(),
+        roots: roots.clone(),
+        project: true,
+        file: None,
+        content: None,
+        env: std::env::vars().collect(),
+    })?;
+    if !harness_config::resolve(configuration.values("harness"))?
+        .is_some_and(|settings| settings.active())
+    {
+        return Err("canonical adoption requires enabled Harness²".into());
+    }
+    let repo = git::Service::new(16 * 1024 * 1024)
+        .discover(&directory)?
+        .ok_or("canonical adoption requires a Git checkout")?;
+    let repository = worktree::repository_key(&repo, "harness adoption", &directory)?;
+    let read = |path: &std::path::Path| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        const LIMIT: u64 = 1024 * 1024;
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err("adoption payload must be a regular file".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("adoption payload exceeds the size limit".into());
+        }
+        Ok(bytes)
+    };
+    let before = read(before)?;
+    let after = read(after)?;
+    match operation {
+        HarnessOperation::Adopt {
+            scope,
+            path,
+            validate_only,
+        } => {
+            let scope = match scope.as_str() {
+                "user" => Scope::User,
+                "repository" => Scope::Repository,
+                _ => return Err("invalid resource scope".into()),
+            };
+            let proposal = Proposal {
+                repository: &repository,
+                scope,
+                path: &path,
+                before: &before,
+                after: &after,
+            };
+            if validate_only {
+                validate(roots, proposal)?;
+                println!("valid");
+                return Ok(());
+            }
+            let applied = apply(roots, proposal)?;
+            let transaction = applied.transaction_id().to_owned();
+            applied.commit()?;
+            println!("{transaction}");
+        }
+        HarnessOperation::Rollback { transaction } => {
+            rollback_committed(roots, &repository, &transaction, &before, &after)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn adopt_resource(
+    _: &ycoding_core::resources::config::Roots,
+    _: HarnessOperation,
+    _: &std::path::Path,
+    _: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("canonical resource adoption is unavailable on this platform".into())
 }
 
 type ParentDescriptors = (Vec<String>, Option<u32>, Option<u32>);

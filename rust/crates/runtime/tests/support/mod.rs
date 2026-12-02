@@ -13,6 +13,10 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::{HeaderName, HeaderValue},
+};
 use ycoding_core::platform::git;
 use ycoding_core::process::guardrails::{Limits, Paths, Settings};
 use ycoding_core::resources::{agent, memory};
@@ -142,12 +146,17 @@ pub struct World {
 pub fn world() -> &'static World {
     static WORLD: OnceLock<World> = OnceLock::new();
     WORLD.get_or_init(|| {
-        let directory =
-            std::env::temp_dir().join(format!("ycoding-runtime-{}", std::process::id()));
+        let directory = (0u32..)
+            .map(|suffix| std::env::temp_dir().join(format!("ycoding-runtime-{}-{suffix}", std::process::id())))
+            .find(|path| match std::fs::create_dir(path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => panic!("cannot create synthetic runtime directory: {error}"),
+            })
+            .unwrap();
         let state = directory.join("state");
         std::fs::create_dir_all(&state).unwrap();
         let path = directory.join("runtime.redb");
-        let _ = std::fs::remove_file(&path);
         let store =
             Store::initialize(&path, Options::core(), CATALOG, Metadata::new([7; 16], 1)).unwrap();
         store
@@ -404,6 +413,70 @@ pub fn units(value: &v5::LosslessString) -> String {
 }
 
 pub struct Socket {
+    carrier: ycoding_moq::Carrier,
+}
+
+impl Socket {
+    pub async fn connect(address: SocketAddr, headers: &[(&str, String)]) -> Result<Self, u16> {
+        let mut request = format!("ws://{address}{}", ycoding_moq::LOCAL_PATH)
+            .into_client_request()
+            .unwrap();
+        for (name, value) in headers {
+            request.headers_mut().insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        match timeout(
+            WAIT,
+            ycoding_moq::dial_websocket(request, ycoding_protocol::limits::SERVER_FRAME_BYTES),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(carrier) => Ok(Self { carrier }),
+            Err(ycoding_moq::Error::Status(status)) => Err(status),
+            Err(error) => panic!("local MoQ dial failed: {error}"),
+        }
+    }
+
+    pub async fn send_binary(&mut self, payload: &[u8]) {
+        self.carrier.send(payload.to_vec());
+    }
+
+    pub async fn send_text(&mut self, payload: &str) {
+        self.send_binary(payload.as_bytes()).await;
+    }
+
+    pub async fn receive(&mut self) -> Received {
+        self.receive_within(WAIT)
+            .await
+            .expect("timed out waiting for the server")
+    }
+
+    pub async fn receive_within(&mut self, wait: Duration) -> Option<Received> {
+        Some(match timeout(wait, self.carrier.recv()).await.ok()? {
+            ycoding_moq::Incoming::Frame(bytes) => Received::Binary(bytes.to_vec()),
+            ycoding_moq::Incoming::Closed {
+                code: Some(code),
+                reason,
+            } => Received::Close(code, reason),
+            _ => Received::Eof,
+        })
+    }
+
+    pub async fn expect_end(&mut self) -> Option<(u16, String)> {
+        loop {
+            match self.receive().await {
+                Received::Close(code, reason) => return Some((code, reason)),
+                Received::Eof => return None,
+                Received::Binary(_) => continue,
+            }
+        }
+    }
+}
+
+pub struct RawSocket {
     stream: TcpStream,
     buffer: Vec<u8>,
 }
@@ -414,11 +487,11 @@ pub enum Received {
     Eof,
 }
 
-impl Socket {
+impl RawSocket {
     pub async fn connect(address: SocketAddr, headers: &[(&str, String)]) -> Result<Self, u16> {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let mut request = format!(
-            "GET /ws/v5/local HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+            "GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
         );
         for (name, value) in headers {
             request.push_str(&format!("{name}: {value}\r\n"));
