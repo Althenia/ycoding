@@ -43,6 +43,7 @@ export function MiniComposer(props: {
   readonly running?: boolean
   readonly allowEmpty?: boolean
   readonly onSubmit: (value: ComposerSubmission) => void | boolean | Promise<void | boolean>
+  readonly interruptPending?: boolean
   readonly onInterrupt?: () => void
   readonly onCycleApproval?: (trigger: HTMLElement) => void
   readonly phoneSummary?: boolean
@@ -617,7 +618,7 @@ export function MiniComposer(props: {
       <Collapsible open={effortOpen() && !collapsed()} id={`${modelKey() ?? "landing"}-effort`.replace(/[^A-Za-z0-9_-]/g, "-")} class="composer__effort-panel"><ReasoningEffort models={catalog()?.models ?? []} selected={selectedModel()} disabled={props.disabled || catalog()?.status !== "ready"} onChange={chooseModel} /></Collapsible>
       </>} controls={<ComposerToolbar compact={props.phoneSummary && phone()} leading={<button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()}><Icon name="paperclip" size={16} /></button>} trailing={<>
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}><Icon name={delivery()} /></button></Show>
-          <Show when={props.running && props.onInterrupt}><button type="button" class="mini-composer__interrupt" aria-label="Interrupt the running step" onClick={props.onInterrupt}><Icon name="stop" /></button></Show>
+          <Show when={props.running && props.onInterrupt}><button type="button" class="mini-composer__interrupt" aria-label="Interrupt the running step" aria-busy={props.interruptPending} disabled={props.disabled || props.interruptPending} onClick={props.onInterrupt}><Icon name="stop" /></button></Show>
           <button type="button" class="mini-composer__send" aria-label={props.allowEmpty ? "New chat" : "Send prompt"} aria-description={props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || props.sendDisabled || reading() > 0 || (!props.allowEmpty && !props.text.trim() && !attachments().length)} onClick={() => void send()}><Icon name="arrow-up" /></button>
         </>}>
         <div class="composer__control-set">
@@ -735,7 +736,7 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
     if (release) onCleanup(release)
   })
   return <div class="mini-composer__mount" ref={composerMount}>
-    <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={(trigger) => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID, undefined, trigger) }} onInterrupt={() => void remote.store.interrupt()} onSubmit={async (value) => {
+    <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={(trigger) => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID, undefined, trigger) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} onSubmit={async (value) => {
       const sessionID = props.sessionID
       const draft = text()
       if (!sessionID) return false

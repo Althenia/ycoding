@@ -4004,16 +4004,23 @@ describe("remote store integration", () => {
     } finally { await test.stop() }
   })
 
-  test("interrupts the active session", async () => {
-    const test = await harness()
+  test("interrupts the current Session once while the acknowledgement is pending", async () => {
+    const held = Promise.withResolvers<RelayHandlerOutcome>()
+    const test = await harness({ handler: (request) => request.operation === "session.interrupt" ? held.promise : "default" })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
+      await test.store.interrupt("ses_b")
+      const first = test.store.interrupt("ses_a")
       await test.store.interrupt()
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.interrupt"))
-      expect(test.relay.requests.find((request) => request.operation === "session.interrupt")?.sessionID).toBe("ses_a")
+      expect(test.relay.requests.filter((request) => request.operation === "session.interrupt").map((request) => request.sessionID)).toEqual(["ses_a"])
+      held.resolve("default")
+      await first
+      expect(test.store.state().mutations.some((entry) => entry.kind === "interrupt" && entry.state === "sending")).toBe(false)
     } finally {
+      held.resolve("default")
       await test.stop()
     }
   })
