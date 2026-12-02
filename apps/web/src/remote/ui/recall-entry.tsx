@@ -11,7 +11,7 @@ function Rows(props: { readonly rows: readonly { readonly label: string; readonl
 function Item(props: { readonly item: RecallItemDetail; readonly onInspect?: (target: RecallTarget) => void }): JSX.Element {
   return <section class="transcript-recall__item" aria-label={props.item.title}>
     <h4>{props.item.title}</h4>
-    <Show when={props.onInspect && props.item.target}>{(target) => <button type="button" class="button button--ghost button--small" onClick={() => props.onInspect?.(target())}>Inspect</button>}</Show>
+    <Show when={props.onInspect}>{(inspect) => <button type="button" class="button button--ghost button--small" onClick={() => inspect()(props.item.target)}>Inspect</button>}</Show>
     <Rows rows={props.item.rows} />
   </section>
 }
@@ -40,9 +40,6 @@ export function RecallEntryView(props: { readonly entry: RecallEntry; readonly o
     <button type="button" class="transcript-notice__toggle" aria-label={summary().label} aria-expanded={open()} aria-controls={id} onClick={() => setOpen(!open())}>
       <span class="transcript-notice__mark" aria-hidden="true"><Icon name={props.entry.outcome === "restored" ? "undo" : "reset"} size={16} /></span>
       <strong>{summary().title}</strong>
-      <Show when={!open() && summary().skips.length > 0}>
-        <span>{summary().skips.join(" · ")}</span>
-      </Show>
       <span class="transcript-notice__status">{summary().meta}</span>
       <Icon name="chevron-right" size={16} />
     </button>

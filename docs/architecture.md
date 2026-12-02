@@ -172,9 +172,21 @@ Owns the macOS Electrobun application: the Bun main process (`src/bun/index.ts`)
 
 ### Remote ingress infrastructure
 
-`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId` and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory. The Worker authenticates browser users and enrolled devices before forwarding closed relay operations.
+`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId` and serializes per-WebSocket role, connection metadata and MoQ carrier state so hibernation never depends on ordinary JavaScript memory. The Worker authenticates browser users and enrolled devices before forwarding closed relay operations.
+
+The Remote package owns the v5 relay client transport, request encoding and managed attachment carrier shared by Web and Bun. Web supplies browser visibility and network events. The Bun terminal and Desktop clients open a separate, owner-authenticated relay connection for an explicitly configured Remote attachment read. Their local backend connection continues to own Session subscriptions, replay cursors and writes.
 
 The native runtime owns the outbound remote connector and its device credentials. The CLI and TUI use authenticated revision-5 operations to enroll the backend, read its connection state, and change its remote access preference. The connector forwards the closed operation set to the local runtime, which resolves each Session's Location and enforces its authority. The TUI remains a client and does not own the remote connection's agent Session.
+
+### v5 MoQ carrier
+
+Every v5 connection travels over MoQ draft-16, as specified by the [MoQ transport contract](../specs/moq-transport.md). Each side publishes one track in namespace `ycoding/v5` and carries one complete v5 Frame per object; the v5 `Connection` state machine keeps ownership of flow control, settlement and close semantics.
+
+- `rust/crates/moq` owns the native carrier: WebTransport over QUIC for the runtime's local listener and `ycoding-client`, and QMux over WebSocket for the runtime's `/moq/v5/local` upgrade and the outbound connector. It does not depend on Protocol: callers pass the directional frame cap, and it carries no operation semantics.
+- The native runtime links Core, Protocol, and the MoQ carrier. Its integration tests use `ycoding-client` as a development dependency. Core uses the native JSONC crate for configuration parsing.
+- `packages/protocol` owns the sans-IO TypeScript carrier (`@ycoding-ai/protocol/v5/moq`) with serializable state. The Bun client, the browser Remote transport and the relay Worker use it over QMux WebSocket.
+- The TUI and Desktop reach the runtime through `ycoding-client` over WebTransport, pinning the certificate digests from authenticated health. Bun clients use QMux WebSocket because Bun has no QUIC client. The relay Worker uses QMux WebSocket on both legs because Workers cannot terminate QUIC.
+- The native Session terminal inspectors share the ticketed PTY WebSocket transport and ordered replay decoder in `ycoding-client`. Each inspector owns its emulator, replay cursor, control actions, and attachment lifetime. The native clients also share local IDE discovery and selection decoding and the draft file used by the configured external editor.
 
 ## Runtime flow
 
@@ -210,6 +222,8 @@ Models, providers, provider usage, tools, permissions, Session guardrails, instr
 `ModelIncident` is a process-global service over the global database: its facts, report, recent reads, per-model guidance watermark, and retention are backend-wide. Only guidance capability (`model-guidance` in `capabilities.builtin_instructions`) resolves through a Location, so the guidance routes carry Location middleware and the report and recent routes do not. Remote guidance operations resolve their Location from the verified Session, never from browser input.
 
 The Location-scoped Shell records process identity and owed completion notices in the global database. At managed startup, `SessionRestart` reconciles dead shell owners before Server readiness. Protocol reports lost Session notices separately from running and failed work; the CLI maps them to root-family attention without resuming a provider request.
+
+The agent and skill catalogs resolve their normal sources independently of recursive harness adaptation. The native runtime installs Session adaptation hooks only for enabled Git Locations. Generated harness revisions and experiences use the repository key under the XDG data directory. See [recursive harness adaptation](./harness.md).
 
 ## Event flow
 

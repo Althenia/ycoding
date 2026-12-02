@@ -27,6 +27,7 @@ Session.vim
 /ycoding.json
 a.out
 target
+/rust/crates/tui/tests/fixtures/
 .scripts
 .cache
 .direnv/

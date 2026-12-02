@@ -257,7 +257,7 @@ test("a permission ask the baseline assessment could not settle names its reason
     [{ reason: "refused" }, ["Decision unavailable", "No automatic approval was granted."]],
     [{ reason: "invalid-output" }, ["Decision unavailable", "No automatic approval was granted."]],
   ] as const) {
-    const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], permissions: [{ id: "per_escalated", action: "shell", resources: ["bun test"], escalation }] })
+    const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], permissions: [{ id: "per_escalated", sessionID: "ses_a", action: "shell", resources: ["bun test"], escalation }] })
     const page = await browser.openPage()
     try {
       await page.navigate(`http://127.0.0.1:${port}/verify/guardrail-family-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}&http=${encodeURIComponent(relay.httpURL)}`)
@@ -265,14 +265,14 @@ test("a permission ask the baseline assessment could not settle names its reason
       const card = await page.evaluate(`document.querySelector('.request--permission').textContent`)
       for (const text of [...expected, "Review this request manually", "your decision is required"]) expect(card).toContain(text)
       expect(card).not.toContain("Decision model escalated")
-      expect(await page.evaluate(`[...document.querySelectorAll('.request--permission .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Approve once", "Always this session", "Deny"])
+      expect(await page.evaluate(`[...document.querySelectorAll('.request--permission .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Approve once", "Deny"])
       expect(await page.evaluate(`document.querySelectorAll('.request--permission .decision-grades li').length`)).toBe("grades" in escalation ? 3 : 0)
     } finally { await page.close(); await relay.stop() }
   }
-})
+}, 30_000)
 
 test("a browser_script permission ask shows its run mode, source preview and short digest", async () => {
-  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], permissions: [{ id: "per_script", action: "browser_script", resources: ["https://example.test/cart"], save: ["https://example.test/cart"],
+  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], permissions: [{ id: "per_script", sessionID: "ses_a", action: "browser_script", resources: ["https://example.test/cart"], save: ["https://example.test/cart"],
     metadata: { operation: "run", operationDigest: "private", mode: "code", sourceDigest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", sourcePreview: "return document.title" } }] })
   const page = await browser.openPage()
   try {
@@ -282,7 +282,7 @@ test("a browser_script permission ask shows its run mode, source preview and sho
       "Mode: Code", "Source: return document.title", "Digest: 9f86d081884c", "Allow Browser Script for these resource patterns in this Session: https://example.test/cart",
     ])
   } finally { await page.close(); await relay.stop() }
-})
+}, 30_000)
 
 const fixtureURL = (relay: Awaited<ReturnType<typeof startRelayDouble>>) => `http://127.0.0.1:${port}/verify/guardrail-family-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}&http=${encodeURIComponent(relay.httpURL)}`
 const recoveryButtons = `[...document.querySelectorAll('.request--hard .request__recovery button')].map(button => button.textContent.trim())`

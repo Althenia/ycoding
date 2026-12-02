@@ -497,10 +497,11 @@ let pendingInputs: readonly unknown[] = accountParams.get("queued") === "1" || l
   : []
 const pendingOperations: { readonly operation: string; readonly sessionID: string; readonly input?: Readonly<Record<string, unknown>> }[] = []
 const staleInputs = new Set<string>()
+const notesDigest = "32beecb58a128af8248504600bd203dcc676adf41045300485655e6b8780a01d"
 const imageDigests = ["a", "b", "c"].map((letter) => `${letter}${"0".repeat(63)}`)
 if (accountParams.get("images") === "1") messages = [...messages,
   { id: "msg_images", type: "user", text: "Compare [Image 1] with [Image 2] and keep the spacing from the second one.", files: imageDigests.slice(0, 2).map((digest, index) => ({ name: `layout-${index + 1}.png`, mime: "image/png", content: { type: "managed", digest, bytes: 2_048 } })), time: { created: ago(1), consumed: ago(1) } },
-  { id: "msg_image_only", type: "user", text: "[Image 1]", files: [{ name: "screenshot.png", mime: "image/png", content: { type: "managed", digest: imageDigests[2], bytes: 2_048 } }, { name: "notes.txt", mime: "text/plain", content: { type: "managed", digest: "d".repeat(64), bytes: 512 } }], time: { created: ago(1), consumed: ago(1) } },
+  { id: "msg_image_only", type: "user", text: "[Image 1]", files: [{ name: "screenshot.png", mime: "image/png", content: { type: "managed", digest: imageDigests[2], bytes: 2_048 } }, { name: "notes.txt", mime: "text/plain", content: { type: "managed", digest: notesDigest, bytes: 512 } }], time: { created: ago(1), consumed: ago(1) } },
 ]
 
 const ledgerTool = (index: number, name: string, input: Record<string, unknown>) => ({
@@ -1083,9 +1084,11 @@ function createFixtureStore(): Fixture {
     operation: string,
     input?: Readonly<Record<string, unknown>>,
     targetSessionID = sessionID,
+    targetWorkspaceID?: string,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
     if (operation === "session.attachment.read") {
       const digest = input?.digest
+      if (digest === notesDigest) return { status: "ok", value: { data: new Uint8Array(512).fill(65), mime: "text/plain", release: () => {} } }
       if (typeof digest !== "string" || !imageDigests.includes(digest)) return { status: "failed", error: { code: "not_found", message: "Attachment not found" } }
       return fixtureImage(digest).then((data) => ({ status: "ok", value: { data, mime: "image/png", release: () => {} } }))
     }
@@ -1141,8 +1144,8 @@ function createFixtureStore(): Fixture {
       const next = offset + limit < storedLatency.length ? btoa(String(offset + limit)) : undefined
       return { status: "ok", value: { data: storedLatency.slice(offset, offset + limit), cursor: next === undefined ? {} : { next } } }
     }
-    if (operation === "machine.telemetry.consent.get") return { status: "ok", value: { data: { noticeVersion: 1, ...(accountParams.get("telemetryConsent") === "undecided" && !telemetryConsentEnabled && operationCounts.get(operation) === 1 ? {} : { consent: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } }) } } }
-    if (operation === "machine.telemetry.consent.set") {
+    if (operation === "telemetry.consent.get") return { status: "ok", value: { data: { noticeVersion: 1, ...(accountParams.get("telemetryConsent") === "undecided" && !telemetryConsentEnabled && operationCounts.get(operation) === 1 ? {} : { consent: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } }) } } }
+    if (operation === "telemetry.consent.set") {
       telemetryConsentEnabled = input?.enabled === true
       return { status: "ok", value: { data: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } } }
     }
@@ -1189,7 +1192,12 @@ function createFixtureStore(): Fixture {
       "session.command", "session.skill", "session.switchModel", "session.switchAgent",
       "session.subagent.cancel", "session.subagent.answer", "session.team.shell.kill", "session.side-chat.create",
     ].includes(operation)) {
-      mutationRequests.push({ operation, input })
+      mutationRequests.push({
+        operation,
+        input: operation === "session.create" && targetWorkspaceID !== undefined
+          ? { ...input, workspace: targetWorkspaceID }
+          : input,
+      })
     }
     if (operation === "catalog.get") return { status: "ok", value: catalog }
     if (operation === "session.file.find" || operation === "workspace.file.find") {
@@ -1258,8 +1266,9 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: accountParams.get("workspaces") === "empty" || accountParams.get("workspaces") === "recoverable" && !workspacesExposed ? [] : workspaces } }
     }
     if (operation === "session.create") {
-      const workspace = workspaces.find((item) => item.id === input?.workspace)
-      const chosenPath = typeof input?.directory === "string" && input.directory.length > 0 ? input.directory : undefined
+      const workspace = workspaces.find((item) => item.id === targetWorkspaceID)
+      const location = fixtureRecord(input?.location) ? input.location : undefined
+      const chosenPath = typeof location?.directory === "string" && location.directory.length > 0 ? location.directory : undefined
       if (typeof input?.id !== "string" || (workspace === undefined) === (chosenPath === undefined)) return { status: "failed", error: { code: "invalid_message", message: "Choose a known workspace or an absolute path" } }
       const directory = workspace?.directory ?? chosenPath!
       if (accountParams.get("creation") === "failed") return { status: "failed", error: { code: "invalid_message", message: "Workspace directory is unavailable" } }
@@ -1668,7 +1677,7 @@ function createFixtureStore(): Fixture {
         deviceRequests.push({ deviceID, operation, ...(request?.sessionID === undefined ? {} : { sessionID: request.sessionID }), sent: current.kind === "open" })
         if (current.kind !== "open") return { status: "unavailable", reason: "not-connected" }
         requestLog.push({ at: Math.round(performance.now()), operation, ...(request?.input === undefined ? {} : { input: request.input }) })
-        return deviceID === "dev_laptop" ? laptopOutcome(operation, request?.input, request?.sessionID, own) : outcome(operation, request?.input, request?.sessionID)
+        return deviceID === "dev_laptop" ? laptopOutcome(operation, request?.input, request?.sessionID, own) : outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
       },
     }
   }
@@ -1685,7 +1694,7 @@ function createFixtureStore(): Fixture {
       if (!open) return { status: "unavailable", reason: "not-connected" }
       if (requestLatencyMs > 0) await new Promise((resolve) => setTimeout(resolve, requestLatencyMs))
       requestLog.push({ at: Math.round(performance.now()), operation, ...(request?.input === undefined ? {} : { input: operation.startsWith("provider.auth.") ? Object.fromEntries(Object.entries(request.input).filter(([key]) => key !== "key" && key !== "code" && key !== "inputs")) : request.input }) })
-      return outcome(operation, request?.input, request?.sessionID)
+      return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
     },
   }
 
@@ -1709,7 +1718,7 @@ function createFixtureStore(): Fixture {
               if (operation === "session.list") inventoryInputs.push(request?.input ?? {})
               return wire.request(operation, request)
             }
-            if (operation !== "session.guardrail.reply" && operation !== "session.shell.output") return outcome(operation, request?.input, request?.sessionID)
+            if (operation !== "session.guardrail.reply" && operation !== "session.shell.output") return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
             const result = await wire.request(operation, request)
             if (result.status === "ok" && typeof request?.input?.requestID === "string") answered.add(request.input.requestID)
             return result

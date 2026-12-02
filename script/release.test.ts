@@ -14,7 +14,7 @@ const workflowJob = (content: string, name: string) =>
 const darwinJob = "build-desktop-runtime"
 const darwinBuild = workflowJob(workflow, darwinJob)
 const darwinStep = (name: string) => darwinBuild.split(`      - name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
-type WorkflowStep = { name?: string; id?: string; if?: string; run?: string; uses?: string; with?: Record<string, unknown>; env?: Record<string, string> }
+type WorkflowStep = { name?: string; id?: string; if?: string; run?: string; uses?: string; with?: Record<string, unknown>; env?: Record<string, string>; "continue-on-error"?: boolean }
 type WorkflowJob = { name?: string; needs?: string | string[]; if?: string; "runs-on"?: string; permissions?: Record<string, string>; outputs?: Record<string, string>; environment?: unknown; strategy?: { "fail-fast"?: boolean; matrix?: Record<string, unknown> }; steps: WorkflowStep[] }
 const parsedWorkflow = Bun.YAML.parse(workflow) as { jobs: Record<string, WorkflowJob> }
 const jobStep = (job: string, name: string) => {
@@ -26,6 +26,12 @@ const fullSuites = ["types", "web", "cli", "tui-project", "tui-runtime"]
 const webOptIn = "needs.release-tui.outputs.web-deploy == 'true'"
 const targetIs = (target: string) => `needs.release-target.outputs.target == '${target}'`
 const buildsDesktop = `\${{ ${targetIs("full")} || ${targetIs("desktop")} }}`
+const buildsAppleRuntime = `\${{ ${targetIs("full")} || ${targetIs("desktop")} || ${targetIs("prepare")} }}`
+const skipsPreparation = "needs.release-target.outputs.target != 'prepare'"
+const packagesAppleRuntime = `${targetIs("full")} || ${targetIs("desktop")}`
+const completeNativeSet = `${targetIs("full")} || ${targetIs("prepare")}`
+const needsNativeCompile = "steps.prepared.outputs.usable != 'true'"
+const defaultBranchDispatch = "github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
 const tuiPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} }}`
 const desktopPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/desktop-v') && ${targetIs("desktop")} }}`
 const webDeployment = `\${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} && needs.release-tui.result == 'success' && ${webOptIn} }}`
@@ -210,10 +216,30 @@ test("release workflow ships no Godot desktop client", () => {
 test("release workflow packages and checksums only the Apple Silicon CLI archive", () => {
   const build = darwinBuild
   expect(darwinStep("Verify native build host")).toContain('process.platform !== "darwin" || process.arch !== "arm64"')
-  expect(build.indexOf("Verify build metadata")).toBeLessThan(build.indexOf("Create and validate native archive"))
+  expect(build.indexOf("Compile native release launchers")).toBeLessThan(build.indexOf("Create and validate native archive"))
   expect(build.indexOf("Stage native executables")).toBeLessThan(build.indexOf("Create and validate native archive"))
   expect(build.indexOf("Create and validate native archive")).toBeLessThan(build.indexOf("Upload native archive"))
   expect(workflowJob(workflow, "finalize-release")).toContain('bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release')
+})
+
+test("the Apple Silicon release compiles both native launchers from the checked-out lockfile", () => {
+  const compile = darwinStep("Compile native release launchers")
+  const verify = darwinStep("Verify unsigned Apple Silicon executables")
+  expect(compile).toContain('cargo build --locked --release --manifest-path rust/Cargo.toml')
+  expect(compile).toContain('-p ycoding-tui --bin ycoding-tui')
+  expect(compile).toContain('-p ycoding-desktop --bin ycoding-desktop')
+  for (const step of [compile, verify]) expect(step).toContain('[[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]')
+  expect(verify).toContain('test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"')
+  expect(verify).toContain('test "$(lipo -archs "$tui")" = arm64')
+  expect(verify).toContain('test "$(lipo -archs "$desktop")" = arm64')
+  expect(verify).toContain('test "$(lipo -archs "$runtime")" = arm64')
+  expect(verify).toContain('test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"')
+  expect(verify).toContain('digest=$(shasum -a 256 < "$desktop" | cut -d\' \' -f1)')
+  expect(verify).toContain(`printf 'desktop-sha256=%s\\n' "$digest" >> "$GITHUB_OUTPUT"`)
+  expect(darwinBuild.indexOf("Compile native release launchers")).toBeLessThan(darwinBuild.indexOf("Verify unsigned Apple Silicon executables"))
+  expect(darwinBuild.indexOf("Verify unsigned Apple Silicon executables")).toBeLessThan(darwinBuild.indexOf("Import macOS signing identity"))
+  expect(workflow).not.toMatch(/desktop-cli-distribution|packages\/cli\/dist\/cli-darwin-arm64|cli-darwin-arm64\.tar\.gz/)
+  expect(darwinBuild).not.toMatch(/Electrobun|bun run build:tui|local-release/i)
 })
 
 test("the independent Windows PR gate still verifies a native x64 executable", () => {
@@ -235,7 +261,7 @@ test("compressed release assets are uploaded without an additional compression p
 
 test("macOS release builds sign the app with the pinned release certificate and never fall back to ad hoc", () => {
   const build = darwinBuild
-  const importStep = build.split("      - name: Import macOS signing identity")[1]?.split("      - name: Build TUI artifact")[0] ?? ""
+  const importStep = darwinStep("Import macOS signing identity")
   const stage = build.split("      - name: Verify packaged macOS signatures")[1]?.split("      - name: Upload native archive")[0] ?? ""
   expect(build).toContain("      YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing")
   expect(build).toContain("      YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85\n")
@@ -255,7 +281,7 @@ test("macOS release builds sign the app with the pinned release certificate and 
   expect(importStep).not.toContain("|| true")
   expect(importStep).not.toContain("login.keychain")
   expect(importStep).toContain('grep -F "$(printf \'%s\' "$YCODING_MACOS_SIGNING_SHA1" | tr a-f A-F) \\"$YCODING_MACOS_SIGNING_IDENTITY\\""')
-  expect(build.indexOf("- name: Import macOS signing identity")).toBeLessThan(build.indexOf("- name: Build TUI artifact"))
+  expect(build.indexOf("- name: Import macOS signing identity")).toBeLessThan(build.indexOf("- name: Stage native executables"))
   expect(stage).toContain("codesign --verify --strict -R")
   expect(stage).toContain("codesign --verify --deep --strict -R")
   expect(build).toContain("- name: Remove macOS signing keychain\n        if: always()")
@@ -283,12 +309,12 @@ test("local browser acceptance accepts installed Chrome 152 or newer", async () 
 })
 
 test("release archives include the Chrome extension beside the executable", () => {
-  expect(darwinBuild).toContain('cp -R dist/tui/tui-darwin-arm64/bin/ycoding-chrome-extension "$staging/"')
+  expect(darwinStep("Stage native executables")).toContain('bun packages/cli/script/chrome-extension.ts "$staging"')
   expect(darwinBuild).toContain('dist/release-bin/darwin-arm64 dist/release-archive/darwin-arm64')
 })
 
 test("macOS release archives stage the signed app and preserve its bundle tree", () => {
-  expect(darwinBuild).toContain('cp -R "dist/tui/tui-darwin-arm64/bin/YCoding Interaction.app" "$staging/"')
+  expect(darwinStep("Stage native executables")).toContain('bun packages/cli/script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"')
   expect(workflow).toContain('"$payload/YCoding Interaction.app"')
   expect(workflow).not.toContain("bin/ycoding-computer-use")
   expect(darwinBuild).toContain("Create and validate native archive")
@@ -296,6 +322,7 @@ test("macOS release archives stage the signed app and preserve its bundle tree",
 
 test.each([
   ["cli", "$executable", ""],
+  ["runtime", "ycoding-runtime", ""],
   ["interaction", "YCoding Interaction.app", " --deep"],
 ])("the release verifies the archived %s against the pinned certificate before upload", (identifier, entry, deep) => {
   const stage = workflow.split("      - name: Verify packaged macOS signatures")[1]?.split("      - name: Upload native archive")[0] ?? ""
@@ -1058,7 +1085,7 @@ test("one release run gates publication and deployment on its own verification a
   const parsed: unknown = Bun.YAML.parse(workflow)
   expect(parsed).toHaveProperty("on.workflow_dispatch.inputs", {
     version: { description: expect.any(String), required: false, default: "" },
-    target: { description: expect.any(String), required: false, type: "choice", options: ["full", "desktop", "web"], default: "full" },
+    target: { description: expect.any(String), required: false, type: "choice", options: ["full", "desktop", "web", "prepare"], default: "full" },
   })
   expect(parsed).toHaveProperty("on.push.tags", ["v*", "desktop-v*", "web-v*"])
   expect(parsed).toHaveProperty("concurrency", { group: "release", "cancel-in-progress": false })
@@ -1067,8 +1094,8 @@ test("one release run gates publication and deployment on its own verification a
   const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
   const dependencies = [
     ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag})) }}`],
-    ["verify-source", "verify release source (${{ matrix.suite }})", "release-target", undefined],
-    [darwinJob, "build Apple Silicon release packages", "release-target", buildsDesktop],
+    ["verify-source", "verify release source (${{ matrix.suite }})", "release-target", skipsPreparation],
+    [darwinJob, "build Apple Silicon release packages", "release-target", buildsAppleRuntime],
     ["finalize-release", "finalize release archives and checksums", `[release-target, verify-source, ${darwinJob}]`, buildsDesktop],
     ["release-tui", "publish TUI release", "[release-target, finalize-release]", tuiPublication],
     ["release-desktop", "publish Desktop release", "[release-target, finalize-release]", desktopPublication],
@@ -1096,91 +1123,99 @@ test("one release run gates publication and deployment on its own verification a
   expect(verify).toContain("persist-credentials: false")
 })
 
-test("both Darwin packagers use the local runtime and receipt digest from their own dispatch attempt", () => {
+test("both Darwin packagers and the artifact receive the same signed runtime from their own attempt", () => {
   expect(darwinBuild.match(/^    runs-on: macos-26$/gm)).toHaveLength(1)
   expect(darwinBuild).not.toContain("actions/download-artifact@")
-  for (const name of ["Checkout repository", "Setup Bun", "Setup Rust", "Stage Apple Silicon release runtime", "Upload Apple Silicon release runtime", "Import macOS signing identity", "Build TUI artifact", "Build desktop app", "Remove macOS signing keychain"])
+  const prerequisites = ["Checkout repository", "Setup Bun", "Setup Rust", "Compile Apple Silicon release runtime", "Import macOS signing identity", "Sign and stage Apple Silicon release runtime", "Upload Apple Silicon release runtime", "Stage native executables", "Build desktop app", "Remove macOS signing keychain"]
+  for (const name of prerequisites)
     expect(darwinBuild.split(`      - name: ${name}\n`)).toHaveLength(2)
-  const stage = darwinStep("Stage Apple Silicon release runtime")
+  const compile = darwinStep("Compile Apple Silicon release runtime")
+  expect(compile).toContain('compile-release "$RUNNER_TEMP/ycoding-runtime"')
+  expect(compile).not.toContain("codesign")
+  const stage = darwinStep("Sign and stage Apple Silicon release runtime")
   expect(stage).toContain("id: runtime")
-  expect(stage).toContain('bun packages/cli/script/runtime.ts stage-release "$RUNNER_TEMP/release-runtime"')
-  expect(stage).toContain('shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json"')
-  expect(stage).toContain(`printf 'receipt-sha256=%s\\n' "$digest" >> "$GITHUB_OUTPUT"`)
+  const signer = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85"
+  const stages = [
+    'set -euo pipefail',
+    'runtime="$RUNNER_TEMP/runtime-signing/ycoding-runtime"',
+    'install -m 755 "$RUNNER_TEMP/ycoding-runtime" "$runtime"',
+    `codesign --sign ${signer} --force --timestamp=none --identifier app.ycoding.runtime "$runtime"`,
+    'codesign --verify --strict -R "$requirement" "$runtime"',
+    'test "$(lipo -archs "$runtime")" = arm64',
+    'test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"',
+    'bun packages/cli/script/runtime.ts stage-release "$runtime" "$RUNNER_TEMP/release-runtime"',
+    'cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"',
+    'codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"',
+    'shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json"',
+    `printf 'receipt-sha256=%s\\n' "$digest" >> "$GITHUB_OUTPUT"`,
+  ].map((command) => stage.indexOf(command))
+  expect(stage).toContain(`requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"${signer}"'`)
+  expect(stages.every((index) => index >= 0)).toBe(true)
+  expect(stages).toEqual([...stages].sort((a, b) => a - b))
   const upload = darwinStep("Upload Apple Silicon release runtime")
   expect(upload).toContain("uses: actions/upload-artifact@")
   expect(upload).toContain("name: release-runtime-darwin-arm64-${{ github.run_attempt }}")
   expect(upload).toContain("if-no-files-found: error")
-  expect(upload).toContain("path: ${{ runner.temp }}/release-runtime/")
-  const order = ["Stage Apple Silicon release runtime", "Upload Apple Silicon release runtime", "Import macOS signing identity", "Build TUI artifact", "Build desktop app", "Remove macOS signing keychain"].map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
+  expect(jobStep(darwinJob, "Upload Apple Silicon release runtime").with?.path).toBe(
+    "${{ runner.temp }}/release-runtime/ycoding-runtime\n${{ runner.temp }}/release-runtime/receipt.json\n",
+  )
+  const order = prerequisites.map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
   expect(order).toEqual([...order].sort((a, b) => a - b))
-  const producer = darwinBuild.slice(0, order[2])
+  const producer = darwinBuild.slice(0, order[4])
   expect(producer).not.toContain("secrets.")
   for (const name of ["YCODING_MACOS_SIGNING_P12", "YCODING_MACOS_SIGNING_PASSWORD"]) {
     expect([...darwinBuild.matchAll(new RegExp(`secrets\\.${name}`, "g"))]).toHaveLength(1)
     expect(darwinStep("Import macOS signing identity")).toContain(`secrets.${name}`)
   }
-  for (const name of ["Build TUI artifact", "Build desktop app"]) {
-    const packaging = darwinStep(name)
-    expect(packaging).toContain("YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime\n")
-    expect(packaging).toContain("RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}")
-  }
+  for (const name of ["Stage native executables", "Build desktop app"])
+    expect(darwinStep(name)).toContain("RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}")
+  expect(darwinStep("Stage native executables")).toContain('bash script/runtime-receipt.sh verify "$RUNNER_TEMP/release-runtime" "$staging/ycoding-runtime"')
+  expect(darwinStep("Stage native executables")).toContain(String.raw`codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"`)
+  expect(darwinStep("Build desktop app")).toContain("YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime\n")
+  expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
+  expect(darwinStep("Verify archived Desktop signatures")).toContain('cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
 })
 
-test("release runtime uses a versioned compiler cache and uploads build timings", () => {
-  const outside = workflow.replace(darwinBuild, "")
-  for (const name of ["sccache-store", 'sccache: "true"', "release-cache: writer", "Save Apple Silicon release dependencies"]) {
-    expect(outside).not.toContain(name)
-    expect(testWorkflow).not.toContain(name)
-  }
-  expect(testWorkflow).not.toContain('sccache: "true"')
-  expect(testWorkflow).not.toContain("release-cache:")
-  expect(darwinBuild).toContain("    env:\n      SCCACHE_CACHE_SIZE: 3G\n      RUSTC_WRAPPER: sccache\n    defaults:\n")
-  expect(darwinBuild).not.toContain("CARGO_INCREMENTAL")
-  expect(darwinStep("Setup Rust")).toContain('sccache: "true"')
-  for (const content of [workflow, testWorkflow]) {
-    const jobEnvironments = [...content.matchAll(/^    env:\n((?: {6}.+\n)+)/gm)].map((match) => match[1]!)
-    expect(jobEnvironments.length).toBeGreaterThan(0)
-    for (const environment of jobEnvironments) {
-      expect(environment).not.toContain("SCCACHE_DIR")
-      expect(environment).not.toContain("${{ runner.")
+test("Apple Silicon compilation runs on a cache miss and uploads only real Cargo timings", () => {
+  const compile = jobStep(darwinJob, "Compile Apple Silicon release runtime")
+  expect(compile.id).toBe("compile-runtime")
+  expect(compile.if).toBe(needsNativeCompile)
+  expect(compile.env?.MODELS_DEV_API_JSON).toBe("")
+  expect(compile.run).toContain('bun packages/cli/script/runtime.ts compile-release "$RUNNER_TEMP/ycoding-runtime"')
+  expect(jobStep(darwinJob, "Compile native release launchers").if).toBe(needsNativeCompile)
+  expect(jobStep(darwinJob, "Verify unsigned Apple Silicon executables").if).toBeUndefined()
+  expect(darwinBuild).not.toMatch(/sccache|bin-ycoding-runtime\*|RUSTC_WRAPPER/i)
+  const timings = jobStep(darwinJob, "Upload release build timings")
+  expect(timings.if).toBe(`steps.compile-runtime.outcome == 'success' && (${packagesAppleRuntime})`)
+  expect(timings.uses).toMatch(/^actions\/upload-artifact@[a-f0-9]{40}$/)
+  expect(timings.with).toEqual({
+    name: 'release-runtime-timings-${{ github.run_attempt }}', path: "rust/target/cargo-timings/",
+    "if-no-files-found": "error", "retention-days": 1,
+  })
+})
+
+test.each(["complete", "missing executable", "wrong architecture"] as const)("a restored native cache uses the warm path only for a complete arm64 set: %s", (state) => {
+  const probe = jobStep(darwinJob, "Check prepared Apple Silicon executables")
+  expect(probe.id).toBe("prepared")
+  expect(probe.if).toBe("steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'")
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-prepared-executables-"))
+  try {
+    const output = path.join(directory, "output")
+    fs.writeFileSync(output, "")
+    fs.mkdirSync(path.join(directory, "launchers"))
+    for (const binary of ["ycoding-runtime", "launchers/ycoding-desktop", "launchers/ycoding-tui"]) {
+      if (state === "missing executable" && binary.endsWith("ycoding-tui")) continue
+      fs.writeFileSync(path.join(directory, binary), state === "wrong architecture" && binary.endsWith("ycoding-runtime") ? "x86_64\n" : "arm64\n", { mode: 0o755 })
     }
+    const result = Bun.spawnSync(["bash", "-c", `lipo() { test "$1" = -archs && cat "$2"; }\n${probe.run}`], {
+      env: { PATH: process.env.PATH, RUNNER_TEMP: directory, GITHUB_OUTPUT: output }, stdout: "pipe", stderr: "pipe",
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect(fs.readFileSync(output, "utf8")).toBe(state === "complete" ? "usable=true\n" : "")
+    expect(result.stdout.toString()).toContain(state === "complete" ? "reusing" : "compiling")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
   }
-  const restore = darwinStep("Restore release compiler cache")
-  const save = darwinStep("Save release compiler cache")
-  const key = '${{ runner.os }}-${{ runner.arch }}-sccache-0.19.0-${{ github.run_id }}-${{ github.run_attempt }}'
-  expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(restore).toContain(`key: ${key}`)
-  expect(restore).toContain('restore-keys: |\n            ${{ runner.os }}-${{ runner.arch }}-sccache-0.19.0-')
-  expect(save).toContain("uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(save).toContain("if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
-  expect(save).not.toContain("always()")
-  expect(save).toContain(`key: ${key}`)
-  for (const cache of [restore, save]) expect(cache).toContain('path: ${{ runner.temp }}/sccache-store')
-  const stage = darwinStep("Stage Apple Silicon release runtime")
-  expect(stage).toContain("SAVES_RELEASE_CACHES: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}")
-  const build = stage.indexOf("bun packages/cli/script/runtime.ts stage-release")
-  const stats = stage.indexOf("sccache --show-stats")
-  const guarded = stage.indexOf('if [ "$SAVES_RELEASE_CACHES" = true ]; then')
-  const stop = stage.indexOf("sccache --stop-server")
-  const purge = ['rm -f "$release/ycoding-runtime" "$release/ycoding-runtime.d"', 'find "$release/deps" -maxdepth 1 -name \'ycoding_runtime-*\' -exec rm -rf {} +', "bin-ycoding-runtime*"].map((text) => stage.indexOf(text))
-  const digest = stage.indexOf("digest=$(shasum")
-  const stages = [build, stats, guarded, stop, ...purge, digest]
-  expect(stages.every((index) => index >= 0)).toBe(true)
-  expect(stages).toEqual([...stages].sort((a, b) => a - b))
-  const timings = darwinStep("Upload release build timings")
-  expect(timings).toContain("uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a")
-  expect(timings).toContain('name: release-runtime-timings-${{ github.run_attempt }}')
-  expect(timings).toContain("path: rust/target/cargo-timings/\n")
-  expect(timings).toContain("if-no-files-found: error")
-  expect(timings).toContain("retention-days: 1")
-  expect(timings).not.toContain("always()")
-  const names = ["Setup Rust", "Restore release compiler cache", "Stage Apple Silicon release runtime", "Upload release build timings", "Upload Apple Silicon release runtime", "Save Apple Silicon release dependencies", "Save release compiler cache"]
-  const order = names.map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
-  expect(order.every((index) => index >= 0)).toBe(true)
-  expect(order).toEqual([...order].sort((a, b) => a - b))
-  for (const name of ["Save Apple Silicon release dependencies", "Save release compiler cache"])
-    expect(darwinStep(name)).toContain("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
-  expect(darwinStep("Save Apple Silicon release dependencies")).not.toContain("always()")
 })
 
 test("test workflow saves generic Rust dependency caches only after workspace artifacts are removed", () => {
@@ -1220,50 +1255,44 @@ test("source and package jobs reject unsafe tags and missing notes before setup"
   expect(darwinBuild.indexOf("- name: Setup Rust")).toBeLessThan(darwinBuild.indexOf("- name: Import macOS signing identity"))
 })
 
-test("release workflow builds and archives the macOS desktop app from the locked Electrobun package", () => {
+test("release workflow builds and archives the macOS Desktop app from its native launcher", () => {
   const desktop = darwinBuild
   expect(desktop).toContain("timeout-minutes: 60")
-  const pinned = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../packages/desktop/package.json"), "utf8")).dependencies.electrobun as string
-  const base = `https://github.com/blackboardsh/electrobun/releases/download/v${pinned}`
   expect(desktop).toContain("runs-on: macos-26")
   expect(desktop).toContain("      - name: Setup Bun\n        uses: ./.github/actions/setup-bun\n        with:\n          install-flags: --frozen-lockfile\n")
-  expect(desktop).toContain(`test "$(node -p 'require(process.argv[1]).version' "$sdk/package.json")" = "${pinned}"`)
-  expect(pinned).toBe("1.18.1")
-  expect(desktop).toContain(`${base}/electrobun-cli-darwin-arm64.tar.gz`)
-  expect(desktop).toContain(`${base}/electrobun-core-darwin-arm64.tar.gz`)
-  expect(desktop).toContain('echo "1ef4a4b42a957d3349f491f7fbe53153d1d5f427bacbda340c8d7fadce6b58d9  electrobun-cli-darwin-arm64.tar.gz" | shasum -a 256 -c -')
-  expect(desktop).toContain('echo "474c24f3af26eb5d59ce9fa90483fef2a35974fcdedebb8df969aebc4350e62f  electrobun-core-darwin-arm64.tar.gz" | shasum -a 256 -c -')
-  expect(desktop).toContain("    env:\n      SCCACHE_CACHE_SIZE: 3G\n      RUSTC_WRAPPER: sccache\n    defaults:\n")
-  const build = '/bin/sh packages/desktop/script/build.sh --outdir="$RUNNER_TEMP/desktop" --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85'
+  const build = '/bin/sh packages/desktop/script/build.sh --outdir="$RUNNER_TEMP/desktop"'
   const archive = 'bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64'
-  expect(desktop).toContain(build)
+  expect(darwinStep("Build desktop app")).toContain(build)
+  expect(darwinStep("Build desktop app")).toContain('--executable="$RUNNER_TEMP/launchers/ycoding-desktop" --executable-sha256="$DESKTOP_LAUNCHER_SHA256"')
+  expect(darwinStep("Build desktop app")).toContain('--sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85')
+  expect(jobStep(darwinJob, "Build desktop app").env).toEqual({
+    YCODING_RELEASE_RUNTIME_DIR: "${{ runner.temp }}/release-runtime",
+    RECEIPT_SHA256: "${{ steps.runtime.outputs.receipt-sha256 }}",
+    DESKTOP_LAUNCHER_SHA256: "${{ steps.launchers.outputs.desktop-sha256 }}",
+  })
+  expect(darwinStep("Verify desktop backend version")).toContain(".version == $version and .runtimeReceiptSha256 == $receipt and .executable.inputSha256 == $launcher")
   expect(desktop).toContain(archive)
   const upload = desktop.split("      - name: Upload desktop archive\n")[1] ?? ""
   expect(upload).toContain("name: release-archive-desktop-darwin-arm64")
   expect(upload).toContain("path: dist/release-archive/desktop-darwin-arm64/")
   expect(upload).toContain("compression-level: 0")
   expect(upload).toContain("if-no-files-found: error")
-  const order = ["- name: Provision Electrobun native assets", build, "- name: Verify desktop backend version", archive, "- name: Upload desktop archive"].map((marker) => desktop.indexOf(marker))
+  const order = ["- name: Compile native release launchers", "- name: Sign and stage Apple Silicon release runtime", build, "- name: Verify desktop backend version", archive, "- name: Verify archived Desktop signatures", "- name: Upload desktop archive"].map((marker) => desktop.indexOf(marker))
   expect(order.every((index) => index >= 0)).toBe(true)
   expect(order).toEqual([...order].sort((a, b) => a - b))
 })
 
-test("Desktop stages its actual CLI distribution for candidate checks without changing release archives", () => {
+test("Desktop uploads its native build receipt separately from public release archives", () => {
   const desktop = darwinBuild
-  const readback = darwinStep("Verify and archive the Desktop CLI distribution")
-  const upload = darwinStep("Upload Desktop CLI distribution for verification")
-  expect(readback).toContain('dist="packages/cli/dist/cli-darwin-arm64"')
-  expect(readback).toContain('"$GITHUB_WORKSPACE/$dist/package.json"')
-  expect(readback).toContain('cmp "$dist/bin/ycoding" "$backend/ycoding"')
-  expect(readback).toContain('tar -czf "$RUNNER_TEMP/cli-darwin-arm64.tar.gz" -C packages/cli/dist cli-darwin-arm64')
-  expect(upload).toContain("name: desktop-cli-distribution-darwin-arm64-${{ github.run_attempt }}")
+  const upload = darwinStep("Upload Desktop build receipt")
+  expect(upload).toContain("name: desktop-build-receipt-darwin-arm64-${{ github.run_attempt }}")
   expect(upload).toContain("${{ runner.temp }}/desktop/build-receipt.json")
   expect(upload).toContain("if-no-files-found: error")
-  const order = ["Build desktop app", "Verify desktop signature", "Verify and archive the Desktop CLI distribution", "Upload Desktop CLI distribution for verification", "Upload desktop archive"].map((name) => desktop.indexOf(`- name: ${name}\n`))
+  const order = ["Build desktop app", "Verify desktop signature", "Upload Desktop build receipt", "Verify archived Desktop signatures", "Upload desktop archive"].map((name) => desktop.indexOf(`- name: ${name}\n`))
   expect(order.every((index) => index >= 0)).toBe(true)
   expect(order).toEqual([...order].sort((a, b) => a - b))
-  expect(workflowJob(workflow, "finalize-release")).not.toContain("desktop-cli-distribution")
-  expect(workflowJob(workflow, "release-tui")).not.toContain("desktop-cli-distribution")
+  expect(workflowJob(workflow, "finalize-release")).not.toContain("desktop-build-receipt")
+  expect(workflowJob(workflow, "release-tui")).not.toContain("desktop-build-receipt")
 })
 
 test("release workflow signs the desktop app with the pinned self-signed identity, verifies it and always removes the keychain", () => {
@@ -1272,7 +1301,6 @@ test("release workflow signs the desktop app with the pinned self-signed identit
   const build = darwinStep("Build desktop app")
   const verify = darwinStep("Verify desktop signature")
   const cleanup = darwinStep("Remove macOS signing keychain")
-  expect(desktop).toContain("    env:\n      SCCACHE_CACHE_SIZE: 3G\n      RUSTC_WRAPPER: sccache\n    defaults:\n")
   expect(importStep).toContain("        env:\n          YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}\n          YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}\n          YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing\n          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85\n")
   for (const command of [
     'security create-keychain -p "$keychain_password" "$keychain"',
@@ -1286,42 +1314,47 @@ test("release workflow signs the desktop app with the pinned self-signed identit
   expect(importStep).not.toContain("|| true")
   expect(importStep).not.toContain("login.keychain")
   const outside = desktop.replace(importStep, "")
-  expect(outside.replace(darwinStep("Build TUI artifact"), "").replace(darwinStep("Stage Apple Silicon release runtime"), "")).not.toContain("secrets.")
+  expect(outside).not.toContain("secrets.")
   expect(outside).not.toContain("YCODING_MACOS_SIGNING_P12")
   expect(outside).not.toContain("YCODING_MACOS_SIGNING_PASSWORD")
-  expect(build).toContain('/bin/sh packages/desktop/script/build.sh --outdir="$RUNNER_TEMP/desktop" --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85')
+  expect(build).toContain('--sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85')
   expect([...build.matchAll(/^          ([A-Z0-9_]+):/gm)].map((match) => match[1]).sort()).toEqual([
-    "RECEIPT_SHA256", "YCODING_RELEASE_RUNTIME_DIR",
+    "DESKTOP_LAUNCHER_SHA256", "RECEIPT_SHA256", "YCODING_RELEASE_RUNTIME_DIR",
   ])
-  expect(verify).toContain('codesign --verify --deep --strict "$RUNNER_TEMP/desktop/YCoding Desktop.app"')
-  expect(verify).toContain('codesign -d -r- "$RUNNER_TEMP/desktop/YCoding Desktop.app" 2>&1 | grep -Ex "designated => identifier \\"app\\.ycoding\\.desktop\\" and certificate (leaf|root) = H\\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\\""')
-  expect(cleanup).toContain("        if: always()\n")
+  expect(verify).toContain(`codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"`)
+  expect(cleanup).toContain(`        if: always() && (${packagesAppleRuntime})\n`)
   const archived = darwinStep("Verify archived Desktop signatures")
   expect(archived).toContain('certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"')
   expect(archived).toContain('codesign --verify --deep --strict -R "$requirement" "$app"')
-  expect(archived).toContain('codesign --verify --deep --strict -R "$requirement" "$payload/inner/YCoding Desktop.app"')
+  expect(archived).toContain('runtime="$app/Contents/Resources/backend/ycoding-runtime"')
+  expect(archived).toContain('executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json')
   expect(desktop.indexOf("- name: Verify archived Desktop signatures")).toBeLessThan(desktop.indexOf("- name: Upload desktop archive"))
   for (const command of ['security list-keychains -d user -s "${original[@]}"', 'security delete-keychain "$keychain"', 'rm -f "$RUNNER_TEMP/ycoding-signing.p12"'])
     expect(cleanup).toContain(command)
-  const order = ["- name: Provision Electrobun native assets", "- name: Import macOS signing identity", "- name: Build desktop app", "- name: Verify desktop signature", "- name: Upload desktop archive", "- name: Remove macOS signing keychain"].map((marker) => desktop.indexOf(marker))
+  const order = ["- name: Compile native release launchers", "- name: Import macOS signing identity", "- name: Build desktop app", "- name: Verify desktop signature", "- name: Upload desktop archive", "- name: Remove macOS signing keychain"].map((marker) => desktop.indexOf(marker))
   expect(order.every((index) => index >= 0)).toBe(true)
   expect(order).toEqual([...order].sort((a, b) => a - b))
   expect(desktop.indexOf("bun script/release-archive.ts create-desktop")).toBeGreaterThan(desktop.indexOf("- name: Verify desktop signature"))
 })
 
-test.each([
-  ["a self-signed root requirement", 'identifier "app.ycoding.desktop" and certificate root = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"', true],
-  ["a self-signed leaf requirement", 'identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"', true],
-  ["an ad-hoc cdhash requirement", 'cdhash H"1593f00c9269224608bcfc16986b4c7b1b09a2d5"', false],
-  ["a different certificate", `identifier "app.ycoding.desktop" and certificate leaf = H"${"0".repeat(40)}"`, false],
-  ["a different identifier", 'identifier "app.ycoding.computer-use" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"', false],
-  ["an unanchored identifier only", 'identifier "app.ycoding.desktop"', false],
-])("the desktop signature check accepts only the pinned certificate: %s", (_, requirement, accepted) => {
-  const check = darwinStep("Verify desktop signature").split("\n").find((line) => line.includes("codesign -d -r-"))?.trim()
-  expect(check).toBeDefined()
-  const command = check!.replace(/^codesign -d -r- "[^"]+" 2>&1/, 'printf "%s\\n" "designated => $REQUIREMENT"')
-  const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", command], { env: { ...process.env, REQUIREMENT: requirement }, stdout: "pipe", stderr: "pipe" })
-  expect(result.exitCode === 0, result.stderr.toString()).toBe(accepted)
+test.each([0, 42])("desktop signature verification passes the pinned requirement and propagates codesign exit %i", (status) => {
+  const run = jobStep(darwinJob, "Verify desktop signature").run
+  expect(run).toBeDefined()
+  const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", `
+codesign() { printf '%s\\n' "$@"; return "$SIGNATURE_EXIT"; }
+${run}
+printf '%s\\n' VERIFIED
+`], {
+    env: { ...process.env, RUNNER_TEMP: "/tmp/release runner", SIGNATURE_EXIT: String(status) },
+    stdout: "pipe", stderr: "pipe",
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(status)
+  expect(result.stdout.toString().trimEnd().split("\n")).toEqual([
+    "--verify", "--deep", "--strict", "-R",
+    '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"',
+    "/tmp/release runner/desktop/YCoding Desktop.app",
+    ...(status === 0 ? ["VERIFIED"] : []),
+  ])
 })
 
 test.each(["lightweight", "annotated", "moved", "deleted", "off main", "wrong checkout"].flatMap((scenario) => ["v", "desktop-v", "web-v"].map((prefix) => [scenario, prefix])))("release provenance reads main and the exact incoming tag: %s (%s)", (scenario, prefix) => {
@@ -1574,9 +1607,12 @@ test("the independent build matrix retains native and Node compilations on Linux
   expect(node).toContain("timeout-minutes: 10")
   expect(node).toContain("run: bun run script/build-node.ts --single --skip-install --outdir=dist/node")
   expect(lifecycle).not.toContain("service-smoke")
-  expect(lifecycle).toContain('node-version: "24"')
+  // Setup Bun installs Node 24 for dependency installation; the Node build then selects its own runtime.
+  expect(setupBun).toContain('node-version: "24"')
+  expect(lifecycle).not.toContain('node-version: "24"')
   expect(lifecycle).toContain('node-version: "26.4.0"')
-  expect(lifecycle.indexOf('node-version: "24"')).toBeLessThan(lifecycle.indexOf('node-version: "26.4.0"'))
+  expect(lifecycle.indexOf("uses: ./.github/actions/setup-bun")).toBeGreaterThan(-1)
+  expect(lifecycle.indexOf("uses: ./.github/actions/setup-bun")).toBeLessThan(lifecycle.indexOf('node-version: "26.4.0"'))
   expect(lifecycle.indexOf("Verify compiled service lifecycle")).toBeLessThan(lifecycle.indexOf('node-version: "26.4.0"'))
   expect(lifecycle.indexOf('node-version: "26.4.0"')).toBeLessThan(lifecycle.indexOf("Verify Node build"))
 })
@@ -1613,7 +1649,9 @@ test("release source verification runs the typed decision suites and the guardra
   expect(transcript).toContain("working-directory: packages/tui")
   expect(transcript).toContain("test/cli/tui/permission.test.ts test/cli/tui/guardrail.test.tsx")
   expect(verify).not.toContain("continue-on-error")
-  expect(workflow).not.toContain("continue-on-error:")
+  expect(Object.values(parsedWorkflow.jobs).flatMap((job) => job.steps.filter((step) => step["continue-on-error"]).map((step) => step.name))).toEqual([
+    "Resolve unsigned Apple Silicon build identity", "Restore prepared Apple Silicon executables", "Save prepared Apple Silicon executables",
+  ])
 })
 
 test("release excludes retired provider checks and their build credentials", () => {
@@ -1626,10 +1664,12 @@ test.each([
   ["a desktop-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
   ["a web-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0" }, "web", ["types", "web"]],
   ["a tag push that ignores a stray target input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", REQUESTED_RELEASE_TARGET: "desktop" }, "web", ["types", "web"]],
+  ["a tag push that ignores the preparation input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v0.13.7", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main" }, "full", fullSuites],
   ["a manual run without a target", { GITHUB_EVENT_NAME: "workflow_dispatch" }, "full", fullSuites],
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "full", fullSuites],
   ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
   ["a manual Web run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web" }, "web", ["types", "web"]],
+  ["manual preparation on the configured default branch", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/trunk", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "trunk" }, "prepare", []],
   ["a tui-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/tui-v0.2.0" }, null, null],
   ["a branch push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" }, null, null],
   ["a manual run with an unknown target", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "tui" }, null, null],
@@ -1642,6 +1682,17 @@ test.each([
 })
 
 test.each([
+  ["a non-default branch", "refs/heads/feature", "main"],
+  ["a tag with the default branch's name", "refs/tags/main", "main"],
+  ["a missing default branch", "refs/heads/main", ""],
+] as const)("manual preparation refuses %s before selecting any jobs", (_, ref, branch) => {
+  const result = releaseTarget({ GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: ref, REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: branch })
+  expect(result.exitCode).toBe(1)
+  expect(result.stderr).toBe("Release cache preparation requires a manual run on the default branch\n")
+  expect(result.output).toBe("")
+})
+
+test.each([
   ["a Desktop tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "desktop-v0.14.0" }, "0.14.0", ""],
   ["a Web tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "web-v0.2.0" }, "0.2.0", ""],
   ["a full tag push with only Desktop notes", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v0.14.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "v0.14.0" }, null, "Missing or empty release notes: docs/releases/v0.14.0.md\n"],
@@ -1651,6 +1702,10 @@ test.each([
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "0.13.2", ""],
   ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "0.13.2", ""],
   ["a manual Web run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web" }, "0.13.2", ""],
+  ["manual preparation", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main" }, "0.13.2", ""],
+  ["manual preparation explicitly selecting a Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main", REQUESTED_RELEASE_VERSION: "0.14.1" }, "0.14.1", ""],
+  ["manual preparation explicitly selecting an empty Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main", REQUESTED_RELEASE_VERSION: "0.14.2" }, null, "Missing or empty release notes: docs/releases/v0.14.2.md\n"],
+  ["manual preparation explicitly selecting a Web-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main", REQUESTED_RELEASE_VERSION: "0.2.0" }, null, "Missing or empty release notes: docs/releases/v0.2.0.md\n"],
   ["a manual Desktop run for an older shared note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", REQUESTED_RELEASE_VERSION: "0.13.1" }, "0.13.1", ""],
   ["a manual Web run for an older shared note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web", REQUESTED_RELEASE_VERSION: "0.13.1" }, "0.13.1", ""],
   ["a manual Desktop run for a Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", REQUESTED_RELEASE_VERSION: "0.14.1" }, null, "Missing or empty release notes: docs/releases/v0.14.1.md\n"],
@@ -1658,7 +1713,7 @@ test.each([
   ["a manual Desktop run from a v tag", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "v0.13.1" }, "0.13.1", ""],
   ["a manual Desktop run from a Desktop tag", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "desktop-v0.14.0" }, null, "Invalid release version\n"],
   ["a manual run with an unknown target", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "tui" }, null, "Invalid release target\n"],
-] as const)("release version for %s reads the tag's notes on a push and the shared notes on a manual run", (_, input, expected, diagnostic) => {
+] as const)("release version for %s requires the appropriate nonempty notes", (_, input, expected, diagnostic) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-target-version-"))
   try {
     const envFile = path.join(directory, "github-env")
@@ -1667,6 +1722,7 @@ test.each([
       fs.mkdirSync(path.join(directory, "docs/releases", folder), { recursive: true })
       for (const version of versions) fs.writeFileSync(path.join(directory, `docs/releases/${folder}v${version}.md`), "Release notes\n")
     }
+    fs.writeFileSync(path.join(directory, "docs/releases/desktop/v0.14.2.md"), "")
     const result = resolveReleaseVersion(directory, envFile, input)
     expect(result.exitCode, result.stderr.toString()).toBe(expected === null ? 1 : 0)
     expect(result.stdout.toString()).toBe("")
@@ -1729,7 +1785,7 @@ test("a Desktop-only release runs no Web build, upload or deployment", () => {
 
 test("a Web-only release builds no Desktop runtime or archive and publishes no GitHub release", () => {
   expect(targetSuites("web")).toEqual(["types", "web"])
-  expect(parsedWorkflow.jobs[darwinJob]!.if).toBe(buildsDesktop)
+  expect(parsedWorkflow.jobs[darwinJob]!.if).toBe(buildsAppleRuntime)
   expect(parsedWorkflow.jobs["finalize-release"]!.if).toBe(buildsDesktop)
   expect(parsedWorkflow.jobs["finalize-release"]!.needs).toContain(darwinJob)
   for (const name of ["release-tui", "release-desktop"]) expect(parsedWorkflow.jobs[name]!.needs).toContain("finalize-release")
@@ -1742,21 +1798,41 @@ test("a Web-only release builds no Desktop runtime or archive and publishes no G
   for (const step of shared) expect(JSON.stringify(step), step.name).not.toMatch(/release-runtime|packages\/desktop|release-archive\.ts|codesign|secrets\./)
 })
 
-test("a Desktop-only build skips only the CLI archive steps and keeps every Desktop check", () => {
-  const conditional = Object.fromEntries(parsedWorkflow.jobs[darwinJob]!.steps.filter((step) => step.if !== undefined).map((step) => [step.name, step.if]))
+test("preparation builds the full unsigned native set without running Desktop packaging checks", () => {
+  expect(parsedWorkflow).toHaveProperty("env.RELEASE_DEFAULT_BRANCH", "${{ github.event.repository.default_branch }}")
+  const steps = parsedWorkflow.jobs[darwinJob]!.steps
+  expect(steps.filter((step) => step.if === undefined).map((step) => step.name)).toEqual([
+    "Checkout repository", "Resolve release version", "Setup Bun", "Verify native build host", "Setup Rust",
+    "Resolve unsigned Apple Silicon build identity", "Verify unsigned Apple Silicon executables",
+  ])
+  const conditional = Object.fromEntries(steps.filter((step) => step.if !== undefined).map((step) => [step.name, step.if]))
   expect(conditional).toEqual({
     "Verify release tag provenance": "github.event_name == 'push'",
+    "Restore prepared Apple Silicon executables": "steps.native-key.outcome == 'success'",
+    "Check prepared Apple Silicon executables": "steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'",
+    "Compile Apple Silicon release runtime": needsNativeCompile,
+    "Compile native release launchers": needsNativeCompile,
+    "Upload release build timings": `steps.compile-runtime.outcome == 'success' && (${packagesAppleRuntime})`,
+    "Sign and stage Apple Silicon release runtime": packagesAppleRuntime,
+    "Upload Apple Silicon release runtime": packagesAppleRuntime,
+    "Stage native executables": targetIs("full"),
     "Create and validate native archive": targetIs("full"),
     "Verify packaged macOS signatures": targetIs("full"),
     "Upload native archive": targetIs("full"),
-    "Save Apple Silicon release dependencies": "github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.desktop-rust.outputs.release-cache-hit != 'true'",
-    "Save release compiler cache": "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
-    "Remove macOS signing keychain": "always()",
+    "Save prepared Apple Silicon executables": `${defaultBranchDispatch} && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && (${completeNativeSet})`,
+    "Remove macOS signing keychain": `always() && (${packagesAppleRuntime})`,
+    ...Object.fromEntries([
+      "Import macOS signing identity", "Verify standalone TUI build boundary", "Build desktop app",
+      "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive", "Verify archived Desktop signatures",
+      "Upload desktop archive",
+    ].map((name) => [name, packagesAppleRuntime])),
   })
-  for (const name of ["Stage Apple Silicon release runtime", "Import macOS signing identity", "Build TUI artifact", "Build desktop app", "Verify desktop backend version",
-    "Verify desktop signature", "Verify and archive the Desktop CLI distribution", "Upload Desktop CLI distribution for verification",
-    "Create and validate desktop archive", "Verify archived Desktop signatures", "Upload desktop archive"])
-    expect(jobStep(darwinJob, name).if, name).toBeUndefined()
+  const preparation = steps.filter((step) => step.name !== "Verify release tag provenance" &&
+    step.if !== targetIs("full") && !step.if?.includes(targetIs("desktop")))
+  for (const step of preparation) {
+    expect(JSON.stringify(step), step.name).not.toMatch(/secrets\.|codesign|security import|stage-release|upload-artifact/)
+  }
+  expect(jobStep(darwinJob, "Compile Apple Silicon release runtime").run).toContain('bun packages/cli/script/runtime.ts compile-release "$RUNNER_TEMP/ycoding-runtime"')
 })
 
 test.each([

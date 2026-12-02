@@ -81,7 +81,7 @@ import type {
   RemoteTransportStatus,
 } from "./transport"
 import { createLatencyDiagnostics } from "./latency"
-import { boundPlacement, hasWaitingSession, sessionActivityGroup, sessionListRefreshNotice, type RemoteConnectionState } from "./view-model"
+import { boundPlacement, childQuestionBlocked, hasWaitingSession, sessionActivityGroup, sessionListRefreshNotice, type RemoteConnectionState } from "./view-model"
 import { createInteractionControl, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
@@ -350,6 +350,7 @@ export type RemoteStore = {
   readonly loadOlderMessages: () => Promise<void>
   readonly loadOversizedMessage: (messageID: string) => Promise<void>
   readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
+  readonly loadAttachmentFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string; readonly bytes: number }, signal: AbortSignal) => Promise<Blob>
   readonly loadMcpApp: (sessionID: string, messageID: string, callID: string) => Promise<Mcp.AppView | undefined>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
   readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
@@ -366,7 +367,7 @@ export type RemoteStore = {
   readonly readAllNotifications: () => Promise<void>
   readonly loadMoreNotifications: () => Promise<void>
   readonly reloadNotifications: () => Promise<void>
-  readonly interrupt: () => Promise<void>
+  readonly interrupt: (expectedSessionID?: string) => Promise<void>
   readonly settlePendingInput: (kind: "remove" | "steer", messageID: string) => Promise<string | undefined>
   readonly deleteMessage: (messageID: string) => Promise<string | undefined>
   readonly dismissPrediction: (sessionID: string, scope: string, source: string) => void
@@ -811,7 +812,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (scope === undefined) return
     invalidateUsage()
     void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
-    void queryClient.invalidateQueries({ queryKey: remoteKeys.autonomyDefaults(scope) }, { cancelRefetch: false })
     void queryClient.invalidateQueries({ queryKey: remoteKeys.dots(scope) }, { cancelRefetch: false })
   }
 
@@ -1520,8 +1520,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
     lastStatusKind = status.kind
-    if (status.kind === "closed") subscribedSessionID = undefined
     if (status.kind === "closed") {
+      subscribedSessionID = undefined
+      reviewRead = undefined
       cancelFamilyRefresh?.()
       cancelFamilyRefresh = undefined
       setState({ teamCues: [], familyActivity: container.state.familyActivity === undefined ? undefined : { ...container.state.familyActivity, status: "loading" },
@@ -3664,8 +3665,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     answerSubagent: async (childID, questionID, text) => {
       const owner = transport
       const team = container.state.team
-      if (!teamWatching || owner === undefined || team?.status !== "ready" || !team.tasks.some((task) => task.sessionID === childID && task.state === "waiting" && task.question?.id === questionID))
+      if (!teamWatching || owner === undefined || team?.status !== "ready" || !team.tasks.some((task) => task.sessionID === childID && task.state === "waiting" && task.question?.id === questionID && task.question.deferred !== true))
         return { status: "failed", message: "This subagent question is no longer pending." }
+      if (childQuestionBlocked(container.state.view, container.state.activeSessionID))
+        return { status: "failed", message: "Resolve the current Session’s pending requests before answering a subagent." }
       const rootID = team.rootID
       const token = selectionToken
       const answerKey = `${rootID}:${childID}:${questionID}`
@@ -3916,6 +3919,34 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (!value || typeof value !== "object" || !("data" in value)) return undefined
       return Mcp.isAppView(value.data) ? value.data : undefined
     },
+    loadAttachmentFile: async (input, signal) => {
+      const owner = transport
+      const token = selectionToken
+      const owns = () => owner !== undefined && isCurrentConnection(owner) && owner.status().kind === "open" &&
+        token === selectionToken && input.deviceID === container.state.activeDeviceID && input.sessionID === container.state.activeSessionID
+      if (!owner || !owns() || signal.aborted) throw new Error("Attachment unavailable")
+      if (!/^[0-9a-f]{64}$/.test(input.digest) || !Number.isSafeInteger(input.bytes) || input.bytes < 0 || input.bytes > RemoteLimits.maxAttachmentBytes)
+        throw new Error("Invalid attachment")
+      const outcome = await owner.request("session.attachment.read", { sessionID: input.sessionID, input: { digest: input.digest },
+        timeoutMs: 120_000, moqAttachment: { deviceID: input.deviceID }, signal })
+      if (outcome.status !== "ok") throw new Error("Attachment unavailable")
+      const asset = outcome.value
+      if (typeof asset !== "object" || asset === null || !("release" in asset) || typeof asset.release !== "function")
+        throw new Error("Invalid attachment")
+      try {
+        if (!owns() || signal.aborted) throw new Error("Attachment unavailable")
+        if (!("mime" in asset) || asset.mime !== input.mime || !("data" in asset) || !(asset.data instanceof Uint8Array) || asset.data.byteLength !== input.bytes)
+          throw new Error("Invalid attachment")
+        const data = Uint8Array.from(asset.data)
+        const hash = await crypto.subtle.digest("SHA-256", data)
+        if (!owns() || signal.aborted) throw new Error("Attachment unavailable")
+        if (Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("") !== input.digest)
+          throw new Error("Invalid attachment")
+        return new Blob([data], { type: "application/octet-stream" })
+      } finally {
+        asset.release()
+      }
+    },
     loadImageSource: (input) => {
       const owner = transport
       if (!owner || owner.status().kind !== "open" || input.deviceID !== container.state.activeDeviceID)
@@ -3937,7 +3968,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const token = selectionToken
       const promise = (async () => {
         const outcome = await owner.request("session.attachment.read", { sessionID: input.sessionID, input: { digest: input.digest }, timeoutMs: 120_000,
-          httpBulk: { deviceID: input.deviceID, fetch: options.fetch }, signal: controller.signal })
+          moqAttachment: { deviceID: input.deviceID }, signal: controller.signal })
         if (outcome.status !== "ok") throw new Error("Attachment unavailable")
         const asset = outcome.value
         if (typeof asset !== "object" || asset === null || !("release" in asset) || typeof asset.release !== "function")
@@ -4118,12 +4149,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       return describeOutcome(outcome, "Delete message")
     },
-    interrupt: async () => {
+    interrupt: async (expectedSessionID) => {
       const sessionID = container.state.activeSessionID
-      if (sessionID === undefined) return
+      if (sessionID === undefined || (expectedSessionID !== undefined && expectedSessionID !== sessionID) ||
+        container.state.transport.kind !== "open" || container.state.connection.kind === "offline") return
+      if (container.state.mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === sessionID && entry.state === "sending")) return
       await request(
         {
-          id: `interrupt_${now()}`,
+          id: `interrupt_${createMessageID()}`,
           kind: "interrupt",
           label: "Interrupt",
           state: "sending",

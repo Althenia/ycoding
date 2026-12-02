@@ -4,14 +4,17 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "..")
-const selection = (desktop: boolean, web: boolean, native: boolean) => `desktop=${desktop}\nweb=${web}\nnative=${native}\n`
-const all = selection(true, true, true)
+const selection = (desktop: boolean, web: boolean, native: boolean, clients = false, appkit = false) =>
+  `desktop=${desktop}\nweb=${web}\nnative=${native}\nclients=${clients}\nappkit=${appkit}\n`
+const all = selection(true, true, true, true, true)
 const nothing = selection(false, false, false)
 const desktopNative = selection(true, false, true)
 const webNative = selection(false, true, true)
 const webOnly = selection(false, true, false)
 const frontends = selection(true, true, false)
 const nativeOnly = selection(false, false, true)
+const nativeClients = selection(false, false, true, true, true)
+const nativeTui = selection(false, false, true, true)
 
 function withHistory(entries: string, verify: (run: (event: string, options?: Record<string, string>) => string) => void, depth?: number) {
   const cwd = mkdtempSync(path.join(tmpdir(), "ycoding-ci-inputs-"))
@@ -57,7 +60,7 @@ const added = (file: string) => `M 100644 inline "${file}"\ndata 1\nx\n`
 
 test.each([
   ["a Desktop renderer source", "packages/desktop/src/responsive-layer.tsx", desktopNative],
-  ["a TUI sound bundled by Desktop", "packages/tui/src/assets/audio/bip-bop-01.mp3", desktopNative],
+  ["a TUI sound bundled by Desktop", "packages/tui/src/assets/audio/bip-bop-01.mp3", selection(true, false, true, true)],
   ["a Web-only source", "apps/web/src/remote/office/OfficeScene.ts", webOnly],
   ["a Web public asset", "apps/web/public/robots.txt", webOnly],
   ["a test-named file copied as a public asset", "apps/web/public/src/example.test.js", webOnly],
@@ -75,13 +78,19 @@ test.each([
   ["a release-only workflow", ".github/workflows/release.yml", nothing],
   ["a Web test", "apps/web/src/theme/schemes.test.ts", nothing],
   ["a Rust crate source", "rust/crates/core/src/lib.rs", nativeOnly],
-  ["the Rust lockfile", "rust/Cargo.lock", nativeOnly],
-  ["the Rust release profile", "rust/Cargo.toml", nativeOnly],
-  ["a Protocol definition", "protocol/ycoding/v5/service.proto", nativeOnly],
+  ["the Rust lockfile", "rust/Cargo.lock", nativeClients],
+  ["the Rust release profile", "rust/Cargo.toml", nativeClients],
+  ["a Protocol definition", "protocol/ycoding/v5/service.proto", nativeClients],
+  ["a native client crate source", "rust/crates/client/src/lib.rs", nativeClients],
+  ["a native Desktop AppKit source", "rust/crates/desktop/src/appkit.rs", nativeClients],
+  ["a native TUI source", "rust/crates/tui/src/main.rs", nativeTui],
+  ["a Bun TUI source captured by the native TUI oracle", "packages/tui/src/routes/home.tsx", nativeTui],
+  ["a Bun TUI oracle capture script", "packages/tui/test/oracle-capture/home.capture.ts", nativeTui],
+  ["the TUI oracle fixture script", "script/tui-oracle-fixtures.sh", selection(false, false, false, true)],
   ["a native build script", "packages/cli/script/runtime.ts", nativeOnly],
   ["a Codemode source read by the runtime build", "packages/codemode/src/limits.ts", nativeOnly],
   ["the bundled model snapshot", "packages/cli/script/models-dev.snapshot.json", nativeOnly],
-  ["the Rust setup action", ".github/actions/setup-rust/action.yml", nativeOnly],
+  ["the Rust setup action", ".github/actions/setup-rust/action.yml", nativeClients],
   ["a bundled meeting extension asset", "extensions/meeting/view/app.js", nativeOnly],
   ["the runtime receipt script", "script/runtime-receipt.sh", nativeOnly],
   ["a CLI source test", "packages/cli/src/example.test.ts", nothing],
@@ -91,7 +100,7 @@ test.each([
 
 test("selects both sides of a rename and does not drop deleted inputs", () => {
   withHistory('R "packages/desktop/src/old.ts" "apps/web/public/new name.txt"\n', (run) => {
-    expect(run("pull_request")).toBe(all)
+    expect(run("pull_request")).toBe(selection(true, true, true))
   })
   withHistory('D "packages/desktop/src/old.ts"\n', (run) => {
     expect(run("pull_request")).toBe(desktopNative)
@@ -157,6 +166,10 @@ function workflowJobs(name: string) {
 
 test("keeps the normal source and Desktop checks successful on a skip and exposes real build failures", () => {
   const jobs = workflowJobs("test")
+  const workflow = yamlFields(Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/test.yml"), "utf8")))
+  const dispatch = yamlFields(yamlFields(workflow.on).workflow_dispatch)
+  expect(yamlFields(yamlFields(dispatch.inputs).macos_only).default).toBe(false)
+  expect(yamlFields(workflow.concurrency).group).toContain("inputs.macos_only && '-macos-only'")
   expect(jobs.source?.name).toBe("source verification (linux)")
   expect(jobs.desktop?.name).toBe("desktop frontend verification")
   for (const [job, target, commands] of [
@@ -164,23 +177,34 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
     ["desktop", "desktop", ["bun run --cwd packages/desktop build:frontend"]],
     ["build", "native", ["bun run script/build.ts --single", "bun run script/build-node.ts --single --skip-install --outdir=dist/node"]],
     ["native-windows", "native", ['bun run build:tui --target=win32-x64 --runtime-receipt="$RUNNER_TEMP/windows-runtime"']],
+    ["native-clients", "clients", ["./script/tui-oracle-fixtures.sh"]],
+    ["native-desktop-macos", "appkit", ["cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast"]],
   ] as const) {
     const check = jobs[job]!
     expect(check.needs).toBe("build-inputs")
-    expect(check.if).toBe("${{ !cancelled() }}")
+    expect(check.if).toBe(job === "native-desktop-macos"
+      ? "${{ !cancelled() && !inputs.legacy_upgrade_only }}"
+      : "${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}")
     for (const command of commands) {
       const build = check.steps.find((step) => step.run === command)
+      if (job === "native-desktop-macos") {
+        expect(check.steps.find((step) => step.id === "gpui-rust")?.if).toBe("needs.build-inputs.outputs.appkit != 'false'")
+        expect(build?.if).toBe("steps.desktop-compile.outcome == 'success'")
+        expect(check.steps.find((step) => step.id === "desktop-compile")?.if).toBe("steps.gpui-rust.outcome == 'success'")
+        expect(build).not.toHaveProperty("continue-on-error")
+        continue
+      }
       expect(build?.if).toMatch(new RegExp(`^(?:always\\(\\) && )?needs\\.build-inputs\\.outputs\\.${target} != 'false'$`))
       expect(build).not.toHaveProperty("continue-on-error")
     }
     const skip = check.steps.find((step) => step.if === `needs.build-inputs.outputs.${target} == 'false'` && typeof step.run === "string" && step.run.startsWith("echo "))
     expect(skip).toBeDefined()
   }
-  for (const job of ["build", "native-windows"] as const) {
+  for (const [job, target] of [["build", "native"], ["native-windows", "native"], ["native-clients", "clients"], ["native-desktop-macos", "appkit"]] as const) {
     const steps = jobs[job]!.steps
     expect(steps.find((step) => step.name === "Setup Rust")?.id).toBe("rust")
     const save = steps.find((step) => step.name === "Save Rust dependencies")
-    expect(save?.if).toBe("always() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'")
+    expect(save?.if).toBe(`always() && needs.build-inputs.outputs.${target} != 'false' && steps.rust.outcome == 'success'`)
     expect(save?.uses).toBe("./.github/actions/setup-rust/save")
     expect(yamlFields(save?.with)).toEqual({
       "cache-key": "${{ steps.rust.outputs.cargo-cache-key }}",
@@ -189,6 +213,17 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
   }
   const source = jobs.source!.steps
   for (const step of source.filter((step) => typeof step.run === "string" && /bun test|check:generated/.test(step.run))) expect(step.if).toBeUndefined()
+  const mac = jobs["native-desktop-macos"]!.steps
+  expect(mac.find((step) => step.name === "Test native TUI clipboard, PTY redraw and exit")?.run)
+    .toContain("macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft")
+  expect(mac.find((step) => step.name === "Exercise the main-thread AppKit GPUI window")?.run)
+    .toBe("cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke")
+  const capture = mac.find((step) => step.name === "Capture synthetic AppKit Desktop scenes")
+  expect(mac.find((step) => step.id === "desktop-visual-build")?.run).toContain("cargo build --locked")
+  expect(capture?.if).toContain("steps.desktop-visual-build.outcome == 'success'")
+  expect(capture?.run).not.toContain("cargo run")
+  const upload = mac.find((step) => step.name === "Upload synthetic Desktop scene captures")
+  expect(yamlFields(upload?.with)["if-no-files-found"]).toBe("error")
 })
 
 test("standalone Web tags verify an artifact and only opted-in full releases can deploy", () => {
@@ -198,8 +233,10 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   const target = (name: string) => `needs.release-target.outputs.target == '${name}'`
   const tagPush = "github.event_name == 'push' && !github.event.deleted"
   expect(jobs["release-target"]?.if).toBe(`\${{ github.event_name == 'workflow_dispatch' || (${tagPush} && (${releaseTag})) }}`)
-  expect(jobs["verify-source"]?.if).toBeUndefined()
-  for (const job of ["build-desktop-runtime", "finalize-release"]) expect(jobs[job]?.if).toBe(`\${{ ${target("full")} || ${target("desktop")} }}`)
+  const packaging = `${target("full")} || ${target("desktop")}`
+  expect(jobs["verify-source"]?.if).toBe("needs.release-target.outputs.target != 'prepare'")
+  expect(jobs["build-desktop-runtime"]?.if).toBe(`\${{ ${packaging} || ${target("prepare")} }}`)
+  expect(jobs["finalize-release"]?.if).toBe(`\${{ ${packaging} }}`)
   expect(jobs["release-tui"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/v') && ${target("full")} }}`)
   expect(jobs["release-desktop"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/desktop-v') && ${target("desktop")} }}`)
   expect(jobs["deploy-web"]?.if).toBe(`\${{ !cancelled() && ${tagPush} && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${target("full")} && needs.release-tui.result == 'success' && needs.release-tui.outputs.web-deploy == 'true' }}`)
@@ -225,9 +262,9 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   expect(uploadWeb).toBeGreaterThan(buildWeb)
   expect(verify[buildWeb]?.if).toBe("matrix.suite == 'web'")
   expect(verify[uploadWeb]).toMatchObject({ if: "matrix.suite == 'web'", with: { name: "verified-web" } })
-  const desktop = jobs["build-desktop-runtime"]?.steps.find((step) => typeof step.run === "string" && step.run.includes("packages/desktop/script/build.sh"))
-  expect(desktop).toBeDefined()
-  expect(desktop?.if).toBeUndefined()
+  const desktop = jobs["build-desktop-runtime"]?.steps.find((step) => step.name === "Build desktop app")
+  expect(desktop?.if).toBe(packaging)
+  expect(desktop?.run).toContain("/bin/sh packages/desktop/script/build.sh")
   const directory = mkdtempSync(path.join(tmpdir(), "ycoding-release-suites-"))
   try {
     for (const [prefix, name, suites] of [

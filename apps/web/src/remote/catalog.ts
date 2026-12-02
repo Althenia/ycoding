@@ -65,11 +65,14 @@ export function catalogKey(target: CatalogTarget): string {
   return "sessionID" in target ? `session:${target.sessionID}` : `workspace:${target.workspaceID}`
 }
 
-export function modelDisplayLabel(model: ModelRefView, models: readonly ModelOption[] = []): string {
-  const option = models.find((item) => item.providerID === model.providerID && item.id === model.id)
+export function modelDisplayLabel(model: ModelRefView, catalog?: CatalogView): string {
+  const models = catalog?.status === "ready" ? catalog.models : undefined
+  const option = models?.find((item) => item.providerID === model.providerID && item.id === model.id)
   const name = option?.name ?? model.id.replaceAll("-", " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
-  const profile = model.profile === undefined ? "" : ` · profile ${option?.profiles?.some((item) => item.name === model.profile) ? model.profile : `unavailable: ${model.profile}`}`
-  return `${model.providerID}/${name}${profile}`
+  const label = `${model.providerID}/${name}`
+  if (model.profile === undefined) return label
+  const unavailable = models !== undefined && !option?.profiles?.some((item) => item.name === model.profile)
+  return `${label} · profile ${unavailable ? `unavailable: ${model.profile}` : model.profile}`
 }
 
 export function readCatalog(value: unknown): CatalogView | undefined {
@@ -128,12 +131,15 @@ export function readCatalog(value: unknown): CatalogView | undefined {
 }
 
 export function readFileFind(value: unknown): readonly FileOption[] | undefined {
-  const data = record(value)
-  if (!data || !Array.isArray(data.files)) return undefined
-  return data.files.flatMap((item: unknown) => {
+  const outer = record(value)
+  const wire = Array.isArray(outer?.data)
+  const items = wire ? outer?.data : outer?.files
+  if (!Array.isArray(items)) return undefined
+  return items.flatMap((item: unknown) => {
     const entry = record(item)
-    return entry && typeof entry.path === "string" && typeof entry.uri === "string" && (entry.kind === "file" || entry.kind === "directory")
-      ? [{ path: entry.path, uri: entry.uri, kind: entry.kind }] : []
+    const kind = wire ? entry?.type : entry?.kind
+    return entry && typeof entry.path === "string" && typeof entry.uri === "string" && (kind === "file" || kind === "directory")
+      ? [{ path: entry.path, uri: entry.uri, kind }] : []
   })
 }
 

@@ -23,9 +23,10 @@ export type Package = {
 }
 
 export type Data = {
-  package: string
+  binaries: { package: string; artifacts: string[] }[]
   targets: { artifact: string; triple: string }[]
-  nested: { crate: string; path: string; action: "include" | "exclude"; reason: string }[]
+  gitSources?: { source: string; crates: string[] }[]
+  nested: { crate: string; version?: string; path: string; action: "include" | "exclude"; reason: string }[]
   supplements: { source: string; revision: string; path: string; url: string; file: string; sha256: string; crates: string[] }[]
   elections: {
     crate: string
@@ -61,6 +62,19 @@ export type Data = {
     }
   }
   embedded: { component: string; path: string }[]
+  vendored: {
+    directory: string
+    licenses: {
+      license: string
+      source: string
+      revision: string
+      path: string
+      url: string
+      file: string
+      sha256: string
+      files: { file: string; url: string }[]
+    }[]
+  }
   models: { component: string; url: string; file: string; sha256: string }
   embeddingModel: { component: string; url: string; file: string; sha256: string }
 }
@@ -115,7 +129,7 @@ const exceptionSignatures: Record<string, (text: string) => boolean> = {
   "Apache-2.0 WITH LLVM-exception": (text) => text.includes("llvm exceptions to the apache 2.0 license"),
 }
 
-export function treeArguments(data: Data, triple: string) {
+export function treeArguments(name: string, triple: string) {
   return [
     "tree",
     "--offline",
@@ -123,7 +137,7 @@ export function treeArguments(data: Data, triple: string) {
     "--manifest-path",
     "rust/Cargo.toml",
     "-p",
-    data.package,
+    name,
     "-e",
     "normal",
     "--target",
@@ -174,9 +188,9 @@ export function shippedPackages(input: Input) {
   const byKey = new Map<string, Package[]>()
   for (const item of input.packages) byKey.set(`${item.name} ${item.version}`, [...(byKey.get(`${item.name} ${item.version}`) ?? []), item])
   const shipped = new Map<string, Package>()
-  for (const target of input.data.targets) {
-    const output = input.trees[target.triple]
-    if (output === undefined) throw new Error(`missing cargo tree output for ${target.triple}`)
+  for (const tree of builds(input.data)) {
+    const output = input.trees[`${tree.package} ${tree.triple}`]
+    if (output === undefined) throw new Error(`missing cargo tree output for ${tree.package} on ${tree.triple}`)
     for (const entry of parseTree(output)) {
       const key = `${entry.name} ${entry.version}`
       const candidates = [...new Map((byKey.get(key) ?? []).map((item) => [item.id, item])).values()]
@@ -187,11 +201,23 @@ export function shippedPackages(input: Input) {
         if (!input.workspaceMembers.includes(found.id)) throw new Error(`shipped package ${key} is a path dependency outside the workspace`)
         continue
       }
-      if (entry.local || !registrySources.includes(found.source)) throw new Error(`shipped package ${key} has unsupported source ${found.source}`)
+      const reviewedGit = input.data.gitSources?.some((pin) => pin.source === found.source && pin.crates.includes(key))
+      if (!reviewedGit && (entry.local || !registrySources.includes(found.source)))
+        throw new Error(`shipped package ${key} has unsupported source ${found.source}`)
       shipped.set(key, found)
     }
   }
   return [...shipped.values()].sort((left, right) => compare(`${left.name} ${left.version}`, `${right.name} ${right.version}`))
+}
+
+export function builds(data: Data) {
+  return data.binaries.flatMap((binary) =>
+    binary.artifacts.map((artifact) => {
+      const target = data.targets.find((entry) => entry.artifact === artifact)
+      if (!target) throw new Error(`${binary.package} names unknown artifact ${artifact}`)
+      return { package: binary.package, artifact, triple: target.triple }
+    }),
+  )
 }
 
 export function detectLicenses(text: string) {
@@ -284,18 +310,31 @@ export async function buildNotice(current: string, input: Input) {
   }
   documents.push(...(await nativeDocuments(input, shipped)))
   documents.push(...(await embeddedDocuments(input)))
+  documents.push(...(await vendoredDocuments(input)))
   documents.push(await modelDocument(input))
   documents.push(await embeddingModelDocument(input))
   return spliceNotice(current, render(input, prefix, shipped, documents))
 }
 
 function validateData(data: Data) {
+  if (data.binaries.length === 0) throw new Error("sources.json names no shipped binaries")
+  for (const binary of data.binaries)
+    if (binary.artifacts.length === 0) throw new Error(`binary ${binary.package} names no artifacts`)
+  rejectDuplicates("binary", data.binaries.map((entry) => entry.package))
+  builds(data)
   for (const rule of data.nested) {
     if (rule.action !== "include" && rule.action !== "exclude")
       throw new Error(`nested rule ${rule.crate} ${rule.path} has invalid action ${rule.action}`)
     if (rule.reason.trim().length === 0) throw new Error(`nested rule ${rule.crate} ${rule.path} needs a reason`)
   }
-  rejectDuplicates("nested rule", data.nested.map((entry) => `${entry.crate} ${entry.path}`))
+  const pins = data.gitSources ?? []
+  for (const pin of pins) {
+    const revision = /^git\+https:\/\/github\.com\/[\w.-]+\/[\w.-]+\?rev=([a-f0-9]{40})#\1$/.test(pin.source)
+    if (!revision || pin.crates.length === 0) throw new Error(`invalid Git license source pin ${pin.source}`)
+  }
+  rejectDuplicates("Git license source", pins.map((pin) => pin.source))
+  rejectDuplicates("Git license package", pins.flatMap((pin) => pin.crates))
+  rejectDuplicates("nested rule", data.nested.map((entry) => [entry.crate, entry.version, entry.path].filter(Boolean).join(" ")))
   rejectDuplicates("election", data.elections.map((entry) => `${entry.crate} ${entry.version}`))
   rejectDuplicates("correction", data.corrections.map((entry) => `${entry.crate} ${entry.version}`))
   rejectDuplicates("header", data.headers.map((entry) => `${entry.crate} ${entry.version} ${entry.file}`))
@@ -312,8 +351,13 @@ function rejectDuplicates(kind: string, keys: string[]) {
 function validateRuleTargets(input: Input, shipped: Package[]) {
   const keys = new Set(shipped.map((item) => `${item.name} ${item.version}`))
   const names = new Set(shipped.map((item) => item.name))
+  for (const pin of input.data.gitSources ?? [])
+    for (const crate of pin.crates)
+      if (!shipped.some((item) => `${item.name} ${item.version}` === crate && item.source === pin.source))
+        throw new Error(`Git license source pin for ${crate} does not match the shipped closure`)
   for (const item of input.data.nested)
-    if (!names.has(item.crate)) throw new Error(`nested license rule names ${item.crate}, which is not in the shipped closure`)
+    if (item.version === undefined ? !names.has(item.crate) : !keys.has(`${item.crate} ${item.version}`))
+      throw new Error(`nested license rule names ${[item.crate, item.version].filter(Boolean).join(" ")}, which is not in the shipped closure`)
   for (const item of input.data.supplements)
     for (const crate of item.crates)
       if (!keys.has(crate)) throw new Error(`supplement ${item.file} names ${crate}, which is not in the shipped closure`)
@@ -333,23 +377,26 @@ export async function collectPackage(item: Package, input: Input) {
   const directory = path.dirname(item.manifest_path)
   const top = await topLevelFiles(directory, item)
   const nested = (await nestedFiles(directory, top)).map((file) => classify(input.data, item, file))
-  for (const rule of input.data.nested.filter((entry) => entry.crate === item.name)) {
+  for (const rule of input.data.nested.filter((entry) => matchesNestedRule(entry, item))) {
     if (!(await Bun.file(path.join(directory, rule.path)).exists()))
       throw new Error(`nested license rule for ${key} names ${rule.path}, which does not exist`)
   }
   const supplements = supplementsFor(input.data, key)
   const label = (file: string) => `${key} (${file})`
   const documents: Document[] = []
-  for (const file of top) documents.push({ text: await readText(path.join(directory, file)), label: label(file) })
+  const gitOrigin = input.data.gitSources?.find((pin) => pin.source === item.source && pin.crates.includes(key))
+  const source = gitOrigin?.source.replace(/^git\+/, "").replace(/\?rev=[a-f0-9]{40}#/, "/tree/")
+  for (const file of top) documents.push({ text: await readText(path.join(directory, file)), label: label(file), source })
   for (const file of nested.filter((entry) => entry.action === "include"))
-    documents.push({ text: await readText(path.join(directory, file.path)), label: label(file.path) })
+    documents.push({ text: await readText(path.join(directory, file.path)), label: label(file.path), source })
   const election = input.data.elections.find((entry) => entry.crate === item.name && entry.version === item.version)
   const correction = input.data.corrections.find((entry) => entry.crate === item.name && entry.version === item.version)
+  const headers = input.data.headers.filter((entry) => entry.crate === item.name && entry.version === item.version)
   if (top.length > 0 && supplements.length > 0)
     throw new Error(`${key} ships license files and also has a supplement; remove the stale supplement`)
   if (top.length > 0 && election) throw new Error(`${key} ships license files and also has an election; remove the stale election`)
   if (election && supplements.length > 0) throw new Error(`${key} has both an election and a supplement`)
-  if (top.length === 0 && supplements.length === 0 && !election)
+  if (top.length === 0 && supplements.length === 0 && !election && headers.length === 0)
     throw new Error(`${key} has no license text in its package or supplements; add verified upstream license text to script/rust-notices/sources.json`)
   for (const supplement of supplements)
     documents.push({
@@ -358,6 +405,11 @@ export async function collectPackage(item: Package, input: Input) {
       source: supplement.url,
     })
   if (election) documents.push(await electionDocument(input, item, directory, election))
+  for (const header of headers)
+    documents.push({
+      text: sourceHeader(await readText(path.join(directory, header.file)), `${key} ${header.file}`, header),
+      label: label(`${header.file} header: ${header.component}`),
+    })
   if (!item.license) throw new Error(`${key} declares no license expression`)
   if (correction && correction.declared !== item.license)
     throw new Error(`${key} has a stale correction: the package declares ${item.license}, not ${correction.declared}`)
@@ -365,11 +417,6 @@ export async function collectPackage(item: Package, input: Input) {
   const detected = new Set(documents.flatMap((entry) => detectLicenses(entry.text)))
   if (!expressionSatisfied(expression, detected))
     throw new Error(`${key} declares ${expression}, but its license texts only evidence: ${[...detected].sort(compare).join(", ") || "nothing"}`)
-  for (const header of input.data.headers.filter((entry) => entry.crate === item.name && entry.version === item.version))
-    documents.push({
-      text: sourceHeader(await readText(path.join(directory, header.file)), `${key} ${header.file}`, header),
-      label: label(`${header.file} header: ${header.component}`),
-    })
   return documents
 }
 
@@ -430,8 +477,14 @@ async function nestedFiles(directory: string, top: string[]) {
     .sort(compare)
 }
 
+function matchesNestedRule(rule: Data["nested"][number], item: Package) {
+  return rule.crate === item.name && (rule.version === undefined || rule.version === item.version)
+}
+
 function classify(data: Data, item: Package, file: string) {
-  const rule = data.nested.find((entry) => entry.crate === item.name && entry.path === file)
+  const matches = data.nested.filter((entry) => matchesNestedRule(entry, item) && entry.path === file)
+  if (matches.length > 1) throw new Error(`overlapping nested license rules for ${item.name} ${item.version} ${file}`)
+  const rule = matches[0]
   if (!rule)
     throw new Error(
       `${item.name} ${item.version} contains unclassified license file ${file}; add an include or exclude rule to script/rust-notices/sources.json`,
@@ -533,6 +586,49 @@ async function embeddedDocuments(input: Input) {
   )
 }
 
+async function vendoredDocuments(input: Input) {
+  const vendored = input.data.vendored
+  const directory = path.join(input.root, vendored.directory)
+  const present = (await readdir(directory, { withFileTypes: true }))
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort(compare)
+  const expected = new Map<string, string[]>()
+  for (const item of vendored.licenses.flatMap((entry) => entry.files)) expected.set(item.file, [...(expected.get(item.file) ?? []), item.url])
+  const missing = present.filter((file) => !expected.has(file))
+  const stale = [...expected.keys()].filter((file) => !present.includes(file)).sort(compare)
+  if (missing.length > 0 || stale.length > 0)
+    throw new Error(
+      `${vendored.directory} files differ from sources.json vendored entries (unlicensed: ${missing.join(", ") || "none"}; stale: ${stale.join(", ") || "none"})`,
+    )
+  for (const file of present) {
+    const named = (await readText(path.join(directory, file)))
+      .split("\n")
+      .map((line) => /^; (?:Query|Derived) from: (\S+)$/.exec(line)?.[1])
+      .filter((url): url is string => url !== undefined)
+      .sort(compare)
+    const pinned = [...(expected.get(file) ?? [])].sort(compare)
+    if (named.join("\n") !== pinned.join("\n"))
+      throw new Error(`${vendored.directory}/${file} names sources ${named.join(", ") || "none"}, but sources.json pins ${pinned.join(", ")}`)
+  }
+  const documents: Document[] = []
+  for (const entry of vendored.licenses) {
+    const prefix = `https://raw.githubusercontent.com${new URL(entry.source).pathname}/${entry.revision}/`
+    if (entry.url !== `${prefix}${entry.path}`) throw new Error(`${entry.file} url ${entry.url} is not ${entry.path} at ${entry.source} ${entry.revision}`)
+    const text = await verifiedText(input, entry.file, entry.sha256)
+    if (!detectLicenses(text).includes(entry.license)) throw new Error(`${entry.file} does not evidence ${entry.license}`)
+    for (const item of entry.files) {
+      if (!item.url.startsWith(prefix)) throw new Error(`${vendored.directory}/${item.file} source ${item.url} is not pinned to ${entry.source} ${entry.revision}`)
+      documents.push({
+        text,
+        label: `${vendored.directory}/${item.file} (${item.url.slice(prefix.length)} @ ${entry.source} ${entry.revision.slice(0, 12)}; ${entry.path})`,
+        source: item.url,
+      })
+    }
+  }
+  return documents
+}
+
 async function modelDocument(input: Input): Promise<Document> {
   const entry = input.data.models
   return { text: await verifiedText(input, entry.file, entry.sha256), label: entry.component, source: entry.url }
@@ -604,16 +700,24 @@ function render(
     beginLine,
     rule,
     "",
-    "The Rust runtime binary links the third-party crates and bundled native sources below.",
-    "Each text comes from published package files, license files at pinned upstream revisions",
-    "(supplements and bundled native sources), repository-owned license files, an owner-approved",
-    "election of the canonical Apache-2.0 text, or a source-header notice with its comment markers",
-    "removed. Texts are normalized to LF line endings without leading blank lines or trailing",
-    "whitespace. When a crate offers a choice of licenses, every text it ships is included.",
+    "The native Rust binaries named in the closure below link the third-party crates and bundled",
+    "native sources below; the TUI also compiles in the vendored highlight queries listed with their",
+    "upstream sources.",
+    "Each text comes from published package files, reviewed pinned Git checkouts, license files at",
+    "pinned upstream revisions, versioned attribution records, repository-owned license files,",
+    "an owner-approved election of the canonical Apache-2.0 text, or a source-header notice with",
+    "its comment markers removed. Texts are normalized to LF line endings without leading blank",
+    "lines or trailing whitespace. When a crate offers a choice of licenses, every text it ships",
+    "is included.",
     "",
-    `Closure: ${shipped.length} crates from \`cargo tree -p ${input.data.package} -e normal\` for ${input.data.targets
-      .map((target) => `${target.artifact} (${target.triple})`)
-      .join(", ")}.`,
+    `Closure: ${shipped.length} crates from the union of \`cargo tree -p <package> -e normal\` for:`,
+    ...input.data.binaries.map(
+      (binary) =>
+        `  ${binary.package}: ${builds(input.data)
+          .filter((entry) => entry.package === binary.package)
+          .map((entry) => `${entry.artifact} (${entry.triple})`)
+          .join(", ")}`,
+    ),
     "Procedural macros, build scripts, and development dependencies are not part of the closure.",
     "",
     ...blocks,
@@ -668,7 +772,9 @@ export async function loadInput(root: string): Promise<Input> {
   const dataDirectory = path.join(root, "script/rust-notices")
   const data: Data = JSON.parse(await readFile(path.join(dataDirectory, "sources.json"), "utf8"))
   const trees = Object.fromEntries(
-    await Promise.all(data.targets.map(async (target) => [target.triple, await cargo(root, treeArguments(data, target.triple))] as const)),
+    await Promise.all(
+      builds(data).map(async (entry) => [`${entry.package} ${entry.triple}`, await cargo(root, treeArguments(entry.package, entry.triple))] as const),
+    ),
   )
   const metadata = await Promise.all(
     data.targets.map(async (target) => JSON.parse(await cargo(root, metadataArguments(target.triple))) as { packages: Package[]; workspace_members: string[] }),

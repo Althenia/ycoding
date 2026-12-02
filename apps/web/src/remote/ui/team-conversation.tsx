@@ -26,7 +26,7 @@ function ChildPart(props: { readonly part: () => AssistantPart }): JSX.Element {
   </>
 }
 
-function ChildMessage(props: { readonly message: () => RemoteMessageView; readonly sessionID: string }): JSX.Element {
+function ChildMessage(props: { readonly message: () => RemoteMessageView; readonly sessionID: string; readonly onOpen: () => void }): JSX.Element {
   const remote = useRemote()
   const assistant = () => { const message = props.message(); return message.kind === "assistant" ? message : undefined }
   const text = () => { const message = props.message(); return message.kind !== "user" && "text" in message ? message.text : undefined }
@@ -47,7 +47,7 @@ function ChildMessage(props: { readonly message: () => RemoteMessageView; readon
     </div></Show>
     <For each={display().files.map(attachmentKey)}>{(key) => {
       const file = () => display().files[Number(key.slice(0, key.indexOf(":")))]!
-      return <span class="transcript-file">{file().name} · {file().bytes} bytes</span>
+      return <button type="button" class="button transcript-file" aria-label={`Open child Session to download ${file().name}`} onClick={props.onOpen}>{file().name} · {file().bytes} bytes</button>
     }}</For>
     <Show when={shell()}>{(message) => <><code>{message().command} · {message().status}</code><Show when={message().output?.text}>{(value) => <pre tabindex="0">{value()}</pre>}</Show></>}</Show>
     <Show when={compaction()}>{(message) => <><p>Compaction · {message().status}</p><Show when={message().summary ?? message().error}>{(value) => <Markdown text={value()} />}</Show></>}</Show>
@@ -67,7 +67,7 @@ export function TeamConversation(props: { readonly task: () => TeamSubagent; rea
     <Show when={snapshot().isError}><p role="alert">{snapshot().error?.message}</p></Show>
     <Show when={snapshot().isPending}><LoadingPlaceholder kind="history" label="Loading child conversation…" /></Show>
     <Show when={snapshot().isSuccess && messages().length === 0}><p role="status">No conversation messages have been reported.</p></Show>
-    <For each={messages().map((message) => message.id)}>{(id) => <ChildMessage message={() => byID().get(id)!} sessionID={props.task().sessionID} />}</For>
+    <For each={messages().map((message) => message.id)}>{(id) => <ChildMessage message={() => byID().get(id)!} sessionID={props.task().sessionID} onOpen={props.onOpen} />}</For>
     <Show when={snapshot().data?.before}><button type="button" class="team-view__button" onClick={props.onOpen}>Open full child history</button></Show>
   </section>
 }

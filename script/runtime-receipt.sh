@@ -5,12 +5,18 @@ profile=${RECEIPT_PROFILE:-dev}
 schema=ycoding.debug-runtime.receipt/1
 command="cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime"
 binary_name=ycoding-runtime
+local_tag=${YCODING_LOCAL_RELEASE_TAG-}
+source_commit=
 policy=(CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_TARGET_DIR CC CXX CFLAGS CXXFLAGS RUSTUP_TOOLCHAIN)
 
 fail() {
   echo "$profile runtime receipt: $*" >&2
   exit 1
 }
+
+if [ "${YCODING_LOCAL_RELEASE_TAG+set}" = set ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+  fail "YCODING_LOCAL_RELEASE_TAG is not allowed in GitHub Actions"
+fi
 
 case "$profile" in
   dev) ;;
@@ -107,9 +113,17 @@ catalog() {
     '{snapshot_sha256: $snapshot, bundled_models_path: (if $bundled == "" then null else {sha256: $bundled} end)}'
 }
 
-require_run() {
-  local number ref=${GITHUB_REF:-}
-  [[ ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || fail "GITHUB_SHA must be a full commit SHA"
+require_context() {
+  local number ref=${GITHUB_REF:-} notes_bytes
+  if [ "${YCODING_LOCAL_RELEASE_TAG+set}" = set ]; then
+    test "$profile:${RECEIPT_TARGET:-}" = release:darwin-arm64 || fail "YCODING_LOCAL_RELEASE_TAG is only for Apple Silicon release receipts"
+  else
+    if [ "$profile:${RECEIPT_TARGET:-}" = release:darwin-arm64 ]; then
+      test "${GITHUB_ACTIONS:-}" = true || fail "Apple Silicon release reuse requires GitHub Actions or YCODING_LOCAL_RELEASE_TAG"
+    fi
+    source_commit=${GITHUB_SHA:-}
+    [[ $source_commit =~ ^[0-9a-f]{40}$ ]] || fail "GITHUB_SHA must be a full commit SHA"
+  fi
   test -n "${RELEASE_VERSION:-}" || fail "RELEASE_VERSION is required"
   case "${YCODING_CHANNEL:-}" in beta | latest) ;; *) fail "YCODING_CHANNEL must be beta or latest" ;; esac
   case "${RECEIPT_TARGET:-}" in
@@ -118,8 +132,20 @@ require_run() {
     *) fail "RECEIPT_TARGET must be darwin-arm64, linux-x64 or windows-x64" ;;
   esac
   test "$RECEIPT_TARGET" = "$(host_target)" || fail "RECEIPT_TARGET $RECEIPT_TARGET does not match host $(host_target)"
+  if [ "${YCODING_LOCAL_RELEASE_TAG+set}" = set ]; then
+    test "$local_tag" = "v$RELEASE_VERSION" || fail "the local tag must match RELEASE_VERSION"
+    env -u GITHUB_EVENT_NAME REQUESTED_RELEASE_TARGET=full REQUESTED_RELEASE_VERSION="$RELEASE_VERSION" \
+      GITHUB_ENV=/dev/null bash "$(dirname "$0")/release-version.sh"
+    local -x GIT_NO_LAZY_FETCH=1
+    source_commit="$(git rev-parse HEAD)" && [[ $source_commit =~ ^[0-9a-f]{40}$ ]] || fail "HEAD must resolve to a full commit SHA"
+    test "$(git rev-parse --verify "refs/tags/$local_tag^{commit}" 2>/dev/null)" = "$source_commit" || fail "the local tag does not point to HEAD"
+    git merge-base --is-ancestor "$source_commit" refs/remotes/origin/main || fail "Release commit is not reachable from origin/main"
+    notes_bytes="$(git cat-file -s "$source_commit:docs/releases/$local_tag.md" 2>/dev/null)" &&
+      [[ $notes_bytes =~ ^[1-9][0-9]*$ ]] || fail "missing or empty notes in the local tag"
+    schema=ycoding.local-release-runtime.receipt/1
+    return
+  fi
   if [ "$profile:$RECEIPT_TARGET" = release:darwin-arm64 ]; then
-    test "${GITHUB_ACTIONS:-}" = true || fail "Apple Silicon release reuse requires GitHub Actions"
     case "${GITHUB_EVENT_NAME:-}" in
       push | workflow_dispatch) ;;
       *) fail "Apple Silicon release reuse requires a version tag push or manual dispatch" ;;
@@ -144,6 +170,11 @@ require_run() {
   fi
 }
 
+require_local_runtime() {
+  test "$(lipo -archs "$1")" = arm64 || fail "runtime is not an Apple Silicon artifact"
+  codesign --verify --strict -R '=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$1" || fail "runtime signature verification failed"
+}
+
 expected() {
   set -e
   local binary=$1 toolchain=${2:-} catalog lock sha256 bytes handoff='{}' recipe
@@ -151,8 +182,12 @@ expected() {
   if [ "$profile:$RECEIPT_TARGET" = release:darwin-arm64 ]; then
     recipe="$(bun packages/cli/script/regex-worker-metadata.ts)"
     [[ $recipe =~ ^[0-9a-f]{64}$'\n'[1-9][0-9]*$ ]] || fail "invalid native regex recipe metadata"
-    handoff="$(jq -S -c -n --arg recipe "$recipe" \
-      '{run: {workflow: $ENV.GITHUB_WORKFLOW_REF, id: $ENV.GITHUB_RUN_ID, attempt: $ENV.GITHUB_RUN_ATTEMPT}, regex_recipe: $recipe}')"
+    if [ -n "$local_tag" ]; then
+      handoff="$(jq -S -c -n --arg recipe "$recipe" '{regex_recipe: $recipe}')"
+    else
+      handoff="$(jq -S -c -n --arg recipe "$recipe" \
+        '{run: {workflow: $ENV.GITHUB_WORKFLOW_REF, id: $ENV.GITHUB_RUN_ID, attempt: $ENV.GITHUB_RUN_ATTEMPT}, regex_recipe: $recipe}')"
+    fi
   fi
   catalog="$(catalog)"
   lock="$(digest rust/Cargo.lock)"
@@ -161,7 +196,8 @@ expected() {
   test "$bytes" -gt 0 || fail "empty runtime executable"
   jq -S -c -n \
     --arg schema "$schema" \
-    --arg commit "$GITHUB_SHA" \
+    --arg commit "$source_commit" \
+    --arg tag "$local_tag" \
     --arg version "$RELEASE_VERSION" \
     --arg channel "$YCODING_CHANNEL" \
     --arg target "$RECEIPT_TARGET" \
@@ -174,14 +210,15 @@ expected() {
     --arg sha256 "$sha256" \
     --argjson bytes "$bytes" \
     --argjson handoff "$handoff" \
-    '{schema: $schema, source: {commit: $commit}, version: $version, channel: $channel, target: $target, profile: $profile, command: $command, toolchain: $toolchain, catalog: $catalog, lock_sha256: $lock, binary: {name: $binary_name, sha256: $sha256, bytes: $bytes}} + $handoff'
+    '{schema: $schema, source: ({commit: $commit} + (if $tag == "" then {} else {tag: $tag} end)), version: $version, channel: $channel, target: $target, profile: $profile, command: $command, toolchain: $toolchain, catalog: $catalog, lock_sha256: $lock, binary: {name: $binary_name, sha256: $sha256, bytes: $bytes}} + $handoff'
 }
 
 write() {
   local binary=$1 out=$2
-  require_run
+  require_context
   test "$(basename "$binary")" = "$binary_name" || fail "expected $binary_name"
   test -f "$binary" && test ! -L "$binary" && test -x "$binary" || fail "$binary is not an executable regular file"
+  if [ -n "$local_tag" ]; then require_local_runtime "$binary"; fi
   test ! -e "$out" || fail "$out already exists"
   mkdir -p "$out"
   cp "$binary" "$out/$binary_name"
@@ -191,7 +228,7 @@ write() {
 
 verify() {
   local artifact=$1 destination=$2
-  require_run
+  require_context
   test "$(basename "$destination")" = "$binary_name" || fail "expected destination $binary_name"
   test -d "$artifact" && test ! -L "$artifact" || fail "$artifact is not a directory"
   local name listing
@@ -204,7 +241,9 @@ verify() {
   if [ "$profile:$RECEIPT_TARGET" = release:darwin-arm64 ]; then
     printf '%s\n' "${RECEIPT_SHA256:-}" | grep -Eqx '[0-9a-f]{64}' || fail "the producer receipt digest is required"
     test "$(digest "$artifact/receipt.json")" = "$RECEIPT_SHA256" || fail "the receipt digest does not match the producer"
-    toolchain="$(jq -c -e '.toolchain | select(type == "object" and .target == "darwin-arm64")' "$artifact/receipt.json")" || fail "invalid producer toolchain identity"
+    if [ -z "$local_tag" ]; then
+      toolchain="$(jq -c -e '.toolchain | select(type == "object" and .target == "darwin-arm64")' "$artifact/receipt.json")" || fail "invalid producer toolchain identity"
+    fi
   fi
   receipt="$(jq -S -c 'if type == "object" then . else error("not an object") end' "$artifact/receipt.json" 2>/dev/null)" || fail "receipt.json is not a JSON object"
   want="$(expected "$artifact/$binary_name" "$toolchain")"
@@ -213,7 +252,12 @@ verify() {
     else (first(("schema source version channel target profile command toolchain catalog lock_sha256 run regex_recipe binary" | split(" "))[] | select($receipt[.] != $want[.])) // "")
     end')"
   test "$mismatch" != fields || fail "receipt fields differ from schema $schema"
-  test -z "$mismatch" || fail "receipt $mismatch does not match this run"
+  if [ -n "$local_tag" ]; then
+    test -z "$mismatch" || fail "receipt $mismatch does not match this tagged release"
+    require_local_runtime "$artifact/$binary_name"
+  else
+    test -z "$mismatch" || fail "receipt $mismatch does not match this run"
+  fi
   directory="$(dirname "$destination")"
   mkdir -p "$directory"
   staged="$(mktemp "$directory/.ycoding-runtime.XXXXXX")"

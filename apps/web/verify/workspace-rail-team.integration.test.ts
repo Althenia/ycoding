@@ -292,6 +292,7 @@ test("desktop rail preserves complete long session names in non-overlapping rows
 test("Team overview inspects reported direct children without leaving the master conversation", async () => {
   const page = await fixture("view=chat&presentation=conversation&team=two&childTranscript=images&images=1&childQuestion=1")
   try {
+    for (let attempt = 0; attempt < 100 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`)).toBe(true)
@@ -303,7 +304,13 @@ test("Team overview inspects reported direct children without leaving the master
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-conversation__message')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelectorAll('.team-conversation__message').length`)).toBeGreaterThan(0)
     expect(await page.evaluate(`document.querySelector('.team-overview__children').getBoundingClientRect().bottom<innerHeight`)).toBe(true)
-    expect(await page.evaluate(`!!document.querySelector('[aria-label="Blockers and escalations"]')`)).toBe(true)
+    expect(await page.evaluate(`(() => {
+      const blockers = document.querySelector('.team-overview__blockers');
+      const swarm = document.querySelector('.team-overview__swarm');
+      const inspector = document.querySelector('.team-overview__inspector');
+      return { blockersBeforeSwarm: blockers.getBoundingClientRect().bottom <= swarm.getBoundingClientRect().top,
+        inspectorScrolls: inspector.scrollHeight > inspector.clientHeight && getComputedStyle(inspector).overflowY === 'auto' };
+    })()`)).toEqual({ blockersBeforeSwarm: true, inspectorScrolls: true })
     expect(await page.evaluate(`document.querySelector('[aria-label="Blockers and escalations"]').textContent`)).toContain("May I update the scoped tests?")
     expect(await page.evaluate("location.href")).toBe(before)
     expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
@@ -316,6 +323,23 @@ test("Team overview inspects reported direct children without leaving the master
     await page.pressEscape()
     for (let attempt = 0; attempt < 80 && await page.evaluate(`!!document.querySelector('.overlay--team-overview[open]')`, decodeBoolean); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.activeElement===document.querySelector('[aria-label="Expand Team"]')`)).toBe(true)
+  } finally { await page.close() }
+}, 20000)
+
+test("Team preview opens the owning child Session to download its attachment", async () => {
+  const page = await fixture("view=chat&presentation=conversation&team=two&childTranscript=images&images=1")
+  try {
+    for (let attempt = 0; attempt < 100 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`); attempt++) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('[aria-label="Expand Team"]').click()`)
+    await page.evaluate(`document.querySelector('.team-overview [data-action="inspect-child"]').click()`)
+    const openFile = '.team-conversation [aria-label="Open child Session to download notes.txt"]'
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector(${JSON.stringify(openFile)})`); attempt++) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector(${JSON.stringify(openFile)}).click()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Download notes.txt"]')`); attempt++) await Bun.sleep(50)
+    expect(await page.evaluate(`window.providerAuthState().activeSessionID`)).toBe("ses_child")
+    expect(await page.evaluate(`!!document.querySelector('[aria-label="Download notes.txt"]')`)).toBe(true)
   } finally { await page.close() }
 }, 20000)
 
@@ -430,3 +454,13 @@ test("expanded Team keeps four reported children and a flush 320px inspector bes
     expect(await page.evaluate("location.href")).toBe(before)
   } finally { await page.close() }
 }, 20000)
+
+test("pending Session decisions take precedence over an inline subagent answer", async () => {
+  const page = await fixture("view=chat&presentation=conversation&team=one&childQuestion=1")
+  try {
+    for (let attempt = 0; attempt < 120 && !await page.evaluate(`document.querySelector('[data-child-question] textarea') !== null`); attempt++) await Bun.sleep(50)
+    expect(await page.evaluate(`document.querySelector('[data-child-question] textarea')?.disabled`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('[data-child-question] [role="status"]')?.textContent`)).toContain("pending requests")
+    expect(await page.evaluate(`document.querySelector('.request--permission button:not([disabled])') !== null`)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
