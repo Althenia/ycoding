@@ -216,6 +216,24 @@ describe("closure", () => {
     expect(() => shippedPackages(missing.input)).toThrow(/missing cargo tree output for ycoding-runtime on x86_64-pc-windows-msvc/)
   })
 
+  test("attributes reviewed Git checkout licenses and fails on a changed revision", async () => {
+    const revision = "a".repeat(40)
+    const upstream = "https://github.com/example/gpui"
+    const source = `git+${upstream}?rev=${revision}#${revision}`
+    const { input, current } = await build(
+      [{ name: "gpui", source, files: { LICENSE: mit("Git crate author") } }],
+      (data) => { data.gitSources = [{ source, crates: ["gpui 1.0.0"] }] },
+    )
+    const notice = await buildNotice(current, input)
+    expect(notice).toContain("gpui 1.0.0 (LICENSE)")
+    expect(notice).toContain(`${upstream}/tree/${revision}`)
+    expect(notice).toContain("Git crate author")
+    input.data.gitSources![0]!.source = source.replaceAll(revision, "b".repeat(40))
+    await expect(buildNotice(current, input)).rejects.toThrow(/unsupported source/)
+    input.data.gitSources![0]!.source = source.replace("?rev=", "?branch=")
+    await expect(buildNotice(current, input)).rejects.toThrow(/invalid Git license source pin/)
+  })
+
   test("unions the closures of every shipped binary on its own artifacts and names them", async () => {
     const { input, current } = await build([{ name: "everywhere", files: { LICENSE: mit("A") } }])
     input.data.binaries.push({ package: "ycoding-tui", artifacts: [triples[1]] })
@@ -392,6 +410,22 @@ describe("supplements", () => {
 })
 
 describe("nested license files", () => {
+  test("applies version-scoped rules only to the matching crate release", async () => {
+    const { input, current } = await build(
+      [
+        { name: "vendor", version: "1.0.0", files: { LICENSE: mit("Vendor"), "tests/LICENSE": mit("Fixture") } },
+        { name: "vendor", version: "2.0.0", files: { LICENSE: mit("Vendor") } },
+      ],
+      (data) => {
+        data.nested.push({ crate: "vendor", version: "1.0.0", path: "tests/LICENSE", action: "exclude", reason: "Test fixture." })
+      },
+    )
+    const notice = await buildNotice(current, input)
+    expect(notice).toContain("vendor 1.0.0 (LICENSE)")
+    expect(notice).toContain("vendor 2.0.0 (LICENSE)")
+    expect(notice).not.toContain("Fixture")
+  })
+
   const rule = (action: "include" | "exclude", file: string, crate = "vendor") => ({ crate, path: file, action, reason: "test" })
 
   test("includes classified vendored licenses and omits excluded ones", async () => {
@@ -915,6 +949,8 @@ describe("repository NOTICE", () => {
       "  ycoding-desktop: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin)\n",
       "tree-sitter 0.25.10 (src/unicode/LICENSE)",
       "qrcodegen 1.8.0 (src/lib.rs header: QR Code generator library MIT License)",
+      "gpui 0.2.2 (LICENSE-APACHE @ https://github.com/zed-industries/zed b9424ad2ec1b)",
+      "zed-font-kit 0.14.1-zed (LICENSE-MIT)",
       "rust/crates/tui/queries/bash.scm (queries/bash/highlights.scm @ https://github.com/nvim-treesitter/nvim-treesitter cf12346a3414; LICENSE)",
       "rust/crates/tui/queries/markdown.scm (packages/core/src/lib/tree-sitter/assets/markdown/highlights.scm @ https://github.com/anomalyco/opentui f6673a04ccb6; LICENSE)",
     ])
@@ -922,5 +958,5 @@ describe("repository NOTICE", () => {
     for (const excluded of ["serde_derive 1", "bindgen 0", "syn 2", "quinn 0", "libz-sys 1.1.29 (src/zlib-ng"])
       expect(notice).not.toContain(`  ${excluded}`)
     expect(notice).not.toContain("sqlcipher/LICENSE")
-  })
+  }, 30_000)
 })

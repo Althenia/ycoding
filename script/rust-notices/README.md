@@ -19,7 +19,9 @@ bun test --cwd script ./rust-notices.test.ts
 The generator runs `cargo tree --offline --locked -p <package> -e normal --no-dedupe` for each shipped binary in
 `sources.json` (`ycoding-runtime` and `ycoding-tui` on every target, `ycoding-desktop` on the macOS targets) and
 unions the results. Procedural-macro subtrees, build scripts, development dependencies, and
-workspace crates are excluded. Every remaining package must resolve to a crates.io package in `cargo metadata`.
+workspace crates are excluded. Every remaining package must resolve to a crates.io package or an explicitly
+listed package from a reviewed, commit-pinned Git source in `cargo metadata`. Git license files carry the
+source revision in the generated notice.
 
 ## Evidence rules
 
@@ -48,7 +50,8 @@ Generation fails on any of these conditions:
 | --- | --- |
 | `binaries` | Shipped workspace binaries and the artifacts each is built for; their closures are unioned. |
 | `targets` | Release artifacts and the Rust target triple each is built for; must match the release workflow matrix. |
-| `nested` | Include or exclude decision with a reason for each license file below a crate root. |
+| `gitSources` | Exact Cargo Git source IDs and package versions reviewed for the shipped closure. A changed revision or package needs a new review. |
+| `nested` | Include or exclude decision with a reason for each license file below a crate root. Set `version` when the file only appears in one shipped version. |
 | `supplements` | Upstream license files for crates that publish none, pinned by repository, revision, path, URL, and SHA-256. |
 | `elections` | Owner-approved election of one offered license for a crate version whose package and upstream publish no text. The canonical Apache-2.0 text is pinned by SHA-256; the package must still contain the stated grant. `caveats` records unresolved upstream matters and is printed with the election. |
 | `corrections` | Owner-approved evidence that a crate version's declared SPDX metadata is wrong, pinned to the declared value. |
@@ -61,4 +64,13 @@ Generation fails on any of these conditions:
 
 Entries exist only for evidence that was read and hashed. When a crate version changes, the pinned entries fail
 until their evidence is re-read; update `sources.json` and `texts/` together with the version, then regenerate.
-`texts/evidence/` holds upstream files that justify an election and are not reproduced in `NOTICE`.
+`texts/evidence/` can hold supporting upstream evidence for elections.
+
+Some crates omit upstream texts from their registry archives. The supplements for them use the published
+crate's `.cargo_vcs_info.json` revision where available. For Pathfinder Geometry 0.5.1, the listed revision
+has all nine Rust source files byte-identical to the locked crate. For SeaHash 4.1.0, Debian's versioned
+copyright record supplies the upstream holders and complete MIT terms.
+
+The objc2-family supplements preserve the pinned upstream licensing statement, including its Apple SDK
+caveat. MIT-only crates also carry the project's earlier MIT text and attribution. The trio-licensed crates
+carry the standard Apache 2.0 text referenced by the pinned statement.
