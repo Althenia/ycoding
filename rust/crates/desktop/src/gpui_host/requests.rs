@@ -489,6 +489,7 @@ impl Desktop {
     ) -> Div {
         let mut panel = column();
         let (multiple, custom) = modes;
+        let inline = self.inline_question_open();
         let selected = self
             .request
             .as_ref()
@@ -499,22 +500,41 @@ impl Desktop {
                 Some(AnswerValue::Text(value)) => value == &choice.value,
                 _ => false,
             };
-            panel = panel.child(self.button(
-                format!("request-choice-{index}-{option}"),
-                format!("{label}: {}", view::safe_text(&choice.label)),
-                Some(pressed),
-                Action::RequestChoice(index, choice.value.clone(), multiple),
-            ));
+            let id = format!("request-choice-{index}-{option}");
+            let choice_label = view::safe_text(&choice.label);
+            let label = format!("{label}: {choice_label}");
+            let action = Action::RequestChoice(index, choice.value.clone(), multiple);
+            let button = if inline {
+                let sender = self.sender.clone();
+                gpui_view::action_button_with_body(
+                    id,
+                    choice_label,
+                    label,
+                    Some(pressed),
+                    Rc::new(move || {
+                        let _ = sender.send(action.clone());
+                    }),
+                )
+            } else {
+                self.button(id, label, Some(pressed), action)
+            };
+            panel = panel.child(button);
         }
         if custom {
-            panel = panel.child("Other answer").child(self.field(
-                &format!("request-field-{index}"),
-                &format!("Other answer for {label}"),
-                "",
-                None,
-                window,
-                cx,
-            ));
+            panel = panel
+                .child(if inline {
+                    "Write your own answer"
+                } else {
+                    "Other answer"
+                })
+                .child(self.field(
+                    &format!("request-field-{index}"),
+                    &format!("Other answer for {label}"),
+                    "",
+                    None,
+                    window,
+                    cx,
+                ));
         }
         panel
     }
@@ -527,16 +547,64 @@ impl Desktop {
         };
         let (key, item) = (editor.key.clone(), editor.item.clone());
         let inline = self.inline_question_open();
+        if inline && let K::Question(questions) = &item.kind {
+            let dark = matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            );
+            let palette = presentation::shell_palette(self.appearance.theme, dark);
+            let mut card = column()
+                .p_3()
+                .bg(rgb(palette.raised))
+                .border_1()
+                .border_color(rgb(palette.subtle))
+                .rounded(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(title("Question"))
+                        .child(self.button(
+                            "close-request",
+                            "Close question",
+                            None,
+                            Action::CloseRequest,
+                        )),
+                );
+            if key.current(&self.state) != Some(&item) {
+                return card.child("Refreshing request…");
+            }
+            for (index, question) in questions.iter().enumerate() {
+                let prompt = view::safe_text(&question.title);
+                card = card.child(title(&prompt)).child(self.choice_fields(
+                    index,
+                    &prompt,
+                    &question.choices,
+                    (question.multiple, question.custom),
+                    window,
+                    cx,
+                ));
+            }
+            let mut actions = div().flex().justify_end().gap_2().child(self.button(
+                "skip-question",
+                "Skip question",
+                None,
+                Action::Answer(key.clone(), Decision::RejectQuestion),
+            ));
+            actions = if self.request_decision(&item.kind).is_ok() {
+                actions.child(self.button("submit-answers", "Send answer", None, Action::Form(key)))
+            } else {
+                actions.child(disabled("Send answer"))
+            };
+            return card.child(actions);
+        }
         let mut panel = column()
             .child(title(&gpui_view::request_label(&item)))
             .child(view::display(&item.details))
             .child(self.button(
                 "close-request",
-                if inline {
-                    "Close question"
-                } else {
-                    "Back to pending requests"
-                },
+                "Back to pending requests",
                 None,
                 Action::CloseRequest,
             ));
@@ -676,11 +744,7 @@ impl Desktop {
                 }
                 panel = panel.child(self.button(
                     "submit-answers",
-                    if inline {
-                        "Send answer"
-                    } else {
-                        "Submit answers"
-                    },
+                    "Submit answers",
                     None,
                     Action::Form(key.clone()),
                 ));
@@ -690,14 +754,7 @@ impl Desktop {
                         Decision::Review(ReviewDecision::DismissQuestion),
                     )
                 } else {
-                    (
-                        if inline {
-                            "Skip question"
-                        } else {
-                            "Reject question"
-                        },
-                        Decision::RejectQuestion,
-                    )
+                    ("Reject question", Decision::RejectQuestion)
                 });
             }
             K::ChildQuestion { .. } => {}
