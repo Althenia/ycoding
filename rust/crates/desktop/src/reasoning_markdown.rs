@@ -106,7 +106,9 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
     let mut paragraph = Text::default();
     let mut code: Option<(String, String)> = None;
     let mut lists = Vec::<Option<u64>>::new();
-    let mut active_link = None;
+    let mut active_link: Option<(usize, Option<url::Url>)> = None;
+    let mut image_depth = 0usize;
+    let mut image_link = None;
     let mut table: Option<Table> = None;
     let (mut strong, mut italic, mut struck) = (0usize, 0usize, 0usize);
     let options =
@@ -131,7 +133,10 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             italic: italic > 0,
             struck: struck > 0,
             monospace: false,
-            link: active_link.is_some(),
+            link: active_link
+                .as_ref()
+                .is_some_and(|(_, target)| target.is_some())
+                || image_link.is_some(),
         };
         match event {
             Event::Start(Tag::Table(alignment)) => {
@@ -188,12 +193,30 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                 };
                 code = Some((language.to_owned(), String::new()));
             }
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                active_link =
-                    allowed_target(&dest_url).map(|target| (paragraph.value.len(), target));
+            Event::Start(Tag::Link { dest_url, .. }) if image_depth == 0 => {
+                active_link = Some((paragraph.value.len(), allowed_target(&dest_url)));
             }
-            Event::End(TagEnd::Link) => {
-                if let Some((start, target)) = active_link.take()
+            Event::End(TagEnd::Link) if image_depth == 0 => {
+                if let Some((start, Some(target))) = active_link.take()
+                    && start < paragraph.value.len()
+                {
+                    paragraph.links.push(Link {
+                        range: start..paragraph.value.len(),
+                        target,
+                    });
+                }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                if image_depth == 0 && active_link.is_none() {
+                    image_link =
+                        allowed_target(&dest_url).map(|target| (paragraph.value.len(), target));
+                }
+                image_depth += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth -= 1;
+                if image_depth == 0
+                    && let Some((start, target)) = image_link.take()
                     && start < paragraph.value.len()
                 {
                     paragraph.links.push(Link {
@@ -258,6 +281,41 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_image_labels_keep_safe_link_targets_without_loading_images() {
+        let source = "**![Café guide](https://example.test/guide)**, \
+            [![nested](https://example.test/image)](https://example.test/page), \
+            ![local](file:///tmp/private), ![script](javascript:alert%281%29), \
+            [![blocked alias](https://example.test/image)](file:///tmp/private)";
+        let blocks = parse(source);
+        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+            panic!("expected selectable text");
+        };
+        assert_eq!(text, "Café guide, nested, local, script, blocked alias");
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| (&text[link.range.clone()], link.target.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Café guide", "https://example.test/guide"),
+                ("nested", "https://example.test/page"),
+            ]
+        );
+        assert!(spans.iter().any(|(range, style)| {
+            &text[range.clone()] == "Café guide" && style.strong && style.link
+        }));
+        assert!(
+            spans
+                .iter()
+                .filter(|(_, style)| style.link)
+                .all(|(range, _)| {
+                    !text[range.clone()].contains("local")
+                        && !text[range.clone()].contains("script")
+                })
+        );
+    }
 
     #[test]
     fn reasoning_table_preserves_alignment_and_selectable_inline_cells() {
