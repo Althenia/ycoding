@@ -90,6 +90,58 @@ async fn selected(service: &credential::Service, source: &str, label: &str) -> c
         .await
         .unwrap()
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_preflight_checks_only_the_directory_from_the_stored_credential() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let profiles = Profiles::new();
+    let root = profiles.0.canonicalize().unwrap();
+    let source = claude::Source::new(root.clone(), None).unwrap();
+    for id in [A, B] {
+        std::fs::create_dir(root.join(id)).unwrap();
+    }
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let selected_a = selected(&credentials, A, "first").await;
+    let selected_b = selected(&credentials, B, "second").await;
+    let executable = root.join("fixture-claude");
+    let reply = serde_json::json!({
+        "configDirectory": root.join(A),
+        "authMethod": "claude.ai",
+    });
+    std::fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  --version) printf '2.1.268 (Claude Code)\n' ;;
+  auth) [ "$2" = status ] || exit 2
+        printf '%s\n' '{reply}' ;;
+  *) exit 3 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        source
+            .probe_cli_profile(&selected_a, &executable)
+            .await
+            .unwrap()
+            .version(),
+        (2, 1, 268)
+    );
+    assert!(
+        source
+            .probe_cli_profile(&selected_b, &executable)
+            .await
+            .is_err()
+    );
+    store.shutdown().unwrap();
+}
+
 fn host(
     store: &ycoding_store::Store,
     accounts: claude::Store,

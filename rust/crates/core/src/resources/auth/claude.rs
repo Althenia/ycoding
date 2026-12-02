@@ -22,6 +22,10 @@ use tokio::{
 };
 use ycoding_store::resources::Secret;
 
+mod cli;
+
+pub use cli::CliProfilePreflight;
+
 #[derive(Clone, PartialEq)]
 pub struct Credentials {
     pub access_token: String,
@@ -269,6 +273,27 @@ impl Source {
             },
         )
     }
+    /// Check the managed profile selected by a stored Anthropic credential.
+    ///
+    /// A successful receipt verifies CLI status and directory routing only.
+    /// Model/effort support and identity after relogin require separate evidence.
+    pub async fn probe_cli_profile(
+        &self,
+        stored: &super::super::credential::Info,
+        executable: &Path,
+    ) -> Result<CliProfilePreflight, Error> {
+        if stored.integration_id().as_str() != Some("anthropic") {
+            return Err(Error::Rejected);
+        }
+        let credential = stored.secret().domain().map_err(|_| Error::Rejected)?;
+        let source = credential_source(&credential).ok_or(Error::Rejected)?;
+        let root = tokio::fs::canonicalize(&self.root)
+            .await
+            .map_err(|_| Error::Rejected)?;
+        let directory = profile_directory(&root, source)?;
+        cli::probe(executable, &directory).await
+    }
+
     async fn raw(&self, source: &str) -> Result<Option<String>, Error> {
         let directory = profile_directory(&self.root, source)?;
         if !entry(&directory, true).await? {
