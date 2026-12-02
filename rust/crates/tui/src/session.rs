@@ -2404,7 +2404,9 @@ impl App {
             Key::Wheel { .. } | Key::Click { .. }
                 if matches!(
                     self.modal,
-                    Modal::ConfirmYolo(..) | Modal::ConfirmDefaultYolo(..)
+                    Modal::ConfirmYolo(..)
+                        | Modal::ConfirmDefaultYolo(..)
+                        | Modal::SessionMemory(_)
                 ) =>
             {
                 key
@@ -11223,6 +11225,79 @@ mod tests {
         assert!(text.contains("1,000"));
         app.edit(Key::Escape, (100, 40));
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn session_memory_pointer_respects_the_painted_dialog() {
+        for size in [(100, 14), (56, 10)] {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_memory".into()),
+            );
+            app.draft.insert("keep this draft");
+            let panel = |app: &App| match &app.modal {
+                Modal::SessionMemory(memory) => memory.panel(size),
+                _ => panic!("expected Session memory"),
+            };
+            let rows = |app: &App| {
+                panel(app)
+                    .lines
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>()
+            };
+            app.run(Command::SessionMemory, size.0);
+            let before = rows(&app);
+            let bounds = panel(&app);
+            let body = bounds.y + 3;
+            app.edit(
+                Key::Wheel {
+                    up: false,
+                    row: body,
+                    col: bounds.x - 1,
+                },
+                size,
+            );
+            assert_eq!(rows(&app), before);
+            app.edit(
+                Key::Wheel {
+                    up: false,
+                    row: body,
+                    col: bounds.x + 4,
+                },
+                size,
+            );
+            assert_ne!(rows(&app), before);
+            app.edit(
+                Key::Click {
+                    row: body,
+                    col: bounds.x + 4,
+                },
+                size,
+            );
+            assert!(matches!(app.modal, Modal::SessionMemory(_)));
+            app.edit(
+                Key::Click {
+                    row: bounds.y + 1,
+                    col: bounds.x + bounds.width - 7,
+                },
+                size,
+            );
+            assert!(matches!(app.modal, Modal::None));
+            app.run(Command::SessionMemory, size.0);
+            app.edit(
+                Key::Click {
+                    row: body,
+                    col: bounds.x - 1,
+                },
+                size,
+            );
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(app.draft.text(), "keep this draft");
+        }
     }
 
     #[test]

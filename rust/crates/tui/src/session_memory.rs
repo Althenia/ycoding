@@ -6,6 +6,9 @@ use serde_json::Value;
 
 const VISITS: usize = 50_000;
 const MAX_DEPTH: usize = 32;
+const CLOSE_HINT: &str = "esc";
+const CLOSE_ROW: usize = 1;
+const CLOSE_RIGHT_INSET: usize = 4;
 const BODY_ROWS: usize = LABELS.len() + 8;
 const LABELS: [&str; 9] = [
     "Message / text + reasoning",
@@ -191,6 +194,30 @@ impl Memory {
     }
 
     pub(crate) fn key(&mut self, key: Key, messages: &[Value], size: (usize, usize)) -> bool {
+        let key = match key {
+            Key::Wheel { row, col, .. } | Key::Click { row, col } => {
+                let panel = self.panel(size);
+                let inside = (panel.x..panel.x + panel.width).contains(&col)
+                    && (panel.y..panel.y + panel.lines.len()).contains(&row);
+                match key {
+                    Key::Wheel { up, .. } if inside => {
+                        if up {
+                            Key::Up
+                        } else {
+                            Key::Down
+                        }
+                    }
+                    Key::Click { .. } => {
+                        let hint = panel.x + close_column(panel.width);
+                        return inside
+                            && !(row == panel.y + CLOSE_ROW
+                                && (hint..hint + CLOSE_HINT.len()).contains(&col));
+                    }
+                    _ => return true,
+                }
+            }
+            key => key,
+        };
         let viewport = viewport(size);
         let max = BODY_ROWS.saturating_sub(viewport);
         self.scroll = match key {
@@ -221,8 +248,8 @@ impl Memory {
                 vec![
                     (3, "Session memory".into(), style(TEXT, PANEL, true)),
                     (
-                        width.saturating_sub(7),
-                        "esc".into(),
+                        close_column(width),
+                        CLOSE_HINT.into(),
                         style(SUBDUED, PANEL, false),
                     ),
                 ],
@@ -265,6 +292,10 @@ impl Memory {
         }
         .centered(size)
     }
+}
+
+fn close_column(width: usize) -> usize {
+    width.saturating_sub(CLOSE_RIGHT_INSET + CLOSE_HINT.len())
 }
 
 fn viewport(size: (usize, usize)) -> usize {
