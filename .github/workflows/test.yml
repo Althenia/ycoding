@@ -443,7 +443,7 @@ jobs:
           fi
           diagnostics=$(mktemp)
           trap 'rm -f "$diagnostics"' EXIT
-          if cargo check --locked --manifest-path rust/Cargo.toml -p ycoding-desktop "${targets[@]}" --message-format=json-render-diagnostics > "$diagnostics"; then
+          if cargo check --locked --manifest-path rust/Cargo.toml -p ycoding-desktop "${targets[@]}" --message-format=json > "$diagnostics"; then
             exit 0
           else
             status=$?
