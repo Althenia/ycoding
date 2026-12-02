@@ -248,6 +248,11 @@ impl DraftEditor {
         ));
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn blocks_update_relaunch(&self) -> bool {
+        !self.text.is_empty() || !self.images.is_empty() || self.locked() || self.awaiting.is_some()
+    }
+
     pub fn locked(&self) -> bool {
         self.draft.is_some()
     }

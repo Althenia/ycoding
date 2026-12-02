@@ -334,7 +334,7 @@ enum Job {
         outcome: Result<Value, WorkspaceError>,
     },
     UpdateChecked(Result<ui::DesktopUpdate, crate::updates::Error>),
-    UpdateInstalled(Result<(), String>),
+    UpdateInstalled(Result<PathBuf, String>),
     BackendSettingsRead {
         token: u64,
         revision: u64,
@@ -436,7 +436,7 @@ async fn run(
             intent = commands.recv() => {
                 let Some(intent) = intent else { break; };
                 if matches!(&intent, Intent::Connect(_) | Intent::RetryConnection | Intent::Disconnect)
-                    && { let state = lock(&snapshot); state.desktop_update.installing || state.desktop_update.installed }
+                    && { let state = lock(&snapshot); state.desktop_update.installing || state.desktop_update.installed.is_some() }
                 {
                     continue;
                 }
@@ -771,7 +771,7 @@ async fn run(
                         let state = lock(&snapshot);
                         let updates = &state.desktop_update;
                         if state.page != ui::Page::Settings || updates.checking || updates.installing
-                            || updates.installed || updates.install_blocker(&state.connection.phase).is_some()
+                            || updates.installed.is_some() || updates.install_blocker(&state.connection.phase).is_some()
                         {
                             continue;
                         }
@@ -783,7 +783,7 @@ async fn run(
                         let lifecycle = lifecycle.clone();
                         jobs.spawn(async move {
                             let result = match lifecycle.disconnect().await {
-                                Ok(()) => crate::updates::install(&installed, APP_VERSION, &release).await.map_err(|error| error.to_string()),
+                                Ok(()) => crate::updates::install(&installed, APP_VERSION, &release).await.map(|()| installed).map_err(|error| error.to_string()),
                                 Err(_) => Err("The backend could not be disconnected. The update was not installed.".into()),
                             };
                             Job::UpdateInstalled(result)
@@ -1382,12 +1382,7 @@ async fn run(
                     }
                     Some(Ok(Job::UpdateInstalled(outcome))) => {
                         update(&snapshot, |state| {
-                            let updates = &mut state.desktop_update;
-                            updates.installing = false;
-                            match outcome {
-                                Ok(()) => updates.installed = true,
-                                Err(error) => updates.error = Some(error),
-                            }
+                            state.desktop_update.finish_install(outcome);
                         });
                     }
                     Some(Ok(Job::BackendSettingsRead { token, revision, outcome })) => {
