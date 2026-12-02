@@ -1,0 +1,254 @@
+use super::Error;
+use serde::Deserialize;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{fs, io::AsyncReadExt, process::Command, time::timeout};
+
+const CONFIG_DIRECTORY_VERSION: (u32, u32, u32) = (2, 1, 268);
+const MAX_OUTPUT: u64 = 8192;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Evidence that the selected CLI reported an authenticated claude.ai
+/// configuration directory. Its version does not establish inference support.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CliProfilePreflight {
+    version: (u32, u32, u32),
+}
+
+impl CliProfilePreflight {
+    pub fn version(self) -> (u32, u32, u32) {
+        self.version
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthStatus {
+    config_directory: PathBuf,
+    auth_method: String,
+    logged_in: Option<bool>,
+}
+
+fn version(output: &[u8]) -> Result<(u32, u32, u32), Error> {
+    let line = std::str::from_utf8(output)
+        .map_err(|_| Error::Rejected)?
+        .trim();
+    let numeric = line.strip_suffix(" (Claude Code)").unwrap_or(line);
+    let mut parts = numeric.split('.');
+    let mut next = || {
+        let part = parts.next().ok_or(Error::Rejected)?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::Rejected);
+        }
+        part.parse::<u32>().map_err(|_| Error::Rejected)
+    };
+    let version = (next()?, next()?, next()?);
+    if parts.next().is_some() || version < CONFIG_DIRECTORY_VERSION {
+        return Err(Error::Rejected);
+    }
+    Ok(version)
+}
+
+fn status(output: &[u8], directory: &Path) -> Result<(), Error> {
+    let status: AuthStatus = serde_json::from_slice(output).map_err(|_| Error::Rejected)?;
+    if status.config_directory.as_os_str() != directory.as_os_str()
+        || status.auth_method != "claude.ai"
+        || status.logged_in == Some(false)
+    {
+        return Err(Error::Rejected);
+    }
+    Ok(())
+}
+
+async fn check_directory(directory: &Path) -> Result<(), Error> {
+    if !directory.is_absolute()
+        || !fs::symlink_metadata(directory)
+            .await
+            .map_err(|_| Error::Rejected)?
+            .is_dir()
+        || fs::canonicalize(directory)
+            .await
+            .map_err(|_| Error::Rejected)?
+            .as_os_str()
+            != directory.as_os_str()
+    {
+        return Err(Error::Rejected);
+    }
+    Ok(())
+}
+
+async fn output(executable: &Path, directory: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+    timeout(COMMAND_TIMEOUT, async {
+        let mut child = Command::new(executable)
+            .args(args)
+            .current_dir(directory)
+            .env_clear()
+            .env("CLAUDE_CONFIG_DIR", directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| Error::Rejected)?;
+        let stdout = child.stdout.take().ok_or(Error::Rejected)?;
+        let mut output = Vec::new();
+        stdout
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| Error::Rejected)?;
+        if output.len() as u64 > MAX_OUTPUT
+            || !child.wait().await.map_err(|_| Error::Rejected)?.success()
+        {
+            return Err(Error::Rejected);
+        }
+        Ok(output)
+    })
+    .await
+    .map_err(|_| Error::Rejected)?
+}
+
+pub(super) async fn probe(
+    executable: &Path,
+    directory: &Path,
+) -> Result<CliProfilePreflight, Error> {
+    if !executable.is_absolute() {
+        return Err(Error::Rejected);
+    }
+    let executable = fs::canonicalize(executable)
+        .await
+        .map_err(|_| Error::Rejected)?;
+    if !fs::metadata(&executable)
+        .await
+        .map_err(|_| Error::Rejected)?
+        .is_file()
+    {
+        return Err(Error::Rejected);
+    }
+    check_directory(directory).await?;
+    let version = version(&output(&executable, directory, &["--version"]).await?)?;
+    check_directory(directory).await?;
+    status(
+        &output(&executable, directory, &["auth", "status"]).await?,
+        directory,
+    )?;
+    check_directory(directory).await?;
+    Ok(CliProfilePreflight { version })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "ycoding-profile-preflight-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&base).unwrap();
+            let base = base.canonicalize().unwrap();
+            std::fs::create_dir(base.join("profile")).unwrap();
+            Self(base)
+        }
+
+        fn executable(&self, status: &str) -> PathBuf {
+            let path = self.0.join("fixture-claude");
+            let script = format!(
+                r#"#!/bin/sh
+[ "$CLAUDE_CONFIG_DIR" = "$PWD" ] || exit 22
+[ -z "$ANTHROPIC_API_KEY" ] || exit 23
+case "$#" in
+  1) [ "$1" = "--version" ] || exit 24; printf '2.1.268 (Claude Code)\n' ;;
+  2) [ "$1" = auth ] && [ "$2" = status ] || exit 25
+{status}
+     ;;
+  *) exit 26 ;;
+esac
+"#
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MATCH: &str = r#"printf '{"configDirectory":"%s","authMethod":"claude.ai","loggedIn":true}\n' "$CLAUDE_CONFIG_DIR""#;
+
+    #[tokio::test]
+    async fn subprocess_requires_the_exact_profile_and_authentication_method() {
+        let fixture = Fixture::new();
+        let profile = fixture.0.join("profile");
+        let exe = fixture.executable(MATCH);
+        assert_eq!(probe(&exe, &profile).await.unwrap().version(), (2, 1, 268));
+        let alias = fixture.0.join("alias");
+        symlink(&profile, &alias).unwrap();
+        assert!(probe(&exe, &alias).await.is_err());
+        assert!(probe(Path::new("fixture-claude"), &profile).await.is_err());
+
+        let wrong_dir = MATCH.replace("$CLAUDE_CONFIG_DIR", "$CLAUDE_CONFIG_DIR/../profile");
+        let wrong_method = MATCH.replace("claude.ai", "oauth_token");
+        let contradictory = MATCH.replace("true", "false");
+        let unauthenticated = format!("{MATCH}\nexit 1");
+        let oversize = format!("{MATCH}\nprintf '{}'", "x".repeat(MAX_OUTPUT as usize));
+        for script in [
+            wrong_dir,
+            wrong_method,
+            contradictory,
+            unauthenticated,
+            oversize,
+        ] {
+            assert!(probe(&fixture.executable(&script), &profile).await.is_err());
+        }
+    }
+
+    #[test]
+    fn parser_requires_a_supported_version_and_complete_unambiguous_status() {
+        for input in [
+            b"2.1.267".as_slice(),
+            b"2.1",
+            b"2.1.268-dev",
+            b"2.1.268 2.1.269",
+            b"\xff",
+        ] {
+            assert!(version(input).is_err());
+        }
+        let directory = Path::new("/profile");
+        for input in [
+            r#"{"authMethod":"claude.ai"}"#,
+            r#"{"configDirectory":"/profile","authMethod":"none"}"#,
+            r#"{"configDirectory":"/profile","authMethod":"api_key"}"#,
+            r#"{"configDirectory":"/profile","authMethod":"api_key_helper"}"#,
+            r#"{"configDirectory":"/profile","authMethod":"third_party"}"#,
+            r#"{"configDirectory":"/profile","configDirectory":"/profile","authMethod":"claude.ai"}"#,
+            r#"{"configDirectory":"/profile","authMethod":"claude.ai"}{}"#,
+        ] {
+            assert!(status(input.as_bytes(), directory).is_err());
+        }
+        assert!(
+            status(
+                br#"{"configDirectory":"/profile","authMethod":"claude.ai"}"#,
+                directory
+            )
+            .is_ok()
+        );
+    }
+}

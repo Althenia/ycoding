@@ -599,6 +599,10 @@ impl Local {
                 Unresolved::other(error("provider.auth", "Provider account is unavailable"))
             })?
         };
+        if let Some(connection) = &connection {
+            crate::resources::auth::claude::ensure_inference_profile(connection)
+                .map_err(|cause| Unresolved::other(error("model.profile", &cause.to_string())))?;
+        }
         let resolved = model::resolve_catalog(&catalog, selection, saved, connection.as_ref())
             .map_err(|cause| {
                 let selected = catalog.get(
@@ -4525,6 +4529,10 @@ fn model_resolution_error(
                 ],
                 "",
             ),
+        ),
+        model::Error::ClaudeCliUnavailable => (
+            "model.unsupported",
+            crate::resources::auth::claude::CLI_REQUIRED.into(),
         ),
         model::Error::ProfileUnavailable => (
             "model.profile",

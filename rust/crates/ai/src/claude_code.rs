@@ -9,10 +9,7 @@ use crate::{
     route::{Executor, Prepared, Protocol, Route, StreamParser},
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use ring::{
-    digest,
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -23,14 +20,11 @@ use ycoding_schema::{
     JsonValue, LosslessString, provider, provider_usage::Observation, schema::NonNegativeInt,
 };
 
-pub const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
-const BILLING: &str = "x-anthropic-billing-header";
 const INTERLEAVED: &str = "interleaved-thinking-2025-05-14";
 const LONG_CONTEXT: &str = "context-1m-2025-08-07";
 const ADVISOR_TOOL: &str = "advisor-tool-2026-03-01";
 const EXTENDED_CACHE_TTL: &str = "extended-cache-ttl-2025-04-11";
 const THINKING_BINDING: &str = "thinking-binding-controls-2026-08-01";
-const CLAUDE_CODE_RUNTIME_VERSION: &str = "v26.3.0";
 pub const RECONNECT: &str = "Claude profile requires reconnect. Sign in to this profile again.";
 
 #[derive(Clone, Debug)]
@@ -44,7 +38,6 @@ pub struct ObservationError;
 
 pub trait Account: Send + Sync {
     fn resolve(&self, force_refresh: bool) -> Resolution<'_>;
-    fn billing_sample(&self, session: &str) -> Option<LosslessString>;
     fn observe(&self, observation: Observation) -> Result<(), ObservationError>;
     fn profile_source(&self) -> Option<String> {
         None
@@ -76,21 +69,12 @@ pub fn reconnect() -> Error {
 
 #[derive(Clone, Debug)]
 pub struct Settings {
-    pub version: String,
-    pub entrypoint: String,
-    pub user_agent: String,
     pub beta_flags: String,
     pub debug_file: Option<std::path::PathBuf>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        let version = std::env::var("ANTHROPIC_CLI_VERSION").unwrap_or_else(|_| "2.1.316".into());
         Self {
-            user_agent: std::env::var("ANTHROPIC_USER_AGENT")
-                .unwrap_or_else(|_| format!("claude-cli/{version} (external, sdk-cli)")),
-            version,
-            entrypoint: std::env::var("CLAUDE_CODE_ENTRYPOINT")
-                .unwrap_or_else(|_| "sdk-cli".into()),
             beta_flags: std::env::var("ANTHROPIC_BETA_FLAGS").unwrap_or_default(),
             debug_file: std::env::var("CLAUDE_AUTH_DEBUG")
                 .ok()
@@ -115,7 +99,6 @@ pub fn model_betas(
     excluded: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut values = vec![
-        "claude-code-20250219",
         "oauth-2025-04-20",
         INTERLEAVED,
         "context-management-2025-06-27",
@@ -218,64 +201,16 @@ fn headers_for_body(
     })
     .collect();
     let request_id = uuid()?;
-    let session = ["x-ycoding-session", "x-session-id"]
-        .iter()
-        .find_map(|name| {
-            headers
-                .get(*name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        })
-        .unwrap_or(fallback_session()?);
     for (name, value) in [
         ("anthropic-version", "2023-06-01".to_owned()),
         ("anthropic-beta", betas.join(",")),
-        ("anthropic-dangerous-direct-browser-access", "true".into()),
-        ("x-app", "cli".into()),
-        ("user-agent", settings.user_agent.clone()),
         ("x-client-request-id", request_id),
-        ("x-claude-code-session-id", session),
     ] {
         headers.insert(
             HeaderName::from_static(name),
             HeaderValue::from_str(&value)
                 .map_err(|_| Error::invalid("Invalid Claude request header"))?,
         );
-    }
-    for (name, value) in [
-        (
-            "x-stainless-arch",
-            if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else if cfg!(target_arch = "x86_64") {
-                "x64"
-            } else {
-                std::env::consts::ARCH
-            },
-        ),
-        ("x-stainless-lang", "js"),
-        (
-            "x-stainless-os",
-            if cfg!(target_os = "macos") {
-                "MacOS"
-            } else if cfg!(target_os = "windows") {
-                "win32"
-            } else {
-                std::env::consts::OS
-            },
-        ),
-        ("x-stainless-package-version", "0.128.0"),
-        ("x-stainless-retry-count", "0"),
-        ("x-stainless-runtime", "node"),
-        ("x-stainless-runtime-version", CLAUDE_CODE_RUNTIME_VERSION),
-        ("x-stainless-timeout", "600"),
-    ] {
-        if !headers.contains_key(name) {
-            headers.insert(
-                HeaderName::from_static(name),
-                HeaderValue::from_static(value),
-            );
-        }
     }
     headers.remove("x-api-key");
     Auth::bearer(Credential::resolved(None, credentials.access_token.clone())).apply(Input {
@@ -390,135 +325,11 @@ fn latched_betas(
     betas
 }
 
-pub fn billing_sample(text: &LosslessString) -> LosslessString {
-    let units: Vec<_> = text.code_units().take(21).collect();
-    LosslessString::from_utf16(
-        [4, 7, 20]
-            .map(|index| units.get(index).copied().unwrap_or(b'0' as u16))
-            .to_vec(),
-    )
-}
-
-pub fn transform_body(
-    mut body: JsonValue,
-    settings: &Settings,
-    sample: Option<&LosslessString>,
-) -> JsonValue {
-    let messages = get(&body, "messages").and_then(json::array).unwrap_or(&[]);
-    let text = messages
-        .iter()
-        .find(|message| {
-            get(message, "role").and_then(json::text) == Some("user")
-                && get(message, "isMeta").and_then(json::boolean) != Some(true)
-        })
-        .and_then(|message| get(message, "content"))
-        .and_then(|content| {
-            json::string(content).or_else(|| {
-                json::array(content)?
-                    .iter()
-                    .find(|block| get(block, "type").and_then(json::text) == Some("text"))
-                    .and_then(|block| get(block, "text"))
-                    .and_then(json::string)
-            })
-        })
-        .cloned()
-        .unwrap_or_default();
-    let sample = sample.cloned().unwrap_or_else(|| billing_sample(&text));
-    let sample = String::from_utf16_lossy(&sample.code_units().collect::<Vec<_>>());
-    let hash = digest::digest(
-        &digest::SHA256,
-        format!("59cf53e54c78{sample}{}", settings.version).as_bytes(),
-    );
-    let suffix = format!("{:02x}{:x}", hash.as_ref()[0], hash.as_ref()[1] >> 4);
-    let mut system = vec![json::object([
-        ("type", s("text")),
-        (
-            "text",
-            s(format!(
-                "{BILLING}: cc_version={}.{suffix}; cc_entrypoint={};",
-                settings.version, settings.entrypoint
-            )),
-        ),
-    ])];
-    for entry in get(&body, "system").and_then(json::array).unwrap_or(&[]) {
-        let text = get(entry, "text").and_then(json::string);
-        if get(entry, "type").and_then(json::text) == Some("text")
-            && text.is_some_and(|text| starts_with(text, BILLING))
-        {
-            continue;
-        }
-        if get(entry, "type").and_then(json::text) == Some("text")
-            && let Some(text) =
-                text.filter(|text| starts_with(text, IDENTITY) && text.len() > IDENTITY.len())
-        {
-            let mut identity = json::remove(entry, &["cache_control"]);
-            json::set(&mut identity, "text", s(IDENTITY));
-            system.push(identity);
-            let rest = LosslessString::from_utf16(
-                text.code_units()
-                    .skip(IDENTITY.len())
-                    .skip_while(|unit| *unit == 10)
-                    .collect(),
-            );
-            if !rest.is_empty() {
-                let mut remaining = entry.clone();
-                json::set(&mut remaining, "text", s(rest));
-                system.push(remaining);
-            }
-            continue;
-        }
-        system.push(entry.clone());
-    }
-    if !system
-        .iter()
-        .any(|entry| get(entry, "text").and_then(json::text) == Some(IDENTITY))
-    {
-        system.insert(
-            1,
-            json::object([("type", s("text")), ("text", s(IDENTITY))]),
-        );
-    }
-    let kept: Vec<_> = system
-        .iter()
-        .filter(|entry| {
-            get(entry, "text")
-                .and_then(json::string)
-                .is_some_and(|text| starts_with(text, BILLING) || starts_with(text, IDENTITY))
-        })
-        .cloned()
-        .collect();
-    let moved: Vec<_> = system
-        .iter()
-        .filter(|entry| {
-            get(entry, "text")
-                .and_then(json::string)
-                .is_some_and(|text| !text.is_empty())
-                && !kept.contains(entry)
-        })
-        .cloned()
-        .collect();
+pub fn transform_body(mut body: JsonValue) -> JsonValue {
     let mut messages = get(&body, "messages")
         .and_then(json::array)
         .unwrap_or(&[])
         .to_vec();
-    if !moved.is_empty()
-        && let Some(first) = messages
-            .iter_mut()
-            .find(|message| get(message, "role").and_then(json::text) == Some("user"))
-    {
-        let mut content = moved;
-        match get(first, "content") {
-            Some(JsonValue::String(text)) => content.push(json::object([
-                ("type", s("text")),
-                ("text", s(text.clone())),
-            ])),
-            Some(JsonValue::Array(blocks)) => content.extend(blocks.clone()),
-            _ => {}
-        }
-        json::set(first, "content", JsonValue::Array(content));
-        system = kept;
-    }
-    json::set(&mut body, "system", JsonValue::Array(system));
     if get(&body, "model")
         .and_then(json::text)
         .is_some_and(|model| model.to_lowercase().contains("haiku"))
@@ -593,12 +404,6 @@ fn prefix_name(value: &mut JsonValue) {
             )),
         );
     }
-}
-
-fn starts_with(text: &LosslessString, prefix: &str) -> bool {
-    text.code_units()
-        .take(prefix.encode_utf16().count())
-        .eq(prefix.encode_utf16())
 }
 
 pub fn repair_pairs(messages: Vec<JsonValue>) -> Vec<JsonValue> {
@@ -714,39 +519,8 @@ impl Protocol for ClaudeCode {
     fn lower(&self, request: &Request) -> Result<JsonValue, Error> {
         crate::anthropic::lower(request)
     }
-    fn wire_body(&self, request: &Request, body: JsonValue) -> Result<JsonValue, Error> {
-        let session = request_session(request);
-        let sample = session
-            .as_deref()
-            .and_then(|session| self.account.billing_sample(session));
-        let mut body = transform_body(body, &self.settings, sample.as_ref());
-        if let Some(source) = self.account.profile_source() {
-            let session = match session {
-                Some(session) => session,
-                None => fallback_session()?,
-            };
-            let device = digest::digest(
-                &digest::SHA256,
-                format!("ycoding-claude-code-device:{source}").as_bytes(),
-            );
-            let device: String = device
-                .as_ref()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let identity = format!(
-                "{{\"device_id\":{},\"account_uuid\":\"\",\"session_id\":{}}}",
-                ycoding_schema::stringify_json(&s(device)),
-                ycoding_schema::stringify_json(&s(session)),
-            );
-            let mut metadata = get(&body, "metadata")
-                .filter(|value| matches!(value, JsonValue::Object(_)))
-                .cloned()
-                .unwrap_or_else(json::empty);
-            json::set(&mut metadata, "user_id", s(identity));
-            json::set(&mut body, "metadata", metadata);
-        }
-        Ok(body)
+    fn wire_body(&self, _request: &Request, body: JsonValue) -> Result<JsonValue, Error> {
+        Ok(transform_body(body))
     }
     fn parser(&self, request: &Request) -> Box<dyn StreamParser> {
         Box::new(Parser(AnthropicMessages.parser(request)))

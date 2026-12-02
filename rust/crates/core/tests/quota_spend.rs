@@ -60,7 +60,7 @@ fn local_spend_uses_local_calendar_day_filters_invalid_costs_and_never_invents_t
             ))
             .collect::<Vec<_>>(),
         [
-            ("anthropic".into(), "Claude".into(), Some(0.0)),
+            ("anthropic".into(), "Anthropic".into(), Some(0.0)),
             ("openai".into(), "Openai".into(), Some(3.0)),
             ("opencode".into(), "OpenCode Zen".into(), Some(10.0)),
             ("opencode-go".into(), "OpenCode Go".into(), Some(0.0)),

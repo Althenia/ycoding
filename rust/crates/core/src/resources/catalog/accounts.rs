@@ -93,11 +93,21 @@ impl AccountCatalog {
                 record.models.clear();
             }
         }
+        let anthropic = provider::Id("anthropic".into());
+        if catalog.provider_permitted(&anthropic) {
+            for selected in &saved {
+                if auth::claude::ensure_inference_profile(selected).is_err() {
+                    catalog.account_update(selected, anthropic.clone(), Vec::new());
+                }
+            }
+        }
         for inventory in &self.accounts {
-            if !saved.iter().any(|current| {
-                current.id() == inventory.selected.id()
-                    && current.account_generation() == inventory.selected.account_generation()
-            }) {
+            if auth::claude::ensure_inference_profile(&inventory.selected).is_err()
+                || !saved.iter().any(|current| {
+                    current.id() == inventory.selected.id()
+                        && current.account_generation() == inventory.selected.account_generation()
+                })
+            {
                 continue;
             }
             for record in &inventory.providers {
@@ -221,8 +231,9 @@ impl AccountCatalog {
         let mut next = Vec::new();
         let mut diagnostics = Vec::new();
         if catalog.provider_permitted(&provider::Id("anthropic".into()))
-            && let Some(claude) = &self.claude
-            && claude.accounts(now).await.is_err()
+            && saved
+                .iter()
+                .any(|selected| auth::claude::ensure_inference_profile(selected).is_err())
         {
             diagnostics.push(DiscoveryDiagnostic {
                 provider_id: provider::Id("anthropic".into()),
@@ -237,7 +248,9 @@ impl AccountCatalog {
             {
                 continue;
             }
-            if !catalog.provider_permitted(&provider::Id(integration.into())) {
+            if !catalog.provider_permitted(&provider::Id(integration.into()))
+                || auth::claude::ensure_inference_profile(selected).is_err()
+            {
                 continue;
             }
             let prepared = self

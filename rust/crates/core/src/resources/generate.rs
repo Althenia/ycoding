@@ -147,9 +147,14 @@ impl Service {
         let snapshot = match connection {
             Some(connection) => Some(
                 self.integrations
-                    .snapshot(connection, chrono::Utc::now().timestamp_millis())
+                    .snapshot_for_inference(connection, chrono::Utc::now().timestamp_millis())
                     .await
-                    .map_err(|_| unavailable("Generation credentials are unavailable"))?,
+                    .map_err(|error| match error {
+                        super::credential::Error::ClaudeCliUnavailable => {
+                            unavailable(super::auth::claude::CLI_REQUIRED)
+                        }
+                        _ => unavailable("Generation credentials are unavailable"),
+                    })?,
             ),
             None => None,
         };

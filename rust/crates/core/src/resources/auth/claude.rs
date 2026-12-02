@@ -22,6 +22,10 @@ use tokio::{
 };
 use ycoding_store::resources::Secret;
 
+mod cli;
+
+pub use cli::CliProfilePreflight;
+
 #[derive(Clone, PartialEq)]
 pub struct Credentials {
     pub access_token: String,
@@ -73,6 +77,24 @@ impl fmt::Debug for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ClaudeAccount([redacted])")
     }
+}
+
+pub const CLI_REQUIRED: &str = "Claude Code account requires a verified CLI model capability. Select an Anthropic API-key profile for direct requests.";
+
+pub(crate) fn ensure_inference_profile(
+    stored: &super::super::credential::Info,
+) -> Result<(), super::super::credential::Error> {
+    use super::super::credential::Error;
+    use ycoding_schema::credential::Value;
+    if stored.integration_id().as_str() == Some("anthropic")
+        && matches!(
+            stored.secret().domain().map_err(|_| Error::InvalidCredential)?,
+            Value::OAuth(value) if value.method_id.as_lossless().as_str() == Some("claude-code")
+        )
+    {
+        return Err(Error::ClaudeCliUnavailable);
+    }
+    Ok(())
 }
 
 pub fn profile_directory(root: &Path, source: &str) -> Result<PathBuf, Error> {
@@ -251,6 +273,27 @@ impl Source {
             },
         )
     }
+    /// Check the managed profile selected by a stored Anthropic credential.
+    ///
+    /// A successful receipt verifies CLI status and directory routing only.
+    /// Model/effort support and identity after relogin require separate evidence.
+    pub async fn probe_cli_profile(
+        &self,
+        stored: &super::super::credential::Info,
+        executable: &Path,
+    ) -> Result<CliProfilePreflight, Error> {
+        if stored.integration_id().as_str() != Some("anthropic") {
+            return Err(Error::Rejected);
+        }
+        let credential = stored.secret().domain().map_err(|_| Error::Rejected)?;
+        let source = credential_source(&credential).ok_or(Error::Rejected)?;
+        let root = tokio::fs::canonicalize(&self.root)
+            .await
+            .map_err(|_| Error::Rejected)?;
+        let directory = profile_directory(&root, source)?;
+        cli::probe(executable, &directory).await
+    }
+
     async fn raw(&self, source: &str) -> Result<Option<String>, Error> {
         let directory = profile_directory(&self.root, source)?;
         if !entry(&directory, true).await? {

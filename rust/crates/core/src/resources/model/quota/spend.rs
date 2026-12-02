@@ -32,7 +32,7 @@ pub fn local_spend_snapshots(rows: &[LocalSpendRow], now: i64) -> Result<Vec<Sna
             let label = match provider.0.as_str() {
                 Some("opencode") => "OpenCode Zen",
                 Some("opencode-go") => "OpenCode Go",
-                Some("anthropic") => "Claude",
+                Some("anthropic") => "Anthropic",
                 Some("openai") => "Openai",
                 Some("xai") => "Xai",
                 _ => unreachable!(),
