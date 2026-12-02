@@ -13,7 +13,7 @@ use ycoding_client::{Client, Location, Scope};
 
 const BUILT_IN: &[(&str, &str)] = &[
     ("openai", "OpenAI"),
-    ("anthropic", "Claude"),
+    ("anthropic", "Anthropic"),
     ("openrouter", "OpenRouter"),
 ];
 const CUSTOM: &str = "Custom OpenAI-compatible Endpoint";
@@ -180,7 +180,7 @@ fn list_items(connect: &Connect) -> Vec<Item> {
             let linked = integration["connections"]
                 .as_array()
                 .is_some_and(|list| !list.is_empty());
-            item(name(integration))
+            let mut row = item(name(integration))
                 .footer(if linked {
                     format!("Linked · {}", summary(integration))
                 } else {
@@ -190,7 +190,11 @@ fn list_items(connect: &Connect) -> Vec<Item> {
                     Glyph::Connected
                 } else {
                     Glyph::Disabled
-                }))
+                }));
+            if wire::field(integration, "id") == Some("anthropic") {
+                row.keywords = "Claude Claude Code".into();
+            }
+            row
         })
         .collect::<Vec<_>>();
     items.push(item(CUSTOM).describe("Configure an OpenAI-compatible provider"));
@@ -853,5 +857,39 @@ fn current(app: &mut App) -> Option<&mut Connect> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_displays_anthropic_and_searches_the_claude_alias() {
+        let connect = Connect {
+            ids: Some(vec!["openai".into(), "anthropic".into()]),
+            integrations: vec![
+                json!({"id":"openai","methods":[{"type":"key"}]}),
+                json!({"id":"anthropic","name":"Claude","methods":[{"type":"oauth","id":"claude-code","label":"Claude Code account"}]}),
+            ],
+            ..Connect::default()
+        };
+        let items = list_items(&connect);
+        assert_eq!(items[1].title, "Anthropic");
+        assert_eq!(
+            methods(&connect.integrations[1])[0]["label"],
+            "Claude Code account"
+        );
+        let size = (90, 24);
+        let spec = spec("Connect a service", &items);
+        let mut select = List::default();
+        for key in "Claude".chars().map(Key::Char) {
+            select.key(key, &spec, size);
+        }
+        assert!(matches!(
+            select.key(Key::Enter, &spec, size),
+            Outcome::Submit(1)
+        ));
+        assert_eq!(catalog(&connect)[1]["id"], "anthropic");
     }
 }
