@@ -1,0 +1,7 @@
+{
+  "source": "Before table.\n\n| **Step** | Result | Duration |\n| :--- | :---: | ---: |\n| 1 | [🧪 proof](https://example.test/results) | `42 ms` |\n| 2 | ~~old~~ | |\n\nAfter table.",
+  "alignment": ["left", "center", "right"],
+  "header": ["Step", "Result", "Duration"],
+  "rows": [["1", "🧪 proof", "42 ms"], ["2", "old", ""]],
+  "href": "https://example.test/results"
+}

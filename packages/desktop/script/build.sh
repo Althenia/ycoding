@@ -26,5 +26,11 @@ for name in MODELS_DEV_API_JSON YCODING_MACOS_SIGNING_IDENTITY YCODING_MACOS_SIG
     exit 1
   fi
 done
+if [ -n "${RELEASE_VERSION:-}" ] && printf '%s\n' "${RELEASE_VERSION%%[-+]*}" | LC_ALL=C awk -F . '
+  $1 > 0 || $2 >= 14 { native = 1 }
+  END { exit !native }
+'; then
+  exec /bin/sh "$here/script/build-native.sh" "$@"
+fi
 cd "$here"
 exec bun run script/build.ts "$@"

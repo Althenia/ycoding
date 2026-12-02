@@ -1,0 +1,710 @@
+use std::future::{Future, pending};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::backend::{Backend, BackendError, OwnedProcess};
+use crate::client::{
+    Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFactory, Endpoint, Health,
+};
+use crate::preferences::Mode;
+
+pub use crate::preferences::{Selection, SharedOrigin};
+
+const STARTUP: Duration = Duration::from_secs(30);
+const HEALTH: Duration = Duration::from_secs(5);
+const FIRST_EVENT: Duration = Duration::from_secs(2);
+const NATIVE_RETIREMENT: Duration = Duration::from_secs(10);
+const RECONNECT_DELAYS_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
+const RENDER_EVENT_BYTES: usize = 16_384;
+
+pub type Revision = u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ready {
+    pub revision: Revision,
+    pub mode: Mode,
+    pub version: String,
+    pub pid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Connecting { mode: Mode },
+    Reconnecting { mode: Mode },
+    Disconnecting { mode: Mode },
+    Failed { mode: Mode, error: LifecycleError },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Native(String),
+    Resync,
+}
+
+pub enum Notice {
+    State(State),
+    Ready {
+        ready: Ready,
+        client: Arc<dyn Client>,
+    },
+    Event {
+        revision: Revision,
+        event: Event,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LifecycleError {
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("The backend connection was cancelled.")]
+    Cancelled,
+    #[error("Timed out connecting to the backend. Check the backend and retry.")]
+    Timeout,
+    #[error("The backend did not return valid native health information.")]
+    Health,
+    #[error("The private backend health PID does not match the process Desktop started.")]
+    Ownership,
+    #[error(
+        "The bundled runtime's reported version does not match this Desktop release. Reinstall Desktop."
+    )]
+    Version,
+    #[error("The native event subscription did not confirm the backend from the health check.")]
+    FirstEvent,
+    #[error("The native event stream disconnected. Check the backend and try again.")]
+    Stream,
+    #[error(
+        "Could not confirm that the previous backend connection closed. Close Desktop before connecting again."
+    )]
+    NativeRetirement,
+    #[error("The Desktop connection owner is unavailable.")]
+    Worker,
+}
+
+type Reply = oneshot::Sender<Result<(), LifecycleError>>;
+
+enum Command {
+    Connect(Selection, Reply),
+    Disconnect(Reply),
+}
+
+pub struct Lifecycle {
+    commands: mpsc::Sender<Command>,
+    worker: JoinHandle<Result<(), LifecycleError>>,
+}
+
+impl Lifecycle {
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        factory: Arc<dyn ClientFactory>,
+        publish: impl Fn(Notice) + Send + 'static,
+    ) -> Self {
+        Self::start(
+            backend,
+            factory,
+            || shared_password(|name| std::env::var(name).ok()),
+            publish,
+        )
+    }
+
+    fn start(
+        backend: Arc<dyn Backend>,
+        factory: Arc<dyn ClientFactory>,
+        password: impl Fn() -> Option<String> + Send + 'static,
+        publish: impl Fn(Notice) + Send + 'static,
+    ) -> Self {
+        let (commands, receiver) = mpsc::channel(16);
+        let worker = tokio::spawn(async move {
+            Owner {
+                backend,
+                factory,
+                password,
+                publish,
+                commands: receiver,
+                revision: 0,
+            }
+            .run()
+            .await
+        });
+        Self { commands, worker }
+    }
+
+    pub async fn connect(&self, selection: Selection) -> Result<(), LifecycleError> {
+        self.command(|reply| Command::Connect(selection, reply))
+            .await
+    }
+
+    pub async fn disconnect(&self) -> Result<(), LifecycleError> {
+        self.command(Command::Disconnect).await
+    }
+
+    pub async fn shutdown(self) -> Result<(), LifecycleError> {
+        drop(self.commands);
+        self.worker.await.map_err(|_| LifecycleError::Worker)?
+    }
+
+    async fn command(&self, make: impl FnOnce(Reply) -> Command) -> Result<(), LifecycleError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(make(reply))
+            .await
+            .map_err(|_| LifecycleError::Worker)?;
+        receive.await.map_err(|_| LifecycleError::Worker)?
+    }
+}
+
+fn shared_password(mut get: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    ["YCODING_PASSWORD", "YCODING_SERVER_PASSWORD"]
+        .into_iter()
+        .find_map(|key| get(key).filter(|secret| !secret.is_empty()))
+}
+
+struct Owner<A, P> {
+    backend: Arc<dyn Backend>,
+    factory: Arc<dyn ClientFactory>,
+    password: A,
+    publish: P,
+    commands: mpsc::Receiver<Command>,
+    revision: Revision,
+}
+
+#[derive(Default)]
+struct Attempt {
+    process: Option<Box<dyn OwnedProcess>>,
+    private: Option<Arc<Endpoint>>,
+    lifetime: Cancellation,
+    acquiring: Option<JoinHandle<Result<Acquisition, ClientError>>>,
+    client: Option<Arc<dyn Client>>,
+    closing: Option<JoinHandle<Result<(), LifecycleError>>>,
+    native_uncertain: bool,
+}
+
+impl Attempt {
+    fn is_lost(&mut self) -> bool {
+        self.process
+            .as_mut()
+            .is_some_and(|process| process.is_lost())
+    }
+
+    async fn close_native(&mut self) -> Result<(), LifecycleError> {
+        if self.native_uncertain {
+            return Err(LifecycleError::NativeRetirement);
+        }
+        let (acquiring, client) = (self.acquiring.take(), self.client.take());
+        if acquiring.is_none() && client.is_none() {
+            return Ok(());
+        }
+        let mut closing = tokio::spawn(async move {
+            let client = if let Some(acquiring) = acquiring {
+                match acquiring.await {
+                    Ok(Ok(acquired)) => Some(acquired.client),
+                    Ok(Err(ClientError::Close)) | Err(_) => {
+                        return Err(LifecycleError::NativeRetirement);
+                    }
+                    Ok(Err(_)) => None,
+                }
+            } else {
+                client
+            };
+            if let Some(client) = client {
+                client
+                    .close()
+                    .await
+                    .map_err(|_| LifecycleError::NativeRetirement)?;
+            }
+            Ok(())
+        });
+        match tokio::time::timeout(NATIVE_RETIREMENT, &mut closing).await {
+            Ok(result) => result.map_err(|_| LifecycleError::NativeRetirement)?,
+            Err(_) => {
+                self.closing = Some(closing);
+                Err(LifecycleError::NativeRetirement)
+            }
+        }
+    }
+
+    async fn retire(&mut self, reconnect: bool) -> Result<(), LifecycleError> {
+        self.lifetime.cancel();
+        if reconnect {
+            if let Err(error) = self.close_native().await {
+                if let Err(LifecycleError::Backend(BackendError::Unconfirmed)) =
+                    self.stop_child().await
+                {
+                    return Err(BackendError::Unconfirmed.into());
+                }
+                return Err(error);
+            }
+            self.lifetime = Cancellation::default();
+            return Ok(());
+        }
+        self.private = None;
+        let mut process = self.process.take();
+        let (native, child) = tokio::join!(self.close_native(), async {
+            match process.as_mut() {
+                Some(process) => process.retire().await,
+                None => Ok(()),
+            }
+        });
+        if child == Err(BackendError::Unconfirmed) {
+            self.process = process;
+            return Err(BackendError::Unconfirmed.into());
+        }
+        native.and(child.map_err(LifecycleError::from))
+    }
+
+    async fn stop_child(&mut self) -> Result<(), LifecycleError> {
+        self.private = None;
+        if let Some(mut process) = self.process.take() {
+            let result = process.retire().await;
+            if result == Err(BackendError::Unconfirmed) {
+                self.process = Some(process);
+            }
+            result?;
+        }
+        Ok(())
+    }
+}
+
+enum End {
+    Command(Option<Command>),
+    Failure(LifecycleError),
+    Interrupted,
+}
+
+impl<E> From<E> for End
+where
+    LifecycleError: From<E>,
+{
+    fn from(error: E) -> Self {
+        Self::Failure(error.into())
+    }
+}
+
+impl<A, P> Owner<A, P>
+where
+    A: Fn() -> Option<String>,
+    P: Fn(Notice),
+{
+    async fn run(mut self) -> Result<(), LifecycleError> {
+        self.state(State::Idle);
+        let mut blocked = None;
+        let mut confirmed_failure = None;
+        let mut next = self.commands.recv().await;
+        while let Some(command) = next {
+            if self.commands.is_closed() {
+                break;
+            }
+            if let Some((error, _retained)) = &blocked {
+                let reply = match command {
+                    Command::Connect(_, reply) | Command::Disconnect(reply) => reply,
+                };
+                let _ = reply.send(Err(*error));
+                next = self.commands.recv().await;
+                continue;
+            }
+            match command {
+                Command::Disconnect(reply) => {
+                    if confirmed_failure.is_none() {
+                        self.state(State::Idle);
+                    }
+                    let _ = reply.send(confirmed_failure.map_or(Ok(()), Err));
+                    next = self.commands.recv().await;
+                }
+                Command::Connect(selection, reply) => {
+                    let mode = selection.mode();
+                    let mut reply = Some(reply);
+                    let mut attempt = Attempt::default();
+                    confirmed_failure = None;
+                    self.state(State::Connecting { mode });
+                    let mut reconnecting = None;
+                    loop {
+                        let end = self
+                            .drive(&selection, &mut attempt, &mut reply, reconnecting)
+                            .await;
+                        attempt.lifetime.cancel();
+                        let replacement_mode = match &end {
+                            End::Command(Some(Command::Connect(selection, _))) => {
+                                Some(selection.mode())
+                            }
+                            _ => None,
+                        };
+                        let reconnect = match end {
+                            End::Interrupted => Some(0),
+                            End::Failure(
+                                LifecycleError::Timeout
+                                | LifecycleError::FirstEvent
+                                | LifecycleError::Client(ClientError::Unavailable),
+                            ) => reconnecting
+                                .map(|step| (step + 1).min(RECONNECT_DELAYS_MS.len() - 1)),
+                            _ => None,
+                        };
+                        let error = match &end {
+                            End::Interrupted => {
+                                self.state(State::Reconnecting { mode });
+                                LifecycleError::Stream
+                            }
+                            End::Failure(error) => {
+                                if reconnect.is_none() {
+                                    self.state(State::Failed {
+                                        mode,
+                                        error: *error,
+                                    });
+                                }
+                                *error
+                            }
+                            End::Command(_) => {
+                                self.state(State::Disconnecting { mode });
+                                LifecycleError::Cancelled
+                            }
+                        };
+                        let result = attempt.retire(reconnect.is_some()).await;
+                        let stopped = BackendError::Stopped.into();
+                        if error == stopped || result == Err(stopped) {
+                            confirmed_failure = Some(stopped);
+                            if error != stopped && replacement_mode.is_none() {
+                                self.state(State::Failed {
+                                    mode,
+                                    error: stopped,
+                                });
+                            }
+                        }
+                        if let Err(retirement) = result
+                            && retirement != stopped
+                        {
+                            self.state(State::Failed {
+                                mode: replacement_mode.unwrap_or(mode),
+                                error: retirement,
+                            });
+                            if let Some(reply) = reply.take() {
+                                let _ = reply.send(Err(retirement));
+                            }
+                            blocked = Some((retirement, attempt));
+                        } else if reconnect.is_some() {
+                            reconnecting = reconnect;
+                            continue;
+                        } else if let Some(reply) = reply.take() {
+                            let _ = reply.send(Err(error));
+                        }
+                        next = match end {
+                            End::Command(command) => command,
+                            _ => self.commands.recv().await,
+                        };
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((error, _retained)) = blocked {
+            Err(error)
+        } else if let Some(error) = confirmed_failure {
+            Err(error)
+        } else {
+            self.state(State::Idle);
+            Ok(())
+        }
+    }
+
+    async fn drive(
+        &mut self,
+        selection: &Selection,
+        attempt: &mut Attempt,
+        reply: &mut Option<Reply>,
+        reconnecting: Option<usize>,
+    ) -> End {
+        if let Some(step) = reconnecting {
+            let delay = Duration::from_millis(RECONNECT_DELAYS_MS[step]);
+            if let Err(end) = during(
+                &mut self.commands,
+                &mut attempt.process,
+                tokio::time::sleep(delay),
+            )
+            .await
+            {
+                return end;
+            }
+        }
+        let health = match self.open(selection, attempt).await {
+            Ok(health) => health,
+            Err(End::Failure(error)) => {
+                let end = current(&mut self.commands, attempt)
+                    .err()
+                    .unwrap_or(End::Failure(error));
+                return match end {
+                    End::Failure(LifecycleError::Backend(BackendError::Stopped))
+                        if attempt.process.is_some() && attempt.private.is_none() =>
+                    {
+                        BackendError::Startup.into()
+                    }
+                    other => other,
+                };
+            }
+            Err(end) => return end,
+        };
+        if let Err(end) = current(&mut self.commands, attempt) {
+            return end;
+        }
+        let Some(revision) = self.revision.checked_add(1) else {
+            return LifecycleError::Worker.into();
+        };
+        self.revision = revision;
+        let Some(client) = attempt.client.as_ref().cloned() else {
+            return LifecycleError::Worker.into();
+        };
+        (self.publish)(Notice::Ready {
+            ready: Ready {
+                revision,
+                mode: selection.mode(),
+                version: health.version,
+                pid: health.pid,
+            },
+            client: client.clone(),
+        });
+        if let Some(reply) = reply.take() {
+            let _ = reply.send(Ok(()));
+        }
+        loop {
+            let event = match during(
+                &mut self.commands,
+                &mut attempt.process,
+                client.next_event(attempt.lifetime.clone()),
+            )
+            .await
+            {
+                Ok(event) => event,
+                Err(end) => return end,
+            };
+            if let Err(end) = current(&mut self.commands, attempt) {
+                return end;
+            }
+            let event = match event {
+                Ok(Some(ClientEvent::Event(event))) if event.len() <= RENDER_EVENT_BYTES => {
+                    Event::Native(event)
+                }
+                Ok(Some(ClientEvent::Resync | ClientEvent::Event(_))) => Event::Resync,
+                _ => return End::Interrupted,
+            };
+            (self.publish)(Notice::Event { revision, event });
+        }
+    }
+
+    async fn open(&mut self, selection: &Selection, attempt: &mut Attempt) -> Result<Health, End> {
+        current(&mut self.commands, attempt)?;
+        let lifetime = attempt.lifetime.clone();
+        let mut starting_managed = false;
+        let mut recovery = None;
+        let endpoint = match selection {
+            Selection::Own => {
+                if let Some(endpoint) = &attempt.private {
+                    endpoint.clone()
+                } else {
+                    let runtime = during(
+                        &mut self.commands,
+                        &mut attempt.process,
+                        self.backend.prepare(),
+                    )
+                    .await??;
+                    current(&mut self.commands, attempt)?;
+                    let spawned = self.backend.spawn(&runtime)?;
+                    attempt.process = Some(spawned.process);
+                    let endpoint = during(
+                        &mut self.commands,
+                        &mut attempt.process,
+                        tokio::time::timeout(STARTUP, spawned.readiness),
+                    )
+                    .await?
+                    .map_err(|_| LifecycleError::Timeout)??;
+                    if !matches!(endpoint, Endpoint::Private { .. }) {
+                        return Err(BackendError::Readiness.into());
+                    }
+                    let endpoint = Arc::new(endpoint);
+                    attempt.private = Some(endpoint.clone());
+                    endpoint
+                }
+            }
+            Selection::Shared(Some(origin)) => Arc::new(Endpoint::Explicit {
+                origin: origin.url().clone(),
+                password: (self.password)(),
+            }),
+            Selection::Shared(None) => {
+                let runtime = during(
+                    &mut self.commands,
+                    &mut attempt.process,
+                    self.backend.prepare(),
+                )
+                .await??;
+                current(&mut self.commands, attempt)?;
+                let discovered = during(
+                    &mut self.commands,
+                    &mut attempt.process,
+                    tokio::time::timeout(
+                        HEALTH,
+                        self.factory.discover_managed(&runtime, lifetime.clone()),
+                    ),
+                )
+                .await?
+                .map_err(|_| LifecycleError::Timeout)??;
+                let version = runtime.version().to_owned();
+                if discovered.present {
+                    recovery = Some(runtime);
+                } else {
+                    current(&mut self.commands, attempt)?;
+                    during(
+                        &mut self.commands,
+                        &mut attempt.process,
+                        tokio::time::timeout(
+                            STARTUP,
+                            self.factory.ensure_managed(
+                                &runtime,
+                                &discovered.path,
+                                lifetime.clone(),
+                            ),
+                        ),
+                    )
+                    .await?
+                    .map_err(|_| ClientError::ManagedStartup)??;
+                    starting_managed = true;
+                }
+                Arc::new(Endpoint::Managed {
+                    registration: discovered.path,
+                    version,
+                })
+            }
+        };
+        let Acquisition { health, client } = loop {
+            let acquire_timeout = if starting_managed { STARTUP } else { HEALTH };
+            current(&mut self.commands, attempt)?;
+            let factory = self.factory.clone();
+            let acquire_lifetime = lifetime.clone();
+            let target = endpoint.clone();
+            let acquisition = attempt.acquiring.insert(tokio::spawn(async move {
+                factory.acquire(&target, acquire_lifetime).await
+            }));
+            let acquired = during(
+                &mut self.commands,
+                &mut attempt.process,
+                tokio::time::timeout(acquire_timeout, acquisition),
+            )
+            .await?
+            .map_err(|_| {
+                if starting_managed {
+                    LifecycleError::Client(ClientError::ManagedStartup)
+                } else {
+                    LifecycleError::Timeout
+                }
+            })?;
+            attempt.acquiring = None;
+            match acquired {
+                Ok(Ok(acquired)) => break acquired,
+                Ok(Err(ClientError::Close)) | Err(_) => {
+                    attempt.native_uncertain = true;
+                    return Err(LifecycleError::NativeRetirement.into());
+                }
+                Ok(Err(ClientError::Unavailable)) if starting_managed => {
+                    return Err(ClientError::ManagedStartup.into());
+                }
+                Ok(Err(error)) => {
+                    let (
+                        ClientError::Unavailable | ClientError::Incompatible,
+                        Some(runtime),
+                        Endpoint::Managed { registration, .. },
+                    ) = (error, recovery.take(), endpoint.as_ref())
+                    else {
+                        return Err(error.into());
+                    };
+                    current(&mut self.commands, attempt)?;
+                    during(
+                        &mut self.commands,
+                        &mut attempt.process,
+                        tokio::time::timeout(
+                            STARTUP,
+                            self.factory
+                                .ensure_managed(&runtime, registration, lifetime.clone()),
+                        ),
+                    )
+                    .await?
+                    .map_err(|_| ClientError::ManagedStartup)??;
+                    starting_managed = true;
+                }
+            }
+        };
+        attempt.client = Some(client.clone());
+        current(&mut self.commands, attempt)?;
+        if health.pid == 0 || !valid_epoch(&health.version) || !valid_epoch(&health.source_epoch) {
+            return Err(LifecycleError::Health.into());
+        }
+        if let Some(process) = &attempt.process {
+            if health.pid != process.id() {
+                return Err(LifecycleError::Ownership.into());
+            }
+            if health.version != self.backend.version() {
+                return Err(LifecycleError::Version.into());
+            }
+        } else if matches!(selection, Selection::Shared(None))
+            && health.version != self.backend.version()
+        {
+            return Err(ClientError::Incompatible.into());
+        }
+        let first = during(
+            &mut self.commands,
+            &mut attempt.process,
+            tokio::time::timeout(FIRST_EVENT, client.next_event(lifetime)),
+        )
+        .await?
+        .map_err(|_| LifecycleError::FirstEvent)??;
+        match first {
+            Some(ClientEvent::Connected {
+                source_epoch,
+                connection_epoch,
+            }) if source_epoch == health.source_epoch && valid_epoch(&connection_epoch) => {
+                Ok(health)
+            }
+            _ => Err(LifecycleError::FirstEvent.into()),
+        }
+    }
+
+    fn state(&self, state: State) {
+        (self.publish)(Notice::State(state));
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/lifecycle_support/mod.rs"]
+mod tests;
+
+fn valid_epoch(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn current(commands: &mut mpsc::Receiver<Command>, attempt: &mut Attempt) -> Result<(), End> {
+    if commands.is_closed() {
+        return Err(End::Command(None));
+    }
+    if let Ok(command) = commands.try_recv() {
+        return Err(End::Command(Some(command)));
+    }
+    if attempt.is_lost() {
+        return Err(BackendError::Stopped.into());
+    }
+    Ok(())
+}
+
+async fn during<T>(
+    commands: &mut mpsc::Receiver<Command>,
+    process: &mut Option<Box<dyn OwnedProcess>>,
+    operation: impl Future<Output = T>,
+) -> Result<T, End> {
+    tokio::select! {
+        biased;
+        command = commands.recv() => Err(End::Command(command)),
+        _ = async {
+            if let Some(process) = process { process.lost().await } else { pending().await }
+        } => Err(BackendError::Stopped.into()),
+        result = operation => Ok(result),
+    }
+}

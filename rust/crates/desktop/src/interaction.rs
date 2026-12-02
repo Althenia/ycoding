@@ -1,0 +1,506 @@
+use crate::{
+    session_tools::Session,
+    ui::{Page, Read, State},
+    workspace::{Workspace, WorkspaceError, field, session_params, session_scope},
+};
+use serde_json::{Value, json};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
+use url::{Host, Url};
+pub use ycoding_schema::interaction::{
+    Cleanup, Generation, MimeType, OwnedMode, PauseReason, Platform, Request, Status, StopReason,
+};
+use ycoding_schema::interaction::{Frame, Preview};
+use ycoding_schema::{DomainDecode, parse_json};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub revision: u64,
+    pub session: Session,
+}
+
+impl Owner {
+    pub(crate) fn current(state: &State) -> Option<Self> {
+        if state.page != Page::Chat {
+            return None;
+        }
+        let row = state.chat.session.as_ref()?;
+        let session = state.chat.tool_session.as_ref()?;
+        (!row.archived && !session.standalone && row.id == session.id).then_some(Self {
+            revision: state.connection.revision()?,
+            session: session.clone(),
+        })
+    }
+
+    pub(crate) fn local(&self, workspace: &Workspace) -> bool {
+        workspace
+            .lease(Some(self.revision), false)
+            .ok()
+            .is_some_and(|lease| {
+                lease.client.origin().is_some_and(|url| match url.host() {
+                    Some(Host::Domain("localhost")) => true,
+                    Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+                    Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+                    _ => false,
+                })
+            })
+    }
+
+    pub(crate) fn changed(&self, event: Option<&Value>) -> Option<Option<Generation>> {
+        let Some(event) = event else {
+            return Some(None);
+        };
+        if event["type"] != "session.interaction.changed"
+            || event["data"]["sessionID"] != self.session.id
+        {
+            return None;
+        }
+        decode(&event["data"]["generation"]).ok().map(Some)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Refresh,
+    Request(Request),
+    Reveal(Generation),
+    Hide(Generation),
+    Stop(Generation),
+    Resume(Generation),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    pub mime: MimeType,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub owner: Owner,
+    pub local: bool,
+    pub status: Read<Status>,
+    pub revealed: Option<Generation>,
+    pub preview: Read<Arc<Image>>,
+    pub busy: Option<Mutation>,
+    pub notice: Option<&'static str>,
+}
+
+impl View {
+    pub fn visible(&self) -> bool {
+        self.busy.is_some()
+            || self.notice.is_some()
+            || matches!(&self.status, Read::Ready(status) if *status != Status::Unavailable)
+    }
+
+    pub fn can_request(&self) -> bool {
+        self.local
+            && self.busy.is_none()
+            && matches!(
+                self.status,
+                Read::Ready(Status::Unavailable | Status::Stopped { .. })
+            )
+    }
+
+    fn active(&self) -> Option<&Generation> {
+        match &self.status {
+            Read::Ready(Status::Active { generation, .. }) => Some(generation),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    Request,
+    Stop,
+    Resume,
+}
+
+#[derive(Clone)]
+pub(crate) enum Call {
+    Status,
+    Preview(Generation),
+    Mutation(Command),
+}
+
+pub(crate) enum Output {
+    Status(Result<Status, WorkspaceError>),
+    Preview(Option<Arc<Image>>),
+    Mutation(Result<(), &'static str>),
+}
+
+pub(crate) struct Flow {
+    pub view: View,
+    pub flight: Option<(u64, Call, tokio::task::AbortHandle)>,
+    refresh: bool,
+    mutation: Option<Command>,
+}
+
+impl Flow {
+    pub fn new(owner: Owner, local: bool) -> Self {
+        Self {
+            view: View {
+                owner,
+                local,
+                status: Read::Loading,
+                revealed: None,
+                preview: Read::Unavailable,
+                busy: None,
+                notice: None,
+            },
+            flight: None,
+            refresh: true,
+            mutation: None,
+        }
+    }
+
+    pub fn clear_preview(&mut self) {
+        if matches!(self.flight, Some((_, Call::Preview(_), _)))
+            && let Some((_, _, job)) = self.flight.take()
+        {
+            job.abort();
+        }
+        self.view.preview = Read::Unavailable;
+    }
+
+    pub fn changed(&mut self, generation: Option<&Generation>) {
+        self.clear_preview();
+        if generation.is_none() || generation != self.view.active() {
+            self.view.revealed = None;
+        }
+        if generation.is_none() || self.view.generation() != generation {
+            self.view.status = Read::Loading;
+        }
+        self.refresh = true;
+    }
+
+    pub fn command(&mut self, command: Command) {
+        match &command {
+            Command::Refresh if self.view.busy.is_none() => {
+                self.clear_preview();
+                self.view.notice = None;
+                self.refresh = true;
+            }
+            Command::Reveal(generation)
+                if self.view.busy.is_none() && self.view.active() == Some(generation) =>
+            {
+                self.view.revealed = Some(generation.clone());
+            }
+            Command::Hide(generation) if self.view.revealed.as_ref() == Some(generation) => {
+                self.view.revealed = None;
+                self.clear_preview();
+            }
+            Command::Request(proposal) if self.view.can_request() && valid_request(proposal) => {
+                self.mutate(command, Mutation::Request)
+            }
+            Command::Stop(generation)
+                if self.view.busy != Some(Mutation::Stop)
+                    && matches!(&self.view.status, Read::Ready(Status::Pending { generation: current, .. } | Status::Active { generation: current, .. } | Status::Paused { generation: current, .. }) if current == generation) =>
+            {
+                self.mutate(command, Mutation::Stop)
+            }
+            Command::Resume(generation)
+                if self.view.busy.is_none()
+                    && matches!(&self.view.status, Read::Ready(Status::Paused { generation: current, .. }) if current == generation) =>
+            {
+                self.mutate(command, Mutation::Resume)
+            }
+            _ => {}
+        }
+    }
+
+    fn mutate(&mut self, command: Command, mutation: Mutation) {
+        self.clear_preview();
+        if mutation == Mutation::Stop
+            && let Some((_, call, job)) = self.flight.take()
+            && !matches!(call, Call::Mutation(_))
+        {
+            job.abort();
+        }
+        self.view.revealed = None;
+        self.view.notice = None;
+        self.view.busy = Some(mutation);
+        self.mutation = Some(command);
+    }
+
+    pub fn next(&mut self) -> Option<Call> {
+        if self.flight.is_some() {
+            return None;
+        }
+        if let Some(command) = self.mutation.take() {
+            return Some(Call::Mutation(command));
+        }
+        if std::mem::take(&mut self.refresh) {
+            return Some(Call::Status);
+        }
+        if self.view.busy.is_none()
+            && matches!(self.view.preview, Read::Unavailable)
+            && let Some(generation) = self
+                .view
+                .revealed
+                .as_ref()
+                .filter(|g| Some(*g) == self.view.active())
+        {
+            self.view.preview = Read::Loading;
+            return Some(Call::Preview(generation.clone()));
+        }
+        None
+    }
+
+    pub fn finish(&mut self, call: Call, result: Output) {
+        match (call, result) {
+            (Call::Status, Output::Status(result)) if !self.refresh && self.mutation.is_none() => {
+                self.view.status = result.map_or_else(
+                    |_| Read::Failed("Interaction status could not be read.".into()),
+                    Read::Ready,
+                );
+                if self.view.revealed.as_ref() != self.view.active() {
+                    self.view.revealed = None;
+                }
+            }
+            (Call::Mutation(_), Output::Mutation(result)) if self.mutation.is_none() => {
+                self.view.busy = None;
+                self.view.status = Read::Loading;
+                self.view.notice = result.err();
+                self.refresh = true;
+            }
+            (Call::Preview(generation), Output::Preview(result))
+                if self.view.revealed.as_ref() == Some(&generation)
+                    && self.view.active() == Some(&generation) =>
+            {
+                self.view.preview =
+                    result.map_or_else(|| Read::Failed("Preview withheld.".into()), Read::Ready);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cancel(self) {
+        if let Some((_, call, job)) = self.flight
+            && !matches!(call, Call::Mutation(_))
+        {
+            job.abort();
+        }
+    }
+}
+
+impl View {
+    fn generation(&self) -> Option<&Generation> {
+        match &self.status {
+            Read::Ready(
+                Status::Pending { generation, .. }
+                | Status::Active { generation, .. }
+                | Status::Paused { generation, .. }
+                | Status::Stopped { generation, .. },
+            ) => Some(generation),
+            _ => None,
+        }
+    }
+}
+
+fn decode<T: DomainDecode>(value: &Value) -> Result<T, WorkspaceError> {
+    let invalid = WorkspaceError::Read("The backend returned invalid Interaction data.");
+    T::decode(&parse_json(&value.to_string()).map_err(|_| invalid.clone())?).map_err(|_| invalid)
+}
+
+pub fn starting_url(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.len() > 2048
+        || input
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let (scheme, rest) = input.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = Url::parse(input).ok()?;
+    (url.host().is_some() && url.as_str().len() <= 2048).then(|| url.into())
+}
+
+fn valid_request(request: &Request) -> bool {
+    match request {
+        Request::ChromeOwned { url, .. } => url.as_str().and_then(starting_url).is_some(),
+        _ => true,
+    }
+}
+
+pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) -> Output {
+    let response = |name, input: Value, mutation| async move {
+        let lease = workspace.lease(Some(owner.revision), mutation)?;
+        let mut params = session_params(&owner.session.id);
+        params
+            .as_object_mut()
+            .expect("Session params")
+            .extend(input.as_object().expect("Interaction input").clone());
+        let scope = session_scope(&owner.session.id);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            if mutation {
+                workspace.mutate(&lease, name, scope, params).await
+            } else {
+                workspace.read(&lease, name, scope, params).await
+            }
+        })
+        .await
+        .map_err(|_| WorkspaceError::Read("Interaction did not respond."))?
+    };
+    match call {
+        Call::Status => Output::Status(
+            response("session.interaction.status", json!({}), false)
+                .await
+                .and_then(|value| decode(field(&value, "data")?)),
+        ),
+        Call::Preview(generation) => {
+            let result = response(
+                "session.interaction.preview",
+                json!({"query":{"generation":generation.0.as_str()}}),
+                false,
+            )
+            .await;
+            let frame =
+                result
+                    .ok()
+                    .and_then(|value| match decode::<Preview>(value.get("data")?).ok()? {
+                        Preview::Ready {
+                            generation: current,
+                            frame,
+                        } if current == generation => image(frame).map(Arc::new),
+                        _ => None,
+                    });
+            Output::Preview(frame)
+        }
+        Call::Mutation(command) => {
+            let (name, payload) = match &command {
+                Command::Request(proposal) if owner.local(workspace) && valid_request(proposal) => {
+                    (
+                        "session.interaction.request",
+                        match proposal {
+                            Request::Macos => json!({"platform":"macos"}),
+                            Request::ChromeTab { .. } => json!({"platform":"chrome","mode":"tab"}),
+                            Request::ChromeOwned { mode, url } => {
+                                json!({"platform":"chrome","mode":if *mode == OwnedMode::Owned { "owned" } else { "isolated" },"url":url.as_str().and_then(starting_url)})
+                            }
+                        },
+                    )
+                }
+                Command::Stop(generation) => (
+                    "session.interaction.stop",
+                    json!({"generation":generation.0.as_str()}),
+                ),
+                Command::Resume(generation) => (
+                    "session.interaction.resume",
+                    json!({"generation":generation.0.as_str()}),
+                ),
+                _ => return Output::Mutation(Err("Choose a valid local Interaction request.")),
+            };
+            let result = response(name, json!({"payload":payload}), true)
+                .await
+                .and_then(|value| decode::<Status>(field(&value, "data")?));
+            Output::Mutation(match (command, result) {
+                (Command::Request(_), Ok(Status::Unavailable)) => {
+                    Err("The backend cannot accept a request for this platform.")
+                }
+                (Command::Request(_), Ok(_)) => Ok(()),
+                (Command::Stop(expected), Ok(Status::Stopped { generation, .. }))
+                    if expected == generation =>
+                {
+                    Ok(())
+                }
+                (
+                    Command::Resume(expected),
+                    Ok(
+                        Status::Active { generation, .. }
+                        | Status::Paused { generation, .. }
+                        | Status::Stopped { generation, .. },
+                    ),
+                ) if expected == generation => Ok(()),
+                (Command::Stop(_), _) => Err("Stop was not confirmed. Check the reported status."),
+                (Command::Resume(_), _) => {
+                    Err("Resume was not confirmed. Check the reported status.")
+                }
+                _ => Err("The request was not confirmed. Check the reported status."),
+            })
+        }
+    }
+}
+
+fn image(frame: Frame) -> Option<Image> {
+    let input = frame.base64.as_str()?.as_bytes();
+    let digit = |byte| match byte {
+        b'A'..=b'Z' => byte - b'A',
+        b'a'..=b'z' => byte - b'a' + 26,
+        b'0'..=b'9' => byte - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => 0,
+    };
+    let mut bytes = Vec::with_capacity(input.len() / 4 * 3);
+    for chunk in input.as_chunks::<4>().0 {
+        let (a, b, c, d) = (
+            digit(chunk[0]),
+            digit(chunk[1]),
+            digit(chunk[2]),
+            digit(chunk[3]),
+        );
+        bytes.push(a << 2 | b >> 4);
+        if chunk[2] != b'=' {
+            bytes.push(b << 4 | c >> 2);
+        }
+        if chunk[3] != b'=' {
+            bytes.push(c << 6 | d);
+        }
+    }
+    let (width, height) = (frame.width.get(), frame.height.get());
+    if bytes.len() > 160 * 1024 {
+        return None;
+    }
+    match frame.mime_type {
+        MimeType::Png
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                && i64::from(u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?)) == width
+                && i64::from(u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?)) == height => {
+        }
+        MimeType::Jpeg if jpeg_size(&bytes) == Some((width, height)) => {}
+        _ => return None,
+    }
+    Some(Image {
+        mime: frame.mime_type,
+        bytes,
+    })
+}
+
+fn jpeg_size(bytes: &[u8]) -> Option<(i64, i64)> {
+    let mut segments = bytes.strip_prefix(&[0xff, 0xd8])?;
+    while segments.first() == Some(&0xff) {
+        let marker = segments.iter().position(|byte| *byte != 0xff)?;
+        let (tag, data) = segments.get(marker..)?.split_first()?;
+        let len = usize::from(u16::from_be_bytes(data.get(..2)?.try_into().ok()?));
+        if *tag == 0xda || len < 2 {
+            return None;
+        }
+        let segment = data.get(..len)?;
+        if matches!(tag, 0xc0..=0xcf) && !matches!(tag, 0xc4 | 0xc8 | 0xcc) {
+            let read = |start| {
+                Some(i64::from(u16::from_be_bytes(
+                    segment.get(start..start + 2)?.try_into().ok()?,
+                )))
+            };
+            return Some((read(5)?, read(3)?));
+        }
+        segments = &data[len..];
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

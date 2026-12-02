@@ -1,0 +1,1766 @@
+use std::{ops::Range, rc::Rc};
+
+use gpui::{
+    AnyElement, App, ClipboardItem, Div, FocusHandle, HighlightStyle, MouseButton, Role,
+    ScrollHandle, SharedString, Stateful, StyledText, Toggled, Window, div, prelude::*, px, rgb,
+};
+
+use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+mod project_page;
+mod team_page;
+mod transcript_notice;
+mod usage_page;
+pub use crate::view::RailFilter;
+pub use crate::view::RequestKey;
+
+pub(crate) const ACTIVITY_RAIL_WIDTH: f32 = 80.;
+
+pub(crate) trait SceneProbe: ParentElement + Sized {
+    fn scene_probe(self, _name: &str) -> Self {
+        #[cfg(feature = "visual-fixture")]
+        if crate::gpui_host::visual_fixture::probing() {
+            let name = _name.to_owned();
+            return self.child(
+                gpui::canvas(
+                    move |bounds, _, _| crate::gpui_host::visual_fixture::record(&name, bounds),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        self
+    }
+}
+
+impl<T: ParentElement> SceneProbe for T {}
+
+pub(crate) fn action_button(
+    id: String,
+    text: String,
+    label: String,
+    pressed: Option<bool>,
+    activate: Rc<dyn Fn()>,
+) -> Stateful<Div> {
+    action_button_with_body(id, text, label, pressed, activate)
+}
+
+pub(crate) fn action_button_with_body(
+    id: String,
+    body: impl IntoElement,
+    label: String,
+    pressed: Option<bool>,
+    activate: Rc<dyn Fn()>,
+) -> Stateful<Div> {
+    action_button_with_context(id, body, label, pressed, Rc::new(move |_| activate()))
+}
+
+fn action_button_with_context(
+    id: String,
+    body: impl IntoElement,
+    label: String,
+    pressed: Option<bool>,
+    activate: Rc<dyn Fn(&mut App)>,
+) -> Stateful<Div> {
+    let keyboard = activate.clone();
+    div()
+        .scene_probe(&id)
+        .debug_selector(|| id.clone())
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .when_some(pressed, |element, pressed| {
+            element.aria_toggled(if pressed {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        })
+        .when(pressed == Some(true), |button| {
+            button.font_weight(gpui::FontWeight::SEMIBOLD)
+        })
+        .focusable()
+        .tab_stop(true)
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .focus_visible(|style| style.underline())
+        .child(body)
+        .on_key_down(move |event, _, cx| {
+            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                keyboard(cx);
+                cx.stop_propagation();
+            }
+        })
+        .on_click(move |_, _, cx| activate(cx))
+}
+
+pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> Stateful<Div> {
+    navigation_with_palette(
+        state,
+        submit,
+        crate::presentation::shell_palette("dark", true),
+    )
+}
+
+fn navigation_with_palette(
+    state: &ui::State,
+    submit: Rc<dyn Fn(Intent)>,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let mut bar = div()
+        .id("navigation")
+        .scene_probe("activity-rail")
+        .role(Role::Group)
+        .aria_label("Navigation")
+        .flex()
+        .flex_col()
+        .flex_none()
+        .items_center()
+        .w(gpui::px(ACTIVITY_RAIL_WIDTH))
+        .gap_1()
+        .py_2()
+        .border_r_1()
+        .border_color(rgb(palette.subtle))
+        .bg(rgb(palette.chrome));
+    for page in crate::view::ACTIVITY_DESTINATIONS {
+        let name = crate::view::PageLabel::label(page);
+        let navigate = submit.clone();
+        if page == ui::Page::Settings {
+            bar = bar.child(div().flex_1());
+        }
+        let current = state.page == page;
+        bar = bar.child(
+            action_button(
+                format!("navigation-{name}"),
+                name.into(),
+                name.into(),
+                Some(current),
+                Rc::new(move || navigate(Intent::Show(page))),
+            )
+            .debug_selector(|| format!("activity-destination-{name}"))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(gpui::px(72.))
+            .min_h(gpui::px(56.))
+            .rounded(gpui::px(6.))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .text_size(gpui::px(12.))
+            .text_color(rgb(palette.secondary_ink))
+            .when(!current, |button| {
+                button.hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
+            })
+            .focus_visible(move |style| style.border_color(rgb(palette.focus)))
+            .when(current, |button| {
+                button
+                    .bg(rgb(palette.current))
+                    .text_color(rgb(palette.current_ink))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_2()
+                            .bottom_2()
+                            .w(gpui::px(2.))
+                            .rounded_full()
+                            .bg(rgb(palette.current_ink)),
+                    )
+            }),
+        );
+    }
+    bar
+}
+
+pub fn connection_banner(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+    let mut panel = div()
+        .id("connection-banner")
+        .role(Role::Group)
+        .aria_label("Backend status")
+        .flex()
+        .gap_2();
+    let Some(banner) =
+        crate::view::connection_banner(&state.connection, state.preferences_error.as_deref())
+    else {
+        return panel;
+    };
+    panel = panel.child(
+        div()
+            .id("connection-error")
+            .role(Role::Alert)
+            .child(banner.message),
+    );
+    if let Some(message) = banner.own_backend {
+        panel = panel.child(message);
+    }
+    for action in banner.actions {
+        let submit = submit.clone();
+        panel = panel.child(action_button(
+            format!("connection-{}", action.label()),
+            action.label().into(),
+            action.label().into(),
+            None,
+            Rc::new(move || submit(action.intent())),
+        ));
+    }
+    panel
+}
+
+pub fn workspace_shell(
+    state: &ui::State,
+    focus: &FocusHandle,
+    submit: Rc<dyn Fn(Intent)>,
+    rail: AnyElement,
+    content: AnyElement,
+    palette: crate::presentation::ShellPalette,
+) -> impl IntoElement {
+    div()
+        .track_focus(focus)
+        .flex()
+        .flex_col()
+        .size_full()
+        .on_key_down(|event, window, cx| {
+            if event.keystroke.key == "tab" {
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(navigation_with_palette(state, submit.clone(), palette))
+                .child(rail)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(connection_banner(state, submit))
+                        .child(content),
+                ),
+        )
+}
+
+pub(crate) const SHELL_INLINE_INSET: f32 = 16.;
+const CONVERSATION_INLINE_GUTTER: f32 = 48.;
+const CONVERSATION_SCROLL_CLEARANCE: f32 = 6.;
+pub(crate) const CONVERSATION_OUTER_MAX: f32 =
+    1024. + 2. * CONVERSATION_INLINE_GUTTER + CONVERSATION_SCROLL_CLEARANCE;
+
+fn conversation_inset() -> Div {
+    let inset = CONVERSATION_INLINE_GUTTER - SHELL_INLINE_INSET;
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .pl(gpui::px(inset))
+        .pr(gpui::px(inset + CONVERSATION_SCROLL_CLEARANCE))
+}
+
+pub fn chat(
+    state: &ui::State,
+    presentation: crate::presentation::Presentation,
+    submit: Rc<dyn Fn(Intent)>,
+    save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+    open_request: Rc<dyn Fn(RequestKey)>,
+    composer: AnyElement,
+    scroll: Option<&ScrollHandle>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_h_0()
+        .child(transcript(
+            state,
+            presentation,
+            submit.clone(),
+            save_attachment,
+            scroll,
+        ))
+        .when(state.chat.session.is_some(), |panel| {
+            panel.child(requests(state, open_request))
+        })
+        .child(pending_inputs(state, submit))
+        .child(conversation_inset().child(composer))
+}
+
+pub fn workspace_rows(
+    state: &ui::State,
+    submit: Rc<dyn Fn(Intent)>,
+    width: gpui::Pixels,
+    composer: Option<AnyElement>,
+    open_request: Option<Rc<dyn Fn(RequestKey)>>,
+    palette: crate::presentation::ShellPalette,
+) -> AnyElement {
+    if state.page == ui::Page::Usage {
+        return usage_page::Page {
+            state: state.clone(),
+            submit,
+            palette,
+            width,
+        }
+        .into_any_element();
+    }
+    if state.page == ui::Page::Team {
+        return div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .flex_1()
+            .child(team_page::Page {
+                state: state.clone(),
+                submit,
+                width,
+                open_request,
+            })
+            .children(composer)
+            .into_any_element();
+    }
+    let mut panel = div()
+        .id("workspace-rows")
+        .role(Role::Group)
+        .aria_label("Workspace")
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .gap_2()
+        .overflow_y_scroll();
+    let rows = match &state.workspace {
+        Read::Unavailable => return panel.child("Workspace unavailable.").into_any_element(),
+        Read::Loading => return panel.child("Loading workspace…").into_any_element(),
+        Read::Failed(error) => {
+            return panel
+                .child(crate::view::safe_text(error))
+                .into_any_element();
+        }
+        Read::Ready(rows) if state.connection.revision() == Some(rows.revision) => rows,
+        Read::Ready(_) => return panel.child("Workspace unavailable.").into_any_element(),
+    };
+    if state.page == ui::Page::Projects
+        && let Some(projects) = crate::view::visible(&state.projects, Some(rows.revision))
+        && !projects.is_empty()
+    {
+        panel = panel.child(project_page::boards(
+            state,
+            projects,
+            rows.revision,
+            &submit,
+        ));
+        if rows.value.is_empty() {
+            return panel.into_any_element();
+        }
+    }
+    if rows.value.is_empty() {
+        return panel
+            .child("Nothing was reported for this view.")
+            .into_any_element();
+    }
+    for (index, row) in rows.value.iter().enumerate() {
+        let title = crate::view::safe_text(&row.title);
+        panel = panel
+            .child(title.clone())
+            .child(crate::view::display(&row.details));
+        if let Some(id) = &row.session_id {
+            let session_id = id.clone();
+            let action = submit.clone();
+            let revision = rows.revision;
+            panel = panel.child(action_button(
+                format!("workspace-session-{index}"),
+                "Open Session".into(),
+                format!("Open Session: {title}"),
+                None,
+                Rc::new(move || {
+                    action(Intent::SelectSession {
+                        revision,
+                        session_id: session_id.clone(),
+                    })
+                }),
+            ));
+        }
+    }
+    panel.into_any_element()
+}
+
+pub(crate) fn request_label(request: &ui::PendingRequest) -> String {
+    let kind = match &request.kind {
+        ui::RequestKind::Permission { .. } => "Permission",
+        ui::RequestKind::Guardrail { .. } => "Guardrail review",
+        ui::RequestKind::Form(_) => "Form",
+        ui::RequestKind::Question(_) => "Question",
+        ui::RequestKind::ChildQuestion { .. } => "Subagent question",
+        ui::RequestKind::Review(_) => "Deferred review",
+    };
+    format!(
+        "{kind}: {}\nSession {} · Request {}",
+        crate::view::safe_text(&request.title),
+        crate::view::safe_text(&request.owner_session_id),
+        crate::view::safe_text(&request.id)
+    )
+}
+
+#[derive(IntoElement)]
+pub(crate) struct ChildQuestion {
+    pub(crate) row: ui::PendingRequest,
+    pub(crate) editing: bool,
+}
+
+impl RenderOnce for ChildQuestion {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let amber = match window.appearance() {
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => 0xfed7a3,
+            _ => 0x543600,
+        };
+        div()
+            .id(format!("child-question-{}-{}", self.row.id, self.editing))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_color(rgb(amber))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(crate::view::safe_text(&self.row.title)),
+            )
+            .child(
+                div()
+                    .id("child-question-content")
+                    .min_w_0()
+                    .max_h(gpui::px(82.))
+                    .overflow_y_scroll()
+                    .child(crate::view::display(&self.row.details)),
+            )
+    }
+}
+
+pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoElement {
+    let mut panel = div()
+        .id("requests")
+        .role(Role::Group)
+        .aria_label("Pending requests")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .max_h(gpui::px(128.))
+        .overflow_y_scroll();
+    let requests = match &state.chat.requests {
+        Read::Unavailable => return panel.child("Requests unavailable."),
+        Read::Loading => return panel.child("Loading requests…"),
+        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
+        Read::Ready(requests) if state.connection.revision() == Some(requests.revision) => requests,
+        Read::Ready(_) => return panel.child("Requests unavailable."),
+    };
+    if requests.value.is_empty() {
+        return panel.child("No pending requests for this Session.");
+    }
+    for item in &requests.value {
+        let child = matches!(item.kind, ui::RequestKind::ChildQuestion { .. });
+        if child {
+            panel = panel.child(ChildQuestion {
+                row: item.clone(),
+                editing: false,
+            });
+            if crate::view::child_answer_blocked(state) {
+                continue;
+            }
+        }
+        let title = request_label(item);
+        let key = RequestKey::new(requests.revision, item);
+        let action = open.clone();
+        panel = panel
+            .when(!child, |panel| {
+                panel.child(crate::view::display(&item.details))
+            })
+            .child(action_button(
+                format!("request-{}-{}", item.owner_session_id, item.id),
+                if child {
+                    "Answer".into()
+                } else {
+                    title.clone()
+                },
+                if child {
+                    format!("Answer {title}")
+                } else {
+                    format!("Open request: {title}")
+                },
+                None,
+                Rc::new(move || action(key.clone())),
+            ));
+    }
+    panel
+}
+
+pub fn session_rail(
+    state: &ui::State,
+    searched: bool,
+    filter: RailFilter,
+    submit: Rc<dyn Fn(Intent)>,
+    set_filter: Rc<dyn Fn(RailFilter)>,
+    palette: crate::presentation::ShellPalette,
+) -> impl IntoElement {
+    let mut panel = div()
+        .id("session-rail")
+        .role(Role::Group)
+        .aria_label("Sessions")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_h_0()
+        .flex_1()
+        .overflow_y_scroll();
+    if state.connection.revision().is_some() {
+        let new_chat = submit.clone();
+        panel = panel.child(action_button(
+            "new-chat".into(),
+            "New Chat".into(),
+            "New Chat".into(),
+            None,
+            Rc::new(move || new_chat(Intent::NewChat)),
+        ));
+    }
+    let Some(revision) = state.connection.revision() else {
+        return panel.child("Sessions unavailable.");
+    };
+    let page = match crate::view::rail_status(&state.sessions, Some(revision)) {
+        Ok(page) => page,
+        Err(status) => return panel.child(status),
+    };
+    let rail = crate::view::rail(&page.items, searched, filter);
+    let footer = crate::view::rail_footer(rail.counts[0].1, page.next.is_some(), false);
+    let mut filters = div().flex().flex_wrap().gap_1();
+    for button in crate::view::filter_buttons(&rail, filter) {
+        let change = set_filter.clone();
+        filters = filters.child(action_button(
+            format!("session-filter-{}", button.filter.label()),
+            button.text,
+            button.label,
+            Some(button.pressed),
+            Rc::new(move || change(button.filter)),
+        ));
+    }
+    panel = panel.child(filters);
+    if let Some(empty) = rail.empty {
+        panel = panel.child(empty);
+    }
+    for section in rail.sections {
+        panel = panel.child(section.key.label());
+        for entry in section.entries {
+            let session_id = entry.row.id.clone();
+            let select = submit.clone();
+            let intent = crate::view::pin_intent(revision, entry.row);
+            let pin = submit.clone();
+            let selected = state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == entry.row.id);
+            let row = div()
+                .scene_probe(&format!("session-list-row-{session_id}"))
+                .flex()
+                .relative()
+                .min_w_0()
+                .gap_2()
+                .when(selected, |row| {
+                    row.rounded(gpui::px(6.))
+                        .bg(rgb(palette.current))
+                        .text_color(rgb(palette.current_ink))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_2()
+                                .bottom_2()
+                                .w(gpui::px(2.))
+                                .rounded_full()
+                                .bg(rgb(palette.current_ink)),
+                        )
+                })
+                .child(
+                    action_button(
+                        format!("session-{session_id}"),
+                        crate::view::safe_text(&entry.row.title),
+                        crate::view::safe_text(&entry.label),
+                        Some(selected),
+                        Rc::new(move || {
+                            select(Intent::SelectSession {
+                                revision,
+                                session_id: session_id.clone(),
+                            })
+                        }),
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                )
+                .child(action_button(
+                    format!("pin-{}", entry.row.id),
+                    if entry.row.pinned { "Unpin" } else { "Pin" }.into(),
+                    crate::view::safe_text(&crate::view::pin_label(entry.row)),
+                    None,
+                    Rc::new(move || pin(intent.clone())),
+                ));
+            panel = panel.child(row);
+        }
+    }
+    if let Some(archived) = rail.archived {
+        panel = panel.child(archived);
+    }
+    if let (Some(cursor), Some((loaded, more))) = (&page.next, footer) {
+        let next = cursor.clone();
+        panel = panel.child(loaded).child(action_button(
+            "more-sessions".into(),
+            more.into(),
+            "Load more Sessions".into(),
+            None,
+            Rc::new(move || {
+                submit(Intent::MoreSessions {
+                    revision,
+                    cursor: next.clone(),
+                })
+            }),
+        ));
+    }
+    panel
+}
+
+pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+    let mut panel = div()
+        .id("pending-inputs")
+        .role(Role::Group)
+        .aria_label("Pending messages")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .max_h(gpui::px(144.))
+        .overflow_y_scroll();
+    let Some(session) = &state.chat.session else {
+        return panel;
+    };
+    match &state.chat.pending_inputs {
+        Read::Unavailable => panel,
+        Read::Loading => panel.child("Loading pending messages…"),
+        Read::Failed(error) => panel.child(crate::view::safe_text(error)),
+        Read::Ready(items) if state.connection.revision() != Some(items.revision) => panel,
+        Read::Ready(items) if items.value.is_empty() => panel,
+        Read::Ready(items) => {
+            panel = panel.child(format!("Pending messages ({})", items.value.len()));
+            for item in &items.value {
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(crate::view::safe_text(&item.text))
+                    .child(match item.delivery {
+                        PendingDelivery::Queue => "Queued",
+                        PendingDelivery::Steer => "Steering",
+                    });
+                if !state.chat.pending_input_busy {
+                    for (label, action) in [
+                        ("Remove", PendingInputAction::Remove),
+                        ("Steer", PendingInputAction::Steer),
+                    ] {
+                        let submit = submit.clone();
+                        let session_id = session.id.clone();
+                        let message_id = item.id.clone();
+                        let revision = items.revision;
+                        row = row.child(action_button(
+                            format!("{label}-{message_id}"),
+                            label.into(),
+                            format!("{label} pending message"),
+                            None,
+                            Rc::new(move || {
+                                submit(Intent::ChangePendingInput {
+                                    revision,
+                                    session_id: session_id.clone(),
+                                    message_id: message_id.clone(),
+                                    action,
+                                })
+                            }),
+                        ));
+                    }
+                }
+                panel = panel.child(row);
+            }
+            panel
+        }
+    }
+}
+
+pub fn transcript(
+    state: &ui::State,
+    presentation: crate::presentation::Presentation,
+    submit: Rc<dyn Fn(Intent)>,
+    save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+    scroll: Option<&ScrollHandle>,
+) -> impl IntoElement {
+    div()
+        .id("transcript")
+        .scene_probe("transcript-scroll")
+        .role(Role::Group)
+        .aria_label("Transcript")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .when_some(scroll, |element, scroll| element.track_scroll(scroll))
+        .overflow_y_scroll()
+        .child(conversation_inset().child(transcript_rows(
+            state,
+            presentation,
+            submit,
+            save_attachment,
+        )))
+}
+
+fn transcript_rows(
+    state: &ui::State,
+    presentation: crate::presentation::Presentation,
+    submit: Rc<dyn Fn(Intent)>,
+    save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+) -> Div {
+    let mut panel = div()
+        .scene_probe("conversation-track")
+        .debug_selector(|| "conversation-track".into())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .min_w_0();
+    let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
+    let messages = match &state.chat.transcript {
+        Read::Unavailable => return panel.child("Transcript unavailable."),
+        Read::Loading => return panel.child("Loading transcript…"),
+        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
+        Read::Ready(messages)
+            if reconnecting || state.connection.revision() == Some(messages.revision) =>
+        {
+            messages
+        }
+        Read::Ready(_) => return panel.child("Transcript unavailable."),
+    };
+    let history = state.chat.transcript_history.as_ref().filter(|history| {
+        state.page == ui::Page::Chat
+            && state.connection.revision() == Some(history.revision)
+            && state.connection.generation == history.generation
+            && state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == history.session_id)
+    });
+    let records = history
+        .and_then(|history| match &history.notices {
+            Read::Ready(records) => Some(records.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if messages.value.is_empty() && records.is_empty() {
+        panel = panel.child("No messages in this Session.");
+    }
+    let mut placements = transcript_notice::placements(&messages.value, records).into_iter();
+    let scope = history.map(|history| {
+        (
+            history.revision,
+            history.generation,
+            history.session_id.as_str(),
+        )
+    });
+    let captured = crate::captured_origin::current(state);
+    for message in &messages.value {
+        if let Some(scope) = scope
+            && let Some(items) = placements.next()
+        {
+            panel = panel.children(
+                items
+                    .into_iter()
+                    .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
+            );
+        }
+        let selector = format!("transcript-{}-{}", messages.revision, message.id);
+        let mut row = div()
+            .debug_selector(|| selector)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(message.from_user, |row| row.items_end());
+        if !message.from_user {
+            row = row.child(crate::view::safe_text(&message.author));
+        }
+        for block in crate::view::transcript_blocks(message, presentation) {
+            use crate::view::TranscriptBlock;
+            match block {
+                TranscriptBlock::Text { index, text } => {
+                    row = row.child(TranscriptText {
+                        id: format!("transcript-{}-{}-{index}", messages.revision, message.id)
+                            .into(),
+                        text: text.into(),
+                        markdown: Vec::new(),
+                        links: Vec::new(),
+                    });
+                }
+                TranscriptBlock::Reasoning {
+                    index,
+                    text,
+                    seconds,
+                } => {
+                    let label = if message.streaming {
+                        "Thinking"
+                    } else {
+                        "Thought"
+                    };
+                    row = row.child(TranscriptDisclosure {
+                        id: format!("reasoning-{}-{}-{index}", messages.revision, message.id)
+                            .into(),
+                        summary: seconds.map_or_else(
+                            || label.into(),
+                            |seconds| format!("{label} · {seconds}s"),
+                        ),
+                        evidence: vec![text],
+                        reasoning: true,
+                        theme: presentation.theme,
+                        initially_open: presentation.thinking,
+                    });
+                }
+                TranscriptBlock::Tools {
+                    index,
+                    summary,
+                    evidence,
+                } => {
+                    row = row.child(TranscriptDisclosure {
+                        id: format!("tools-{}-{}-{index}", messages.revision, message.id).into(),
+                        summary,
+                        evidence,
+                        reasoning: false,
+                        theme: presentation.theme,
+                        initially_open: false,
+                    });
+                }
+            }
+        }
+        if !reconnecting
+            && message.from_user
+            && let Some(session) = &state.chat.session
+        {
+            for part in &message.parts {
+                if let ui::MessagePart::Attachment { name, digest, .. } = part {
+                    if !state.attachment.as_ref().is_some_and(|item| item.pending) {
+                        let action = save_attachment.clone();
+                        let session_id = session.id.clone();
+                        let message_id = message.id.clone();
+                        let digest = digest.clone();
+                        let revision = messages.revision;
+                        let label = format!("Save attachment: {}", crate::view::safe_text(name));
+                        row = row.child(action_button(
+                            format!("save-{message_id}-{digest}"),
+                            label.clone(),
+                            label,
+                            None,
+                            Rc::new(move || {
+                                action(
+                                    revision,
+                                    session_id.clone(),
+                                    message_id.clone(),
+                                    digest.clone(),
+                                )
+                            }),
+                        ));
+                    }
+                    if let Some(item) = state
+                        .attachment
+                        .as_ref()
+                        .filter(|item| item.message_id == message.id && item.digest == *digest)
+                    {
+                        row = row.child(item.notice.clone());
+                        if item.pending {
+                            let cancel = submit.clone();
+                            row = row.child(action_button(
+                                "cancel-attachment".into(),
+                                "Cancel attachment save".into(),
+                                "Cancel attachment save".into(),
+                                None,
+                                Rc::new(move || cancel(Intent::CancelAttachment)),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(captured) = captured {
+            for (index, group) in captured
+                .groups
+                .iter()
+                .filter(|group| group.message == message.id)
+                .enumerate()
+            {
+                let path = crate::view::safe_text(&group.path);
+                let summary = format!(
+                    "Captured changes · {path} · {} · +{} −{}",
+                    crate::view::safe_text(&group.status),
+                    group.additions,
+                    group.deletions,
+                );
+                let evidence = group
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let path = crate::view::safe_text(&file.path);
+                        match &file.patch {
+                            Some(patch) => format!("{path}\n{}", crate::view::safe_text(patch)),
+                            None => format!("{path} · patch unavailable"),
+                        }
+                    })
+                    .collect();
+                row = row.child(TranscriptDisclosure {
+                    id: format!(
+                        "captured-origin-{}-{}-{}-{index}",
+                        captured.owner.revision, captured.owner.generation, message.id,
+                    )
+                    .into(),
+                    summary,
+                    evidence,
+                    reasoning: false,
+                    theme: presentation.theme,
+                    initially_open: false,
+                });
+            }
+        }
+        panel = panel.child(row);
+    }
+    if captured.is_some_and(|data| data.partial) {
+        panel = panel.child("Only the first three pages of captured change groups are shown.");
+    } else if matches!(state.chat.captured_origins, Read::Failed(_)) {
+        panel = panel.child("Captured changes are unavailable.");
+    }
+    if let Some(scope) = scope
+        && let Some(items) = placements.next()
+    {
+        panel = panel.children(
+            items
+                .into_iter()
+                .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
+        );
+    }
+    if let Some(ui::TranscriptHistory {
+        notices: Read::Failed(error),
+        ..
+    }) = history
+    {
+        panel = panel.child(crate::view::safe_text(error));
+    }
+    panel
+}
+
+#[derive(IntoElement)]
+struct TranscriptDisclosure {
+    id: SharedString,
+    summary: String,
+    evidence: Vec<String>,
+    reasoning: bool,
+    theme: &'static str,
+    initially_open: bool,
+}
+
+impl RenderOnce for TranscriptDisclosure {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(
+            format!("{}-{}", self.id, self.initially_open),
+            cx,
+            |_, _| self.initially_open,
+        );
+        let open = *state.read(cx);
+        let keyboard = state.clone();
+        let pointer = state.clone();
+        let summary_id = format!("{}-summary", self.id);
+        let evidence_id = format!("{}-evidence", self.id);
+        let mut row = div()
+            .id(self.id.clone())
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div()
+                    .id("tool-summary")
+                    .debug_selector(|| summary_id)
+                    .role(Role::Button)
+                    .aria_label(self.summary.clone())
+                    .aria_expanded(open)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .focus_visible(|style| style.underline())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(self.reasoning, |row| row.child(reasoning_icon()))
+                            .child(format!("{} {}", if open { "▾" } else { "▸" }, self.summary)),
+                    )
+                    .on_key_down(move |event, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            keyboard.update(cx, |open, cx| {
+                                *open = !*open;
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_click(move |_, _, cx| {
+                        pointer.update(cx, |open, cx| {
+                            *open = !*open;
+                            cx.notify();
+                        });
+                    }),
+            );
+        if open {
+            row = row.child(
+                div()
+                    .debug_selector(|| evidence_id)
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_2()
+                    .px_2()
+                    .children(self.evidence.into_iter().enumerate().map(|(index, text)| {
+                        let id = format!("{}-evidence-{index}", self.id);
+                        if self.reasoning {
+                            reasoning_evidence(&id, &text, self.theme).into_any_element()
+                        } else {
+                            TranscriptText {
+                                id: id.into(),
+                                text: text.into(),
+                                markdown: Vec::new(),
+                                links: Vec::new(),
+                            }
+                            .into_any_element()
+                        }
+                    })),
+            );
+        }
+        row
+    }
+}
+
+fn reasoning_icon() -> impl IntoElement {
+    gpui::canvas(
+        |bounds, _, _| bounds.origin,
+        |_, origin, window, _| {
+            let color = window.text_style().color;
+            for (x, y, radius, neck) in [(10.5, 9.75, 6., 1.8), (17., 17.75, 2.5, 0.8)] {
+                let point = |x: f32, y: f32| {
+                    gpui::point(origin.x + px(x * 2. / 3.), origin.y + px(y * 2. / 3.))
+                };
+                let mut path = gpui::PathBuilder::stroke(px(1.6 * 2. / 3.));
+                path.move_to(point(x, y - radius));
+                for (a, b) in [
+                    (x + neck, y - neck),
+                    (x + radius, y),
+                    (x + neck, y + neck),
+                    (x, y + radius),
+                    (x - neck, y + neck),
+                    (x - radius, y),
+                    (x - neck, y - neck),
+                ] {
+                    path.line_to(point(a, b));
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size(px(16.))
+    .flex_none()
+}
+
+fn reasoning_evidence(id: &str, source: &str, theme: &'static str) -> Div {
+    use crate::reasoning_markdown::Block;
+
+    let mut body = div().flex().flex_col().min_w_0().gap_2();
+    for (index, block) in crate::reasoning_markdown::parse(source)
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("{id}-{index}");
+        body = body.child(match block {
+            Block::Text { text, spans, links } => TranscriptText {
+                id: id.into(),
+                text: text.into(),
+                markdown: spans,
+                links,
+            }
+            .into_any_element(),
+            Block::Table {
+                quote_depth,
+                alignment,
+                header,
+                rows,
+            } => {
+                quoted_reasoning_block(quote_depth, reasoning_table(&id, &alignment, header, rows))
+            }
+            Block::Code {
+                language,
+                text,
+                quote_depth,
+            } => quoted_reasoning_block(
+                quote_depth,
+                ReasoningCode {
+                    id: id.into(),
+                    language: crate::reasoning_markdown::language_label(&language),
+                    theme,
+                    text: text.into(),
+                },
+            ),
+        });
+    }
+    body
+}
+
+fn quoted_reasoning_block(depth: usize, content: impl IntoElement) -> AnyElement {
+    if depth == 0 {
+        return content.into_any_element();
+    }
+    div()
+        .flex()
+        .min_w_0()
+        .child(div().flex_none().child("│ ".repeat(depth)))
+        .child(div().flex_1().min_w_0().child(content))
+        .into_any_element()
+}
+
+fn reasoning_table(
+    id: &str,
+    alignment: &[crate::reasoning_markdown::Alignment],
+    header: Vec<crate::reasoning_markdown::Text>,
+    rows: Vec<Vec<crate::reasoning_markdown::Text>>,
+) -> impl IntoElement {
+    use crate::reasoning_markdown::Alignment;
+    let table = div()
+        .id(id.to_owned())
+        .role(Role::Table)
+        .aria_label("Reasoning table")
+        .focusable()
+        .tab_stop(true)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .overflow_x_scroll();
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .min_w(px(132. * alignment.len() as f32));
+    for (row, cells) in std::iter::once(header).chain(rows).enumerate() {
+        let mut line = div()
+            .id(format!("{id}-row-{row}"))
+            .role(Role::Row)
+            .flex()
+            .items_stretch();
+        for (column, cell) in cells.into_iter().enumerate() {
+            line = line.child(
+                div()
+                    .id(format!("{id}-cell-{row}-{column}"))
+                    .role(if row == 0 {
+                        Role::ColumnHeader
+                    } else {
+                        Role::Cell
+                    })
+                    .w(px(132.))
+                    .flex_none()
+                    .flex()
+                    .items_start()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(0x888888))
+                    .when(alignment.get(column) == Some(&Alignment::Center), |cell| {
+                        cell.justify_center()
+                    })
+                    .when(alignment.get(column) == Some(&Alignment::Right), |cell| {
+                        cell.justify_end()
+                    })
+                    .child(TranscriptText {
+                        id: format!("{id}-{row}-{column}").into(),
+                        text: cell.value.into(),
+                        markdown: cell.spans,
+                        links: cell.links,
+                    }),
+            );
+        }
+        content = content.child(line);
+    }
+    table.child(content)
+}
+
+#[derive(IntoElement)]
+struct ReasoningCode {
+    id: SharedString,
+    language: &'static str,
+    theme: &'static str,
+    text: SharedString,
+}
+
+struct ReasoningCodeState {
+    viewport_focus: FocusHandle,
+    scroll: ScrollHandle,
+    wrapped: bool,
+    copy_sequence: u64,
+    receipt: Option<(SharedString, bool)>,
+}
+
+impl RenderOnce for ReasoningCode {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(format!("{}-controls", self.id), cx, |_, cx| {
+            ReasoningCodeState {
+                viewport_focus: cx.focus_handle().tab_stop(true),
+                scroll: ScrollHandle::new(),
+                wrapped: false,
+                copy_sequence: 0,
+                receipt: None,
+            }
+        });
+        let controls = state.read(cx);
+        let wrapped = controls.wrapped;
+        let viewport_focus = controls.viewport_focus.clone();
+        let scroll = controls.scroll.clone();
+        let copy_label = match &controls.receipt {
+            Some((content, true)) if content == &self.text => "Copied",
+            Some((content, false)) if content == &self.text => "Copy failed",
+            _ => "Copy code",
+        };
+        let system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let palette = crate::presentation::shell_palette(self.theme, system_dark);
+        let markdown = crate::reasoning_syntax::styled_spans(self.language, &self.text, &palette);
+        let wrap_state = state.clone();
+        let clipboard = self.text.clone();
+        let code_region = format!("{}-code", self.id);
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div().flex().flex_wrap().items_center().gap_2().child(self.language)
+                    .child(action_button_with_context(
+                        format!("{}-wrap", self.id), "Wrap lines", "Wrap lines".into(), Some(wrapped),
+                        Rc::new(move |cx| wrap_state.update(cx, |state, cx| {
+                            state.wrapped = !state.wrapped;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(action_button_with_context(
+                        format!("{}-copy", self.id), copy_label, copy_label.into(), None,
+                        Rc::new(move |cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(clipboard.to_string()));
+                            let copied = cx.read_from_clipboard().is_some_and(|item| {
+                                matches!(item.entries(), [gpui::ClipboardEntry::String(entry)] if entry.text().as_str() == &*clipboard)
+                            });
+                            let sequence = state.update(cx, |state, cx| {
+                                state.copy_sequence = state.copy_sequence.wrapping_add(1);
+                                state.receipt = Some((clipboard.clone(), copied));
+                                cx.notify();
+                                state.copy_sequence
+                            });
+                            if copied {
+                                let state = state.downgrade();
+                                cx.spawn(async move |cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
+                                    let _ = state.update(cx, |state, cx| {
+                                        if state.copy_sequence == sequence {
+                                            state.receipt = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }).detach();
+                            }
+                        }),
+                    )),
+            )
+            .child(
+                div().debug_selector(|| code_region.clone()).id(code_region)
+                    .w_full().flex().min_w_0()
+                    .track_focus(&viewport_focus)
+                    .focus_visible(|body| body.underline())
+                    .when(!wrapped, |body| body.overflow_x_scroll().track_scroll(&scroll))
+                    .on_key_down(move |event, window, cx| {
+                        if wrapped || !viewport_focus.is_focused(window)
+                            || event.keystroke.modifiers != gpui::Modifiers::default()
+                        {
+                            return;
+                        }
+                        let mut offset = scroll.offset();
+                        let Some(target) = crate::reasoning_markdown::code_scroll_target(
+                            &event.keystroke.key,
+                            offset.x.into(),
+                            scroll.max_offset().x.into(),
+                        ) else {
+                            return;
+                        };
+                        offset.x = px(target);
+                        scroll.set_offset(offset);
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div().font_family("JetBrains Mono")
+                            .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
+                            .when(wrapped, |text| text.flex_1().min_w_0().whitespace_normal())
+                            .child(TranscriptText { id: self.id, text: self.text, markdown, links: Vec::new() }),
+                    ),
+            )
+    }
+}
+
+#[derive(IntoElement)]
+struct TranscriptText {
+    id: SharedString,
+    text: SharedString,
+    markdown: Vec<(Range<usize>, crate::reasoning_markdown::Style)>,
+    links: Vec<crate::reasoning_markdown::Link>,
+}
+
+struct TextSelection {
+    focus: FocusHandle,
+    text: SharedString,
+    anchor: usize,
+    end: usize,
+}
+
+impl TextSelection {
+    fn range(&self, text: &SharedString) -> Range<usize> {
+        if self.text != *text {
+            return 0..0;
+        }
+        self.anchor.min(self.end)..self.anchor.max(self.end)
+    }
+}
+
+impl RenderOnce for TranscriptText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let selection = window.use_keyed_state(self.id.clone(), cx, |_, cx| TextSelection {
+            focus: cx.focus_handle(),
+            text: self.text.clone(),
+            anchor: 0,
+            end: 0,
+        });
+        let state = selection.read(cx);
+        let focus = state.focus.clone();
+        let range = state.range(&self.text);
+        let link_targets = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                let label = link.label(&self.text)?;
+                let id = format!("{}-link-{}-{}", self.id, link.range.start, link.target);
+                let handle = window
+                    .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true));
+                Some((id, handle.read(cx).clone(), label.to_owned(), link))
+            })
+            .collect::<Vec<_>>();
+        let focused_link = link_targets
+            .iter()
+            .find(|(_, handle, _, _)| handle.is_focused(window));
+        let selected_range = focused_link
+            .map(|(_, _, _, link)| link.range.clone())
+            .or_else(|| (focus.is_focused(window) && !range.is_empty()).then_some(range));
+        let selected = selected_range.map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(rgb(0xffffff).into()),
+                    background_color: Some(rgb(0x2459a8).into()),
+                    ..Default::default()
+                },
+            )
+        });
+        let text = if self.markdown.is_empty() {
+            StyledText::new(self.text.clone()).with_highlights(selected)
+        } else {
+            let mut highlights = Vec::new();
+            for (span, style) in &self.markdown {
+                let base = HighlightStyle {
+                    color: style.color.map(|color| rgb(color).into()),
+                    font_weight: style.strong.then_some(gpui::FontWeight::SEMIBOLD),
+                    font_style: style.italic.then_some(gpui::FontStyle::Italic),
+                    underline: style.link.then_some(gpui::UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    strikethrough: style.struck.then_some(gpui::StrikethroughStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                if let Some((selection, color)) = &selected {
+                    let start = selection.start.clamp(span.start, span.end);
+                    let end = selection.end.clamp(span.start, span.end);
+                    if span.start < start {
+                        highlights.push((span.start..start, base));
+                    }
+                    if start < end {
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                color: color.color,
+                                background_color: color.background_color,
+                                ..base
+                            },
+                        ));
+                    }
+                    if end < span.end {
+                        highlights.push((end..span.end, base));
+                    }
+                } else {
+                    highlights.push((span.clone(), base));
+                }
+            }
+            let mono = self
+                .markdown
+                .iter()
+                .filter(|(_, style)| style.monospace)
+                .map(|(range, _)| (range.clone(), SharedString::from("JetBrains Mono")));
+            StyledText::new(self.text.clone())
+                .with_highlights(highlights)
+                .with_font_family_overrides(mono)
+        };
+        let layout = text.layout().clone();
+        let keyboard_links = link_targets
+            .into_iter()
+            .map(|(id, focus, label, link)| {
+                let target = link.target.clone();
+                div()
+                    .id(id)
+                    .absolute()
+                    .size(px(1.))
+                    .track_focus(&focus)
+                    .role(Role::Link)
+                    .aria_label(label)
+                    .on_key_down(move |event, _, cx| {
+                        if event.keystroke.key == "enter"
+                            && !event.is_held
+                            && event.keystroke.modifiers == gpui::Modifiers::default()
+                        {
+                            cx.open_url(target.as_str());
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            .collect::<Vec<_>>();
+        div()
+            .relative()
+            .debug_selector(|| self.id.to_string())
+            .id(self.id)
+            .track_focus(&focus)
+            .cursor_text()
+            .child(text)
+            .children(keyboard_links)
+            .when(!self.links.is_empty(), |element| {
+                let layout = layout.clone();
+                let selection = selection.clone();
+                let text = self.text.clone();
+                let links = self.links;
+                element.on_click(move |event, _, cx| {
+                    let gpui::ClickEvent::Mouse(click) = event else {
+                        return;
+                    };
+                    if event.modifiers() != gpui::Modifiers::default()
+                        || !selection.read(cx).range(&text).is_empty()
+                    {
+                        return;
+                    }
+                    let (Ok(start), Ok(end)) = (
+                        layout.index_for_position(click.down.position),
+                        layout.index_for_position(click.up.position),
+                    ) else {
+                        return;
+                    };
+                    if let Some(link) = links
+                        .iter()
+                        .find(|link| link.range.contains(&start) && link.range.contains(&end))
+                    {
+                        cx.open_url(link.target.as_str());
+                        cx.stop_propagation();
+                    }
+                })
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let selection = selection.clone();
+                let layout = layout.clone();
+                let text = self.text.clone();
+                move |event, window, cx| {
+                    let index = layout
+                        .index_for_position(event.position)
+                        .unwrap_or_else(|i| i);
+                    let index = text.floor_char_boundary(index.min(text.len()));
+                    window.focus(&focus, cx);
+                    selection.update(cx, |state, cx| {
+                        if state.text != text || !event.modifiers.shift {
+                            state.anchor = index;
+                        }
+                        state.text = text.clone();
+                        state.end = index;
+                        cx.notify();
+                    });
+                }
+            })
+            .on_mouse_move({
+                let text = self.text.clone();
+                let selection = selection.clone();
+                move |event, window, cx| {
+                    if event.pressed_button != Some(MouseButton::Left)
+                        || !selection.read(cx).focus.is_focused(window)
+                    {
+                        return;
+                    }
+                    let index = layout
+                        .index_for_position(event.position)
+                        .unwrap_or_else(|i| i);
+                    let index = text.floor_char_boundary(index.min(text.len()));
+                    selection.update(cx, |state, cx| {
+                        if state.text == text && state.end != index {
+                            state.end = index;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_key_down(move |event, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if !modifiers.platform || modifiers.control || modifiers.alt || modifiers.shift {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "a" => selection.update(cx, |state, cx| {
+                        state.text = self.text.clone();
+                        state.anchor = 0;
+                        state.end = self.text.len();
+                        cx.notify();
+                    }),
+                    "c" => {
+                        let range = selection.read(cx).range(&self.text);
+                        if !range.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.text[range].to_owned(),
+                            ));
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+    }
+}
+
+#[cfg(test)]
+mod conversation_layout_tests {
+    use super::*;
+    use gpui::{Context, TestAppContext, px, size};
+
+    #[gpui::test]
+    fn quoted_reasoning_fences_are_inset_and_copy_exact_code(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(reasoning_evidence(
+                        "quoted",
+                        ">> ```js\n>>   const x = 1;\n>> ```",
+                        "dark",
+                    ))
+                    .child(reasoning_evidence(
+                        "plain",
+                        "```js\n  const x = 1;\n```",
+                        "dark",
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.simulate_resize(size(px(320.), px(600.)));
+        let quoted = cx.debug_bounds("quoted-0-code").unwrap();
+        let plain = cx.debug_bounds("plain-0-code").unwrap();
+        assert!(quoted.origin.x > plain.origin.x);
+        let copy = cx.debug_bounds("quoted-0-copy").unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("  const x = 1;".into())
+        );
+    }
+
+    #[gpui::test]
+    fn reasoning_safe_links_activate_in_tab_order(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                reasoning_evidence(
+                    "links",
+                    "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+                    "dark",
+                )
+            }
+        }
+        let platform = cx.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(platform.opened_url(), None);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            platform.opened_url().as_deref(),
+            Some("https://example.test/a")
+        );
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            platform.opened_url().as_deref(),
+            Some("mailto:user@example.test")
+        );
+    }
+
+    #[gpui::test]
+    fn reasoning_disclosure_opens_from_keyboard_and_closes_with_pointer(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                    "../tests/fixtures/reasoning-markdown-journey.json"
+                ))
+                .unwrap();
+                TranscriptDisclosure {
+                    id: "reasoning-fixture".into(),
+                    summary: "Thinking".into(),
+                    evidence: vec![fixture["source"].as_str().unwrap().into()],
+                    reasoning: true,
+                    theme: "dark",
+                    initially_open: false,
+                }
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        let summary = cx.debug_bounds("reasoning-fixture-summary").unwrap();
+        assert!(cx.debug_bounds("reasoning-fixture-evidence").is_none());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("reasoning-fixture-evidence").is_some());
+        assert!(
+            cx.debug_bounds("reasoning-fixture-evidence-0-4-copy")
+                .is_some()
+        );
+        cx.simulate_click(summary.center(), Default::default());
+        assert!(cx.debug_bounds("reasoning-fixture-evidence").is_none());
+    }
+
+    #[gpui::test]
+    fn reasoning_code_wrap_reflows_one_block_and_copies_the_unchanged_source(
+        cx: &mut TestAppContext,
+    ) {
+        struct Fixture(SharedString);
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .children(["first", "second"].map(|id| ReasoningCode {
+                        id: id.into(),
+                        language: "TypeScript",
+                        theme: "dark",
+                        text: self.0.clone(),
+                    }))
+            }
+        }
+
+        let text = format!(
+            "const answer: number = 42 // {}\n\nfunction cursor() {{\n  return \"retained\"\n}}",
+            "retained".repeat(18)
+        );
+        let source = text.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(source.into()));
+        cx.simulate_resize(size(px(320.), px(600.)));
+        let first = cx.debug_bounds("first-code").unwrap();
+        let second = cx.debug_bounds("second-code").unwrap();
+        let first_text_x = cx.debug_bounds("first").unwrap().origin.x;
+        let second_text_x = cx.debug_bounds("second").unwrap().origin.x;
+        cx.update(|window, cx| {
+            for _ in 0..3 {
+                window.focus_next(cx);
+            }
+        });
+        cx.simulate_keystrokes("right");
+        assert!(cx.debug_bounds("first").unwrap().origin.x < first_text_x);
+        assert_eq!(cx.debug_bounds("second").unwrap().origin.x, second_text_x);
+        cx.simulate_keystrokes("home");
+        assert_eq!(cx.debug_bounds("first").unwrap().origin.x, first_text_x);
+        let wrap = cx.debug_bounds("first-wrap").unwrap();
+        cx.simulate_click(wrap.center(), Default::default());
+        assert!(cx.debug_bounds("first-code").unwrap().size.height > first.size.height);
+        assert_eq!(
+            cx.debug_bounds("second-code").unwrap().size.height,
+            second.size.height
+        );
+        let copy = cx.debug_bounds("first-copy").unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text())),
+            Some(text),
+        );
+    }
+
+    #[gpui::test]
+    fn composer_and_transcript_share_the_conversation_gutters(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                chat(
+                    &ui::State::default(),
+                    Default::default(),
+                    Rc::new(|_| {}),
+                    Rc::new(|_, _, _, _| {}),
+                    Rc::new(|_| {}),
+                    div()
+                        .debug_selector(|| "fixture-composer".into())
+                        .w_full()
+                        .h(px(44.))
+                        .into_any_element(),
+                    None,
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        for (viewport, expected) in [(632., 562.), (812., 742.), (469., 399.), (1094., 1024.)] {
+            cx.simulate_resize(size(px(viewport), px(500.)));
+            let reading = cx.debug_bounds("conversation-track").unwrap();
+            let composer = cx.debug_bounds("fixture-composer").unwrap();
+            assert_eq!(reading.left(), px(32.));
+            assert_eq!(reading.size.width, px(expected));
+            assert_eq!(reading.left(), composer.left());
+            assert_eq!(reading.right(), composer.right());
+        }
+    }
+}

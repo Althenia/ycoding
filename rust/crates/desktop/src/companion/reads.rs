@@ -1,0 +1,497 @@
+use super::*;
+use crate::{
+    pending::display,
+    workspace::{
+        INVALID_DATA, Lease, Workspace, WorkspaceError, array, check_location, field, integer,
+        location_request, machine, sanitize, session_params, session_scope, shell_owner, text,
+    },
+};
+use serde_json::{Value, json};
+
+type Result<T> = std::result::Result<T, WorkspaceError>;
+
+pub(crate) enum Output {
+    Activity(Result<Activity>),
+    More(Result<Activity>),
+    Shell(Result<ShellOutput>),
+    Changes(Result<Changes>),
+    Context(Result<Context>),
+    Bridges(Result<Vec<Section>>),
+}
+
+impl Query {
+    pub(crate) fn slot(&self) -> usize {
+        match self {
+            Self::Activity | Self::More(_) => 0,
+            Self::Shell { .. } => 1,
+            Self::Changes => 2,
+            Self::Context => 3,
+            Self::Bridges => 4,
+        }
+    }
+}
+
+impl Snapshot {
+    pub(crate) fn begin(&mut self, query: &Query) -> bool {
+        match query {
+            Query::Activity => {
+                self.activity = Read::Loading;
+                self.more = Read::Unavailable;
+            }
+            Query::More(cursor)
+                if matches!(&self.activity, Read::Ready(data) if data.subagent_next.as_ref() == Some(cursor))
+                    && self.more != Read::Loading =>
+            {
+                self.more = Read::Loading
+            }
+            Query::More(_) => return false,
+            Query::Shell { id, cursor } => {
+                if !matches!(&self.activity, Read::Ready(data) if data.shells.iter().any(|shell| &shell.id == id))
+                    || cursor.is_some_and(|cursor| !matches!(&self.shell, Read::Ready(data) if &data.id == id && data.cursor == cursor && cursor < data.size)) {
+                    return false;
+                }
+                self.shell = Read::Loading;
+            }
+            Query::Changes => self.changes = Read::Loading,
+            Query::Context => self.context = Read::Loading,
+            Query::Bridges => self.bridges = Read::Loading,
+        }
+        true
+    }
+
+    pub(crate) fn finish(&mut self, output: Output) {
+        match output {
+            Output::Activity(result) => self.activity = into_read(result),
+            Output::More(result) => {
+                self.more = into_read(result.map(|page| {
+                    if let Read::Ready(activity) = &mut self.activity {
+                        for child in page.children {
+                            if !activity
+                                .children
+                                .iter()
+                                .any(|row| row.session_id == child.session_id)
+                            {
+                                activity.children.push(child);
+                            }
+                        }
+                        for shell in page.shells {
+                            if let Some(row) =
+                                activity.shells.iter_mut().find(|row| row.id == shell.id)
+                            {
+                                *row = shell;
+                            } else {
+                                activity.shells.push(shell);
+                            }
+                        }
+                        activity.total = page.total;
+                        activity.active_total = page.active_total;
+                        activity.subagent_next = page.subagent_next;
+                        activity.unattributed_shell_count = page.unattributed_shell_count;
+                    }
+                }))
+            }
+            Output::Shell(result) => self.shell = into_read(result),
+            Output::Changes(result) => self.changes = into_read(result),
+            Output::Context(result) => self.context = into_read(result),
+            Output::Bridges(result) => self.bridges = into_read(result),
+        }
+    }
+}
+
+fn into_read<T>(result: Result<T>) -> Read<T> {
+    match result {
+        Ok(data) => Read::Ready(data),
+        Err(error) => Read::Failed(error.to_string()),
+    }
+}
+
+pub(crate) async fn read(
+    workspace: &Workspace,
+    request: &Request,
+    prior: &Snapshot,
+    child_ids: Vec<String>,
+) -> Output {
+    let id = request.owner.session.as_str();
+    let lease = workspace.lease(Some(request.owner.revision), false);
+    match &request.query {
+        Query::Activity | Query::More(_) => {
+            let cursor = match &request.query {
+                Query::More(cursor) => Some(cursor.as_str()),
+                _ => None,
+            };
+            let result = async { workspace.activity_at(&lease?, id, cursor).await }.await;
+            if cursor.is_some() {
+                Output::More(result)
+            } else {
+                Output::Activity(result)
+            }
+        }
+        Query::Shell { id: shell, cursor } => Output::Shell(
+            async {
+                let activity = match &prior.activity {
+                    Read::Ready(activity) => activity,
+                    _ => return Err(INVALID_DATA),
+                };
+                let child = activity
+                    .shells
+                    .iter()
+                    .find(|row| &row.id == shell)
+                    .ok_or(INVALID_DATA)?;
+                let prior = match &prior.shell {
+                    Read::Ready(output) if cursor.is_some() => Some(output),
+                    _ => None,
+                };
+                shell_output(workspace, &lease?, &child.owner_session_id, shell, prior).await
+            }
+            .await,
+        ),
+        Query::Changes => Output::Changes(
+            async {
+                let data = session_data(
+                    workspace,
+                    &lease?,
+                    id,
+                    "session.capturedInputs",
+                    json!({"limit":50}),
+                )
+                .await?;
+                captured(&data)
+            }
+            .await,
+        ),
+        Query::Context => {
+            Output::Context(async { context(workspace, &lease?, id, child_ids).await }.await)
+        }
+        Query::Bridges => Output::Bridges(
+            async {
+                let lease = lease?;
+                let (dots, remote) = tokio::join!(
+                    workspace.read(&lease, "dots.get", machine(), json!({})),
+                    workspace.read(&lease, "remote.get", machine(), json!({})),
+                );
+                let dots = dots.and_then(|response| Ok(field(&response, "data")?.clone()));
+                Ok(vec![
+                    section(
+                        "Dots connection",
+                        dots.as_ref().map_err(Clone::clone).and_then(|value| {
+                            Ok(json!(text(field(value, "connection")?, "state")?))
+                        }),
+                    ),
+                    section(
+                        "Computer attachment",
+                        dots.and_then(|value| {
+                            Ok(json!(text(field(&value, "computer")?, "state")?))
+                        }),
+                    ),
+                    section(
+                        "Remote Session relay",
+                        remote.and_then(|value| Ok(json!(text(field(&value, "data")?, "state")?))),
+                    ),
+                ])
+            }
+            .await,
+        ),
+    }
+}
+
+async fn session_data(
+    workspace: &Workspace,
+    lease: &Lease,
+    id: &str,
+    op: &'static str,
+    query: Value,
+) -> Result<Value> {
+    let mut input = session_params(id);
+    if !query.is_null() {
+        input["query"] = query;
+    }
+    let result = workspace.read(lease, op, session_scope(id), input).await?;
+    if op == "session.diagnostics" {
+        return Ok(result.get("data").cloned().unwrap_or(Value::Null));
+    }
+    field(&result, "data").cloned()
+}
+
+fn section(label: &'static str, result: Result<Value>) -> Section {
+    Section {
+        label,
+        data: result
+            .map(|data| display(sanitize(&data)))
+            .map_err(|error| error.to_string()),
+    }
+}
+
+async fn context(
+    workspace: &Workspace,
+    lease: &Lease,
+    id: &str,
+    child_ids: Vec<String>,
+) -> Result<Context> {
+    let load = |op| session_data(workspace, lease, id, op, Value::Null);
+    let costs = async {
+        let mut values = Vec::new();
+        let mut partial = false;
+        for ids in child_ids.chunks(100) {
+            let data = session_data(
+                workspace,
+                lease,
+                id,
+                "session.taskCosts",
+                json!({"sessionIDs":ids}),
+            )
+            .await?;
+            for task in array(field(&data, "tasks")?)? {
+                if !ids.iter().any(|id| task["sessionID"].as_str() == Some(id)) {
+                    return Err(INVALID_DATA);
+                }
+                values.push(task.clone());
+            }
+            partial |= text(&data, "history")? == "partial";
+        }
+        Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }}))
+    };
+    let (todos, diagnostics, usage, tasks, compact, guardrails, policy, defaults) = tokio::join!(
+        load("session.todo.list"),
+        load("session.diagnostics"),
+        load("session.usage"),
+        costs,
+        load("session.compaction.list"),
+        load("session.guardrail.status"),
+        load("session.autonomy.get"),
+        crate::application::autonomy_defaults(workspace, lease),
+    );
+    let mut sections = vec![
+        section("Session usage", usage),
+        section("Session tasks", todos),
+        section("Diagnostics", diagnostics),
+    ];
+    if !child_ids.is_empty() {
+        sections.push(section("Loaded child task costs", tasks));
+    }
+    sections.push(section("Compaction history", compact));
+    Ok(Context {
+        defaults: defaults.map_err(|error| error.to_string()),
+        policy: policy
+            .and_then(|value| SessionPolicy::reported(&value))
+            .map_err(|error| error.to_string()),
+        guardrails: guardrails
+            .map(|data| GuardrailHistory::reported(&sanitize(&data)))
+            .map_err(|error| error.to_string()),
+        sections,
+    })
+}
+
+pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
+    for (index, message) in items.iter().enumerate().rev() {
+        if text(message, "type")? != "assistant" {
+            continue;
+        }
+        let diagnostics = &message["diagnostics"];
+        let Some(limit) = diagnostics["contextLimit"]
+            .as_u64()
+            .filter(|limit| *limit > 0)
+        else {
+            continue;
+        };
+        let Some(tokens) = message.get("tokens") else {
+            continue;
+        };
+        let cache = field(tokens, "cache")?;
+        let used = [
+            integer(tokens, "input")?,
+            integer(tokens, "output")?,
+            integer(tokens, "reasoning")?,
+            integer(cache, "read")?,
+            integer(cache, "write")?,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+        if used == 0 {
+            continue;
+        }
+        let model_id = text(field(message, "model")?, "id")?;
+        let provider = text(field(message, "model")?, "providerID")?;
+        let stale = if items[index + 1..]
+            .iter()
+            .any(|entry| entry["type"] == "compaction")
+        {
+            Some("The conversation was compacted after the last report.")
+        } else if items[index + 1..].iter().any(|entry| {
+            entry["type"] == "assistant"
+                && (entry["model"]["id"] != model_id || entry["model"]["providerID"] != provider)
+        }) {
+            Some("The model changed after the last report.")
+        } else {
+            None
+        };
+        let mut breakdown = Vec::new();
+        if let Some(data) = diagnostics.get("contextBreakdown") {
+            for (label, key) in [
+                ("System", "system"),
+                ("Tools", "tools"),
+                ("User", "user"),
+                ("Assistant", "assistant"),
+                ("Reasoning", "reasoning"),
+                ("Tool calls", "toolCalls"),
+                ("Other", "other"),
+            ] {
+                breakdown.push((label, integer(data, key)?));
+            }
+        }
+        return Ok(Some(ContextReport {
+            used,
+            limit,
+            breakdown,
+            retained_messages: items.len(),
+            model: model_id.into(),
+            provider: provider.into(),
+            stale,
+        }));
+    }
+    Ok(None)
+}
+
+pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {
+    let message = items
+        .iter()
+        .rev()
+        .find(|message| message["type"] == "assistant" && message["tokens"].is_object())?;
+    let tokens = &message["tokens"];
+    let cache = &tokens["cache"];
+    let uncached_input = tokens["input"].as_u64()?;
+    let cache_read = cache["read"].as_u64()?;
+    let cache_write = cache["write"].as_u64()?;
+    let eligible = u128::from(uncached_input) + u128::from(cache_read) + u128::from(cache_write);
+    let reported = message["diagnostics"]["providerCache"]["readReported"]
+        .as_bool()
+        .unwrap_or(cache_read > 0);
+    Some(StepCache {
+        uncached_input,
+        output: tokens["output"].as_u64()?,
+        reasoning: tokens["reasoning"].as_u64()?,
+        cache_read,
+        cache_write,
+        hit_tenths: (reported && eligible > 0)
+            .then(|| ((u128::from(cache_read) * 1000 + eligible / 2) / eligible) as u16),
+    })
+}
+
+fn captured(data: &Value) -> Result<Changes> {
+    let mut turns = Vec::<Turn>::new();
+    for entry in array(field(data, "data")?)? {
+        let id = text(entry, "id")?;
+        let kind = text(entry, "type")?;
+        if !id.starts_with("msg_") || !matches!(kind, "user" | "synthetic" | "assistant") {
+            return Err(INVALID_DATA);
+        }
+        if kind == "user" || turns.is_empty() {
+            turns.push(Turn {
+                id: id.into(),
+                kind: kind.into(),
+                files: Vec::new(),
+            });
+        }
+        let Some(turn) = turns.last_mut() else {
+            return Err(INVALID_DATA);
+        };
+        if let Some(parts) = entry.get("content") {
+            for part in array(parts)? {
+                let Some(files) = part["state"]["structured"].get("files") else {
+                    continue;
+                };
+                for file in array(files)? {
+                    let patch = text(file, "patch")?;
+                    let path = file["file"]
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                        .or_else(|| {
+                            patch.lines().find_map(|line| {
+                                line.strip_prefix("+++ b/")
+                                    .or_else(|| line.strip_prefix("--- a/"))
+                            })
+                        });
+                    if let Some(path) = path {
+                        let hunks = patch.lines().skip_while(|line| !line.starts_with("@@"));
+                        turn.files.push(FileChange {
+                            path: path.into(),
+                            patch: patch.into(),
+                            additions: hunks.clone().filter(|line| line.starts_with('+')).count()
+                                as u64,
+                            deletions: hunks.filter(|line| line.starts_with('-')).count() as u64,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(Changes {
+        turns,
+        partial: data.get("next").is_some_and(|next| !next.is_null()),
+    })
+}
+
+async fn shell_output(
+    workspace: &Workspace,
+    lease: &Lease,
+    owner: &str,
+    id: &str,
+    prior: Option<&ShellOutput>,
+) -> Result<ShellOutput> {
+    let session = workspace.session_at(lease, owner).await?;
+    let directory = &session.item.directory;
+    let workspace_id = session.workspace_id.as_deref();
+    if session.standalone || directory.is_empty() {
+        return Err(INVALID_DATA);
+    }
+    let (scope, mut query) = location_request(directory, workspace_id);
+    let item = workspace
+        .read(
+            lease,
+            "shell.get",
+            scope.clone(),
+            json!({"params":{"id":id},"query":query}),
+        )
+        .await?;
+    check_location(&item, directory, workspace_id)?;
+    let item = field(&item, "data")?;
+    if text(item, "id")? != id || shell_owner(item) != Some(owner) {
+        return Err(INVALID_DATA);
+    }
+    query["limit"] = json!(64 * 1024);
+    if let Some(prior) = prior {
+        query["cursor"] = json!(prior.cursor);
+    }
+    let page = workspace
+        .read(
+            lease,
+            "shell.output",
+            scope,
+            json!({"params":{"id":id},"query":query}),
+        )
+        .await?;
+    check_location(&page, directory, workspace_id)?;
+    let data = field(&page, "data")?;
+    let cursor = integer(data, "cursor")?;
+    let size = integer(data, "size")?;
+    if cursor > size || prior.is_some_and(|prior| cursor < prior.cursor) {
+        return Err(INVALID_DATA);
+    }
+    let mut output = prior.map_or_else(String::new, |prior| prior.output.clone());
+    output.push_str(text(data, "output")?);
+    let time = field(item, "time")?;
+    Ok(ShellOutput {
+        id: id.into(),
+        owner: owner.into(),
+        command: text(item, "command")?.into(),
+        directory: text(item, "cwd")?.into(),
+        status: text(item, "status")?.into(),
+        pid: item["pid"].as_u64(),
+        exit: item["exit"].as_u64(),
+        started: integer(time, "started")?,
+        completed: time["completed"].as_u64(),
+        output,
+        cursor,
+        size,
+        truncated: field(data, "truncated")?.as_bool().ok_or(INVALID_DATA)?,
+    })
+}

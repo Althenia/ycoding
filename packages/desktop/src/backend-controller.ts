@@ -2038,7 +2038,12 @@ export class BackendController {
   async sessionAttachment(input: unknown): Promise<SessionAttachment> {
     const request = attachmentRead(input)
     return this.use("The attachment could not be read.", async (api, signal, revision) => {
-      const file = await api.session.attachment.read(request, { signal })
+      const profile = (this.options.env ?? process.env).YCODING_REMOTE_ATTACHMENT_PROFILE
+      const endpoint = this.current?.endpoint?.url
+      const remote = profile && endpoint
+        ? await (await import("../../remote/src/bun-attachment")).readRelayAttachment(profile, request, signal, endpoint)
+        : undefined
+      const file = remote ?? await api.session.attachment.read(request, { signal })
       if (!object(file) || !nonempty(file.mime) || !count(file.bytes) || typeof file.data !== "string") throw new DesktopError("The backend returned an invalid attachment.")
       return { revision, sessionID: request.sessionID, digest: request.digest, mime: file.mime, bytes: file.bytes, data: file.data }
     })

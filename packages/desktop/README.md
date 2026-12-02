@@ -42,14 +42,11 @@ A user-facing desktop release MUST bundle a backend built with a release install
 
 ## Release
 
-The release workflow's `build-desktop` job runs on a `macos-26` (Apple silicon) runner. It installs dependencies with `bun install --frozen-lockfile`, which pins Electrobun 1.18.1 through `bun.lock`, then downloads the official Electrobun v1.18.1 CLI and core darwin-arm64 assets from the upstream GitHub release, verifies their SHA-256 and extracts them into the installed package. Local builds need those assets provisioned the same way. The job imports the YCoding Code Signing identity from the `YCODING_MACOS_SIGNING_P12` and `YCODING_MACOS_SIGNING_PASSWORD` Actions secrets into a temporary keychain, checks its pinned SHA-1 `9dd524184b0db949ffac7f0ada0ae860ac7f5f85`, builds with `/bin/sh packages/desktop/script/build.sh --outdir=<fresh-output-directory> --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85` using the release version and the `latest` channel, checks that the receipt's backend version equals the release version, verifies the signature and its designated requirement, archives the app, and always removes the temporary keychain.
+For v0.14.0, the `build-desktop-runtime` job packages the native app on Apple Silicon. It calls `/bin/sh packages/desktop/script/build.sh` with a fresh `--outdir`, the absolute `--executable` path to the Cargo-built `ycoding-desktop`, the producer's `--executable-sha256`, and the pinned `--sign-identity`. The wrapper checks for dotenv files and conflicting environment variables before passing those arguments to the native packager. The packager takes `RELEASE_VERSION`, `YCODING_RELEASE_RUNTIME_DIR`, and `RECEIPT_SHA256` from the workflow. It verifies the runtime receipt and the bundled arm64 runtime before signing the app and writing `build-receipt.json`.
 
+The public Desktop asset is `YCoding-Desktop-v<version>-darwin-arm64.zip`. Before upload, the workflow checks the extracted app and runtime signatures, compares the runtime bytes with the signed producer output, and checks the launcher and backend manifest digests against the Desktop build receipt. That receipt stays a separate Actions artifact. A full release includes the independently staged Apple Silicon CLI archive and checks that it carries the same runtime bytes. A Desktop-only release publishes the Desktop zip without a CLI archive. Finalization writes checksums for the selected archives, `LICENSE`, and `NOTICE`.
 
-Pass `--sign-identity=<40-hex SHA-1>` to sign the app with a code-signing identity that is already in the user's keychain search list. The wrapper passes the SHA-1 as `ELECTROBUN_DEVELOPER_ID` to the `electrobun build` run only, never to the frontend build, and without the flag no signing input reaches any build step. Electrobun then signs the inner app with the hardened runtime and Electrobun's default entitlements, and signs the self-extracting outer bundle. Electrobun logs and ignores a failure to sign a file in `Contents/MacOS`, so the wrapper verifies both the outer app and the extracted `validation/YCoding Desktop.app` itself, with `/usr/bin/codesign --verify --deep --strict` and with `/usr/bin/codesign -d -r-`, whose designated requirement must be `identifier "app.ycoding.desktop" and certificate leaf|root = H"<SHA-1>"`. A failed check or a different certificate fails the build without a receipt. Notarization stays off.
-
-The release asset is `YCoding-Desktop-v<version>-darwin-arm64.zip`, created by `bun script/release-archive.ts create-desktop <version> <app> <output>` with `ditto` without resource forks, extended attributes, quarantine or ACLs. The archive contains exactly the self-extracting outer bundle: `Info.plist` (identifier `app.ycoding.desktop`, executable `launcher`, icon `AppIcon`), the executable `MacOS/launcher`, an empty `Frameworks`, `Resources/AppIcon.icns`, `Resources/metadata.json` (identifier, name, channel `stable`, hash), `Resources/<hash>.tar.zst` and the code signature `_CodeSignature/CodeResources`. Archive creation and release finalization reject an unsigned bundle without `_CodeSignature/`. Release finalization requires the four CLI archives plus this zip and writes seven checksum lines (five archives, `LICENSE`, `NOTICE`) to `ycoding-<version>-checksums.txt`.
-
-The app supports Apple silicon only. The release asset is signed with the self-signed YCoding Code Signing certificate and not notarized; Gatekeeper still blocks the first open until you allow it: right-click Open, or allow it in Privacy & Security. The configuration keeps `notarize` and `createDmg` false and enables Electrobun's certificate signing only when `ELECTROBUN_DEVELOPER_ID` is set, which only the explicit `--sign-identity` flag does, because `build.sh` refuses that environment variable. A build without the flag receives local ad-hoc resource seals, not a Developer ID signature or notarization. Building from source is also supported.
+The release app is signed with the self-signed YCoding Code Signing certificate and is not notarized.
 
 ## Verification
 
@@ -71,3 +68,28 @@ env -i HOME="$task/home" TMPDIR="$task/r" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
 The harness checks that it cannot replace, modify or alias the reviewed runtime, execute a neighboring binary, read host files, or connect outside its issued loopback endpoints. Never grant execution to a cache directory. Stop and report any sandbox `EPERM` outside the expected refusal probes. Do not widen the boundary or retry outside it.
 
 Opt-in isolated packaged GUI test mode activates only when `YCODING_DESKTOP_ISOLATED_TEST=1` or `--isolated-test` is supplied alongside a non-release `isolated-*` `YCODING_CHANNEL`, synthetic `YCODING_DESKTOP_ISOLATED_ROOT` outside the real user home and `~/Library`, synthetic `YCODING_DESKTOP_PREFERENCES` with an explicit loopback `shared` or confined `own` selection, confined `TMPDIR`/`YCODING_TEST_HOME`/`XDG_*`/`YCODING_DB` paths inside that root, and `YCODING_DISABLE_{MODELS_FETCH,AUTOUPDATE,PROJECT_CONFIG}=1`. Before `BrowserWindow` instantiation, the entry guards `BrowserView.prototype.init` to force `partition: "ephemeral"` (`WKWebsiteDataStore.nonPersistentDataStore()`) on the first and every created view, verifies the window view before loading `views://mainview/index.html`, disables host updates/notifications/dialogs/external links, and fails closed if any isolation prerequisite or view check fails.
+
+## Local Rust clients on Apple Silicon
+
+From the repository root, use an arm64 Rust 1.98.1 toolchain, Xcode command-line tools, CMake, Perl, Bun 1.4.4, and protoc 36.2. Provision the locked Cargo dependencies and the native ONNX Runtime build dependency before disconnecting. The first locked runtime build can download the platform-specific ONNX static library. These commands stage both Rust clients and a private runtime in a fresh directory.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.98.1
+export PROTOC="$(command -v protoc)"
+test "$("$PROTOC" --version)" = "libprotoc 36.2"
+local_clients="$(mktemp -d)/clients"
+sh packages/desktop/script/build-local-native.sh "$local_clients"
+local_state="$(mktemp -d)"
+export XDG_DATA_HOME="$local_state/data" XDG_CONFIG_HOME="$local_state/config"
+export XDG_STATE_HOME="$local_state/state" XDG_CACHE_HOME="$local_state/cache"
+export YCODING_DISABLE_MODELS_FETCH=1 YCODING_DISABLE_PROJECT_CONFIG=1
+"$local_clients/ycoding-tui" --standalone "$PWD"
+```
+
+Exit the TUI, then run `"$local_clients/YCoding Desktop Local.app/Contents/MacOS/ycoding-desktop"` in the same shell to preserve the isolated runtime environment. The local AppKit build defaults to **Own backend** on first launch and stores its preferences separately. Settings displays `Own backend · <version> · PID <pid>` after the private connection is ready. On a later launch select **Own backend** in Settings if the saved choice is Shared. The TUI and Desktop each own a separate private backend. Opening the command palette in the TUI or inspecting Desktop Settings needs no provider request.
+
+The debug-only Desktop bundle uses a local identifier and an ad-hoc seal. Its launcher embeds the SHA-256 of the staged runtime and checks the bundle seal, file inventory, and version before starting the backend. Release builds use the pinned YCoding signing certificate.
+
+In the native Desktop, **Toggle Session companion** opens Activity, Changes and Context beside the chat when there is room, or over it in a narrower window. Running appears while the Session or its child work is active. The Changes tab can show a captured turn or the whole Session. The transcript places recall, retry and abnormal-ending notices by event time. Open a recall notice for cue, source and scoring details, then open **not injected** separately to see withheld items. Retry and ending notices show the step and reason; expand them for the decision and recovery details. Find in transcript hides these notices while filtering messages.
+
+Select an open question owned by the current Session to answer or skip it above the composer. Captured change groups appear under their originating message and expand to show available file patches. The transcript displays up to three pages of captured groups. Activity groups subagents by their reported state. Select a subagent to open its Session.
