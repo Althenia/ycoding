@@ -1090,10 +1090,15 @@ fn reasoning_table(
         .flex_none()
         .min_w(px(132. * alignment.len() as f32));
     for (row, cells) in std::iter::once(header).chain(rows).enumerate() {
-        let mut line = div().role(Role::Row).flex().items_stretch();
+        let mut line = div()
+            .id(format!("{id}-row-{row}"))
+            .role(Role::Row)
+            .flex()
+            .items_stretch();
         for (column, cell) in cells.into_iter().enumerate() {
             line = line.child(
                 div()
+                    .id(format!("{id}-cell-{row}-{column}"))
                     .role(if row == 0 {
                         Role::ColumnHeader
                     } else {
