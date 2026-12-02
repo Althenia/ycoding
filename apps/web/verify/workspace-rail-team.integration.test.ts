@@ -319,6 +319,23 @@ test("Team overview inspects reported direct children without leaving the master
   } finally { await page.close() }
 }, 20000)
 
+test("Team preview opens the owning child Session to download its attachment", async () => {
+  const page = await fixture("view=chat&presentation=conversation&team=two&childTranscript=images&images=1")
+  try {
+    for (let attempt = 0; attempt < 100 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`); attempt++) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('[aria-label="Expand Team"]').click()`)
+    await page.evaluate(`document.querySelector('.team-overview [data-action="inspect-child"]').click()`)
+    const openFile = '.team-conversation [aria-label="Open child Session to download notes.txt"]'
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector(${JSON.stringify(openFile)})`); attempt++) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector(${JSON.stringify(openFile)}).click()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Download notes.txt"]')`); attempt++) await Bun.sleep(50)
+    expect(await page.evaluate(`window.providerAuthState().activeSessionID`)).toBe("ses_child")
+    expect(await page.evaluate(`!!document.querySelector('[aria-label="Download notes.txt"]')`)).toBe(true)
+  } finally { await page.close() }
+}, 20000)
+
 for (const [state, failure] of [
   ["ready", undefined],
   ["unavailable", "Child conversation is unavailable because the relay request limit was reached."],
