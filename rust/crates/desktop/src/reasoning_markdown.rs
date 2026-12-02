@@ -86,8 +86,20 @@ impl Text {
         }
     }
 
-    fn finish(&mut self, blocks: &mut Vec<Block>) {
+    fn finish(&mut self, blocks: &mut Vec<Block>, quote_depth: usize) {
         if !self.value.trim().is_empty() {
+            if quote_depth > 0 {
+                let prefix = "│ ".repeat(quote_depth);
+                let offset = prefix.len();
+                self.value.insert_str(0, &prefix);
+                for (range, _) in &mut self.spans {
+                    *range = range.start + offset..range.end + offset;
+                }
+                for link in &mut self.links {
+                    link.range = link.range.start + offset..link.range.end + offset;
+                }
+                self.spans.insert(0, (0..offset, Style::default()));
+            }
             blocks.push(Block::Text {
                 text: std::mem::take(&mut self.value),
                 spans: std::mem::take(&mut self.spans),
@@ -106,6 +118,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
     let mut paragraph = Text::default();
     let mut code: Option<(String, String)> = None;
     let mut lists = Vec::<Option<u64>>::new();
+    let mut quote_depth = 0;
     let mut active_link: Option<(usize, Option<url::Url>)> = None;
     let mut image_depth = 0usize;
     let mut image_link = None;
@@ -140,7 +153,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
         };
         match event {
             Event::Start(Tag::Table(alignment)) => {
-                paragraph.finish(&mut blocks);
+                paragraph.finish(&mut blocks, quote_depth);
                 table = Some(Table {
                     alignment,
                     header: Vec::new(),
@@ -186,7 +199,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
-                paragraph.finish(&mut blocks);
+                paragraph.finish(&mut blocks, quote_depth);
                 let language = match &kind {
                     CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("text"),
                     CodeBlockKind::Indented => "text",
@@ -229,7 +242,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             Event::End(TagEnd::Strong) => strong = strong.saturating_sub(1),
             Event::End(TagEnd::Heading(_)) => {
                 strong = strong.saturating_sub(1);
-                paragraph.finish(&mut blocks);
+                paragraph.finish(&mut blocks, quote_depth);
             }
             Event::Start(Tag::Emphasis) => italic += 1,
             Event::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
@@ -240,7 +253,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                 lists.pop();
             }
             Event::Start(Tag::Item) => {
-                paragraph.finish(&mut blocks);
+                paragraph.finish(&mut blocks, quote_depth);
                 paragraph.push(&"  ".repeat(lists.len().saturating_sub(1)), style);
                 if let Some(Some(number)) = lists.last_mut() {
                     paragraph.push(&format!("{number}. "), style);
@@ -249,9 +262,13 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                     paragraph.push("• ", style);
                 }
             }
-            Event::Start(Tag::BlockQuote(_)) => paragraph.push("│ ", style),
+            Event::Start(Tag::BlockQuote(_)) => quote_depth += 1,
+            Event::End(TagEnd::BlockQuote(_)) => {
+                paragraph.finish(&mut blocks, quote_depth);
+                quote_depth -= 1;
+            }
             Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::HtmlBlock) => {
-                paragraph.finish(&mut blocks);
+                paragraph.finish(&mut blocks, quote_depth);
             }
             Event::Code(text) => paragraph.push(
                 &text,
@@ -266,15 +283,15 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             Event::SoftBreak => paragraph.push(" ", style),
             Event::HardBreak => paragraph.push("\n", style),
             Event::Rule => {
-                paragraph.finish(&mut blocks);
+                paragraph.finish(&mut blocks, quote_depth);
                 paragraph.push("────", style);
-                paragraph.finish(&mut blocks);
+                paragraph.finish(&mut blocks, quote_depth);
             }
             Event::TaskListMarker(done) => paragraph.push(if done { "☑ " } else { "☐ " }, style),
             _ => {}
         }
     }
-    paragraph.finish(&mut blocks);
+    paragraph.finish(&mut blocks, quote_depth);
     blocks
 }
 
@@ -364,6 +381,25 @@ mod tests {
         assert!(rows[0][2].spans[0].1.monospace);
         assert!(rows[1][1].spans[0].1.struck);
         assert!(rows[1][2].spans.is_empty());
+    }
+
+    #[test]
+    fn reasoning_quote_scope_covers_each_paragraph_and_nested_quote() {
+        let blocks =
+            parse("> First\n>\n> [🧪 proof](https://example.test/a)\n>\n>> Nested\n\nAfter");
+        let text = blocks
+            .iter()
+            .map(|block| match block {
+                Block::Text { text, .. } => text.as_str(),
+                _ => panic!("expected quoted text"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(text, ["│ First", "│ 🧪 proof", "│ │ Nested", "After"]);
+        let Block::Text { text, links, .. } = &blocks[1] else {
+            unreachable!()
+        };
+        assert_eq!(&text[links[0].range.clone()], "🧪 proof");
+        assert!(parse(">\n").is_empty());
     }
 
     #[test]
