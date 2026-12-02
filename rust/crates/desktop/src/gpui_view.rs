@@ -1102,19 +1102,40 @@ fn reasoning_evidence(id: &str, source: &str) -> Div {
             }
             .into_any_element(),
             Block::Table {
+                quote_depth,
                 alignment,
                 header,
                 rows,
-            } => reasoning_table(&id, &alignment, header, rows).into_any_element(),
-            Block::Code { language, text } => ReasoningCode {
-                id: id.into(),
-                language: crate::reasoning_markdown::language_label(&language),
-                text: text.into(),
+            } => {
+                quoted_reasoning_block(quote_depth, reasoning_table(&id, &alignment, header, rows))
             }
-            .into_any_element(),
+            Block::Code {
+                language,
+                text,
+                quote_depth,
+            } => quoted_reasoning_block(
+                quote_depth,
+                ReasoningCode {
+                    id: id.into(),
+                    language: crate::reasoning_markdown::language_label(&language),
+                    text: text.into(),
+                },
+            ),
         });
     }
     body
+}
+
+fn quoted_reasoning_block(depth: usize, content: impl IntoElement) -> AnyElement {
+    if depth == 0 {
+        return content.into_any_element();
+    }
+    div()
+        .flex()
+        .min_w_0()
+        .child(div().flex_none().child("│ ".repeat(depth)))
+        .child(div().flex_1().min_w_0().child(content))
+        .into_any_element()
 }
 
 fn reasoning_table(
@@ -1467,6 +1488,36 @@ impl RenderOnce for TranscriptText {
 mod conversation_layout_tests {
     use super::*;
     use gpui::{Context, TestAppContext, px, size};
+
+    #[gpui::test]
+    fn quoted_reasoning_fences_are_inset_and_copy_exact_code(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(reasoning_evidence(
+                        "quoted",
+                        ">> ```js\n>>   const x = 1;\n>> ```",
+                    ))
+                    .child(reasoning_evidence("plain", "```js\n  const x = 1;\n```"))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.simulate_resize(size(px(320.), px(600.)));
+        let quoted = cx.debug_bounds("quoted-0-code").unwrap();
+        let plain = cx.debug_bounds("plain-0-code").unwrap();
+        assert!(quoted.origin.x > plain.origin.x);
+        let copy = cx.debug_bounds("quoted-0-copy").unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("  const x = 1;".into())
+        );
+    }
 
     #[gpui::test]
     fn reasoning_disclosure_opens_from_keyboard_and_closes_with_pointer(cx: &mut TestAppContext) {
