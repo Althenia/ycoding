@@ -14,8 +14,8 @@ const detail = { ...summary, master: participant("ses_a"), members: [participant
 const catalog = { agents: [{ id: "god", name: "God", mode: "primary", hidden: false }, { id: "builder", name: "Builder", mode: "primary", hidden: false }, { id: "fail-helper", name: "Fail helper", mode: "subagent", hidden: false }], models: [{ providerID: "openai", id: "gpt-5", name: "GPT-5", variants: ["low", "high"] }], defaultModel: { providerID: "openai", id: "gpt-5" }, commands: [], skills: [], references: [], resources: [] }
 
 async function harness(width: number, height: number, project = false, surfaces = false, holdPrompt = false) {
-  let searches = 0
-  let release: (() => void) | undefined
+  let failedSearch = false
+  const emptySearch = Promise.withResolvers<void>()
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a", "ses_b"],
     handler: async (request) => {
@@ -47,13 +47,15 @@ async function harness(width: number, height: number, project = false, surfaces 
       if (request.operation === "coordination.get") return { ok: true, value: { data: detail } }
       if (request.operation === "coordination.settings") return { ok: true, value: { data: { enabled: true, categories: ["question", "permission", "review"] } } }
       if (request.operation === "session.attachment.upload" && typeof request.input?.uploadID === "string") return { ok: true, value: { uri: `ycoding-upload://${request.input.uploadID}` } }
-      if (request.operation === "session.file.find") {
-        searches++
+      if (request.operation === "fs.find") {
         if (request.input?.query === "empty") {
-          await new Promise<void>((resolve) => { release = resolve })
+          await emptySearch.promise
           return { ok: true, value: { files: [] } }
         }
-        if (request.input?.query === "fail" && searches === 2) return { ok: false, code: "internal_error", message: "Search failed" }
+        if (request.input?.query === "fail" && !failedSearch) {
+          failedSearch = true
+          return { ok: false, code: "invalid_message", message: "Search failed" }
+        }
         const path = request.input?.query === "fail" ? "src/fail.ts" : "src/file.ts"
         return { ok: true, value: { files: [{ path, uri: `file:///work/${path}`, kind: "file" }] } }
       }
@@ -82,7 +84,7 @@ async function harness(width: number, height: number, project = false, surfaces 
     for (let i = 0; i < 200; i++) { if (relay.requests.some((request) => request.operation === operation)) return; await Bun.sleep(30) }
     throw new Error(`Timed out waiting for ${operation}`)
   }
-  return { relay, browser, page, wait, waitRequest, input, release: () => release?.(), close: async () => { await page.close(); await browser.close(); await relay.stop() } }
+  return { relay, browser, page, wait, waitRequest, input, release: emptySearch.resolve, close: async () => { await page.close(); await browser.close(); await relay.stop() } }
 }
 
 test("the built chat keeps its transcript and never replays a prompt interrupted by reconnect", async () => {
@@ -108,7 +110,8 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
     try {
       await h.input("@empty")
       await h.wait(`document.body.textContent.includes('Searching project files…')`)
-      await h.waitRequest("session.file.find")
+      await h.waitRequest("fs.find")
+      expect(h.relay.requests.find((request) => request.operation === "fs.find")).toMatchObject({ sessionID: "ses_a", input: { query: "empty" } })
       h.release()
       await h.wait(`document.body.textContent.includes('No matching files in this workspace.')`)
       await h.input("@fail")
