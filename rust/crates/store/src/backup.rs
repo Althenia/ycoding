@@ -89,7 +89,7 @@ pub(crate) fn recover<T>(
         let bytes = source.metadata()?.len();
         budget.with_growth(bytes, || stage_recovery(&mut source, &staged, bytes))?;
         let outcome = prepare(&staged)?;
-        File::open(&staged)?.sync_all()?;
+        sync_staged_file(&staged)?;
         budget.publish(|| {
             std::fs::rename(&staged, database)?;
             drop(locked);
@@ -334,7 +334,7 @@ pub(crate) fn preserve(
     let file = private_file(&temporary)?;
     let result = (|| {
         copy(source, &temporary, file, catalog, metadata, budget)?;
-        File::open(&temporary)?.sync_all()?;
+        sync_staged_file(&temporary)?;
         publish_link(budget, &temporary, target)?;
         sync_parent(target)
     })();
@@ -487,7 +487,7 @@ impl State {
             let result = (|| {
                 let snapshot = snapshot()?;
                 copy(&snapshot.read, &temporary, file, catalog, metadata, &budget)?;
-                File::open(&temporary)?.sync_all()?;
+                sync_staged_file(&temporary)?;
                 publish_link(&budget, &temporary, &target)?;
                 sync_parent(&target)?;
                 publish_marker(
@@ -575,6 +575,11 @@ fn write_marker(budget: &Budget, mut file: File, bytes: &[u8]) -> io::Result<()>
         file.write_all(bytes)?;
         file.sync_all()
     })
+}
+
+fn sync_staged_file(path: &Path) -> io::Result<()> {
+    // Windows requires write access when flushing a file before publication.
+    OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
 fn publish_link(budget: &Budget, source: &Path, target: &Path) -> io::Result<()> {
