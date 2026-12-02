@@ -878,6 +878,8 @@ Use `src/ui/icon.tsx` for named currentColor SVG actions, with names for control
 
 ## Components
 
+Transcript file attachments use the existing file chip as a named download action. Keep the filename and size visible, and show read failures alongside the attachment. Download uses the active Session and device.
+
 | Surface | Owner and treatment |
 | --- | --- |
 | Landing, header, footer and recovery | `src/ui/site.tsx` and `src/styles/site.css`: type-led masthead, live installation plate, open navigation, owned controls and bounded 404 actions. |
@@ -889,8 +891,6 @@ Use `src/ui/icon.tsx` for named currentColor SVG actions, with names for control
 | Fields, popovers, dialogs, switches, scrollbars and progress | `src/styles/base.css`, `src/ui/modal.tsx`, `src/ui/custom-select.tsx`, `src/remote/ui/loading.css`: controlled geometry and named input. Keep platform forced colors and scrollbar visibility preferences. |
 
 ## Content
-
-Transcript file attachments use the existing file chip as a named download action. Keep the filename and size visible, and show read failures alongside the attachment. Download uses the active Session and device.
 
 When New chat refreshes a selected repository, retain the visible selection and editable draft. The helper reports that the repository is being checked, and submission waits for a current inventory. A failed read blocks submission for a selected repository until it can be verified.
 
