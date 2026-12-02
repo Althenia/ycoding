@@ -1,6 +1,6 @@
 # Cue retrieval
 
-Cue retrieval ranks recall documents (memory concepts, skills, and experiences) for a query. It lives in `rust/crates/core/src/resources/recall` and serves memory search, repository recall, and skill selection. The contract types (`document`, `candidate`) are shared by every producer and consumer of recall.
+Cue retrieval ranks recall documents (memory concepts, skills, and experiences) for a query. It lives in `apps/core/src/resources/recall` and serves memory search, repository recall, and skill selection. The contract types (`document`, `candidate`) are shared by every producer and consumer of recall.
 
 ## Pipeline
 

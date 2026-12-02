@@ -2,8 +2,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { BrowserExtension } from "../packages/core/src/browser/extension"
-import { interactionExtensionFiles } from "../packages/cli/src/update/interaction-layout"
+import { interactionExtensionFiles, legacyExtensionFiles } from "./release-layout"
 
 const temporary: string[] = []
 const installer = path.join(import.meta.dir, "install.sh")
@@ -573,7 +572,7 @@ exec /bin/mv "$@"
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
     expect((await readdir(install)).sort()).toEqual(["ycoding", "ycoding-chrome-extension"])
-    expect((await readdir(path.join(install, "ycoding-chrome-extension"))).sort()).toEqual(["icons", ...BrowserExtension.files.filter((file) => !file.includes("/"))].sort())
+    expect((await readdir(path.join(install, "ycoding-chrome-extension"))).sort()).toEqual(["icons", ...legacyExtensionFiles.filter((file) => !file.includes("/"))].sort())
   })
 
   test.each([
@@ -1049,7 +1048,7 @@ async function appArchive(fixture: Awaited<ReturnType<typeof setup>>, linked = f
 async function writeExtension(directory: string) {
   const extension = path.join(directory, "ycoding-chrome-extension")
   await mkdir(path.join(extension, "icons"), { recursive: true })
-  for (const file of BrowserExtension.files) await writeFile(path.join(extension, file), `fixture ${file}\n`)
+  for (const file of legacyExtensionFiles) await writeFile(path.join(extension, file), `fixture ${file}\n`)
   return "ycoding-chrome-extension"
 }
 

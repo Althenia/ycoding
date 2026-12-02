@@ -3,7 +3,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 
-const siteURL = "https://ycoding.althenia.app/"
 const schemaPath = "ycoding.schema.json"
 const brandFonts = ["Geist.woff2", "GeistMono.woff2"]
 
@@ -34,32 +33,17 @@ export async function buildWebAssets(options: { readonly root: string; readonly 
   const providerLicense = Bun.file(path.join(options.root, "apps", "web", "src", "assets", "providers", "LICENSE.lobehub"))
   if (!(await providerLicense.exists())) throw new Error("Missing required provider-logo license: apps/web/src/assets/providers/LICENSE.lobehub")
 
-  const schema = await configSchema(options.root)
+  const schema = Bun.file(path.join(options.root, "script", schemaPath))
+  if (!(await schema.exists())) throw new Error(`Missing required configuration schema: script/${schemaPath}`)
   await Promise.all(["examples", "fonts", "licenses"].map((directory) => fs.mkdir(path.join(outdir, directory), { recursive: true })))
   await Promise.all([
     Bun.write(path.join(outdir, "install.sh"), installer),
-    Bun.write(path.join(outdir, schemaPath), JSON.stringify(schema, null, 2) + "\n"),
+    Bun.write(path.join(outdir, schemaPath), schema),
     Bun.write(path.join(outdir, "examples", "ycoding.jsonc"), example),
     Bun.write(path.join(outdir, "fonts", "OFL.txt"), fontLicense),
     ...fonts.map((entry) => Bun.write(path.join(outdir, "fonts", entry.name), entry.font)),
     Bun.write(path.join(outdir, "licenses", "provider-logos.txt"), providerLicense),
   ])
-}
-
-async function configSchema(root: string) {
-  const process = Bun.spawn({
-    cmd: [
-      "bun",
-      "-e",
-      `import { JsonSchema, Schema } from "effect"; import { Config } from "@ycoding-ai/core/config"; const document = Schema.toJsonSchemaDocument(Config.Info); console.log(JSON.stringify({ $schema: JsonSchema.META_SCHEMA_URI_DRAFT_2020_12, $id: ${JSON.stringify(siteURL + schemaPath)}, title: "YCoding configuration", ...document.schema, $defs: document.definitions }));`,
-    ],
-    cwd: path.join(root, "packages", "core"),
-    stderr: "pipe",
-    stdout: "pipe",
-  })
-  const output = await new Response(process.stdout).text()
-  if ((await process.exited) === 0) return JSON.parse(output)
-  throw new Error(`Unable to generate the configuration JSON Schema: ${await new Response(process.stderr).text()}`)
 }
 
 function outputDirectory(root: string, outdir: string) {

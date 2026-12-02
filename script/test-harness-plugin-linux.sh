@@ -5,7 +5,7 @@ runtime=$(realpath "${1:?pass the ycoding-runtime executable}")
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 rustc --edition 2024 -C target-feature=+crt-static \
-  rust/crates/runtime/tests/fixtures/harness_plugin.rs -o "$scratch/plugin"
+  apps/runtime/tests/fixtures/harness_plugin.rs -o "$scratch/plugin"
 export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state"
 export XDG_CACHE_HOME="$scratch/cache" XDG_DATA_HOME="$scratch/data"
 export YCODING_CONFIG_DIR="$scratch/config/ycoding"

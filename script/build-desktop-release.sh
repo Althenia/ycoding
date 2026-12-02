@@ -11,8 +11,8 @@ digest() {
   printf '%s\n' "${hash%% *}"
 }
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-root=$(CDPATH= cd -- "$here/../.." && pwd -P)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(CDPATH= cd -- "$here/.." && pwd -P)
 version=${RELEASE_VERSION:-}
 signer=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
 
@@ -68,7 +68,7 @@ manifest="$resources/backend-manifest.json"
 
 (
   cd "$root"
-  RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 YCODING_BUNDLED_MODELS_PATH="$root/packages/cli/script/models-dev.snapshot.json" \
+  RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 \
     bash script/runtime-receipt.sh verify "$artifact" "$runtime"
 ) || fail "Runtime receipt verification failed"
 receipt="$artifact/receipt.json"
@@ -86,7 +86,7 @@ mkdir "$contents/MacOS"
 cp "$executable" "$launcher"
 chmod 0755 "$launcher"
 [ "$(digest "$launcher")" = "$executable_sha" ] || fail "Desktop launcher digest changed while copying the producer artifact"
-iconutil -c icns -o "$resources/AppIcon.icns" "$here/icon.iconset"
+iconutil -c icns -o "$resources/AppIcon.icns" "$here/desktop-release/icon.iconset"
 core=${version%%[-+]*}
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

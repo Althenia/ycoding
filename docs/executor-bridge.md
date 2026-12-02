@@ -8,10 +8,10 @@ verified: []
 generated: { by: ycoding, at: "2026-12-02T10:05:18Z" }
 sources:
   - id: bridge
-    resource: repo:///rust/crates/client/src/executor.rs
+    resource: repo:///apps/client/src/executor.rs
     title: Rust executor contract
   - id: native
-    resource: repo:///rust/crates/client/src/executor/native.rs
+    resource: repo:///apps/client/src/executor/native.rs
     title: Native request and event mapping
   - id: codex
     resource: https://github.com/openai/codex/tree/d62166e0c83029d2be914c8debbaa9b9a2b37833/codex-rs/app-server-protocol/src/protocol
@@ -83,6 +83,6 @@ Pass `--audit SESSION_ID ...` instead of a directory to read only the given sess
 
 [^dot]: [OpenAI Dot setup](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
 [^hosted-harness]: [OpenAI Agents API self-hosted environments](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted)
-[^bridge]: [`executor.rs`](../rust/crates/client/src/executor.rs)
-[^native]: [`executor/native.rs`](../rust/crates/client/src/executor/native.rs)
-[^codex]: [Official Codex app-server protocol](https://github.com/openai/codex/tree/d62166e0c83029d2be914c8debbaa9b9a2b37833/codex-rs/app-server-protocol/src/protocol) and [`executor/codex.rs`](../rust/crates/client/src/executor/codex.rs)
+[^bridge]: [`executor.rs`](../apps/client/src/executor.rs)
+[^native]: [`executor/native.rs`](../apps/client/src/executor/native.rs)
+[^codex]: [Official Codex app-server protocol](https://github.com/openai/codex/tree/d62166e0c83029d2be914c8debbaa9b9a2b37833/codex-rs/app-server-protocol/src/protocol) and [`executor/codex.rs`](../apps/client/src/executor/codex.rs)

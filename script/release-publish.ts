@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import path from "node:path"
 import { historicalRustArchives, releaseArchives } from "./release-archive"
-import { usesNativeReleaseLayout } from "../packages/cli/src/update/interaction-layout"
+import { usesNativeReleaseLayout } from "./release-layout"
 
 const stableTag = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 

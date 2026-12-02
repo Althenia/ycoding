@@ -8,8 +8,6 @@ inputs:
 runs:
   using: "composite"
   steps:
-    # node-gyp@latest (invoked via bunx for native install scripts) requires Node >=22;
-    # some runner images ship an older system Node on PATH
     - name: Setup Node
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
       with:
@@ -18,18 +16,8 @@ runs:
     - name: Install Bun
       uses: ./.github/actions/install-bun
 
-    - name: Install setuptools for distutils compatibility
-      run: python3 -c "import setuptools" 2>/dev/null || python3 -m pip install setuptools || pip install setuptools || true
-      shell: bash
-
     - name: Install dependencies
-      run: |
-        # Workaround for patched peer variants
-        # e.g. ./patches/ for standard-openapi
-        # https://github.com/oven-sh/bun/issues/28147
-        if [ "$RUNNER_OS" = "Windows" ]; then
-          bun install --linker hoisted ${{ inputs.install-flags }}
-        else
-          bun install ${{ inputs.install-flags }}
-        fi
+      env:
+        BUN_INSTALL_FLAGS: ${{ inputs.install-flags }}
+      run: bun install $BUN_INSTALL_FLAGS
       shell: bash

@@ -11,7 +11,7 @@ MODULE = re.compile(r'\s*#\[path\s*=\s*"([^"\n]+)"\]\s*(?:pub\s+)?mod\s+([A-Za-z
 def inspect_layout(root: Path):
     packages = {}
     errors = []
-    for manifest in sorted((root / "rust" / "crates").glob("*/Cargo.toml")):
+    for manifest in sorted((root / "apps").glob("*/Cargo.toml")):
         config = tomllib.loads(manifest.read_text())
         name = config["package"]["name"]
         tests = (manifest.parent / "tests").resolve()

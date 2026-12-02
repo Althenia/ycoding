@@ -7,7 +7,7 @@ from pathlib import Path
 from rust_test_layout import inspect_layout
 
 root = Path(__file__).resolve().parents[1]
-manifest = root / "rust" / "Cargo.toml"
+manifest = root / "Cargo.toml"
 metadata = json.loads(
     subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
@@ -56,7 +56,7 @@ for name, allowed in expected.items():
         if missing:
             errors.append(f"{name} is missing required {label} workspace dependencies: {', '.join(sorted(missing))}")
 
-browser_roots = ("apps/web/src", "extensions/chrome", "packages/client/src")
+browser_roots = ("apps/web/src", "extensions/chrome")
 for name in ("ycoding-core", "ycoding-store"):
     package = by_name.get(name)
     if package is None:

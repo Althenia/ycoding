@@ -6,7 +6,7 @@ import path from "node:path"
 async function inspect(manifest: string, files: Record<string, string>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "ycoding-rust-test-layout-"))
   try {
-    const crate = path.join(root, "rust/crates/example")
+    const crate = path.join(root, "apps/example")
     await mkdir(path.join(crate, "tests"), { recursive: true })
     await Bun.write(
       path.join(crate, "Cargo.toml"),

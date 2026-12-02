@@ -31,13 +31,12 @@ env:
 jobs:
   build-inputs:
     if: ${{ !inputs.legacy_upgrade_only }}
-    name: select Desktop, Web and native build inputs
+    name: select Web and native build inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      desktop: ${{ steps.select.outputs.desktop }}
       web: ${{ steps.select.outputs.web }}
       native: ${{ steps.select.outputs.native }}
       clients: ${{ steps.select.outputs.clients }}
@@ -61,56 +60,6 @@ jobs:
           CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: bun script/ci-build-inputs.ts | tee -a "$GITHUB_OUTPUT"
 
-  unit:
-    # Temporarily disabled until the Rust release; remove this job-level if to restore.
-    if: ${{ false }}
-    name: unit (${{ matrix.settings.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        settings:
-          - name: linux
-            host: ubuntu-24.04
-          - name: windows
-            host: windows-2025
-    runs-on: ${{ matrix.settings.host }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-
-      - name: Configure git identity
-        run: |
-          git config --global user.email "bot@ycoding.ai"
-          git config --global user.name "ycoding"
-
-      - name: Cache Turbo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: node_modules/.cache/turbo
-          key: turbo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.json', 'tsconfig.json', 'bun.lock') }}-${{ github.sha }}
-          restore-keys: |
-            turbo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.json', 'tsconfig.json', 'bun.lock') }}-
-            turbo-${{ runner.os }}-
-
-      - name: Run unit tests
-        timeout-minutes: 20
-        run: GITHUB_ACTIONS=false bun turbo test
-        env:
-          YCODING_EXPERIMENTAL_DISABLE_FILEWATCHER: ${{ runner.os == 'Windows' && 'true' || 'false' }}
-
   source:
     name: source verification (linux)
     needs: build-inputs
@@ -125,6 +74,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
@@ -145,7 +96,7 @@ jobs:
 
       - name: Fetch locked Rust dependencies
         if: needs.build-inputs.outputs.rust-audit != 'false'
-        run: cargo fetch --locked --manifest-path rust/Cargo.toml
+        run: cargo fetch --locked --manifest-path Cargo.toml
 
       - name: Verify locked Rust notices and workspace
         if: needs.build-inputs.outputs.rust-audit != 'false'
@@ -158,7 +109,6 @@ jobs:
       - name: Verify web application and relay
         run: |
           bun test --cwd apps/web ./src/content/changelog.test.ts ./src/content/docs/registry.test.ts ./src/remote/autonomy-source.test.ts ./src/remote/autonomy.test.ts ./src/remote/coordination.test.ts ./src/remote/prediction.test.ts ./src/remote/project-escalation.test.ts ./src/remote/projection.test.ts ./src/remote/prompt-generate.test.ts ./src/remote/queries.test.ts ./src/remote/ui/command-palette-model.test.ts ./src/remote/ui/composer-action.test.ts ./src/remote/ui/composer-layout.test.ts ./src/remote/ui/composer-logic.test.ts ./src/remote/ui/provider-logo.test.ts ./src/remote/ui/remote-redesign.test.ts ./src/remote/ui/settings-layout.test.ts ./src/remote/ui/status-bar.test.ts ./src/remote/ui/todo-panel.test.ts ./src/remote/ui/transcript-rows.test.ts ./src/remote/ui/usage-accounting.test.ts ./src/remote/ui/usage-filters.test.ts ./src/remote/ui/usage-layout.test.ts ./src/remote/view-model.test.ts ./src/styles/design-md.test.ts ./src/styles/composition.test.ts ./src/remote/form-contract.test.ts ./src/remote/question-history.test.ts
-          bun test --cwd packages/remote ./test/contract.test.ts ./test/coordination.test.ts ./test/dots-access-contract.test.ts ./test/completions.test.ts ./test/provider-auth.test.ts
           bun test --cwd apps/web ./src/content/boundary.test.ts
 
       # The Worker serves the built web application, so the web build must precede
@@ -177,7 +127,6 @@ jobs:
           bun test --cwd apps/web ./src/remote/endpoint.test.ts ./src/pwa/offline.test.ts ./src/service-worker.push.test.ts
           bun test --cwd apps/web ./test/remote-http.test.ts ./test/remote-http-bulk.test.ts
           bun test --cwd apps/web ./test/remote-sync.test.ts -t 'oversized live invalidations'
-          bun test --cwd packages/protocol ./test/http-bulk.test.ts ./test/moq.test.ts
           bun test --cwd apps/web ./test/remote-todo.test.ts -t "a connector that never answers todo.list does not hold Session hydration or raise a state notice|a superseded same-Session read cannot overwrite reconnect's newer todo list"
           bun test --cwd apps/web ./test/remote-guardrail.test.ts -t "preserves inspectable guardrail metadata in the family read"
 
@@ -192,50 +141,16 @@ jobs:
         if: needs.build-inputs.outputs.web != 'false'
         run: bun run build:cloudflare
 
-      - name: Check generated client
-        working-directory: packages/client
-        run: bun run check:generated
+      - name: Verify Chrome extensions
+        run: |
+          bun test --cwd extensions/chrome ./test/protocol.test.js ./test/service-worker.test.js ./test/design-md.test.js
+          bun test --cwd extensions/interaction-chrome ./test/interaction-chrome-controller.test.js
 
-  desktop:
-    name: desktop frontend verification
+  build:
+    name: native build (linux)
     needs: build-inputs
     if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - name: Report Desktop build skip
-        if: needs.build-inputs.outputs.desktop == 'false'
-        run: echo "Desktop frontend build inputs are unchanged."
-
-      - name: Checkout repository
-        if: needs.build-inputs.outputs.desktop != 'false'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-
-      - name: Setup Bun
-        if: needs.build-inputs.outputs.desktop != 'false'
-        uses: ./.github/actions/setup-bun
-        with:
-          install-flags: --frozen-lockfile
-
-      - name: Build Desktop frontend
-        if: needs.build-inputs.outputs.desktop != 'false'
-        run: bun run --cwd packages/desktop build:frontend
-
-  build:
-    name: native and Node builds (${{ matrix.settings.name }})
-    needs: build-inputs
-    if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}
-    strategy:
-      fail-fast: false
-      matrix:
-        settings:
-          - name: linux
-            host: ubuntu-24.04
-    runs-on: ${{ matrix.settings.host }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -250,18 +165,8 @@ jobs:
       - name: Checkout repository
         if: needs.build-inputs.outputs.native != 'false'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Setup Bun
-        if: needs.build-inputs.outputs.native != 'false'
-        uses: ./.github/actions/setup-bun
         with:
-          install-flags: --frozen-lockfile
-
-      - name: Configure git identity
-        if: needs.build-inputs.outputs.native != 'false'
-        run: |
-          git config --global user.email "bot@ycoding.ai"
-          git config --global user.name "ycoding"
+          persist-credentials: false
 
       - name: Setup Rust
         id: rust
@@ -271,31 +176,18 @@ jobs:
       - name: Build native executable
         if: needs.build-inputs.outputs.native != 'false'
         timeout-minutes: 30
-        working-directory: packages/cli
-        run: bun run script/build.ts --single
+        run: cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui
 
       - name: Verify confined Rust plugin initialization
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/harness-delivery-v'
+        if: needs.build-inputs.outputs.native != 'false' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/harness-delivery-v'
         timeout-minutes: 5
         run: |
           if [[ ! -x /usr/bin/bwrap ]]; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
-          target=$(cargo metadata --locked --manifest-path rust/Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
+          target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
           ./script/test-harness-plugin-linux.sh "$target/release/ycoding-runtime"
-
-      - name: Setup Node build runtime
-        if: always() && needs.build-inputs.outputs.native != 'false'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "26.4.0"
-
-      - name: Verify Node build
-        if: always() && needs.build-inputs.outputs.native != 'false'
-        timeout-minutes: 10
-        working-directory: packages/cli
-        run: bun run script/build-node.ts --single --skip-install --outdir=dist/node
 
       - name: Save Rust dependencies
         if: always() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'
@@ -332,12 +224,6 @@ jobs:
         if: needs.build-inputs.outputs.native != 'false'
         run: bash script/release-version.sh
 
-      - name: Setup Bun
-        if: needs.build-inputs.outputs.native != 'false'
-        uses: ./.github/actions/setup-bun
-        with:
-          install-flags: --frozen-lockfile
-
       - name: Setup Rust
         id: rust
         if: needs.build-inputs.outputs.native != 'false'
@@ -346,7 +232,18 @@ jobs:
       - name: Build Windows native executable
         if: needs.build-inputs.outputs.native != 'false'
         timeout-minutes: 50
-        run: bun run build:tui --target=win32-x64 --runtime-receipt="$RUNNER_TEMP/windows-runtime"
+        env:
+          RECEIPT_PROFILE: release
+          RECEIPT_TARGET: windows-x64
+        run: |
+          set -euo pipefail
+          cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime
+          cargo build --locked --manifest-path Cargo.toml --release -p ycoding-tui --bin ycoding-tui
+          target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory | tr -d '\r')
+          test "$(unset YCODING_VERSION; "$target/release/ycoding-runtime.exe" --version | tr -d '\r')" = "ycoding-runtime $RELEASE_VERSION"
+          test "$("$target/release/ycoding-tui.exe" --version | tr -d '\r')" = "ycoding-tui $RELEASE_VERSION"
+          bash script/runtime-receipt.sh write "$target/release/ycoding-runtime.exe" "$RUNNER_TEMP/windows-runtime"
+          bash script/runtime-receipt.sh verify "$RUNNER_TEMP/windows-runtime" "$RUNNER_TEMP/verified-runtime/ycoding-runtime.exe"
 
       - name: Save Rust dependencies
         if: always() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'
@@ -354,11 +251,6 @@ jobs:
         with:
           cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
-
-      - name: Verify the embedded Windows runtime
-        if: needs.build-inputs.outputs.native != 'false'
-        timeout-minutes: 5
-        run: bun packages/cli/script/runtime.ts verify-embedded dist/tui/tui-windows-x64/bin/ycoding.exe "$RUNNER_TEMP/windows-runtime/receipt.json"
 
   native-clients:
     name: native client verification (linux)
@@ -391,33 +283,21 @@ jobs:
 
       - name: Check native client formatting
         if: needs.build-inputs.outputs.clients != 'false'
-        run: cargo fmt --manifest-path rust/Cargo.toml --check -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop
+        run: cargo fmt --manifest-path Cargo.toml --check -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop
 
       # Desktop's AppKit callers are macOS-only, so Linux reports their helpers as dead code;
       # its warnings stay visible here without failing the job.
       - name: Lint native clients
         if: needs.build-inputs.outputs.clients != 'false'
         run: |
-          cargo clippy --locked --manifest-path rust/Cargo.toml -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --all-targets
+          cargo clippy --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path Cargo.toml -p ycoding-desktop --all-targets
 
-      - name: Setup Bun
-        if: needs.build-inputs.outputs.clients != 'false'
-        uses: ./.github/actions/setup-bun
-        with:
-          install-flags: --frozen-lockfile
-
-      - name: Capture Bun TUI oracle fixtures
-        if: needs.build-inputs.outputs.clients != 'false'
-        timeout-minutes: 30
-        run: ./script/tui-oracle-fixtures.sh
-
-      # The client's WebTransport carrier tests bind a loopback listener and stay local.
       - name: Test native clients
         if: needs.build-inputs.outputs.clients != 'false'
         run: |
-          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
-          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 
       - name: Save Rust dependencies
         if: always() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success'
@@ -476,7 +356,7 @@ jobs:
           fi
           diagnostics=$(mktemp)
           trap 'rm -f "$diagnostics"' EXIT
-          if cargo check --locked --manifest-path rust/Cargo.toml -p ycoding-desktop "${targets[@]}" --message-format=json > "$diagnostics"; then
+          if cargo check --locked --manifest-path Cargo.toml -p ycoding-desktop "${targets[@]}" --message-format=json > "$diagnostics"; then
             exit 0
           else
             status=$?
@@ -484,8 +364,8 @@ jobs:
           jq -r '
             select(.reason == "compiler-message" and .message.level == "error")
             | .message as $diagnostic
-            | [$diagnostic.spans[] | select(.is_primary and (.file_name | startswith("crates/desktop/")))]
-            | if length == 0 then "::error::" else "::error file=rust/\(.[0].file_name),line=\(.[0].line_start)::" end
+            | [$diagnostic.spans[] | select(.is_primary and (.file_name | startswith("apps/desktop/")))]
+            | if length == 0 then "::error::" else "::error file=\(.[0].file_name),line=\(.[0].line_start)::" end
               + (($diagnostic.code.code // "rustc") + ": " + $diagnostic.message
                 | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))
           ' "$diagnostics"
@@ -495,20 +375,20 @@ jobs:
         if: steps.desktop-compile.outcome == 'success'
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
-        run: cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --no-fail-fast
+        run: cargo test --locked --manifest-path Cargo.toml -p ycoding-desktop --no-fail-fast
 
       - name: Test native TUI clipboard, PTY redraw and exit
         if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
         run: |
-          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
-          cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-tui --test private_startup -- deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-tui --bin ycoding-tui -- macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-tui --test private_startup -- deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press
 
       - name: Exercise the main-thread AppKit GPUI window
         if: ${{ !cancelled() && steps.desktop-compile.outcome == 'success' }}
         timeout-minutes: 5
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
-        run: cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke
+        run: cargo run --locked --manifest-path Cargo.toml -p ycoding-desktop --example appkit_smoke
 
       - name: Build the native visual acceptance harness
         id: desktop-visual-build
@@ -517,27 +397,27 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
+          cargo build --locked --manifest-path Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
 
       - name: Verify AppKit Editor keyboard and focus
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 2
         run: |
-          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
           "$fixture" --editor-focus 1000x600
 
       - name: Verify AppKit Plugins failure and recovery
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 2
         run: |
-          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
           "$fixture" --plugins-recovery 1000x600
 
       - name: Verify AppKit Incident guidance
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 2
         run: |
-          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
           "$fixture" --usage-journey 1000x600
 
       - name: Capture the matched AppKit Companion dock
@@ -545,7 +425,7 @@ jobs:
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 2
         run: |
-          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
           "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" 1181x645
 
       - name: Capture synthetic AppKit Desktop scenes
@@ -555,7 +435,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
-          fixture="${CARGO_TARGET_DIR:-rust/target}/debug/examples/visual_scene"
+          fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
           outcome=0
           for scene in streaming settings new-chat; do
             "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
@@ -600,53 +480,6 @@ jobs:
           cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
 
-  portability:
-    # Temporarily disabled until the Rust release; remove this job-level if to restore.
-    if: ${{ false }}
-    name: portability regressions (windows)
-    runs-on: windows-2025
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash
-    env:
-      YCODING_EXPERIMENTAL_DISABLE_FILEWATCHER: "true"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-      - name: Configure git identity
-        run: |
-          git config --global user.email "bot@ycoding.ai"
-          git config --global user.name "ycoding"
-      # Direct suites remain independent of Turbo's sibling-abort behavior.
-      # The complete Linux/Windows unit matrix remains authoritative.
-      - name: Verify CLI portability regressions
-        timeout-minutes: 10
-        working-directory: packages/cli
-        run: bun test --timeout 30000 test/binary-name.test.ts test/install-local.test.ts test/chrome-extension-packaging.test.ts test/computer-use-packaging.test.ts test/update.test.ts test/remote-operations.test.ts test-integration/task-mcp-node.test.ts
-      - name: Verify exact shell output bytes
-        if: always()
-        timeout-minutes: 10
-        working-directory: packages/cli
-        run: bun test --timeout 30000 test/remote-integration.test.ts --test-name-pattern 'pages real shell output|joins real captured pages|holds a live incomplete|settles incomplete trailing|pages real Unicode'
-      - name: Verify Core portability regressions
-        if: always()
-        timeout-minutes: 10
-        working-directory: packages/core
-        run: bun test --timeout 30000 test/browser-extension.test.ts test/tool-shell.test.ts test/session-guardrail-service.test.ts test/location-mutation.test.ts test/effect/cross-spawn-spawner.test.ts
-      - name: Verify native inventory paths and pagination
-        if: always()
-        timeout-minutes: 5
-        working-directory: packages/core
-        run: bun test --timeout 30000 test/project-inventory.test.ts
-
   legacy-packaged-upgrade:
     name: Packaged legacy startup (${{ matrix.os }})
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.legacy_upgrade_only && github.ref == 'refs/heads/fix-legacy-startup' }}
@@ -667,12 +500,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-bun
-        with:
-          install-flags: --frozen-lockfile
       - uses: ./.github/actions/setup-rust
       - name: Build the candidate runtime
-        run: cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime
+        run: cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
       - name: Exercise the installed store through the candidate runtime
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then

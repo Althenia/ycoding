@@ -143,7 +143,7 @@ def rehearse(root):
         old_logs = {path.name: path.read_bytes() for path in log.iterdir() if path.is_file()}
     original = (settings.read_bytes(), custom.read_bytes(), sentinel.read_bytes())
 
-    target_dir = Path(environment.get("CARGO_TARGET_DIR", repo / "rust" / "target"))
+    target_dir = Path(environment.get("CARGO_TARGET_DIR", repo / "target"))
     native = target_dir / "debug" / ("ycoding-runtime.exe" if sys.platform == "win32" else "ycoding-runtime")
     assert native.is_file(), f"Candidate runtime is missing at {native}"
     environment["YCODING_PASSWORD"] = "synthetic-rehearsal-password"

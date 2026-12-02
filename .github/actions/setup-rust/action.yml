@@ -108,15 +108,15 @@ runs:
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
-          rust/target
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**') }}
+          target
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
         restore-keys: |
           ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-
 
     - name: Normalize vendored source timestamps
       if: steps.cargo-cache.outputs.cache-hit == 'true'
       shell: bash
-      run: find rust/vendor -exec touch -t 200001010000 {} +
+      run: find vendor -exec touch -t 200001010000 {} +
 
     - name: Verify Windows native build tools
       if: runner.os == 'Windows'

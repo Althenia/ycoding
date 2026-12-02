@@ -31,7 +31,6 @@ const appleReleaseShims = {
     '  *) exit 64 ;;',
     'esac',
   ].join("\n"),
-  bun: '#!/bin/sh\nprintf "%s\\n80\\n" "$SHIM_RECIPE"\n',
   lipo: '#!/bin/sh\n[ "$1" = -archs ] && printf "%s\\n" "${SHIM_BINARY_ARCH:-arm64}"\n',
   codesign: [
     '#!/bin/sh',
@@ -49,8 +48,8 @@ async function fixture(root: string, overrides: Record<string, string> = {}) {
     await Bun.write(path.join(bin, name), source)
     await fs.chmod(path.join(bin, name), 0o755)
   }
-  await Bun.write(path.join(root, "rust/Cargo.lock"), "# synthetic lock\n")
-  await Bun.write(path.join(root, "packages/cli/script/models-dev.snapshot.json"), '{"synthetic":true}\n')
+  await Bun.write(path.join(root, "Cargo.lock"), "# synthetic lock\n")
+  await Bun.write(path.join(root, "apps/runtime/assets/models-dev.snapshot.json"), '{"synthetic":true}\n')
   await Bun.write(path.join(root, "built/ycoding-runtime"), "#!/bin/sh\necho synthetic runtime\n")
   await fs.chmod(path.join(root, "built/ycoding-runtime"), 0o755)
 }
@@ -93,7 +92,7 @@ function prepared<T>(host: Host, use: (root: string, artifact: string, destinati
       const artifact = path.join(root, "artifact")
       const written = run(root, ["write", "built/ycoding-runtime", artifact], environment(root, host))
       expect(written.code, written.stderr).toBe(0)
-      return await use(root, artifact, path.join(root, "rust/target/debug/ycoding-runtime"))
+      return await use(root, artifact, path.join(root, "target/debug/ycoding-runtime"))
     } finally {
       await fs.rm(root, { recursive: true, force: true })
     }
@@ -114,7 +113,7 @@ test.each(["linux", "darwin"] as const)("a %s receipt round-trips and installs t
       channel: "beta",
       target: host === "darwin" ? "darwin-arm64" : "linux-x64",
       profile: "dev",
-      command: "cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime",
+      command: "cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime",
       catalog: { bundled_models_path: null },
       binary: { name: "ycoding-runtime", bytes: (await fs.stat(path.join(root, "built/ycoding-runtime"))).size },
     })
@@ -170,7 +169,7 @@ test("a Windows release receipt binds the MSVC host and exact exe bytes", async 
     const artifact = path.join(root, "receipt")
     const dest = path.join(root, "verified/ycoding-runtime.exe")
     const env = environment(root, "linux", { SHIM_OS: "MINGW64_NT-10.0-26100", RECEIPT_TARGET: "windows-x64", RECEIPT_PROFILE: "release",
-      ImageOS: "win25", YCODING_BUNDLED_MODELS_PATH: path.join(root, "packages/cli/script/models-dev.snapshot.json") })
+      ImageOS: "win25", YCODING_BUNDLED_MODELS_PATH: path.join(root, "apps/runtime/assets/models-dev.snapshot.json") })
     const written = run(root, ["write", binary, artifact], env)
     expect(written.code, written.stderr).toBe(0)
     expect((await fs.readdir(artifact)).sort()).toEqual(["receipt.json", "ycoding-runtime.exe"])
@@ -179,7 +178,7 @@ test("a Windows release receipt binds the MSVC host and exact exe bytes", async 
     expect(receipt).toMatchObject({
       schema: "ycoding.release-runtime.receipt/1", source: { commit }, target: "windows-x64", profile: "release",
       binary: { name: "ycoding-runtime.exe", bytes: 6, sha256: digest },
-      command: "cargo build --message-format=json-render-diagnostics --timings --locked --manifest-path rust/Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime",
+      command: "cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime",
       toolchain: { rustc: "rustc 1.98.1\nhost: x86_64-pc-windows-msvc", compilers: { msvc: "14.44.35207" }, image: { os: "win25" } },
     })
     expect(receipt.catalog.bundled_models_path.sha256).toMatch(/^[0-9a-f]{64}$/)
@@ -221,18 +220,17 @@ test.each(["workflow_dispatch", "push"] as const)("both Apple Silicon release pa
       GITHUB_RUN_ATTEMPT: "1",
       RELEASE_VERSION: version,
       YCODING_CHANNEL: channel,
-      SHIM_RECIPE: "1".repeat(64),
-      YCODING_BUNDLED_MODELS_PATH: path.join(root, "packages/cli/script/models-dev.snapshot.json"),
+      YCODING_BUNDLED_MODELS_PATH: path.join(root, "apps/runtime/assets/models-dev.snapshot.json"),
     })
     const written = run(root, ["write", binary, staged], env)
     expect(written.code, written.stderr).toBe(0)
     const receiptFile = path.join(staged, "receipt.json")
     const receiptBytes = await Bun.file(receiptFile).bytes()
     const pin = new Bun.CryptoHasher("sha256").update(receiptBytes).digest("hex")
-    const lockfile = path.join(root, "rust/Cargo.lock")
+    const lockfile = path.join(root, "Cargo.lock")
     const lockBytes = await Bun.file(lockfile).bytes()
     const releaseReceipt = JSON.parse(new TextDecoder().decode(receiptBytes))
-    expect(Object.keys(releaseReceipt).sort()).toEqual([...receiptKeys, "run", "regex_recipe"].sort())
+    expect(Object.keys(releaseReceipt).sort()).toEqual([...receiptKeys, "run"].sort())
     expect(releaseReceipt.source).toEqual({ commit })
     expect(releaseReceipt).toMatchObject({
       schema: "ycoding.release-runtime.receipt/1", target: "darwin-arm64", source: { commit }, version,
@@ -273,7 +271,6 @@ test.each(["workflow_dispatch", "push"] as const)("both Apple Silicon release pa
       [{ GITHUB_SHA: otherCommit, GITHUB_WORKFLOW_SHA: otherCommit, SHIM_CHECKOUT_SHA: otherCommit, SHIM_TAG_SHA: otherCommit }, "receipt source does not match this run"],
       [{ YCODING_CHANNEL: channel === "latest" ? "beta" : "latest" }, "receipt channel does not match this run"],
       [{ RELEASE_VERSION: "0.11.0" }, event === "push" ? "Release version does not match the pushed tag" : "receipt version does not match this run"],
-      [{ SHIM_RECIPE: "2".repeat(64) }, "receipt regex_recipe does not match this run"],
     ] as const) {
       const result = run(root, ["verify", staged, destination], { ...consumer, ...change })
       expect(result.code).not.toBe(0)
@@ -336,8 +333,8 @@ test("a tagged local Apple Silicon release receipt binds the signed runtime and 
     const destination = path.join(root, "desktop/ycoding-runtime")
     const env = environment(root, "darwin", {
       RECEIPT_PROFILE: "release", YCODING_LOCAL_RELEASE_TAG: "v0.14.0", RELEASE_VERSION: "0.14.0", YCODING_CHANNEL: "latest",
-      GITHUB_SHA: undefined, ImageOS: undefined, ImageVersion: undefined, SHIM_RECIPE: "1".repeat(64),
-      YCODING_BUNDLED_MODELS_PATH: path.join(root, "packages/cli/script/models-dev.snapshot.json"),
+      GITHUB_SHA: undefined, ImageOS: undefined, ImageVersion: undefined,
+      YCODING_BUNDLED_MODELS_PATH: path.join(root, "apps/runtime/assets/models-dev.snapshot.json"),
     })
     const written = run(root, ["write", built, staged], env)
     expect(written.code, written.stderr).toBe(0)
@@ -346,13 +343,12 @@ test("a tagged local Apple Silicon release receipt binds the signed runtime and 
     const original = await Bun.file(built).bytes()
     const hash = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
     const consumer = { ...env, RECEIPT_SHA256: hash(await Bun.file(receiptFile).bytes()) }
-    expect(Object.keys(receipt).sort()).toEqual([...receiptKeys, "regex_recipe"].sort())
+    expect(Object.keys(receipt).sort()).toEqual([...receiptKeys].sort())
     expect(receipt.source).toEqual({ commit, tag: "v0.14.0" })
     expect(receipt).toMatchObject({
       schema: "ycoding.local-release-runtime.receipt/1", version: "0.14.0", channel: "latest", target: "darwin-arm64",
       toolchain: { rustc: "rustc 1.98.1\nhost: synthetic", compilers: { cc: "Apple clang 17.0", sdk: "26.0" } },
       binary: { name: "ycoding-runtime", bytes: original.length, sha256: hash(original) },
-      regex_recipe: `${"1".repeat(64)}\n80`,
     })
     for (const [change, diagnostic] of [
       [{ YCODING_LOCAL_RELEASE_TAG: undefined }, "requires GitHub Actions or YCODING_LOCAL_RELEASE_TAG"],
@@ -360,7 +356,6 @@ test("a tagged local Apple Silicon release receipt binds the signed runtime and 
       [{ SHIM_CHECKOUT_SHA: "f".repeat(40), SHIM_TAG_SHA: "f".repeat(40) }, "receipt source does not match"],
       [{ SHIM_RUSTC: "1.99.0" }, "receipt toolchain does not match"],
       [{ SHIM_SDK: "26.1" }, "receipt toolchain does not match"],
-      [{ SHIM_RECIPE: "2".repeat(64) }, "receipt regex_recipe does not match"],
       [{ RECEIPT_SHA256: "" }, "the producer receipt digest is required"],
       [{ RECEIPT_SHA256: "f".repeat(64) }, "the receipt digest does not match the producer"],
       [{ SHIM_BINARY_ARCH: "x86_64" }, "not an Apple Silicon artifact"],
@@ -394,7 +389,7 @@ test("staging a tagged local Apple Silicon runtime refuses invalid release conte
     const staged = path.join(root, "rejected")
     const localEnv = {
       RECEIPT_PROFILE: "release", YCODING_LOCAL_RELEASE_TAG: "v0.14.0", RELEASE_VERSION: "0.14.0", YCODING_CHANNEL: "latest",
-      GITHUB_SHA: undefined, SHIM_RECIPE: "1".repeat(64),
+      GITHUB_SHA: undefined,
     }
     for (const [change, diagnostic] of [
       [{ YCODING_LOCAL_RELEASE_TAG: undefined }, "requires GitHub Actions or YCODING_LOCAL_RELEASE_TAG"],
@@ -477,8 +472,8 @@ test.each([
   ["another Rust compiler", async () => {}, { SHIM_RUSTC: "1.99.0" }, "receipt toolchain does not match"],
   ["another C compiler", async () => {}, { SHIM_CC: "18.0" }, "receipt toolchain does not match"],
   ["another runner image", async () => {}, { ImageVersion: "20261020.1" }, "receipt toolchain does not match"],
-  ["another catalog snapshot", async (root: string) => Bun.write(path.join(root, "packages/cli/script/models-dev.snapshot.json"), "{}\n"), {}, "receipt catalog does not match"],
-  ["another lockfile", async (root: string) => Bun.write(path.join(root, "rust/Cargo.lock"), "# other\n"), {}, "receipt lock_sha256 does not match"],
+  ["another catalog snapshot", async (root: string) => Bun.write(path.join(root, "apps/runtime/assets/models-dev.snapshot.json"), "{}\n"), {}, "receipt catalog does not match"],
+  ["another lockfile", async (root: string) => Bun.write(path.join(root, "Cargo.lock"), "# other\n"), {}, "receipt lock_sha256 does not match"],
 ] as const)("verification fails closed on %s without installing", (_, mutate, overrides, message) =>
   prepared("linux", async (root, artifact, destination) => {
     await mutate(root, artifact)

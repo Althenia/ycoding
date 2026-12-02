@@ -3,7 +3,7 @@ set -euo pipefail
 
 profile=${RECEIPT_PROFILE:-dev}
 schema=ycoding.debug-runtime.receipt/1
-command="cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime"
+command="cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime"
 binary_name=ycoding-runtime
 local_tag=${YCODING_LOCAL_RELEASE_TAG-}
 source_commit=
@@ -22,7 +22,7 @@ case "$profile" in
   dev) ;;
   release)
     schema=ycoding.release-runtime.receipt/1
-    command="cargo build --message-format=json-render-diagnostics --timings --locked --manifest-path rust/Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime"
+    command="cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime"
     policy+=(AWS_LC_SYS_PREBUILT_NASM)
     ;;
   *) fail "RECEIPT_PROFILE must be dev or release" ;;
@@ -108,7 +108,7 @@ catalog() {
     test -f "$YCODING_BUNDLED_MODELS_PATH" || fail "YCODING_BUNDLED_MODELS_PATH does not name a file"
     bundled="$(digest "$YCODING_BUNDLED_MODELS_PATH")"
   fi
-  snapshot="$(digest packages/cli/script/models-dev.snapshot.json)"
+  snapshot="$(digest apps/runtime/assets/models-dev.snapshot.json)"
   jq -S -c -n --arg snapshot "$snapshot" --arg bundled "$bundled" \
     '{snapshot_sha256: $snapshot, bundled_models_path: (if $bundled == "" then null else {sha256: $bundled} end)}'
 }
@@ -177,20 +177,13 @@ require_local_runtime() {
 
 expected() {
   set -e
-  local binary=$1 toolchain=${2:-} catalog lock sha256 bytes handoff='{}' recipe
+  local binary=$1 toolchain=${2:-} catalog lock sha256 bytes handoff='{}'
   if [ -z "$toolchain" ]; then toolchain="$(identity)"; fi
-  if [ "$profile:$RECEIPT_TARGET" = release:darwin-arm64 ]; then
-    recipe="$(bun packages/cli/script/regex-worker-metadata.ts)"
-    [[ $recipe =~ ^[0-9a-f]{64}$'\n'[1-9][0-9]*$ ]] || fail "invalid native regex recipe metadata"
-    if [ -n "$local_tag" ]; then
-      handoff="$(jq -S -c -n --arg recipe "$recipe" '{regex_recipe: $recipe}')"
-    else
-      handoff="$(jq -S -c -n --arg recipe "$recipe" \
-        '{run: {workflow: $ENV.GITHUB_WORKFLOW_REF, id: $ENV.GITHUB_RUN_ID, attempt: $ENV.GITHUB_RUN_ATTEMPT}, regex_recipe: $recipe}')"
-    fi
+  if [ "$profile:$RECEIPT_TARGET" = release:darwin-arm64 ] && [ -z "$local_tag" ]; then
+    handoff="$(jq -S -c -n '{run: {workflow: $ENV.GITHUB_WORKFLOW_REF, id: $ENV.GITHUB_RUN_ID, attempt: $ENV.GITHUB_RUN_ATTEMPT}}')"
   fi
   catalog="$(catalog)"
-  lock="$(digest rust/Cargo.lock)"
+  lock="$(digest Cargo.lock)"
   sha256="$(digest "$binary")"
   bytes="$(wc -c <"$binary" | tr -d ' ')"
   test "$bytes" -gt 0 || fail "empty runtime executable"
@@ -249,7 +242,7 @@ verify() {
   want="$(expected "$artifact/$binary_name" "$toolchain")"
   mismatch="$(jq -r -n --argjson receipt "$receipt" --argjson want "$want" '
     if ([$receipt | paths] | sort) != ([$want | paths] | sort) then "fields"
-    else (first(("schema source version channel target profile command toolchain catalog lock_sha256 run regex_recipe binary" | split(" "))[] | select($receipt[.] != $want[.])) // "")
+    else (first(("schema source version channel target profile command toolchain catalog lock_sha256 run binary" | split(" "))[] | select($receipt[.] != $want[.])) // "")
     end')"
   test "$mismatch" != fields || fail "receipt fields differ from schema $schema"
   if [ -n "$local_tag" ]; then

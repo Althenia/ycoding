@@ -259,6 +259,24 @@
   ],
   "supplements": [
     {
+      "source": "https://github.com/agentclientprotocol/rust-sdk",
+      "revision": "4656755a625c6747ecde84b3358a0a9e8af9f9b0",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/agentclientprotocol/rust-sdk/4656755a625c6747ecde84b3358a0a9e8af9f9b0/LICENSE",
+      "file": "texts/acp-rust-sdk-LICENSE.txt",
+      "sha256": "6ed4f049cce59e05197d585bdf8a39980b45d546d6ea718ee344555f3a867c3a",
+      "crates": ["agent-client-protocol 5.6.1"]
+    },
+    {
+      "source": "https://github.com/agentclientprotocol/agent-client-protocol",
+      "revision": "065b57951b6b2a91ac5eddd249e145d1f6d54545",
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/065b57951b6b2a91ac5eddd249e145d1f6d54545/LICENSE",
+      "file": "texts/acp-schema-LICENSE.txt",
+      "sha256": "f250d08cee4549b22b3b4aaaf3a743473336fd280316df5d0340717e5127a221",
+      "crates": ["agent-client-protocol-schema 1.22.0"]
+    },
+    {
       "source": "https://github.com/quickwit-oss/tantivy",
       "revision": "50ac63df66084b8f77bfd067b81b5b8076b8a905",
       "path": "LICENSE",
@@ -1271,31 +1289,31 @@
   "embedded": [
     {
       "component": "JSONC scanner derived from node-jsonc-parser",
-      "path": "rust/crates/core/src/resources/config/JSONC-LICENSE.txt"
+      "path": "apps/core/src/resources/config/JSONC-LICENSE.txt"
     },
     {
       "component": "fuzzysort ranking port",
-      "path": "rust/crates/core/src/platform/filesystem/FUZZYSORT-LICENSE.txt"
+      "path": "apps/core/src/platform/filesystem/FUZZYSORT-LICENSE.txt"
     },
     {
       "component": "mime-db extension table",
-      "path": "rust/crates/core/src/platform/filesystem/MIME-DB-LICENSE.txt"
+      "path": "apps/core/src/platform/filesystem/MIME-DB-LICENSE.txt"
     },
     {
       "component": "mime-types extension table",
-      "path": "rust/crates/core/src/platform/filesystem/MIME-TYPES-LICENSE.txt"
+      "path": "apps/core/src/platform/filesystem/MIME-TYPES-LICENSE.txt"
     },
     {
       "component": "minimatch glob port",
-      "path": "rust/crates/core/src/platform/filesystem/MINIMATCH-LICENSE.txt"
+      "path": "apps/core/src/platform/filesystem/MINIMATCH-LICENSE.txt"
     },
     {
       "component": "Cursor provider client",
-      "path": "rust/crates/ai/src/cursor/LICENSE"
+      "path": "apps/ai/src/cursor/LICENSE"
     }
   ],
   "vendored": {
-    "directory": "rust/crates/tui/queries",
+    "directory": "apps/tui/queries",
     "licenses": [
       {
         "license": "Apache-2.0",
@@ -1403,7 +1421,7 @@
     ]
   },
   "models": {
-    "component": "models.dev model catalog snapshot (packages/cli/script/models-dev.snapshot.json)",
+    "component": "models.dev model catalog snapshot (apps/runtime/assets/models-dev.snapshot.json)",
     "url": "https://raw.githubusercontent.com/anomalyco/models.dev/cfdcac88ddf30ba5217fd3e20df4b660759b1b68/LICENSE",
     "file": "texts/models-dev-LICENSE.txt",
     "sha256": "dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a"

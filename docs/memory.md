@@ -179,7 +179,7 @@ Before the check, the content is reduced to the spec's normal form: a null, empt
 
 Older bundles are compatibility inputs. A bundle that declares no `okf_version`, or declares 0.2 or earlier, may use the v0.1 `timestamp` key when `generated` is absent, and may resolve a path field that does not resolve from its file against the bundle root (`W119`). A bundle that declares 0.3 or later ignores `timestamp` for trust, freshness and retrieval revision, and resolves path fields from the file or from the bundle root with a leading `/` only. Footnote definitions such as `[^id]: text` are never read as link reference definitions.
 
-The conformance suite includes the SPEC Appendix A finance bundle as a fixture under `rust/crates/core/tests/fixtures/okf_appendix_a`. Its example actors, usage window, typed parameters and license belong to the fixture only. No default, template or generated index requires or copies them, and validation never executes or evaluates the example computations or attesters.
+The conformance suite includes the SPEC Appendix A finance bundle as a fixture under `apps/core/tests/fixtures/okf_appendix_a`. Its example actors, usage window, typed parameters and license belong to the fixture only. No default, template or generated index requires or copies them, and validation never executes or evaluates the example computations or attesters.
 
 ## Repository identity and storage
 

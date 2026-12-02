@@ -135,7 +135,7 @@ export function treeArguments(name: string, triple: string) {
     "--offline",
     "--locked",
     "--manifest-path",
-    "rust/Cargo.toml",
+    "Cargo.toml",
     "-p",
     name,
     "-e",
@@ -158,7 +158,7 @@ export function metadataArguments(triple: string) {
     "--offline",
     "--locked",
     "--manifest-path",
-    "rust/Cargo.toml",
+    "Cargo.toml",
     "--filter-platform",
     triple,
   ]

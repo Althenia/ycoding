@@ -15,45 +15,25 @@ Verify user-supplied paths, symbols, causes, and expected behavior against the l
 
 ## Supported scope
 
-The active workspace is defined explicitly in [`package.json`](./package.json) and enforced by [`script/ycoding-workspace.ts`](./script/ycoding-workspace.ts).
-
-A proposal to change the product boundary must update the workspace test, root documentation, build scripts, and release plan in the same change.
+The native workspace is defined in [`Cargo.toml`](./Cargo.toml). The web application and extensions remain separate from the Rust crates.
 
 ## Development setup
 
-Use a current Bun release. YCoding does not pin a Bun version; CI installs the latest release.
-
-Turbo requires `packageManager` to discover the workspace graph. Its value points to Bun's latest release URL, without selecting a version.
+Use the Rust toolchain required by the workspace manifest. Build the terminal and runtime executables with:
 
 ```bash
-bun install --frozen-lockfile
-bun run dev
-```
-
-Build and smoke-test the distributable terminal application with:
-
-```bash
-bun run build:tui
-bun run smoke:tui
-bun run smoke:runtime
+cargo build --locked -p ycoding-tui -p ycoding-runtime
 ```
 
 ## Testing
 
-The root `test` script intentionally refuses an unbounded repository test run. Run the smallest package-level test set that proves the change, then run the relevant repository checks.
+Run explicitly selected tests for the changed behavior and affected contracts, then run the relevant non-test checks.
 
 Example:
 
 ```bash
-cd packages/tui
-bun test test/branding.test.ts test/app-lifecycle.test.tsx
-
-cd ../..
-bun run check:ycoding-workspace
-bun run check:ycoding-brand
-bun run typecheck
-bun run lint
-bun run lint:effect-patterns
+cargo test --locked -p ycoding-tui --bin ycoding-tui message::tests::completed_skill_uses_recorded_output_name -- --exact
+cargo fmt --all -- --check
 ```
 
 For a bug fix, add a regression test that fails for the reported behavior before changing production code.

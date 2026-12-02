@@ -951,8 +951,8 @@ describe("repository NOTICE", () => {
       "qrcodegen 1.8.0 (src/lib.rs header: QR Code generator library MIT License)",
       "gpui 0.2.2 (LICENSE-APACHE @ https://github.com/zed-industries/zed b9424ad2ec1b)",
       "zed-font-kit 0.14.1-zed (LICENSE-MIT)",
-      "rust/crates/tui/queries/bash.scm (queries/bash/highlights.scm @ https://github.com/nvim-treesitter/nvim-treesitter cf12346a3414; LICENSE)",
-      "rust/crates/tui/queries/markdown.scm (packages/core/src/lib/tree-sitter/assets/markdown/highlights.scm @ https://github.com/anomalyco/opentui f6673a04ccb6; LICENSE)",
+      "apps/tui/queries/bash.scm (queries/bash/highlights.scm @ https://github.com/nvim-treesitter/nvim-treesitter cf12346a3414; LICENSE)",
+      "apps/tui/queries/markdown.scm (packages/core/src/lib/tree-sitter/assets/markdown/highlights.scm @ https://github.com/anomalyco/opentui f6673a04ccb6; LICENSE)",
     ])
       expect(notice).toContain(included)
     for (const excluded of ["serde_derive 1", "bindgen 0", "syn 2", "quinn 0", "libz-sys 1.1.29 (src/zlib-ng"])

@@ -1,8 +1,8 @@
 import { copyFile, mkdir } from "node:fs/promises"
 import path from "node:path"
-import { interactionExtensionDirectory, interactionExtensionFiles } from "../src/update/interaction-layout"
+import { interactionExtensionDirectory, interactionExtensionFiles } from "./release-layout"
 
-export const chromeExtensionSource = path.resolve(import.meta.dir, "../../../extensions/interaction-chrome")
+export const chromeExtensionSource = path.resolve(import.meta.dir, "../extensions/interaction-chrome")
 
 export async function copyChromeExtension(binDirectory: string) {
   const destination = path.resolve(binDirectory, interactionExtensionDirectory)

@@ -108,6 +108,8 @@ The prompt operation accepts URI-shaped `PromptInput.FileAttachment` values. Cor
 
 V5 `session.attachment.upload` accepts ordered binary chunks from local clients, remote clients, and relays. The final chunk response returns a `ycoding-upload://<uploadID>` reference usable for prompt or command admission on the same connection and Session. Completing an upload does not admit an input. Admission sniffs and validates the staged bytes and records the resulting managed attachment instead of the temporary upload reference.
 
+`session.prompt` accepts `textUpload` as a reference to staged UTF-8 prompt text when `text` is empty. The upload belongs to the same connection and Session. Admission rejects an unavailable upload, invalid UTF-8, or a request containing both inline and staged text; it records the decoded text as the ordinary prompt text and returns the same durable admission on message ID reuse.
+
 `Prompt.Base64` preserves the published Base64 alphabet, quartet, and padding grammar for large values as well as small values. A structurally valid payload within the 20 MiB input limit reaches image normalization; configured image limits apply independently. The same validator accepts Base64 attachment-read results throughout that route's 10 MiB read cap.
 
 The durable `Prompt.FileAttachment` contract is `{ content: { type: "managed", digest, bytes, path }, mime, name?, description?, mention? }`. `path` must equal `attachments/sha256/<digest-prefix>/<digest>`; Core derives its absolute location below the configured data directory and verifies containment, regular-file status, absence of symlinks, size, and digest before use. Durable attachment records contain neither base64 data nor an originating URI.

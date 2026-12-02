@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { BrowserExtension } from "../packages/core/src/browser/extension"
-import { interactionApplication, interactionExtensionDirectory, interactionExtensionFiles, usesAppleSiliconRelease, usesInteractionLayout, usesNativeReleaseLayout } from "../packages/cli/src/update/interaction-layout"
+import { interactionApplication, interactionExtensionDirectory, interactionExtensionFiles, legacyExtensionFiles, usesInteractionLayout, usesNativeReleaseLayout } from "./release-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
@@ -27,7 +26,7 @@ function usesSplitLayout(version: string) {
 function payload(binary: string, withApplication: boolean, version: string) {
   const interaction = usesInteractionLayout(version)
   const app = interaction ? interactionApplication : computerUseApplication
-  const extension = interaction ? interactionExtensionFiles : BrowserExtension.files
+  const extension = interaction ? interactionExtensionFiles : legacyExtensionFiles
   return [
     binary,
     ...(usesSplitLayout(version) ? [runtimeExecutable] : []),
@@ -67,7 +66,7 @@ function desktopFilename(version: string) {
 }
 
 function releaseTargets(version: string): readonly Target[] {
-  return usesAppleSiliconRelease(version) ? ["darwin-arm64"] : targets
+  return usesNativeReleaseLayout(version) ? ["darwin-arm64"] : targets
 }
 
 export function releaseArchives(version: string) {

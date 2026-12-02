@@ -56,37 +56,21 @@ function targetSuites(target: string) {
   return JSON.parse(/^suites=(.*)$/m.exec(result.output)?.[1] ?? "null") as string[]
 }
 
-test("native archive finalization preserves both TUI shards and every accepted command exactly once", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  expect(targetSuites("full")).toEqual(fullSuites)
-  for (const [name, shard, hash] of [
-    ["Verify transcript and approval suites", "tui-project", "f131e4462bff135d8cfd8a8a55acd1415019649c260364bf590f923992b446b2"],
-    ["Verify goal continuation", "tui-project", "eba471157159a351c38806fed91e1b202a1614b594b5f2c5942eb40e1ee07129"],
-    ["Verify typed decision suites", "tui-project", "cff504b51cc79572eee39b1ca2a3796a57f654b8cd4aff685289d7882904be2e"],
-    ["Verify Project ownership and native routing", "tui-project", "b2c051fad3b6237567b352b72d7fd8a05d3dea54f2b66649b51388d041936ba1"],
-    ["Verify ownership upgrade and native decision boundaries", "tui-project", "10cb8dcc5dbb20e82da03b82faeaccf2b3f31da1f68841ac9f2c066093bc12ee"],
-    ["Verify footer state and short-terminal controls", "tui-project", "01be3653bc1191ba5f3db6120255da2f8f04379edaa62add22258ccad823fb67"],
-    ["Verify compact Project and transcript layouts", "tui-project", "7b817f020dc3bbccb9d2e63e342377564c8395f551a9453b967c4be65a363528"],
-    ["Verify native Dots access and retirement boundaries", "tui-project", "938f5cd2eabcaa6c31134de20750085823a44b06f93467e1e2041ddac65a83e9"],
-    ["Verify question grading and native Form views", "tui-project", "ddaed34f767789cff87f5d822d5b2d5b1df5df47ac88e081b37f250969825d98"],
-    ["Verify subagent model selection boundaries", "tui-project", "a08d919abbe6505424fab1af1ecc2626e53f917794d330ace37dbf537ddd1749"],
-  ] as const) {
-    const steps = verify.split("\n      - name: ").slice(1).filter((step) => step.startsWith(`${name}\n`))
-    expect(steps).toHaveLength(1)
-    const step = Bun.YAML.parse(`name: ${steps[0]!.replace(/^ {8}/gm, "")}`)
-    if (typeof step !== "object" || step === null || !("run" in step) || typeof step.run !== "string") throw new Error(`Missing command for ${name}`)
-    expect("if" in step ? step.if : undefined).toBe(`matrix.suite == '${shard}'`)
-    expect(new Bun.CryptoHasher("sha256").update(JSON.stringify({ run: step.run, cwd: "working-directory" in step ? step["working-directory"] : null })).digest("hex")).toBe(hash)
-  }
+test("the native Project release shard checks admission, gating and Goal settlement", () => {
+  const step = jobStep("verify-source", "Verify native Project orchestration")
+  expect(targetSuites("full")).toContain("tui-project")
+  expect(step.if).toBe("matrix.suite == 'tui-project'")
+  expect(step.run).toContain("-p ycoding-core --test coordination_admission admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement -- --exact")
+  expect(step.run).toContain("-p ycoding-runtime --test goal_autonomy goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption -- --exact")
 })
 
-test("the Linux runtime shard runs the three exact native recovery cases after the existing contracts", () => {
+test("the Linux runtime shard runs the exact native recovery cases after the existing contracts", () => {
   const verify = workflowJob(workflow, "verify-source")
   expect(targetSuites("full")).toContain("tui-runtime")
   expect(verify).toContain("\n    runs-on: ubuntu-24.04\n")
   const steps = verify.split("\n      - name: ").slice(1).filter((step) => step.startsWith("Verify native contract boundaries\n"))
   expect(steps).toHaveLength(1)
-  const cargo = "cargo test --locked --manifest-path rust/Cargo.toml -p"
+  const cargo = "cargo test --locked --manifest-path Cargo.toml -p"
   expect(Bun.YAML.parse(`name: ${steps[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
     name: "Verify native contract boundaries",
     if: "matrix.suite == 'tui-runtime'",
@@ -94,7 +78,6 @@ test("the Linux runtime shard runs the three exact native recovery cases after t
       `${cargo} ycoding-schema --test autonomy_review`,
       `${cargo} ycoding-protocol --test wire_session`,
       `${cargo} ycoding-protocol --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing`,
-      `${cargo} ycoding-core --test coordination_admission admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement -- --exact`,
       `${cargo} ycoding-runtime --test daily_workflows restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resuming -- --exact`,
       `${cargo} ycoding-runtime --test events reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity -- --exact`,
     ].join("\n") + "\n",
@@ -106,7 +89,7 @@ test("release source verification selects the native startup diagnostic regressi
   const steps = verify.split("\n      - name: ").slice(1)
   const selected = steps.filter((step) => step.startsWith("Verify native startup diagnostics\n"))
   expect(selected).toHaveLength(1)
-  const cargo = "cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-runtime"
+  const cargo = "cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime"
   expect(Bun.YAML.parse(`name: ${selected[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
     name: "Verify native startup diagnostics",
     if: "matrix.suite == 'tui-runtime'",
@@ -119,19 +102,7 @@ test("release source verification selects the native startup diagnostic regressi
   expect(steps.indexOf(selected[0]!)).toBeGreaterThan(steps.findIndex((step) => step.startsWith("Verify native runtime receipt\n")))
 })
 
-test("release source verification keeps CCA authorization and native assessment boundaries", () => {
-  const authorization = jobStep("verify-source", "Verify CCA task authorization")
-  expect(authorization.if).toBe("matrix.suite == 'types'")
-  expect(authorization.run).toContain("./test/cca-authorization.test.ts")
-  expect(authorization.run).toContain("./test/frontend-boundary.test.ts")
-  expect(authorization.run).toContain("permission denial rejects without reaching guardrail")
-  expect(authorization.run).toContain("guardrail denial rejects with no reservation to release")
-
-  const cleanup = jobStep("verify-source", "Verify CCA task cleanup")
-  expect(cleanup.if).toBe("matrix.suite == 'tui-project'")
-  expect(cleanup.run).toContain("./test/cca-task-proof.test.ts")
-  expect(cleanup.run).toContain("production cleanup composition attempts runtime close")
-
+test("release source verification keeps native assessment boundaries", () => {
   const native = jobStep("verify-source", "Verify native assessment and compaction boundaries")
   expect(native.if).toBe("matrix.suite == 'tui-runtime'")
   expect(native.run).toContain("qualifying_grades_settle_with_the_highest_confidence_choice_and_full_provenance -- --exact")
@@ -145,7 +116,7 @@ test("release source verification selects duplicate-pin and reclaim durability c
   const steps = verify.split("\n      - name: ").slice(1)
   const selected = steps.filter((step) => step.startsWith("Verify Session pin durability\n"))
   expect(selected).toHaveLength(1)
-  const cargo = "cargo test --locked --manifest-path rust/Cargo.toml -p"
+  const cargo = "cargo test --locked --manifest-path Cargo.toml -p"
   expect(Bun.YAML.parse(`name: ${selected[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
     name: "Verify Session pin durability",
     if: "matrix.suite == 'tui-runtime'",
@@ -155,24 +126,6 @@ test("release source verification selects duplicate-pin and reclaim durability c
       `${cargo} ycoding-store --lib engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync -- --exact`,
     ].join("\n") + "\n",
   })
-})
-
-test("source verification runs the native decision follow regression files in the CLI suite", async () => {
-  const verify = workflowJob(workflow, "verify-source")
-  const steps = verify.split("\n      - name: ").slice(1).filter((step) => step.startsWith("Verify native decision follow\n"))
-  expect(steps).toHaveLength(1)
-  const step = Bun.YAML.parse(`name: ${steps[0]!.replace(/^ {8}/gm, "")}`)
-  if (typeof step !== "object" || step === null || !("run" in step) || typeof step.run !== "string") throw new Error("Missing native decision follow command")
-  expect("if" in step ? step.if : undefined).toBe("matrix.suite == 'cli'")
-  expect("working-directory" in step ? step["working-directory"] : undefined).toBe("packages/cli")
-  const files = ["decision-follow-state", "decision-follow", "decision-follow-command"].map((name) => `./test/${name}.test.ts`)
-  const oneShot = "both entrypoints advertise|already pending decision|every decision kind|completion is reported only|failed, interrupted, and rejected|timeout reports progress|resume command keeps|root accepted receipt|a family checkpoint|checkpoint boundary: rejects invalid|explicit conflicting root cursor is rejected|zero cursor against absent watermark rejects|assessment cut off by the deadline|read cut off by the deadline outside the assessment|resumed after an unavailable assessment|cancelling or killing a watch during a stalled assessment|queued work in outstanding data blocks completion only inside the watched scope"
-  expect(step.run).toBe([
-    `bun test --timeout 30000 ${files.join(" ")}`,
-    `bun test --timeout 30000 ./test/decision-watch.test.ts -t "${oneShot}"`,
-  ].join("\n") + "\n")
-  expect(await Bun.file(path.join(import.meta.dir, "../packages/cli/test/decision-watch.test.ts")).exists()).toBe(true)
-  for (const file of files) expect(await Bun.file(path.join(import.meta.dir, "../packages/cli", file)).exists()).toBe(true)
 })
 
 test("the Darwin job uploads each archive once and the finalizer checks the complete set", () => {
@@ -215,7 +168,7 @@ test("release workflow ships no Godot desktop client", () => {
 
 test("release workflow packages and checksums only the Apple Silicon CLI archive", () => {
   const build = darwinBuild
-  expect(darwinStep("Verify native build host")).toContain('process.platform !== "darwin" || process.arch !== "arm64"')
+  expect(darwinStep("Verify native build host")).toContain('test "$(uname -s)-$(uname -m)" = Darwin-arm64')
   expect(build.indexOf("Compile native release launchers")).toBeLessThan(build.indexOf("Create and validate native archive"))
   expect(build.indexOf("Stage native executables")).toBeLessThan(build.indexOf("Create and validate native archive"))
   expect(build.indexOf("Create and validate native archive")).toBeLessThan(build.indexOf("Upload native archive"))
@@ -225,7 +178,7 @@ test("release workflow packages and checksums only the Apple Silicon CLI archive
 test("the Apple Silicon release compiles both native launchers from the checked-out lockfile", () => {
   const compile = darwinStep("Compile native release launchers")
   const verify = darwinStep("Verify unsigned Apple Silicon executables")
-  expect(compile).toContain('cargo build --locked --release --manifest-path rust/Cargo.toml')
+  expect(compile).toContain('cargo build --locked --release --manifest-path Cargo.toml')
   expect(compile).toContain('-p ycoding-tui --bin ycoding-tui')
   expect(compile).toContain('-p ycoding-desktop --bin ycoding-desktop')
   for (const step of [compile, verify]) expect(step).toContain('[[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]')
@@ -246,9 +199,9 @@ test("the independent Windows PR gate still verifies a native x64 executable", (
   const pr = workflowJob(testWorkflow, "native-windows")
   expect(pr).toContain("name: native runtime build (windows)")
   expect(pr).toContain("runs-on: windows-2025")
-  expect(pr).toContain("    needs: build-inputs\n    if: ${{ !cancelled() }}\n")
+  expect(pr).toContain("    needs: build-inputs\n    if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}\n")
   expect(pr).not.toContain("continue-on-error")
-  const steps = ["uses: ./.github/actions/setup-rust", "--runtime-receipt=", "verify-embedded"].map((text) => pr.indexOf(text))
+  const steps = ["uses: ./.github/actions/setup-rust", "RECEIPT_TARGET: windows-x64", "script/runtime-receipt.sh verify"].map((text) => pr.indexOf(text))
   expect(steps.every((index) => index >= 0)).toBe(true)
   expect(steps).toEqual([...steps].sort((a, b) => a - b))
 })
@@ -309,12 +262,12 @@ test("local browser acceptance accepts installed Chrome 152 or newer", async () 
 })
 
 test("release archives include the Chrome extension beside the executable", () => {
-  expect(darwinStep("Stage native executables")).toContain('bun packages/cli/script/chrome-extension.ts "$staging"')
+  expect(darwinStep("Stage native executables")).toContain('bun script/chrome-extension.ts "$staging"')
   expect(darwinBuild).toContain('dist/release-bin/darwin-arm64 dist/release-archive/darwin-arm64')
 })
 
 test("macOS release archives stage the signed app and preserve its bundle tree", () => {
-  expect(darwinStep("Stage native executables")).toContain('bun packages/cli/script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"')
+  expect(darwinStep("Stage native executables")).toContain('bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"')
   expect(workflow).toContain('"$payload/YCoding Interaction.app"')
   expect(workflow).not.toContain("bin/ycoding-computer-use")
   expect(darwinBuild).toContain("Create and validate native archive")
@@ -347,7 +300,6 @@ test("one v tag verifies a shared note and publishes only the TUI GitHub release
   expect(workflow).not.toContain("      - tui-v*")
   expect(verify).toContain("run: bash script/release-version.sh")
   expect(verify).toContain("bun test --cwd apps/web ./src/content/changelog.test.ts")
-  expect(verify).toContain("bun test --cwd packages/remote ./test/contract.test.ts")
   expect(verify).toContain("bun test --cwd apps/web ./test/remote-store-container.test.ts")
   expect(verify).not.toContain("bun run test:integration:remote")
   expect(verify).toContain("bun run build:cloudflare")
@@ -566,27 +518,6 @@ test("release contexts stay out of the version resolver's shell source", () => {
   expect(workflow).not.toMatch(/"\$\{\{ (?:inputs.version|inputs.target|github.ref_name) \}\}"/)
 })
 
-test("release source checks cover Interaction and stored OpenAI Responses without live services", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  const expected = [
-    ["Verify Interaction wire and runtime boundaries", "types", [
-      "./test/interaction-chrome.test.ts", "./test/interaction-macos.test.ts", "./test/session-interaction.test.ts", "./test/interaction-platform.test.ts",
-    ]],
-    ["Verify stored OpenAI Responses continuation", "types", [
-      "./test/provider/openai-responses.test.ts", "./test/openai-api-key-cache-boundary.test.ts",
-    ]],
-    ["Verify Interaction connector and extension", "cli", [
-      "./test/remote-interaction.test.ts", "./test/interaction-chrome-controller.test.js",
-    ]],
-  ] as const
-  for (const [name, suite, files] of expected) {
-    const step = verify.split(`      - name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
-    expect(step).toContain(`if: matrix.suite == '${suite}'`)
-    expect(step).not.toMatch(/test-integration|\.integration\.test|smoke:/)
-    for (const file of files) expect(step).toContain(file)
-  }
-})
-
 function resolveReleaseVersion(directory: string, envFile: string, input: Record<string, string>) {
   return Bun.spawnSync(["bash", path.join(import.meta.dir, "release-version.sh")], {
     cwd: directory,
@@ -670,12 +601,10 @@ test.each([
 
 test("release workflow verifies the web application and relay before the Cloudflare build", () => {
   expect(workflow).toContain("bun test --cwd apps/web ./src/content/changelog.test.ts")
-  expect(workflow).toContain("bun test --cwd packages/remote ./test/contract.test.ts")
   expect(workflow).toContain("bun run build:web")
   expect(workflow).toContain("bun test --cwd infra/cloudflare ./test/mcp-boundary.test.ts")
   expect(workflow).toContain("bun run build:cloudflare")
   expect(workflow.indexOf("bun run build:web")).toBeLessThan(workflow.indexOf("bun run build:cloudflare"))
-  expect(workflow).toContain("bun test --cwd packages/cli ./test/import-boundaries.test.ts")
   expect(workflow).not.toContain("bun run test:integration:browser")
   expect(workflow).not.toContain("isolated-browser-smoke.ts")
 })
@@ -725,13 +654,6 @@ test("active test manifests resolve every selected file in its owning directory"
 })
 
 for (const [name, file, retained, excluded] of [
-  ["connector", "./test/remote-bridge.test.ts", ["remote bridge", "quota observations use the global control frame without Session subscriptions or private fields", "global Dots reads remain available during a pending write without Session inventory"], ["MCP Events relay authorization budget", "relay MCP mutation lanes", "MCP event authority uses the current connector credential and cancels on detach", "connector reconnect discards registered apps without renewing old access", "connector reconnect retires MRTR tokens and observations while preserving uncertain exchange holds", "relay MCP state is acknowledged only for the current enable epoch"]],
-  ["native control", "./test/remote-control.test.ts", ["remote-control wire types", "remote-control envelope", "remote-control app-server mapping", "state store persists installation and enrollment without configuration or tokens", "host enrolls, connects with headers, serves one RPC, and answers ping with pong", "enabling reports connecting before credentials resolve", "fresh host enrolls when only an old websocket URL key exists", "fresh host refreshes saved enrollment and uses the refreshed token", "refresh 404 deletes the enrollment and re-enrolls; unrecognized enroll 404 preserves and fails closed"], ["socket sends handshake headers over a local websocket"]],
-  ["native access", "./test/remote-access.test.ts", ["global Dots operations need no Session inventory and preserve exact revision and conflicts"], ["global Dots local adapter sends no Session or Location and only revision-fenced fields"]],
-  ["helper", "./test/computer-use-packaging.test.ts", ["filters unsupported targets without planning a native helper", "plans a sibling helper for each supported macOS architecture", "signs with a configured stable identity and a secure timestamp, otherwise ad hoc", "keeps only complete artifacts when the host cannot compile the macOS helper", "plans the explicit source-development helper in Core's ignored cache", "rejects a macOS package without the signed application bundle", "rejects an unexpected macOS application bundle in a non-macOS package"], ["builds a signed YCoding Computer Use app with the product icon", "lists every desktop window with a Space placement consistent with its visibility"]],
-  ["transcript", "./test/session-transcript-live-fixes.test.tsx", ["derives pending, running, terminal, cancelled, and overridden tool lifecycle states from durable time"], ["sleeping header does not warn that the machine may sleep before its keep-awake read settles", "caps large transcript at bounded mounted window"]],
-  ["picker", "./test/screen/subagent-picker-capture.test.tsx", ["captures populated subagent picker states at reference terminal dimensions", "sizes picker metadata to the measured composer width with and without the docked rail"], ["renders populated subagents in the parent-session rail", "keeps the parent header status informational while subagents are active"]],
-  ["Dots attribution", "./test/screen/dots.screen.test.ts", ["remote source attribution accepts resident reactive metadata"], ["stored named exchanges retain external provenance and canonical source details"]],
   ["web todo", "./test/remote-todo.test.ts", ["a connector that never answers todo.list does not hold Session hydration or raise a state notice", "a superseded same-Session read cannot overwrite reconnect's newer todo list"], ["selection reads todos, live updates replace the list, and reconnect reads again"]],
   ["web guardrail", "./test/remote-guardrail.test.ts", ["preserves inspectable guardrail metadata in the family read"], ["a human can reject a review with missing targets but cannot approve it blindly"]],
 ] as const)
@@ -746,197 +668,8 @@ for (const [name, file, retained, excluded] of [
     expect(commands[0]?.match(/\.test\.[jt]sx?/g)).toHaveLength(1)
   })
 
-test("release verification covers incomplete provider streams and disabled tool declarations", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  const step = verify.split("      - name: Check workspace and types\n")[1]?.split("\n      - name: ")[0] ?? ""
-  expect(step).toContain("if: matrix.suite == 'types'")
-  expect(step).toContain('bun test --cwd packages/core ./test/aisdk.test.ts -t "AI SDK incomplete completion|AI SDK disabled-tool declarations"')
-  expect(step).toContain('bun test --cwd packages/core --timeout 40000 ./test/session-runner.test.ts -t "disabled-tool declarations|rejects a declared (Google|Codex|OpenAI SDK) tool during terminal recovery|fails provider-executed tool-only terminal response recovery without a third request|fails repeated (empty|reasoning-only) responses without a third response step"')
-})
-
-test("release source gates retain native access, retirement and web unit contracts", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  for (const file of [
-    "./test/dots-context.test.ts",
-    "./test/dots-access.test.ts",
-    "./test/dots-access-config.test.ts",
-    "./test/dots-native.test.ts",
-    "./test/dots-native-admission.test.ts",
-    "./test/dots-native-projection.test.ts",
-    "./test/dots-native-decisions.test.ts",
-    "./test/dots-native-source.test.ts",
-    "./test/dots-retirement.test.ts",
-    "./test/dots-retirement-promotion.test.ts",
-    "./test/native-dots-only.test.ts",
-    "./test/dots-access-contract.test.ts",
-    "./test/dots-report-state.test.ts",
-    "./test/dots-peer.test.ts",
-    "./test/dots-codegen.test.ts",
-    "./test/dots-connection.test.ts",
-    "./test/dots-connection-dialog.test.tsx",
-    "./test/dots-access-boundary.test.ts",
-    "./test/dots-delegation-review.test.tsx",
-    "./test/screen/dots.screen.test.ts",
-    "./src/remote/autonomy.test.ts",
-    "./src/remote/ui/composer-layout.test.ts",
-    "./src/remote/ui/settings-layout.test.ts",
-    "./src/remote/ui/status-bar.test.ts",
-    "./src/remote/ui/todo-panel.test.ts",
-    "./src/remote/ui/usage-accounting.test.ts",
-    "./src/remote/ui/usage-filters.test.ts",
-    "./src/remote/ui/usage-layout.test.ts",
-  ]) expect(verify).toContain(file)
-  for (const file of ["remote-retirement", "remote-decision-boundary", "remote-control-config", "remote-control-native", "remote-control-native-escalation", "remote-control-projection", "remote-control-sequence", "remote-control-stream-isolation", "mcp-boundary"])
-    expect(verify).toContain(`./test/${file}.test.ts`)
-  for (const file of ["remote-mcp", "remote-mcp-schemas", "remote-mcp-directory", "mcp-consent", "mcp-router", "dots-exchange", "dots-report-tool", "dots-session"])
-    expect(verify).not.toContain(`./test/${file}.test.ts`)
-  expect(verify).toContain("bun test --cwd apps/web ./test/dots.test.ts ./src/remote/ui/dots-composer.test.ts")
-  expect(verify).not.toContain("YCODING_WEB_CHROME")
-})
-
-test("global Dots release gates select current mocks once and leave listener acceptance local", async () => {
-  const verify = workflowJob(workflow, "verify-source")
-  const steps = verify.split("\n      - name: ").slice(1)
-  for (const [file, suite] of [
-    ["./test/dots-connection.test.ts", "tui-project"],
-    ["./test/dots-connection-dialog.test.tsx", "tui-project"],
-    ["./test/dots-native.test.ts", "tui-project"],
-    ["./test/remote-control-native.test.ts", "cli"],
-    ["./test/remote-control-sequence.test.ts", "cli"],
-  ] as const) {
-    const selected = steps.filter((step) => step.split("\n").some((line) => /\bbun test\b/.test(line) && line.includes(file)))
-    expect(selected, file).toHaveLength(1)
-    expect(selected[0]).toContain(`if: matrix.suite == '${suite}'`)
-    const commands = selected[0]!.split("\n").filter((line) => /\bbun test\b/.test(line) && line.includes(file))
-    expect(commands, file).toHaveLength(1)
-    expect(commands[0]).not.toMatch(/\s-t\s/)
-  }
-  for (const [file, title] of [
-    ["./test/remote-access.test.ts", "global Dots operations need no Session inventory and preserve exact revision and conflicts"],
-    ["./test/remote-bridge.test.ts", "global Dots reads remain available during a pending write without Session inventory"],
-  ] as const) {
-    const commands = verify.split("\n").filter((line) => /\bbun test\b/.test(line) && line.includes(file))
-    expect(commands).toHaveLength(1)
-    expect(new RegExp(/-t "([^"]+)"/.exec(commands[0] ?? "")?.[1] ?? "^$").test(title)).toBe(true)
-    expect(await Bun.file(path.join(import.meta.dir, "../packages/cli", file)).text()).toContain(`test("${title}"`)
-  }
-  for (const file of ["./test/prompt/dots-access.test.ts", "./test/dots-access-palette.test.tsx", "./test/screen/dots-connection.screen.test.ts"])
-    expect(verify).not.toContain(file)
-  expect(await Bun.file(path.join(import.meta.dir, "../packages/tui/test/screen/dots-connection.screen.test.ts")).exists()).toBe(true)
-})
-
-test("release source gates select native task delegation and question grading", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  for (const file of [
-    "./test/question-grading.test.ts",
-    "./test/yolo-decision.test.ts",
-    "./test/form.test.ts",
-    "./test/cli/tui/form.test.tsx",
-  ])
-    expect(verify).toContain(file)
-  expect(verify).toContain("bun test --cwd packages/schema ./test/form.test.ts")
-  expect(verify).toContain(
-    'bun test --cwd packages/core --timeout 40000 ./test/yolo-decision.test.ts -t "graded values retain their original mapping when an environment credential rotates during evaluation"',
-  )
-  expect(verify).toContain(
-    "graded values retain their original mapping when an environment credential rotates during evaluation",
-  )
-  const questionGate =
-    verify.split("      - name: Verify question grading and native Form views\n")[1]?.split("\n      - name: ")[0] ?? ""
-  expect(questionGate).toContain("if: matrix.suite == 'tui-project'")
-  expect(questionGate).toContain(
-    'bun test --cwd packages/tui --timeout 40000 ./test/cli/tui/inline-tool-wrap-snapshot.test.tsx -t "filters malformed nested tool wire data|preserves native question selection modes|renders parsed multi-choice recommendations"',
-  )
-})
-
-test("release source gates select Form, access clients, model-selection and runner regressions", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  for (const file of [
-    "./src/remote/form-contract.test.ts",
-    "./src/remote/question-history.test.ts",
-    "./test/session-orchestration.test.ts",
-    "./test/subagent-model-selection.test.ts",
-    "./test/session-step-boundary.test.ts",
-    "./test/session-subagent-model-switch.test.ts",
-    "./test/subagent-model-codegen.test.ts",
-    "./test/dots-access.test.ts",
-    "./test/subagent-model-boundary.test.ts",
-    "./test/cli/tui/subagent-model-selection.test.tsx",
-    "test/session-runner.test.ts",
-  ])
-    expect(verify).toContain(file)
-  expect(
-    verify
-      .split("\n")
-      .some(
-        (line) =>
-          line.includes("bun test --cwd apps/web") &&
-          line.includes("./src/remote/form-contract.test.ts") &&
-          line.includes("./src/remote/question-history.test.ts"),
-      ),
-  ).toBe(true)
-  expect(verify).toContain("Verify subagent model selection boundaries")
-  expect(verify).toContain(
-    "- name: Verify subagent model selection boundaries\n        if: matrix.suite == 'tui-project'\n        run: |",
-  )
-  for (const command of [
-    "bun test --cwd packages/schema ./test/subagent-model-selection.test.ts",
-    "bun test --cwd packages/core --timeout 40000 ./test/session-step-boundary.test.ts ./test/session-subagent-model-switch.test.ts",
-    "bun test --cwd packages/server --timeout 40000 ./test/session-subagent-model-switch.test.ts",
-    "bun test --cwd packages/client ./test/subagent-model-codegen.test.ts",
-    "bun test --cwd packages/remote ./test/subagent-model-boundary.test.ts",
-    "bun test --cwd packages/protocol ./test/session-orchestration.test.ts",
-    "bun test --cwd packages/tui --timeout 40000 ./test/cli/tui/subagent-model-selection.test.tsx",
-    "bun test --cwd packages/client ./test/dots-peer.test.ts ./test/dots-access.test.ts ./test/dots-codegen.test.ts",
-  ])
-    expect(verify).toContain(command)
-  const runnerCases = [
-    "promotes queued input after continuation ends",
-    "resets the configured step allowance when steering input promotes",
-    "keeps the configured step allowance when only Dots peer input promotes",
-    "resets the step allowance when Dots peer input promotes with user steering",
-    "resets the step allowance when an ordinary synthetic input promotes without Dots attribution",
-    "promotes queued inputs one at a time in FIFO order",
-    "promotes queued input after steering continuation ends",
-    "promotes steers before the next queued input",
-    "coalesces multiple active steering prompts into one continuation step",
-    "preserves durable queued input for a later wake after interruption",
-  ].join("|")
-  expect(verify).toContain(`bun test --timeout 40000 test/session-runner.test.ts -t "${runnerCases}"`)
-})
-
-test("release source gates include ownership, chronology and compact-footer regressions", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  for (const file of [
-    "./src/styles/design-md.test.ts",
-    "./src/content/boundary.test.ts",
-    "./src/remote/ui/transcript-rows.test.ts",
-    "./test/coordination-assignment.test.ts",
-    "./test/coordination-hierarchy-prompt.test.ts",
-    "./test/database-migration.test.ts",
-    "./test/coordination-decisions-native.test.ts",
-    "./test/coordination-decision-runtime.test.ts",
-    "./test/coordination-instructions.test.ts",
-    "./test/coordination-model-request.test.ts",
-    "./test/session-projector.test.ts",
-    "./test/session-footer-autonomy.test.tsx",
-    "./test/theme-v1-parity.test.ts",
-    "./test/isolated-browser-dialog.test.tsx",
-    "./test/cli/tui/projects-layout.test.tsx",
-    "./test/decision-choice-redaction.test.ts",
-    "./script/migration.test.ts",
-    "./test/coordination-http.test.ts",
-    "./test/coordination.test.ts",
-    "./test/session-text.test.ts",
-    "./test/form-contract.test.ts",
-    "./test/cli/tui/session-rows-chronology.test.tsx",
-  ]) expect(verify).toContain(file)
-  expect(darwinBuild).toContain("bun test --cwd packages/cli ./test/import-boundaries.test.ts")
-})
-
 test("test workflow verifies the web application and relay before the Cloudflare build", () => {
   expect(testWorkflow).toContain("bun test --cwd apps/web ./src/content/changelog.test.ts")
-  expect(testWorkflow).toContain("bun test --cwd packages/remote ./test/contract.test.ts")
   expect(testWorkflow).toContain("bun run build:web")
   expect(testWorkflow).toContain("bun test --cwd infra/cloudflare ./test/mcp-boundary.test.ts")
   expect(testWorkflow).toContain("bun run build:cloudflare")
@@ -956,7 +689,6 @@ test("release and test workflows keep both relay versions in source verification
       "./test/remote-http.test.ts",
       "./test/remote-http-bulk.test.ts",
       "./test/remote-sync.test.ts -t 'oversized live invalidations'",
-      "./test/http-bulk.test.ts",
       "./src/pwa/offline.test.ts",
       "./src/service-worker.push.test.ts",
       "bun run build:cloudflare",
@@ -974,9 +706,9 @@ test("release and test workflows keep both relay versions in source verification
 
 test("release verification runs the Cloudflare typecheck through the required types leg once", () => {
   const source = workflowJob(workflow, "verify-source")
-  const types = source.split("      - name: Check workspace and types\n")[1]?.split("\n      - name: ")[0] ?? ""
+  const types = source.split("      - name: Check retained TypeScript consumers\n")[1]?.split("\n      - name: ")[0] ?? ""
   const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../package.json"), "utf8"))
-  expect(types).toContain("if: matrix.suite == 'types'")
+  expect(types).toContain("if: matrix.suite == 'types' && needs.release-target.outputs.target != 'desktop'")
   expect(types).toContain("bun run typecheck\n")
   expect(pkg.scripts.typecheck).toEndWith(" && bun run typecheck:cloudflare")
   expect(source).not.toContain("bun run typecheck:cloudflare")
@@ -1003,42 +735,6 @@ test("active verification selects unit and mock boundaries without browser, list
   }
 })
 
-test("real browser, relay, publisher and runtime suites remain available locally", async () => {
-  const rootPackage = JSON.parse(await Bun.file(path.join(import.meta.dir, "../package.json")).text())
-  expect(rootPackage.scripts["test:integration:remote"]).toBe("bun infra/cloudflare/test/integration/real-flow.ts")
-  for (const name of ["test:integration:web", "test:integration:browser", "test:integration:extension", "smoke:tui", "smoke:runtime"])
-    expect(rootPackage.scripts[name]).toBeTruthy()
-  for (const file of [
-    "infra/cloudflare/test/integration/real-flow.ts", "script/release-publish.test.ts", "script/chrome-for-testing.test.ts",
-    "packages/cli/script/isolated-browser-smoke.ts", "packages/cli/script/service-smoke.ts",
-    "packages/cli/test/commands.test.ts", "packages/cli/test/remote-control-flow.integration.test.ts",
-    "packages/cli/test/remote-goal-deadline.test.ts", "packages/cli/test/remote-access.test.ts",
-    "packages/cli/test/remote-coordination.integration.test.ts", "packages/cli/test/coordination-activation.integration.test.ts",
-    "packages/cli/test/decision-recovery.integration.test.ts", "packages/cli/test/yolo-continuation.integration.test.ts",
-    "apps/web/test/build-output.test.ts", "apps/web/test/remote-session.test.ts", "apps/web/test/remote-session-send.test.ts",
-    "apps/web/test/remote-speed.test.ts", "apps/web/verify/composer-controls.integration.test.ts",
-    "apps/web/verify/conversation-questions.integration.test.ts", "apps/web/verify/project-notification-card.integration.test.ts",
-    "apps/web/verify/model-replay.integration.test.ts", "apps/web/verify/incident-usage.integration.test.ts",
-    "apps/web/verify/keep-awake-settings.integration.test.ts", "apps/web/verify/machine-row.integration.test.ts",
-    "apps/web/verify/mobile-composer.integration.test.ts", "apps/web/verify/mobile-usage.integration.test.ts",
-    "apps/web/verify/remote-shell-layout.integration.test.ts", "apps/web/verify/status-panel-motion.integration.test.ts",
-    "apps/web/verify/todo.integration.test.ts", "apps/web/verify/usage-page.integration.test.ts",
-    "packages/tui/test/screen/projects-tab.screen.test.tsx", "packages/tui/test/screen/projects-flow.screen.test.tsx",
-    "packages/tui/test/screen/session-chrome-row.screen.test.tsx", "packages/tui/test/screen/autonomy-summaries.screen.test.tsx",
-    "packages/tui/test/screen/session-rail-design-match.test.tsx", "packages/tui/test/screen/transcript-chronology.screen.test.tsx",
-    "packages/tui/test/screen/dots-notice-display.screen.test.ts", "packages/tui/test/screen/dots.screen.test.ts",
-    "packages/tui/test/cli/tui/projects-screen.test.tsx",
-  ]) expect(await Bun.file(path.join(import.meta.dir, "..", file)).exists(), file).toBe(true)
-})
-
-test("release types verification checks cache invalidation before typechecking", () => {
-  const step = workflow.split("      - name: Check workspace and types")[1]?.split("\n      - name:")[0] ?? ""
-  const check = "bun test --cwd script ./typecheck-cache.integration.test.ts"
-  expect(step).toContain("if: matrix.suite == 'types'")
-  expect(step).toContain(check)
-  expect(step.indexOf(check)).toBeLessThan(step.indexOf("bun run typecheck"))
-})
-
 test("Chrome pin selector names an existing source case", async () => {
   const verify = workflowJob(workflow, "verify-source")
   const selected = /bun test "\$GITHUB_WORKSPACE\/script\/chrome-for-testing\.test\.ts" -t "([^"]+)"/.exec(verify)?.[1]
@@ -1057,14 +753,13 @@ test("source verification legs start in parallel with the native builds", () => 
   expect(verify).toContain("runs-on: ubuntu-24.04")
   expect(targetSuites("full")).toEqual(fullSuites)
   for (const [step, condition] of [
-    ["Check workspace and types", "matrix.suite == 'types'"],
+    ["Check release contracts", "matrix.suite == 'types'"],
     ["Verify web application and relay", "matrix.suite == 'web'"],
     ["Build web application", "matrix.suite == 'web'"],
     ["Verify Cloudflare Worker", "matrix.suite == 'web'"],
-    ["Verify CLI suites", "matrix.suite == 'cli'"],
     ["Verify Chrome extension suites", "matrix.suite == 'cli'"],
-    ["Verify transcript and approval suites", "matrix.suite == 'tui-project'"],
-    ["Verify typed decision suites", "matrix.suite == 'tui-project'"],
+    ["Verify native Project orchestration", "matrix.suite == 'tui-project'"],
+    ["Verify native assessment and compaction boundaries", "matrix.suite == 'tui-runtime'"],
     ["Verify installer and web assets", "matrix.suite == 'web'"],
   ])
     expect(verify).toContain(`      - name: ${step}\n        if: ${condition}\n`)
@@ -1077,7 +772,6 @@ test("source verification legs start in parallel with the native builds", () => 
   expect(verify).not.toContain("puppeteer")
   expect(verify).toContain('"$GITHUB_WORKSPACE/script/chrome-for-testing.test.ts"')
   expect(verify).toContain('-t "pins one exact version whose root metadata document is the default source"')
-  expect(build).toContain("bun test --cwd packages/cli ./test/import-boundaries.test.ts")
   expect(build).not.toMatch(/smoke:|service-smoke|isolated-browser-smoke|test:integration:/)
 })
 
@@ -1114,7 +808,12 @@ test("one release run gates publication and deployment on its own verification a
   expect(parsedWorkflow.jobs["release-desktop"]!.permissions).toEqual({ contents: "write" })
   expect(parsedWorkflow.jobs["deploy-web"]!.permissions).toEqual({ contents: "read" })
   expect(parsedWorkflow.jobs["finalize-release"]!.permissions).toEqual({ contents: "read" })
-  expect(workflow).not.toContain("continue-on-error:")
+  expect(Object.entries(parsedWorkflow.jobs).flatMap(([job, definition]) => definition.steps
+    .filter((step) => step["continue-on-error"] === true).map((step) => [job, step.name]))).toEqual([
+    [darwinJob, "Resolve unsigned Apple Silicon build identity"],
+    [darwinJob, "Restore prepared Apple Silicon executables"],
+    [darwinJob, "Save prepared Apple Silicon executables"],
+  ])
   expect(workflow).toContain("permissions:\n  contents: read\n")
   const verify = workflowJob(workflow, "verify-source")
   expect(verify).not.toContain("secrets.")
@@ -1126,11 +825,11 @@ test("one release run gates publication and deployment on its own verification a
 test("both Darwin packagers and the artifact receive the same signed runtime from their own attempt", () => {
   expect(darwinBuild.match(/^    runs-on: macos-26$/gm)).toHaveLength(1)
   expect(darwinBuild).not.toContain("actions/download-artifact@")
-  const prerequisites = ["Checkout repository", "Setup Bun", "Setup Rust", "Compile Apple Silicon release runtime", "Import macOS signing identity", "Sign and stage Apple Silicon release runtime", "Upload Apple Silicon release runtime", "Stage native executables", "Build desktop app", "Remove macOS signing keychain"]
+  const prerequisites = ["Checkout repository", "Setup Rust", "Compile Apple Silicon release runtime", "Install Bun", "Import macOS signing identity", "Sign and stage Apple Silicon release runtime", "Upload Apple Silicon release runtime", "Stage native executables", "Build desktop app", "Remove macOS signing keychain"]
   for (const name of prerequisites)
     expect(darwinBuild.split(`      - name: ${name}\n`)).toHaveLength(2)
   const compile = darwinStep("Compile Apple Silicon release runtime")
-  expect(compile).toContain('compile-release "$RUNNER_TEMP/ycoding-runtime"')
+  expect(compile).toContain('cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime')
   expect(compile).not.toContain("codesign")
   const stage = darwinStep("Sign and stage Apple Silicon release runtime")
   expect(stage).toContain("id: runtime")
@@ -1143,7 +842,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
     'codesign --verify --strict -R "$requirement" "$runtime"',
     'test "$(lipo -archs "$runtime")" = arm64',
     'test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"',
-    'bun packages/cli/script/runtime.ts stage-release "$runtime" "$RUNNER_TEMP/release-runtime"',
+    'RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 bash script/runtime-receipt.sh write "$runtime" "$RUNNER_TEMP/release-runtime"',
     'cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"',
     'codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"',
     'shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json"',
@@ -1180,8 +879,7 @@ test("Apple Silicon compilation runs on a cache miss and uploads only real Cargo
   const compile = jobStep(darwinJob, "Compile Apple Silicon release runtime")
   expect(compile.id).toBe("compile-runtime")
   expect(compile.if).toBe(needsNativeCompile)
-  expect(compile.env?.MODELS_DEV_API_JSON).toBe("")
-  expect(compile.run).toContain('bun packages/cli/script/runtime.ts compile-release "$RUNNER_TEMP/ycoding-runtime"')
+  expect(compile.run).toContain('cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime')
   expect(jobStep(darwinJob, "Compile native release launchers").if).toBe(needsNativeCompile)
   expect(jobStep(darwinJob, "Verify unsigned Apple Silicon executables").if).toBeUndefined()
   expect(darwinBuild).not.toMatch(/sccache|bin-ycoding-runtime\*|RUSTC_WRAPPER/i)
@@ -1189,7 +887,7 @@ test("Apple Silicon compilation runs on a cache miss and uploads only real Cargo
   expect(timings.if).toBe(`steps.compile-runtime.outcome == 'success' && (${packagesAppleRuntime})`)
   expect(timings.uses).toMatch(/^actions\/upload-artifact@[a-f0-9]{40}$/)
   expect(timings.with).toEqual({
-    name: 'release-runtime-timings-${{ github.run_attempt }}', path: "rust/target/cargo-timings/",
+    name: 'release-runtime-timings-${{ github.run_attempt }}', path: "target/cargo-timings/",
     "if-no-files-found": "error", "retention-days": 1,
   })
 })
@@ -1231,8 +929,7 @@ test("test workflow saves generic Rust dependency caches only after workspace ar
     expect(step).toContain(`cache-hit: \${{ ${id}.outputs.cargo-cache-hit }}`)
   }
   const build = workflowJob(testWorkflow, "build")
-  expect(build.indexOf("- name: Build native executable")).toBeLessThan(build.indexOf("- name: Verify Node build"))
-  expect(build.indexOf("- name: Verify Node build")).toBeLessThan(build.indexOf("- name: Save Rust dependencies"))
+  expect(build.indexOf("- name: Build native executable")).toBeLessThan(build.indexOf("- name: Save Rust dependencies"))
   const verify = workflowJob(workflow, "verify-source")
   const save = verify.split("      - name: Save native contract dependencies\n")[1]?.split("\n      - name: ")[0] ?? ""
   expect(save).toContain("if: always() && (matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project') && steps.native-rust.outcome == 'success'")
@@ -1247,11 +944,11 @@ test("test workflow saves generic Rust dependency caches only after workspace ar
 test("source and package jobs reject unsafe tags and missing notes before setup", () => {
   for (const job of [workflowJob(workflow, "verify-source"), darwinBuild]) {
     const order = ["ref: ${{ github.sha }}", "persist-credentials: false", "- name: Verify release tag provenance",
-      "bash script/release-version.sh --verify-tag", "run: bash script/release-version.sh\n", "- name: Setup Bun"].map((step) => job.indexOf(step))
+      "bash script/release-version.sh --verify-tag", "run: bash script/release-version.sh\n", "- name: Install Bun"].map((step) => job.indexOf(step))
     expect(order.every((index) => index >= 0)).toBe(true)
     expect(order).toEqual([...order].sort((a, b) => a - b))
   }
-  expect(darwinBuild.indexOf("- name: Setup Bun")).toBeLessThan(darwinBuild.indexOf("- name: Setup Rust"))
+  expect(darwinBuild.indexOf("- name: Setup Rust")).toBeLessThan(darwinBuild.indexOf("- name: Install Bun"))
   expect(darwinBuild.indexOf("- name: Setup Rust")).toBeLessThan(darwinBuild.indexOf("- name: Import macOS signing identity"))
 })
 
@@ -1259,8 +956,8 @@ test("release workflow builds and archives the macOS Desktop app from its native
   const desktop = darwinBuild
   expect(desktop).toContain("timeout-minutes: 60")
   expect(desktop).toContain("runs-on: macos-26")
-  expect(desktop).toContain("      - name: Setup Bun\n        uses: ./.github/actions/setup-bun\n        with:\n          install-flags: --frozen-lockfile\n")
-  const build = '/bin/sh packages/desktop/script/build.sh --outdir="$RUNNER_TEMP/desktop"'
+  expect(desktop).toContain("      - name: Install Bun\n        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'\n        uses: ./.github/actions/install-bun\n")
+  const build = '/bin/sh script/build-desktop-release.sh --outdir="$RUNNER_TEMP/desktop"'
   const archive = 'bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64'
   expect(darwinStep("Build desktop app")).toContain(build)
   expect(darwinStep("Build desktop app")).toContain('--executable="$RUNNER_TEMP/launchers/ycoding-desktop" --executable-sha256="$DESKTOP_LAUNCHER_SHA256"')
@@ -1438,7 +1135,7 @@ test("every Bun-installing job installs the pinned Bun through the hardened inst
   expect(setupBun).not.toContain("oven-sh/setup-bun")
   expect(setupBun.indexOf("uses: ./.github/actions/install-bun")).toBeLessThan(setupBun.indexOf("Install dependencies"))
   for (const job of ["finalize-release", "release-tui"]) expect(workflowJob(workflow, job)).toContain("      - name: Install Bun\n        uses: ./.github/actions/install-bun\n")
-  for (const job of ["verify-source", darwinJob, "deploy-web"]) expect(workflowJob(workflow, job)).toContain("uses: ./.github/actions/setup-bun")
+  for (const job of ["verify-source", "deploy-web"]) expect(workflowJob(workflow, job)).toContain("uses: ./.github/actions/setup-bun")
 })
 
 test("install pins one Bun version for the release download, the setup action and the npm fallback", () => {
@@ -1481,140 +1178,27 @@ test("install retries the pinned Bun action once, then installs the same pinned 
 test("Bun setup installs dependencies without transferring the remote package store", async () => {
   expect(setupBun).not.toContain("actions/cache")
   expect(setupBun).not.toContain("BUN_INSTALL_CACHE_DIR")
-  expect(setupBun).toContain("bun install ${{ inputs.install-flags }}")
-  expect(setupBun).toContain("bun install --linker hoisted ${{ inputs.install-flags }}")
+  expect(setupBun).toContain("run: bun install $BUN_INSTALL_FLAGS")
   expect(await Bun.file(path.join(import.meta.dir, "../.github/workflows/bun-cache.yml")).exists()).toBe(false)
 })
 
-test("Turbo restore keys are shared across CI without hashing installed packages", async () => {
+test("workflows that run Turbo share restore keys without hashing installed packages", async () => {
   const types = await Bun.file(path.join(import.meta.dir, "../.github/workflows/typecheck.yml")).text()
   const key = "turbo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.json', 'tsconfig.json', 'bun.lock') }}-"
-  for (const content of [workflow, testWorkflow, types]) {
+  for (const content of [workflow, types]) {
     const cache = content.split("- name: Cache Turbo\n")[1]?.split("\n      - name: ")[0] ?? ""
     expect(cache).toContain(`key: ${key}\${{ github.sha }}`)
     expect(cache).toContain(`\n            ${key}\n`)
     expect(cache).not.toContain("**/")
+    expect(content).toContain("run: bun run typecheck")
   }
+  expect(testWorkflow).not.toContain("- name: Cache Turbo")
 })
 
 test("PR verification retains the standard Linux and Windows runners", async () => {
-  for (const runner of ["ubuntu-24.04", "windows-2025"]) expect(testWorkflow).toContain(`host: ${runner}`)
+  for (const runner of ["ubuntu-24.04", "windows-2025"]) expect(testWorkflow).toContain(`runs-on: ${runner}`)
   const types = await Bun.file(path.join(import.meta.dir, "../.github/workflows/typecheck.yml")).text()
   expect(types).toContain("runs-on: ubuntu-24.04")
-})
-
-test("local and remote Usage budgets remain explicit developer benchmarks", async () => {
-  for (const [name, file] of [["core", "usage-dashboard.performance.ts"], ["cli", "remote-usage-dashboard.performance.ts"]]) {
-    const pkg = await Bun.file(path.join(import.meta.dir, `../packages/${name}/package.json`)).json()
-    expect(pkg.scripts["test:performance"]).toContain(`./test/${file}`)
-    expect(await Bun.file(path.join(import.meta.dir, `../packages/${name}/test/${file}`)).exists()).toBe(true)
-    expect(pkg.scripts.test).not.toContain("performance")
-  }
-  expect(await Bun.file(path.join(import.meta.dir, "../packages/core/test/usage-dashboard-performance.test.ts")).exists()).toBe(false)
-  expect(workflow).not.toContain("test:performance")
-  expect(testWorkflow).not.toContain("test:performance")
-})
-
-test("Windows portability regressions run directly without replacing the full unit matrix", () => {
-  const portability = testWorkflow.slice(testWorkflow.indexOf("  portability:"))
-  expect(portability).toContain("runs-on: windows-2025")
-  expect(portability).toContain("permissions:\n      contents: read")
-  expect(portability).not.toContain("checks: write")
-  expect(portability).toContain("test/remote-operations.test.ts")
-  expect(portability).toContain("test-integration/task-mcp-node.test.ts")
-  expect(portability).toContain("test/session-guardrail-service.test.ts")
-  expect(portability).toContain("test/project-inventory.test.ts")
-  expect(portability).toContain("if: always()")
-  expect(testWorkflow).toContain("run: GITHUB_ACTIONS=false bun turbo test")
-  for (const host of ["ubuntu-24.04", "windows-2025"]) expect(testWorkflow).toContain(`host: ${host}`)
-})
-
-test("source contracts and production builds run independently while legacy jobs stay skipped", () => {
-  const skipped = "    # Temporarily disabled until the Rust release; remove this job-level if to restore.\n    if: ${{ false }}\n"
-  const unit = workflowJob(testWorkflow, "unit")
-  const source = workflowJob(testWorkflow, "source")
-  const build = workflowJob(testWorkflow, "build")
-  expect(unit).toContain(skipped)
-  expect(workflowJob(testWorkflow, "portability")).toContain(skipped)
-  expect(unit).toContain("run: GITHUB_ACTIONS=false bun turbo test")
-  expect(unit).toContain("name: Cache Turbo")
-  expect(source).toContain("    needs: build-inputs\n    if: ${{ !cancelled() }}\n")
-  expect(build).toContain("    needs: build-inputs\n    if: ${{ !cancelled() }}\n")
-  for (const job of [source, build]) {
-    expect(job).not.toContain("continue-on-error:")
-    expect(job).not.toContain("actions/cache")
-    expect(job).not.toContain("secrets.")
-    expect(job).toContain("    permissions:\n      contents: read\n")
-    expect(job).not.toContain("checks: write")
-    expect(job).toContain("uses: ./.github/actions/setup-bun")
-    expect(job).toContain('git config --global user.name "ycoding"')
-  }
-  for (const command of [
-    "bun test --cwd apps/web ./src/content/changelog.test.ts",
-    "bun test --cwd packages/remote ./test/contract.test.ts",
-    "bun run build:web",
-    "bun test --cwd infra/cloudflare ./test/mcp-boundary.test.ts",
-    "bun run build:cloudflare",
-    "bun run check:generated",
-    "bun run script/build.ts --single",
-    "bun run script/build-node.ts --single --skip-install --outdir=dist/node",
-  ]) {
-    expect(unit).not.toContain(command)
-    expect(testWorkflow.split(command).length - 1, command).toBeGreaterThanOrEqual(1)
-  }
-  expect(unit).not.toContain("service-smoke")
-  expect(build).not.toMatch(/service-smoke|smoke:|test:integration:/)
-  expect(testWorkflow).not.toContain("\n  lifecycle:")
-  expect(unit).not.toContain("runner.os == 'Linux'")
-  expect(unit).not.toContain("setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0\n        with:\n          node-version: \"26.4.0\"")
-})
-
-test("the independent source verification job runs the Linux-only gates in order", () => {
-  const source = workflowJob(testWorkflow, "source")
-  expect(source).toContain("name: source verification (linux)")
-  expect(source).toContain("runs-on: ubuntu-24.04")
-  expect(source).toContain("timeout-minutes: 20")
-  const order = [
-    "bun test --cwd apps/web ./src/content/changelog.test.ts",
-    "bun test --cwd packages/remote ./test/contract.test.ts",
-    "bun run build:web",
-    "bun test --cwd infra/cloudflare ./test/mcp-boundary.test.ts",
-    "bun run build:cloudflare",
-    "bun run check:generated",
-  ].map((command) => source.indexOf(command))
-  expect(order.every((index) => index >= 0)).toBe(true)
-  expect(order).toEqual([...order].sort((a, b) => a - b))
-  expect(source).toContain("working-directory: packages/client\n        run: bun run check:generated")
-  expect(source).not.toContain("matrix.")
-})
-
-test("the independent build matrix retains native and Node compilations on Linux", () => {
-  const lifecycle = workflowJob(testWorkflow, "build")
-  expect(lifecycle).toContain("name: native and Node builds (${{ matrix.settings.name }})")
-  expect(lifecycle).toContain("fail-fast: false")
-  expect(lifecycle).toContain("runs-on: ${{ matrix.settings.host }}")
-  expect(lifecycle).toContain("host: ubuntu-24.04")
-  expect(lifecycle).not.toContain("windows-2025")
-  expect(lifecycle).toContain("shell: bash")
-  expect(lifecycle.indexOf("uses: ./.github/actions/setup-rust")).toBeGreaterThan(-1)
-  expect(lifecycle.indexOf("uses: ./.github/actions/setup-rust")).toBeLessThan(lifecycle.indexOf("name: Build native executable"))
-  const compiled = lifecycle.split("      - name: Build native executable\n")[1]?.split("\n      - name:")[0] ?? ""
-  expect(compiled).toContain("timeout-minutes: 30")
-  expect(compiled).toContain("working-directory: packages/cli")
-  expect(compiled).toContain("run: bun run script/build.ts --single")
-  const node = lifecycle.split("      - name: Verify Node build\n")[1] ?? ""
-  expect(node).toContain("if: always() && needs.build-inputs.outputs.native != 'false'")
-  expect(node).toContain("timeout-minutes: 10")
-  expect(node).toContain("run: bun run script/build-node.ts --single --skip-install --outdir=dist/node")
-  expect(lifecycle).not.toContain("service-smoke")
-  // Setup Bun installs Node 24 for dependency installation; the Node build then selects its own runtime.
-  expect(setupBun).toContain('node-version: "24"')
-  expect(lifecycle).not.toContain('node-version: "24"')
-  expect(lifecycle).toContain('node-version: "26.4.0"')
-  expect(lifecycle.indexOf("uses: ./.github/actions/setup-bun")).toBeGreaterThan(-1)
-  expect(lifecycle.indexOf("uses: ./.github/actions/setup-bun")).toBeLessThan(lifecycle.indexOf('node-version: "26.4.0"'))
-  expect(lifecycle.indexOf("Verify compiled service lifecycle")).toBeLessThan(lifecycle.indexOf('node-version: "26.4.0"'))
-  expect(lifecycle.indexOf('node-version: "26.4.0"')).toBeLessThan(lifecycle.indexOf("Verify Node build"))
 })
 
 test("native build jobs run only for native inputs and report each skip", () => {
@@ -1635,23 +1219,6 @@ test("every external action in the test workflow is pinned to a full commit", ()
   const uses = [...testWorkflow.matchAll(/^\s+uses: (\S+)/gm)].map((match) => match[1]!)
   expect(uses.length).toBeGreaterThan(0)
   for (const action of uses) expect(action.startsWith("./") || /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/.test(action), action).toBe(true)
-})
-
-test("release source verification runs the typed decision suites and the guardrail failure-reason regression in the TUI leg", () => {
-  const verify = workflowJob(workflow, "verify-source")
-  const step = verify.split("      - name: Verify typed decision suites\n")[1]?.split("\n      - name:")[0] ?? ""
-  expect(step).toContain("if: matrix.suite == 'tui-project'")
-  expect(step).toContain("working-directory: packages/core")
-  expect(step).toContain(
-    "run: bun test test/decision-agent-provider.test.ts test/decision-agent.test.ts test/decision-judgment.test.ts test/decision.test.ts test/session-guardrail-service.test.ts",
-  )
-  const transcript = verify.split("      - name: Verify transcript and approval suites\n")[1]?.split("\n      - name:")[0] ?? ""
-  expect(transcript).toContain("working-directory: packages/tui")
-  expect(transcript).toContain("test/cli/tui/permission.test.ts test/cli/tui/guardrail.test.tsx")
-  expect(verify).not.toContain("continue-on-error")
-  expect(Object.values(parsedWorkflow.jobs).flatMap((job) => job.steps.filter((step) => step["continue-on-error"]).map((step) => step.name))).toEqual([
-    "Resolve unsigned Apple Silicon build identity", "Restore prepared Apple Silicon executables", "Save prepared Apple Silicon executables",
-  ])
 })
 
 test("release excludes retired provider checks and their build credentials", () => {
@@ -1802,7 +1369,7 @@ test("preparation builds the full unsigned native set without running Desktop pa
   expect(parsedWorkflow).toHaveProperty("env.RELEASE_DEFAULT_BRANCH", "${{ github.event.repository.default_branch }}")
   const steps = parsedWorkflow.jobs[darwinJob]!.steps
   expect(steps.filter((step) => step.if === undefined).map((step) => step.name)).toEqual([
-    "Checkout repository", "Resolve release version", "Setup Bun", "Verify native build host", "Setup Rust",
+    "Checkout repository", "Resolve release version", "Verify native build host", "Setup Rust",
     "Resolve unsigned Apple Silicon build identity", "Verify unsigned Apple Silicon executables",
   ])
   const conditional = Object.fromEntries(steps.filter((step) => step.if !== undefined).map((step) => [step.name, step.if]))
@@ -1822,7 +1389,7 @@ test("preparation builds the full unsigned native set without running Desktop pa
     "Save prepared Apple Silicon executables": `${defaultBranchDispatch} && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && (${completeNativeSet})`,
     "Remove macOS signing keychain": `always() && (${packagesAppleRuntime})`,
     ...Object.fromEntries([
-      "Import macOS signing identity", "Verify standalone TUI build boundary", "Build desktop app",
+      "Install Bun", "Import macOS signing identity", "Build desktop app",
       "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive", "Verify archived Desktop signatures",
       "Upload desktop archive",
     ].map((name) => [name, packagesAppleRuntime])),
@@ -1832,7 +1399,7 @@ test("preparation builds the full unsigned native set without running Desktop pa
   for (const step of preparation) {
     expect(JSON.stringify(step), step.name).not.toMatch(/secrets\.|codesign|security import|stage-release|upload-artifact/)
   }
-  expect(jobStep(darwinJob, "Compile Apple Silicon release runtime").run).toContain('bun packages/cli/script/runtime.ts compile-release "$RUNNER_TEMP/ycoding-runtime"')
+  expect(jobStep(darwinJob, "Compile Apple Silicon release runtime").run).toContain('cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime')
 })
 
 test.each([

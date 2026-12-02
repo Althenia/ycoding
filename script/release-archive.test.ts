@@ -499,7 +499,7 @@ test("native archive finalize needs no installed dependencies and publishes only
   try {
     const input = await archives(root)
     const checkout = path.join(root, "checkout")
-    for (const file of ["script/release-archive.ts", "packages/core/src/browser/extension.ts", "packages/cli/src/update/interaction-layout.ts", "LICENSE", "NOTICE"])
+    for (const file of ["script/release-archive.ts", "script/release-layout.ts", "LICENSE", "NOTICE"])
       await Bun.write(path.join(checkout, file), Bun.file(path.join(import.meta.dir, "..", file)))
     const result = Bun.spawnSync([process.execPath, path.join(checkout, "script/release-archive.ts"), "finalize", version, input, "release"], { cwd: root, stdout: "pipe", stderr: "pipe" })
     expect(result.exitCode, result.stderr.toString()).toBe(0)

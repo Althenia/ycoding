@@ -36,4 +36,4 @@ jobs:
             turbo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run typecheck
-        run: bun typecheck
+        run: bun run typecheck

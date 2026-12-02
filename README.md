@@ -80,7 +80,7 @@ See [remote workspace](https://ycoding.althenia.app/docs/usage/remote) for sign-
 
 ### macOS desktop app
 
-Download the separate signed Apple silicon Desktop ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases), or build it from source with `bun run build:desktop -- --outdir=<fresh-directory>`. At startup, choose **Start my own backend** (a private bundled backend that stops when the window closes) or **Connect to a shared backend** (an explicit local URL or the running managed service, left running on close). It uses the same native client and events as the terminal, not the relay. See [packages/desktop](./packages/desktop/README.md).
+Download the separate signed Apple silicon Desktop ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases). At startup, choose **Start my own backend** (a private bundled backend that stops when the window closes) or **Connect to a shared backend** (an explicit local URL or the running managed service, left running on close). It uses the same native client and events as the terminal, not the relay.
 
 ### Native Dots access
 
@@ -112,29 +112,13 @@ See the [guardrail guide](./docs/guardrails-and-provider-usage.md#session-guardr
 <details>
 <summary>Build from source</summary>
 
-With **a current Bun release** installed:
+With the Rust toolchain required by the workspace manifest installed:
 
 ```sh
-bun install --frozen-lockfile
-bun run dev
+cargo build --locked -p ycoding-tui -p ycoding-runtime
 ```
 
-Build and smoke-test the terminal application, then install it locally on macOS or Linux:
-
-```sh
-bun run build:tui
-bun run smoke:tui
-bun run smoke:runtime
-bun run install:local
-```
-
-Build and test the web app:
-
-```sh
-bun run build:web
-bun run test:web
-bun run test:remote
-```
+Build the web app with `bun run build:web`. Select affected web test files for verification.
 
 See [contributing guidance](./AGENTS.md) for targeted tests, repository checks, and the release process.
 

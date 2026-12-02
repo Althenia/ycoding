@@ -1,6 +1,6 @@
 # Recursive harness adaptation
 
-The harness module (`rust/crates/core/src/harness`) proposes and tests small changes to model guidance for the current task. Its eight components cover system prompts, guardrail guidance, memory, tool guidance, subagents, skills, scripts and plugins. It can publish a guidance revision after a dry-run comparison and record evidence-backed lessons for later Sessions. Publishing guidance does not edit configuration, change tool permissions, or activate scripts or plugins.
+The harness module (`apps/core/src/harness`) proposes and tests small changes to model guidance for the current task. Its eight components cover system prompts, guardrail guidance, memory, tool guidance, subagents, skills, scripts and plugins. It can publish a guidance revision after a dry-run comparison and record evidence-backed lessons for later Sessions. Publishing guidance does not edit configuration, change tool permissions, or activate scripts or plugins.
 
 ## Harness and versions
 
