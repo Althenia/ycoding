@@ -63,6 +63,7 @@ pub(crate) struct App {
     pub transcript: Transcript,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     presentation_time: Option<u64>,
+    quit_confirmation: Option<(Instant, bool)>,
     pub recall: crate::recall::Recall,
     editor_selection: Option<Value>,
     dismissed_editor_selection: Option<EditorSelectionIdentity>,
@@ -729,7 +730,7 @@ enum Action {
 }
 
 pub(crate) fn selection_copy_key(key: &Key, macos: bool) -> bool {
-    matches!(key, Key::Ctrl('c'))
+    matches!(key, Key::Ctrl('c') | Key::CtrlCPress)
         || matches!(key, Key::Chord(name, mods) if name == "c" && (mods.ctrl || (macos && (mods.command || mods.alt))))
 }
 
@@ -1235,6 +1236,7 @@ impl App {
             transcript: Transcript::default(),
             transcript_layout: std::cell::RefCell::default(),
             presentation_time: None,
+            quit_confirmation: None,
             recall: crate::recall::Recall::default(),
             editor_selection: None,
             dismissed_editor_selection: None,
@@ -1892,6 +1894,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.services.clear_browser_start_cancel();
         self.frontend_route = None;
         self.home_copy_prompt = None;
         crate::drafting::clear_home_copy(self);
@@ -1945,6 +1948,7 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.services.clear_browser_start_cancel();
         self.frontend_manifests.clear();
         self.frontend_route = None;
         self.home_copy_prompt = None;
@@ -2109,6 +2113,42 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        let deliberate = key == Key::CtrlCPress;
+        let key = if deliberate { Key::Ctrl('c') } else { key };
+        let control_c = key == Key::Ctrl('c');
+        let action = self.edit_intent_at(key, dimensions, now);
+        if control_c && matches!(action, Action::Quit) {
+            return self.confirm_ctrl_c(now, deliberate);
+        }
+        self.quit_confirmation = None;
+        action
+    }
+
+    fn confirm_ctrl_c(&mut self, now: Instant, deliberate: bool) -> Action {
+        if deliberate
+            && self
+                .quit_confirmation
+                .is_some_and(|(deadline, armed)| armed && now < deadline)
+        {
+            self.quit_confirmation = None;
+            return Action::Quit;
+        }
+        self.quit_confirmation = Some((now + Duration::from_secs(2), deliberate));
+        Action::None
+    }
+
+    pub(crate) fn quit_hint(&self, now: Instant) -> Option<&'static str> {
+        let (deadline, deliberate) = self.quit_confirmation?;
+        (now < deadline).then_some(if deliberate {
+            "Press Ctrl+C again to exit"
+        } else if self.reconnect_overlay_age(now).is_some() {
+            "Press Ctrl+D to exit this terminal"
+        } else {
+            "Use /exit to quit in this terminal"
+        })
+    }
+
+    fn edit_intent_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
         if self.frontend_route().is_some() {
             return match key {
                 Key::Escape => {
@@ -2342,6 +2382,14 @@ impl App {
         };
         // Only consume wheel and button events in the body of the active surface.
         let key = match key {
+            Key::Wheel { .. } | Key::Click { .. }
+                if matches!(
+                    self.modal,
+                    Modal::ConfirmYolo(..) | Modal::ConfirmDefaultYolo(..)
+                ) =>
+            {
+                key
+            }
             Key::Wheel { up, row, col } if (2..dimensions.1.saturating_sub(1)).contains(&row) => {
                 if matches!(self.modal, Modal::None) {
                     let rail = crate::rail::placement(self, dimensions.0).filter(|placement| {
@@ -2889,7 +2937,7 @@ impl App {
             }
             Modal::ConfirmYolo(change, row, confirm) => {
                 let (value, row) = (change.clone(), *row);
-                let Some(accepted) = confirm.key(&key) else {
+                let Some(accepted) = confirm.key_at(&key, dimensions) else {
                     return Action::None;
                 };
                 self.modal = row.map_or(Modal::None, Modal::Approval);
@@ -2899,7 +2947,7 @@ impl App {
                 return Action::None;
             }
             Modal::ConfirmDefaultYolo(row, confirm) => {
-                let Some(accepted) = confirm.key(&key) else {
+                let Some(accepted) = confirm.key_at(&key, dimensions) else {
                     return Action::None;
                 };
                 let row = *row;
@@ -4888,8 +4936,15 @@ async fn while_waiting<F: Future>(
                 app.presentation_time.get_or_insert_with(epoch_millis);
                 for key in event.keys {
                     if app.reconnect_overlay_age(Instant::now()).is_some() {
-                        if matches!(key, Key::Ctrl('c')) {
+                        if key == Key::Ctrl('d') {
                             return Ok(None);
+                        }
+                        if matches!(key, Key::Ctrl('c') | Key::CtrlCPress) {
+                            if matches!(app.confirm_ctrl_c(Instant::now(), key == Key::CtrlCPress), Action::Quit) {
+                                return Ok(None);
+                            }
+                        } else {
+                            app.quit_confirmation = None;
                         }
                         continue;
                     }
@@ -7169,7 +7224,8 @@ mod tests {
 
         assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::None));
         assert!(app.draft.text().is_empty());
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::Quit));
     }
 
     #[test]
@@ -8190,19 +8246,53 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        let size = (120, 30);
+        let background = view::frame(&app, size);
         assert!(matches!(app.run(Command::SwarmBoard, 100), Action::Board));
         let Modal::Board(board) = &mut app.modal else {
             panic!("board did not open")
         };
         board.data = json!({"nodes":[{"sessionID":"ses_test","title":"Root","role":"master","state":"running"},{"sessionID":"ses_child","title":"Child","role":"subagent","state":"waiting"}]});
+        let (x, y, width, height) = view::legacy_dialog_geometry(&app, size).unwrap();
+        assert_eq!((x, y), crate::dialog::centered_origin(size, width, height));
+        assert!(x > 0 && y > 0 && width < size.0 && height < size.1);
+        let overlay = view::frame(&app, size);
+        assert_eq!(
+            overlay.lines[0].text.trim_end(),
+            background.lines[0].text.trim_end()
+        );
         assert!(
-            view::frame(&app, (100, 30))
-                .lines
+            overlay.lines[y..y + height]
                 .iter()
                 .any(|line| line.text.contains("Child") && line.text.contains("waiting"))
         );
-        app.edit(Key::Down, (100, 30));
-        assert!(matches!(app.edit(Key::Enter,(100,30)),Action::Switch(id) if id=="ses_child"));
+        app.edit(
+            Key::Wheel {
+                up: false,
+                row: 0,
+                col: 0,
+            },
+            size,
+        );
+        assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id=="ses_test"));
+        app.edit(
+            Key::Wheel {
+                up: false,
+                row: y + 1,
+                col: x + 1,
+            },
+            size,
+        );
+        assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id=="ses_child"));
+        app.edit(
+            Key::Click {
+                row: y,
+                col: x + width - 6,
+            },
+            size,
+        );
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(view::frame(&app, size).lines, background.lines);
     }
 
     #[test]
@@ -8583,13 +8673,81 @@ mod tests {
         );
         let size = (80, 24);
         app.draft.insert("keep typing");
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
         assert!(app.draft.text().is_empty());
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+        assert!(app.quit_hint(Instant::now()).is_none());
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::Quit));
         app.draft.insert("abc");
         assert!(matches!(app.edit(Key::Ctrl('b'), size), Action::None));
         app.edit(Key::Char('X'), size);
         assert_eq!(app.draft.text(), "abXc");
+    }
+
+    #[test]
+    fn control_c_quit_confirmation_expires_and_preserves_explicit_exit() {
+        let mut app = image_app("");
+        app.draft.clear();
+        let size = (80, 24);
+        let now = Instant::now();
+
+        for _ in 0..8 {
+            assert!(matches!(
+                app.edit_at(Key::Ctrl('c'), size, now),
+                Action::None
+            ));
+        }
+        assert_eq!(
+            app.quit_hint(now),
+            Some("Use /exit to quit in this terminal")
+        );
+        assert!(matches!(
+            app.edit_at(Key::CtrlCPress, size, now),
+            Action::None
+        ));
+        assert_eq!(app.quit_hint(now), Some("Press Ctrl+C again to exit"));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .last()
+                .unwrap()
+                .text
+                .contains("Press Ctrl+C")
+        );
+        let later = now + Duration::from_secs(3);
+        assert!(app.quit_hint(later).is_none());
+        assert!(matches!(
+            app.edit_at(Key::CtrlCPress, size, later),
+            Action::None
+        ));
+        assert!(matches!(
+            app.edit_at(Key::CtrlCPress, size, later),
+            Action::Quit
+        ));
+        assert!(matches!(app.run(Command::Exit, size.0), Action::Quit));
+        assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::Quit));
+    }
+
+    #[test]
+    fn control_c_preserves_modal_dismissal_and_running_interrupt() {
+        let mut app = image_app("");
+        app.draft.clear();
+        let size = (80, 24);
+        app.modal = Modal::Help;
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.modal, Modal::Help));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.quit_hint(Instant::now()).is_none());
+
+        app.transcript.running = true;
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(app.quit_hint(Instant::now()).is_none());
+        assert!(matches!(
+            app.edit(Key::Ctrl('g'), size),
+            Action::Control(Identity::Interrupt(_), _, _)
+        ));
     }
 
     #[test]
@@ -8851,7 +9009,8 @@ mod tests {
         );
         assert!(matches!(app.edit(Key::Escape, size), Action::None));
         assert!(app.text_selection.is_none());
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Quit));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
+        assert!(matches!(app.edit(Key::CtrlCPress, size), Action::Quit));
     }
 
     #[test]
@@ -9972,14 +10131,31 @@ mod tests {
             ..Default::default()
         });
         app.open_models();
-        let text = view::frame(&app, (100, 30))
+        let text = crate::model::panel(&app, (100, 42))
+            .expect("model picker")
             .lines
             .into_iter()
             .map(|line| line.text)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Favorites"));
-        assert!(text.find("other/Two").unwrap() < text.find("acme/One").unwrap());
+        let lines = text.lines().collect::<Vec<_>>();
+        let favorites = lines
+            .iter()
+            .position(|line| line.trim() == "Favorites")
+            .unwrap();
+        let favorite = lines
+            .iter()
+            .position(|line| line.contains("other/Two"))
+            .unwrap();
+        let provider = lines.iter().position(|line| line.trim() == "acme").unwrap();
+        let model = lines
+            .iter()
+            .position(|line| line.split_whitespace().next() == Some("One"))
+            .unwrap_or_else(|| panic!("missing model row in picker: {text}"));
+        assert!(
+            favorites < favorite && favorite < provider && provider < model,
+            "{text}"
+        );
     }
 
     #[test]
@@ -11545,7 +11721,7 @@ mod tests {
 
     #[test]
     fn agent_selection_cells_match_the_bun_oracle() {
-        use crate::testing::{compare, encode, fixture};
+        use crate::testing::{compare, compare_relocated_dialog, encode, fixture};
         let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let agent = |id: &str, name: &str, extra: Value| {
             let mut value = json!({"id": id, "name": name, "mode": "primary", "hidden": false});
@@ -11679,11 +11855,12 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            failures.extend(compare(
-                name,
-                &tail(&fixture(&format!("{name}.panel"))),
-                &tail(&actual),
-            ));
+            let expected = fixture(&format!("{name}.panel"));
+            if matches!(app.modal, Modal::Agents(_)) {
+                failures.extend(compare_relocated_dialog(name, &expected, &actual));
+            } else {
+                failures.extend(compare(name, &tail(&expected), &tail(&actual)));
+            }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -12113,7 +12290,7 @@ mod tests {
             app.edit(Key::Char(c), size);
         }
         let frame = view::frame(&app, size);
-        assert_eq!(frame.lines[5].text.trim(), "switch");
+        assert_eq!(frame.lines[6].text.trim(), "switch");
         for title in ["Switch agent", "Switch model", "Switch theme"] {
             assert!(
                 frame
@@ -12134,7 +12311,7 @@ mod tests {
             .position(|line| line.text.trim().starts_with("Switch session"))
             .unwrap();
         assert!(frame.lines[target].text.trim().ends_with("⌃x l"));
-        assert_eq!(frame.cursor, Some((12, 5)));
+        assert_eq!(frame.cursor, Some((13, 6)));
         assert!(matches!(
             app.edit(
                 Key::Click {

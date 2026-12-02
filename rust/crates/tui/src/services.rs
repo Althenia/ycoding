@@ -33,6 +33,7 @@ const REMOTE_HINT: &str =
 
 pub(crate) struct State {
     isolated_browser_serial: u64,
+    browser_start_cancel: Option<(BrowserOrigin, Instant)>,
     pub keep_awake: Option<Value>,
     pub remote: RemoteState,
     pub telemetry: bool,
@@ -40,10 +41,17 @@ pub(crate) struct State {
     pub info: Info,
 }
 
+impl State {
+    pub(crate) fn clear_browser_start_cancel(&mut self) {
+        self.browser_start_cancel = None;
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
             isolated_browser_serial: 0,
+            browser_start_cancel: None,
             keep_awake: None,
             remote: RemoteState::default(),
             telemetry: false,
@@ -317,7 +325,7 @@ pub(crate) enum BrowserStatus {
         leader: Option<Instant>,
     },
     Starting,
-    CancelStarting(Instant),
+    CancelStarting,
     Reported {
         state: isolated_browser::State,
         control: Option<BrowserControl>,
@@ -438,7 +446,7 @@ impl IsolatedBrowser {
             BrowserStatus::Controlling(_)
                 | BrowserStatus::Stopping
                 | BrowserStatus::Starting
-                | BrowserStatus::CancelStarting(_)
+                | BrowserStatus::CancelStarting
         )
     }
 
@@ -458,7 +466,8 @@ impl IsolatedBrowser {
         {
             return isolated_browser_start_panel(app, input, *invalid, size);
         }
-        let (x, y, width, height) = dialog::palette_geometry(size);
+        let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+        let height = dialog::bounded_height(size.1, size.1);
         let ink = |role, bold| style(role, PANEL, bold);
         let visible =
             |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
@@ -475,9 +484,7 @@ impl IsolatedBrowser {
                 BrowserStatus::Controlling(action) => (action.pending_label(), None, None),
                 BrowserStatus::Stopping => ("Stopping", None, None),
                 BrowserStatus::Starting => ("Starting isolated browser…", None, None),
-                BrowserStatus::CancelStarting(_) => {
-                    ("Waiting to stop browser startup…", None, None)
-                }
+                BrowserStatus::CancelStarting => ("Waiting to stop browser startup…", None, None),
                 BrowserStatus::StartPrompt { .. } => unreachable!("current prompt rendered above"),
                 BrowserStatus::Failed(message) => ("Status unknown", Some(message.as_str()), None),
                 BrowserStatus::Reported {
@@ -576,6 +583,8 @@ impl IsolatedBrowser {
                 .take(height.saturating_sub(2 + footer.len())),
         );
         lines.extend(footer);
+        lines.truncate(height);
+        let (x, y) = dialog::centered_origin(size, width, lines.len());
         Panel {
             x,
             y,
@@ -592,7 +601,8 @@ fn isolated_browser_start_panel(
     invalid: bool,
     size: (usize, usize),
 ) -> Panel {
-    let (x, y, width, height) = dialog::palette_geometry(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+    let height = dialog::bounded_height(size.1, size.1);
     let inset = 2;
     let room = width.saturating_sub(2 * inset).max(1);
     let line = |text, role, bold| row(width, vec![(inset, text, style(role, PANEL, bold))]);
@@ -635,12 +645,14 @@ fn isolated_browser_start_panel(
         format!("{submit} confirm · esc close")
     };
     lines.push(line(hint, SUBDUED, false));
+    lines.truncate(height);
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
         x,
         y,
         width,
         lines,
-        cursor: (field_row < height).then(|| {
+        cursor: (width > inset && field_row < height).then(|| {
             (
                 x + inset + input.cursor_cells().min(room.saturating_sub(1)),
                 y + field_row,
@@ -746,6 +758,17 @@ pub(crate) fn startup(app: &mut App) -> Vec<Request> {
 pub(crate) fn open(app: &mut App, command: Command) -> Next {
     let (dialog, requests) = match command {
         Command::IsolatedBrowser => {
+            if let Some((origin, _)) = &app.services.browser_start_cancel
+                && origin.current(app)
+            {
+                app.modal = Modal::Service(Box::new(Dialog::IsolatedBrowser(IsolatedBrowser {
+                    origin: origin.clone(),
+                    status: BrowserStatus::CancelStarting,
+                    notice: None,
+                })));
+                return Next::None;
+            }
+            app.services.clear_browser_start_cancel();
             let Some(origin) = BrowserOrigin::capture(app) else {
                 return Next::None;
             };
@@ -1595,14 +1618,13 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                 if browser.origin.current(app)
                     && matches!(browser.status, BrowserStatus::Starting) =>
             {
-                browser.status =
-                    BrowserStatus::CancelStarting(Instant::now() + BROWSER_START_TIMEOUT);
+                let origin = browser.origin.clone();
+                browser.status = BrowserStatus::CancelStarting;
+                app.services.browser_start_cancel =
+                    Some((origin.clone(), Instant::now() + BROWSER_START_TIMEOUT));
                 (
                     true,
-                    Next::Requests(vec![Request::IsolatedBrowserCancelCheck(
-                        browser.origin.clone(),
-                        false,
-                    )]),
+                    Next::Requests(vec![Request::IsolatedBrowserCancelCheck(origin, false)]),
                 )
             }
             Key::Char('x') if browser.can_stop(app) => {
@@ -1880,7 +1902,8 @@ fn pair_key(info: &Info, pair: &mut Pair, key: Key, size: (usize, usize)) -> (bo
 type Target = Option<(Range<usize>, Range<usize>)>;
 
 fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target, usize) {
-    let (x, _, width, _) = dialog::palette_geometry(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+    let height = dialog::bounded_height(size.1, size.1);
     let blank = || row(width, Vec::new());
     let subdued = style(SUBDUED, PANEL, false);
     let text = style(TEXT, PANEL, false);
@@ -1996,14 +2019,15 @@ fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target,
                 content.len()
             } else {
                 size.1.saturating_sub(size.1 / 4 + 6).max(8)
-            };
+            }
+            .min(height.saturating_sub(lines.len() + 1));
             overflow = content.len().saturating_sub(window);
             let scroll = (*scroll).min(overflow);
             let top = lines.len();
             password = Some((
                 top + start.saturating_sub(scroll)
                     ..top + end.min(scroll + window).saturating_sub(scroll),
-                x + 2..x + 2 + column,
+                2..2 + column,
             ));
             lines.extend(
                 content
@@ -2015,9 +2039,14 @@ fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target,
         }
     }
     lines.push(blank());
-    lines.truncate(size.1);
-    let y = size.1.saturating_sub(lines.len()).div_ceil(2);
-    let password = password.map(|(rows, columns)| (rows.start + y..rows.end + y, columns));
+    lines.truncate(height);
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
+    let password = password.map(|(rows, columns)| {
+        (
+            rows.start + y..rows.end + y,
+            columns.start + x..columns.end + x,
+        )
+    });
     (
         Panel {
             x,
@@ -2363,23 +2392,44 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
             }
         }
         Response::IsolatedBrowserCancelCheck(origin, registration, status) => {
-            if origin.current(app)
-                && let Modal::Service(dialog) = &mut app.modal
+            let (pending, deadline) = app.services.browser_start_cancel.as_ref()?;
+            if pending != &origin {
+                return None;
+            }
+            if !app.online || !origin.current(app) {
+                app.services.clear_browser_start_cancel();
+                return None;
+            }
+            if matches!(registration, BrowserRegistration::Pending) && Instant::now() < *deadline {
+                return Some(Request::IsolatedBrowserCancelCheck(origin, true));
+            }
+            // Consume the explicit cancellation before dispatching a mutation. A
+            // late or duplicate status reply cannot dispatch a second Stop.
+            app.services.clear_browser_start_cancel();
+            let registered = matches!(registration, BrowserRegistration::Registered);
+            if let Modal::Service(dialog) = &mut app.modal
                 && let Dialog::IsolatedBrowser(browser) = dialog.as_mut()
                 && browser.origin == origin
-                && let BrowserStatus::CancelStarting(deadline) = browser.status
+                && matches!(browser.status, BrowserStatus::CancelStarting)
             {
-                if matches!(registration, BrowserRegistration::Registered) {
+                if registered {
                     browser.status = BrowserStatus::Stopping;
-                    return Some(Request::IsolatedBrowserStop(origin));
+                } else {
+                    browser.status = status;
+                    browser.notice =
+                        Some("Could not confirm startup cancellation. Refresh browser status.");
                 }
-                if matches!(registration, BrowserRegistration::Pending) && Instant::now() < deadline
-                {
-                    return Some(Request::IsolatedBrowserCancelCheck(origin, true));
-                }
-                browser.status = status;
-                browser.notice =
-                    Some("Could not confirm startup cancellation. Refresh browser status.");
+            } else if !registered {
+                toast(
+                    app,
+                    Variant::Error,
+                    Some("Isolated browser"),
+                    "Could not confirm startup cancellation. Refresh browser status.",
+                    6000,
+                );
+            }
+            if registered {
+                return Some(Request::IsolatedBrowserStop(origin));
             }
         }
         Response::KeepAwake(None, result) => {
@@ -3142,6 +3192,8 @@ mod tests {
             [Request::IsolatedBrowserCancelCheck(actual, false)] if actual == origin
         ));
         assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+        assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
+        assert!(matches!(app.modal, Modal::None));
 
         let observed = |body| {
             isolated_browser_cancel_result(
@@ -3153,6 +3205,11 @@ mod tests {
             settle(&mut app, observed(stopped.clone())),
             Some(Request::IsolatedBrowserCancelCheck(actual, true)) if actual == *origin
         ));
+        assert!(matches!(
+            open(&mut app, Command::IsolatedBrowser),
+            Next::None
+        ));
+        assert!(render(&app, size).contains("Waiting to stop browser startup"));
         assert!(
             settle(
                 &mut app,
@@ -3183,6 +3240,73 @@ mod tests {
     }
 
     #[test]
+    fn isolated_browser_dismissal_does_not_stop_implicitly_or_across_scopes() {
+        use super::isolated_browser_cancel_result;
+
+        let size = (50, 20);
+        for (explicit_stop, change_session, change_location) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ] {
+            let mut app = app();
+            let initial = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+            settle(
+                &mut app,
+                browser_read_result(
+                    initial,
+                    json!({
+                        "data": {"mode":"isolated","state":"stopped"}
+                    }),
+                ),
+            );
+            assert!(matches!(key(&mut app, Key::Char('s'), size), Next::None));
+            assert!(matches!(
+                key(&mut app, Key::Paste("https://example.test".into()), size),
+                Next::None
+            ));
+            let Next::Requests(start) = key(&mut app, Key::Enter, size) else {
+                panic!("expected Start");
+            };
+            let [Request::IsolatedBrowserStart(origin, _)] = start.as_slice() else {
+                panic!("expected only Start");
+            };
+            if explicit_stop {
+                assert!(matches!(
+                    key(&mut app, Key::Char('x'), size),
+                    Next::Requests(_)
+                ));
+            }
+            assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
+            assert!(matches!(app.modal, Modal::None));
+            if change_session {
+                app.id = Some("ses_foreign".into());
+            }
+            if change_location {
+                app.location.workspace_id = Some("ws_foreign".into());
+            }
+            let registration = || {
+                isolated_browser_cancel_result(
+                    origin.clone(),
+                    decode_isolated_browser_status(wire::encode(
+                        json!({"data":{"mode":"isolated","state":"starting","instanceID":"ibrowser_fixture"}}),
+                    )),
+                )
+            };
+            let stop = settle(&mut app, registration());
+            if explicit_stop && !change_session && !change_location {
+                assert!(
+                    matches!(stop, Some(Request::IsolatedBrowserStop(actual)) if actual == *origin)
+                );
+            } else {
+                assert!(stop.is_none());
+            }
+            assert!(settle(&mut app, registration()).is_none());
+        }
+    }
+
+    #[test]
     fn isolated_browser_guidance_explains_state_and_keeps_narrow_controls_visible() {
         let mut app = app();
         let size = (42, 22);
@@ -3209,7 +3333,9 @@ mod tests {
             let is_paused = data["state"] == "paused";
             settle(&mut app, browser_read_result(origin, json!({"data": data})));
             let screen = render(&app, size)
-                .split_whitespace()
+                .lines()
+                .filter_map(|line| line.strip_prefix('|'))
+                .flat_map(str::split_whitespace)
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(screen.contains(guidance), "{screen}");
@@ -3305,58 +3431,55 @@ mod tests {
     }
 
     #[test]
-    fn service_dialogs_match_the_bun_oracle() {
+    fn centered_service_dialogs_keep_their_visible_states() {
         let mut failures = Vec::new();
         for size in [(110, 50), (80, 24)] {
-            failures.extend(check("status", &opened(Command::Status, size), size));
-            failures.extend(check("settings", &opened(Command::Settings, size), size));
+            assert!(render(&opened(Command::Status, size), size).contains("Status"));
+            assert!(render(&opened(Command::Settings, size), size).contains("Settings"));
             let mut app = opened(Command::Dots, size);
             settle(&mut app, dots(unready()));
-            failures.extend(check("dots", &app, size));
+            assert!(render(&app, size).contains("Configuration: Not ready"));
             let mut app = opened(Command::Connect, size);
             settle(&mut app, integrations());
-            failures.extend(check("connect", &app, size));
+            assert!(render(&app, size).contains("Connect a service"));
         }
         let mut app = opened(Command::Status, SIZE);
         keys(&mut app, &[Key::Down, Key::Down], SIZE);
-        failures.extend(check("status-down", &app, SIZE));
+        assert!(render(&app, SIZE).contains("YCoding local"));
         let mut attention = app_with_mcp();
         attention = open_in(attention, Command::Status, SIZE);
-        failures.extend(check("status-attention", &attention, SIZE));
+        assert!(render(&attention, SIZE).contains("Status"));
         failures.extend(check("debug", &opened(Command::Debug, SIZE), SIZE));
         let mut app = opened(Command::Settings, SIZE);
         keys(&mut app, &[Key::Down, Key::Down, Key::Down], SIZE);
-        failures.extend(check("settings-down", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Theme"));
         let mut app = opened(Command::Settings, SIZE);
         keys(
             &mut app,
             &"scroll".chars().map(Key::Char).collect::<Vec<_>>(),
             SIZE,
         );
-        failures.extend(check("settings-filter", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Scroll speed"));
         let mut app = opened(Command::Dots, SIZE);
         settle(&mut app, dots(ready()));
-        failures.extend(check("dots-ready", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Profile: work"));
         keys(&mut app, &[Key::Down, Key::Enter], SIZE);
-        failures.extend(check("dots-attach", &app, SIZE));
-        failures.extend(check("connect-methods", &connect(&[Key::Enter]), SIZE));
-        failures.extend(check(
-            "connect-manage",
-            &connect(&[Key::Down, Key::Enter]),
-            SIZE,
-        ));
-        failures.extend(check(
-            "connect-profile",
-            &connect(&[Key::Down, Key::Down, Key::Enter]),
-            SIZE,
-        ));
+        assert!(render(&app, SIZE).contains("Use this computer"));
+        assert!(render(&connect(&[Key::Enter]), SIZE).contains("ChatGPT Plus/Pro"));
+        assert!(
+            render(&connect(&[Key::Down, Key::Enter]), SIZE).contains("Replace key for default")
+        );
+        assert!(
+            render(&connect(&[Key::Down, Key::Down, Key::Enter]), SIZE)
+                .contains("Name this OpenRouter profile")
+        );
         let mut sequence = vec![Key::Down, Key::Down, Key::Enter, Key::Enter];
         sequence.extend("sk-abc".chars().map(Key::Char));
-        failures.extend(check("connect-key", &connect(&sequence), SIZE));
+        assert!(render(&connect(&sequence), SIZE).contains("Connect OpenRouter"));
         let mut app = opened(Command::Pair, SIZE);
-        failures.extend(check("pair-loading", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Loading server information…"));
         settle(&mut app, Response::Server(Err("UnexpectedStatus".into())));
-        failures.extend(check("pair-failed", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Could not load server information"));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
@@ -3386,22 +3509,23 @@ mod tests {
     }
 
     #[test]
-    fn pair_qr_code_matches_the_bun_oracle() {
-        let mut failures = Vec::new();
+    fn centered_pair_keeps_qr_scroll_and_password_hit_target() {
         for size in [(110, 50), (80, 24), (80, 60)] {
-            failures.extend(check("pair", &paired(size), size));
+            let app = paired(size);
+            let screen = render(&app, size);
+            assert!(screen.contains("192.168.1.20"));
+            assert!(screen.contains("************"));
         }
         let mut app = paired((80, 24));
         keys(&mut app, &vec![Key::Down; 5], (80, 24));
-        failures.extend(check("pair-scrolled", &app, (80, 24)));
+        assert!(render(&app, (80, 24)).contains("Password"));
         keys(&mut app, &vec![Key::Down; 30], (80, 24));
         app.press(Key::Click { col: 4, row: 10 }, (80, 24));
         assert!(render(&app, (80, 24)).contains("▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"));
         let mut app = paired(SIZE);
         let click = locate(&app, "************", SIZE);
         app.press(click, SIZE);
-        failures.extend(check("pair-revealed", &app, SIZE));
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(!render(&app, SIZE).contains("************"));
     }
 
     #[test]

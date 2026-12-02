@@ -298,7 +298,10 @@ fn options(skills: &[Value], scopes: &[(String, String)]) -> Vec<SelectOption> {
 }
 
 fn scroll_height(size: (usize, usize)) -> usize {
-    (size.1 / 2).saturating_sub(5).max(3)
+    (size.1 / 2)
+        .saturating_sub(5)
+        .max(3)
+        .min(dialog::bounded_height(size.1, size.1).saturating_sub(4))
 }
 
 pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
@@ -501,8 +504,8 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
             blank(width),
             blank(width),
         ]);
-        panel.lines.truncate(size.1.saturating_sub(panel.y));
-        return panel;
+        panel.lines.truncate(dialog::bounded_height(size.1, size.1));
+        return panel.centered(size);
     }
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     let rows = layout(&view, &options);
@@ -522,8 +525,8 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
     }
     panel.lines.push(hint);
     panel.lines.extend([blank(width), blank(width)]);
-    panel.lines.truncate(size.1.saturating_sub(panel.y));
-    panel
+    panel.lines.truncate(dialog::bounded_height(size.1, size.1));
+    panel.centered(size)
 }
 
 fn layout(view: &View, options: &[SelectOption]) -> Vec<Option<usize>> {
@@ -652,13 +655,13 @@ fn conflict_panel(state: &Dialog, size: (usize, usize)) -> Panel {
             ));
         }
     }
-    panel.lines.truncate(size.1.saturating_sub(panel.y));
-    panel
+    panel.lines.truncate(dialog::bounded_height(size.1, size.1));
+    panel.centered(size)
 }
 
 fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) -> Panel {
     let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = (size.1 as f64 / 4.0).round() as usize;
+    let y = 0;
     let blank = || row(width, Vec::new());
     let mut lines = vec![blank(), blank(), heading(title, width), blank()];
     for (text, style) in body {
@@ -667,7 +670,7 @@ fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) 
         }
     }
     lines.extend([blank(), blank()]);
-    lines.truncate(size.1.saturating_sub(y));
+    lines.truncate(dialog::bounded_height(size.1, size.1));
     Panel {
         x,
         y,
@@ -675,6 +678,7 @@ fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) 
         lines,
         cursor: None,
     }
+    .centered(size)
 }
 
 fn heading(title: &str, width: usize) -> crate::terminal::Line {
@@ -694,7 +698,7 @@ fn heading(title: &str, width: usize) -> crate::terminal::Line {
 
 fn details(detail: &Detail, size: (usize, usize)) -> Panel {
     let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = (size.1 as f64 / 4.0).round() as usize;
+    let y = 0;
     let skill = &detail.skill;
     let inner = width.saturating_sub(8);
     let subdued = style(SUBDUED, dialog::PANEL, false);
@@ -782,7 +786,7 @@ fn details(detail: &Detail, size: (usize, usize)) -> Panel {
             row(width, vec![(4, text.clone(), *style)])
         })
     }));
-    lines.truncate(size.1.saturating_sub(y));
+    lines.truncate(dialog::bounded_height(size.1, size.1));
     Panel {
         x,
         y,
@@ -790,12 +794,13 @@ fn details(detail: &Detail, size: (usize, usize)) -> Panel {
         lines,
         cursor: None,
     }
+    .centered(size)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::{check, palette, sample};
+    use crate::browse::{palette, sample};
 
     fn skills() -> Vec<Value> {
         vec![
@@ -829,7 +834,22 @@ mod tests {
     }
 
     fn render(app: &App, name: &str, size: (usize, usize)) -> Option<String> {
-        check(name, app, size)
+        use crate::testing::{compare_relocated_dialog, encode, fixture};
+        let mut frame = crate::view::session_frame(
+            app,
+            size,
+            "local",
+            None,
+            &[("⌃x ⇧u", "usage"), ("⌃p", "commands")],
+            0,
+        );
+        overlay(app, &mut frame, size);
+        let label = format!("commands-{name}-{}x{}", size.0, size.1);
+        compare_relocated_dialog(
+            &label,
+            &fixture(&format!("{label}.panel")),
+            &encode(&frame, (0, 0, size.0, size.1)),
+        )
     }
 
     #[test]

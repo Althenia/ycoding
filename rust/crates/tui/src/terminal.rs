@@ -237,6 +237,7 @@ impl Mods {
 pub(crate) enum Key {
     Char(char),
     Ctrl(char),
+    CtrlCPress,
     Paste(String),
     Enter,
     Newline,
@@ -287,6 +288,7 @@ impl Key {
             }
             Key::Char(letter) => Some((letter.to_string(), Mods::NONE)),
             Key::Ctrl(letter) => Some((letter.to_string(), Mods::CTRL)),
+            Key::CtrlCPress => Some(("c".to_owned(), Mods::CTRL)),
             Key::Enter => named("return"),
             Key::Escape => named("escape"),
             Key::Up => named("up"),
@@ -553,7 +555,7 @@ enum Scan {
     Read(usize, Option<Key>),
 }
 
-fn escape(raw: &[u8], expired: bool) -> Scan {
+fn escape(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
     let Some(&next) = raw.get(1) else {
         return if expired {
             Scan::Read(1, Some(Key::Escape))
@@ -574,16 +576,19 @@ fn escape(raw: &[u8], expired: bool) -> Scan {
         )
     };
     match next {
-        b'[' | b'O' => sequence(raw, expired),
+        b'[' | b'O' => sequence(raw, expired, key_events),
         0x1b => match raw.get(2) {
-            Some(b'[' | b'O') => match sequence(&raw[1..], expired) {
-                Scan::Read(length, key) => Scan::Read(
-                    length + 1,
-                    key.and_then(|key| key.stroke())
-                        .and_then(|(name, mods)| chord(&name, Mods { alt: true, ..mods })),
-                ),
-                scan => scan,
-            },
+            Some(b'[' | b'O') => {
+                let mut nested_events = *key_events;
+                match sequence(&raw[1..], expired, &mut nested_events) {
+                    Scan::Read(length, key) => Scan::Read(
+                        length + 1,
+                        key.and_then(|key| key.stroke())
+                            .and_then(|(name, mods)| chord(&name, Mods { alt: true, ..mods })),
+                    ),
+                    scan => scan,
+                }
+            }
             None if !expired => Scan::Wait,
             _ => Scan::Read(1, Some(Key::Escape)),
         },
@@ -612,7 +617,7 @@ fn escape(raw: &[u8], expired: bool) -> Scan {
     }
 }
 
-fn sequence(raw: &[u8], expired: bool) -> Scan {
+fn sequence(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
     let csi = raw[1] == b'[';
     let start = if csi && raw.get(2) == Some(&b'[') {
         3
@@ -642,6 +647,14 @@ fn sequence(raw: &[u8], expired: bool) -> Scan {
         Some(Key::Focus(true))
     } else if csi && raw[2..end - 1].is_empty() && last == b'O' {
         Some(Key::Focus(false))
+    } else if csi && last == b'u' && raw[2] == b'?' {
+        if let Ok(flags) = std::str::from_utf8(&raw[3..end - 1])
+            .unwrap_or_default()
+            .parse::<u32>()
+        {
+            *key_events = flags & 2 != 0;
+        }
+        None
     } else if csi && last == b'n' && &raw[2..end - 1] == b"?997;1" {
         Some(Key::ThemeMode(false))
     } else if csi && last == b'n' && &raw[2..end - 1] == b"?997;2" {
@@ -651,7 +664,7 @@ fn sequence(raw: &[u8], expired: bool) -> Scan {
             .ok()
             .and_then(|params| {
                 if csi {
-                    control_sequence(params, last)
+                    control_sequence(params, last, key_events)
                 } else {
                     single_shift(params, last)
                 }
@@ -660,10 +673,10 @@ fn sequence(raw: &[u8], expired: bool) -> Scan {
     Scan::Read(end, key)
 }
 
-fn control_sequence(params: &str, last: u8) -> Option<Key> {
+fn control_sequence(params: &str, last: u8, key_events: &mut bool) -> Option<Key> {
     let fields = params.split(';').collect::<Vec<_>>();
     match last {
-        b'u' => kitty(&fields),
+        b'u' => kitty_event(&fields, key_events),
         b'~' => tilde(&fields),
         b'$' => chord(edit(params)?, Mods::SHIFT),
         b'^' => chord(edit(params)?, Mods::CTRL),
@@ -705,7 +718,31 @@ fn single_shift(params: &str, last: u8) -> Option<Key> {
     }
 }
 
-fn kitty(fields: &[&str]) -> Option<Key> {
+fn kitty_event(fields: &[&str], key_events: &mut bool) -> Option<Key> {
+    let field = fields.get(1).copied().unwrap_or_default();
+    let (mask, event) = field
+        .split_once(':')
+        .map_or((field, None), |(mask, event)| (mask, Some(event)));
+    let key = kitty(fields, modifiers(mask)?)?;
+    if key == Key::Ctrl('c') {
+        match event {
+            Some("1") => return Some(Key::CtrlCPress),
+            Some("2" | "3") => {
+                // A reported repeat or release also proves this input reports event types.
+                *key_events = true;
+                return None;
+            }
+            None if *key_events => return Some(Key::CtrlCPress),
+            _ => {}
+        }
+    }
+    match event {
+        None | Some("1" | "2") => Some(key),
+        _ => None,
+    }
+}
+
+fn kitty(fields: &[&str], mods: Mods) -> Option<Key> {
     let mut codes = fields.first()?.split(':');
     let code = codes.next()?.parse::<u32>().ok()?;
     let mut alternate = || {
@@ -716,7 +753,6 @@ fn kitty(fields: &[&str]) -> Option<Key> {
     };
     let shifted = alternate();
     let base = alternate();
-    let mods = modifiers(fields.get(1).copied().unwrap_or_default())?;
     let text = fields
         .get(2)
         .and_then(|text| {
@@ -866,6 +902,7 @@ struct Decoder {
     raw: Vec<u8>,
     paste: Option<Vec<u8>>,
     overflow: bool,
+    key_events: bool,
 }
 
 #[cfg(test)]
@@ -908,7 +945,7 @@ impl Decoder {
                     self.paste = Some(Vec::new());
                     continue;
                 }
-                match escape(&self.raw, expired) {
+                match escape(&self.raw, expired, &mut self.key_events) {
                     Scan::Wait => break,
                     Scan::Drop => {
                         self.raw.clear();
@@ -963,7 +1000,7 @@ impl Decoder {
 }
 
 #[cfg(unix)]
-const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[?996n\x1b[>5u\x1b[>4;1m";
+const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[?996n\x1b[>7u\x1b[?u\x1b[>4;1m";
 #[cfg(unix)]
 const MODES_OFF: &[u8] =
     b"\x1b[>4;0m\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
@@ -1360,6 +1397,7 @@ impl Terminal {
             terminal::DisableLineWrap,
             cursor::Hide
         )?;
+        self.input.decoder.key_events = false;
         self.stdout.write_all(MODES_ON)?;
         let mouse = self.mouse;
         self.mouse = true;
@@ -1567,6 +1605,30 @@ mod tests {
             tokio::time::timeout(bound, input.next()).await??.as_slice(),
             [Key::Escape]
         ));
+
+        // Real raw PTY packets keep legacy ETX and XTerm streams unverified.
+        master.write_all(b"\x03\x03\x1b[27;5;99~")?;
+        assert_eq!(
+            tokio::time::timeout(bound, input.next()).await??,
+            [Key::Ctrl('c'), Key::Ctrl('c'), Key::Ctrl('c')]
+        );
+        // A Kitty query reply establishes that omitted event types mean Press.
+        master.write_all(b"\x1b[?7u\x1b[99;5u\x1b[99;5:2u\x1b[99;5:2u")?;
+        assert_eq!(
+            tokio::time::timeout(bound, input.next()).await??,
+            [Key::CtrlCPress]
+        );
+        master.write_all(b"\x1b[99;5:3u\x1b[99;5u")?;
+        assert_eq!(
+            tokio::time::timeout(bound, input.next()).await??,
+            [Key::CtrlCPress]
+        );
+
+        master.write_all(b"\x1b[O\x1b[I")?;
+        assert_eq!(
+            tokio::time::timeout(bound, input.next()).await??,
+            [Key::Focus(false), Key::Focus(true)]
+        );
 
         drop(master);
         assert_eq!(
@@ -1879,6 +1941,25 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_press_requires_kitty_proof_and_ignores_autorepeat() {
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            decoder.feed(b"\x03\x1b[99;5u", true),
+            [Key::Ctrl('c'), Key::Ctrl('c')]
+        );
+        assert_eq!(decoder.feed(b"\x1b[99;5:1u", true), [Key::CtrlCPress]);
+        assert!(decoder.feed(b"\x1b[99;5:2u", true).is_empty());
+        assert_eq!(decoder.feed(b"\x1b[99;5u", true), [Key::CtrlCPress]);
+        assert_eq!(decoder.feed(b"\x1b[?5u\x1b[99;5u", true), [Key::Ctrl('c')]);
+        assert!(decoder.feed(b"\x1b[99;5:3u", true).is_empty());
+        assert_eq!(
+            decoder.feed(b"\x1b[99;5u\x03", true),
+            [Key::CtrlCPress, Key::Ctrl('c')]
+        );
+        assert_eq!(decoder.feed(b"\x1b[97;1:2u", true), [Key::Char('a')]);
+    }
+
+    #[test]
     fn kitty_sequences_report_modifiers_and_skip_releases() {
         for (bytes, name) in [
             (&b"\x1b[103;7u"[..], "ctrl+alt+g"),
@@ -2024,7 +2105,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn terminal_modes_match_the_bun_renderer_and_restore_in_reverse() {
+    fn terminal_modes_negotiate_key_events_and_restore_in_reverse() {
         let modes = [
             ("\x1b[?2004h", "\x1b[?2004l"),
             ("\x1b[?1004h", "\x1b[?1004l"),
@@ -2032,7 +2113,7 @@ mod tests {
             ("\x1b[?1002h", "\x1b[?1002l"),
             ("\x1b[?1006h", "\x1b[?1006l"),
             ("\x1b[?2031h", "\x1b[?2031l"),
-            ("\x1b[>5u", "\x1b[<u"),
+            ("\x1b[>7u\x1b[?u", "\x1b[<u"),
             ("\x1b[>4;1m", "\x1b[>4;0m"),
         ];
         let on = modes

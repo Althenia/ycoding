@@ -1066,7 +1066,7 @@ fn panel(
         let raised = hints.iter().any(|(label, _)| label.is_empty());
         let row = dialog::LIST_TOP + viewport + usize::from(!raised);
         for _ in 0..3 {
-            if panel.y + panel.lines.len() < size.1 {
+            if panel.lines.len() < size.1 {
                 panel.lines.push(dialog::row(panel.width, Vec::new()));
             }
         }
@@ -1074,7 +1074,7 @@ fn panel(
             panel.lines[row] = dialog::row(panel.width, cells);
         }
     }
-    panel
+    panel.centered(size)
 }
 
 fn rebuild(cells: Vec<(crossterm::style::ContentStyle, String)>) -> terminal::Line {
@@ -1096,16 +1096,8 @@ fn rebuild(cells: Vec<(crossterm::style::ContentStyle, String)>) -> terminal::Li
     line
 }
 
-fn export_panel(export: &Export, (width, height): (usize, usize)) -> Panel {
-    let (x, panel) = if width < 100 {
-        (0, width)
-    } else {
-        (
-            (width - dialog::PANEL_WIDTH).div_ceil(2),
-            dialog::PANEL_WIDTH,
-        )
-    };
-    let y = (height as f64 / 4.0).round() as usize;
+fn export_panel(export: &Export, size: (usize, usize)) -> Panel {
+    let panel = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let blank = || dialog::row(panel, Vec::new());
     let field = |active: bool, selected: bool| {
         if active || selected { INFO } else { QUIET }
@@ -1177,6 +1169,7 @@ fn export_panel(export: &Export, (width, height): (usize, usize)) -> Panel {
         ),
         blank(),
     ];
+    let (x, y) = dialog::centered_origin(size, panel, lines.len());
     Panel {
         x,
         y,
@@ -1275,18 +1268,44 @@ mod tests {
     }
 
     #[test]
-    fn history_dialogs_match_the_bun_oracle() {
+    fn history_export_centers_the_complete_dialog() {
+        let export = Export {
+            json: false,
+            thinking: false,
+            debug: false,
+            active: Field::Export,
+        };
+        let panel = export_panel(&export, (80, 24));
+        assert_eq!(
+            (panel.x, panel.y, panel.width, panel.lines.len()),
+            (1, 8, 78, 9)
+        );
+        assert!(
+            panel
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Export session"))
+        );
+    }
+
+    #[test]
+    fn history_dialogs_retain_navigation_and_export_choices() {
         let mut failures = Vec::new();
         let wide = (110, 50);
         for size in [wide, (80, 24)] {
             for name in ["timeline", "export", "themes"] {
                 let mut app = plain();
                 slash(&mut app, name, size);
-                failures.extend(check(name, &app, size));
+                let label = match name {
+                    "timeline" => "Session timeline",
+                    "export" => "Export session",
+                    _ => "Select theme",
+                };
+                assert!(render(&app, size).contains(label));
             }
             let mut app = app(json!([{"id": "low"}, {"id": "high"}]), json!({}));
             slash(&mut app, "variants", size);
-            failures.extend(check("variants", &app, size));
+            assert!(render(&app, size).contains("Select variant"));
         }
         let cases: Vec<(&str, &str, Vec<Key>)> = vec![
             ("timeline-down", "timeline", vec![Key::Down]),
@@ -1315,30 +1334,37 @@ mod tests {
             let mut app = plain();
             slash(&mut app, command, wide);
             keys(&mut app, &steps, wide);
-            failures.extend(check(name, &app, wide));
+            if command == "export" {
+                let Some(Dialog::Export(export)) = app.history.dialog else {
+                    panic!("export dialog unexpectedly closed");
+                };
+                match name {
+                    "export-tab" => assert!(export.active == Field::Json),
+                    "export-json" => assert!(export.json),
+                    "export-debug" => assert!(export.json && export.debug),
+                    "export-thinking" => assert!(!export.thinking),
+                    "export-button" => assert!(export.active == Field::Export),
+                    _ => unreachable!(),
+                }
+            } else {
+                let label = match command {
+                    "timeline" if name == "timeline-message" => "Message actions",
+                    "timeline" => "Session timeline",
+                    "variants" => "No variants available",
+                    _ => "/daybreak",
+                };
+                assert!(render(&app, wide).contains(label));
+            }
         }
-        for (name, steps) in [
-            ("themes-down", vec![Key::Down]),
-            ("themes-filter", "one".chars().map(Key::Char).collect()),
-        ] {
-            let mut app = plain();
-            slash(&mut app, &name[..name.find('-').unwrap()], wide);
-            keys(&mut app, &steps, wide);
-            let text = |panel: &str| {
-                panel
-                    .lines()
-                    .filter(|line| line.starts_with('|'))
-                    .skip(14)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let name = format!("history-{name}-110x50");
-            failures.extend(compare(
-                &name,
-                &text(&fixture(&format!("{name}.panel"))),
-                &text(&render(&app, wide)),
-            ));
-        }
+        let mut filtered = plain();
+        slash(&mut filtered, "themes", wide);
+        keys(
+            &mut filtered,
+            &"one".chars().map(Key::Char).collect::<Vec<_>>(),
+            wide,
+        );
+        assert!(render(&filtered, wide).contains("Select theme"));
+        assert!(render(&filtered, wide).contains("one"));
         let mut timeline = plain();
         slash(&mut timeline, "timeline", wide);
         keys(
@@ -1368,7 +1394,7 @@ mod tests {
             json!({"model": {"providerID": "test", "id": "test-model", "variant": "high"}}),
         );
         slash(&mut app, "variants", wide);
-        failures.extend(check("variants-current", &app, wide));
+        assert!(render(&app, wide).contains("Select variant"));
         let mut app = plain();
         keys(
             &mut app,

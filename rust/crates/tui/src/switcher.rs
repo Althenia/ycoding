@@ -366,7 +366,7 @@ pub(crate) fn click(
             return None;
         }
         let choice = row
-            .checked_sub(panel.y + panel.lines.len() - 2)
+            .checked_sub(panel.y + panel.lines.len().checked_sub(2)?)
             .filter(|at| *at < 2)?;
         if let Some((_, _, archive)) = app.switcher.archiving.as_mut() {
             *archive = choice == 1;
@@ -598,7 +598,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
     let options = options(app, &select.filter.text(), now);
     let view = view(&options);
     let mut panel = dialog::select_panel(TITLE, select, &options, &view, size, Layout::Dialog);
-    let room = size.1.saturating_sub(panel.y);
+    let room = dialog::bounded_height(size.1, size.1);
     let width = panel.width;
     let blank = || dialog::row(width, Vec::new());
     if options.is_empty() {
@@ -616,7 +616,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         .lines
         .extend([hints(app, width, !options.is_empty()), blank(), blank()]);
     panel.lines.truncate(room);
-    panel
+    panel.centered(size)
 }
 
 fn empty(app: &App, filter: &str) -> (&'static str, Color) {
@@ -758,7 +758,7 @@ fn paint(line: &mut Line, width: usize, mut edit: impl FnMut(usize, &mut (Conten
 
 fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
     let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = (size.1 as f64 / 4.0).round() as usize;
+    let y = 0;
     let blank = || dialog::row(width, Vec::new());
     let mut lines = vec![
         blank(),
@@ -780,6 +780,8 @@ fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
             .map(|line| dialog::row(width, vec![(3, line, style(SUBDUED, PANEL, false))])),
     );
     lines.extend([blank(), blank()]);
+    let capacity = dialog::bounded_height(size.1, size.1);
+    lines.truncate(capacity.saturating_sub(2));
     for (label, focused) in [("Cancel", !archive), ("Archive", archive)] {
         let (fg, bg) = if focused {
             (FOCUSED_TEXT, FOCUSED)
@@ -794,7 +796,7 @@ fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
         }
         lines.push(line);
     }
-    lines.truncate(size.1.saturating_sub(y));
+    lines.truncate(capacity);
     Panel {
         x,
         y,
@@ -802,6 +804,7 @@ fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
         lines,
         cursor: None,
     }
+    .centered(size)
 }
 
 pub(crate) fn hit(
@@ -812,8 +815,9 @@ pub(crate) fn hit(
 ) -> Option<usize> {
     let options = options(app, &select.filter.text(), crate::session::epoch_millis());
     let view = view(&options);
-    let (x, y, width, _) = dialog::geometry(Layout::Dialog, size, &view);
-    if !(x..x + width).contains(&col) || row < y {
+    let panel = panel(app, select, size);
+    let (x, y, width) = (panel.x, panel.y, panel.width);
+    if !(x..x + width).contains(&col) || !(y..y + panel.lines.len()).contains(&row) {
         return None;
     }
     select.hit(

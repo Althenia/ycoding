@@ -1997,23 +1997,42 @@ mod tests {
                 ),
                 ("projects-members-add-110x30", (110, 30), ready("a")),
                 ("projects-members-new-110x30", (110, 30), ready("m n")),
-                (
-                    "projects-members-remove-110x30",
-                    (110, 30),
-                    ready("down m down x"),
-                ),
-                ("projects-delete-110x30", (110, 30), ready("D")),
-                ("projects-delete-80x24", (80, 24), ready("D")),
-                ("projects-delete-cancel-110x30", (110, 30), ready("D up")),
-                ("projects-delete-wide-140x40", (140, 40), ready("D left")),
-                (
-                    "projects-members-delete-110x30",
-                    (110, 30),
-                    ready("down m down D"),
-                ),
             ],
             0,
         );
+    }
+
+    #[test]
+    fn project_confirmations_keep_their_route_and_center_the_actions() {
+        for (size, input) in [
+            ((110, 30), "down m down x"),
+            ((110, 30), "D"),
+            ((80, 24), "D"),
+            ((110, 30), "D up"),
+            ((140, 40), "D left"),
+            ((110, 30), "down m down D"),
+        ] {
+            let projects = state(Some(Ok(ready())), input);
+            let (confirm, _) = projects.confirm.as_ref().unwrap();
+            let frame = projects.render(size, NOW, "", 0);
+            let heading = frame
+                .lines
+                .iter()
+                .find(|line| line.text.contains(&confirm.title))
+                .expect("confirmation title is visible");
+            let cells = crate::terminal::cells(heading, size.0);
+            let panel: Vec<_> = cells
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| cell.0.background_color == Some(crate::dialog::PANEL))
+                .map(|(column, _)| column)
+                .collect();
+            let edges = (panel[0], size.0 - panel[panel.len() - 1] - 1);
+            assert!(edges.0 > 0 && edges.1 > 0 && edges.0.abs_diff(edges.1) <= 1);
+            assert!(frame.lines.iter().any(|line| line.text.contains("Cancel")));
+            let action = crate::project_form::titlecase(&confirm.label);
+            assert!(frame.lines.iter().any(|line| line.text.contains(&action)));
+        }
     }
 
     #[test]

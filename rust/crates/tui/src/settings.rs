@@ -482,13 +482,14 @@ mod tests {
         assert!(shown("⌃o e quit"));
         app.modal = Modal::None;
 
-        assert!(matches!(app.react(Key::Ctrl('c'), size), Some(Next::None)));
+        assert!(matches!(app.react(Key::CtrlCPress, size), Some(Next::None)));
         app.press(Key::Ctrl('o'), size);
         assert!(app.react(Key::Char('e'), size).is_none());
     }
 
     #[test]
     fn default_keybinds_keep_the_native_shortcuts() {
+        use crate::composer::Next;
         use crate::session::Modal;
         let size = (130, 40);
         let mut app = session(Settings::default());
@@ -521,6 +522,8 @@ mod tests {
         }
         assert_eq!(app.keymap.display("project_members"), "⌃x p");
         app.modal = Modal::None;
-        assert!(app.react(Key::Ctrl('c'), size).is_none());
+        assert!(matches!(app.react(Key::Ctrl('c'), size), Some(Next::None)));
+        assert!(matches!(app.react(Key::CtrlCPress, size), Some(Next::None)));
+        assert!(app.react(Key::CtrlCPress, size).is_none());
     }
 }

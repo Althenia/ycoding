@@ -119,17 +119,20 @@ fn pending(app: &App, size: (usize, usize)) -> Panel {
     } else {
         vec![(2, "⋯ Forking session...".to_owned(), subdued)]
     };
+    let mut lines = vec![
+        dialog::row(width, Vec::new()),
+        dialog::row(width, status),
+        dialog::row(width, Vec::new()),
+    ];
+    lines.truncate(dialog::bounded_height(size.1, 3));
     Panel {
         x,
-        y: (size.1 as f64 / 4.0).round() as usize,
+        y: 0,
         width,
-        lines: vec![
-            dialog::row(width, Vec::new()),
-            dialog::row(width, status),
-            dialog::row(width, Vec::new()),
-        ],
+        lines,
         cursor: None,
     }
+    .centered(size)
 }
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {

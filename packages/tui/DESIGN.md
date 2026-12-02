@@ -98,6 +98,8 @@ Anti-references: web dashboards, cards with shadows, rounded pills, icon fonts, 
 - Keep terminal composition in whole cells and adapt to available columns rather than borrowing pixel-oriented web layout (`docs/runtime.md`, `src/routes/session/`).
 - Treat the canonical transcript as durable history and the resident transcript as a bounded rendering projection; an absent row must not reserve space (`AGENTS.md`, `test/cli/tui/transcript-history.test.tsx`, `test/session-transcript-boundary.test.tsx`).
 - Preserve text and keyboard operation when color, width, or history residency limits presentation (`test/file-change-summary.test.tsx`, `test/session-transcript-boundary.test.tsx`).
+- Center dialogs over a dimmed view and keep the underlying screen visible around the panel at practical terminal sizes. Inset headings, search, group labels, row text, and footer hints. A selected row can fill the panel width. Use the painted rectangle for scrolling and pointer targets, and keep controls reachable when the dialog body scrolls.
+- In the model picker, put the model and its verified context size and account profile on the same selectable row. Keep Recent in usage order, group All Models by provider, and retain distinct profiles for the same model. Preserve the model name when space is tight.
 - Show the context breakdown's Last Activity from terminal Session activity, or `—` before any terminal Step or run (`test/cli/tui/context-breakdown.test.tsx`).
 
 ## Rules

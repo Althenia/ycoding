@@ -172,3 +172,139 @@ printf 'cleaned\n' > "$FIXTURE_DIR/cleaned"
         result => panic!("TUI opened the session terminal after cancellation: {result:?}"),
     }
 }
+
+#[test]
+fn deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut size = libc::winsize {
+        ws_row: 30,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut size,
+            )
+        },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let termios = || {
+        let mut terminal = std::mem::MaybeUninit::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), terminal.as_mut_ptr()) },
+            0
+        );
+        unsafe { terminal.assume_init() }
+    };
+    let initial = termios();
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+        -1
+    );
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        -1
+    );
+    assert_ne!(
+        unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+        -1
+    );
+
+    struct RunningTui(Child);
+    impl Drop for RunningTui {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut running = RunningTui(
+        Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+            .args(["--server", &origin])
+            .env_clear()
+            .env("TERM", "xterm")
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut screen = vt100::Parser::new(size.ws_row, size.ws_col, 0);
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut collect = |master: &mut File, sequence: &[u8], screen_text: Option<&str>| {
+        loop {
+            match master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(length) => {
+                    let bytes = &buffer[..length];
+                    screen.process(bytes);
+                    output.extend_from_slice(bytes);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("reading TUI terminal output: {error}"),
+            }
+        }
+        let sequence_seen = sequence.is_empty()
+            || output
+                .windows(sequence.len())
+                .any(|bytes| bytes == sequence);
+        (sequence_seen && screen_text.is_none_or(|text| screen.screen().contents().contains(text)))
+            .then_some(())
+    };
+    until("TUI did not request Kitty event types", || {
+        collect(&mut master, b"\x1b[>7u\x1b[?u", None)
+    });
+    let raw = termios();
+    assert_eq!(raw.c_lflag & libc::ICANON, 0);
+
+    master.write_all(b"\x03\x03").unwrap();
+    until("legacy repeats did not leave an explicit-exit hint", || {
+        collect(&mut master, b"", Some("Use /exit to quit in this terminal")).or_else(|| {
+            // The reconnect overlay offers Ctrl+D once the connection wait ages.
+            collect(&mut master, b"", Some("Press Ctrl+D to exit this terminal"))
+        })
+    });
+    assert!(running.0.try_wait().unwrap().is_none());
+
+    master
+        .write_all(b"\x1b[?7u\x1b[99;5u\x1b[99;5:2u\x1b[99;5:2u")
+        .unwrap();
+    until(
+        "first deliberate press did not leave the double-press hint",
+        || collect(&mut master, b"", Some("Press Ctrl+C again to exit")),
+    );
+    assert!(running.0.try_wait().unwrap().is_none());
+
+    master.write_all(b"\x1b[99;5:3u\x1b[99;5u").unwrap();
+    let status = until("second deliberate press did not exit the TUI", || {
+        running.0.try_wait().unwrap()
+    });
+    assert!(status.success(), "TUI exited with {status}");
+    until(
+        "TUI did not restore the terminal buffer and keyboard modes",
+        || {
+            collect(&mut master, b"\x1b[>4;0m\x1b[<u", None)?;
+            collect(&mut master, b"\x1b[?1049l", None)
+        },
+    );
+    let restored = termios();
+    assert_eq!(restored.c_lflag, initial.c_lflag);
+    assert_eq!(restored.c_iflag, initial.c_iflag);
+    assert_eq!(restored.c_oflag, initial.c_oflag);
+}

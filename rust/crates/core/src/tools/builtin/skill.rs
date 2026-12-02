@@ -90,19 +90,27 @@ impl SkillTool {
             .find(|status| status.id == id && status.state == session_skill_status::State::Active);
         let origin = id.as_str().and_then(mcp_skills::origin);
         if let Some(reference) = resource {
-            let active = active.ok_or_else(|| unable(&id))?;
             if let Some((server, uri)) = origin {
+                active.ok_or_else(|| unable(&id))?;
                 return self
                     .read_mcp_resource(&id, &reference, (&server, &uri), &messages, &context)
                     .await;
             }
+            let Some(active) = active else {
+                self.local(&id).await?;
+                return Err(Failure::message(format!(
+                    "Skill {} is not active in this Session. Call the skill tool with only its ID before reading a resource.",
+                    text(&id).escape_debug()
+                )));
+            };
             let reference = reference
                 .as_str()
                 .ok_or_else(|| Failure::message("Skill resource is not Unicode"))?;
             let activation = skill_status::local_activation(&messages, &id).ok_or_else(|| {
                 Failure::message(format!(
-                    "Unable to read {reference} for skill {}: the active skill has no usable source directory. Complete compaction or switch agents, then load the skill again.",
-                    text(&id)
+                    "Unable to read {} for skill {}: the active skill has no usable source directory. Complete compaction or switch agents, then load the skill again.",
+                    reference.escape_debug(),
+                    text(&id).escape_debug()
                 ))
             })?;
             let directory = activation
@@ -139,10 +147,15 @@ impl SkillTool {
             .await
             .list()
             .await
-            .map_err(|_| unable(id))?
+            .map_err(|_| Failure::message("Unable to discover local skills"))?
             .into_iter()
             .find(|info| &info.id == id)
-            .ok_or_else(|| unable(id))
+            .ok_or_else(|| {
+                Failure::message(format!(
+                    "Local skill {} was not found in the configured skill roots",
+                    text(id).escape_debug()
+                ))
+            })
     }
     async fn load_mcp(
         &self,
@@ -387,17 +400,19 @@ pub async fn load_local(
     context: Context,
 ) -> Result<Output, Failure> {
     policy
-        .assert(
+        .assert_with(
             &context,
             "skill",
             vec![info.id.clone()],
             vec![info.id.clone()],
             None,
         )
-        .await
-        .map_err(|error| match error {
-            Failure::Cancelled | Failure::Defect(_) => error,
-            _ => Failure::message(format!("Unable to load skill {}", text(&info.id))),
+        .await?
+        .map_err(|_| {
+            Failure::message(format!(
+                "Permission policy rejected loading skill {}",
+                text(&info.id).escape_debug()
+            ))
         })?;
     let location = info
         .location
@@ -459,79 +474,115 @@ pub async fn read_local_resource(
     reader: &Read,
     context: Context,
 ) -> Result<Output, Failure> {
-    let result = async {
-        let base = directory;
-        let target = filesystem::normalize(&base.join(reference));
-        if !filesystem::contains(base, &target) {
-            return Err(Failure::message("Skill resource escapes its directory"));
-        }
-        let real_base =
-            fs::canonicalize(base).map_err(|error| Failure::message(error.to_string()))?;
-        let real = fs::canonicalize(target).map_err(|error| Failure::message(error.to_string()))?;
-        if !filesystem::contains(&real_base, &real) {
-            return Err(Failure::message("Skill resource escapes its directory"));
-        }
-        let (target, directory) = reader
-            .authorize(
-                real.to_str()
-                    .ok_or_else(|| Failure::message("Skill resource is not Unicode"))?,
-                &context,
-            )
-            .await?;
-        if directory {
-            return Err(Failure::message("Skill resource is not a file"));
-        }
-        let output = read_filesystem::read(
-            &target.mutation.canonical,
-            &target.mutation.resource,
-            Default::default(),
-        )
-        .map_err(|error| Failure::message(error.to_string()))?;
-        let JsonValue::Object(output) = output else {
-            return Err(Failure::Defect("Resource output is not an object".into()));
-        };
-        let uri = match output.get(&"uri".into()) {
-            Some(JsonValue::String(uri)) => uri.clone(),
-            _ => url::Url::from_file_path(real).unwrap().as_str().into(),
-        };
-        let mime = match output.get(&"mime".into()) {
-            Some(JsonValue::String(mime)) => mime.clone(),
-            _ => return Err(Failure::Defect("Resource output has no MIME".into())),
-        };
-        let content = match output.get(&"content".into()) {
-            Some(JsonValue::String(content)) => content.clone(),
-            _ => return Err(Failure::Defect("Resource output has no content".into())),
-        };
-        let encoded = output.get(&"encoding".into()) == Some(&JsonValue::String("base64".into()));
-        Ok(Output {
-            name: active.name.clone(),
-            directory: String::new(),
-            output: LosslessString::from_utf16(
-                format!(
-                    "<skill_resource uri=\"{}\" mime_type=\"{}\"{}>\n",
-                    escape_xml(&uri),
-                    escape_xml(&mime),
-                    if encoded { " encoding=\"base64\"" } else { "" }
-                )
-                .encode_utf16()
-                .chain(content.code_units())
-                .chain("\n</skill_resource>".encode_utf16())
-                .collect(),
-            ),
-            already_active: Some(true),
-            conflicts: None,
-            entry: None,
-        })
+    let label = reference.escape_debug();
+    let id = text(&active.id);
+    let id = id.escape_debug();
+    let unavailable = || Failure::message(format!("Unable to read {label} for skill {id}"));
+    let base = directory;
+    let target = filesystem::normalize(&base.join(reference));
+    if !filesystem::contains(base, &target) {
+        return Err(unavailable());
     }
-    .await;
-    result.map_err(|error| match error {
-        Failure::Cancelled | Failure::Defect(_) => error,
-        _ => Failure::message(format!(
-            "Unable to read {reference} for skill {}",
-            text(&active.id)
-        )),
+    let real_base = fs::canonicalize(base).map_err(|_| unavailable())?;
+    let unauthorized = || {
+        Failure::message(format!(
+            "Could not authorize reading {label} for skill {id}"
+        ))
+    };
+    let real = match fs::canonicalize(&target) {
+        Ok(real) => real,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let target = reader
+                .paths
+                .resolve(target.to_str().ok_or_else(unavailable)?, true)
+                .map_err(|_| unavailable())?;
+            if !filesystem::contains(&real_base, &target.mutation.canonical) {
+                return Err(unavailable());
+            }
+            target
+                .authorize_external(&reader.policy, &context)
+                .await
+                .map_err(|error| settled(error, unauthorized))?;
+            reader
+                .policy
+                .assert(
+                    &context,
+                    "read",
+                    vec![target.mutation.resource.into()],
+                    vec!["*".into()],
+                    None,
+                )
+                .await
+                .map_err(|error| settled(error, unauthorized))?;
+            return Err(Failure::message(format!(
+                "Resource {label} was not found in active skill {id}"
+            )));
+        }
+        Err(_) => return Err(unavailable()),
+    };
+    if !filesystem::contains(&real_base, &real) {
+        return Err(unavailable());
+    }
+    let (target, directory) = reader
+        .authorize(
+            real.to_str()
+                .ok_or_else(|| Failure::message("Skill resource is not Unicode"))?,
+            &context,
+        )
+        .await
+        .map_err(|error| {
+            settled(error, || {
+                Failure::message(format!(
+                    "Could not authorize reading {label} for skill {id}"
+                ))
+            })
+        })?;
+    if directory {
+        return Err(Failure::message("Skill resource is not a file"));
+    }
+    let output = read_filesystem::read(
+        &target.mutation.canonical,
+        &target.mutation.resource,
+        Default::default(),
+    )
+    .map_err(|_| unavailable())?;
+    let JsonValue::Object(output) = output else {
+        return Err(Failure::Defect("Resource output is not an object".into()));
+    };
+    let uri = match output.get(&"uri".into()) {
+        Some(JsonValue::String(uri)) => uri.clone(),
+        _ => url::Url::from_file_path(real).unwrap().as_str().into(),
+    };
+    let mime = match output.get(&"mime".into()) {
+        Some(JsonValue::String(mime)) => mime.clone(),
+        _ => return Err(Failure::Defect("Resource output has no MIME".into())),
+    };
+    let content = match output.get(&"content".into()) {
+        Some(JsonValue::String(content)) => content.clone(),
+        _ => return Err(Failure::Defect("Resource output has no content".into())),
+    };
+    let encoded = output.get(&"encoding".into()) == Some(&JsonValue::String("base64".into()));
+    Ok(Output {
+        name: active.name.clone(),
+        directory: String::new(),
+        output: LosslessString::from_utf16(
+            format!(
+                "<skill_resource uri=\"{}\" mime_type=\"{}\"{}>\n",
+                escape_xml(&uri),
+                escape_xml(&mime),
+                if encoded { " encoding=\"base64\"" } else { "" }
+            )
+            .encode_utf16()
+            .chain(content.code_units())
+            .chain("\n</skill_resource>".encode_utf16())
+            .collect(),
+        ),
+        already_active: Some(true),
+        conflicts: None,
+        entry: None,
     })
 }
+
 fn text(value: &LosslessString) -> String {
     String::from_utf16_lossy(&value.code_units().collect::<Vec<_>>())
 }

@@ -704,16 +704,8 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
     current
 }
 
-fn prompt_panel(prompt: &Prompt, submit: String, (width, height): (usize, usize)) -> Panel {
-    let (x, panel) = if width < 100 {
-        (0, width)
-    } else {
-        (
-            (width - dialog::PANEL_WIDTH).div_ceil(2),
-            dialog::PANEL_WIDTH,
-        )
-    };
-    let y = (height + 2) / 4;
+fn prompt_panel(prompt: &Prompt, submit: String, size: (usize, usize)) -> Panel {
+    let panel = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let blank = || dialog::row(panel, Vec::new());
     let content = panel.saturating_sub(1);
     let room = panel.saturating_sub(10);
@@ -776,12 +768,14 @@ fn prompt_panel(prompt: &Prompt, submit: String, (width, height): (usize, usize)
         ),
         blank(),
     ];
+    let (x, y) = dialog::centered_origin(size, panel, lines.len());
     Panel {
         x,
         y,
         width: panel,
         lines,
-        cursor: Some((x + 6 + prompt.input.cursor_cells().min(room), y + 7)),
+        cursor: (panel > 6 && y + 7 < size.1)
+            .then(|| (x + 6 + prompt.input.cursor_cells().min(room), y + 7)),
     }
 }
 
@@ -959,6 +953,19 @@ mod tests {
     }
 
     #[test]
+    fn action_prompt_centers_its_painted_rows_and_cursor() {
+        let mut app = self::app(manual(false));
+        open(&mut app, Form::Goal, "");
+        let prompt = app.actions.prompt.as_ref().unwrap();
+        let panel = prompt_panel(prompt, "Enter".into(), (80, 24));
+        assert_eq!(
+            (panel.x, panel.y, panel.width, panel.lines.len()),
+            (1, 6, 78, 12)
+        );
+        assert_eq!(panel.cursor, Some((7, 13)));
+    }
+
+    #[test]
     fn goal_dialog_uses_the_configured_prompt_submit_without_remapping_rename() {
         let size = (80, 24);
         let mut app = self::app(manual(false));
@@ -1030,12 +1037,18 @@ mod tests {
     }
 
     #[test]
-    fn rename_dialog_matches_the_bun_oracle() {
-        let mut failures = Vec::new();
+    fn rename_dialog_centers_and_keeps_editing_and_settlement() {
         for size in [(110, 50), (80, 24)] {
             let mut app = self::app(manual(false));
             assert_eq!(app.press(Key::Ctrl('r'), size), None);
-            failures.extend(check("rename", &app, size));
+            let panel = prompt_panel(app.actions.prompt.as_ref().unwrap(), "Enter".into(), size);
+            assert_eq!(panel.x, if size.0 == 80 { 1 } else { 6 });
+            assert!(
+                panel
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("Enter save · Esc cancel"))
+            );
         }
         let size = (110, 50);
         let mut app = self::app(manual(false));
@@ -1043,7 +1056,7 @@ mod tests {
         for ch in " two".chars() {
             app.press(Key::Char(ch), size);
         }
-        failures.extend(check("rename-typed", &app, size));
+        assert!(render(&app, size).contains("Palette keyboard two"));
         let op = app.press(Key::Enter, size);
         assert_eq!(op, Some(Op::Rename("Palette keyboard two".into())));
         settle(
@@ -1052,8 +1065,9 @@ mod tests {
             op.unwrap(),
             Err("UnexpectedStatus".into()),
         );
-        failures.extend(check("rename-failed", &app, size));
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        let screen = render(&app, size);
+        assert!(screen.contains("Failed to rename session: UnexpectedStatus"));
+        assert!(screen.contains("Palette keyboard two"));
     }
 
     #[test]
@@ -1114,13 +1128,12 @@ mod tests {
     }
 
     #[test]
-    fn goal_dialog_matches_the_bun_oracle() {
+    fn centered_goal_dialog_dispatches_and_settles() {
         let size = (110, 50);
         let mut app = self::app(manual(false));
         assert_eq!(typed(&mut app, "/goal", size), None);
         assert!(app.draft.text().is_empty());
-        let failures = check("goal", &app, size).into_iter().collect::<Vec<_>>();
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(render(&app, size).contains("Describe the outcome YCoding should achieve"));
         for ch in "ship it".chars() {
             app.press(Key::Char(ch), size);
         }
@@ -1371,26 +1384,18 @@ mod tests {
     }
 
     #[test]
-    fn fork_dialog_matches_the_bun_oracle() {
-        let mut failures = Vec::new();
-        for (name, size, down) in [
-            ("fork", (110, 50), false),
-            ("fork", (80, 24), false),
-            ("fork-down", (110, 50), true),
-        ] {
+    fn fork_dialog_centers_with_working_wide_and_narrow_selection() {
+        for size in [(110, 50), (80, 24)] {
             let mut app = fork_app();
             assert_eq!(typed(&mut app, "/fork", size), None);
-            if down {
-                app.press(Key::Down, size);
-            }
-            let name = format!("actions-{name}-{}x{}", size.0, size.1);
-            failures.extend(compare(
-                &name,
-                &fixture(&format!("{name}.panel")),
-                &fork_render(&app, size),
-            ));
+            let panel = crate::fork::panel(&app, app.actions.fork.as_ref().unwrap(), size, |_| 0);
+            assert_eq!(panel.x, if size.0 == 80 { 1 } else { 6 });
+            assert_eq!(panel.y, (size.1 - panel.lines.len()).div_ceil(2));
+            let before = fork_highlight(&app, size).unwrap();
+            app.press(Key::Down, size);
+            assert_ne!(fork_highlight(&app, size).as_deref(), Some(before.as_str()));
+            assert!(fork_render(&app, size).contains("Fork session"));
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -1516,7 +1521,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_submits_once_and_shows_the_bun_pending_view_until_settled() {
+    fn fork_submits_once_and_shows_the_pending_view_until_settled() {
         let size = (110, 50);
         let mut app = fork_app();
         app.transcript.clock = Some(0);
@@ -1526,7 +1531,7 @@ mod tests {
         assert_eq!(app.press(Key::Enter, size), None);
         assert_eq!(app.press(Key::Down, size), None);
         assert_eq!(app.press(Key::Enter, size), None);
-        assert_eq!(check("fork-pending", &app, size), None);
+        assert!(render(&app, size).contains("Forking session..."));
         settle(
             &mut app,
             "ses_palette_keyboard",

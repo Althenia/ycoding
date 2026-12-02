@@ -23,7 +23,10 @@ struct Picker {
     options: Vec<crate::dialog::SelectOption>,
     view: crate::dialog::View,
     viewport: usize,
-    details: Option<[String; 2]>,
+}
+
+fn picker_width(size: (usize, usize)) -> usize {
+    crate::dialog::bounded_width(size.0, crate::dialog::PANEL_WIDTH)
 }
 
 fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picker> {
@@ -45,32 +48,34 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
         &app.providers,
     );
     let selected = (*selected).min(choices.len().saturating_sub(1));
-    let details = choices
-        .get(selected)
-        .and_then(|choice| choice.pick.route(stage))
-        .map(|(model, profile)| {
-            let context = context_window(model, profile);
-            let profile = profile.unwrap_or("provider default");
-            [
-                format!("Context window: {context}"),
-                format!("Account profile: {profile}"),
-            ]
-        });
+    let grouped = !compact && query.trim().is_empty();
+    let width = picker_width(size);
     let first_catalog = choices.iter().position(|choice| choice.catalog);
     let options = choices
         .into_iter()
-        .map(|choice| crate::dialog::SelectOption {
-            title: choice.title,
-            description: choice.description,
-            category: if compact || !query.trim().is_empty() {
-                String::new()
-            } else {
-                choice.category
-            },
-            keywords: String::new(),
-            footer: String::new(),
-            status: false,
-            current: false,
+        .map(|choice| {
+            let (title, description) = match choice.category.as_str() {
+                "Recent" if !choice.catalog => (choice.title, choice.description),
+                _ if choice.catalog && (grouped || compact) => (
+                    choice.heading_title.unwrap_or(choice.title),
+                    compact.then(|| choice.category.clone()),
+                ),
+                _ => (choice.title, None),
+            };
+            let footer = row_metadata(&choice.pick, stage, width, &title);
+            crate::dialog::SelectOption {
+                title,
+                description,
+                category: if grouped {
+                    choice.category
+                } else {
+                    String::new()
+                },
+                keywords: String::new(),
+                footer,
+                status: false,
+                current: false,
+            }
         })
         .collect::<Vec<_>>();
     let mut view = crate::dialog::View::new(&options, "", &[]);
@@ -81,7 +86,9 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
         view.section_before(first, "All Models");
     }
     let viewport = if compact {
-        size.1.saturating_sub(4).min(options.len().max(1))
+        crate::dialog::bounded_height(size.1, size.1)
+            .saturating_sub(2)
+            .min(options.len().max(1))
     } else {
         crate::dialog::dialog_viewport(size, &view)
     };
@@ -96,7 +103,6 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
         options,
         view,
         viewport,
-        details,
     })
 }
 
@@ -104,18 +110,25 @@ pub(crate) fn panel(
     app: &crate::session::App,
     size: (usize, usize),
 ) -> Option<crate::dialog::Panel> {
+    let picker = dialog_state(app, size)?;
+    render_picker(app, size, &picker)
+}
+
+fn render_picker(
+    app: &crate::session::App,
+    size: (usize, usize),
+    picker: &Picker,
+) -> Option<crate::dialog::Panel> {
     let Picker {
         select,
         options,
         view,
         viewport,
-        details,
-    } = dialog_state(app, size)?;
+    } = picker;
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
         return None;
     };
     let title = title(stage, &app.models, &app.providers);
-    let width = size.0.saturating_sub(4).min(crate::dialog::PANEL_WIDTH);
     let height = if size.1 < 16 {
         (viewport + 6) * 2
     } else {
@@ -123,10 +136,10 @@ pub(crate) fn panel(
     };
     let mut panel = crate::dialog::select_panel(
         title,
-        &select,
-        &options,
-        &view,
-        (width, height),
+        select,
+        options,
+        view,
+        (size.0, height),
         crate::dialog::Layout::Dialog,
     );
     if size.1 < 16 {
@@ -137,7 +150,7 @@ pub(crate) fn panel(
             .filter_map(|(index, line)| {
                 (index == 2 || index == 5 || (index >= 7 && index < 7 + viewport)).then_some(line)
             })
-            .take(size.1)
+            .take(crate::dialog::bounded_height(size.1, size.1))
             .collect();
         panel.y = 0;
         panel.cursor = panel
@@ -145,45 +158,11 @@ pub(crate) fn panel(
             .map(|(column, _)| (column, 1))
             .filter(|_| size.1 >= 2);
     }
-    if let Some(details) = details.as_ref()
-        && size.0 >= 120
-        && size.1 >= 16
-    {
-        let left_width = width / 2;
-        let list = crate::dialog::select_panel(
-            title,
-            &select,
-            &options,
-            &view,
-            (left_width, height),
-            crate::dialog::Layout::Dialog,
-        );
-        for (index, (line, left)) in panel
-            .lines
-            .iter_mut()
-            .zip(list.lines)
-            .enumerate()
-            .skip(crate::dialog::LIST_TOP - 1)
-        {
-            let cells = details
-                .get(index - (crate::dialog::LIST_TOP - 1))
-                .map(|detail| (3, detail))
-                .into_iter();
-            let right = detail_row(width - left_width, cells);
-            line.text = left.text + &right.text;
-            line.spans = left.spans.into_iter().chain(right.spans).collect();
-        }
-    } else if let Some(details) = details {
-        for detail in details
-            .into_iter()
-            .take(size.1.saturating_sub(panel.y + panel.lines.len()))
-        {
-            panel.lines.push(detail_row(width, [(3, &detail)]));
-        }
-    }
-    panel.x = size.0.saturating_sub(panel.width) / 2;
-    if let Some((column, _)) = &mut panel.cursor {
-        *column += panel.x;
+    let original = (panel.x, panel.y);
+    (panel.x, panel.y) = crate::dialog::centered_origin(size, panel.width, panel.lines.len());
+    if let Some((column, row)) = &mut panel.cursor {
+        *column = column.saturating_sub(original.0) + panel.x;
+        *row = row.saturating_sub(original.1) + panel.y;
     }
     panel.cursor = panel.cursor.filter(|(column, row)| {
         *column < panel.x + panel.width && *column < size.0 && *row < size.1
@@ -212,55 +191,27 @@ pub(crate) fn title<'a>(stage: &Stage, models: &[Value], providers: &'a [Value])
     }
 }
 
-fn detail_row<'a>(
-    width: usize,
-    cells: impl IntoIterator<Item = (usize, &'a String)>,
-) -> crate::terminal::Line {
-    use crate::dialog::{PANEL, SUBDUED, row, style};
-    row(
-        width,
-        cells
-            .into_iter()
-            .map(|(column, detail)| {
-                (
-                    column,
-                    crate::terminal::safe(detail),
-                    style(SUBDUED, PANEL, false),
-                )
-            })
-            .collect(),
-    )
-}
-
 pub(crate) fn hit(
     app: &crate::session::App,
     size: (usize, usize),
     row: usize,
     col: usize,
 ) -> Option<usize> {
-    let Picker {
-        select,
-        view,
-        viewport,
-        details,
-        ..
-    } = dialog_state(app, size)?;
-    let width = size.0.saturating_sub(4).min(crate::dialog::PANEL_WIDTH);
-    let x = size.0.saturating_sub(width) / 2;
-    let list_width = if size.0 >= 120 && size.1 >= 16 && details.is_some() {
-        width / 2
-    } else {
-        width
-    };
-    if !(x..x + list_width).contains(&col) {
+    let picker = dialog_state(app, size)?;
+    let panel = render_picker(app, size, &picker)?;
+    if !(panel.x..panel.x + panel.width).contains(&col) {
+        return None;
+    }
+    let row = row.checked_sub(panel.y)?;
+    if row >= panel.lines.len() {
         return None;
     }
     let row = if size.1 < 16 {
         row.checked_sub(2)? + crate::dialog::LIST_TOP
     } else {
-        row.checked_sub(crate::dialog::dialog_geometry((width, size.1), viewport).1)?
+        row
     };
-    select.hit(&view, row, viewport)
+    picker.select.hit(&picker.view, row, picker.viewport)
 }
 
 pub(crate) fn advance(
@@ -310,6 +261,7 @@ pub(crate) struct OptionRow {
     pub pick: Pick,
     category: String,
     description: Option<String>,
+    heading_title: Option<String>,
     keywords: String,
     catalog: bool,
 }
@@ -321,6 +273,7 @@ impl OptionRow {
             pick,
             category: String::new(),
             description: None,
+            heading_title: None,
             keywords: String::new(),
             catalog: false,
         }
@@ -352,15 +305,50 @@ fn context_window(model: &Value, profile: Option<&str>) -> String {
     else {
         return "Unavailable".into();
     };
-    let digits = limit.to_string();
-    let mut formatted = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index != 0 && (digits.len() - index).is_multiple_of(3) {
-            formatted.push(',');
+    for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
+        let whole = limit / unit;
+        if whole != 0 {
+            let fraction = (limit % unit) / (unit / 10);
+            return if fraction == 0 || whole >= 100 {
+                format!("{whole}{suffix}")
+            } else {
+                format!("{whole}.{fraction}{suffix}")
+            };
         }
-        formatted.push(digit);
     }
-    formatted
+    limit.to_string()
+}
+
+fn row_metadata(pick: &Pick, stage: &Stage, width: usize, title: &str) -> String {
+    use crate::terminal::{cell_width, safe, trim_cells};
+    let Some((model, profile)) = pick.route(stage) else {
+        return String::new();
+    };
+    let visible = width.saturating_sub(8 + crate::dialog::INSET_RIGHT);
+    let title_room = cell_width(&safe(title)).min(visible.div_ceil(2));
+    let budget = visible.saturating_sub(title_room).min(48);
+    let context = context_window(model, profile);
+    let context = if context == "Unavailable" && budget < 18 {
+        "—"
+    } else {
+        &context
+    };
+    let account = safe(profile.unwrap_or_else(|| {
+        if matches!(pick, Pick::Model(_))
+            && model["enabled"] != true
+            && profiles(model).next().is_some()
+        {
+            "choose profile"
+        } else {
+            "provider default"
+        }
+    }));
+    let account_budget = budget.saturating_sub(cell_width(context) + 3);
+    if account_budget < 4 {
+        trim_cells(context, budget)
+    } else {
+        format!("{context} · {}", trim_cells(&account, account_budget))
+    }
 }
 
 fn profiles(model: &Value) -> impl Iterator<Item = &Value> {
@@ -502,7 +490,7 @@ fn catalog_rows(
                 let (title, description) = if category == "Favorites" {
                     (format!("{provider_name}/{title}"), profile_label.to_owned())
                 } else {
-                    (title, format!("{provider_name} · {profile_label}"))
+                    (title, provider_name.to_owned())
                 };
                 let mut row = OptionRow::new(title, pick);
                 row.category = category.into();
@@ -525,6 +513,7 @@ fn catalog_rows(
         };
         row.keywords = format!("{provider} {id}");
         row.catalog = true;
+        row.heading_title = Some(title.clone());
         rows.push(row);
         if searching {
             for profile in profiles(model).filter_map(|entry| field(entry, "name")) {
@@ -644,7 +633,7 @@ mod tests {
         );
         app.models = vec![
             json!({"providerID":"acme","id":"canonical","name":"Canonical","enabled":true,"limit":{"context":123456,"output":8192},"profiles":[{"name":"team-east","active":true},{"name":"team-west","active":false}]}),
-            json!({"providerID":"other","id":"fallback","name":"Fallback","enabled":true,"limit":{"output":4096}}),
+            json!({"providerID":"other","id":"fallback","name":"Fallback","enabled":true,"limit":{"context":1000000,"output":4096}}),
         ];
         app.providers = vec![
             json!({"id":"acme","name":"Acme"}),
@@ -665,7 +654,7 @@ mod tests {
         app
     }
 
-    fn rendered_picker(app: &App, size: (usize, usize)) -> Vec<String> {
+    fn picker_buffer(app: &App, size: (usize, usize)) -> ratatui::buffer::Buffer {
         let frame = crate::view::frame(app, size);
         let (width, height) = (size.0 as u16, size.1 as u16);
         let mut display =
@@ -673,10 +662,14 @@ mod tests {
         display
             .draw(|target| crate::terminal::render_screen(target, &frame, false))
             .unwrap();
-        let buffer = display.backend().buffer();
-        (0..height)
+        display.backend().buffer().clone()
+    }
+
+    fn rendered_picker(app: &App, size: (usize, usize)) -> Vec<String> {
+        let buffer = picker_buffer(app, size);
+        (0..size.1 as u16)
             .map(|row| {
-                (0..width)
+                (0..size.0 as u16)
                     .map(|col| buffer.cell((col, row)).unwrap().symbol())
                     .collect()
             })
@@ -719,31 +712,65 @@ mod tests {
     }
 
     #[test]
-    fn model_details_show_account_capacity_at_wide_and_narrow_widths() {
+    fn model_rows_place_capacity_and_account_in_the_same_full_width_highlight() {
         let mut app = routed_picker();
-        let wide = rendered_picker(&app, (120, 42));
-        let detail = wide
+        let wide = (120, 42);
+        let rows = rendered_picker(&app, wide);
+        let west = rows
             .iter()
-            .find(|row| row.contains("Context window:"))
+            .position(|row| row.contains("Unavailable · team-west"))
             .unwrap();
+        let east = rows
+            .iter()
+            .position(|row| row.contains("123K · team-east"))
+            .unwrap();
+        assert!(rows[west].contains("Canonical Acme"));
+        assert!(rows[east].contains("Canonical Acme"));
+        let grouped = rows
+            .iter()
+            .find(|row| row.contains("Fallback") && row.contains("1M · provider default"))
+            .unwrap();
+        assert!(!grouped.contains("Other/Fallback"), "{grouped}");
         assert!(
-            detail.find("Context window:").unwrap() > 55 && detail.contains("Unavailable"),
-            "{detail}"
+            rows.iter()
+                .all(|row| !row.contains("Context window:") && !row.contains("Account profile:"))
         );
-        let narrow = (36, 12);
-        let text = rendered_picker(&app, narrow).join("\n");
+        let panel = panel(&app, wide).unwrap();
+        let right = panel.x + panel.width - 1 - crate::dialog::INSET_RIGHT;
+        assert_eq!(rows[west].trim_end().chars().count(), right);
+        assert_eq!(rows[east].trim_end().chars().count(), right);
+        let buffer = picker_buffer(&app, wide);
+        let active = buffer.cell((panel.x as u16, west as u16)).unwrap().bg;
+        let inactive = buffer.cell((panel.x as u16, east as u16)).unwrap().bg;
+        assert_ne!(active, inactive);
         assert!(
-            text.contains("Context window:")
-                && text.contains("Unavailable")
-                && text.contains("Account profile: team-west"),
-            "{text}"
+            (panel.x..panel.x + panel.width)
+                .all(|col| { buffer.cell((col as u16, west as u16)).unwrap().bg == active })
+        );
+        assert_eq!(hit(&app, wide, east, right), Some(1));
+        app.press(
+            Key::Click {
+                col: right,
+                row: east,
+            },
+            wide,
+        );
+        assert_eq!(app.preferred_models[&app.id]["profile"], "team-east");
+
+        let narrow = (36, 12);
+        let mut app = routed_picker();
+        let text = rendered_picker(&app, narrow);
+        assert!(
+            text.iter()
+                .any(|row| row.contains("Canon") && row.contains("— · team-west")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|row| row.contains("Canon") && row.contains("123K · team-e")),
+            "{text:?}"
         );
         app.press(Key::Down, narrow);
-        let text = rendered_picker(&app, narrow).join("\n");
-        assert!(
-            text.contains("123,456") && text.contains("Account profile: team-east"),
-            "{text}"
-        );
         app.press(Key::Ctrl('f'), narrow);
         assert_eq!(
             app.actions.models.as_ref().unwrap().favorite[0]["modelID"],
@@ -802,14 +829,18 @@ mod tests {
             .unwrap();
         assert_eq!(hit(&app, (120, 40), row, col), Some(80));
         assert_eq!(hit(&app, (120, 40), row, 0), None);
-        let small = crate::view::frame(&app, (40, 8));
-        let (row, col) = small
-            .lines
-            .iter()
-            .enumerate()
-            .find_map(|(row, line)| line.text.find("model-080").map(|col| (row, col)))
-            .unwrap();
-        assert_eq!(hit(&app, (40, 8), row, col), Some(80));
+        for small in [(60, 20), (40, 8)] {
+            let frame = crate::view::frame(&app, small);
+            let (row, col) = frame
+                .lines
+                .iter()
+                .enumerate()
+                .find_map(|(row, line)| line.text.find("model-080").map(|col| (row, col)))
+                .unwrap_or_else(|| {
+                    panic!("selected model is clipped at {small:?}: {:?}", frame.lines)
+                });
+            assert_eq!(hit(&app, small, row, col), Some(80));
+        }
     }
 
     #[test]

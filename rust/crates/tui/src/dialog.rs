@@ -269,6 +269,46 @@ pub(crate) struct Panel {
     pub cursor: Option<(usize, usize)>,
 }
 
+impl Panel {
+    pub(crate) fn centered(mut self, size: (usize, usize)) -> Self {
+        let (x, y) = centered_origin(size, self.width, self.lines.len());
+        self.cursor = self.cursor.map(|(column, row)| {
+            (
+                x + column.saturating_sub(self.x),
+                y + row.saturating_sub(self.y),
+            )
+        });
+        self.x = x;
+        self.y = y;
+        self
+    }
+}
+
+pub(crate) fn bounded_width(available: usize, max: usize) -> usize {
+    (if available >= 3 {
+        available - 2
+    } else {
+        available
+    })
+    .min(max)
+}
+
+pub(crate) fn bounded_height(available: usize, max: usize) -> usize {
+    (if available >= 3 {
+        available - 2
+    } else {
+        available
+    })
+    .min(max)
+}
+
+pub(crate) fn centered_origin(size: (usize, usize), width: usize, height: usize) -> (usize, usize) {
+    (
+        size.0.saturating_sub(width).div_ceil(2),
+        size.1.saturating_sub(height).div_ceil(2),
+    )
+}
+
 pub(crate) struct CompactOption {
     pub title: String,
     pub description: Option<String>,
@@ -295,9 +335,10 @@ pub(crate) struct CompactPanel {
 }
 
 pub(crate) fn compact_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
-    let (x, _, width, _) = palette_geometry(size);
-    let y = ((size.1 as f64 / 4.0).round() as usize).min(size.1.saturating_sub(4));
-    (x, y, width, size.1.saturating_sub(y))
+    let width = bounded_width(size.0, PANEL_WIDTH);
+    let height = bounded_height(size.1, size.1);
+    let (x, y) = centered_origin(size, width, height);
+    (x, y, width, height)
 }
 
 pub(crate) fn compact_panel(
@@ -405,7 +446,8 @@ pub(crate) fn compact_panel(
             width,
             lines,
             cursor: None,
-        },
+        }
+        .centered(size),
         options: hits,
         close_row: header_pad,
     }
@@ -455,25 +497,19 @@ fn compact_option(width: usize, right: usize, option: &CompactOption, active: bo
 }
 
 pub(crate) fn palette_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
-    let (width, height) = size;
-    if width < 100 {
-        return (0, 0, width, height);
-    }
-    let panel_height = height.min(34);
-    (
-        (width - PANEL_WIDTH).div_ceil(2),
-        (height - panel_height).div_ceil(2),
-        PANEL_WIDTH,
-        panel_height,
-    )
+    let width = bounded_width(size.0, PANEL_WIDTH);
+    let height = bounded_height(size.1, 34);
+    let (x, y) = centered_origin(size, width, height);
+    (x, y, width, height)
 }
 
 pub(crate) fn palette_viewport(height: usize) -> usize {
-    26.min(height.saturating_sub(8))
+    bounded_height(height, 34).saturating_sub(8)
 }
 
 pub(crate) fn dialog_viewport(size: (usize, usize), view: &View) -> usize {
     let height = size.1;
+    let maximum = bounded_height(height, height).saturating_sub(LIST_TOP + 1);
     let rows = view.rows().len();
     let budget = (height / 2).saturating_sub(6);
     let tallest = if view.categories.iter().any(|category| !category.is_empty()) {
@@ -483,20 +519,17 @@ pub(crate) fn dialog_viewport(size: (usize, usize), view: &View) -> usize {
     };
     rows.min(budget.max(tallest.min(height.saturating_sub(14))))
         .max(1)
+        .min(maximum)
 }
 
 pub(crate) fn dialog_geometry(
     size: (usize, usize),
     viewport: usize,
 ) -> (usize, usize, usize, usize) {
-    let (x, _, width, _) = palette_geometry(size);
-    let y = (size.1 as f64 / 4.0).round() as usize;
-    (
-        x,
-        y,
-        width,
-        (LIST_TOP + viewport + 1).min(size.1.saturating_sub(y)),
-    )
+    let width = bounded_width(size.0, PANEL_WIDTH);
+    let height = bounded_height(size.1, LIST_TOP + viewport + 1);
+    let (x, y) = centered_origin(size, width, height);
+    (x, y, width, height)
 }
 
 pub(crate) fn viewport(layout: Layout, size: (usize, usize), view: &View) -> usize {
@@ -601,7 +634,7 @@ pub(crate) fn select_panel(
         y,
         width,
         lines,
-        cursor,
+        cursor: cursor.filter(|(_, row)| *row < y + height && width > 6),
     }
 }
 
@@ -745,13 +778,15 @@ pub(crate) fn chrome_panel(scroll: usize, size: (usize, usize)) -> Panel {
         )],
     ));
     lines.push(blank());
+    lines.truncate(bounded_height(size.1, size.1));
     Panel {
         x,
-        y: (size.1 as f64 / 4.0).round() as usize,
+        y: 0,
         width,
         lines,
         cursor: None,
     }
+    .centered(size)
 }
 
 pub(crate) fn chrome_scroll(scroll: usize, down: bool, size: (usize, usize)) -> usize {
@@ -776,7 +811,7 @@ fn chrome_body(width: usize) -> Vec<String> {
 }
 
 fn chrome_viewport(size: (usize, usize), rows: usize) -> usize {
-    rows.min((size.1 - size.1 / 4).saturating_sub(5).max(3))
+    rows.min(bounded_height(size.1, size.1).saturating_sub(4))
 }
 
 pub(crate) fn overlay(frame: &mut Frame, panel: Panel) {
@@ -869,8 +904,8 @@ mod tests {
         let row = (0..32)
             .map(|x| buffer.cell((x, 10)).unwrap().symbol())
             .collect::<String>();
-        assert!(row.contains("Open the selecte…"), "{row}");
-        assert!(row.ends_with("⌃x c    "), "{row}");
+        assert!(row.contains("Open the selec…"), "{row}");
+        assert!(row.ends_with("⌃x c      "), "{row}");
         assert!(
             buffer
                 .cell((6, 10))
@@ -940,6 +975,54 @@ mod tests {
     }
 
     #[test]
+    fn centered_palette_preserves_backdrop_and_reference_cell_insets() {
+        let source = fixture("palette-catalog-session.tsv");
+        let (options, promoted) = catalog(&source, 80);
+        let size = (80, 24);
+        let view = View::new(&options, "", &promoted);
+        let mut select = Select::default();
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        assert_eq!(
+            (panel.x, panel.y, panel.width, panel.lines.len()),
+            (1, 1, 78, 22)
+        );
+        assert_eq!(panel.lines[2].text.find("Commands"), Some(3));
+        assert!(panel.lines[2].text.trim_end().ends_with("esc"));
+        assert_eq!(panel.lines[5].text.find("Search"), Some(6));
+        assert_eq!(panel.lines[8].text.find("Suggested"), Some(3));
+        assert_eq!(panel.lines[10].text.find("Switch session"), Some(6));
+        assert!(
+            terminal::cells(&panel.lines[10], 78)
+                .iter()
+                .all(|(style, _)| style.background_color == Some(FOCUSED))
+        );
+
+        let mut frame = Frame {
+            width: size.0,
+            lines: (0..size.1)
+                .map(|_| Line::new("background", Ink::Normal))
+                .collect(),
+            cursor: None,
+        };
+        overlay(&mut frame, panel);
+        assert_eq!(frame.lines[0].text.trim_end(), "background");
+        assert_eq!(frame.lines[23].text.trim_end(), "background");
+        assert!(frame.lines[11].text.starts_with('b'));
+
+        for _ in 0..30 {
+            select.key(Key::Down, &view, palette_viewport(size.1));
+        }
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        assert!(panel.lines.iter().any(|line| {
+            terminal::cells(line, panel.width)
+                .iter()
+                .all(|(style, _)| style.background_color == Some(FOCUSED))
+        }));
+        assert_eq!(palette_geometry((204, 50)), (53, 8, 98, 34));
+        assert_eq!(palette_geometry((50, 9)), (1, 1, 48, 7));
+    }
+
+    #[test]
     fn palette_cells_match_the_bun_oracle() {
         let down = |n: usize| vec![Key::Down; n];
         let home = fixture("palette-catalog-home.tsv");
@@ -948,10 +1031,8 @@ mod tests {
         let cases: Vec<Case> = vec![
             ("home-189x69", &home, (189, 69), vec![]),
             ("home-110x50", &home, (110, 50), vec![]),
-            ("home-80x24", &home, (80, 24), vec![]),
             ("session-189x69", &session, (189, 69), vec![]),
             ("session-110x50", &session, (110, 50), vec![]),
-            ("session-80x24", &session, (80, 24), vec![]),
             ("session-down1-189x69", &session, (189, 69), down(1)),
             ("session-down5-189x69", &session, (189, 69), down(5)),
             ("session-down12-189x69", &session, (189, 69), down(12)),
@@ -960,7 +1041,6 @@ mod tests {
             ("session-down20-189x69", &session, (189, 69), down(20)),
             ("session-down50-189x69", &session, (189, 69), down(50)),
             ("session-down-1-189x69", &session, (189, 69), vec![Key::Up]),
-            ("session-down30-80x24", &session, (80, 24), down(30)),
             ("filter-mod-189x69", &session, (189, 69), typed("mod")),
             ("filter-none-110x50", &session, (110, 50), typed("zzqx")),
             ("filter-slash-189x69", &session, (189, 69), typed("/new")),
