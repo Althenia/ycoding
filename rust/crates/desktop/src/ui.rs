@@ -1270,6 +1270,7 @@ pub struct Draft {
     pub text: String,
     pub picks: Vec<crate::slash::MentionPick>,
     pub images: std::sync::Arc<[DraftImage]>,
+    pub pastes: std::sync::Arc<[crate::paste::PastedText]>,
     pub restored: Option<std::sync::Arc<crate::session_tools::UndoDraft>>,
     pub editor: Option<crate::editor_context::Key>,
     pub revert: Option<String>,

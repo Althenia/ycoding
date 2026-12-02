@@ -282,6 +282,7 @@ struct CompletionKeys {
     open: bool,
     has_items: bool,
     dismissible: bool,
+    pasted_labels: Vec<String>,
 }
 
 #[derive(Default)]
@@ -337,6 +338,15 @@ impl Desktop {
             cx,
             "Message draft. Enter sends. Shift-Enter inserts a line break.",
             Rc::new(move |event| {
+                if let InputEvent::CopyPasted { selected, .. } = &event
+                    && !keys
+                        .borrow()
+                        .pasted_labels
+                        .iter()
+                        .any(|label| selected.contains(label))
+                {
+                    return false;
+                }
                 if let InputEvent::Command { command, shift } = event {
                     let keys = keys.borrow();
                     let consumed = match command {
@@ -1023,6 +1033,12 @@ impl Desktop {
             open: shown,
             has_items: shown && !items.is_empty(),
             dismissible: self.request.is_some() || self.find,
+            pasted_labels: self
+                .draft
+                .pastes()
+                .iter()
+                .map(|paste| paste.label.clone())
+                .collect(),
         };
         *self.keyboard.borrow_mut() = KeyboardState {
             shortcuts: self.shortcuts.overrides().clone(),
@@ -1545,6 +1561,50 @@ impl Desktop {
             Action::Input(event) => match event {
                 InputEvent::Changed(_) | InputEvent::SelectionChanged { .. } => {
                     self.read_composer()
+                }
+                InputEvent::TextPasted(text) => {
+                    if self.draft_sync
+                        || !composer_on_page(&self.state)
+                        || self.opening_session.is_some()
+                        || self.state.chat.selected_session.as_ref()
+                            != self.state.chat.session.as_ref().map(|row| &row.id)
+                    {
+                        return;
+                    }
+                    self.read_composer();
+                    if let Some(caret) = self.draft.paste_text(
+                        &text,
+                        self.caret,
+                        self.selection,
+                        self.appearance.compact_paste,
+                    ) {
+                        self.draft_sync = true;
+                        self.caret = caret;
+                        self.selection = 0;
+                    }
+                }
+                InputEvent::CopyPasted { selected, cut } => {
+                    let expanded = crate::paste::Expanded::new(&selected, self.draft.pastes());
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(expanded.text));
+                    if cut
+                        && !self.draft_sync
+                        && !self.draft.locked()
+                        && !self.composer.is_composing()
+                    {
+                        self.read_composer();
+                        let start = self.caret;
+                        let length = self.selection;
+                        let text = self.draft.text();
+                        let first = slash::byte_offset(text, start);
+                        let last = slash::byte_offset(text, start.saturating_add(length));
+                        if text.get(first..last) == Some(selected.as_str())
+                            && let Some(caret) = self.draft.paste_text("", start, length, false)
+                        {
+                            self.draft_sync = true;
+                            self.caret = caret;
+                            self.selection = 0;
+                        }
+                    }
                 }
                 InputEvent::ImagePasted(image) => {
                     if self.draft_sync
@@ -2470,6 +2530,7 @@ impl Desktop {
             &entries,
             self.draft.text(),
             self.draft.picks(),
+            self.draft.pastes(),
             directory,
             appkit::uuid("stash_"),
             now,
@@ -2490,7 +2551,7 @@ impl Desktop {
             return;
         }
         match restored {
-            Some(entry) => self.draft.restore(entry.text, entry.picks),
+            Some(entry) => self.draft.restore_stash(entry),
             None => self.draft.clear(),
         }
         self.caret = self.draft.text().encode_utf16().count();

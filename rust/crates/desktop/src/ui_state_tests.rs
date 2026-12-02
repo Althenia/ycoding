@@ -807,10 +807,19 @@ fn restoring_a_stashed_draft_keeps_its_mention_picks() {
     editor.edit("Ask @review about @src/main.rs".into());
     editor.pick(agent.clone());
     editor.pick(file.clone());
-    let (saved, _) = stash::toggle(&[], editor.text(), editor.picks(), None, "a".into(), 1);
+    let (saved, _) = stash::toggle(
+        &[],
+        editor.text(),
+        editor.picks(),
+        editor.pastes(),
+        None,
+        "a".into(),
+        1,
+    );
     let (_, restored) = stash::toggle(
         &stash::parse(Some(&stash::to_json(&saved))),
         "",
+        &[],
         &[],
         None,
         "b".into(),

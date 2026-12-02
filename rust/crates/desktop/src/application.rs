@@ -1172,7 +1172,7 @@ async fn run(
                         let first = view.pending_draft.is_none();
                         let allowed = if let Some(held) = &view.pending_draft {
                             let settled = matches!(&lock(&snapshot).send, Some(result) if result.attempt == held.attempt && matches!(result.outcome,ui::SendOutcome::Unconfirmed(_)));
-                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text && draft.picks == held.picks && draft.images == held.images && draft.revert == held.revert && draft.restored == held.restored && draft.editor == held.editor
+                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text && draft.picks == held.picks && draft.images == held.images && draft.pastes == held.pastes && draft.revert == held.revert && draft.restored == held.restored && draft.editor == held.editor
                         } else { draft.attempt == 1 };
                         let correct_target = match &draft.target {
                             ui::DraftTarget::Existing => view.selected.as_deref() == Some(draft.ids.session_id.as_str()),
@@ -1199,7 +1199,7 @@ async fn run(
                             set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed("Not sent: the displayed IDE selection changed. Clear the retained attempt and review the selection before sending.".into()));
                             continue;
                         }
-                        progress.desktop = Some(workspace::DesktopDraft { revert: draft.revert.clone(), restored: draft.restored.clone(), images: draft.images.clone() });
+                        progress.desktop = Some(workspace::DesktopDraft { revert: draft.revert.clone(), restored: draft.restored.clone(), images: draft.images.clone(), pastes: draft.pastes.clone() });
                         set_send(&snapshot,&draft,ui::SendOutcome::Pending);
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
@@ -6073,6 +6073,7 @@ mod workspace_page_tests {
                 text: prompt.into(),
                 picks: Vec::new(),
                 images: Default::default(),
+                pastes: Default::default(),
                 restored: None,
                 revert: None,
                 editor: None,
@@ -7254,6 +7255,91 @@ mod workspace_page_tests {
         .await;
         assert!(lock(&snapshot).chat.session.is_none());
         assert!(lock(&snapshot).notice.is_some());
+    }
+
+    #[tokio::test]
+    async fn staged_large_paste_sends_full_text_and_shifts_the_original_mentions() {
+        let body = "quoted @main\n🧪\nquoted @review";
+        let expected = format!("{body} @main @review");
+        let outbound = expected.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let expected = outbound.clone();
+            Box::pin(async move {
+                use workspace_support::{get, json_domain, operation, request_data, success};
+                let name = operation(&request).diagnostic_name.as_str();
+                if name == "session.get" {
+                    return Ok(success(
+                        request,
+                        json!({"data":{
+                            "id":"ses_example","projectID":"prj_example","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":1},"title":"Paste fixture","location":{"directory":"/synthetic"}
+                        }}),
+                    ));
+                }
+                assert_eq!(name, "session.prompt");
+                let input = request_data(&request);
+                let payload = get(&input, "payload");
+                assert_eq!(get(payload, "text"), &json_domain(json!(expected)));
+                for (key, label) in [("files", "@main"), ("agents", "@review")] {
+                    let ycoding_protocol::domain_json::Domain::List(items) = get(payload, key)
+                    else {
+                        panic!("missing {key}")
+                    };
+                    assert_eq!(items.len(), 1);
+                    let mention = get(&items[0], "mention");
+                    let start =
+                        crate::slash::utf16_offset(&expected, expected.rfind(label).unwrap());
+                    assert_eq!(get(mention, "start"), &json_domain(json!(start)));
+                    assert_eq!(
+                        get(mention, "end"),
+                        &json_domain(json!(start + label.len()))
+                    );
+                }
+                Ok(success(
+                    request,
+                    json!({"data":{"id":"msg_12345678-1234-4abc-8def-123456789abc","sessionID":"ses_example",
+                    "admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer","data":{"text":expected}}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: "ses_example".into(),
+            message_id: "msg_12345678-1234-4abc-8def-123456789abc".into(),
+            target: DraftTarget::Existing,
+            text: "[Pasted ~3 lines] @main @review".into(),
+            picks: vec![
+                crate::slash::MentionPick::File {
+                    display: "@main".into(),
+                    uri: "file:///tmp/main".into(),
+                },
+                crate::slash::MentionPick::Agent {
+                    display: "@review".into(),
+                    name: "review".into(),
+                },
+            ],
+        };
+        let mut progress = workspace::DraftProgress::default();
+        progress.desktop = Some(workspace::DesktopDraft {
+            pastes: [crate::paste::PastedText {
+                label: "[Pasted ~3 lines]".into(),
+                text: body.into(),
+            }]
+            .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await
+                .unwrap()
+                .value,
+            "ses_example"
+        );
+        assert_eq!(client.calls().len(), 2);
     }
 
     #[tokio::test]
