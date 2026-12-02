@@ -53,12 +53,13 @@ fn version(output: &[u8]) -> Result<(u32, u32, u32), Error> {
 }
 
 fn status(output: &[u8], directory: &Path) -> Result<(), Error> {
-    let status: AuthStatus = serde_json::from_slice(output).map_err(|_| Error::Rejected)?;
-    if status.config_directory.as_os_str() != directory.as_os_str()
-        || status.auth_method != "claude.ai"
-        || status.logged_in == Some(false)
-    {
-        return Err(Error::Rejected);
+    let status: AuthStatus =
+        serde_json::from_slice(output).map_err(|_| Error::ClaudeCliIncompatible)?;
+    if status.config_directory.as_os_str() != directory.as_os_str() {
+        return Err(Error::ClaudeCliIncompatible);
+    }
+    if status.auth_method != "claude.ai" || status.logged_in == Some(false) {
+        return Err(Error::ClaudeCliUnauthenticated);
     }
     Ok(())
 }
@@ -80,9 +81,15 @@ async fn check_directory(directory: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-async fn output(executable: &Path, directory: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+async fn output(
+    executable: &Path,
+    directory: &Path,
+    prefix: &[String],
+    args: &[&str],
+) -> Result<(Vec<u8>, std::process::ExitStatus), Error> {
     timeout(COMMAND_TIMEOUT, async {
         let mut child = Command::new(executable)
+            .args(prefix)
             .args(args)
             .current_dir(directory)
             .env_clear()
@@ -92,7 +99,7 @@ async fn output(executable: &Path, directory: &Path, args: &[&str]) -> Result<Ve
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| Error::Rejected)?;
+            .map_err(|_| Error::ClaudeCliMissing)?;
         let stdout = child.stdout.take().ok_or(Error::Rejected)?;
         let mut output = Vec::new();
         stdout
@@ -100,12 +107,16 @@ async fn output(executable: &Path, directory: &Path, args: &[&str]) -> Result<Ve
             .read_to_end(&mut output)
             .await
             .map_err(|_| Error::Rejected)?;
-        if output.len() as u64 > MAX_OUTPUT
-            || !child.wait().await.map_err(|_| Error::Rejected)?.success()
-        {
-            return Err(Error::Rejected);
+        if output.len() as u64 > MAX_OUTPUT {
+            return Err(Error::ClaudeCliIncompatible);
         }
-        Ok(output)
+        Ok((
+            output,
+            child
+                .wait()
+                .await
+                .map_err(|_| Error::ClaudeCliIncompatible)?,
+        ))
     })
     .await
     .map_err(|_| Error::Rejected)?
@@ -115,12 +126,20 @@ pub(super) async fn probe(
     executable: &Path,
     directory: &Path,
 ) -> Result<CliProfilePreflight, Error> {
+    probe_command(executable, &[], directory).await
+}
+
+pub(super) async fn probe_command(
+    executable: &Path,
+    prefix: &[String],
+    directory: &Path,
+) -> Result<CliProfilePreflight, Error> {
     if !executable.is_absolute() {
         return Err(Error::Rejected);
     }
     let executable = fs::canonicalize(executable)
         .await
-        .map_err(|_| Error::Rejected)?;
+        .map_err(|_| Error::ClaudeCliMissing)?;
     if !fs::metadata(&executable)
         .await
         .map_err(|_| Error::Rejected)?
@@ -128,13 +147,23 @@ pub(super) async fn probe(
     {
         return Err(Error::Rejected);
     }
+    check_directory(directory)
+        .await
+        .map_err(|_| Error::ClaudeCliUnauthenticated)?;
+    let (version_output, exit) = output(&executable, directory, prefix, &["--version"]).await?;
+    if !exit.success() {
+        return Err(Error::ClaudeCliIncompatible);
+    }
+    let version = version(&version_output).map_err(|_| Error::ClaudeCliIncompatible)?;
     check_directory(directory).await?;
-    let version = version(&output(&executable, directory, &["--version"]).await?)?;
-    check_directory(directory).await?;
-    status(
-        &output(&executable, directory, &["auth", "status"]).await?,
-        directory,
-    )?;
+    let (auth_output, exit) = output(&executable, directory, prefix, &["auth", "status"]).await?;
+    if exit.code() == Some(1) {
+        return Err(Error::ClaudeCliUnauthenticated);
+    }
+    if !exit.success() {
+        return Err(Error::ClaudeCliIncompatible);
+    }
+    status(&auth_output, directory)?;
     check_directory(directory).await?;
     Ok(CliProfilePreflight { version })
 }

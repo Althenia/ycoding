@@ -1,4 +1,4 @@
-use super::{config::Configuration, credential, model as routing};
+use super::{auth, config::Configuration, credential, model as routing};
 use crate::tools::policy::{Policy, PolicyEffect, Statement};
 use std::collections::BTreeSet;
 use ycoding_schema::{
@@ -131,6 +131,9 @@ impl Catalog {
                 .into_iter()
                 .map(|snapshot| {
                     let mut info = snapshot.info;
+                    if info.id.0.as_str() == Some("anthropic") {
+                        info.name = "Anthropic".into();
+                    }
                     info.integration_id = Some(
                         ycoding_schema::integration::Id::new(info.id.0.clone())
                             .expect("integration IDs accept strings"),
@@ -329,6 +332,11 @@ impl Catalog {
     }
     fn package_runnable(&self, id: &provider::Id, package: &provider::Package) -> bool {
         use routing::ProviderFamily::{Anthropic, Compatible, OpenAI, OpenRouter};
+        if id.0.as_str() == Some("anthropic")
+            && package.as_str() == Some(auth::claude::sdk::PACKAGE)
+        {
+            return true;
+        }
         match (id.0.as_str(), routing::family(package)) {
             (Some("openai"), Ok(OpenAI))
             | (Some("anthropic"), Ok(Anthropic))
@@ -502,6 +510,12 @@ impl Catalog {
                 })
                 .collect(),
         );
+        if selected.is_none()
+            && model.package.as_ref().and_then(LosslessString::as_str)
+                == Some(auth::claude::sdk::PACKAGE)
+        {
+            model.enabled = false;
+        }
         model
     }
     pub fn for_connection(
@@ -934,6 +948,14 @@ impl Catalog {
 }
 
 pub(crate) fn credential_matches_model(model: &model::Info, credential: &credential::Info) -> bool {
+    if model.package.as_ref().and_then(LosslessString::as_str) == Some(auth::claude::sdk::PACKAGE) {
+        return credential.integration_id().as_str() == Some("anthropic")
+            && credential
+                .secret()
+                .domain()
+                .ok()
+                .is_some_and(|value| auth::claude::credential_source(&value).is_some());
+    }
     model
         .package
         .as_ref()

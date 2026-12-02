@@ -60,8 +60,8 @@ impl DesktopApplication {
         preferences_path: PathBuf,
         factory: Arc<dyn ClientFactory>,
     ) -> Result<Self, ApplicationError> {
-        let backend = Arc::new(NativeBackend::new(Bundle::new(app_root, APP_VERSION)));
-        Self::start(backend, factory, preferences_path, None)
+        let backend = Arc::new(NativeBackend::new(Bundle::new(&app_root, APP_VERSION)));
+        Self::start_with_bundle(backend, factory, preferences_path, None, Some(app_root))
     }
 
     pub fn start(
@@ -69,6 +69,16 @@ impl DesktopApplication {
         factory: Arc<dyn ClientFactory>,
         preferences_path: PathBuf,
         default_directory: Option<String>,
+    ) -> Result<Self, ApplicationError> {
+        Self::start_with_bundle(backend, factory, preferences_path, default_directory, None)
+    }
+
+    fn start_with_bundle(
+        backend: Arc<dyn Backend>,
+        factory: Arc<dyn ClientFactory>,
+        preferences_path: PathBuf,
+        default_directory: Option<String>,
+        app_root: Option<PathBuf>,
     ) -> Result<Self, ApplicationError> {
         let workspace = Workspace::new(default_directory)?;
         let (commands, receiver) = mpsc::channel(64);
@@ -86,6 +96,7 @@ impl DesktopApplication {
                     backend,
                     factory,
                     preferences_path,
+                    app_root,
                     output,
                     receiver,
                 ));
@@ -323,6 +334,7 @@ enum Job {
         outcome: Result<Value, WorkspaceError>,
     },
     UpdateChecked(Result<ui::DesktopUpdate, crate::updates::Error>),
+    UpdateInstalled(Result<(), String>),
     BackendSettingsRead {
         token: u64,
         revision: u64,
@@ -374,6 +386,7 @@ async fn run(
     backend: Arc<dyn Backend>,
     factory: Arc<dyn ClientFactory>,
     preferences_path: PathBuf,
+    app_root: Option<PathBuf>,
     snapshot: Snapshot,
     mut commands: mpsc::Receiver<Intent>,
 ) {
@@ -422,6 +435,11 @@ async fn run(
             biased;
             intent = commands.recv() => {
                 let Some(intent) = intent else { break; };
+                if matches!(&intent, Intent::Connect(_) | Intent::RetryConnection | Intent::Disconnect)
+                    && { let state = lock(&snapshot); state.desktop_update.installing || state.desktop_update.installed }
+                {
+                    continue;
+                }
                 match intent {
                     Intent::ReadCompanion(request) => {
                         start_companion(&workspace, &snapshot, &mut view, &mut jobs, request);
@@ -748,6 +766,28 @@ async fn run(
                         if started {
                             jobs.spawn(async { Job::UpdateChecked(crate::updates::check(APP_VERSION).await) });
                         }
+                    }
+                    Intent::InstallDesktopUpdate(version) => {
+                        let state = lock(&snapshot);
+                        let updates = &state.desktop_update;
+                        if state.page != ui::Page::Settings || updates.checking || updates.installing
+                            || updates.installed || updates.install_blocker(&state.connection.phase).is_some()
+                        {
+                            continue;
+                        }
+                        let Some(release) = updates.latest.as_ref()
+                            .filter(|release| release.available && release.version == version).cloned() else { continue; };
+                        let Some(installed) = app_root.clone() else { continue; };
+                        drop(state);
+                        update(&snapshot, |state| { state.desktop_update.installing = true; state.desktop_update.error = None; });
+                        let lifecycle = lifecycle.clone();
+                        jobs.spawn(async move {
+                            let result = match lifecycle.disconnect().await {
+                                Ok(()) => crate::updates::install(&installed, APP_VERSION, &release).await.map_err(|error| error.to_string()),
+                                Err(_) => Err("The backend could not be disconnected. The update was not installed.".into()),
+                            };
+                            Job::UpdateInstalled(result)
+                        });
                     }
                     Intent::ReadBackendSettings { revision, source } => {
                         if workspace.revision() != Some(revision) { continue; }
@@ -1338,6 +1378,16 @@ async fn run(
                     Some(Ok(Job::UpdateChecked(outcome))) => {
                         update(&snapshot, |state| {
                             state.desktop_update.finish(outcome.map_err(|error| error.to_string()));
+                        });
+                    }
+                    Some(Ok(Job::UpdateInstalled(outcome))) => {
+                        update(&snapshot, |state| {
+                            let updates = &mut state.desktop_update;
+                            updates.installing = false;
+                            match outcome {
+                                Ok(()) => updates.installed = true,
+                                Err(error) => updates.error = Some(error),
+                            }
                         });
                     }
                     Some(Ok(Job::BackendSettingsRead { token, revision, outcome })) => {

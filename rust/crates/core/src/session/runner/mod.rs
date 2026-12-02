@@ -599,9 +599,31 @@ impl Local {
                 Unresolved::other(error("provider.auth", "Provider account is unavailable"))
             })?
         };
-        if let Some(connection) = &connection {
-            crate::resources::auth::claude::ensure_inference_profile(connection)
-                .map_err(|cause| Unresolved::other(error("model.profile", &cause.to_string())))?;
+        if let Some(connection) = &connection
+            && let Err(cause) = crate::resources::auth::claude::ensure_inference_profile(connection)
+            && (cause != credential::Error::ClaudeCliUnavailable
+                || self.0.standalone.is_some()
+                || services
+                    .claude
+                    .as_ref()
+                    .and_then(|host| host.accounts.sdk())
+                    .is_none())
+        {
+            return Err(Unresolved::other(error(
+                "model.profile",
+                &cause.to_string(),
+            )));
+        }
+        if selection.profile.is_none()
+            && connection.as_ref().is_some_and(|row| {
+                crate::resources::auth::claude::ensure_inference_profile(row)
+                    == Err(credential::Error::ClaudeCliUnavailable)
+            })
+        {
+            return Err(Unresolved::other(error(
+                "model.claude",
+                "Select the named Claude Code profile for this model",
+            )));
         }
         let resolved = model::resolve_catalog(&catalog, selection, saved, connection.as_ref())
             .map_err(|cause| {
@@ -699,6 +721,43 @@ impl Local {
             }
             None => context,
         };
+        if let Some(connection) = &connection
+            && crate::resources::auth::claude::ensure_inference_profile(connection).is_err()
+        {
+            let host = services.claude.as_ref().ok_or_else(|| {
+                Unresolved::other(error(
+                    "model.claude",
+                    crate::resources::auth::claude::CLI_REQUIRED,
+                ))
+            })?;
+            let sdk = host.accounts.sdk().ok_or_else(|| {
+                Unresolved::other(error(
+                    "model.claude",
+                    crate::resources::auth::claude::CLI_REQUIRED,
+                ))
+            })?;
+            sdk.validate(host.accounts.cli_source(), connection, &resolved.info)
+                .await
+                .map_err(|cause| Unresolved::other(error("model.claude", &cause.to_string())))?;
+            services
+                .credentials
+                .current_account(connection)
+                .map_err(|cause| Unresolved::other(error("model.claude", &cause.to_string())))?;
+            let model = model::from_catalog_model_with_claude(
+                &resolved.info,
+                None,
+                Some(connection),
+                Some(host),
+            )
+            .map_err(|cause| Unresolved::model(selection, cause, resolved.info.package.as_ref()))?;
+            return Ok(Resolution {
+                resolved,
+                model,
+                account_identity,
+                connection: Some(connection.clone()),
+                binding,
+            });
+        }
         if let Some(mut model) = context
             .language_model(&resolved.info)
             .await
@@ -1483,7 +1542,32 @@ impl Local {
             }
             let primary = route.primary.clone().unwrap_or_else(|| selection.clone());
             let selection = route.current.clone().unwrap_or(selection);
-            let next = if recovery || tool_recovery_attempts > 0 || model_override.is_some() {
+            let is_claude_cli = [&primary, &selection].into_iter().any(|selected| {
+                if selected.provider_id.0.as_str() != Some("anthropic") {
+                    return false;
+                }
+                let mut matching = saved
+                    .iter()
+                    .filter(|row| {
+                        row.integration_id().as_str() == Some("anthropic")
+                            && selected
+                                .profile
+                                .as_ref()
+                                .map_or(row.active(), |profile| &profile.0 == row.label())
+                    })
+                    .peekable();
+                // A named profile that disappeared cannot authorize a different route.
+                (selected.profile.is_some() && matching.peek().is_none())
+                    || matching.any(|row| {
+                        crate::resources::auth::claude::ensure_inference_profile(row)
+                            == Err(credential::Error::ClaudeCliUnavailable)
+                    })
+            });
+            let next = if recovery
+                || tool_recovery_attempts > 0
+                || model_override.is_some()
+                || is_claude_cli
+            {
                 None
             } else {
                 local.next_fallback(&primary, &selection, &route.tried)
@@ -2897,9 +2981,10 @@ impl Local {
             match result {
                 Err(failure) => {
                     let mut failure = failure;
-                    if work
-                        .auth_rejected
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                    if !is_claude_cli
+                        && work
+                            .auth_rejected
+                            .load(std::sync::atomic::Ordering::Relaxed)
                         && local.0.standalone.is_none()
                     {
                         match auth_refresh::recover(
@@ -4461,6 +4546,14 @@ impl execution::Runner for Local {
             let outcome = local.run(request).await;
             if outcome.is_ok() {
                 local.wait_title(&id).await;
+            } else if let Some(sdk) = local
+                .0
+                .services
+                .claude
+                .as_ref()
+                .and_then(|host| host.accounts.sdk())
+            {
+                sdk.cancel(id.as_lossless()).await;
             }
             outcome
         })
