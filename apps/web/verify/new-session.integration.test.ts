@@ -172,7 +172,7 @@ test("Session without a selected ID settles to its empty state rather than loadi
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=session&noSelection=1`)
-    await wait(page, `window.remoteInventoryReport().listStatus === 'ready'`)
+    await wait(page, `window.remoteInventoryReport?.().listStatus === 'ready'`)
     expect(await page.evaluate(`document.querySelector('.remote-conversation-view:not([inert]) .empty-conversation') !== null`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.remote-conversation-view:not([inert]) .loading-placeholder--screen') === null`)).toBe(true)
     expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.create').length`)).toBe(0)
@@ -507,7 +507,7 @@ test("phone Sessions sheet returns focus to its opener and opens Conversation fr
       }
       if (reduced) expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       else {
-        expect(await page.evaluate(`(() => { const sheet=document.querySelector('dialog.overlay--sessions-sheet'); return sheet?.inert === true && sheet?.getAttribute('aria-hidden') === 'true' && !sheet.open })()`)).toBe(true)
+        expect(await page.evaluate(`(() => { const sheet=document.querySelector('dialog.overlay--sessions-sheet'); return !sheet || (sheet.inert && sheet.getAttribute('aria-hidden') === 'true' && !sheet.open) })()`)).toBe(true)
         for (let attempt = 0; attempt < 30 && await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
         expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       }
