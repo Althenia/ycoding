@@ -27,7 +27,7 @@ pub(crate) enum Failure {
     OutputLimit,
     InvalidListing,
     ProcessError,
-    CliFailure,
+    CliDiagnostics,
     Unknown,
 }
 
@@ -39,7 +39,7 @@ impl Failure {
             Self::OutputLimit => "The local CLI returned too much output.",
             Self::InvalidListing => "The local CLI returned an unrecognized model list.",
             Self::ProcessError => "YCoding could not start or read the local CLI.",
-            Self::CliFailure => "agy models exited unsuccessfully or reported diagnostics.",
+            Self::CliDiagnostics => "agy models exited unsuccessfully or reported diagnostics.",
             Self::Unknown => "The local CLI did not return a usable model list.",
         }
     }
@@ -155,7 +155,7 @@ pub(crate) fn decode(value: Value) -> Option<Result> {
             Some("output_limit") => Failure::OutputLimit,
             Some("invalid_listing") => Failure::InvalidListing,
             Some("process_error") => Failure::ProcessError,
-            Some("cli_failure") => Failure::CliFailure,
+            Some("cli_failure") => Failure::CliDiagnostics,
             _ => Failure::Unknown,
         })),
         _ => None,
