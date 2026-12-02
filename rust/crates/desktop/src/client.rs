@@ -97,6 +97,10 @@ pub enum ClientError {
     Authentication,
     #[error("Could not reach the backend. Check that it is running.")]
     Unavailable,
+    #[error(
+        "The local managed backend did not become ready. Check the local configuration and data store before retrying in Settings."
+    )]
+    ManagedStartup,
     #[error("The backend did not return a valid native v5 response.")]
     Protocol,
     #[error("The backend connection was cancelled.")]
@@ -230,6 +234,11 @@ impl ClientFactory for NativeClientFactory {
                     {
                         wait_for_managed_start(&cancellation).await?;
                     }
+                    Err(SharedError::EndpointStatus(500))
+                        if matches!(endpoint, Endpoint::Managed { .. }) =>
+                    {
+                        return Err(ClientError::ManagedStartup);
+                    }
                     Err(error) => return Err(connect_error(error)),
                 }
             };
@@ -331,8 +340,12 @@ impl ClientFactory for NativeClientFactory {
                 {
                     return Ok(());
                 }
-                if status.is_some() {
-                    return Err(ClientError::Unavailable);
+                if let Some(status) = status {
+                    return Err(if status.success() {
+                        ClientError::Unavailable
+                    } else {
+                        ClientError::ManagedStartup
+                    });
                 }
                 wait_for_managed_start(&cancellation).await?;
             }
@@ -849,6 +862,22 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&registration).unwrap(), live);
         assert!(!marker.exists());
+
+        use tokio::io::AsyncWriteExt;
+        let failed = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = failed.local_addr().unwrap();
+        let reply = tokio::spawn(async move {
+            let (mut stream, _) = failed.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        fs::write(&registration, serde_json::json!({"id":"failed-fixture", "version":"1.0.0", "pid":101, "url":format!("http://{address}"), "password":"synthetic"}).to_string()).unwrap();
+        let result = factory.acquire(&endpoint, Cancellation::default()).await;
+        assert!(matches!(result, Err(ClientError::ManagedStartup)));
+        reply.await.unwrap();
 
         let malformed = serde_json::json!({"url":origin,"password":"synthetic"}).to_string();
         fs::write(&registration, &malformed).unwrap();

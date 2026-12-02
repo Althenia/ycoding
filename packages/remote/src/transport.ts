@@ -708,8 +708,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     const receiveFrame = (bytes: Uint8Array) => {
       const incoming = receiveBinary(value.connection, bytes, now())
-      value.cancelProbe?.()
-      value.cancelProbe = undefined
       if (
         incoming.frame?.body.case === "control" &&
         incoming.frame.body.value.kind.case === "pong" &&
@@ -720,6 +718,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         value.ping = undefined
         if (current.kind === "open") publish({ kind: "open", rttMs: Math.round(value.rtt) })
       }
+      if (incoming.frame) startProbe(value)
       process(value, incoming.decisions)
       if (
         incoming.frame?.ledger === LedgerClass.NORMAL &&

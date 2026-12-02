@@ -737,11 +737,16 @@ fn transcript_rows(
         .gap_2()
         .w_full()
         .min_w_0();
+    let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
     let messages = match &state.chat.transcript {
         Read::Unavailable => return panel.child("Transcript unavailable."),
         Read::Loading => return panel.child("Loading transcript…"),
         Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
-        Read::Ready(messages) if state.connection.revision() == Some(messages.revision) => messages,
+        Read::Ready(messages)
+            if reconnecting || state.connection.revision() == Some(messages.revision) =>
+        {
+            messages
+        }
         Read::Ready(_) => return panel.child("Transcript unavailable."),
     };
     let history = state.chat.transcript_history.as_ref().filter(|history| {
@@ -840,7 +845,8 @@ fn transcript_rows(
                 }
             }
         }
-        if message.from_user
+        if !reconnecting
+            && message.from_user
             && let Some(session) = &state.chat.session
         {
             for part in &message.parts {

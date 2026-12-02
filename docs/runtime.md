@@ -1382,6 +1382,8 @@ Global stream events update transcript payloads only for resident Sessions or a 
 
 ### Loading and reconnect
 
+Web retains the selected Session transcript and last confirmed Review items while the relay reconnects. An interrupted Review read is retired with the connection and refreshed after resubscription. A foreground heartbeat keeps watching for silence while its pong is outstanding, extending the response window when other relay traffic arrives. An in-flight prompt with unconfirmed delivery remains visible for inspection and explicit retry. Native Desktop keeps the last confirmed Session transcript visible as read-only during automatic reconnect. Session actions require fresh data from the new connection.
+
 The TUI Session route keeps its header, transcript area, composer area, and footer visible while the client connects, while the transcript loads, and during reconnect; the header status shows `Connecting…`, `Loading session…`, or `Reconnecting…` instead of a full-screen waiting view. Session- and Location-dependent content mounts once the Session's metadata is available. The draft can be edited before transcript synchronization completes, but prompt admission requires a connected client and a completed synchronization; a synchronization started before a reconnect cannot enable admission.
 
 ### Rendering guarantees

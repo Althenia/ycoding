@@ -1519,8 +1519,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
     lastStatusKind = status.kind
-    if (status.kind === "closed") subscribedSessionID = undefined
     if (status.kind === "closed") {
+      subscribedSessionID = undefined
+      reviewRead = undefined
       cancelFamilyRefresh?.()
       cancelFamilyRefresh = undefined
       setState({ teamCues: [], familyActivity: container.state.familyActivity === undefined ? undefined : { ...container.state.familyActivity, status: "loading" },

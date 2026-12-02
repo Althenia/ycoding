@@ -2615,11 +2615,21 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         ),
     };
     update(snapshot, |state| {
+        let reconnecting = matches!(phase, ui::ConnectionPhase::Reconnecting);
         state.connection.generation = state.connection.generation.saturating_add(1);
         state.connection.mode = mode;
         state.connection.phase = phase;
         state.sessions = ui::Read::Unavailable;
-        state.chat = ui::Chat::default();
+        let previous = std::mem::take(&mut state.chat);
+        if reconnecting {
+            state.chat.session = previous.session.map(|mut session| {
+                session.status_known = false;
+                session.running = false;
+                session.waiting = false;
+                session
+            });
+            state.chat.transcript = previous.transcript;
+        }
         state.attachment = None;
         state.workspace = ui::Read::Unavailable;
         state.backend_settings = ui::Read::Unavailable;
@@ -2813,7 +2823,9 @@ async fn refresh_with_usage(
             return;
         };
         update(&snapshot, |state| {
-            state.chat.transcript = ui::Read::Loading;
+            if !matches!(state.chat.transcript, ui::Read::Ready(_)) {
+                state.chat.transcript = ui::Read::Loading;
+            }
             if !matches!(state.chat.context, ui::Read::Ready(_)) {
                 state.chat.context = ui::Read::Loading;
             }
@@ -4982,6 +4994,58 @@ fn tab_list(value: &Value, id: &str) -> Result<Value, WorkspaceError> {
 #[cfg(test)]
 mod workspace_page_tests {
     use super::*;
+    use crate::preferences::Mode;
+
+    #[test]
+    fn reconnect_retains_only_read_only_session_content() {
+        let mut state = ui::State::default();
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_selected".into(),
+            title: "Selected Session".into(),
+            directory: None,
+            parent_id: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            running: true,
+            status_known: true,
+            waiting: false,
+        });
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![ui::Message {
+                id: "msg_confirmed".into(),
+                created: 1,
+                streaming: false,
+                author: "Agent".into(),
+                text: "Confirmed text".into(),
+                from_user: false,
+                parts: Vec::new(),
+            }],
+        });
+        state.chat.requests = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: Vec::new(),
+        });
+        let snapshot = Arc::new(Mutex::new(Arc::new(state)));
+
+        mark_connection(
+            &snapshot,
+            connection::State::Reconnecting { mode: Mode::Shared },
+        );
+        let state = lock(&snapshot).clone();
+        assert_eq!(state.connection.revision(), None);
+        let session = state.chat.session.as_ref().unwrap();
+        assert_eq!(session.id, "ses_selected");
+        assert!(!session.status_known && !session.running);
+        assert!(matches!(&state.chat.transcript, ui::Read::Ready(messages)
+            if messages.revision == 1 && messages.value[0].text == "Confirmed text"));
+        assert!(matches!(state.chat.requests, ui::Read::Unavailable));
+
+        mark_connection(&snapshot, connection::State::Connecting { mode: Mode::Own });
+        assert_eq!(lock(&snapshot).chat, ui::Chat::default());
+    }
 
     #[test]
     fn transcript_log_refresh_is_selected_session_only_and_ignores_stream_fragments() {

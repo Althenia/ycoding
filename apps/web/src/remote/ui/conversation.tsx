@@ -371,7 +371,6 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const showFileChanges = () => remote.state().activeSessionID === selectedView()?.id && fileChanges().length > 0 &&
     capturedChangesVisible(selectedView()?.status, selectedView()?.messages ?? [], props.message().id)
   const catalog = () => remote.state().catalogs[catalogKey({ sessionID: remote.state().activeSessionID ?? "" })]
-  const models = () => catalog()?.models ?? []
   const agent = () => {
     const id = assistantOf(props.message())?.agent
     if (!id) return "YCoding"
@@ -408,7 +407,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const turnDetail = () => {
     const message = assistantOf(props.message())
     if (!message) return ""
-    return [message.model ? modelDisplayLabel(message.model, models()) : undefined, message.model?.variant, message.completed === undefined ? undefined : formatPartDuration(message.completed - (message.created ?? message.completed))].filter(Boolean).join(" · ")
+    return [message.model ? modelDisplayLabel(message.model, catalog()) : undefined, message.model?.variant, message.completed === undefined ? undefined : formatPartDuration(message.completed - (message.created ?? message.completed))].filter(Boolean).join(" · ")
   }
   const imageKeys = () => display().images.map(attachmentKey)
   const fileKeys = () => display().files.map(attachmentKey)
