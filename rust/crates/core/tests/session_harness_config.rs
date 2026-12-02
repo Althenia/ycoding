@@ -16,6 +16,32 @@ fn absent_configuration_leaves_the_harness_off() {
 }
 
 #[test]
+fn explicit_switch_controls_adaptation_independently_of_mode_and_limits() {
+    let values = layers(&[
+        r#"{"enabled":false,"mode":"parallel","steps":3}"#,
+        r#"{"max_concurrency":2}"#,
+        r#"{"enabled":true}"#,
+        r#"{"mode":"disabled"}"#,
+    ]);
+    let after = |count| resolve(values.iter().take(count)).unwrap().unwrap();
+    assert!(!after(2).active());
+    assert_eq!(after(2).settings.mode, Mode::Parallel);
+    assert_eq!(after(2).settings.steps, 3);
+    assert!(after(3).active());
+    assert!(!after(4).active());
+    assert!(resolve(layers(&[r#"{"enabled":"yes"}"#]).iter()).is_err());
+}
+
+#[test]
+fn empty_configuration_selects_sequential_with_one_candidate_and_one_round() {
+    let values = layers(&["{}"]);
+    let resolved = resolve(values.iter()).unwrap().unwrap();
+    assert_eq!(resolved.settings.mode, Mode::Sequential);
+    assert_eq!(resolved.settings.steps, 1);
+    assert_eq!(resolved.settings.max_depth, 1);
+}
+
+#[test]
 fn every_mode_is_selectable_and_unset_fields_keep_their_defaults() {
     for (text, mode) in [
         ("adaptive", Mode::Adaptive),

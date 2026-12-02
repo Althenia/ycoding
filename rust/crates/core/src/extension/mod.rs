@@ -7,6 +7,7 @@ mod parent;
 pub mod plugin;
 pub mod provider;
 pub mod reload;
+pub mod rust_plugin;
 mod schema;
 mod session;
 mod supervisor;

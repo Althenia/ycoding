@@ -28,12 +28,21 @@ fn hash(value: &str) -> String {
 }
 
 fn roots() -> Roots {
-    Roots::runtime(
+    let roots = Roots::runtime(
         Path::new("/home/fixture"),
         Path::new("/tmp"),
-        &BTreeMap::new(),
+        &BTreeMap::from([(
+            "YCODING_CONFIG_DIR".into(),
+            std::env::temp_dir()
+                .join(format!("ycoding-builtin-agents-{}", std::process::id()))
+                .to_str()
+                .unwrap()
+                .into(),
+        )]),
     )
-    .unwrap()
+    .unwrap();
+    roots.seed_user_prompts().unwrap();
+    roots
 }
 
 #[test]

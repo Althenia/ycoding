@@ -232,6 +232,47 @@ async fn probe_appends_replayed_harness_items_and_quotes_the_task() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matched_probe_replaces_the_canonical_instruction_block() {
+    const KEY: &str = "canonical:user:AGENTS.md";
+    let fake = Fake::new(&[Some("plan"), Some("plan")]);
+    let (_fixture, dependencies) = fixture(&fake).await;
+    let prober = prober(dependencies);
+    let task = task("verify an edit", &[]);
+    let base = version(&[set(Component::SystemPrompt, KEY, "Original instruction.")]);
+    let candidate = candidate(
+        &base,
+        "canonical-edit",
+        vec![set(Component::SystemPrompt, KEY, "Revised instruction.")],
+    );
+    let (_, replay) = prober
+        .baseline(&task, &base.harness, budget(100_000, 60_000))
+        .await
+        .unwrap();
+    prober
+        .probe(&task, &candidate, &replay, budget(100_000, 60_000))
+        .await
+        .unwrap();
+    let seen = fake.seen.lock().unwrap();
+    assert!(
+        seen[0]
+            .system
+            .contains("Instructions from: AGENTS.md\nOriginal instruction.")
+    );
+    assert!(
+        seen[1]
+            .system
+            .contains("Instructions from: AGENTS.md\nRevised instruction.")
+    );
+    assert_eq!(
+        seen[0]
+            .system
+            .replace("Original instruction.", "Revised instruction."),
+        seen[1].system,
+    );
+    assert!(!seen[1].system.contains(KEY));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exhausted_budget_refuses_to_start_a_replay() {
     let fake = Fake::new(&[Some("plan")]);
     let (_fixture, dependencies) = fixture(&fake).await;
@@ -320,7 +361,7 @@ async fn propose_returns_well_formed_candidates_up_to_the_count() {
     let baseline = execution("baseline", Outcome::Completed, "a reply");
     let task = task(INJECTION, &[]);
     let candidates = proposer
-        .propose(&task, &base, &baseline, &[], 2)
+        .propose(&task, &base, &baseline, Default::default(), 2)
         .await
         .unwrap();
     assert_eq!(candidates.len(), 2);
@@ -338,14 +379,20 @@ async fn propose_returns_well_formed_candidates_up_to_the_count() {
         rules::apply(&base.harness, &candidates[1].edits)
     );
     let domain = proposer
-        .propose(&self::task("x", &["rust"]), &base, &baseline, &[], 8)
+        .propose(
+            &self::task("x", &["rust"]),
+            &base,
+            &baseline,
+            Default::default(),
+            8,
+        )
         .await
         .unwrap();
     assert_eq!(domain.len(), 3);
     assert!(domain.iter().all(|c| c.origin == Origin::Domain));
     assert_eq!(
         proposer
-            .propose(&task, &base, &baseline, &[], 0)
+            .propose(&task, &base, &baseline, Default::default(), 0)
             .await
             .unwrap(),
         vec![]
@@ -369,7 +416,7 @@ async fn propose_quotes_untrusted_text_and_survives_malformed_output() {
     for _ in 0..4 {
         assert!(
             proposer
-                .propose(&task, &base, &baseline, &[], 3)
+                .propose(&task, &base, &baseline, Default::default(), 3)
                 .await
                 .unwrap()
                 .is_empty()
@@ -419,6 +466,41 @@ fn compose_inputs() -> (Version, Vec<Candidate>, Vec<Execution>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_binds_evidence_only_to_an_exact_edit_index() {
+    let verdicts = r#"{"verdicts":[
+{"candidate":"cand-a","edit":0.5,"keep":true,"better":["fractional edit"],"observation":"wrong edit"},
+{"candidate":"cand-b","edit":-1,"keep":true,"better":["negative edit"],"observation":"wrong edit"},
+{"candidate":"cand-a","edit":0,"keep":true,"better":["names a test"],"observation":"The probe reply mentions a test; the baseline reply does not."}
+]}"#;
+    let fake = Fake::new(&[Some(verdicts)]);
+    let (_fixture, dependencies) = fixture(&fake).await;
+    let proposer = proposer(&fake, dependencies);
+    let (base, candidates, probes) = compose_inputs();
+    let baseline = execution("baseline", Outcome::Completed, "no checks suggested");
+    let composition = proposer
+        .compose(
+            &task("fix", &[]),
+            &base,
+            &baseline,
+            &probes,
+            &candidates,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(composition.kept, candidates[0].edits);
+    assert_eq!(
+        composition.contrasts,
+        [Contrast {
+            edit: candidates[0].edits[0].clone(),
+            better: vec!["names a test".into()],
+            worse: vec![],
+            observation: "The probe reply mentions a test; the baseline reply does not.".into(),
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compose_keeps_only_edits_with_evidence_and_a_completed_probe() {
     let verdicts = r#"{"verdicts":[
 {"candidate":"cand-a","edit":0,"keep":true,"better":["verified with a test"],"worse":[],"observation":"The probe ran the test; the baseline did not."},
@@ -439,6 +521,7 @@ async fn compose_keeps_only_edits_with_evidence_and_a_completed_probe() {
             &baseline,
             &probes,
             &candidates,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -482,14 +565,28 @@ async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() 
     let baseline = execution("baseline", Outcome::Completed, "reply");
     let task = task("fix", &[]);
     let judged = proposer
-        .compose(&task, &base, &baseline, &probes, &candidates)
+        .compose(
+            &task,
+            &base,
+            &baseline,
+            &probes,
+            &candidates,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(judged.kept.is_empty() && judged.contrasts.is_empty());
     assert_eq!(judged.dropped.len(), 3);
     for _ in 0..2 {
         let nothing = proposer
-            .compose(&task, &base, &baseline, &probes, &candidates)
+            .compose(
+                &task,
+                &base,
+                &baseline,
+                &probes,
+                &candidates,
+                Default::default(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -502,7 +599,14 @@ async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() 
         );
     }
     let dropped = proposer
-        .compose(&task, &base, &baseline, &probes, &candidates)
+        .compose(
+            &task,
+            &base,
+            &baseline,
+            &probes,
+            &candidates,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(dropped.kept.is_empty());
@@ -518,7 +622,7 @@ async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() 
     );
     assert_eq!(
         proposer
-            .compose(&task, &base, &baseline, &[], &[])
+            .compose(&task, &base, &baseline, &[], &[], Default::default())
             .await
             .unwrap()
             .kept,

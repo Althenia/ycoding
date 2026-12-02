@@ -188,7 +188,9 @@ pub async fn world() -> PromptWorld {
 
 pub async fn effective_prompt(world: &PromptWorld, session: &str, agent_id: &str) -> String {
     let session_id = id(session);
-    let agent = agent::builtin::catalog(world.context.configuration.roots(), Scope::Bound)
+    let roots = world.context.configuration.roots();
+    roots.seed_user_prompts().unwrap();
+    let agent = agent::builtin::catalog(roots, Scope::Bound)
         .unwrap()
         .into_iter()
         .find(|agent| agent.id == agent_id.into())

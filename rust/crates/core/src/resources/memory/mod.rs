@@ -100,6 +100,7 @@ pub struct RepositoryInfo {
     pub common_directory: PathBuf,
     pub worktrees: Vec<PathBuf>,
 }
+#[derive(Clone)]
 pub struct Options {
     pub directory: PathBuf,
     pub home: PathBuf,

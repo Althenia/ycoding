@@ -168,6 +168,8 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         durable("session.compaction.failed", 1),
         durable("session.usage.recorded", 1),
         durable("session.provider.request.recorded", 1),
+        durable("session.harness.before", 1),
+        durable("session.harness.after", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
     ]);
@@ -185,6 +187,8 @@ pub fn all_event_types() -> Vec<LosslessString> {
         [
             "session.usage.recorded",
             "session.provider.request.recorded",
+            "session.harness.before",
+            "session.harness.after",
             "session.profile.bound",
             "session.guardrail.approved",
         ]
@@ -319,6 +323,8 @@ fn all_definitions() -> Vec<crate::event::Definition> {
     result.extend([
         durable("session.usage.recorded", 1),
         durable("session.provider.request.recorded", 1),
+        durable("session.harness.before", 1),
+        durable("session.harness.after", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
     ]);
@@ -600,6 +606,11 @@ fn canonical_field(
         ("session.recall.recorded", "outcome") => canonical::<recall::Outcome>(value, path),
         ("session.recall.recorded", "abstention") => canonical::<recall::Abstention>(value, path),
         ("session.recall.recorded", "items") => canonical::<recall::Items>(value, path),
+        ("session.harness.before" | "session.harness.after", "runID") => {
+            harness::identifier(value, path)?;
+            canonical::<crate::event::Id>(value, path)
+        }
+        ("session.harness.after", "outcome") => canonical::<harness::RunOutcome>(value, path),
         ("session.harness.evaluated", "stage") => canonical::<harness::Stage>(value, path),
         ("session.harness.evaluated", "mode") => canonical::<harness::Mode>(value, path),
         ("session.harness.probed", "outcome") => {
@@ -846,6 +857,8 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("injectedTokens", false),
             ("budgetTokens", true),
         ],
+        "session.harness.before" => &[("sessionID", false), ("runID", false)],
+        "session.harness.after" => &[("sessionID", false), ("runID", false), ("outcome", false)],
         "session.lifecycle.recorded" => &[
             ("sessionID", false),
             ("step", false),

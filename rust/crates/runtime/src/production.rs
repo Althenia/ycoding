@@ -118,6 +118,8 @@ pub(crate) struct Prepared {
     disk: Arc<config::Configuration>,
     models: Arc<model::Resolver>,
     builtin_agents: agent::Service,
+    repository: Option<git::Repository>,
+    repository_resources: Option<std::path::PathBuf>,
     skills: Arc<tokio::sync::Mutex<skill::Service>>,
     refresh: reference::Refresh,
     models_updated: watch::Receiver<u64>,
@@ -459,7 +461,8 @@ impl Core {
                 )
             })),
         ));
-        let configuration = factory.configuration(&global)?;
+        // Location composition resolves prompts with the repository layer available.
+        let configuration = factory.configuration_with_agents(&global, Vec::new())?;
         let sessions = Service::new(client.clone());
         reconcile(&sessions, &client).await?;
         let keep_awake = ycoding_core::platform::keep_awake::Service::open(
@@ -1387,7 +1390,6 @@ impl Factory {
                     .insert("apiKey".into(), JsonValue::String(key.as_str().into()));
             }
         }
-        let configuration = self.configuration(&disk)?;
         let path = |text: &LosslessString| {
             text.to_utf8()
                 .map(std::path::PathBuf::from)
@@ -1395,6 +1397,13 @@ impl Factory {
         };
         let location_directory = path(directory)?;
         let roots = &self.options.roots;
+        let repository = self
+            .git
+            .discover(&location_directory)
+            .map_err(|_| unavailable("Location repository"))?;
+        let repository_resources = repository_resource_path(roots, repository.as_ref())?;
+        let builtin_agents = self.builtin_agents_at(repository_resources.as_deref())?;
+        let configuration = self.configuration_with_agents(&disk, builtin_agents.clone())?;
         let skills = skill::Service::from_entries(
             &disk.entries,
             &location_directory,
@@ -1406,7 +1415,9 @@ impl Factory {
             configuration,
             disk,
             models: Arc::new(model::Resolver::new(catalog)),
-            builtin_agents: agent::Service::new(self.builtin_agents()?),
+            builtin_agents: agent::Service::new(builtin_agents),
+            repository,
+            repository_resources,
             skills: Arc::new(tokio::sync::Mutex::new(skills)),
             refresh: if force {
                 reference::Refresh::Fetch
@@ -1418,28 +1429,41 @@ impl Factory {
         })
     }
 
+    #[cfg(test)]
     fn builtin_agents(&self) -> Result<Vec<ycoding_core::ycoding_schema::agent::Info>, Failure> {
-        let mut builtins = agent::builtin::catalog(
+        self.builtin_agents_at(None)
+    }
+
+    fn builtin_agents_at(
+        &self,
+        repository: Option<&std::path::Path>,
+    ) -> Result<Vec<ycoding_core::ycoding_schema::agent::Info>, Failure> {
+        let mut builtins = agent::builtin::catalog_with_repository(
             &self.options.roots,
             ycoding_core::ycoding_schema::session_scope::Scope::Bound,
+            repository,
         )
-        .map_err(|_| unavailable("built-in agent catalog"))?;
+        .map_err(|error| Failure::Unavailable(format!("built-in agent catalog: {error}")))?;
         if self.globals.meetings.enabled() {
             builtins.push(ycoding_core::session::analysis::analysis_agent());
         }
         Ok(builtins)
     }
 
+    #[cfg(test)]
     fn configuration(&self, disk: &config::Configuration) -> Result<Configuration, Failure> {
+        self.configuration_with_agents(disk, self.builtin_agents()?)
+    }
+
+    fn configuration_with_agents(
+        &self,
+        disk: &config::Configuration,
+        builtin_agents: Vec<ycoding_core::ycoding_schema::agent::Info>,
+    ) -> Result<Configuration, Failure> {
         let roots = &self.options.roots;
         let agents = Arc::new(
-            agent::Service::from_entries(
-                &disk.entries,
-                &roots.home,
-                self.builtin_agents()?,
-                &mut vec![],
-            )
-            .map_err(|_| unavailable("agent configuration"))?,
+            agent::Service::from_entries(&disk.entries, &roots.home, builtin_agents, &mut vec![])
+                .map_err(|_| unavailable("agent configuration"))?,
         );
         let mut limits = Limits {
             hard_review_expiry: Duration::from_secs(
@@ -1542,38 +1566,34 @@ impl Factory {
                 .to_utf8()
                 .map_err(|_| unavailable("Project directory"))?,
         );
-        let repository = self
-            .git
-            .discover(&directory)
-            .map_err(|_| unavailable("Location repository"))?;
+        let repository = prepared.repository.clone();
         let semantic = ycoding_core::resources::recall::semantic::Semantic::new(
             ycoding_core::resources::recall::semantic::Config::new(roots.data.join("models"), None),
         );
-        let memory = Arc::new(
-            memory::Service::new(memory::Options {
-                directory: directory.clone(),
-                home: roots.home.clone(),
-                data: roots.data.clone(),
-                repository: repository
-                    .as_ref()
-                    .map(|repository| {
-                        Ok(memory::Repository {
-                            directory: repository.worktree.clone(),
-                            common_directory: repository.common_directory.clone(),
-                            worktrees: ycoding_core::platform::worktree::list(
-                                &self.git, repository,
-                            )
+        let memory_options = memory::Options {
+            directory: directory.clone(),
+            home: roots.home.clone(),
+            data: roots.data.clone(),
+            repository: repository
+                .as_ref()
+                .map(|repository| {
+                    Ok(memory::Repository {
+                        directory: repository.worktree.clone(),
+                        common_directory: repository.common_directory.clone(),
+                        worktrees: ycoding_core::platform::worktree::list(&self.git, repository)
                             .map_err(|_| unavailable("repository worktrees"))?
                             .into_iter()
                             .map(|worktree| worktree.directory)
                             .collect(),
-                        })
                     })
-                    .transpose()?,
-                limits: memory::Limits::from_configuration(&prepared.disk),
-            })
-            .map_err(|_| unavailable("workspace memory"))?
-            .with_semantic(semantic.clone()),
+                })
+                .transpose()?,
+            limits: memory::Limits::from_configuration(&prepared.disk),
+        };
+        let memory = Arc::new(
+            memory::Service::new(memory_options.clone())
+                .map_err(|_| unavailable("workspace memory"))?
+                .with_semantic(semantic.clone()),
         );
         let mcp_owner = match previous {
             Some(previous) => previous.mcp_owner.clone(),
@@ -1802,7 +1822,8 @@ impl Factory {
                 .map_err(|_| unavailable("compaction configuration"))?;
             let harness = ycoding_core::session::harness_config::resolve(prepared.disk.values("harness"))
                 .map_err(|_| unavailable("harness configuration"))?
-                .filter(|harness| harness.settings.mode != ycoding_core::harness::Mode::Disabled);
+                .filter(ycoding_core::session::harness_config::Resolved::active);
+            let repository_resources = prepared.repository_resources.clone();
             let attachments = Arc::new(
                 attachment_store::Store::new(roots.data.clone())
                     .map_err(|_| unavailable("managed attachments"))?,
@@ -2036,6 +2057,7 @@ impl Factory {
                 home: roots.home.clone(),
                 directory: directory.clone(),
                 references: (*references).clone(),
+                repository_resources,
             });
             let agents = services.agents.clone();
             agents.publish(post.agents(&resources.agents)?);
@@ -2167,6 +2189,10 @@ impl Factory {
                 .transpose()
                 .map_err(|_| unavailable("Session tool registration"))?;
             let instruction_context = ycoding_core::session::instruction_assembly::Context {
+                system_prompt_paths: Some(ycoding_core::session::generate::SystemPromptPaths {
+                    configuration: roots.config.clone(),
+                    repository: prepared.repository_resources.clone(),
+                }),
                 configuration: prepared.disk.clone(),
                 registry: registry.clone(),
                 skills: skills.clone(),
@@ -2236,7 +2262,9 @@ impl Factory {
                 Some(refresh) => runner.with_refresh(refresh),
                 None => runner,
             };
-            if let Some(harness) = harness {
+            if let Some(harness) = harness
+                && let Some((harness_directory, versions)) = harness_versions(roots, repository.as_ref())?
+            {
                 let store = Service::new(self.client.clone());
                 let dependencies = ycoding_core::session::helper_generation::Dependencies {
                     store: store.clone(),
@@ -2247,7 +2275,22 @@ impl Factory {
                     feed: self.events.clone(),
                     location: reference.clone(),
                 };
-                let engine = Arc::new(ycoding_core::harness::Engine::new(
+                let experience_path = harness_directory.join("experience");
+                let experience_limits = memory::Limits {
+                    path: Some(experience_path
+                        .to_str()
+                        .ok_or_else(|| unavailable("harness experience path"))?
+                        .to_owned()),
+                    ..memory_options.limits.clone()
+                };
+                let experience_memory = Arc::new(
+                    memory::Service::new(memory::Options {
+                        limits: experience_limits,
+                        ..memory_options
+                    })
+                    .map_err(|_| unavailable("harness experience store"))?,
+                );
+                let engine = ycoding_core::harness::Engine::new(
                     harness.settings,
                     ycoding_core::harness::Parts {
                         proposer: Arc::new(ycoding_core::session::harness_proposer::Service::new(
@@ -2257,22 +2300,35 @@ impl Factory {
                             dependencies,
                             self.globals.clock.clone(),
                         )),
-                        versions: Arc::new(ycoding_core::harness::FileVersions::new(
-                            roots.data.join("harness"),
-                        )),
-                        experiences: Arc::new(ycoding_core::harness::MemoryExperiences::new(
-                            memory.clone(),
-                            ycoding_core::resources::memory::Scope::Repository,
-                        )),
+                        versions: Arc::new(versions),
+                        experiences: Arc::new(
+                            ycoding_core::harness::MemoryExperiences::new(
+                                experience_memory,
+                                memory::Scope::Repository,
+                            )
+                            .with_previous_service(memory.clone()),
+                        ),
                         events: Arc::new(ycoding_core::session::harness_events::Emitter::spawn(
                             store,
                             self.globals.clock.clone(),
                         )),
                     },
-                ));
+                ).with_composition_verification().with_operator_approvals(roots.state.clone());
+                #[cfg(target_os = "linux")]
+                let engine = if prepared.disk.capabilities.allows_instruction(
+                    &roots.config.join("AGENTS.md").to_string_lossy().as_ref().into(),
+                    ycoding_core::resources::config::capabilities::InstructionSource::Global,
+                ) {
+                    let key = harness_directory.parent().and_then(|path| path.file_name())
+                        .and_then(|name| name.to_str())
+                        .ok_or_else(|| unavailable("harness repository identity"))?;
+                    engine.with_canonical_agents(roots.clone(), key.to_owned())
+                } else {
+                    engine
+                };
                 runner.install_harness(
                     ycoding_core::session::runner::harness_hooks::Hooks {
-                        controller: engine,
+                        controller: Arc::new(engine),
                         ceiling: harness.ceiling,
                     },
                 );
@@ -2520,6 +2576,44 @@ impl Factory {
     }
 }
 
+fn harness_versions(
+    roots: &config::Roots,
+    repository: Option<&git::Repository>,
+) -> Result<Option<(std::path::PathBuf, ycoding_core::harness::FileVersions)>, Failure> {
+    repository
+        .map(|repository| {
+            let key = ycoding_core::platform::worktree::repository_key(
+                repository,
+                "harness",
+                &repository.worktree,
+            )
+            .map_err(|_| unavailable("harness repository key"))?;
+            let directory = roots.data.join("repositories").join(&key).join("harness");
+            let versions = ycoding_core::harness::FileVersions::new(directory.clone())
+                .with_previous_directory(roots.state.join("harness").join(&key))
+                .with_previous_directory(roots.data.join("harness").join(key));
+            Ok((directory, versions))
+        })
+        .transpose()
+}
+
+fn repository_resource_path(
+    roots: &config::Roots,
+    repository: Option<&git::Repository>,
+) -> Result<Option<std::path::PathBuf>, Failure> {
+    repository
+        .map(|repository| {
+            ycoding_core::platform::worktree::repository_key(
+                repository,
+                "repository resources",
+                &repository.worktree,
+            )
+            .map(|key| roots.config.join("repos").join(key))
+            .map_err(|_| unavailable("repository resource key"))
+        })
+        .transpose()
+}
+
 impl Factory {
     fn forward_plugin_events(
         &self,
@@ -2573,6 +2667,10 @@ impl Factory {
                         }
                         for extension in &extensions {
                             let _ = extension.publish_feed(item, &reference);
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Err(reason) = activation.publish_rust_event(item, &reference).await {
+                            tracing::warn!(?reason, "Rust plugin event dispatch refused");
                         }
                     }
                 }
@@ -3721,12 +3819,22 @@ struct ConfigurationStage {
     home: std::path::PathBuf,
     directory: std::path::PathBuf,
     references: reference::Service,
+    repository_resources: Option<std::path::PathBuf>,
 }
 
 impl ConfigurationStage {
+    fn resource_entries(&self) -> Vec<config::Entry> {
+        self.repository_resources
+            .iter()
+            .cloned()
+            .map(config::Entry::Directory)
+            .chain(self.disk.entries.iter().cloned())
+            .collect()
+    }
+
     fn agents(&self, transformed: &agent::Service) -> Result<agent::Service, Failure> {
         let mut configured = agent::Service::from_entries(
-            &self.disk.entries,
+            &self.resource_entries(),
             &self.home,
             transformed.list().into_iter().cloned().collect(),
             &mut vec![],
@@ -3751,7 +3859,7 @@ impl ConfigurationStage {
         let mut configured = transformed.clone();
         configured.event_source = Default::default();
         configured
-            .configure(&self.disk.entries, &self.directory, &self.home)
+            .configure(&self.resource_entries(), &self.directory, &self.home)
             .map_err(|_| unavailable("skill configuration"))?;
         Ok(configured)
     }

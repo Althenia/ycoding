@@ -35,6 +35,317 @@ const MODELS: &str = r#"{"openai":{"id":"openai","name":"OpenAI","api":"http://1
 
 static FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+#[tokio::test]
+async fn harness_versions_use_the_xdg_repository_path() {
+    use std::fs;
+    use ycoding_core::{
+        harness::{Component, Edit, FileVersions, Op, Origin, Version, Versions, rules},
+        platform::worktree,
+    };
+
+    struct DataDir(PathBuf);
+    impl Drop for DataDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-production-harness-{}-{}",
+        std::process::id(),
+        FIXTURE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = DataDir(root);
+    let data = root.0.join("custom-data");
+    let state = root.0.join("custom-state");
+    let roots = config::Roots::runtime(
+        &root.0.join("home"),
+        &root.0,
+        &BTreeMap::from([
+            ("XDG_DATA_HOME".into(), data.to_str().unwrap().into()),
+            ("XDG_STATE_HOME".into(), state.to_str().unwrap().into()),
+        ]),
+    )
+    .unwrap();
+    let repository = |checkout: &str, git_dir: &str, common_dir: &str| {
+        let repository = git::Repository {
+            worktree: root.0.join(checkout),
+            git_directory: root.0.join(git_dir),
+            common_directory: root.0.join(common_dir),
+        };
+        fs::create_dir_all(&repository.worktree).unwrap();
+        fs::create_dir_all(&repository.git_directory).unwrap();
+        repository
+    };
+    let primary = repository("one", "one/.git", "one/.git");
+    let linked = repository("linked", "one/.git/worktrees/linked", "linked/../one/.git");
+    let other = repository("two", "two/.git", "two/.git");
+    let genesis = rules::genesis();
+    let child = |key: &str| {
+        let edits = vec![Edit {
+            component: Component::SystemPrompt,
+            key: key.into(),
+            op: Op::Set("Synthetic guidance".into()),
+            origin: Origin::General,
+            rationale: "Storage isolation".into(),
+        }];
+        let harness = rules::apply(&genesis.harness, &edits);
+        Version {
+            id: rules::identify(Some(&genesis.id), &harness),
+            parent: Some(genesis.id.clone()),
+            harness,
+            edits,
+            ..genesis.clone()
+        }
+    };
+    let harness_root = data.join("ycoding/harness");
+    let state_root = state.join("ycoding/harness");
+    let unscoped = FileVersions::new(&harness_root);
+    let unscoped_version = child("unscoped");
+    unscoped
+        .publish(unscoped_version.clone(), &genesis.id)
+        .await
+        .unwrap();
+
+    let destination = worktree::managed_destination(&roots.data, &primary, "probe").unwrap();
+    let key = destination.parent().unwrap().file_name().unwrap();
+    let legacy = FileVersions::new(harness_root.join(key));
+    let previous_data = child("previous-data");
+    legacy
+        .publish(previous_data.clone(), &genesis.id)
+        .await
+        .unwrap();
+    let previous = child("previous-state");
+    let state_store = FileVersions::new(state_root.join(key));
+    state_store
+        .publish(previous.clone(), &genesis.id)
+        .await
+        .unwrap();
+
+    let (current_directory, store) = harness_versions(&roots, Some(&primary)).unwrap().unwrap();
+    assert_eq!(
+        current_directory,
+        data.join("ycoding/repositories").join(key).join("harness")
+    );
+    assert_eq!(store.current().await.unwrap(), previous);
+    assert!(store.get(&unscoped_version.id).await.unwrap().is_none());
+    let mut scoped_version = child("scoped");
+    scoped_version.parent = Some(previous.id.clone());
+    scoped_version.id = rules::identify(scoped_version.parent.as_ref(), &scoped_version.harness);
+    store
+        .publish(scoped_version.clone(), &previous.id)
+        .await
+        .unwrap();
+
+    let (linked_directory, linked_store) =
+        harness_versions(&roots, Some(&linked)).unwrap().unwrap();
+    assert_eq!(linked_directory, current_directory);
+    assert_eq!(linked_store.current().await.unwrap(), scoped_version);
+    let (other_directory, other_store) = harness_versions(&roots, Some(&other)).unwrap().unwrap();
+    assert_ne!(other_directory, current_directory);
+    assert_eq!(other_store.current().await.unwrap(), genesis);
+    assert!(other_store.get(&scoped_version.id).await.unwrap().is_none());
+    assert!(harness_versions(&roots, None).unwrap().is_none());
+
+    assert_eq!(
+        fs::read_to_string(current_directory.join("current")).unwrap(),
+        scoped_version.id.0
+    );
+    assert_eq!(
+        linked_store.get(&previous.id).await.unwrap(),
+        Some(previous.clone())
+    );
+    assert_eq!(legacy.current().await.unwrap(), previous_data);
+    assert_eq!(state_store.current().await.unwrap(), previous);
+    assert_eq!(unscoped.current().await.unwrap(), unscoped_version);
+}
+
+#[tokio::test]
+async fn repository_resource_layers_keep_configured_and_noncolliding_resources() {
+    let fixture = fixture(r#"{"harness":{"enabled":false}}"#, "{}");
+    let roots = &fixture.factory.options.roots;
+    let directory = roots.home.join("project");
+    let git_directory = directory.join(".git");
+    std::fs::create_dir_all(&git_directory).unwrap();
+    let repository = git::Repository {
+        worktree: directory.clone(),
+        git_directory: git_directory.clone(),
+        common_directory: git_directory,
+    };
+    let repository_resources = repository_resource_path(roots, Some(&repository))
+        .unwrap()
+        .unwrap();
+    std::fs::create_dir_all(repository_resources.join("prompts")).unwrap();
+    for name in ["main.md", "child.md"] {
+        std::fs::remove_file(roots.config.join("prompts").join(name)).unwrap();
+    }
+    for (root, name, text) in [
+        (&roots.config, "project.md", "Configured project guidance"),
+        (
+            &repository_resources,
+            "project.md",
+            "Repository project guidance",
+        ),
+        (&repository_resources, "main.md", "Repository main guidance"),
+        (
+            &repository_resources,
+            "child.md",
+            "Repository child guidance",
+        ),
+        (&roots.config, "decision.md", "Configured decision guidance"),
+    ] {
+        std::fs::write(root.join("prompts").join(name), text).unwrap();
+    }
+    for (root, names) in [
+        (&repository_resources, ["shared", "repo-only"]),
+        (&roots.config, ["shared", "config-only"]),
+    ] {
+        std::fs::create_dir_all(root.join("agents")).unwrap();
+        for name in names {
+            let skill = root.join("skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name}\n---\n{name}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("agents").join(format!("{name}.md")),
+                format!("Resource from {}", root.display()),
+            )
+            .unwrap();
+        }
+    }
+    let disk = config::Configuration::load(config::LoadOptions {
+        directory: directory.clone(),
+        roots: roots.clone(),
+        project: true,
+        file: None,
+        content: None,
+        env: BTreeMap::new(),
+    })
+    .unwrap();
+    let stage = ConfigurationStage {
+        disk: Arc::new(disk),
+        directory,
+        home: roots.home.clone(),
+        references: reference::Service::from_infos(vec![]),
+        repository_resources: Some(repository_resources.clone()),
+    };
+    let skills = stage
+        .skills(&skill::Service::new(&roots.cache))
+        .unwrap()
+        .list()
+        .await
+        .unwrap();
+    assert_eq!(skills.len(), 3);
+    let agents = stage
+        .agents(&agent::Service::new(
+            fixture
+                .factory
+                .builtin_agents_at(Some(&repository_resources))
+                .unwrap(),
+        ))
+        .unwrap();
+    for name in ["god", "occam"] {
+        assert!(
+            agents.get(&name.into()).is_some(),
+            "missing built-in {name}"
+        );
+    }
+    let prompt = |name: &str| {
+        agents
+            .get(&name.into())
+            .unwrap()
+            .system
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .unwrap()
+    };
+    for name in ["god", "occam"] {
+        assert!(prompt(name).starts_with("Configured project guidance\n\n"));
+        assert!(!prompt(name).contains("Repository project guidance"));
+    }
+    assert!(prompt("god").ends_with("Repository main guidance"));
+    assert!(prompt("occam").ends_with("Repository child guidance"));
+    assert_eq!(prompt("decision"), "Configured decision guidance");
+    for (name, root) in [
+        ("shared", &roots.config),
+        ("repo-only", &repository_resources),
+        ("config-only", &roots.config),
+    ] {
+        let winner = skills.iter().find(|skill| skill.id == name.into()).unwrap();
+        assert_eq!(
+            winner.location.as_lossless().as_str(),
+            root.join("skills").join(name).join("SKILL.md").to_str()
+        );
+        let winner = agents.get(&name.into()).unwrap();
+        assert!(
+            winner
+                .system
+                .as_ref()
+                .and_then(|system| system.as_str())
+                .unwrap()
+                .contains(&format!("Resource from {}", root.display()))
+        );
+    }
+    assert!(!roots.state.join("harness").exists());
+}
+
+#[test]
+fn native_markdown_guardrails_evaluate_with_adaptation_off() {
+    use ycoding_core::{process::guardrails::classify, tools::policy::Effect};
+
+    let fixture = fixture(r#"{"harness":{"enabled":false}}"#, "{}");
+    let roots = &fixture.factory.options.roots;
+    let directory = roots.home.join("project");
+    let target = |file: &str| directory.join(file).to_string_lossy().into_owned();
+    for (id, decision, file) in [
+        ("fixture-allow", "allow", "allowed.txt"),
+        ("fixture-deny", "deny", "protected.txt"),
+    ] {
+        std::fs::write(
+            roots.config.join("guardrails").join(format!("{id}.md")),
+            format!(
+                "---\nid: {id}\nenabled: true\ndecision: {decision}\nactions: [write]\nresources: [\"{}\"]\nreason: Scoped rule\npriority: 5\n---\nExplanatory text\n",
+                target(file)
+            ),
+        )
+        .unwrap();
+    }
+    let disk = config::Configuration::load(config::LoadOptions {
+        directory: directory.clone(),
+        roots: roots.clone(),
+        project: true,
+        file: None,
+        content: None,
+        env: BTreeMap::new(),
+    })
+    .unwrap();
+    let layers = tools::guardrails(&disk)();
+    let paths = Paths {
+        workdir: directory.to_string_lossy().as_ref().into(),
+        project: directory.to_string_lossy().as_ref().into(),
+        home: roots.home.to_string_lossy().as_ref().into(),
+        tmpdir: None,
+        trusted_paths: vec![],
+    };
+    let classify_file = |name| classify("write", &[target(name).as_str().into()], &paths, &layers);
+    assert_eq!(classify_file("allowed.txt").effect, Effect::Allow);
+    assert_eq!(
+        classify_file("allowed.txt").rule_ids,
+        ["fixture-allow".into()]
+    );
+    assert_eq!(classify_file("protected.txt").effect, Effect::Deny);
+    assert_eq!(
+        classify_file("protected.txt").rule_ids,
+        ["fixture-deny".into()]
+    );
+    assert!(classify_file("unmatched.txt").rule_ids.is_empty());
+}
+
 #[test]
 fn location_policy_events_publish_once_with_the_owned_location() {
     let f = fixture("{}", "{}");

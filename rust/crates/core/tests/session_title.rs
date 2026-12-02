@@ -331,16 +331,13 @@ fn system_text(body: &JsonValue) -> String {
 
 #[tokio::test]
 async fn the_title_request_sends_the_shared_line_once_in_its_effective_system() {
-    let catalog = agent::builtin::catalog(
-        &ycoding_core::resources::config::Roots::runtime(
-            std::path::Path::new("/home/fixture"),
-            std::path::Path::new("/tmp"),
-            &std::collections::BTreeMap::new(),
-        )
-        .unwrap(),
-        ycoding_schema::session_scope::Scope::Bound,
-    )
+    let roots = ycoding_core::resources::config::Roots::development(&std::env::temp_dir().join(
+        format!("ycoding-session_title-prompts-{}", std::process::id()),
+    ))
     .unwrap();
+    roots.seed_user_prompts().unwrap();
+    let catalog =
+        agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound).unwrap();
     let builtin = catalog
         .into_iter()
         .find(|agent| agent.id.as_str() == Some("title"))

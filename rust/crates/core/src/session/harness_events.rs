@@ -3,9 +3,47 @@ use crate::harness::{Detail, Event, Events, Mode, Stage};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use ycoding_schema::{
-    JsonValue, LosslessString, ObjectEncoder, harness as schema, schema::NonNegativeInt,
+    JsonValue, LosslessString, ObjectEncoder, event, harness as schema, schema::NonNegativeInt,
+    session,
 };
-use ycoding_store::{Error, session::NewEvent};
+use ycoding_store::{Error, Receipt, session::NewEvent};
+
+pub(super) fn record_lifecycle(
+    store: &Service,
+    session: &session::Id,
+    run: &event::Id,
+    now: i64,
+    outcome: Option<schema::RunOutcome>,
+) -> Result<Receipt<()>, Error> {
+    let event = NewEvent {
+        id: match outcome {
+            None => run.clone(),
+            Some(_) => projector::random_event_id()?,
+        }
+        .as_lossless()
+        .clone(),
+        aggregate_id: session.as_lossless().clone(),
+        created: now,
+        type_: if outcome.is_some() {
+            "session.harness.after.1"
+        } else {
+            "session.harness.before.1"
+        }
+        .into(),
+        data: ObjectEncoder::new()
+            .field("sessionID", session)
+            .field("runID", run)
+            .optional("outcome", &outcome)
+            .finish(),
+    };
+    store.client.submit_owned(
+        move |tx| {
+            projector::append(tx, &event)?;
+            Ok(())
+        },
+        |_| {},
+    )
+}
 
 fn stage(stage: Stage) -> schema::Stage {
     match stage {
@@ -61,6 +99,7 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
         )))
     };
     match &event.detail {
+        Detail::CanonicalAdopted => evaluated(0, false, None),
         Detail::Skipped(reason) => {
             let reason = match reason.as_str() {
                 known @ ("disabled"
@@ -70,7 +109,11 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
                 | "no-probe-results"
                 | "no-improvement"
                 | "no-change"
-                | "conflict") => known,
+                | "conflict"
+                | "canonical-approval-required"
+                | "canonical-conflict"
+                | "canonical-unavailable"
+                | "canonical-unsupported") => known,
                 value if value.starts_with("conflict: ") => "conflict",
                 _ => "unknown",
             };

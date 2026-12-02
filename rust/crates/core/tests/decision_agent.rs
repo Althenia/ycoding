@@ -1329,16 +1329,13 @@ fn system_text(body: &Value) -> String {
 #[tokio::test]
 async fn every_decision_agent_sends_the_shared_line_once_in_its_effective_system() {
     use ycoding_schema::guardrail::Authority::Yolo;
-    let catalog = agent::builtin::catalog(
-        &ycoding_core::resources::config::Roots::runtime(
-            std::path::Path::new("/home/fixture"),
-            std::path::Path::new("/tmp"),
-            &std::collections::BTreeMap::new(),
-        )
-        .unwrap(),
-        ycoding_schema::session_scope::Scope::Bound,
-    )
+    let roots = ycoding_core::resources::config::Roots::development(&std::env::temp_dir().join(
+        format!("ycoding-decision_agent-prompts-{}", std::process::id()),
+    ))
     .unwrap();
+    roots.seed_user_prompts().unwrap();
+    let catalog =
+        agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound).unwrap();
     for mode in [Mode::Anthropic, Mode::Responses] {
         for (purpose, authority, key, agent, label) in [
             (None, None, None, "decision", None),

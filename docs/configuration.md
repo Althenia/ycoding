@@ -63,6 +63,8 @@ The server-hosted remote connector writes warning-level diagnostics to the activ
 
 When `$XDG_CONFIG_HOME` is `~/.config`, the global JSONC source is `~/.config/ycoding/ycoding.jsonc`. Compaction helper selection reads the merged runtime configuration from this normal discovery chain; it does not use a separate helper-only configuration file.
 
+On first startup the native runtime creates a minimal `ycoding.jsonc` and the standard `agents/`, `commands/`, `guardrails/`, `plugins/`, `prompts/` and `skills/` directories in the global config root. A new config root receives the fundamental role prompt files from versioned seed assets. Existing files are kept and ordinary startup does not restore deleted prompt files. Startup without a `harness` object leaves adaptation off.
+
 ## Runtime configuration discovery and precedence
 
 Configuration entries are assembled from lowest to highest priority. For scalar values, the latest document that defines the field wins. Agents, commands, providers, plugins, permissions, and similar domains apply their own ordered merge behavior.
@@ -551,7 +553,7 @@ The MCP shape where server names appear directly under `mcp` is also rejected. U
 | `plugins`               | array                                 | Ordered plugin additions, options, and removals.                                                      |
 | `providers`             | record                                | Provider and model overrides.                                                                         |
 | `memory`                | object                                | On-demand workspace knowledge enablement, base path, and concept/bundle limits.                       |
-| `harness`               | object                                | Recursive harness adaptation: `mode`, probe budgets and the authorization ceiling. Absent or `"mode": "disabled"` runs no harness work. See [harness.md](./harness.md#configuration). |
+| `harness`               | object                                | Recursive harness adaptation: `enabled`, `mode`, probe budgets and the authorization ceiling. Omit the object, set `"enabled": false`, or select `"mode": "disabled"` to turn adaptation off. See [harness.md](./harness.md#configuration). |
 | `efficiency`            | object                                | Helper-model, prompt-cache, and provider-continuation policy.                                         |
 | `image_analyzer`        | object                                | Image analysis fallback for text-only models.                                                         |
 | `experimental`          | object                                | Subagent depth and resource policies.                                                                 |

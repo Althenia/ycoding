@@ -252,6 +252,17 @@ jobs:
         working-directory: packages/cli
         run: bun run script/build.ts --single
 
+      - name: Verify confined Rust plugin initialization
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/harness-delivery-v'
+        timeout-minutes: 5
+        run: |
+          if [[ ! -x /usr/bin/bwrap ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          target=$(cargo metadata --locked --manifest-path rust/Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
+          ./script/test-harness-plugin-linux.sh "$target/release/ycoding-runtime"
+
       - name: Setup Node build runtime
         if: always() && needs.build-inputs.outputs.native != 'false'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0

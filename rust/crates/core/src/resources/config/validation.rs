@@ -417,6 +417,7 @@ const ROOT: Shape = Shape::Object(&[
     optional(
         "harness",
         Shape::Object(&[
+            optional("enabled", Shape::Bool),
             optional(
                 "mode",
                 Shape::Enum(&["adaptive", "parallel", "sequential", "disabled"]),

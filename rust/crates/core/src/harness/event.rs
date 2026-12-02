@@ -3,6 +3,7 @@ use super::{Mode, Stage, VersionId};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Detail {
     Skipped(String),
+    CanonicalAdopted,
     Baseline {
         signals: u32,
         insufficient: bool,

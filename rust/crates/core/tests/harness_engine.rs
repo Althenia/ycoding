@@ -12,8 +12,8 @@ use ycoding_core::{
         Applicability, Basis, Budget, Candidate, Ceiling, Change, Completion, Component,
         Composition, Contrast, Controller, Detail, Edit, Engine, Error, Event, Events, Evidence,
         Execution, Experience, Experiences, FileVersions, Harness, MemoryExperiences, Mode,
-        Observation, Op, Origin, Outcome, Parts, Pending, Prober, Proposer, Replay, Settings,
-        Signal, Stage, Strategy, Task, Version, VersionId, Versions, rules,
+        Observation, Op, Origin, Outcome, Parts, Pending, PriorEvidence, Prober, Proposer, Replay,
+        Settings, Signal, Stage, Strategy, Task, Version, VersionId, Versions, rules,
     },
     resources::memory::{
         Limits, Options, Repository, Scope, Service,
@@ -88,8 +88,10 @@ type Proposals = Box<dyn Fn(&Version) -> Vec<Candidate> + Send + Sync>;
 
 struct Proposing {
     candidates: Proposals,
+    composition: Option<Composition>,
     reflection: Vec<Experience>,
     proposed: Mutex<Vec<(usize, usize)>>,
+    earlier_probes: Mutex<Vec<usize>>,
     reflected: AtomicUsize,
 }
 
@@ -99,10 +101,14 @@ impl Proposer for Proposing {
         _task: &Task,
         base: &Version,
         _baseline: &Execution,
-        lessons: &[Experience],
+        prior: PriorEvidence<'_>,
         count: usize,
     ) -> Pending<'_, Vec<Candidate>> {
-        self.proposed.lock().unwrap().push((count, lessons.len()));
+        self.proposed
+            .lock()
+            .unwrap()
+            .push((count, prior.lessons.len()));
+        self.earlier_probes.lock().unwrap().push(prior.probes.len());
         let candidates = (self.candidates)(base);
         Box::pin(async move { Ok(candidates) })
     }
@@ -113,12 +119,16 @@ impl Proposer for Proposing {
         _baseline: &Execution,
         _probes: &[Execution],
         candidates: &[Candidate],
+        _prior: PriorEvidence<'_>,
     ) -> Pending<'_, Composition> {
-        let edits = candidates
-            .iter()
-            .flat_map(|candidate| candidate.edits.clone())
-            .collect::<Vec<_>>();
-        Box::pin(async move { Ok(win(&edits)) })
+        let composition = self.composition.clone().unwrap_or_else(|| {
+            let edits = candidates
+                .iter()
+                .flat_map(|candidate| candidate.edits.clone())
+                .collect::<Vec<_>>();
+            win(&edits)
+        });
+        Box::pin(async move { Ok(composition) })
     }
     fn reflect(
         &self,
@@ -136,6 +146,7 @@ impl Proposer for Proposing {
 struct Probing {
     baseline: Execution,
     tokens: u64,
+    results: Mutex<HashMap<String, Result<Execution, Error>>>,
     baselines: AtomicUsize,
     probed: Mutex<Vec<(String, Budget)>>,
     in_flight: AtomicUsize,
@@ -167,7 +178,11 @@ impl Prober for Probing {
             self.widest.fetch_max(now, Ordering::SeqCst);
             tokio::task::yield_now().await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            Ok(execution(&id, Outcome::Completed, self.tokens, 10, vec![]))
+            self.results
+                .lock()
+                .unwrap()
+                .remove(&id)
+                .unwrap_or_else(|| Ok(execution(&id, Outcome::Completed, self.tokens, 10, vec![])))
         })
     }
 }
@@ -307,6 +322,8 @@ struct Setup {
     baseline: Execution,
     tokens: u64,
     candidates: Proposals,
+    composition: Option<Composition>,
+    results: HashMap<String, Result<Execution, Error>>,
     reflection: Vec<Experience>,
     lessons: Vec<Experience>,
     rival: Option<Version>,
@@ -320,6 +337,8 @@ impl Setup {
             baseline: failing(),
             tokens: 10,
             candidates,
+            composition: None,
+            results: HashMap::new(),
             reflection: vec![],
             lessons: vec![],
             rival: None,
@@ -333,13 +352,16 @@ impl Setup {
         let events = Arc::new(Recorder(Mutex::default()));
         let proposing = Arc::new(Proposing {
             candidates: self.candidates,
+            composition: self.composition,
             reflection: self.reflection,
             proposed: Mutex::default(),
+            earlier_probes: Mutex::default(),
             reflected: AtomicUsize::new(0),
         });
         let probing = Arc::new(Probing {
             baseline: self.baseline,
             tokens: self.tokens,
+            results: Mutex::new(self.results),
             baselines: AtomicUsize::new(0),
             probed: Mutex::default(),
             in_flight: AtomicUsize::new(0),
@@ -462,6 +484,7 @@ async fn zero_budget_is_refused() {
 #[tokio::test]
 async fn adaptive_mode_skips_when_the_baseline_is_sufficient() {
     let mut setup = Setup::new(single(vec![edit(Component::SystemPrompt, "p", "x")]));
+    setup.settings.mode = Mode::Adaptive;
     setup.baseline = execution(
         "baseline",
         Outcome::Completed,
@@ -501,6 +524,7 @@ async fn adaptive_mode_adopts_a_probed_improvement_as_a_persisted_child_version(
         "Stop repeating failing tools.",
     )];
     let mut setup = Setup::new(single(edits.clone()));
+    setup.settings.mode = Mode::Adaptive;
     setup.lessons = vec![lesson()];
     let rig = setup.rig();
     let genesis = rules::genesis();
@@ -646,10 +670,10 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
             task: &Task,
             base: &Version,
             baseline: &Execution,
-            lessons: &[Experience],
+            prior: PriorEvidence<'_>,
             count: usize,
         ) -> Pending<'_, Vec<Candidate>> {
-            self.0.propose(task, base, baseline, lessons, count)
+            self.0.propose(task, base, baseline, prior, count)
         }
         fn compose(
             &self,
@@ -658,6 +682,7 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
             _baseline: &Execution,
             _probes: &[Execution],
             candidates: &[Candidate],
+            _prior: PriorEvidence<'_>,
         ) -> Pending<'_, Composition> {
             let probed = candidates[0].edits.clone();
             let unprobed = edit(Component::Memory, "unprobed", "x");
@@ -684,8 +709,10 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
     let rig = setup.rig();
     let mixed = Arc::new(Mixed(Proposing {
         candidates: single(edits.clone()),
+        composition: None,
         reflection: vec![],
         proposed: Mutex::default(),
+        earlier_probes: Mutex::default(),
         reflected: AtomicUsize::new(0),
     }));
     let engine = Engine::new(
@@ -704,6 +731,171 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
         kept: 1,
         dropped: 2
     }));
+}
+
+#[tokio::test]
+async fn only_completed_in_budget_probes_with_matching_ids_can_authorize_edits() {
+    let attempts = [
+        ("valid", "valid", Outcome::Completed, 10, 10, "completed"),
+        (
+            "failed",
+            "failed",
+            Outcome::Failed("replay failed".into()),
+            2,
+            3,
+            "failed: replay failed",
+        ),
+        (
+            "exhausted",
+            "exhausted",
+            Outcome::Exhausted,
+            4,
+            5,
+            "exhausted",
+        ),
+        (
+            "abstained",
+            "abstained",
+            Outcome::Abstained,
+            6,
+            7,
+            "abstained",
+        ),
+        ("tokens", "tokens", Outcome::Completed, 11, 10, "completed"),
+        (
+            "latency",
+            "latency",
+            Outcome::Completed,
+            10,
+            11,
+            "completed",
+        ),
+        (
+            "mismatch",
+            "valid",
+            Outcome::Completed,
+            8,
+            9,
+            "mismatched-execution: valid",
+        ),
+    ];
+    let edits = attempts
+        .iter()
+        .map(|(id, ..)| edit(Component::Memory, id, "x"))
+        .chain([edit(Component::Memory, "error", "x")])
+        .collect::<Vec<_>>();
+    let proposed = edits.clone();
+    let mut setup = Setup::new(Box::new(move |base| {
+        proposed
+            .iter()
+            .map(|edit| candidate(&edit.key, base, vec![edit.clone()]))
+            .collect()
+    }));
+    setup.settings.mode = Mode::Parallel;
+    setup.settings.steps = 8;
+    setup.settings.max_concurrency = 8;
+    setup.settings.max_tokens = 180;
+    setup.settings.max_latency_ms = 60;
+    setup.composition = Some(win(&edits));
+    let executions = attempts
+        .iter()
+        .map(|(_, candidate, outcome, tokens, latency_ms, _)| {
+            execution(candidate, outcome.clone(), *tokens, *latency_ms, vec![])
+        })
+        .collect::<Vec<_>>();
+    setup.results.extend(
+        attempts
+            .iter()
+            .zip(&executions)
+            .map(|((id, ..), result)| ((*id).into(), Ok(result.clone()))),
+    );
+    setup.results.insert(
+        "error".into(),
+        Err(Error::Unavailable("replay unavailable".into())),
+    );
+    let rig = setup.rig();
+
+    let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+
+    assert_eq!(prepared.adopted, edits[..1]);
+    assert_eq!(prepared.probes, executions[..6]);
+    let expected = attempts
+        .into_iter()
+        .map(|(id, _, _, tokens, latency_ms, outcome)| Detail::Probed {
+            candidate: id.into(),
+            outcome: outcome.into(),
+            tokens,
+            latency_ms,
+        })
+        .chain([Detail::Probed {
+            candidate: "error".into(),
+            outcome: "error: unavailable: replay unavailable".into(),
+            tokens: 0,
+            latency_ms: 0,
+        }])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rig.events
+            .details()
+            .into_iter()
+            .filter(|detail| matches!(detail, Detail::Probed { .. }))
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn rejected_probe_costs_reduce_the_shared_budget_without_wrapping() {
+    let limit = u64::MAX;
+    for (id, tokens, latency) in [
+        ("unrelated", limit, limit),
+        ("over", limit, 1),
+        ("over", 1, limit),
+    ] {
+        let mut setup = Setup::new(Box::new(|base| {
+            ["failed", "valid", "over", "after"]
+                .into_iter()
+                .map(|id| candidate(id, base, vec![edit(Component::Memory, id, "x")]))
+                .collect()
+        }));
+        setup.settings.mode = Mode::Sequential;
+        setup.settings.steps = 4;
+        setup.settings.max_depth = 2;
+        setup.settings.max_tokens = limit;
+        setup.settings.max_latency_ms = limit;
+        setup.results.insert(
+            "failed".into(),
+            Ok(execution(
+                "failed",
+                Outcome::Failed("replay failed".into()),
+                5,
+                7,
+                vec![],
+            )),
+        );
+        setup.results.insert(
+            "over".into(),
+            Ok(execution(id, Outcome::Completed, tokens, latency, vec![])),
+        );
+        let rig = setup.rig();
+
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+
+        let probed = rig.probing.probed.lock().unwrap();
+        assert_eq!(
+            probed
+                .iter()
+                .map(|(id, budget)| (id.as_str(), budget.tokens, budget.latency_ms))
+                .collect::<Vec<_>>(),
+            [
+                ("failed", limit - 100, limit - 50),
+                ("valid", limit - 105, limit - 57),
+                ("over", limit - 115, limit - 67),
+            ]
+        );
+        assert_eq!(rig.probing.baselines.load(Ordering::SeqCst), 1);
+        assert_eq!(prepared.adopted, [edit(Component::Memory, "valid", "x")]);
+    }
 }
 
 #[tokio::test]
@@ -744,33 +936,42 @@ async fn guardrails_can_be_added_but_never_replaced_or_removed() {
 
 #[tokio::test]
 async fn probes_run_concurrently_inside_the_token_budget() {
-    let mut setup = Setup::new(Box::new(|base| {
-        (0..4)
-            .map(|n| {
-                candidate(
-                    &format!("c{n}"),
-                    base,
-                    vec![edit(Component::Memory, &format!("m{n}"), "x")],
-                )
-            })
-            .collect()
-    }));
-    setup.settings.steps = 4;
-    setup.settings.max_concurrency = 2;
-    setup.settings.max_tokens = 1_000;
-    setup.tokens = 450;
-    let rig = setup.rig();
-    let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
-    let probed = rig.probing.probed.lock().unwrap().clone();
-    assert_eq!(probed.len(), 2);
-    assert!(probed.iter().all(|(_, budget)| budget.tokens == 450));
-    assert_eq!(rig.probing.widest.load(Ordering::SeqCst), 2);
-    assert_eq!(prepared.probes.len(), 2);
-    assert_eq!(prepared.adopted.len(), 2);
+    for mode in [Mode::Parallel, Mode::Adaptive] {
+        let mut setup = Setup::new(Box::new(|base| {
+            (0..4)
+                .map(|n| {
+                    candidate(
+                        &format!("c{n}"),
+                        base,
+                        vec![edit(Component::Memory, &format!("m{n}"), "x")],
+                    )
+                })
+                .collect()
+        }));
+        setup.settings.mode = mode;
+        setup.settings.steps = 4;
+        setup.settings.max_concurrency = 2;
+        setup.settings.max_tokens = 1_000;
+        setup.tokens = 450;
+        let rig = setup.rig();
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+        let probed = rig.probing.probed.lock().unwrap();
+        assert_eq!(
+            probed
+                .iter()
+                .map(|(id, budget)| (id.as_str(), budget.tokens))
+                .collect::<Vec<_>>(),
+            [("c0", 450), ("c1", 450)],
+            "{mode:?}"
+        );
+        assert_eq!(rig.probing.widest.load(Ordering::SeqCst), 2, "{mode:?}");
+        assert_eq!(prepared.probes.len(), 2);
+        assert_eq!(prepared.adopted.len(), 2);
+    }
 }
 
 #[tokio::test]
-async fn a_rival_publication_wins_and_the_session_continues_on_it() {
+async fn a_rival_publication_wins_and_the_session_keeps_its_baseline() {
     let rival_harness = Harness {
         items: [(
             Component::Memory,
@@ -794,13 +995,54 @@ async fn a_rival_publication_wins_and_the_session_continues_on_it() {
     setup.rival = Some(rival.clone());
     let rig = setup.rig();
     let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
-    assert_eq!(prepared.version, rival);
+    assert_eq!(prepared.version, genesis);
     assert!(prepared.adopted.is_empty());
     assert!(matches!(
         rig.events.details().last(),
         Some(Detail::Skipped(reason)) if reason.starts_with("conflict")
     ));
     assert_eq!(rig.engine.current().await.unwrap(), rival);
+}
+
+#[tokio::test]
+async fn sequential_mode_runs_one_probe_at_a_time_with_a_shared_run_budget() {
+    let mut setup = Setup::new(Box::new(|base| {
+        (base.edits.len()..base.edits.len() + 3)
+            .map(|n| {
+                candidate(
+                    &format!("c{n}"),
+                    base,
+                    vec![edit(Component::Memory, &format!("m{n}"), "x")],
+                )
+            })
+            .collect()
+    }));
+    setup.settings.mode = Mode::Sequential;
+    setup.settings.steps = 2;
+    setup.settings.max_depth = 2;
+    setup.settings.max_concurrency = 2;
+    setup.settings.max_tokens = 240;
+    setup.settings.max_latency_ms = 140;
+    let rig = setup.rig();
+
+    let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+
+    assert_eq!(rig.probing.widest.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.probing.baselines.load(Ordering::SeqCst), 2);
+    let probed = rig.probing.probed.lock().unwrap();
+    assert_eq!(
+        probed
+            .iter()
+            .map(|(id, budget)| (id.as_str(), budget.tokens, budget.latency_ms))
+            .collect::<Vec<_>>(),
+        [
+            ("c0", 140, 90),
+            ("c1", 130, 80),
+            ("c2", 20, 20),
+            ("c3", 10, 10)
+        ]
+    );
+    assert_eq!(prepared.probes.len(), 4);
 }
 
 #[tokio::test]
@@ -823,6 +1065,7 @@ async fn sequential_mode_builds_on_each_round_and_publishes_once() {
     let genesis = rules::genesis();
     let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
     assert_eq!(rig.probing.baselines.load(Ordering::SeqCst), 2);
+    assert_eq!(*rig.proposing.earlier_probes.lock().unwrap(), [0, 1]);
     assert_eq!(prepared.version.parent, Some(genesis.id.clone()));
     assert_eq!(prepared.adopted.len(), 2);
     assert_eq!(prepared.version.edits, prepared.adopted);
@@ -840,6 +1083,72 @@ async fn sequential_mode_builds_on_each_round_and_publishes_once() {
         .filter(|detail| matches!(detail, Detail::Adopted { .. }))
         .count();
     assert_eq!(adoptions, 1);
+}
+
+#[tokio::test]
+async fn adoption_requires_a_matched_probe_of_the_composed_revision() {
+    let edit = edit(Component::SystemPrompt, "verify", "Run the focused check.");
+    let genesis = rules::genesis();
+    let identity = format!(
+        "verify-{}",
+        rules::identify(
+            Some(&genesis.id),
+            &rules::apply(&genesis.harness, std::slice::from_ref(&edit)),
+        )
+        .0
+    );
+    for verified in [true, false] {
+        let mut setup = Setup::new(single(vec![edit.clone()]));
+        if !verified {
+            setup.results.insert(
+                identity.clone(),
+                Ok(execution(&identity, Outcome::Abstained, 10, 10, vec![])),
+            );
+        }
+        let mut rig = setup.rig();
+        rig.engine = rig.engine.with_composition_verification();
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+        assert_eq!(prepared.probes.last().unwrap().candidate, identity);
+        if verified {
+            assert_eq!(prepared.adopted, [edit.clone()]);
+        } else {
+            assert!(prepared.adopted.is_empty());
+            assert_eq!(prepared.version, genesis);
+            assert!(matches!(
+                rig.events.details().last(),
+                Some(Detail::Skipped(reason)) if reason == "verification-failed"
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_next_task_does_not_inherit_a_published_execution_harness() {
+    let rig = Setup::new(Box::new({
+        let calls = AtomicUsize::new(0);
+        move |base| {
+            assert_eq!(*base, rules::genesis());
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![candidate(
+                    "first-task",
+                    base,
+                    vec![edit(Component::SystemPrompt, "first", "one")],
+                )]
+            } else {
+                vec![]
+            }
+        }
+    }))
+    .rig();
+    let first = rig.engine.prepare(task(), ceiling()).await.unwrap();
+    assert!(!first.adopted.is_empty());
+    let next = Task {
+        session: session::Id::new("ses_next").unwrap(),
+        ..task()
+    };
+    let second = rig.engine.prepare(next, ceiling()).await.unwrap();
+    assert_eq!(second.version, rules::genesis());
+    assert_eq!(rig.engine.current().await.unwrap(), first.version);
 }
 
 #[tokio::test]
@@ -950,6 +1259,30 @@ fn memory() -> Memory {
         _dir: dir,
         service: Arc::new(service),
     }
+}
+
+#[tokio::test]
+async fn experiences_write_to_the_current_store_and_recall_previous_evidence() {
+    let current = memory();
+    let previous = memory();
+    let old = MemoryExperiences::new(previous.service.clone(), Scope::Repository);
+    let notes = MemoryExperiences::new(current.service.clone(), Scope::Repository)
+        .with_previous_service(previous.service.clone());
+    let entry = lesson();
+    old.record(entry.clone()).await.unwrap();
+    let asking = Task {
+        text: "linker fails with undefined symbols".into(),
+        ..task()
+    };
+    assert_eq!(notes.recall(&asking, 5).await.unwrap(), [entry.clone()]);
+
+    let updated = Experience {
+        lesson: "Check the linker order before retrying.".into(),
+        ..entry.clone()
+    };
+    notes.record(updated.clone()).await.unwrap();
+    assert_eq!(notes.recall(&asking, 5).await.unwrap(), [updated]);
+    assert_eq!(old.recall(&asking, 5).await.unwrap(), [entry]);
 }
 
 #[tokio::test]
@@ -1141,5 +1474,142 @@ async fn reflection_never_writes_verification_into_the_okf_concept() {
         };
         assert!(doc.meta.verified.is_empty(), "{content}");
         assert!(content.contains("verified: []"), "{content}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn verified_canonical_adoption_changes_only_exactly_approved_user_instructions() {
+    use ycoding_core::{
+        harness::{CANONICAL_AGENTS, resources::rollback_committed},
+        resources::{config::Roots, instruction_discovery},
+    };
+    const BEFORE: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const AFTER: &str = "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282";
+    let repo = format!("repo_{}", "a".repeat(64));
+    for (grant, conflict, expected) in [
+        (Some(("user", AFTER)), false, None),
+        (None, false, Some("canonical-approval-required")),
+        (
+            Some(("repository", AFTER)),
+            false,
+            Some("canonical-approval-required"),
+        ),
+        (
+            Some(("user", BEFORE)),
+            false,
+            Some("canonical-approval-required"),
+        ),
+        (Some(("user", AFTER)), true, Some("canonical-conflict")),
+    ] {
+        let dir = Dir::new();
+        let roots = Roots::development(&dir.0).unwrap();
+        roots.initialize().unwrap();
+        let source = roots.config.join("AGENTS.md");
+        let approvals = roots.state.join("harness/approvals.json");
+        fs::write(&source, "abc").unwrap();
+        let write_grant = |scope: &str, before: &str, after: &str| {
+            fs::create_dir_all(approvals.parent().unwrap()).unwrap();
+            fs::write(
+                &approvals,
+                serde_json::json!({
+                    "schemaVersion": 1,
+                    "plugins": [],
+                    "resources": [{
+                        "repositoryId": repo, "scope": scope, "path": "AGENTS.md",
+                        "beforeSha256": before, "afterSha256": after,
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        if let Some((scope, after)) = grant {
+            // An otherwise valid grant for a different replacement remains non-authorizing.
+            write_grant(
+                scope,
+                BEFORE,
+                if after == BEFORE {
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                } else {
+                    after
+                },
+            );
+        }
+        let source_at_probe = source.clone();
+        let mut rig = Setup::new(Box::new(move |base| {
+            assert_eq!(
+                base.harness.items[&Component::SystemPrompt][0].content,
+                "abc"
+            );
+            if conflict {
+                fs::write(&source_at_probe, "owner edit").unwrap();
+            }
+            vec![candidate(
+                "replace-source",
+                base,
+                vec![edit(Component::SystemPrompt, CANONICAL_AGENTS, "xyz")],
+            )]
+        }))
+        .rig();
+        rig.engine = rig
+            .engine
+            .with_composition_verification()
+            .with_canonical_agents(roots.clone(), repo.clone());
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+        assert!(
+            prepared
+                .probes
+                .iter()
+                .any(|probe| probe.candidate.starts_with("verify-"))
+        );
+        assert!(prepared.adopted.is_empty());
+        assert_eq!(prepared.version, rules::genesis());
+        if let Some(reason) = expected {
+            assert_eq!(
+                rig.events.details().last(),
+                Some(&Detail::Skipped(reason.into()))
+            );
+            assert_eq!(
+                fs::read_to_string(&source).unwrap(),
+                if conflict { "owner edit" } else { "abc" }
+            );
+        } else {
+            assert_eq!(rig.events.details().last(), Some(&Detail::CanonicalAdopted));
+            let options = instruction_discovery::Options {
+                directory: dir.0.clone(),
+                project_root: dir.0.clone(),
+                global_config: roots.config.clone(),
+                project: false,
+                max_bytes: None,
+            };
+            assert!(
+                instruction_discovery::observe(&options)
+                    .render(None, &options)
+                    .unwrap()
+                    .contains("xyz")
+            );
+            let journal = roots
+                .data
+                .join("repositories")
+                .join(&repo)
+                .join("harness/adoptions");
+            let entry = fs::read_dir(journal)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            write_grant("user", AFTER, BEFORE);
+            rollback_committed(
+                &roots,
+                &repo,
+                entry.file_stem().unwrap().to_str().unwrap(),
+                b"abc",
+                b"xyz",
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&source).unwrap(), "abc");
+        }
     }
 }

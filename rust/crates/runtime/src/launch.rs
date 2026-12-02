@@ -36,6 +36,9 @@ pub const EXIT_USAGE: u8 = 2;
 
 pub const USAGE: &str = "\
 Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | --stdio] [--cors <origin>] [--meeting]
+       ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>
+       ycoding-runtime harness rollback <transaction-id> <before-file> <after-file>
+       ycoding-runtime harness plugin-init <identity> <binary>
 
 Options:
   --hostname <host>  Bind hostname or IP address (default 127.0.0.1)
@@ -235,6 +238,23 @@ pub enum Parsed {
     Help,
     Version(String),
     Paths(String),
+    HarnessPluginInit {
+        roots: Box<config::Roots>,
+        identity: String,
+        binary: PathBuf,
+    },
+    HarnessAdopt {
+        roots: Box<config::Roots>,
+        operation: HarnessOperation,
+        before: PathBuf,
+        after: PathBuf,
+    },
+}
+
+#[derive(Debug)]
+pub enum HarnessOperation {
+    Adopt { scope: String, path: String },
+    Rollback { transaction: String },
 }
 
 pub fn parse_launch(
@@ -251,7 +271,47 @@ pub fn parse_launch(
                     .to_string()
             })
     };
-    let mut position = usize::from(args.first().is_some_and(|arg| arg == "serve"));
+    let plugin_init = match args {
+        [group, action, identity, binary] if group == "harness" && action == "plugin-init" => {
+            Some((identity, binary))
+        }
+        _ => None,
+    };
+    let adoption = if plugin_init.is_none() && args.first().is_some_and(|arg| arg == "harness") {
+        match args {
+            [_, action, scope, path, before, after]
+                if action == "adopt" && matches!(scope.as_str(), "user" | "repository") =>
+            {
+                Some((
+                    HarnessOperation::Adopt {
+                        scope: scope.clone(),
+                        path: path.clone(),
+                    },
+                    before,
+                    after,
+                ))
+            }
+            [_, action, transaction, before, after] if action == "rollback" => Some((
+                HarnessOperation::Rollback {
+                    transaction: transaction.clone(),
+                },
+                before,
+                after,
+            )),
+            _ => {
+                return Err(LaunchError::Usage(
+                    "invalid harness operation or arguments".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let mut position = if adoption.is_some() || plugin_init.is_some() {
+        args.len()
+    } else {
+        usize::from(args.first().is_some_and(|arg| arg == "serve"))
+    };
     let mut hostname = None::<String>;
     let mut port = None::<u16>;
     let mut cors = Vec::new();
@@ -380,6 +440,21 @@ pub fn parse_launch(
         roots.log = roots.data.join("log");
         roots.repos = roots.data.join("repos");
         roots.bin = roots.cache.join("bin");
+    }
+    if let Some((identity, binary)) = plugin_init {
+        return Ok(Parsed::HarnessPluginInit {
+            roots: Box::new(roots),
+            identity: identity.to_owned(),
+            binary: PathBuf::from(binary),
+        });
+    }
+    if let Some((operation, before, after)) = adoption {
+        return Ok(Parsed::HarnessAdopt {
+            roots: Box::new(roots),
+            operation,
+            before: PathBuf::from(before),
+            after: PathBuf::from(after),
+        });
     }
     let config_dir = roots.config.clone();
     let state_dir = roots.state.clone();

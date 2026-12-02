@@ -47,3 +47,31 @@ fn malformed_plugin_entries_are_reported_without_dropping_unrelated_configuratio
         );
     }
 }
+
+#[test]
+fn rust_source_cannot_enter_the_ordinary_extension_launcher() {
+    use std::fs;
+    use ycoding_core::extension::{self, ToolGrant};
+
+    let directory =
+        std::env::temp_dir().join(format!("ycoding-rust-refusal-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let executable = directory.join("fixture.rs");
+    fs::write(&executable, "fn main() {}").unwrap();
+    let specification = extension::Configuration {
+        identity: "fixture".into(),
+        executable,
+        directory: directory.clone(),
+        args: vec![],
+        grants: vec![ToolGrant {
+            namespace: "fixture".into(),
+            tools: vec!["inspect".into()],
+            action: "read".into(),
+            resources: vec!["fixture".into()],
+        }],
+        families: vec![],
+        registration_order: 0,
+    };
+    assert_eq!(specification.validate(), Err(extension::Error::Permission));
+    fs::remove_dir_all(directory).unwrap();
+}
