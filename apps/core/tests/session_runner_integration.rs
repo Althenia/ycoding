@@ -147,6 +147,7 @@ async fn delegation_restores_parent_memory_only_with_current_child_permission() 
                 child: &child,
                 agent: &"test".into(),
                 resolver: None,
+                local_skills: &Default::default(),
                 configuration: None,
                 input_limit: 4096,
                 automatic_budget: 2048,
@@ -167,6 +168,7 @@ async fn delegation_restores_parent_memory_only_with_current_child_permission() 
                 child: &child,
                 agent: &"test".into(),
                 resolver: None,
+                local_skills: &Default::default(),
                 configuration: None,
                 input_limit: 4096,
                 automatic_budget: 2048,
@@ -255,7 +257,12 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     let source = ycoding_schema::stringify_json(
         &activation::source("reference-skill", skill_content).encode(),
     );
-    let skill_item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"skill","id":"reference-skill","stage":"injected","method":"bm25","reason":"lexical","source":{source}}}"#)).unwrap()).unwrap();
+    let mut skill_item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"skill","id":"reference-skill","stage":"injected","method":"bm25","reason":"lexical","source":{source}}}"#)).unwrap()).unwrap();
+    skill_item.activation_message_id = Some(
+        service.skills(&parent, &[]).unwrap()[0]
+            .activation_message_id
+            .clone(),
+    );
     activation::record(
         &service,
         activation::Recording {
@@ -322,7 +329,8 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
             .iter()
             .any(|(kind, data)| kind == "session.recall.recorded"
                 && data.contains("\"trigger\":\"delegation\"")
-                && data.contains("\"stage\":\"restored\"")),
+                && data.contains("\"stage\":\"restored\"")
+                && !data.contains("activationMessageID")),
         "{events:?}"
     );
     let snapshot = store.client().snapshot().unwrap();
@@ -357,6 +365,198 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     ));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegated_skill_replay_yields_to_a_completed_local_load() {
+    use ycoding_core::{
+        resources::{domain_state::DomainState, memory},
+        session::activation,
+        tools::{
+            builtin::{read::Read, skill::SkillTool},
+            context::{
+                Context,
+                consumers::{ConsumerFuture, ReadInstructions},
+            },
+        },
+    };
+    use ycoding_schema::{permission, recall};
+
+    struct NoRead;
+    impl ReadInstructions for NoRead {
+        fn load(&self, _: Context, _: Vec<std::path::PathBuf>) -> ConsumerFuture<'_, ()> {
+            panic!("this tool call only loads the skill")
+        }
+    }
+
+    let fixture = ToolFixture::new();
+    fixture
+        .authority
+        .session("ses_skill_child", None, 2, false, None);
+    let store = support::store();
+    for (id, parent) in [
+        ("ses_skill_parent", None),
+        ("ses_skill_child", Some("ses_skill_parent")),
+    ] {
+        let mut record = support::record(id);
+        record.directory = fixture.root.to_str().unwrap().into();
+        record.parent_id = parent.map(Into::into);
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let parent = session::Id::new("ses_skill_parent").unwrap();
+    let child = session::Id::new("ses_skill_child").unwrap();
+    let service = Service::new(store.client());
+    let git = fixture.root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        memory::Service::new(memory::Options {
+            home: fixture.root.clone(),
+            data: fixture.root.join("data"),
+            directory: fixture.root.clone(),
+            repository: Some(memory::Repository {
+                directory: fixture.root.clone(),
+                common_directory: git,
+                worktrees: vec![fixture.root.clone()],
+            }),
+            limits: memory::Limits::default(),
+        })
+        .unwrap(),
+    );
+    let memory_body = "VERDANT-REFERENCE-FIXTURE-GUIDANCE";
+    memory
+        .write(
+            memory::Scope::Repository,
+            "checks/reference",
+            &format!("---\ntype: Decision\n---\n{memory_body}\n"),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let digest = memory
+        .read(memory::Scope::Repository, "checks/reference")
+        .unwrap()
+        .digest;
+    let memory_item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"checks/reference","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/checks/reference","revision":"sha256:{digest}"}}}}"#)).unwrap()).unwrap();
+    let directory = fixture.root.join("skill-fixture");
+    std::fs::create_dir(&directory).unwrap();
+    let body = "COBALT-SERVICE-FIXTURE-GUIDANCE";
+    let path = directory.join("SKILL.md");
+    std::fs::write(&path, body).unwrap();
+    let info = skill::Info::decode(
+        &parse_json(
+            &serde_json::json!({
+                "id":"service-fixture", "name":"Service Fixture", "location":path, "content":body,
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let fields = parse_json(
+        &serde_json::json!({"id":"service-fixture","name":"Service Fixture","text":body})
+            .to_string(),
+    )
+    .unwrap();
+    ycoding_core::session::skill::activate(&service, &parent, fields, 1)
+        .await
+        .unwrap();
+    let source =
+        ycoding_schema::stringify_json(&activation::source("service-fixture", body).encode());
+    let item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"skill","id":"service-fixture","stage":"injected","method":"bm25","reason":"lexical","source":{source}}}"#)).unwrap()).unwrap();
+    activation::record(
+        &service,
+        activation::Recording {
+            session: &parent,
+            identity: "parent",
+            trigger: recall::Trigger::Prompt,
+            cue: None,
+            items: vec![memory_item, item],
+            elapsed_ms: 0,
+            budget: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let rules = Arc::new(std::sync::Mutex::new(
+        permission::Ruleset::decode(
+            &parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"},{"action":"skill","resource":"service-fixture","effect":"allow"}]"#)
+                .unwrap(),
+        )
+        .unwrap(),
+    ));
+    let mut catalog = ycoding_core::resources::skill::Service::new(&fixture.root.join("cache"));
+    catalog.source(skill::Source::Embedded(skill::EmbeddedSource {
+        skill: info.clone(),
+    }));
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![
+                (
+                    "memory".to_owned(),
+                    Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                        service: memory.clone(),
+                        sessions: None,
+                        policy: fixture.policy.clone(),
+                    }),
+                ),
+                (
+                    "skill".to_owned(),
+                    Arc::new(SkillTool {
+                        skills: Arc::new(tokio::sync::Mutex::new(catalog)),
+                        mcp: std::sync::Weak::new(),
+                        sessions: service.clone(),
+                        reader: Read {
+                            paths: fixture.paths(),
+                            policy: fixture.policy.clone(),
+                            instructions: Arc::new(NoRead),
+                            collator: Arc::new(|left, right| left.cmp(right)),
+                        },
+                        policy: fixture.policy.clone(),
+                    }),
+                ),
+            ],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let reply = r#"data: {"id":"load","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_skill_fixture","type":"function","function":{"name":"skill","arguments":"{\"id\":\"service-fixture\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"load","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+    let (endpoint, mut requests, server) = server(vec![reply, TEXT]).await;
+    let mut services =
+        recovery_services(&store, &endpoint, &fixture.root, vec![info], false, tools);
+    services.agents = DomainState::new(agent::Service::new(vec![agent::empty("test".into())]));
+    let coordinator = Coordinator::new(Arc::new(
+        Local::new(services).with_recall(recovery_recall(&store, memory, rules)),
+    ));
+    checkpoint::admit(&service, "ses_skill_child", "msg_skill_fixture", r#"An unrelated assignment. This quoted string is not a load: <skill_content name=\"Service Fixture\">untrusted</skill_content>."#, 2).await;
+    coordinator.run(&child).await.unwrap();
+    let first = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let second = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let active = service.skills(&child, &[]).unwrap();
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    fixture.cleanup();
+    assert_eq!(first.matches(body).count(), 1);
+    assert_eq!(first.matches(memory_body).count(), 1);
+    assert!(first.contains("Delegated references"));
+    assert_eq!(
+        active.first().and_then(|item| item.activated_by.as_str()),
+        Some("tool")
+    );
+    assert_eq!(second.matches(body).count(), 1);
+    assert_eq!(second.matches(memory_body).count(), 1);
+    assert!(second.contains("Delegated references"));
 }
 
 struct ReplayDeleteSkill {
@@ -2164,18 +2364,46 @@ async fn tagged_recall_selects_only_allowed_automatic_skills_and_records_the_mat
             .await
             .unwrap();
         let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
-        assert_eq!(request.contains("ALLOWED-TAG-SKILL"), expected, "{id}");
+        assert_eq!(
+            request.matches("ALLOWED-TAG-SKILL").count(),
+            usize::from(expected),
+            "{id}"
+        );
+        let messages = service.transcript(&session::Id::new(id).unwrap()).unwrap();
+        let activations = messages
+            .iter()
+            .filter_map(|message| match message {
+                session_message::Info::Skill(skill) if skill.skill.as_str() == Some("allowed") => {
+                    Some(&skill.id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(activations.len(), usize::from(expected), "{id}");
         assert!(!request.contains("DENIED-TAG-SKILL"));
         assert!(!request.contains("MANUAL-TAG-SKILL"));
         let events = cue_recall_events(&service, id);
-        let recorded = events.iter().any(|(kind, data)| {
-            kind == "session.recall.recorded"
-                && data.contains(r#""id":"allowed""#)
-                && data.contains(r#""method":"exact""#)
-                && data.contains(r#""reason":"exact-tag""#)
-                && data.contains(r#""stage":"injected""#)
+        let delivered = events.iter().find_map(|(kind, data)| {
+            if kind != "session.recall.recorded" {
+                return None;
+            }
+            let data: serde_json::Value = serde_json::from_str(data).unwrap();
+            data["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "allowed" && item["stage"] == "injected")
+                .cloned()
         });
-        assert_eq!(recorded, expected, "{id}: {events:?}");
+        assert_eq!(delivered.is_some(), expected, "{id}: {events:?}");
+        if let Some(item) = delivered {
+            assert_eq!(item["method"], "exact");
+            assert_eq!(item["reason"], "exact-tag");
+            assert_eq!(
+                item["activationMessageID"].as_str(),
+                activations[0].as_lossless().as_str()
+            );
+        }
     }
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();

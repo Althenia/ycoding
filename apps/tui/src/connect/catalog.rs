@@ -1,11 +1,14 @@
-use super::spec;
-use crate::{
-    dialog,
-    listing::{Item, Spec, item},
-};
 use serde_json::Value;
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
+
+const SHELL_INSTALL: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+const INSTALL: &str = if SHELL_INSTALL {
+    "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+} else {
+    "https://antigravity.google/docs/cli/getting-started"
+};
+pub(super) const LOGIN: &str = "agy acp --login";
 
 const MAX_REPLY: u64 = 1024 * 1024;
 
@@ -68,31 +71,48 @@ pub(crate) struct Model {
 }
 
 impl State {
-    pub fn items(&self) -> Vec<Item> {
-        let message = match self {
-            Self::Loading(_) => "Loading local models…",
-            Self::Settled(Result::Missing) => "agy was not found on an absolute PATH entry.",
-            Self::Settled(Result::Unavailable(reason)) => reason.message(),
-            Self::Settled(Result::Empty) => {
-                "No models reported by agy. Check the account and retry."
-            }
-            Self::Settled(Result::RuntimeUnavailable) => {
-                "The bundled runtime could not start or answer. Check the local YCoding installation."
-            }
-            Self::Settled(Result::Ready { .. } | Result::Observed { .. }) => {
-                "Connected · agy. Models are in Select model."
-            }
-        };
-        vec![item("Back").details(vec![message.into()])]
+    pub fn copy_text(&self) -> Option<&'static str> {
+        match self {
+            Self::Settled(Result::Missing) => Some(INSTALL),
+            Self::Settled(Result::Unavailable(Failure::AuthenticationRequired)) => Some(LOGIN),
+            _ => None,
+        }
     }
 
-    pub fn spec<'a>(&self, items: &'a [Item]) -> Spec<'a> {
-        let ink = dialog::style(dialog::SUBDUED, dialog::PANEL, false);
-        Spec {
-            filter: false,
-            footer: vec![("Local CLI configuration".into(), ink)],
-            ..spec("Antigravity CLI", items)
-        }
+    pub fn panel(&self, size: (usize, usize)) -> crate::dialog::Panel {
+        let retry = &[("r", "retry")][..];
+        let (message, actions): (&str, &[(&str, &str)]) = match self {
+            Self::Loading(_) => ("Loading local models…", &[]),
+            Self::Settled(Result::Missing) if SHELL_INSTALL => (
+                "agy was not found. Run the install command in your terminal, then retry.",
+                &[("c", "copy install command"), ("r", "retry")],
+            ),
+            Self::Settled(Result::Missing) => (
+                "agy was not found. Follow the installation guide, then make sure agy is on PATH.",
+                &[("c", "copy installation guide"), ("r", "retry")],
+            ),
+            Self::Settled(Result::Unavailable(Failure::AuthenticationRequired)) => (
+                "Sign in with agy in this terminal. YCoding checks the connection when sign-in finishes.",
+                &[("enter", "sign in"), ("c", "copy command"), ("r", "retry")],
+            ),
+            Self::Settled(Result::Unavailable(reason)) => (reason.message(), retry),
+            Self::Settled(Result::Empty | Result::Ready { .. } | Result::Observed { .. }) => (
+                "No models reported by agy. Check the account and retry.",
+                retry,
+            ),
+            Self::Settled(Result::RuntimeUnavailable) => (
+                "The bundled runtime could not start or answer. Check the local YCoding installation.",
+                retry,
+            ),
+        };
+        crate::authorize::account_panel(
+            "Antigravity account",
+            self.copy_text(),
+            None,
+            message,
+            actions,
+            size,
+        )
     }
 }
 
@@ -108,7 +128,7 @@ pub(crate) async fn read_selected(selection: Option<&Value>) -> Result {
         .unwrap_or(Result::RuntimeUnavailable)
 }
 
-async fn read_bundled(selection: Option<&Value>) -> Option<Result> {
+pub(super) fn bundled() -> Option<std::process::Command> {
     let frontend = std::env::current_exe().ok()?.canonicalize().ok()?;
     let runtime = frontend.with_file_name(if cfg!(windows) {
         "ycoding-runtime.exe"
@@ -122,14 +142,20 @@ async fn read_bundled(selection: Option<&Value>) -> Option<Result> {
     {
         return None;
     }
-    let mut command = Command::new(runtime);
+    let mut command = std::process::Command::new(runtime);
+    command
+        .env_remove("YCODING_PASSWORD")
+        .env_remove("YCODING_SERVER_PASSWORD");
+    Some(command)
+}
+
+async fn read_bundled(selection: Option<&Value>) -> Option<Result> {
+    let mut command = Command::from(bundled()?);
     command.arg("--ycoding-internal-antigravity-models-v1");
     if let Some(selection) = selection {
         command.arg(selection.to_string());
     }
     let mut child = command
-        .env_remove("YCODING_PASSWORD")
-        .env_remove("YCODING_SERVER_PASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -213,12 +239,13 @@ mod tests {
     fn subscription_required_is_actionable_and_not_linked() {
         let result =
             decode(json!({"status":"unavailable","reason":"subscription_required"})).unwrap();
-        let items = State::Settled(result).items();
-        assert_eq!(
-            items[0].details,
-            [
-                "Antigravity requires an active subscription. Check your subscription in agy, then retry."
-            ]
+        let panel = State::Settled(result).panel((120, 30));
+        assert!(
+            panel
+                .lines
+                .iter()
+                .any(|line| line.text.contains("requires an active subscription"))
         );
+        assert!(!panel.lines.iter().any(|line| line.text.contains(LOGIN)));
     }
 }

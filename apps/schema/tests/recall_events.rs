@@ -102,6 +102,45 @@ fn recall_record_keeps_candidate_selected_and_injected_stages_distinct() {
 }
 
 #[test]
+fn recall_record_correlates_only_delivered_automatic_skill_activations() {
+    let skill = ITEM.replace("\"memory\"", "\"skill\"");
+    let correlated = |item: &str, id: &str| {
+        format!(
+            r#"{},"activationMessageID":"{id}"}}"#,
+            item.strip_suffix('}').unwrap(),
+        )
+    };
+    let activation = parse_json(r#""msg_recalled_skill""#).unwrap();
+    for delivered in [skill.clone(), skill.replace("injected", "restored")] {
+        let items = format!(
+            "[{ITEM},{skill},{}]",
+            correlated(&delivered, "msg_recalled_skill")
+        );
+        let decoded = durable("session.recall.recorded", &recorded(&items, "")).unwrap();
+        let JsonValue::Array(items) = field(&decoded, "items").unwrap() else {
+            panic!("items");
+        };
+        assert_eq!(field(&items[0], "activationMessageID"), None);
+        assert_eq!(field(&items[1], "activationMessageID"), None);
+        assert_eq!(field(&items[2], "activationMessageID"), Some(&activation));
+    }
+    for item in [
+        correlated(ITEM, "msg_recalled_skill"),
+        correlated(&skill.replace("injected", "rejected"), "msg_recalled_skill"),
+        correlated(&skill.replace("rrf", "explicit"), "msg_recalled_skill"),
+        correlated(&skill, "not_a_message_id"),
+    ] {
+        assert!(
+            durable(
+                "session.recall.recorded",
+                &recorded(&format!("[{item}]"), "")
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn recall_record_supports_abstention_and_restoration() {
     let abstained = recorded("[]", r#","abstention":"no_match","budgetTokens":2048"#)
         .replace("\"outcome\":\"injected\"", "\"outcome\":\"abstained\"");

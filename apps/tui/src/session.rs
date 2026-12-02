@@ -329,10 +329,8 @@ impl Prompt {
             return None;
         }
         let files = draft.attachments();
-        let command = files
-            .is_empty()
-            .then(|| text.strip_prefix('/'))
-            .flatten()
+        let command = text
+            .strip_prefix('/')
             .and_then(|rest| rest.split_once(char::is_whitespace).or(Some((rest, ""))))
             .filter(|(name, _)| !name.is_empty())
             .filter(|(name, _)| draft.permits_command(name))
@@ -422,7 +420,10 @@ pub(crate) enum SendState {
 
 impl Submission {
     pub fn text(&self) -> &str {
-        &self.prompt.text
+        self.admitted
+            .as_ref()
+            .and_then(|item| item["data"]["text"].as_str())
+            .unwrap_or(&self.prompt.text)
     }
     pub fn label(&self) -> &'static str {
         match self.state {
@@ -458,6 +459,21 @@ impl Submission {
     }
 
     fn matches_files(&self, data: &Value) -> bool {
+        if self.prompt.command.is_some() {
+            if let Some(admitted) = &self.admitted {
+                return admitted["data"]["files"] == data["files"];
+            }
+            let expected = self.command_files();
+            let actual = data["files"].as_array().map_or(&[][..], Vec::as_slice);
+            return actual.len() == expected.len()
+                && actual.iter().zip(expected).all(|(actual, expected)| {
+                    actual["name"] == expected["name"]
+                        && (actual["mention"].is_null()
+                            || actual["mention"]["text"] == expected["mention"]["text"])
+                        && actual["content"]["type"] == "managed"
+                        && actual["content"]["bytes"].as_u64().is_some()
+                });
+        }
         if self.prompt.files.is_empty() {
             return true;
         }
@@ -479,6 +495,12 @@ impl Submission {
         })
     }
 
+    fn command_files(&self) -> Vec<&Value> {
+        let mut files = self.prompt.uploaded.iter().collect::<Vec<_>>();
+        files.sort_by_key(|file| file["mention"]["start"].as_u64().unwrap_or(u64::MAX));
+        files
+    }
+
     fn admission(&self, session: &str) -> Call {
         let mut payload =
             json!({"id":self.id,"resume":false,"delivery":self.prompt.delivery.as_str()});
@@ -488,6 +510,25 @@ impl Submission {
         } else if let Some((name, args)) = &self.prompt.command {
             payload["command"] = json!(name);
             payload["arguments"] = json!(args);
+            let offset = self.prompt.text.trim_end().len() - args.len();
+            let offset = self.prompt.text[..offset].encode_utf16().count() as u64;
+            let files = self.command_files();
+            if !files.is_empty() {
+                payload["files"] = json!(
+                    files
+                        .into_iter()
+                        .map(|file| {
+                            let mut file = file.clone();
+                            for key in ["start", "end"] {
+                                if let Some(position) = file["mention"][key].as_u64() {
+                                    file["mention"][key] = json!(position.saturating_sub(offset));
+                                }
+                            }
+                            file
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
             "session.command"
         } else {
             payload["text"] = json!(if self.prompt.stage_text {
@@ -814,6 +855,7 @@ enum Action {
     Attachment(String, u64),
     Clipboard,
     Service(Vec<crate::services::Request>),
+    AntigravityLogin,
     History(crate::history::Op),
     Clip(crate::history::Clip),
     Navigate(crate::navigate::Op),
@@ -1352,6 +1394,7 @@ impl App {
             Action::Skills(_) => "skills",
             Action::Suspend => "suspend",
             Action::Projects => "projects",
+            Action::AntigravityLogin => "antigravity login",
             _ => "other",
         }
     }
@@ -4798,6 +4841,7 @@ impl App {
         match next {
             crate::services::Next::None => Action::None,
             crate::services::Next::Requests(requests) => Action::Service(requests),
+            crate::services::Next::AntigravityLogin => Action::AntigravityLogin,
             crate::services::Next::Copy(text) => Action::Copy(text),
             crate::services::Next::Mcp => {
                 self.modal = Modal::Mcp(crate::mcp::Dialog::default());
@@ -7122,6 +7166,10 @@ async fn connected(
                         Action::Changes=>changes_dirty=true,
                         Action::Mcp=>needs_mcp=true,
                         Action::Service(requests)=>service_jobs(&mut jobs,client,&app.location,requests),
+                        Action::AntigravityLogin=>{
+                            let requests=crate::connect::login(terminal,app)?;
+                            service_jobs(&mut jobs,client,&app.location,requests);
+                        }
                         Action::McpToggle(server,operation)=>{
                             let client=client.clone();let location=app.location.clone();
                             jobs.spawn(async move {
@@ -9736,6 +9784,89 @@ mod tests {
             app.edit(Key::Ctrl('g'), size),
             Action::Control(Identity::Interrupt(_), _, _)
         ));
+    }
+
+    #[test]
+    fn custom_command_with_clipboard_images_reaches_command_admission() {
+        let mut app = image_app("/tools:review 😀 inspect ");
+        app.commands = vec![json!({"name":"tools:review"})];
+        app.transcript.info =
+            json!({"agent":"build","model":{"providerID":"test","id":"test-model"}});
+        app.agents = vec![json!({"id":"build","mode":"primary"})];
+        app.models = vec![json!({"providerID":"test","id":"test-model","enabled":true})];
+        app.catalog.settle(true, None);
+        app.draft.insert("then ");
+        let second = include_bytes!("../../core/src/resources/image/portrait.png");
+        let size = (110, 30);
+        assert!(matches!(
+            app.edit(Key::Paste(String::new()), size),
+            Action::Clipboard
+        ));
+        app.clipboard_settled(
+            &app.epoch.clone(),
+            &app.id.clone(),
+            Ok(crate::clipboard::Content::Files(vec![
+                crate::clipboard::File {
+                    name: "clipboard.png".into(),
+                    mime: "image/png",
+                    bytes: second.to_vec(),
+                },
+            ])),
+        );
+        let Action::Send(prompt) = app.edit(Key::Enter, size) else {
+            panic!("expected command submission");
+        };
+        let receipt = Submission {
+            id: "msg_test".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        let call = receipt.admission("ses_test");
+        assert_eq!(call.operation, "session.command");
+        let payload = image_wire(call);
+        assert_eq!(payload["command"], "tools:review");
+        assert_eq!(payload["arguments"], "😀 inspect [Image 1] then [Image 2]");
+        let files = payload["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        let managed = files
+            .iter()
+            .zip([IMAGE, second.as_slice()])
+            .enumerate()
+            .map(|(i, (file, bytes))| {
+                let (start, end, label) = [(11, 20, "[Image 1]"), (26, 35, "[Image 2]")][i];
+                assert_eq!(file["name"], "clipboard.png");
+                assert_eq!(
+                    file["uri"],
+                    format!("data:image/png;base64,{}", crate::terminal::base64(bytes))
+                );
+                assert_eq!(
+                    file["mention"],
+                    json!({"start":start,"end":end,"text":label})
+                );
+                json!({"name":"clipboard.png","mime":"image/png",
+                "mention":{"start":start+7,"end":end+7,"text":label},
+                "content":{"type":"managed","digest":format!("{i:064x}"),"bytes":bytes.len()}})
+            })
+            .collect::<Vec<_>>();
+        let expanded = "Review 😀 inspect [Image 1] then [Image 2]";
+        app.begin_submission(receipt, true);
+        app.settle_prompt(
+            false,
+            Ok(json!({"data":{"id":"msg_test","sessionID":"ses_test",
+            "type":"user","delivery":"steer","data":{"text":expanded,"files":managed}}})),
+        );
+        let receipt = app.receipt.as_ref().unwrap();
+        assert_eq!(receipt.text(), expanded);
+        let wake = image_wire(receipt.wake("ses_test", &app.epoch).unwrap());
+        assert_eq!(wake["id"], "msg_test");
+        assert_eq!(wake["text"], expanded);
+        assert_eq!(wake["files"].as_array().unwrap().len(), 2);
+        let frame = image_frame(&app);
+        let text = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(text.matches(expanded).count(), 1, "{frame}");
+        assert!(!frame.contains("/tools:review"));
     }
 
     #[test]

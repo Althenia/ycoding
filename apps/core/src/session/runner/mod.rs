@@ -2079,7 +2079,7 @@ impl Local {
                 })?;
                 let rules = super::instruction_assembly::tool_permissions(agent, &ceiling);
                 let snapshot = services.store.client.snapshot()?;
-                let mut allowed = Vec::new();
+                let mut allowed = BTreeMap::new();
                 for item in loaded.iter().filter_map(|message| match message {
                     session_message::Info::Skill(item) => Some(item),
                     _ => None,
@@ -2140,13 +2140,15 @@ impl Local {
                         )
                     })?;
                     if current == item.text {
-                        allowed.push(item.id.clone());
+                        allowed.insert(item.skill.clone(), item.id.clone());
                         if automatic {
                             automatic_skill_ids.insert(item.id.as_lossless().clone());
                         }
                     }
                 }
-                loaded.retain(|message| !matches!(message, session_message::Info::Skill(item) if !allowed.contains(&item.id)));
+                loaded.retain(|message| {
+                    !matches!(message, session_message::Info::Skill(item) if allowed.get(&item.skill) != Some(&item.id))
+                });
             } else if history_had_skills {
                 loaded.retain(|message| !matches!(message, session_message::Info::Skill(_)));
             }
@@ -2454,6 +2456,32 @@ impl Local {
                 .or(prepared.model.defaults.output_limit);
             let context_window = resolved.info.limit.context.get();
             let input_limit = context_window - services.compaction.context_safety_margin_tokens;
+            let mut local_skills = std::collections::BTreeSet::new();
+            if session.parent_id.is_some() && (!recall_slots.is_empty() || new_recall.is_some()) {
+                let visible = prepared
+                    .messages
+                    .iter()
+                    .filter_map(|message| message.id.as_ref())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let results = prepared
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter_map(|part| match part {
+                        llm::Part::ToolResult(result) => Some(&result.id),
+                        _ => None,
+                    })
+                    .collect();
+                local_skills.extend(loaded.iter().filter_map(|message| match message {
+                    session_message::Info::Skill(item)
+                        if visible.contains(item.id.as_lossless()) =>
+                    {
+                        Some(item.skill.clone())
+                    }
+                    _ => None,
+                }));
+                local_skills.extend(super::skill_status::delivered_tools(&loaded, &results));
+            }
             let mut replayed_blocks = BTreeMap::new();
             if let Some(recall) = &local.0.recall
                 && !recall_slots.is_empty()
@@ -2467,6 +2495,7 @@ impl Local {
                     child: &session,
                     agent: &agent.id,
                     resolver: services.skill_resolver.as_deref(),
+                    local_skills: &local_skills,
                     configuration: services.configuration.as_deref(),
                     input_limit,
                     automatic_budget: 0,
@@ -2543,6 +2572,7 @@ impl Local {
                                     child: &session,
                                     agent: &agent.id,
                                     resolver: services.skill_resolver.as_deref(),
+                                    local_skills: &local_skills,
                                     configuration: services.configuration.as_deref(),
                                     input_limit,
                                     automatic_budget: automatic_remaining,
@@ -2747,7 +2777,7 @@ impl Local {
                     .filter_map(|message| Some((message.id.as_ref()?, message)))
                     .collect();
                 for (identity, cue, mut trace) in skill_traces.drain(..) {
-                    trace.resolve_delivery(&visible, &omitted);
+                    trace.resolve_delivery(&visible, &automatic_skill_ids, &omitted);
                     super::activation::publish(
                         &services.store,
                         &session.id,

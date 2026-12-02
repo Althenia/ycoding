@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use ycoding_schema::{
     DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, instruction, mcp_skill,
     session_message::{self, AssistantContent, Compaction, ToolState},
@@ -35,12 +36,33 @@ pub fn list(
 ) -> Vec<Info> {
     let mut statuses = Vec::<Info>::new();
     for message in messages {
-        fold(&mut statuses, message);
+        fold(&mut statuses, message, |_| true);
     }
     finish(statuses, instruction_keys)
 }
 
-pub(super) fn fold(statuses: &mut Vec<Info>, message: &session_message::Info) {
+pub(in crate::session) fn delivered_tools(
+    messages: &[session_message::Info],
+    results: &BTreeSet<&LosslessString>,
+) -> impl Iterator<Item = skill::Id> {
+    let mut statuses = Vec::new();
+    for message in messages {
+        fold(&mut statuses, message, |tool| {
+            matches!(tool.state, ToolState::Completed(_) | ToolState::Error(_))
+                && results.contains(&tool.id)
+        });
+    }
+    statuses.into_iter().filter_map(|status| {
+        (status.state == State::Active && status.activated_by.as_str() == Some("tool"))
+            .then_some(status.id)
+    })
+}
+
+pub(super) fn fold(
+    statuses: &mut Vec<Info>,
+    message: &session_message::Info,
+    available_tool: impl Fn(&session_message::AssistantTool) -> bool,
+) {
     match message {
         session_message::Info::Skill(skill) => {
             upsert(
@@ -59,7 +81,12 @@ pub(super) fn fold(statuses: &mut Vec<Info>, message: &session_message::Info) {
             deactivate(statuses, skill.skill_deactivations.as_deref());
         }
         session_message::Info::Assistant(assistant) => {
-            for activation in assistant.content.iter().flat_map(tool_activations) {
+            for activation in assistant
+                .content
+                .iter()
+                .filter(|part| matches!(part, AssistantContent::Tool(tool) if available_tool(tool)))
+                .flat_map(tool_activations)
+            {
                 if activation.already_active {
                     continue;
                 }

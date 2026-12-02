@@ -952,7 +952,28 @@ fn projected_data(entry: &Entry, session: &str) -> (u32, String, Vec<u8>) {
         Kind::Value70(item) => data!(70, item, SessionLogItemValue70Data),
         Kind::Value71(item) => data!(71, item, SessionLogItemValue71Data),
         Kind::Value72(item) => data!(72, item, SessionLogItemValue72Data),
+        Kind::Value77(item) => data!(77, item, SessionLogItemValue77Data),
         other => panic!("unexpected branch {other:?}"),
+    }
+}
+
+#[test]
+fn recall_activation_correlation_round_trips_in_the_durable_wire_event() {
+    let legacy = r#"{"kind":"skill","id":"legacy","stage":"restored","method":"cue","reason":"matched","source":{"id":"legacy","revision":"r1"}}"#;
+    let correlated = r#"{"kind":"skill","id":"fixture","stage":"injected","method":"cue","reason":"matched","source":{"id":"fixture","revision":"r1"},"activationMessageID":"msg_recalled_skill"}"#;
+    let memory = r#"{"kind":"memory","id":"memory","stage":"injected","method":"cue","reason":"matched","source":{"id":"memory","revision":"r1"}}"#;
+    for items in [legacy.to_owned(), format!("{legacy},{correlated},{memory}")] {
+        let data = format!(
+            r#"{{"sessionID":"ses_recall","key":"fixture","trigger":"cue","methods":["cue"],"outcome":"injected","items":[{items}],"elapsedMs":0,"injectedTokens":1}}"#
+        );
+        let entry = dots_entry(1, "ses_recall", "session.recall.recorded", &data);
+        let (branch, name, bytes) = projected_data(&entry, "ses_recall");
+        assert_eq!(branch, 77);
+        let input = parse_json(&data).unwrap();
+        assert_eq!(
+            canonical(domain_json::decode(&name, &bytes).unwrap()),
+            canonical(convert::json_domain(&input)),
+        );
     }
 }
 

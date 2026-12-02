@@ -38,6 +38,28 @@ pub fn executable(path: &OsStr) -> Option<PathBuf> {
         })
 }
 
+pub fn login(path: &OsStr, directory: &Path) -> std::io::Result<std::process::ExitStatus> {
+    let program = executable(path).ok_or(std::io::ErrorKind::NotFound)?;
+    std::process::Command::new(program)
+        .args(["acp", "--login"])
+        .current_dir(directory)
+        .env_clear()
+        .envs(environment())
+        .envs(
+            [
+                "TERM",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "SSH_CONNECTION",
+                "SSH_TTY",
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+        )
+        .status()
+}
+
 fn valid_slug(slug: &str) -> bool {
     slug.starts_with(|ch: char| ch.is_ascii_alphanumeric())
         && slug

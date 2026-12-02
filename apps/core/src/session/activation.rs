@@ -126,6 +126,7 @@ pub fn item(
         source,
         okf: None,
         tokens: NonNegativeInt::new(tokens.max(0)).ok(),
+        activation_message_id: None,
     }
 }
 
@@ -178,6 +179,7 @@ impl Trace {
     pub fn resolve_delivery(
         &mut self,
         visible: &BTreeMap<&LosslessString, &ycoding_ai::llm::Message>,
+        automatic: &std::collections::BTreeSet<LosslessString>,
         omitted: &std::collections::BTreeSet<LosslessString>,
     ) {
         let restored = matches!(
@@ -188,12 +190,12 @@ impl Trace {
             let Some(message) = self.activations.get(&item.id) else {
                 continue;
             };
+            if item.stage != recall::Stage::Selected {
+                continue;
+            }
             if omitted.contains(message.as_lossless()) {
                 item.stage = recall::Stage::Rejected;
                 item.rejection = Some(recall::Rejection::OverBudget);
-                continue;
-            }
-            if item.stage != recall::Stage::Selected {
                 continue;
             }
             if let Some(sent) = visible.get(message.as_lossless()) {
@@ -203,6 +205,12 @@ impl Trace {
                     recall::Stage::Injected
                 };
                 item.tokens = NonNegativeInt::new(super::recall::message_tokens(sent) as i64).ok();
+                if item.kind == recall::Kind::Skill
+                    && item.method != recall::Method::Explicit
+                    && automatic.contains(message.as_lossless())
+                {
+                    item.activation_message_id = Some(message.clone());
+                }
             }
         }
     }
@@ -582,6 +590,7 @@ pub fn memory_item(
         },
         okf: None,
         tokens: NonNegativeInt::new(super::context_pressure::estimate(content)).ok(),
+        activation_message_id: None,
     }
 }
 
@@ -675,6 +684,8 @@ mod tests {
         let mut trace = Trace::new();
         let mut sent = ycoding_ai::llm::Message::user("skill procedure");
         sent.id = Some("msg_visible".into());
+        let mut explicit = sent.clone();
+        explicit.id = Some("msg_explicit".into());
         for (id, message, rejection) in [
             ("new", "msg_visible", None),
             (
@@ -684,6 +695,7 @@ mod tests {
             ),
             ("omitted", "msg_omitted", None),
             ("old", "msg_other_activation", None),
+            ("explicit", "msg_explicit", None),
         ] {
             let (candidate, _) = ranked(id, Method::Cue, 1.0);
             trace
@@ -694,7 +706,15 @@ mod tests {
                 .insert(id.into(), session_message::Id::new(message).unwrap());
         }
         trace.resolve_delivery(
-            &[(sent.id.as_ref().unwrap(), &sent)].into_iter().collect(),
+            &[
+                (sent.id.as_ref().unwrap(), &sent),
+                (explicit.id.as_ref().unwrap(), &explicit),
+            ]
+            .into_iter()
+            .collect(),
+            &["msg_visible".into(), "msg_omitted".into()]
+                .into_iter()
+                .collect(),
             &["msg_omitted".into()].into_iter().collect(),
         );
         assert_eq!(trace.items[0].stage, recall::Stage::Injected);
@@ -708,6 +728,15 @@ mod tests {
             Some(recall::Rejection::OverBudget)
         );
         assert_eq!(trace.items[3].stage, recall::Stage::Selected);
+        assert_eq!(
+            trace.items[0].activation_message_id.as_ref(),
+            trace.activations.get(&LosslessString::from("new"))
+        );
+        assert!(
+            trace.items[1..]
+                .iter()
+                .all(|item| item.activation_message_id.is_none())
+        );
     }
 
     #[test]

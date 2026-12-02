@@ -203,6 +203,11 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         })
     };
     let last = (first + WINDOW).min(messages.len());
+    let replaced_activations = messages[first..last]
+        .iter()
+        .filter(|message| message["type"] == "recall")
+        .flat_map(|entry| crate::recall::activation_ids(entry))
+        .collect::<BTreeSet<_>>();
     let root = app.transcript.info["parentID"].is_null();
     let closing = (!app.transcript.running)
         .then(|| {
@@ -281,6 +286,9 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         let Some(id) = field(message, "id") else {
             continue;
         };
+        if message["type"] == "skill" && replaced_activations.contains(id) {
+            continue;
+        }
         let closing = closing == Some(id);
         let selected = active.as_ref().filter(|found| found.message == id);
         let time = crate::message::clock_dependent(
@@ -3613,6 +3621,82 @@ mod tests {
         app.recall.event(&json!({"id":"old","type":"session.recall.recorded","created":2,"data":{"key":"old","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
         let layout = transcript(&app, 90);
         assert!(layout.blocks.iter().all(|block| block.id != "old"));
+    }
+
+    #[test]
+    fn automatic_skill_recall_replaces_only_its_activation_row() {
+        let mut app = crate::browse::sample();
+        app.transcript.messages = vec![
+            json!({"id":"prompt","type":"user","text":"hello","time":{"created":1,"consumed":1}}),
+            json!({"id":"auto","type":"skill","skill":"review","name":"Review from recall","text":"Instructions","time":{"created":2}}),
+            json!({"id":"explicit","type":"skill","skill":"review","name":"Explicit review","text":"Instructions","time":{"created":4}}),
+            json!({"id":"failed","type":"assistant","time":{"created":5},"content":[{"type":"tool","id":"t","name":"skill","state":{"status":"error","input":{"id":"review"},"error":{"message":"denied"}}}]}),
+        ];
+        let visible = |app: &_| {
+            let layout = transcript(app, 105);
+            layout.visible(0, layout.len).collect::<Vec<_>>()
+        };
+        assert!(
+            visible(&app)
+                .iter()
+                .any(|line| line.text.contains("Review from recall"))
+        );
+        app.recall.event(&json!({"id":"cue-event","type":"session.cue.detected","created":1,"data":{"cueID":"cue","kind":"path","messageID":"prompt"}}));
+        app.recall.event(&json!({"id":"receipt","type":"session.recall.recorded","created":3,"data":{"key":"receipt","trigger":"cue","cueID":"cue","methods":["cue"],"outcome":"injected","items":[{"kind":"skill","id":"review","stage":"injected","method":"cue","source":{"id":"review","revision":"r1"},"activationMessageID":"auto"}],"elapsedMs":2,"injectedTokens":9}}));
+        app.recall.event(&json!({"id":"memory","type":"session.recall.recorded","created":5,"data":{"key":"memory","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"guide","revision":"r1"}}],"elapsedMs":3,"injectedTokens":4}}));
+        let toggle = Hit::Toggle {
+            message: "receipt".into(),
+            part: "recall".into(),
+            target: "recall".into(),
+        };
+        let lines = visible(&app);
+        let receipt = lines
+            .iter()
+            .find(|line| line.hit.as_ref() == Some(&toggle))
+            .unwrap();
+        assert!(receipt.text.contains("Recalled 1 skill: review"));
+        assert!(receipt.text.contains("2 ms") && receipt.text.contains("9 tokens"));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text.contains("Review from recall"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("Explicit review") && line.text.contains("Loaded"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("review") && line.text.contains("failed"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 memory: guide"))
+        );
+
+        app.expanded_changes.insert(toggle);
+        app.transcript.messages.remove(0);
+        let lines = visible(&app);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 skill: review"))
+        );
+        assert!(lines.iter().any(|line| line.text.contains("r1")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text.contains("Review from recall"))
+        );
+        app.transcript.messages.remove(0);
+        assert!(
+            !visible(&app)
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 skill: review"))
+        );
     }
 
     #[test]

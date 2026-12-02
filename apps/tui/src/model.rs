@@ -38,6 +38,7 @@ struct Picker {
     select: crate::dialog::Select,
     options: Vec<crate::dialog::SelectOption>,
     view: crate::dialog::View,
+    checked: Vec<usize>,
     viewport: usize,
 }
 
@@ -68,9 +69,11 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     let grouped = !compact && query.trim().is_empty();
     let width = picker_width(size);
     let first_catalog = choices.iter().position(|choice| choice.catalog);
+    let mut checked = Vec::new();
     let options = choices
         .into_iter()
-        .map(|mut choice| {
+        .enumerate()
+        .map(|(index, mut choice)| {
             let (title, description) = match choice.category.as_str() {
                 "Recent" | "Favorites" if !choice.catalog => (choice.title, choice.description),
                 _ if choice.catalog && !query.trim().is_empty() => {
@@ -118,6 +121,9 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 }
                 _ => false,
             };
+            if current {
+                checked.push(index);
+            }
             crate::dialog::SelectOption {
                 title,
                 description,
@@ -129,7 +135,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 keywords: String::new(),
                 footer,
                 status: false,
-                current,
+                current: false,
             }
         })
         .collect::<Vec<_>>();
@@ -140,7 +146,9 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     {
         view.section_before(first, "All Models");
     }
-    let viewport = if compact {
+    let viewport = if matches!(stage, Stage::Variant(..)) {
+        crate::history::variant_viewport(size, &view)
+    } else if compact {
         crate::dialog::bounded_height(size.1, size.1)
             .saturating_sub(2)
             .min(options.len().max(1))
@@ -157,6 +165,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
         select,
         options,
         view,
+        checked,
         viewport,
     })
 }
@@ -178,17 +187,13 @@ fn render_picker(
         select,
         options,
         view,
+        checked,
         viewport,
     } = picker;
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
         return None;
     };
     if let Stage::Variant(model, profile) = stage {
-        let connected = options
-            .iter()
-            .enumerate()
-            .filter_map(|(index, option)| option.current.then_some(index))
-            .collect::<Vec<_>>();
         let current = app
             .preferred_models
             .get(&app.id)
@@ -207,19 +212,13 @@ fn render_picker(
             &app.services.antigravity_models,
         )
         .is_empty();
-        let hints: &[(&str, &str)] = match (clear, has_variants) {
-            (true, true) => &[("ctrl+u", "Clear selection"), ("⌃t", "cycle")],
-            (true, false) => &[("ctrl+u", "Clear selection")],
-            (false, true) => &[("⌃t", "cycle")],
-            (false, false) => &[],
-        };
-        return Some(crate::history::panel(
-            "Select variant",
+        return Some(crate::history::variant_panel(
             select,
             options,
+            view,
             size,
-            &connected,
-            hints,
+            checked,
+            (clear, has_variants),
         ));
     }
     let title = title(stage, &app.models, &app.providers);
@@ -300,11 +299,20 @@ pub(crate) fn hit(
     if row >= panel.lines.len() {
         return None;
     }
-    let row = if size.1 < 16 {
-        row.checked_sub(2)? + crate::dialog::LIST_TOP
+    let list_top = if matches!(
+        &app.modal,
+        crate::session::Modal::Models {
+            stage: Stage::Variant(..),
+            ..
+        }
+    ) {
+        crate::history::variant_list_top(size)
+    } else if size.1 < 16 {
+        2
     } else {
-        row
+        crate::dialog::LIST_TOP
     };
+    let row = row.checked_sub(list_top)? + crate::dialog::LIST_TOP;
     picker.select.hit(&picker.view, row, picker.viewport)
 }
 
@@ -1519,6 +1527,81 @@ mod tests {
             buffer.cell((title_col as u16, row as u16)).unwrap().fg,
             buffer.cell((provider_col as u16, row as u16)).unwrap().fg
         );
+    }
+
+    #[test]
+    fn variant_picker_renders_checked_and_focused_rows_independently() {
+        let mut app = routed_picker();
+        let model = json!({"providerID":"p","id":"m","variants":["low","medium","high"]});
+        app.transcript.info["model"] = json!({"providerID":"p","id":"m","variant":"low"});
+        app.modal = Modal::Models {
+            selected: 1,
+            filter: Editor::default(),
+            stage: Stage::Variant(model, None),
+        };
+        let size = (100, 30);
+        let rows = rendered_picker(&app, size);
+        let locate = |name: &str| {
+            rows.iter()
+                .enumerate()
+                .find_map(|(row, text)| {
+                    (text.trim().trim_start_matches('✓').trim_start() == name)
+                        .then(|| (row, text.find(name).unwrap()))
+                })
+                .unwrap()
+        };
+        let (low_row, low_col) = locate("low");
+        let (medium_row, medium_col) = locate("medium");
+        let (high_row, high_col) = locate("high");
+        let buffer = picker_buffer(&app, size);
+        let check_col = rows[low_row].find('✓').expect("checked variant visible");
+        assert_eq!(
+            buffer.cell((check_col as u16, low_row as u16)).unwrap().fg,
+            ratatui::style::Color::Rgb(103, 215, 164)
+        );
+        assert!(!rows[medium_row].contains('✓'));
+        assert_eq!(
+            buffer.cell((low_col as u16, low_row as u16)).unwrap().fg,
+            buffer.cell((high_col as u16, high_row as u16)).unwrap().fg
+        );
+        assert_ne!(
+            buffer
+                .cell((medium_col as u16, medium_row as u16))
+                .unwrap()
+                .bg,
+            buffer.cell((low_col as u16, low_row as u16)).unwrap().bg
+        );
+    }
+
+    #[test]
+    fn variant_picker_slug_search_and_compact_hit_match_rendered_rows() {
+        let mut app = routed_picker();
+        let model = json!({"providerID":"antigravity","id":"m","agy":true,"variants":[{"id":"low","slug":"special-route"},{"id":"high","slug":"other-route"}]});
+        app.services.antigravity_models = vec![model.clone()];
+        app.modal = Modal::Models {
+            selected: 0,
+            filter: Editor::default(),
+            stage: Stage::Variant(model, None),
+        };
+        app.actions.models = None;
+        app.press(Key::Paste("special-route".into()), (100, 30));
+        let compact = (40, 8);
+        let mut compact_hit = None;
+        for size in [(100, 30), compact] {
+            let rows = rendered_picker(&app, size);
+            let (row, col) = rows
+                .iter()
+                .enumerate()
+                .find_map(|(row, text)| text.find("low").map(|col| (row, col)))
+                .expect("slug match visible");
+            assert_eq!(hit(&app, size, row, col), Some(0));
+            if size == compact {
+                compact_hit = Some((row, col));
+            }
+        }
+        let (row, col) = compact_hit.unwrap();
+        app.press(Key::Click { row, col }, compact);
+        assert_eq!(app.preferred_models[&app.id]["variant"], "low");
     }
 
     #[test]

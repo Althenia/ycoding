@@ -1082,6 +1082,7 @@ pub(super) fn recall_items(json: J) -> R<v5::RecallItems> {
                     })
                     .transpose()?,
                 tokens: opt_count(item, "tokens")?,
+                activation_message_id: opt_text(item, "activationMessageID")?,
             })
         })
         .collect::<R<Vec<_>>>()

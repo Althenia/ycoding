@@ -718,7 +718,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 return Next::None;
             }
             let view = View::new(&options, &select.filter.text(), &[]);
-            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            let viewport = variant_viewport(size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {}
                 Outcome::Submit(index) => {
@@ -984,18 +984,15 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                 .and_then(|current| list.iter().position(|item| item == current))
                 .into_iter()
                 .collect::<Vec<_>>();
-            let hints: &[(&str, &str)] = if current.is_some() {
-                &[("ctrl+u", "Clear selection"), ("⌃t", "cycle")]
-            } else {
-                &[("⌃t", "cycle")]
-            };
-            panel(
-                "Select variant",
+            let options = variant_options(app);
+            let view = View::new(&options, &select.filter.text(), &[]);
+            variant_panel(
                 select,
-                &variant_options(app),
+                &options,
+                &view,
                 size,
                 &connected,
-                hints,
+                (current.is_some(), !options.is_empty()),
             )
         }
     };
@@ -1057,16 +1054,6 @@ pub(crate) fn panel(
         }
     }
     if !hints.is_empty() {
-        let mut cells = Vec::new();
-        let mut at = 6;
-        for (label, text) in hints {
-            if !label.is_empty() {
-                cells.push((at, (*label).to_owned(), style(TEXT, PANEL, false)));
-                at += terminal::cell_width(label) + 1;
-            }
-            cells.push((at, (*text).to_owned(), style(SUBDUED, PANEL, false)));
-            at += terminal::cell_width(text) + 2;
-        }
         let raised = hints.iter().any(|(label, _)| label.is_empty());
         let row = dialog::LIST_TOP + viewport + usize::from(!raised);
         for _ in 0..3 {
@@ -1075,10 +1062,130 @@ pub(crate) fn panel(
             }
         }
         if row < panel.lines.len() {
-            panel.lines[row] = dialog::row(panel.width, cells);
+            panel.lines[row] = hint_row(panel.width, hints);
         }
     }
     panel.centered(size)
+}
+
+pub(crate) fn variant_list_top(size: (usize, usize)) -> usize {
+    if size.1 < 16 { 2 } else { dialog::LIST_TOP }
+}
+
+pub(crate) fn variant_viewport(size: (usize, usize), view: &View) -> usize {
+    if size.1 < 16 {
+        dialog::bounded_height(size.1, size.1)
+            .saturating_sub(variant_list_top(size) + 1)
+            .min(view.order.len().max(1))
+    } else {
+        dialog::dialog_viewport(size, view)
+    }
+}
+
+pub(crate) fn variant_panel(
+    select: &Select,
+    options: &[SelectOption],
+    view: &View,
+    size: (usize, usize),
+    checked: &[usize],
+    actions: (bool, bool),
+) -> Panel {
+    let compact = size.1 < 16;
+    let viewport = variant_viewport(size, view);
+    let layout_size = if compact {
+        (size.0, (viewport + 6) * 2)
+    } else {
+        size
+    };
+    let mut select = select.clone();
+    select.move_to(select.selected, view, viewport, false);
+    let mut panel = dialog::select_panel(
+        "Select variant",
+        &select,
+        options,
+        view,
+        layout_size,
+        Layout::Dialog,
+    );
+    let focused = view.order.get(select.selected).copied();
+    for (row, line) in panel.lines.iter_mut().enumerate().skip(dialog::LIST_TOP) {
+        let Some(index) = select.hit(view, row, viewport) else {
+            continue;
+        };
+        if !checked.contains(&index) {
+            continue;
+        }
+        let mut cells = terminal::cells(line, panel.width);
+        if let Some(cell) = cells.get_mut(3) {
+            *cell = (
+                style(
+                    SUCCESS,
+                    if focused == Some(index) {
+                        FOCUSED
+                    } else {
+                        PANEL
+                    },
+                    false,
+                ),
+                "✓".into(),
+            );
+        }
+        *line = rebuild(cells);
+    }
+    if compact {
+        panel.lines = panel
+            .lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                (index == 2
+                    || index == 5
+                    || (dialog::LIST_TOP..dialog::LIST_TOP + viewport).contains(&index))
+                .then_some(line)
+            })
+            .take(dialog::bounded_height(size.1, size.1))
+            .collect();
+        panel.y = 0;
+        panel.cursor = panel
+            .cursor
+            .map(|(column, _)| (column, 1))
+            .filter(|_| panel.lines.len() >= 2);
+    }
+    let hints: &[(&str, &str)] = match actions {
+        (true, true) => &[("ctrl+u", "Clear selection"), ("⌃t", "cycle")],
+        (true, false) => &[("ctrl+u", "Clear selection")],
+        (false, true) => &[("⌃t", "cycle")],
+        (false, false) => &[],
+    };
+    if !hints.is_empty() {
+        if !compact {
+            for _ in 0..3 {
+                if panel.lines.len() < size.1 {
+                    panel.lines.push(dialog::row(panel.width, Vec::new()));
+                }
+            }
+            if let Some(line) = panel.lines.get_mut(dialog::LIST_TOP + viewport + 1) {
+                *line = hint_row(panel.width, hints);
+            }
+        } else if panel.lines.len() < dialog::bounded_height(size.1, size.1) {
+            panel.lines.push(hint_row(panel.width, hints));
+        }
+    }
+    panel.centered(size)
+}
+
+fn hint_row(width: usize, hints: &[(&str, &str)]) -> terminal::Line {
+    let mut cells = Vec::new();
+    let mut at = 6;
+    for (label, text) in hints {
+        if !label.is_empty() {
+            cells.push((at, (*label).to_owned(), style(TEXT, PANEL, false)));
+            at += terminal::cell_width(label) + 1;
+        }
+        cells.push((at, (*text).to_owned(), style(SUBDUED, PANEL, false)));
+        at += terminal::cell_width(text) + 2;
+    }
+    dialog::row(width, cells)
 }
 
 fn rebuild(cells: Vec<(crossterm::style::ContentStyle, String)>) -> terminal::Line {

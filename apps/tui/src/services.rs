@@ -774,6 +774,7 @@ pub(crate) enum Response {
 
 pub(crate) enum Next {
     None,
+    AntigravityLogin,
     Requests(Vec<Request>),
     Copy(String),
     Mcp,
@@ -3755,7 +3756,7 @@ mod tests {
             if from_models {
                 assert!(matches!(app.modal, Modal::Models { .. }));
                 let panel = crate::model::panel(&app, SIZE).unwrap();
-                assert!(panel.lines.iter().any(|line| line.text.contains("agy")));
+                assert!(panel.lines.iter().any(|line| line.text.contains("Fixture")));
             } else {
                 assert!(matches!(app.modal, Modal::None));
             }
@@ -3804,12 +3805,7 @@ mod tests {
                 panic!("expected only local catalog lookup");
             };
             let frame = render(&app, size);
-            for text in [
-                "Antigravity CLI",
-                "Loading local models",
-                "Local CLI configuration",
-                "Back",
-            ] {
+            for text in ["Antigravity account", "Loading local models", "esc"] {
                 assert!(frame.contains(text), "missing {text}: {frame}");
             }
             assert!(!frame.contains("Add profile") && !frame.contains("API key"));
@@ -3822,7 +3818,24 @@ mod tests {
                 Response::Connect(Antigravity(ticket.clone(), Result::Missing)),
             );
             let frame = render(&app, size);
-            assert!(frame.contains("agy was not found"), "{frame}");
+            let (hint, install) = if cfg!(any(target_os = "macos", target_os = "linux")) {
+                (
+                    "copy install command",
+                    "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                )
+            } else {
+                (
+                    "copy installation guide",
+                    "https://antigravity.google/docs/cli/getting-started",
+                )
+            };
+            assert!(
+                frame.contains("agy was not found") && frame.contains(hint),
+                "{frame}"
+            );
+            assert!(
+                matches!(key(&mut app, Key::Char('c'), size), Next::Copy(value) if value == install)
+            );
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
@@ -3848,7 +3861,7 @@ mod tests {
             );
             assert!(render(&app, size).contains("agy was not found"));
             assert!(app.services.antigravity_models.is_empty());
-            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             for (wire, visible) in [
                 (
@@ -3902,13 +3915,29 @@ mod tests {
                     Response::Connect(Antigravity(current.clone(), decode(wire).unwrap())),
                 );
                 let frame = render(&app, size);
+                let visible_text = frame
+                    .lines()
+                    .filter_map(|line| line.strip_prefix('|'))
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 assert!(
-                    frame.contains(visible) && frame.contains("Local CLI configuration"),
+                    visible_text.contains(visible) && frame.contains("retry"),
                     "{frame}"
                 );
                 assert!(!frame.contains("fixture-sensitive-diagnostic"));
                 assert!(!frame.contains("Loading local models"));
-                assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+                if visible == "Sign in with agy" {
+                    assert!(frame.contains("agy acp --login"));
+                    assert!(matches!(
+                        key(&mut app, Key::Enter, size),
+                        Next::AntigravityLogin
+                    ));
+                    assert!(
+                        matches!(key(&mut app, Key::Char('c'), size), Next::Copy(command) if command == "agy acp --login")
+                    );
+                }
+                assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             }
         }
     }

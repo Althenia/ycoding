@@ -20,6 +20,16 @@ fn main() -> ExitCode {
             EXIT_FAILURE
         });
     }
+    if args == ["--ycoding-internal-antigravity-login-v1"] {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let success = std::env::home_dir()
+            .filter(|home| home.is_absolute())
+            .is_some_and(|home| {
+                ycoding_core::tools::builtin::antigravity::login(&path, &home)
+                    .is_ok_and(|status| status.success())
+            });
+        return ExitCode::from(if success { EXIT_OK } else { EXIT_FAILURE });
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "--ycoding-internal-antigravity-models-v1")

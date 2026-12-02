@@ -101,6 +101,7 @@ pub struct Delegation<'a> {
     pub child: &'a session::Info,
     pub agent: &'a LosslessString,
     pub resolver: Option<&'a dyn super::skill::Resolver>,
+    pub local_skills: &'a BTreeSet<ycoding_schema::skill::Id>,
     pub configuration: Option<&'a crate::resources::config::Configuration>,
     pub input_limit: i64,
     pub automatic_budget: usize,
@@ -131,6 +132,7 @@ impl Context {
             child,
             agent,
             resolver,
+            local_skills,
             configuration,
             input_limit,
             automatic_budget,
@@ -194,6 +196,7 @@ impl Context {
         };
         let active_skills = store.skills(parent, &[])?;
         for (_, mut item) in previous {
+            item.activation_message_id = None;
             let value = match item.kind {
                 ycoding_schema::recall::Kind::Memory => {
                     let Some(state) = state.as_ref().filter(|state| state.enabled) else {
@@ -234,6 +237,9 @@ impl Context {
                     serde_json::json!({"kind":"memory","scope":"repository","origin":state.repository.as_ref().map(|repo| &repo.id),"matches":[{"id":id,"mode":"delegation"}],"sha256":read.digest,"content":read.content})
                 }
                 ycoding_schema::recall::Kind::Skill => {
+                    if local_skills.contains(&item.id) {
+                        continue;
+                    }
                     if !active_skills.iter().any(|status| {
                         status.id.as_str() == item.id.as_str()
                             && status.state == ycoding_schema::session_skill_status::State::Active

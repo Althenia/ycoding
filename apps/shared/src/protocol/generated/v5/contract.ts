@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "5f077809b8eedcf3dcdc1a94cf39dcea02fb4bfbdc1bf6d66e63a1091d44ca14"
+export const CONTRACT_DIGEST = "c44fdb2b5aa1e82b256061e7d9d2360d899fa7df56951cb12ef7e0f69b10501d"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -39320,6 +39320,14 @@ export const messages = {
           integerMax: "9007199254740991",
           domainObligations: ["packages/schema/src/recall.ts#Recall.Item"],
         },
+      },
+      {
+        tag: 11,
+        name: "activationMessageID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
       },
     ],
   },

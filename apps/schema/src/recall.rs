@@ -1,6 +1,6 @@
 use crate::{
     DecodeError, DecodeErrorKind, DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString,
-    ObjectDecoder, ObjectEncoder, domain, schema::NonNegativeInt,
+    ObjectDecoder, ObjectEncoder, domain, schema::NonNegativeInt, session_message,
 };
 
 crate::schema::literal_enum_type!(CueKind,{Explicit=>"explicit",Command=>"command",Path=>"path",Symbol=>"symbol",ToolCall=>"tool_call",ToolResult=>"tool_result",ToolError=>"tool_error",Workspace=>"workspace",Lifecycle=>"lifecycle",Compaction=>"compaction",Recovery=>"recovery",MemoryRevision=>"memory_revision",SkillRevision=>"skill_revision"});
@@ -122,21 +122,38 @@ pub struct Item {
     pub source: Source,
     pub okf: Option<Okf>,
     pub tokens: Option<NonNegativeInt>,
+    pub activation_message_id: Option<session_message::Id>,
 }
 impl DomainDecode for Item {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
         let o = ObjectDecoder::new(v, p)?;
+        let kind = o.field("kind")?;
+        let stage = o.field("stage")?;
+        let method = o.field("method")?;
+        let activation_message_id = o.optional("activationMessageID")?;
+        if activation_message_id.is_some()
+            && (kind != Kind::Skill
+                || !matches!(stage, Stage::Injected | Stage::Restored)
+                || method == Method::Explicit)
+        {
+            return Err(p
+                .key("activationMessageID")
+                .error(DecodeErrorKind::Expected(
+                    "a delivered automatic skill activation",
+                )));
+        }
         Ok(Self {
-            kind: o.field("kind")?,
+            kind,
             id: bounded(&o.field("id")?, 1, 256, &p.key("id"))?,
-            stage: o.field("stage")?,
-            method: o.field("method")?,
+            stage,
+            method,
             scores: o.optional("scores")?,
             reason: bounded(&o.field("reason")?, 0, 200, &p.key("reason"))?,
             rejection: o.optional("rejection")?,
             source: o.field("source")?,
             okf: o.optional("okf")?,
             tokens: o.optional("tokens")?,
+            activation_message_id,
         })
     }
 }
@@ -153,6 +170,7 @@ impl DomainEncode for Item {
             .field("source", &self.source)
             .optional("okf", &self.okf)
             .optional("tokens", &self.tokens)
+            .optional("activationMessageID", &self.activation_message_id)
             .finish()
     }
 }

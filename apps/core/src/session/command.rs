@@ -1,16 +1,52 @@
 use crate::platform::{process, shell::select};
 use crate::regexp::{Budget, RegExp};
 use crate::resources::config::Configuration;
-use std::path::Path;
-use ycoding_schema::LosslessString;
+use std::{ops::Range, path::Path};
+use ycoding_schema::{LosslessString, prompt::Mention};
 
 pub fn arguments(template: &LosslessString, input: &LosslessString) -> LosslessString {
+    expand_arguments(template, input).into_text()
+}
+
+pub(crate) struct Expansion(Vec<(u16, Option<usize>)>);
+
+impl Expansion {
+    pub(crate) fn into_text(self) -> LosslessString {
+        LosslessString::from_utf16(self.0.into_iter().map(|(unit, _)| unit).collect())
+    }
+
+    pub(crate) fn mention(&self, mention: &Mention) -> Option<Mention> {
+        let start = mention.start as usize;
+        let end = mention.end as usize;
+        if start as f64 != mention.start || end as f64 != mention.end || start >= end {
+            return None;
+        }
+        let label = mention.text.code_units().collect::<Vec<_>>();
+        if label.len() != end - start {
+            return None;
+        }
+        let start = self.0.windows(label.len()).position(|window| {
+            window
+                .iter()
+                .copied()
+                .eq(label.iter().copied().zip((start..end).map(Some)))
+        })?;
+        Some(Mention {
+            start: start as f64,
+            end: (start + label.len()) as f64,
+            text: mention.text.clone(),
+        })
+    }
+}
+
+fn expand_arguments(template: &LosslessString, input: &LosslessString) -> Expansion {
     let template = template.code_units().collect::<Vec<_>>();
     let input = input.code_units().collect::<Vec<_>>();
     let pattern = |source: &str, flags| {
         RegExp::new(&source.encode_utf16().collect::<Vec<_>>(), flags).expect("static pattern")
     };
-    let args = parse_arguments(&input);
+    let args = argument_ranges(&input);
+    let source = |range: Range<usize>| range.map(|index| (input[index], Some(index)));
     let placeholders = pattern(r"\$(\d+)", "g")
         .match_all(&template, &mut Budget::unlimited())
         .expect("placeholder matching");
@@ -23,7 +59,11 @@ pub fn arguments(template: &LosslessString, input: &LosslessString) -> LosslessS
     let mut expanded = Vec::new();
     let mut start = 0;
     for matched in &placeholders {
-        expanded.extend_from_slice(&template[start..matched.index]);
+        expanded.extend(
+            template[start..matched.index]
+                .iter()
+                .map(|unit| (*unit, None)),
+        );
         if let Some(index) = position(matched)
             .and_then(|position| position.checked_sub(1))
             .filter(|index| *index < args.len())
@@ -31,24 +71,29 @@ pub fn arguments(template: &LosslessString, input: &LosslessString) -> LosslessS
             if index + 1 == last {
                 for (offset, arg) in args[index..].iter().enumerate() {
                     if offset > 0 {
-                        expanded.push(32);
+                        expanded.push((32, None));
                     }
-                    expanded.extend(arg);
+                    expanded.extend(source(arg.clone()));
                 }
             } else {
-                expanded.extend(&args[index]);
+                expanded.extend(source(args[index].clone()));
             }
         }
         start = matched.index + matched.captures[0].as_ref().expect("whole match").len();
     }
-    expanded.extend_from_slice(&template[start..]);
+    expanded.extend(template[start..].iter().map(|unit| (*unit, None)));
     let token = "$ARGUMENTS".encode_utf16().collect::<Vec<_>>();
     let contains = template.windows(token.len()).any(|window| window == token);
     let mut output = Vec::new();
     let mut index = 0;
     while index < expanded.len() {
-        if expanded[index..].starts_with(&token) {
-            output.extend(&input);
+        if expanded[index..].get(..token.len()).is_some_and(|slice| {
+            slice
+                .iter()
+                .map(|(unit, _)| *unit)
+                .eq(token.iter().copied())
+        }) {
+            output.extend(source(0..input.len()));
             index += token.len();
         } else {
             output.push(expanded[index]);
@@ -61,23 +106,25 @@ pub fn arguments(template: &LosslessString, input: &LosslessString) -> LosslessS
             .iter()
             .any(|unit| !crate::process::guardrails::is_whitespace(*unit))
     {
-        output.extend([10, 10]);
-        output.extend(input);
+        output.extend([(10, None), (10, None)]);
+        output.extend(source(0..input.len()));
     }
     let start = output
         .iter()
-        .take_while(|unit| crate::process::guardrails::is_whitespace(**unit))
+        .take_while(|(unit, _)| crate::process::guardrails::is_whitespace(*unit))
         .count();
     let end = output.len()
         - output[start..]
             .iter()
             .rev()
-            .take_while(|unit| crate::process::guardrails::is_whitespace(**unit))
+            .take_while(|(unit, _)| crate::process::guardrails::is_whitespace(*unit))
             .count();
-    LosslessString::from_utf16(output[start..end].to_vec())
+    output.truncate(end);
+    output.drain(..start);
+    Expansion(output)
 }
 
-fn parse_arguments(input: &[u16]) -> Vec<Vec<u16>> {
+fn argument_ranges(input: &[u16]) -> Vec<Range<usize>> {
     RegExp::new(
         &r#"(?:\[Image\s+\d+\]|"[^"]*"|'[^']*'|[^\s"']+)"#
             .encode_utf16()
@@ -88,15 +135,16 @@ fn parse_arguments(input: &[u16]) -> Vec<Vec<u16>> {
     .match_all(input, &mut Budget::unlimited())
     .expect("argument matching")
     .into_iter()
-    .filter_map(|matched| matched.captures[0].clone())
-    .map(|mut arg| {
-        if arg.first().is_some_and(|unit| matches!(unit, 34 | 39)) {
-            arg.remove(0);
-        }
-        if arg.last().is_some_and(|unit| matches!(unit, 34 | 39)) {
-            arg.pop();
-        }
-        arg
+    .filter_map(|matched| {
+        let arg = matched.captures[0].as_ref()?;
+        let start = usize::from(arg.first().is_some_and(|unit| matches!(unit, 34 | 39)));
+        let end = arg.len()
+            - usize::from(
+                arg[start..]
+                    .last()
+                    .is_some_and(|unit| matches!(unit, 34 | 39)),
+            );
+        Some(matched.index + start..matched.index + end)
     })
     .collect()
 }
@@ -133,7 +181,8 @@ pub async fn evaluate_mcp(
         .as_str()
         .ok_or("MCP prompt has no server")?;
     let name = prompt["name"].as_str().ok_or("MCP prompt has no name")?;
-    let arguments = parse_arguments(&input.code_units().collect::<Vec<_>>());
+    let input = input.code_units().collect::<Vec<_>>();
+    let arguments = argument_ranges(&input);
     let arguments = prompt["arguments"]
         .as_array()
         .map(|names| {
@@ -147,7 +196,7 @@ pub async fn evaluate_mcp(
                             serde_json::Value::String(
                                 arguments
                                     .get(index)
-                                    .map(|argument| String::from_utf16_lossy(argument))
+                                    .map(|range| String::from_utf16_lossy(&input[range.clone()]))
                                     .unwrap_or_default(),
                             ),
                         )
@@ -188,14 +237,14 @@ pub async fn evaluate_mcp(
     Ok(Some(text.trim().into()))
 }
 
-pub async fn evaluate(
+pub(crate) async fn evaluate(
     template: &LosslessString,
     input: &LosslessString,
     directory: &Path,
     config: &Configuration,
-) -> Result<LosslessString, String> {
-    let expanded = arguments(template, input);
-    let units = expanded.code_units().collect::<Vec<_>>();
+) -> Result<Expansion, String> {
+    let expanded = expand_arguments(template, input);
+    let units = expanded.0.iter().map(|(unit, _)| *unit).collect::<Vec<_>>();
     let matches = RegExp::new(&"!`([^`]+)`".encode_utf16().collect::<Vec<_>>(), "g")
         .expect("static pattern")
         .match_all(&units, &mut Budget::unlimited())
@@ -253,11 +302,46 @@ pub async fn evaluate(
             outputs[index] = String::from_utf8_lossy(&bytes).encode_utf16().collect();
         }
         for (matched, bytes) in batch.iter().zip(outputs) {
-            output.extend_from_slice(&units[start..matched.index]);
-            output.extend(bytes);
+            output.extend_from_slice(&expanded.0[start..matched.index]);
+            output.extend(bytes.into_iter().map(|unit| (unit, None)));
             start = matched.index + matched.captures[0].as_ref().expect("whole match").len();
         }
     }
-    output.extend_from_slice(&units[start..]);
-    Ok(LosslessString::from_utf16(output))
+    output.extend_from_slice(&expanded.0[start..]);
+    Ok(Expansion(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_mentions_follow_their_input_through_command_expansion() {
+        let input = "😀 '[Image 1]' [Image 2]".into();
+        let first = Mention {
+            start: 4.0,
+            end: 13.0,
+            text: "[Image 1]".into(),
+        };
+        let second = Mention {
+            start: 15.0,
+            end: 24.0,
+            text: "[Image 2]".into(),
+        };
+        let expanded = expand_arguments(&"  [Image 1] $2 / $3 / $2  ".into(), &input);
+        assert_eq!(expanded.mention(&first).unwrap().start, 10.0);
+        assert_eq!(expanded.mention(&second).unwrap().start, 22.0);
+        assert_eq!(
+            expanded.into_text(),
+            "[Image 1] [Image 1] / [Image 2] / [Image 1]".into()
+        );
+
+        let expanded = expand_arguments(&"Review $ARGUMENTS".into(), &input);
+        assert_eq!(expanded.mention(&first).unwrap().start, 11.0);
+        assert_eq!(expanded.mention(&second).unwrap().start, 22.0);
+
+        let expanded = expand_arguments(&"[Image 1] $3".into(), &input);
+        assert!(expanded.mention(&first).is_none());
+        assert_eq!(expanded.mention(&second).unwrap().start, 10.0);
+    }
 }

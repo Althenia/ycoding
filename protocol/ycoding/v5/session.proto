@@ -8471,6 +8471,7 @@ message Recall_Item {
   required Recall_Source source = 8;
   optional Recall_Okf okf = 9;
   optional uint64 tokens = 10 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Item" integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString activationMessageID = 11;
 }
 
 message Recall_Scores {

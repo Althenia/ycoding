@@ -7,6 +7,19 @@ use serde_json::{Value, json};
 pub(crate) use ycoding_client::recall::Recall;
 use ycoding_client::{Client, Scope};
 
+pub(crate) fn activation_ids(entry: &Value) -> impl Iterator<Item = &str> {
+    entry["data"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["kind"] == "skill"
+                && item["method"] != "explicit"
+                && matches!(wire::field(item, "stage"), Some("injected" | "restored"))
+        })
+        .filter_map(|item| wire::field(item, "activationMessageID"))
+}
+
 pub(crate) fn resident_entries(app: &crate::session::App) -> impl Iterator<Item = &Value> {
     let messages = &app.transcript.messages;
     let visible = |message: &Value| {
@@ -20,6 +33,13 @@ pub(crate) fn resident_entries(app: &crate::session::App) -> impl Iterator<Item 
         .filter_map(|message| message["time"]["created"].as_u64())
         .min();
     app.recall.entries.iter().filter(move |entry| {
+        if activation_ids(entry).any(|id| {
+            app.transcript
+                .find(id)
+                .is_some_and(|message| message["type"] == "skill")
+        }) {
+            return true;
+        }
         if let Some(id) = wire::field(&entry["cue"], "messageID") {
             messages
                 .iter()

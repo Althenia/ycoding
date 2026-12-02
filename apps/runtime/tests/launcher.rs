@@ -587,6 +587,31 @@ fn registration_loss_shuts_down_without_signals() {
     assert!(runtime.wait().success());
 }
 
+#[cfg(unix)]
+#[test]
+fn antigravity_login_runs_only_interactive_auth() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = Directory::new();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
+            .arg("--ycoding-internal-antigravity-login-v1")
+            .env_clear()
+            .env("HOME", &directory.0)
+            .env("PATH", &directory.0)
+            .env("YCODING_LOGIN_FIXTURE", "must-not-reach-cli")
+            .output()
+            .unwrap()
+            .status
+    };
+    assert!(!run().success());
+    let agy = directory.0.join("agy");
+    std::fs::write(&agy, "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = acp ] && [ \"$2\" = --login ] && [ -z \"$YCODING_LOGIN_FIXTURE\" ] && [ -f agy ]\n").unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(run().success());
+    std::fs::write(&agy, "#!/bin/sh\nexit 7\n").unwrap();
+    assert!(!run().success());
+}
+
 #[test]
 fn beta_paths_are_resolved_without_adjacent_files() {
     let directory = Directory::new();

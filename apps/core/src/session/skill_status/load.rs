@@ -44,7 +44,7 @@ impl Service {
         relevant.sort_by_key(|(seq, _)| *seq);
         let mut statuses = Vec::new();
         for (_, message) in &relevant {
-            fold(&mut statuses, message);
+            fold(&mut statuses, message, |_| true);
         }
         Ok(finish(statuses, instruction_keys))
     }

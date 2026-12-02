@@ -443,6 +443,23 @@ impl Editor {
         let trimmed = normalized.trim();
         let lines = trimmed.matches('\n').count() + 1;
         let before = self.before_edit();
+        self.track_pasted_command();
+        if !normalized.is_empty() {
+            self.delete_selection();
+        }
+        self.pasted = true;
+        if compact && (lines >= 3 || trimmed.len() > 150) {
+            let at = self.buffer.visible_cursor();
+            self.buffer
+                .insert_token(at, &format!("[Pasted ~{lines} lines]"), &normalized);
+        } else {
+            let at = self.buffer.visible_cursor();
+            self.buffer.replace(at, at, &normalized);
+        }
+        self.after_edit(before);
+    }
+
+    fn track_pasted_command(&mut self) {
         let visible = self.buffer.visible();
         let prefix = visible.trim_start();
         let offset = visible.len() - prefix.len();
@@ -461,19 +478,6 @@ impl Editor {
         } else if boundary.is_none_or(|end| insertion < end) {
             self.pasted_command = None;
         }
-        if !normalized.is_empty() {
-            self.delete_selection();
-        }
-        self.pasted = true;
-        if compact && (lines >= 3 || trimmed.len() > 150) {
-            let at = self.buffer.visible_cursor();
-            self.buffer
-                .insert_token(at, &format!("[Pasted ~{lines} lines]"), &normalized);
-        } else {
-            let at = self.buffer.visible_cursor();
-            self.buffer.replace(at, at, &normalized);
-        }
-        self.after_edit(before);
     }
 
     pub(crate) fn permits_command(&self, name: &str) -> bool {
@@ -481,10 +485,13 @@ impl Editor {
     }
 
     pub(crate) fn attach(&mut self, files: Vec<clipboard::File>) {
-        if !files.is_empty() {
-            self.delete_selection();
+        if files.is_empty() {
+            return;
         }
         let before = self.before_edit();
+        self.track_pasted_command();
+        self.delete_selection();
+        self.pasted = true;
         for file in files {
             let kind = if file.mime == "application/pdf" {
                 "PDF"
@@ -515,7 +522,6 @@ impl Editor {
                 .find(|token| token.start == at)
                 .unwrap()
                 .file = Some(Arc::new(file));
-            self.pasted = true;
             let at = self.buffer.visible_cursor();
             self.buffer.replace(at, at, " ");
         }

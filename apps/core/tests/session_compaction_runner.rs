@@ -911,7 +911,7 @@ async fn current_input_skill_is_reactivated_after_completed_compaction_before_re
     within(server).await.unwrap();
     assert!(helper.contains("Output exactly one TOON document"));
     assert!(helper.contains("up to and including 2"));
-    assert!(step.contains("REQUIRED-AUDIT-INSTRUCTIONS"));
+    assert_eq!(step.matches("REQUIRED-AUDIT-INSTRUCTIONS").count(), 1);
     let recorded = events(&store);
     assert_eq!(count(&recorded, "session.compaction.ended.2"), 1);
     assert_eq!(count(&recorded, "session.input.promoted.1"), 1);

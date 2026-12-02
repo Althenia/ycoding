@@ -42,7 +42,6 @@ pub(crate) enum Stage {
     AntigravitySubscription {
         services: List,
         methods: List,
-        status: Box<List>,
         catalog: catalog::State,
     },
     Methods(Value, List),
@@ -471,6 +470,74 @@ fn reconnect(integration: Value, method: Value, connection: &Value) -> Stage {
     )))
 }
 
+fn catalog_request(app: &mut App) -> (catalog::State, crate::services::Request) {
+    let ticket = Arc::new(());
+    app.services.antigravity_observation = None;
+    let selected = app
+        .preferred_models
+        .get(&app.id)
+        .unwrap_or(&app.transcript.info["model"]);
+    let request = if selected["providerID"] == "antigravity"
+        && selected["id"].is_string()
+        && selected["variant"].is_string()
+        && selected["profile"].is_null()
+    {
+        Request::AntigravitySelected(ticket.clone(), selected.clone())
+    } else {
+        Request::Antigravity(ticket.clone())
+    };
+    (
+        catalog::State::Loading(ticket),
+        crate::services::Request::Connect(request),
+    )
+}
+
+pub(crate) fn login(
+    terminal: &mut crate::terminal::Terminal,
+    app: &mut App,
+) -> std::io::Result<Vec<crate::services::Request>> {
+    if !current(app).is_some_and(|connect| {
+        matches!(
+            connect.stage,
+            Stage::AntigravitySubscription {
+                catalog: catalog::State::Settled(catalog::Result::Unavailable(
+                    catalog::Failure::AuthenticationRequired
+                )),
+                ..
+            }
+        )
+    }) {
+        return Ok(Vec::new());
+    }
+    let status = terminal.suspend(|| {
+        catalog::bundled().and_then(|mut cmd| {
+            cmd.arg("--ycoding-internal-antigravity-login-v1")
+                .status()
+                .ok()
+        })
+    })?;
+    if !matches!(status, Some(status) if status.success()) {
+        toast(
+            app,
+            Variant::Error,
+            None,
+            "Antigravity sign-in did not finish. Try again or copy the command to another terminal.",
+            5000,
+        );
+        return Ok(Vec::new());
+    }
+    let (checking, request) = catalog_request(app);
+    if let Some(Connect {
+        stage: Stage::AntigravitySubscription { catalog, .. },
+        ..
+    }) = current(app)
+    {
+        *catalog = checking;
+        return Ok(vec![request]);
+    }
+    Ok(Vec::new())
+}
+
 fn advance(
     app: &mut App,
     connect: &Connect,
@@ -527,29 +594,14 @@ fn advance(
             match methods.key(key, &spec("Connect Antigravity", &items), size) {
                 Outcome::Close => (Some(Stage::List(services)), Next::None),
                 Outcome::Submit(0) => {
-                    let request = Arc::new(());
-                    app.services.antigravity_observation = None;
-                    let selected = app
-                        .preferred_models
-                        .get(&app.id)
-                        .unwrap_or(&app.transcript.info["model"]);
-                    let operation = if selected["providerID"] == "antigravity"
-                        && selected["id"].is_string()
-                        && selected["variant"].is_string()
-                        && selected["profile"].is_null()
-                    {
-                        Request::AntigravitySelected(request.clone(), selected.clone())
-                    } else {
-                        Request::Antigravity(request.clone())
-                    };
+                    let (catalog, request) = catalog_request(app);
                     (
                         Some(Stage::AntigravitySubscription {
                             services,
                             methods,
-                            status: Box::default(),
-                            catalog: catalog::State::Loading(request.clone()),
+                            catalog,
                         }),
-                        Next::Requests(vec![crate::services::Request::Connect(operation)]),
+                        Next::Requests(vec![request]),
                     )
                 }
                 Outcome::Submit(1) => {
@@ -580,25 +632,49 @@ fn advance(
         Stage::AntigravitySubscription {
             services,
             methods,
-            mut status,
             catalog,
         } => {
-            let items = catalog.items();
-            match status.key(key, &catalog.spec(&items), size) {
-                Outcome::Close | Outcome::Submit(0) => (
+            if key == Key::Escape {
+                return (
                     Some(Stage::AntigravityMethods { services, methods }),
                     Next::None,
-                ),
-                _ => (
+                );
+            }
+            if key == Key::Char('r') && matches!(catalog, catalog::State::Settled(_)) {
+                let (catalog, request) = catalog_request(app);
+                return (
                     Some(Stage::AntigravitySubscription {
                         services,
                         methods,
-                        status,
                         catalog,
                     }),
-                    Next::None,
-                ),
+                    Next::Requests(vec![request]),
+                );
             }
+            let next = match key {
+                Key::Char('c') => catalog
+                    .copy_text()
+                    .map_or(Next::None, |value| Next::Copy(value.to_owned())),
+                Key::Enter
+                    if matches!(
+                        catalog,
+                        catalog::State::Settled(catalog::Result::Unavailable(
+                            catalog::Failure::AuthenticationRequired
+                        ))
+                    ) =>
+                {
+                    Next::AntigravityLogin
+                }
+                _ => Next::None,
+            };
+            (
+                Some(Stage::AntigravitySubscription {
+                    services,
+                    methods,
+                    catalog,
+                }),
+                next,
+            )
         }
         Stage::Methods(integration, mut list) => {
             let items = method_items(&integration);
@@ -841,12 +917,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             let items = antigravity_methods(connect);
             crate::listing::panel(&spec("Connect Antigravity", &items), methods, size)
         }
-        Stage::AntigravitySubscription {
-            status, catalog, ..
-        } => {
-            let items = catalog.items();
-            crate::listing::panel(&catalog.spec(&items), status, size)
-        }
+        Stage::AntigravitySubscription { catalog, .. } => catalog.panel(size),
         Stage::Methods(integration, list) => {
             let items = method_items(integration);
             let title = format!("Connect {}", name(integration));

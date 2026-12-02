@@ -878,6 +878,10 @@ impl Local {
                         .into(),
             });
         }
+        let mut request = input.request;
+        let session_pending::Message::User(user) = &mut request.input else {
+            return Err(IngressError::Invalid("Command requires user input".into()));
+        };
         let evaluated = match command {
             Some(command) => crate::session::command::evaluate(
                 &command.template,
@@ -895,10 +899,24 @@ impl Local {
                 config,
             )
             .await
-            .map(Some),
+            .map(|expansion| {
+                for file in user.data.files.iter_mut().flatten() {
+                    file.mention = file
+                        .mention
+                        .as_ref()
+                        .and_then(|mention| expansion.mention(mention));
+                }
+                Some(expansion.into_text())
+            }),
             None => match mcp {
                 Some(mcp) => {
-                    crate::session::command::evaluate_mcp(mcp, input.name, input.arguments).await
+                    crate::session::command::evaluate_mcp(mcp, input.name, input.arguments)
+                        .await
+                        .inspect(|_| {
+                            for file in user.data.files.iter_mut().flatten() {
+                                file.mention = None;
+                            }
+                        })
                 }
                 None => Ok(None),
             },
@@ -942,10 +960,6 @@ impl Local {
                 }
             }
         }
-        let mut request = input.request;
-        let session_pending::Message::User(user) = &mut request.input else {
-            return Err(IngressError::Invalid("Command requires user input".into()));
-        };
         user.data.text = text;
         let cue = if let (Some(name), Some(arguments)) =
             (input.name.as_str(), input.arguments.as_str())

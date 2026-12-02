@@ -323,6 +323,7 @@ fn allowed_skill<'a>(
     catalog.iter().find(|info| {
         info.id.as_str() == Some(id)
             && active.contains(&info.id)
+            && !context.local_skills.contains(&info.id)
             && super::super::skill::in_scope(info, context.child, context.configuration)
             && recall.allowed(&context.child.id, context.agent, "skill", &info.id)
     })

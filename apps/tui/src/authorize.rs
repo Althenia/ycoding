@@ -923,6 +923,29 @@ fn oauth_view(
     manual: bool,
     size: (usize, usize),
 ) -> Panel {
+    let actions: &[(&str, &str)] = match (auto.is_some(), manual) {
+        (true, true) => &[("c", "copy"), ("e", "enter authorization code")],
+        (true, false) => &[("c", "copy")],
+        _ => &[],
+    };
+    account_panel(
+        title,
+        auto.and_then(|a| wire::field(&a.attempt, "url")),
+        auto.and_then(|a| wire::field(&a.attempt, "instructions")),
+        message,
+        actions,
+        size,
+    )
+}
+
+pub(crate) fn account_panel(
+    title: &str,
+    value: Option<&str>,
+    instructions: Option<&str>,
+    message: &str,
+    actions: &[(&str, &str)],
+    size: (usize, usize),
+) -> Panel {
     let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let room = width.saturating_sub(4);
     let blank = || row(width, Vec::new());
@@ -943,32 +966,24 @@ fn oauth_view(
         ),
         blank(),
     ];
-    if let Some(url) = auto.and_then(|auto| wire::field(&auto.attempt, "url")) {
-        lines.extend(text(wrap(url, room), LINK));
-        if let Some(instructions) = auto.and_then(|auto| wire::field(&auto.attempt, "instructions"))
-        {
-            lines.push(blank());
-            lines.extend(text(wrap(instructions, room), SUBDUED));
-        }
+    if let Some(value) = value {
+        lines.extend(text(wrap(value, room), LINK));
+        lines.push(blank());
+    }
+    if let Some(instructions) = instructions {
+        lines.extend(text(wrap(instructions, room), SUBDUED));
         lines.push(blank());
     }
     lines.extend(text(wrap(message, room), SUBDUED));
-    let action = |label: &str, title: &str| {
-        row(
+    for (label, action) in actions {
+        lines.push(blank());
+        lines.push(row(
             width,
             vec![
-                (2, label.to_owned(), style(TEXT, PANEL, false)),
-                (3, format!(" {title}"), subdued),
+                (2, (*label).into(), style(TEXT, PANEL, false)),
+                (3 + terminal::cell_width(label), (*action).into(), subdued),
             ],
-        )
-    };
-    if auto.is_some() {
-        lines.push(blank());
-        lines.push(action("c", "copy"));
-    }
-    if manual {
-        lines.push(blank());
-        lines.push(action("e", "enter authorization code"));
+        ));
     }
     lines.push(blank());
     lines.truncate(dialog::bounded_height(size.1, lines.len()));
