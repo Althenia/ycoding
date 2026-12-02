@@ -61,6 +61,23 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+fn files_below(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let metadata = fs::symlink_metadata(path).unwrap();
+    if metadata.is_file() {
+        return metadata.len();
+    }
+    if metadata.is_dir() {
+        return fs::read_dir(path)
+            .unwrap()
+            .map(|entry| files_below(&entry.unwrap().path()))
+            .sum();
+    }
+    0
+}
+
 fn footprint(path: &Path, phase: &str) {
     let mut header = [0u8; 65];
     fs::File::open(path)
@@ -88,8 +105,42 @@ fn footprint(path: &Path, phase: &str) {
         }
     }
     tables.sort_by(|a, b| b.cmp(a));
+    let catalog = native::catalog(native::DatabaseKind::Core);
+    let indexes: std::collections::BTreeSet<_> = catalog
+        .tables()
+        .iter()
+        .flat_map(|table| table.indexes.iter().map(|index| index.name))
+        .collect();
+    let mut index_bytes = 0;
+    let mut metadata_bytes = 0;
+    let mut record_bytes = 0;
+    for (bytes, name, _) in &tables {
+        if indexes.contains(name.as_str()) {
+            index_bytes += bytes;
+        } else if name == "storage_metadata" {
+            metadata_bytes += bytes;
+        } else {
+            record_bytes += bytes;
+        }
+    }
+    let sidecars = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry.path() != path
+                && entry.path() != backup::path(path)
+                && entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(path.file_name().unwrap().as_encoded_bytes())
+        })
+        .filter_map(|entry| {
+            let meta = entry.metadata().unwrap();
+            meta.is_file().then_some(meta.len())
+        })
+        .sum::<u64>();
     eprintln!(
-        "{phase}: primary={size} user_bytes={} allocated_pages={} free_pages={} page_size={} backup={} largest_tables={:?}",
+        "{phase}: primary={size} record_bytes={record_bytes} index_bytes={index_bytes} catalog_bytes={metadata_bytes} other_sidecar_bytes={sidecars} user_bytes={} allocated_pages={} free_pages={} page_size={} backup={} largest_tables={:?}",
         tables.iter().map(|t| t.0).sum::<u64>(),
         stats.allocated_pages(),
         data_pages - stats.allocated_pages(),
@@ -412,5 +463,11 @@ async fn workload(hold_snapshot: bool) {
     drop(client);
     drop(runtime.child.stdin.take());
     assert!(runtime.wait().success());
+    eprintln!(
+        "after native restart: primary={} selected_analytics_dir_bytes={} backup={}",
+        fs::metadata(&path).unwrap().len(),
+        files_below(&dir.0.join("workload.redb.analytics")),
+        saved.len()
+    );
     assert_eq!(fs::read(backup::path(&path)).unwrap(), saved);
 }

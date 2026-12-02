@@ -47,13 +47,23 @@ fn retained_snapshot_during_reconnect_replay() {
         observed.fetch_add(batch.len(), Ordering::Relaxed);
         true
     });
+    let mut commit_times = Vec::new();
     for event in events.iter().cloned() {
+        let start = Instant::now();
         store
             .submit(move |tx| session::append(tx, &event, None))
             .unwrap()
             .wait()
             .unwrap();
+        commit_times.push(start.elapsed().as_micros());
     }
+    commit_times.sort_unstable();
+    eprintln!(
+        "fresh_commits={} p50_us={} p95_us={}",
+        commit_times.len(),
+        commit_times[commit_times.len() / 2],
+        commit_times[commit_times.len() * 95 / 100]
+    );
     assert_eq!(
         store.prepare_pruning(1, |_| Ok(u64::MAX)).unwrap(),
         backup::Status::Ready
