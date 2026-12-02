@@ -341,7 +341,7 @@ fn frame(
     status: &str,
     owner_state: Owner,
     ready: bool,
-    ended: bool,
+    retry_unavailable: bool,
 ) -> Frame {
     let (width, height) = size;
     let control = ready && owner_state == Owner::User;
@@ -378,7 +378,7 @@ fn frame(
         "t take control · a resume agent · r reconnect · Esc close"
     } else if ready {
         "t take control · r reconnect · Esc close"
-    } else if ended {
+    } else if retry_unavailable {
         "Esc close"
     } else {
         "r reconnect · Esc close"
@@ -506,6 +506,56 @@ fn connection_result<T>(result: io::Result<T>) -> (Option<T>, &'static str) {
     }
 }
 
+#[derive(Default)]
+enum Retry {
+    #[default]
+    Idle,
+    Scheduled(tokio::time::Instant),
+    OutputLost,
+}
+
+impl Retry {
+    fn can_reconnect(&self, ended: bool) -> bool {
+        !ended && !matches!(self, Self::OutputLost)
+    }
+
+    fn schedule(&mut self, delay: Duration) {
+        if self.can_reconnect(false) {
+            *self = Self::Scheduled(tokio::time::Instant::now() + delay);
+        }
+    }
+
+    fn clear(&mut self) {
+        if matches!(self, Self::Scheduled(_)) {
+            *self = Self::Idle;
+        }
+    }
+
+    fn due(&self) -> bool {
+        matches!(self, Self::Scheduled(at) if tokio::time::Instant::now() >= *at)
+    }
+
+    fn apply_output(
+        &mut self,
+        replay: &mut Replay,
+        emulator: &mut vt100::Parser,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        match replay.frame(bytes) {
+            Ok(data) => {
+                if let Some(data) = data {
+                    emulator.process(data);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                *self = Self::OutputLost;
+                Err(error)
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(
     term: &mut Terminal,
     ticks: &mut Interval,
@@ -532,7 +582,7 @@ pub(crate) async fn run(
     let mut socket: Option<Socket> = None;
     let mut connecting = Some(Box::pin(attach.connect(binding, 0)));
     let mut status = "Connecting".to_owned();
-    let mut reconnect_at = None;
+    let mut retry = Retry::default();
     let mut exited = field(&info, "status") == Some("exited");
     let mut unavailable = false;
     let mut exit_read = None;
@@ -550,7 +600,7 @@ pub(crate) async fn run(
                 &status,
                 binding.owner,
                 ready,
-                replay.ended() || exited || unavailable,
+                !retry.can_reconnect(replay.ended() || exited || unavailable),
             );
             selection.refresh_frame(&next);
             let copy = selection.text().is_some();
@@ -586,15 +636,17 @@ pub(crate) async fn run(
                         if binding != next_binding {
                             socket = None;
                             connecting = None;
-                            reconnect_at = Some(tokio::time::Instant::now());
-                            status = "Terminal control changed · reconnecting".into();
+                            if retry.can_reconnect(false) {
+                                retry.schedule(Duration::ZERO);
+                                status = "Terminal control changed · reconnecting".into();
+                            }
                         }
                         binding = next_binding;
                         info = next;
                     }
                     PtyLifecycle::Exited if !exited && !unavailable => {
                         exited = true;
-                        reconnect_at = None;
+                        retry.clear();
                         status = "Terminal exited".into();
                         exit_read = Some(Box::pin(attach.info("pty.get", attach.target.info_request())));
                     }
@@ -603,7 +655,7 @@ pub(crate) async fn run(
                         socket = None;
                         connecting = None;
                         exit_read = None;
-                        reconnect_at = None;
+                        retry.clear();
                         info = Value::Null;
                         let (rows, cols) = emulator.screen().size();
                         emulator = vt100::Parser::new(rows, cols, 2000);
@@ -629,17 +681,22 @@ pub(crate) async fn run(
                 socket = next;
                 status = label.into();
                 if socket.is_none() && !exited && !unavailable {
-                    reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                    retry.schedule(Duration::from_secs(1));
                 }
             }
             event=async {socket.as_mut().unwrap().next().await}, if socket.is_some()=>{
                 let result=match event {
-                    Ok(bytes)=>replay.frame(&bytes).map(|data| { if let Some(data) = data {
-                        emulator.process(data);
-                    } }),
-                    Err(_)=>{reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));Err(io::Error::other("Unable to connect to terminal"))},
+                    Ok(bytes)=>retry.apply_output(&mut replay, &mut emulator, &bytes),
+                    Err(_)=>{retry.schedule(Duration::from_secs(1));Err(io::Error::other("Unable to connect to terminal"))},
                 };
-                if let Err(error)=result {status=error.to_string();socket=None;}
+                if let Err(error)=result {
+                    status=if matches!(retry, Retry::OutputLost) && !exited {
+                        format!("{error} · close and reopen")
+                    } else {
+                        error.to_string()
+                    };
+                    socket=None;
+                }
                 else if replay.ended() {status="Terminal ended".into();socket=None;}
                 else if replay.synchronized() && !exited {status="Synchronized".into();}
             }
@@ -651,8 +708,8 @@ pub(crate) async fn run(
                     painted_output = None;
                 }
                 let mut keys=event.keys;
-                if event.tick && reconnect_at.is_some_and(|at|tokio::time::Instant::now()>=at) {
-                    reconnect_at=None;
+                if event.tick && retry.due() {
+                    retry.clear();
                     if socket.is_none() && connecting.is_none() && !replay.ended() && !exited && !unavailable {keys.push(Key::Char('r'));}
                 }
                 for key in keys {
@@ -706,21 +763,21 @@ pub(crate) async fn run(
                                 painted_output = None;
                                 info=next;
                             }
-                            Ok(_)=>{socket=None;reconnect_at=Some(tokio::time::Instant::now());}
+                            Ok(_)=>{socket=None;retry.schedule(Duration::ZERO);}
                             Err(error)=>status=error.to_string(),
                         }
                     } else if control && key!=Key::Ctrl(']') {
                         if let Some(bytes)=input(key,emulator.screen()) && !bytes.is_empty() && bytes.len()<=65536
                             && socket.as_mut().unwrap().write(binding,&replay,bytes).await.is_err() {
                             status="Terminal input delivery was not confirmed".into(); socket=None;
-                            reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));
+                            retry.schedule(Duration::from_secs(1));
                         }
                     } else if matches!(key,Key::Char('r'|'t'|'a')|Key::Ctrl(']')) {
                         let action=match key {
                             Key::Char('t') if ready=>Some(Control::Take),
                             Key::Char('a') if binding.owner == Owner::Paused && ready=>Some(Control::Agent),
                             Key::Ctrl(']') if control=>Some(Control::Pause),
-                            Key::Char('r') if connecting.is_none() && !replay.ended() && !exited && !unavailable=>None,
+                            Key::Char('r') if connecting.is_none() && retry.can_reconnect(replay.ended() || exited || unavailable)=>None,
                             _=>continue,
                         };
                         socket=None;
@@ -736,7 +793,7 @@ pub(crate) async fn run(
                             Ok(_)=>{status="Terminal generation changed · close and reopen".into();}
                             Err(_)=>{
                                 status = if action.is_some() { "Unable to change terminal control" } else { "Unable to connect to terminal" }.into();
-                                reconnect_at=Some(tokio::time::Instant::now()+Duration::from_secs(1));
+                                retry.schedule(Duration::from_secs(1));
                             }
                         }
                     } else if let Key::Wheel{up,..}=key {
@@ -1152,6 +1209,73 @@ mod tests {
             visible.lines[2].spans[0].0.background_color,
             Some(crossterm::style::Color::DarkGrey)
         );
+    }
+
+    #[test]
+    fn lost_terminal_output_retains_verified_cells_and_blocks_reconnect() {
+        let mut retry = Retry::default();
+        let mut emulator = vt100::Parser::new(3, 20, 0);
+        let mut replay = Replay::new(1);
+        let mut receive = |control| retry.apply_output(&mut replay, &mut emulator, &frame(control));
+        receive(json!({"type":"replay","generation":1,"startOffset":0,"endOffset":3,"gap":false}))
+            .unwrap();
+        receive(json!({"type":"chunk","generation":1,"startOffset":0,"endOffset":3})).unwrap();
+        retry
+            .apply_output(&mut replay, &mut emulator, &[1, b'a', b'b', b'c'])
+            .unwrap();
+        assert!(replay.synchronized());
+        assert_eq!(replay.offset(), 3);
+
+        // An ordinary disconnect leaves the replay cursor usable for another attachment.
+        retry.schedule(Duration::ZERO);
+        assert!(retry.due());
+        assert!(retry.can_reconnect(false));
+        retry.clear();
+        replay.reconnect();
+        retry
+            .apply_output(
+                &mut replay,
+                &mut emulator,
+                &frame(json!({"type":"replay","generation":1,"startOffset":3,"endOffset":3,"gap":false})),
+            )
+            .unwrap();
+        assert!(replay.synchronized());
+
+        replay.reconnect();
+        let error = retry
+            .apply_output(
+                &mut replay,
+                &mut emulator,
+                &frame(json!({"type":"replay","generation":1,"startOffset":3,"endOffset":5,"gap":true})),
+            )
+            .unwrap_err();
+        retry.clear();
+        retry.schedule(Duration::ZERO);
+        assert!(!retry.can_reconnect(false));
+        assert!(!retry.due());
+        assert!(!replay.synchronized());
+        assert_eq!(replay.offset(), 3);
+        assert_eq!(emulator.screen().contents(), "abc");
+
+        let painted = super::frame(
+            (80, 12),
+            emulator.screen(),
+            &json!({"title":"Retained terminal"}),
+            &format!("{error} · close and reopen"),
+            Owner::User,
+            false,
+            !retry.can_reconnect(false),
+        );
+        assert!(painted.lines[1].text.contains("close and reopen"));
+        let output = painted.lines[2]
+            .spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>();
+        assert!(output.starts_with("abc"));
+        assert_eq!(painted.lines[10].text, "Close view");
+        assert_eq!(painted.lines[11].text, "Esc close");
+        assert_eq!(painted.cursor, None);
     }
 
     #[test]
