@@ -11,6 +11,7 @@ pub(crate) struct Style {
     pub struck: bool,
     pub monospace: bool,
     pub link: bool,
+    pub color: Option<u32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -42,6 +43,105 @@ pub(crate) fn language_label(language: &str) -> &'static str {
         "sh" | "bash" | "shell" | "zsh" => "Bash",
         _ => "Code",
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JsonSyntax {
+    Comment,
+    Property,
+    String,
+    Number,
+    Literal,
+}
+
+pub(crate) fn json_fence_spans(text: &str) -> Vec<(Range<usize>, Option<JsonSyntax>)> {
+    use JsonSyntax::*;
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let styled = if rest.starts_with("//") {
+            Some((rest.find('\n').unwrap_or(rest.len()), Comment))
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            Some((body.find("*/").map_or(rest.len(), |end| end + 4), Comment))
+        } else if let Some(body) = rest.strip_prefix('"') {
+            let mut end = 1;
+            let mut escaped = false;
+            for ch in body.chars() {
+                if matches!(ch, '\n' | '\r') {
+                    break;
+                }
+                end += ch.len_utf8();
+                if ch == '"' && !escaped {
+                    break;
+                }
+                escaped = ch == '\\' && !escaped;
+            }
+            let role = if rest[end..].trim_start().starts_with(':') {
+                Property
+            } else {
+                String
+            };
+            Some((end, role))
+        } else if let Some(literal) = ["true", "false", "null"].into_iter().find(|literal| {
+            let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            rest.starts_with(literal)
+                && (offset == 0 || !word(text.as_bytes()[offset - 1]))
+                && !rest
+                    .as_bytes()
+                    .get(literal.len())
+                    .copied()
+                    .is_some_and(word)
+        }) {
+            Some((literal.len(), Literal))
+        } else {
+            json_number_length(rest.as_bytes()).map(|end| (end, Number))
+        };
+        if let Some((length, role)) = styled {
+            if start < offset {
+                spans.push((start..offset, None));
+            }
+            spans.push((offset..offset + length, Some(role)));
+            offset += length;
+            start = offset;
+        } else {
+            offset += rest.chars().next().expect("nonempty suffix").len_utf8();
+        }
+    }
+    if start < offset {
+        spans.push((start..offset, None));
+    }
+    spans
+}
+
+fn json_number_length(bytes: &[u8]) -> Option<usize> {
+    let digits = |offset: usize| {
+        bytes[offset..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let sign = usize::from(bytes.first() == Some(&b'-'));
+    let whole = digits(sign);
+    if whole == 0 {
+        return None;
+    }
+    let mut end = sign + whole;
+    if bytes.get(end) == Some(&b'.') {
+        let fraction = digits(end + 1);
+        if fraction > 0 {
+            end += 1 + fraction;
+        }
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let start = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(start);
+        if exponent > 0 {
+            end = start + exponent;
+        }
+    }
+    Some(end)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -146,6 +246,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             italic: italic > 0,
             struck: struck > 0,
             monospace: false,
+            color: None,
             link: active_link
                 .as_ref()
                 .is_some_and(|(_, target)| target.is_some())
@@ -400,6 +501,40 @@ mod tests {
         };
         assert_eq!(&text[links[0].range.clone()], "🧪 proof");
         assert!(parse(">\n").is_empty());
+    }
+
+    #[test]
+    fn json_fence_matches_bun_roles_and_preserves_all_source_bytes() {
+        use JsonSyntax::*;
+        let text = r#"// note
+{"naïve":"🧪\"","n":-1.25e+3,"ok":true,"none":null}
+/* tail"#;
+        let spans = json_fence_spans(text);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|(range, _)| &text[range.clone()])
+                .collect::<std::string::String>(),
+            text
+        );
+        assert_eq!(
+            spans
+                .into_iter()
+                .filter_map(|(range, role)| Some((&text[range], role?)))
+                .collect::<Vec<_>>(),
+            [
+                ("// note", Comment),
+                (r#""naïve""#, Property),
+                (r#""🧪\"""#, String),
+                (r#""n""#, Property),
+                ("-1.25e+3", Number),
+                (r#""ok""#, Property),
+                ("true", Literal),
+                (r#""none""#, Property),
+                ("null", Literal),
+                ("/* tail", Comment),
+            ]
+        );
     }
 
     #[test]
