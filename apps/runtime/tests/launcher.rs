@@ -1385,6 +1385,120 @@ mod store_path {
         assert_eq!(support::units(&missing.session_id), id);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restarted_runtime_recovers_session_events_after_the_saved_cursor() {
+        use prost::Message;
+        let directory = Directory::new();
+        let project = directory.0.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (runtime, url, password, _) = service(&directory, "local");
+        let session = create_session(&url, &password, &project).await;
+        let scope = support::session_scope(&session);
+        let mut live = client(&url, &password).await;
+        let request = live
+            .send(
+                "event.subscribe",
+                v5::Scope {
+                    target: Some(v5::scope::Target::Global(v5::Empty {})),
+                },
+                v5::EventSubscribeRequest {
+                    scope: scope.clone(),
+                }
+                .encode_to_vec(),
+            )
+            .await;
+        let sub = live.subscribe_events(&request, scope.clone()).await;
+        let mut positions = Vec::new();
+        for title in ["cursor", "after-cursor"] {
+            let _: v5::SessionRenameResult = support::wire::ask(
+                &mut live,
+                "session.rename",
+                scope.clone(),
+                v5::SessionRenameRequest {
+                    params: v5::SessionRenameRequestParams {
+                        session_id: support::text(&session),
+                    },
+                    payload: v5::SessionRenameRequestPayload {
+                        title: support::text(title),
+                    },
+                },
+            )
+            .await;
+            let position = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    for batch in live.batches.drain(..) {
+                        assert_eq!(batch.subscription_id, sub);
+                        for record in batch.events {
+                            let public =
+                                v5::PublicEvent::decode(record.event.payload.as_slice()).unwrap();
+                            if matches!(
+                                public.kind,
+                                Some(v5::public_event::Kind::SessionRenamed(_))
+                            ) {
+                                return (record.event_id, record.durable.unwrap().sequence);
+                            }
+                        }
+                    }
+                    live.step().await;
+                    assert!(live.close.is_none());
+                }
+            })
+            .await
+            .unwrap();
+            positions.push(position);
+        }
+        drop(live);
+        stop(runtime);
+
+        let (runtime, url, password, _) = service(&directory, "local");
+        let mut restored = client(&url, &password).await;
+        let cursor = positions[0].1;
+        let request = restored
+            .send(
+                "session.log",
+                scope.clone(),
+                v5::SessionLogRequest {
+                    params: v5::SessionLogRequestParams {
+                        session_id: support::text(&session),
+                    },
+                    query: v5::SessionLogRequestQuery {
+                        after: Some(cursor),
+                        follow: Some(false),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await;
+        let replay = restored.subscribe_log(&request, scope).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !restored.ended.contains(&replay) {
+                restored.step().await;
+                assert!(restored.close.is_none());
+            }
+        })
+        .await
+        .unwrap();
+        let (sync, records): (Vec<_>, Vec<_>) = restored
+            .batches
+            .drain(..)
+            .filter(|batch| batch.subscription_id == replay)
+            .flat_map(|batch| batch.events)
+            .filter_map(|record| record.durable.map(|p| (record.event_id, p.sequence)))
+            .partition(|(id, _)| id.starts_with("log-synced-"));
+        assert_eq!(sync.len(), 1);
+        assert_eq!(sync[0].1, records.last().unwrap().1);
+        assert!(records.iter().all(|(_, seq)| *seq > cursor));
+        assert!(records.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| **record == positions[1])
+                .count(),
+            1
+        );
+        stop(runtime);
+    }
+
     #[tokio::test]
     async fn archive_with_missing_recorded_directory() {
         let directory = Directory::new();

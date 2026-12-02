@@ -18,6 +18,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::ListenerExt,
 };
 use std::{
     io,
@@ -353,7 +354,11 @@ fn start(
 ) -> Server {
     let task = tokio::spawn(
         axum::serve(
-            listener,
+            listener.tap_io(|socket| {
+                if let Err(error) = socket.set_nodelay(true) {
+                    tracing::debug!(%error, "could not enable TCP_NODELAY on runtime connection");
+                }
+            }),
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {

@@ -19,7 +19,6 @@ use tokio::{
     runtime::Handle,
     sync::{Notify, mpsc, watch},
     task::AbortHandle,
-    time::{MissedTickBehavior, interval},
 };
 use ycoding_core::event_feed::Subscriber;
 use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, LosslessString, session};
@@ -29,7 +28,6 @@ use ycoding_protocol::{
     decode_strict, limits, v5,
 };
 
-const TICK: Duration = Duration::from_millis(10);
 const LOG_PAGE: usize = 64;
 
 struct Inflight {
@@ -175,8 +173,6 @@ pub(crate) async fn run(
         wake: Arc::new(Notify::new()),
     };
     let wake = driver.wake.clone();
-    let mut ticker = interval(TICK);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         for frame in driver.pump() {
             let stopped = if stop.pending() {
@@ -207,6 +203,10 @@ pub(crate) async fn run(
             carrier.close(close.code, close.reason().as_ref()).await;
             break;
         }
+        let deadline = driver
+            .connection
+            .next_deadline()
+            .and_then(|ms| driver.started.checked_add(Duration::from_millis(ms)));
         tokio::select! {
             incoming = carrier.recv() => match incoming {
                 Incoming::Frame(bytes) => driver.receive(&bytes),
@@ -216,7 +216,12 @@ pub(crate) async fn run(
             },
             Some((request_id, result)) = results.recv() => driver.complete(request_id, result),
             _ = wake.notified() => {}
-            _ = ticker.tick() => {}
+            _ = async {
+                match deadline {
+                    Some(due) => tokio::time::sleep_until(due.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
             _ = shutdown.changed() => driver.fail_with(Close { code: 1012, category: ProtocolError::Closed }),
         }
     }
@@ -705,6 +710,8 @@ impl Driver {
         }
         if page.events.len() >= LOG_PAGE {
             self.subs[position].dirty = true;
+            // A full page can contain only filtered events and yield no outbound frame.
+            self.wake.notify_one();
             return Progress::Live;
         }
         self.subs[position].hydrated = true;
