@@ -29,6 +29,7 @@ import {
   boundPlacement,
   accountReadState,
   cachedSessionsView,
+  childQuestionBlocked,
   connectionLabel,
   deviceAvailabilityView,
   hasWaitingSession,
@@ -556,7 +557,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     <TeamView
     connectionKey={`${state().activeDeviceID}:${state().generation}`}
     data={() => state().team!} currentSessionID={state().activeSessionID ?? ""} now={Date.now} sheet={true}
-    onClose={closeTeam} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent} onContinueRecovery={remote.store.continueRecovery}
+    answerBlocked={childQuestionBlocked(state().view, state().activeSessionID)} onClose={closeTeam} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent} onContinueRecovery={remote.store.continueRecovery}
     onLoadOlder={remote.store.loadMoreTeam} onViewShell={remote.store.teamShellOutput} onKillShell={remote.store.killTeamShell}
     onOpenSideChat={openFromTeam} onCreateSideChat={remote.store.createSideChat} onLoadOlderSideChats={remote.store.loadMoreSideChats} swarm={swarm.execution} swarmReadStatus={swarm.status} />
   </>
@@ -725,6 +726,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                     economics={{ speed: generationSpeedDisplay(state().view, state().view?.model), accounting: currentTask()?.accounting, accountingUnavailable: currentTask()?.accountingUnavailable, accountingUnsupported: state().team?.accountingUnsupported, tokens: currentTask()?.tokens, cost: currentTask()?.cost, cacheHitRatio: currentTask()?.cacheHitRatio,
                       cacheRead: currentTask()?.cacheRead, cacheWrite: currentTask()?.cacheWrite, contextTotal: currentTask()?.contextTotal, contextLimit: currentTask()?.contextLimit }}
                     question={currentTask()?.question?.deferred === true ? undefined : currentTask()?.question}
+                    answerBlocked={childQuestionBlocked(state().view, state().activeSessionID)}
                     onAnswer={(questionID, text) => remote.store.answerSubagent(activeSession()?.id ?? "", questionID, text)}
                     previousID={siblingNavigation().previous} nextID={siblingNavigation().next}
                     onMain={() => { if (childParentID()) openSession(childParentID()!) }}
@@ -1483,7 +1485,7 @@ function ConversationView(props: {
           <PresenceList items={childQuestions()} keyOf={(task) => `${task.sessionID}:${task.question?.id}`}>{(task) => <article class="request request--form" data-child-question={task().question?.id}>
             <header class="request__header"><Icon name="chat" size={16} /><span>Question from {task().agent ?? "Subagent"}</span></header>
             <p class="request__body">{task().description}</p>
-            <TeamAnswerForm question={task().question!} onAnswer={(id, text) => remote.store.answerSubagent(task().sessionID, id, text)} />
+            <TeamAnswerForm question={task().question!} blocked={childQuestionBlocked(view(), state().activeSessionID)} onAnswer={(id, text) => remote.store.answerSubagent(task().sessionID, id, text)} />
           </article>}</PresenceList>
         </div>
         <ReviewBox onOpenSession={props.onOpenSession} />

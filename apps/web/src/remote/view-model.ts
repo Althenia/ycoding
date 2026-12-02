@@ -1086,3 +1086,7 @@ export function reasoningSummary(input: { readonly started?: number; readonly co
   const done = input.started !== undefined && input.completed !== undefined
   return { label: done ? `Thought · ${formatPartDuration(input.completed - input.started)}` : "Thinking", hint: input.open ? "Hide details" : "Show details", done }
 }
+
+export function childQuestionBlocked(view: SessionView | undefined, sessionID: string | undefined): boolean {
+  return sessionID === undefined || view?.id !== sessionID || view.requests.length > 0
+}

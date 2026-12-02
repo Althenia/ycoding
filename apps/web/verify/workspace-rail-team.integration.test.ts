@@ -430,3 +430,13 @@ test("expanded Team keeps four reported children and a flush 320px inspector bes
     expect(await page.evaluate("location.href")).toBe(before)
   } finally { await page.close() }
 }, 20000)
+
+test("pending Session decisions take precedence over an inline subagent answer", async () => {
+  const page = await fixture("view=chat&presentation=conversation&team=one&childQuestion=1")
+  try {
+    for (let attempt = 0; attempt < 120 && !await page.evaluate(`document.querySelector('[data-child-question] textarea') !== null`); attempt++) await Bun.sleep(50)
+    expect(await page.evaluate(`document.querySelector('[data-child-question] textarea')?.disabled`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('[data-child-question] [role="status"]')?.textContent`)).toContain("pending requests")
+    expect(await page.evaluate(`document.querySelector('.request--permission button:not([disabled])') !== null`)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
