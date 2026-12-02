@@ -1,2 +1,2 @@
-packages/client/src/generated/
-packages/client/src/generated-effect/
+apps/shared/src/protocol/generated/
+infra/cloudflare/worker-configuration.d.ts
