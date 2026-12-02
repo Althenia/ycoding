@@ -499,7 +499,12 @@ test("phone Sessions sheet returns focus to its opener and opens Conversation fr
       if (method === "close") await page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
       if (method === "select") await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].find((row) => row.textContent.includes('Archived: release notes'))?.click()`)
       if (method === "new-session") await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
-      expect(await page.evaluate(`document.activeElement === window.sessionsOpener && window.sessionsOpener.getAttribute('aria-expanded') === 'false'`)).toBe(true)
+      if (method === "new-session") {
+        await wait(page, `document.activeElement === document.querySelector('.app-header__menu[aria-expanded="false"]')`)
+        await page.evaluate(`window.sessionsOpener = document.activeElement`)
+      } else {
+        expect(await page.evaluate(`document.activeElement === window.sessionsOpener && window.sessionsOpener.getAttribute('aria-expanded') === 'false'`)).toBe(true)
+      }
       if (reduced) expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       else {
         expect(await page.evaluate(`(() => { const sheet=document.querySelector('dialog.overlay--sessions-sheet'); return sheet?.inert === true && sheet?.getAttribute('aria-hidden') === 'true' && !sheet.open })()`)).toBe(true)

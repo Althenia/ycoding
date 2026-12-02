@@ -1142,8 +1142,8 @@ function createFixtureStore(): Fixture {
       const next = offset + limit < storedLatency.length ? btoa(String(offset + limit)) : undefined
       return { status: "ok", value: { data: storedLatency.slice(offset, offset + limit), cursor: next === undefined ? {} : { next } } }
     }
-    if (operation === "machine.telemetry.consent.get") return { status: "ok", value: { data: { noticeVersion: 1, ...(accountParams.get("telemetryConsent") === "undecided" && !telemetryConsentEnabled && operationCounts.get(operation) === 1 ? {} : { consent: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } }) } } }
-    if (operation === "machine.telemetry.consent.set") {
+    if (operation === "telemetry.consent.get") return { status: "ok", value: { data: { noticeVersion: 1, ...(accountParams.get("telemetryConsent") === "undecided" && !telemetryConsentEnabled && operationCounts.get(operation) === 1 ? {} : { consent: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } }) } } }
+    if (operation === "telemetry.consent.set") {
       telemetryConsentEnabled = input?.enabled === true
       return { status: "ok", value: { data: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } } }
     }
