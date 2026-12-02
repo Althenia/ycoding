@@ -33,6 +33,7 @@ const REMOTE_HINT: &str =
 
 pub(crate) struct State {
     isolated_browser_serial: u64,
+    browser_start_cancel: Option<(BrowserOrigin, Instant)>,
     pub keep_awake: Option<Value>,
     pub remote: RemoteState,
     pub telemetry: bool,
@@ -40,10 +41,17 @@ pub(crate) struct State {
     pub info: Info,
 }
 
+impl State {
+    pub(crate) fn clear_browser_start_cancel(&mut self) {
+        self.browser_start_cancel = None;
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
             isolated_browser_serial: 0,
+            browser_start_cancel: None,
             keep_awake: None,
             remote: RemoteState::default(),
             telemetry: false,
@@ -317,7 +325,7 @@ pub(crate) enum BrowserStatus {
         leader: Option<Instant>,
     },
     Starting,
-    CancelStarting(Instant),
+    CancelStarting,
     Reported {
         state: isolated_browser::State,
         control: Option<BrowserControl>,
@@ -438,7 +446,7 @@ impl IsolatedBrowser {
             BrowserStatus::Controlling(_)
                 | BrowserStatus::Stopping
                 | BrowserStatus::Starting
-                | BrowserStatus::CancelStarting(_)
+                | BrowserStatus::CancelStarting
         )
     }
 
@@ -475,9 +483,7 @@ impl IsolatedBrowser {
                 BrowserStatus::Controlling(action) => (action.pending_label(), None, None),
                 BrowserStatus::Stopping => ("Stopping", None, None),
                 BrowserStatus::Starting => ("Starting isolated browser…", None, None),
-                BrowserStatus::CancelStarting(_) => {
-                    ("Waiting to stop browser startup…", None, None)
-                }
+                BrowserStatus::CancelStarting => ("Waiting to stop browser startup…", None, None),
                 BrowserStatus::StartPrompt { .. } => unreachable!("current prompt rendered above"),
                 BrowserStatus::Failed(message) => ("Status unknown", Some(message.as_str()), None),
                 BrowserStatus::Reported {
@@ -746,6 +752,17 @@ pub(crate) fn startup(app: &mut App) -> Vec<Request> {
 pub(crate) fn open(app: &mut App, command: Command) -> Next {
     let (dialog, requests) = match command {
         Command::IsolatedBrowser => {
+            if let Some((origin, _)) = &app.services.browser_start_cancel
+                && origin.current(app)
+            {
+                app.modal = Modal::Service(Box::new(Dialog::IsolatedBrowser(IsolatedBrowser {
+                    origin: origin.clone(),
+                    status: BrowserStatus::CancelStarting,
+                    notice: None,
+                })));
+                return Next::None;
+            }
+            app.services.clear_browser_start_cancel();
             let Some(origin) = BrowserOrigin::capture(app) else {
                 return Next::None;
             };
@@ -1595,14 +1612,13 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                 if browser.origin.current(app)
                     && matches!(browser.status, BrowserStatus::Starting) =>
             {
-                browser.status =
-                    BrowserStatus::CancelStarting(Instant::now() + BROWSER_START_TIMEOUT);
+                let origin = browser.origin.clone();
+                browser.status = BrowserStatus::CancelStarting;
+                app.services.browser_start_cancel =
+                    Some((origin.clone(), Instant::now() + BROWSER_START_TIMEOUT));
                 (
                     true,
-                    Next::Requests(vec![Request::IsolatedBrowserCancelCheck(
-                        browser.origin.clone(),
-                        false,
-                    )]),
+                    Next::Requests(vec![Request::IsolatedBrowserCancelCheck(origin, false)]),
                 )
             }
             Key::Char('x') if browser.can_stop(app) => {
@@ -2363,23 +2379,44 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
             }
         }
         Response::IsolatedBrowserCancelCheck(origin, registration, status) => {
-            if origin.current(app)
-                && let Modal::Service(dialog) = &mut app.modal
+            let (pending, deadline) = app.services.browser_start_cancel.as_ref()?;
+            if pending != &origin {
+                return None;
+            }
+            if !app.online || !origin.current(app) {
+                app.services.clear_browser_start_cancel();
+                return None;
+            }
+            if matches!(registration, BrowserRegistration::Pending) && Instant::now() < *deadline {
+                return Some(Request::IsolatedBrowserCancelCheck(origin, true));
+            }
+            // Consume the explicit cancellation before dispatching a mutation. A
+            // late or duplicate status reply cannot dispatch a second Stop.
+            app.services.clear_browser_start_cancel();
+            let registered = matches!(registration, BrowserRegistration::Registered);
+            if let Modal::Service(dialog) = &mut app.modal
                 && let Dialog::IsolatedBrowser(browser) = dialog.as_mut()
                 && browser.origin == origin
-                && let BrowserStatus::CancelStarting(deadline) = browser.status
+                && matches!(browser.status, BrowserStatus::CancelStarting)
             {
-                if matches!(registration, BrowserRegistration::Registered) {
+                if registered {
                     browser.status = BrowserStatus::Stopping;
-                    return Some(Request::IsolatedBrowserStop(origin));
+                } else {
+                    browser.status = status;
+                    browser.notice =
+                        Some("Could not confirm startup cancellation. Refresh browser status.");
                 }
-                if matches!(registration, BrowserRegistration::Pending) && Instant::now() < deadline
-                {
-                    return Some(Request::IsolatedBrowserCancelCheck(origin, true));
-                }
-                browser.status = status;
-                browser.notice =
-                    Some("Could not confirm startup cancellation. Refresh browser status.");
+            } else if !registered {
+                toast(
+                    app,
+                    Variant::Error,
+                    Some("Isolated browser"),
+                    "Could not confirm startup cancellation. Refresh browser status.",
+                    6000,
+                );
+            }
+            if registered {
+                return Some(Request::IsolatedBrowserStop(origin));
             }
         }
         Response::KeepAwake(None, result) => {
@@ -3142,6 +3179,8 @@ mod tests {
             [Request::IsolatedBrowserCancelCheck(actual, false)] if actual == origin
         ));
         assert!(matches!(key(&mut app, Key::Char('x'), size), Next::None));
+        assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
+        assert!(matches!(app.modal, Modal::None));
 
         let observed = |body| {
             isolated_browser_cancel_result(
@@ -3153,6 +3192,11 @@ mod tests {
             settle(&mut app, observed(stopped.clone())),
             Some(Request::IsolatedBrowserCancelCheck(actual, true)) if actual == *origin
         ));
+        assert!(matches!(
+            open(&mut app, Command::IsolatedBrowser),
+            Next::None
+        ));
+        assert!(render(&app, size).contains("Waiting to stop browser startup"));
         assert!(
             settle(
                 &mut app,
@@ -3180,6 +3224,73 @@ mod tests {
         ));
         settle(&mut app, browser_read_result(origin.clone(), stopped));
         assert!(render(&app, size).contains("Stopped"));
+    }
+
+    #[test]
+    fn isolated_browser_dismissal_does_not_stop_implicitly_or_across_scopes() {
+        use super::isolated_browser_cancel_result;
+
+        let size = (50, 20);
+        for (explicit_stop, change_session, change_location) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ] {
+            let mut app = app();
+            let initial = isolated_browser_request(open(&mut app, Command::IsolatedBrowser));
+            settle(
+                &mut app,
+                browser_read_result(
+                    initial,
+                    json!({
+                        "data": {"mode":"isolated","state":"stopped"}
+                    }),
+                ),
+            );
+            assert!(matches!(key(&mut app, Key::Char('s'), size), Next::None));
+            assert!(matches!(
+                key(&mut app, Key::Paste("https://example.test".into()), size),
+                Next::None
+            ));
+            let Next::Requests(start) = key(&mut app, Key::Enter, size) else {
+                panic!("expected Start");
+            };
+            let [Request::IsolatedBrowserStart(origin, _)] = start.as_slice() else {
+                panic!("expected only Start");
+            };
+            if explicit_stop {
+                assert!(matches!(
+                    key(&mut app, Key::Char('x'), size),
+                    Next::Requests(_)
+                ));
+            }
+            assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
+            assert!(matches!(app.modal, Modal::None));
+            if change_session {
+                app.id = Some("ses_foreign".into());
+            }
+            if change_location {
+                app.location.workspace_id = Some("ws_foreign".into());
+            }
+            let registration = || {
+                isolated_browser_cancel_result(
+                    origin.clone(),
+                    decode_isolated_browser_status(wire::encode(
+                        json!({"data":{"mode":"isolated","state":"starting","instanceID":"ibrowser_fixture"}}),
+                    )),
+                )
+            };
+            let stop = settle(&mut app, registration());
+            if explicit_stop && !change_session && !change_location {
+                assert!(
+                    matches!(stop, Some(Request::IsolatedBrowserStop(actual)) if actual == *origin)
+                );
+            } else {
+                assert!(stop.is_none());
+            }
+            assert!(settle(&mut app, registration()).is_none());
+        }
     }
 
     #[test]

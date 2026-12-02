@@ -1892,6 +1892,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.services.clear_browser_start_cancel();
         self.frontend_route = None;
         self.home_copy_prompt = None;
         crate::drafting::clear_home_copy(self);
@@ -1945,6 +1946,7 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.services.clear_browser_start_cancel();
         self.frontend_manifests.clear();
         self.frontend_route = None;
         self.home_copy_prompt = None;
