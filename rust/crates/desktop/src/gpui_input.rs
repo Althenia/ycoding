@@ -13,6 +13,8 @@ use objc2::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Changed(String),
+    TextPasted(String),
+    CopyPasted { selected: String, cut: bool },
     ImagePasted(Result<std::sync::Arc<[u8]>, &'static str>),
     SelectionChanged { location: usize, length: usize },
     Command { command: InputCommand, shift: bool },
@@ -168,15 +170,79 @@ extern "C" fn paste(editor: &AnyObject, _: Sel, sender: *mut AnyObject) {
                 .get(&(editor as *const AnyObject as usize))
                 .cloned()
         });
-        if let Some(handler) = handler
-            && let Some(image) = pasteboard_image()
-            && handler(InputEvent::ImagePasted(image))
-        {
-            return;
+        if let Some(handler) = handler {
+            if let Some(image) = pasteboard_image()
+                && handler(InputEvent::ImagePasted(image))
+            {
+                return;
+            }
+            if let Some(text) = pasteboard_text()
+                && handler(InputEvent::TextPasted(text))
+            {
+                return;
+            }
         }
     }
     unsafe {
         let _: () = msg_send![super(editor, class!(NSTextView)), paste: sender];
+    }
+}
+
+fn pasteboard_text() -> Option<String> {
+    unsafe {
+        let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        if board.is_null() {
+            return None;
+        }
+        let kind: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: c"public.utf8-plain-text".as_ptr()];
+        let value: *mut AnyObject = msg_send![board, stringForType: kind];
+        (!value.is_null()).then(|| string(value))
+    }
+}
+
+fn copy_placeholder(editor: &AnyObject, cut: bool) -> bool {
+    let selected: NativeRange = unsafe { msg_send![editor, selectedRange] };
+    if selected.length == 0 {
+        return false;
+    }
+    let raw: *mut AnyObject = unsafe { msg_send![editor, string] };
+    let text = string(raw);
+    let start = crate::slash::byte_offset(&text, selected.location);
+    let end = crate::slash::byte_offset(&text, selected.location.saturating_add(selected.length));
+    let Some(selection) = text
+        .get(start..end)
+        .filter(|s| s.contains("[Pasted ~") && s.contains(']'))
+    else {
+        return false;
+    };
+    let handler = HANDLERS.with(|handlers| {
+        handlers
+            .borrow()
+            .get(&(editor as *const AnyObject as usize))
+            .cloned()
+    });
+    handler.is_some_and(|handler| {
+        handler(InputEvent::CopyPasted {
+            selected: selection.into(),
+            cut,
+        })
+    })
+}
+
+extern "C" fn copy(editor: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    if !copy_placeholder(editor, false) {
+        unsafe {
+            let _: () = msg_send![super(editor, class!(NSTextView)), copy: sender];
+        }
+    }
+}
+
+extern "C" fn cut(editor: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    if !copy_placeholder(editor, true) {
+        unsafe {
+            let _: () = msg_send![super(editor, class!(NSTextView)), cut: sender];
+        }
     }
 }
 
@@ -257,6 +323,8 @@ fn composer_class() -> &'static AnyClass {
             .expect("unique composer class");
         unsafe {
             class.add_method(sel!(paste:), paste as extern "C" fn(_, Sel, *mut AnyObject));
+            class.add_method(sel!(copy:), copy as extern "C" fn(_, Sel, *mut AnyObject));
+            class.add_method(sel!(cut:), cut as extern "C" fn(_, Sel, *mut AnyObject));
         }
         class.register()
     })

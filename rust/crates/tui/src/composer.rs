@@ -420,7 +420,10 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
                 .as_f64()
                 .map(|value| format!(" · {value}%"))
                 .unwrap_or_default();
-            values.push(("Context", format!("{total} / {limit}{percent}")));
+            values.push((
+                "Context",
+                format!("{} / {}{percent}", count(total), count(limit)),
+            ));
         }
         if let Some(speed) = worker_speed(app) {
             values.push(("Speed", speed));
@@ -438,17 +441,14 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
             if diagnostics["cache"][reported] == true
                 && let Some(value) = diagnostics["tokens"][key].as_u64()
             {
-                values.push((label, value.to_string()));
+                values.push((label, count(value)));
             }
         }
     }
     values.push(("Spent", format!("${cost:.2}")));
     let cols = (width / 22).clamp(1, 7);
     let col_width = (width / cols).max(1);
-    let mut rows = vec![
-        Line::new("SUBAGENT ECONOMICS", terminal::Ink::Primary),
-        Line::new("", terminal::Ink::Normal),
-    ];
+    let mut rows = vec![Line::new("SUBAGENT ECONOMICS", terminal::Ink::Primary)];
     for chunk in values.chunks(cols) {
         let labels = chunk
             .iter()
@@ -466,6 +466,24 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
         rows.push(Line::new(data, terminal::Ink::Normal));
     }
     rows
+}
+
+fn count(value: u64) -> String {
+    let (divisor, suffix) = if value >= 1_000_000_000 {
+        (1_000_000_000, "B")
+    } else if value >= 1_000_000 {
+        (1_000_000, "M")
+    } else if value >= 1_000 {
+        (1_000, "k")
+    } else {
+        return value.to_string();
+    };
+    let scaled = value as f64 / divisor as f64;
+    let text = format!("{scaled:.1}");
+    format!(
+        "{}{suffix}",
+        text.trim_end_matches('0').trim_end_matches('.')
+    )
 }
 
 pub(crate) fn toggle(app: &mut App) -> Next {
@@ -2049,6 +2067,23 @@ mod tests {
     }
 
     #[test]
+    fn child_economics_compacts_large_token_counts() {
+        let mut app = app();
+        app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
+        app.diagnostics = Some(
+            json!({"context":{"total":500000,"limit":1500000,"percent":33},"cache":{"readReported":true,"writeReported":true},"tokens":{"cacheRead":12500,"cacheWrite":999}}),
+        );
+        let text = economics(&app, 189)
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for value in ["500k / 1.5M", "12.5k", "999", "$1.25"] {
+            assert!(text.contains(value), "missing {value}: {text}");
+        }
+    }
+
+    #[test]
     fn child_economics_uses_its_own_live_or_settled_speed_and_fits_narrow_width() {
         let mut app = app();
         let model = json!({"providerID":"openai","id":"child-model","profile":"work"});
@@ -2105,7 +2140,7 @@ mod tests {
         for expected in [
             "SUBAGENT ECONOMICS",
             "Context",
-            "120 / 1000",
+            "120 / 1k",
             "Cache hit",
             "50%",
             "Reads",

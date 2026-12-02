@@ -26,6 +26,7 @@ pub mod management;
 pub mod members;
 mod model_picker;
 pub mod palette;
+pub mod paste;
 pub mod pending;
 pub mod preferences;
 pub mod presentation;

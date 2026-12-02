@@ -19,7 +19,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     future::{Future, poll_fn},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -183,6 +183,7 @@ struct View {
     remote_write: Option<RemoteWrite>,
     attachment_request: u64,
     pending_input_request: u64,
+    pending_stops: HashSet<(Revision, String)>,
     child_answer_attempt: u64,
     attachment_job: Option<AbortHandle>,
     managing: bool,
@@ -195,6 +196,51 @@ struct View {
     companion_reads: [Option<(u64, AbortHandle)>; 5],
     companion_sequence: u64,
     companion_activity_dirty: bool,
+}
+
+impl View {
+    fn begin_stop(
+        &mut self,
+        current_revision: Option<u64>,
+        revision: u64,
+        session_id: &str,
+    ) -> bool {
+        current_revision == Some(revision)
+            && self.selected.as_deref() == Some(session_id)
+            && self.pending_stops.insert((revision, session_id.into()))
+    }
+
+    fn start_stop(
+        &mut self,
+        workspace: &Workspace,
+        jobs: &mut JoinSet<Job>,
+        revision: Revision,
+        session_id: String,
+    ) {
+        if self.begin_stop(workspace.revision(), revision, &session_id) {
+            let workspace = workspace.clone();
+            jobs.spawn(async move {
+                let outcome = workspace.stop_at_revision(revision, &session_id).await;
+                Job::Stop {
+                    revision,
+                    session_id,
+                    outcome,
+                }
+            });
+        }
+    }
+
+    fn finish_stop(
+        &mut self,
+        current_revision: Option<u64>,
+        revision: u64,
+        session_id: String,
+    ) -> bool {
+        let selected = self.selected.as_deref() == Some(session_id.as_str());
+        self.pending_stops.remove(&(revision, session_id))
+            && current_revision == Some(revision)
+            && selected
+    }
 }
 
 struct ActiveInspector {
@@ -265,6 +311,11 @@ enum Job {
         master_id: String,
         cursor: String,
         outcome: Result<ui::Team, WorkspaceError>,
+    },
+    Stop {
+        revision: u64,
+        session_id: String,
+        outcome: Result<(), WorkspaceError>,
     },
     Mutation {
         revision: u64,
@@ -1057,8 +1108,7 @@ async fn run(
                         pending_reads = Reads::ALL;
                     }
                     Intent::Stop { revision, session_id } => {
-                        let workspace = workspace.clone();
-                        jobs.spawn(async move { Job::Mutation { revision, outcome: workspace.stop_at_revision(revision,&session_id).await } });
+                        view.start_stop(&workspace, &mut jobs, revision, session_id);
                     }
                     Intent::ChangePendingInput { revision, session_id, message_id, action } => {
                         if workspace.revision() != Some(revision)
@@ -1207,7 +1257,7 @@ async fn run(
                         let first = view.pending_draft.is_none();
                         let allowed = if let Some(held) = &view.pending_draft {
                             let settled = matches!(&lock(&snapshot).send, Some(result) if result.attempt == held.attempt && matches!(result.outcome,ui::SendOutcome::Unconfirmed(_)));
-                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text && draft.picks == held.picks && draft.images == held.images && draft.revert == held.revert && draft.restored == held.restored && draft.editor == held.editor
+                            settled && draft.attempt == held.attempt.saturating_add(1) && draft.revision == held.revision && draft.ids == held.ids && draft.target == held.target && draft.text == held.text && draft.picks == held.picks && draft.images == held.images && draft.pastes == held.pastes && draft.revert == held.revert && draft.restored == held.restored && draft.editor == held.editor
                         } else { draft.attempt == 1 };
                         let correct_target = match &draft.target {
                             ui::DraftTarget::Existing => view.selected.as_deref() == Some(draft.ids.session_id.as_str()),
@@ -1234,7 +1284,7 @@ async fn run(
                             set_send(&snapshot,&draft,ui::SendOutcome::Unconfirmed("Not sent: the displayed IDE selection changed. Clear the retained attempt and review the selection before sending.".into()));
                             continue;
                         }
-                        progress.desktop = Some(workspace::DesktopDraft { revert: draft.revert.clone(), restored: draft.restored.clone(), images: draft.images.clone() });
+                        progress.desktop = Some(workspace::DesktopDraft { revert: draft.revert.clone(), restored: draft.restored.clone(), images: draft.images.clone(), pastes: draft.pastes.clone() });
                         set_send(&snapshot,&draft,ui::SendOutcome::Pending);
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
@@ -1590,6 +1640,12 @@ async fn run(
                                 }
                             }
                         });
+                    }
+                    Some(Ok(Job::Stop { revision, session_id, outcome })) => {
+                        if view.finish_stop(workspace.revision(), revision, session_id) {
+                            if let Err(error) = outcome { update(&snapshot, |state| state.notice = Some(error.to_string())); }
+                            pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
+                        }
                     }
                     Some(Ok(Job::Mutation { revision,outcome })) => {
                         if let Err(error) = outcome { update(&snapshot, |state| state.notice = Some(error.to_string())); }
@@ -5387,6 +5443,66 @@ mod workspace_page_tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    fn stop_intents_are_scoped_and_deduplicated_until_settled() {
+        let mut view = View {
+            selected: Some("ses_a".into()),
+            ..View::default()
+        };
+        assert!(!view.begin_stop(Some(2), 1, "ses_a"));
+        assert!(!view.begin_stop(Some(2), 2, "ses_b"));
+        assert!(view.begin_stop(Some(2), 2, "ses_a"));
+        assert!(!view.begin_stop(Some(2), 2, "ses_a"));
+
+        view.selected = Some("ses_b".into());
+        assert!(view.begin_stop(Some(2), 2, "ses_b"));
+        assert!(!view.finish_stop(Some(2), 2, "ses_a".into()));
+        assert!(view.finish_stop(Some(2), 2, "ses_b".into()));
+        assert!(view.begin_stop(Some(2), 2, "ses_b"));
+
+        assert!(view.begin_stop(Some(3), 3, "ses_b"));
+        assert!(!view.finish_stop(Some(3), 2, "ses_b".into()));
+        assert!(!view.begin_stop(Some(3), 3, "ses_b"));
+        assert!(view.finish_stop(Some(3), 3, "ses_b".into()));
+    }
+
+    #[tokio::test]
+    async fn stop_controller_dispatches_one_scoped_interrupt() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.interrupt"
+                );
+                assert_eq!(request.scope.target, Some(session_scope("ses_a")));
+                Ok(workspace_support::success(request, json!({ "data": {} })))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let mut view = View {
+            selected: Some("ses_a".into()),
+            ..View::default()
+        };
+        let mut jobs = JoinSet::new();
+        view.start_stop(&workspace, &mut jobs, 1, "ses_a".into());
+        view.start_stop(&workspace, &mut jobs, 2, "ses_b".into());
+        view.start_stop(&workspace, &mut jobs, 2, "ses_a".into());
+        view.start_stop(&workspace, &mut jobs, 2, "ses_a".into());
+        assert_eq!(jobs.len(), 1);
+        let Job::Stop {
+            revision,
+            session_id,
+            outcome,
+        } = jobs.join_next().await.unwrap().unwrap()
+        else {
+            panic!("expected the Stop result");
+        };
+        assert!(outcome.is_ok());
+        assert!(view.finish_stop(workspace.revision(), revision, session_id));
+        assert_eq!(client.calls().len(), 1);
+    }
+
     #[tokio::test]
     async fn attachment_controller_reads_current_session_and_cancels_on_reconnect() {
         use crate::client::{
@@ -6132,6 +6248,7 @@ mod workspace_page_tests {
                 text: prompt.into(),
                 picks: Vec::new(),
                 images: Default::default(),
+                pastes: Default::default(),
                 restored: None,
                 revert: None,
                 editor: None,
@@ -7369,6 +7486,91 @@ mod workspace_page_tests {
             }
             assert_eq!(client.calls().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn staged_large_paste_sends_full_text_and_shifts_the_original_mentions() {
+        let body = "quoted @main\n🧪\nquoted @review";
+        let expected = format!("{body} @main @review");
+        let outbound = expected.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let expected = outbound.clone();
+            Box::pin(async move {
+                use workspace_support::{get, json_domain, operation, request_data, success};
+                let name = operation(&request).diagnostic_name.as_str();
+                if name == "session.get" {
+                    return Ok(success(
+                        request,
+                        json!({"data":{
+                            "id":"ses_example","projectID":"prj_example","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":1},"title":"Paste fixture","location":{"directory":"/synthetic"}
+                        }}),
+                    ));
+                }
+                assert_eq!(name, "session.prompt");
+                let input = request_data(&request);
+                let payload = get(&input, "payload");
+                assert_eq!(get(payload, "text"), &json_domain(json!(expected)));
+                for (key, label) in [("files", "@main"), ("agents", "@review")] {
+                    let ycoding_protocol::domain_json::Domain::List(items) = get(payload, key)
+                    else {
+                        panic!("missing {key}")
+                    };
+                    assert_eq!(items.len(), 1);
+                    let mention = get(&items[0], "mention");
+                    let start =
+                        crate::slash::utf16_offset(&expected, expected.rfind(label).unwrap());
+                    assert_eq!(get(mention, "start"), &json_domain(json!(start)));
+                    assert_eq!(
+                        get(mention, "end"),
+                        &json_domain(json!(start + label.len()))
+                    );
+                }
+                Ok(success(
+                    request,
+                    json!({"data":{"id":"msg_12345678-1234-4abc-8def-123456789abc","sessionID":"ses_example",
+                    "admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer","data":{"text":expected}}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: "ses_example".into(),
+            message_id: "msg_12345678-1234-4abc-8def-123456789abc".into(),
+            target: DraftTarget::Existing,
+            text: "[Pasted ~3 lines] @main @review".into(),
+            picks: vec![
+                crate::slash::MentionPick::File {
+                    display: "@main".into(),
+                    uri: "file:///tmp/main".into(),
+                },
+                crate::slash::MentionPick::Agent {
+                    display: "@review".into(),
+                    name: "review".into(),
+                },
+            ],
+        };
+        let mut progress = workspace::DraftProgress::default();
+        progress.desktop = Some(workspace::DesktopDraft {
+            pastes: [crate::paste::PastedText {
+                label: "[Pasted ~3 lines]".into(),
+                text: body.into(),
+            }]
+            .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await
+                .unwrap()
+                .value,
+            "ses_example"
+        );
+        assert_eq!(client.calls().len(), 2);
     }
 
     #[tokio::test]

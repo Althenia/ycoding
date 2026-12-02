@@ -119,6 +119,7 @@ pub enum ComposerAction {
 pub struct DraftEditor {
     text: String,
     picks: Vec<MentionPick>,
+    pastes: Vec<crate::paste::PastedText>,
     images: Vec<crate::ui::DraftImage>,
     draft: Option<Draft>,
     failure: Option<String>,
@@ -141,8 +142,39 @@ impl DraftEditor {
             }
             self.picks.retain(|pick| text.contains(pick.display()));
             self.images.retain(|image| text.contains(&image.marker));
+            self.pastes.retain(|paste| text.contains(&paste.label));
             self.text = text;
         }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn paste_text(
+        &mut self,
+        text: &str,
+        start: usize,
+        length: usize,
+        compact: bool,
+    ) -> Option<usize> {
+        if self.locked() {
+            return None;
+        }
+        let mut draft = self.text.clone();
+        let caret = crate::paste::place(&mut draft, &mut self.pastes, start, length, text, compact);
+        self.edit(draft);
+        Some(caret)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn restore_stash(&mut self, stash: crate::stash::Stash) {
+        if !self.locked() {
+            self.restore(stash.text, stash.picks);
+            self.pastes = stash.pastes;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn pastes(&self) -> &[crate::paste::PastedText] {
+        &self.pastes
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -236,6 +268,7 @@ impl DraftEditor {
             self.text.clear();
             self.picks.clear();
             self.images.clear();
+            self.pastes.clear();
             self.awaiting = None;
             self.restored = None;
         }
@@ -265,6 +298,7 @@ impl DraftEditor {
                 self.text.clear();
                 self.picks.clear();
                 self.images.clear();
+                self.pastes.clear();
                 self.restored = None;
             }
             self.awaiting = None;
@@ -287,6 +321,7 @@ impl DraftEditor {
                 self.text.clear();
                 self.picks.clear();
                 self.images.clear();
+                self.pastes.clear();
                 self.restored = None;
                 self.model = None;
                 self.autonomy = None;
@@ -387,6 +422,7 @@ impl DraftEditor {
                     target,
                     text: self.text.clone(),
                     picks: self.picks.clone(),
+                    pastes: self.pastes.clone().into(),
                     images: self.images.clone().into(),
                     restored,
                     revert,

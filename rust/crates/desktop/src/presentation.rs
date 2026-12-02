@@ -99,6 +99,7 @@ pub struct Presentation {
     pub theme: &'static str,
     pub animations: bool,
     pub thinking: bool,
+    pub compact_paste: bool,
     pub grouping: Grouping,
     pub companion: CompanionLaunch,
     pub diff: DiffPreferences,
@@ -110,6 +111,7 @@ impl Default for Presentation {
             theme: "system",
             animations: true,
             thinking: false,
+            compact_paste: true,
             grouping: Grouping::Auto,
             companion: CompanionLaunch::Hide,
             diff: DiffPreferences::default(),
@@ -144,6 +146,7 @@ impl Presentation {
                 .and_then(Value::as_bool)
                 .unwrap_or(fallback.animations),
             thinking: word("thinking") == Some("show"),
+            compact_paste: word("paste") != Some("full"),
             grouping: if word("grouping") == Some("none") {
                 Grouping::Separate
             } else {
@@ -162,6 +165,7 @@ impl Presentation {
         json!({
             "theme": self.theme,
             "animations": self.animations,
+            "paste": if self.compact_paste { "compact" } else { "full" },
             "thinking": if self.thinking { "show" } else { "hide" },
             "grouping": match self.grouping { Grouping::Auto => "auto", Grouping::Separate => "none" },
             "companion": match self.companion { CompanionLaunch::Auto => "auto", CompanionLaunch::Hide => "hide" },
@@ -184,6 +188,7 @@ pub enum PresentationChange {
     Theme(&'static str),
     Animations(bool),
     Thinking(bool),
+    CompactPaste(bool),
     Grouping(Grouping),
     Companion(bool),
     CompanionLaunch(CompanionLaunch),
@@ -196,6 +201,10 @@ impl PresentationChange {
             Self::Theme(theme) => Presentation { theme, ..current },
             Self::Animations(animations) => Presentation {
                 animations,
+                ..current
+            },
+            Self::CompactPaste(compact_paste) => Presentation {
+                compact_paste,
                 ..current
             },
             Self::Thinking(thinking) => Presentation {
@@ -445,6 +454,7 @@ mod tests {
                 theme: "onedark-pro",
                 animations: false,
                 thinking: true,
+                compact_paste: true,
                 grouping: Grouping::Separate,
                 companion: CompanionLaunch::Auto,
                 diff: DiffPreferences {

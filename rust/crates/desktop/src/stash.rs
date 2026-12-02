@@ -21,6 +21,7 @@ pub struct Stash {
     pub directory: Option<String>,
     pub created_at: u64,
     pub picks: Vec<MentionPick>,
+    pub pastes: Vec<crate::paste::PastedText>,
 }
 
 impl Stash {
@@ -51,6 +52,10 @@ pub fn parse(value: Option<&Value>) -> Vec<Stash> {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 created_at,
+                pastes: item
+                    .get("pasted")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .map_or_else(Vec::new, |pastes: Vec<_>| crate::paste::live(text, &pastes)),
                 picks: item
                     .get("picks")
                     .and_then(Value::as_array)
@@ -116,6 +121,9 @@ pub fn to_json(entries: &[Stash]) -> Value {
                 if !entry.picks.is_empty() {
                     value["picks"] = entry.picks.iter().map(pick_json).collect();
                 }
+                if !entry.pastes.is_empty() {
+                    value["pasted"] = json!(entry.pastes);
+                }
                 value
             })
             .collect(),
@@ -137,6 +145,7 @@ pub fn toggle(
     entries: &[Stash],
     draft: &str,
     picks: &[MentionPick],
+    pastes: &[crate::paste::PastedText],
     directory: Option<String>,
     id: String,
     now: u64,
@@ -148,6 +157,7 @@ pub fn toggle(
             directory,
             created_at: now,
             picks: picks.to_vec(),
+            pastes: crate::paste::live(draft, pastes),
         };
         return (push(entries, entry), None);
     }
@@ -179,6 +189,7 @@ mod tests {
             text: format!("draft {id}"),
             directory: None,
             created_at: 1,
+            pastes: Vec::new(),
             picks: Vec::new(),
         }
     }
@@ -199,6 +210,7 @@ mod tests {
                 text: "hello".into(),
                 directory: Some("/srv".into()),
                 created_at: 5,
+                pastes: Vec::new(),
                 picks: Vec::new(),
             }]
         );
@@ -227,17 +239,17 @@ mod tests {
 
     #[test]
     fn toggle_stashes_a_draft_or_restores_the_newest() {
-        let (saved, restored) = toggle(&[], "hello", &[], Some("/srv".into()), "a".into(), 9);
+        let (saved, restored) = toggle(&[], "hello", &[], &[], Some("/srv".into()), "a".into(), 9);
         assert_eq!(restored, None);
         assert_eq!(saved[0].text, "hello");
         assert_eq!(saved[0].directory.as_deref(), Some("/srv"));
-        let (saved, _) = toggle(&saved, "second", &[], None, "b".into(), 10);
+        let (saved, _) = toggle(&saved, "second", &[], &[], None, "b".into(), 10);
         assert_eq!(saved[0].id, "b");
-        let (rest, restored) = toggle(&saved, "  ", &[], None, "c".into(), 11);
+        let (rest, restored) = toggle(&saved, "  ", &[], &[], None, "c".into(), 11);
         assert_eq!(restored.unwrap().text, "second");
         assert_eq!(rest.len(), 1);
         assert_eq!(
-            toggle(&[], "", &[], None, "d".into(), 1),
+            toggle(&[], "", &[], &[], None, "d".into(), 1),
             (Vec::new(), None)
         );
     }
@@ -257,6 +269,7 @@ mod tests {
             &[],
             text,
             &[file.clone(), agent.clone()],
+            &[],
             None,
             "a".into(),
             1,

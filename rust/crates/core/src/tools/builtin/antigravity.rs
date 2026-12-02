@@ -83,7 +83,10 @@ pub async fn ambient_models(
         return Err(Error::InvalidCatalogLocation);
     }
     let mut command = Command::new(executable);
-    command.arg("models").current_dir(directory);
+    command
+        .arg("models")
+        .current_dir(directory)
+        .env_remove("GEMINI_API_KEY");
     let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
     if !success || stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
         return Err(Error::CatalogUnavailable);
@@ -113,9 +116,6 @@ fn parse_catalog(stdout: &[u8]) -> Result<AmbientModelCatalog, Error> {
             slug: slug.into(),
             label: label.into(),
         });
-    }
-    if models.is_empty() {
-        return Err(Error::InvalidCatalog);
     }
     Ok(AmbientModelCatalog { models })
 }
@@ -369,10 +369,10 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
     }
 
     #[test]
-    fn catalog_rejects_empty_malformed_and_duplicate_rows() {
+    fn catalog_distinguishes_a_successful_empty_list_from_invalid_rows() {
+        assert_eq!(parse_catalog(b"\r\n  \n").unwrap().models, []);
         for stdout in [
-            b"\r\n  \n".as_slice(),
-            b"{\"models\":[]}",
+            b"{\"models\":[]}".as_slice(),
             b"fixture Model",
             b"fixture    Model\nPlease sign in\n",
             b"fixture    First label\nfixture    Second label\n",

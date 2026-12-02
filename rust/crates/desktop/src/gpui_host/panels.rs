@@ -1402,6 +1402,21 @@ fn session_display_choices(
     let mut panel = column().child(title("Session display"));
     for (name, options) in [
         (
+            "Large pastes",
+            [
+                (
+                    "paste-compact",
+                    "Compact placeholder",
+                    PresentationChange::CompactPaste(true),
+                ),
+                (
+                    "paste-full",
+                    "Full text",
+                    PresentationChange::CompactPaste(false),
+                ),
+            ],
+        ),
+        (
             "Reasoning",
             [
                 (
@@ -1612,12 +1627,12 @@ impl Desktop {
     }
 }
 
-fn appearance_motion_frame(
-    modal: Div,
+fn appearance_motion_frame<E: gpui::Styled + gpui::ParentElement>(
+    modal: E,
     resting_height: &Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     progress: f32,
     exiting: bool,
-) -> Div {
+) -> E {
     let motion = presentation::appearance_motion(progress, exiting);
     let modal = modal
         .w(px(APPEARANCE_WIDTH * motion.scale))

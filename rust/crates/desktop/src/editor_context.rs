@@ -213,6 +213,7 @@ mod tests {
             text: "First prompt".into(),
             picks: Vec::new(),
             images: Default::default(),
+            pastes: Default::default(),
             restored: None,
             revert: None,
             editor: None,

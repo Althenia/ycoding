@@ -7,6 +7,31 @@ use serde_json::{Value, json};
 pub(crate) use ycoding_client::recall::Recall;
 use ycoding_client::{Client, Scope};
 
+pub(crate) fn resident_entries(app: &crate::session::App) -> impl Iterator<Item = &Value> {
+    let messages = &app.transcript.messages;
+    let visible = |message: &Value| {
+        message["type"] != "compaction"
+            && !(matches!(wire::field(message, "type"), Some("system" | "synthetic"))
+                && crate::message::internal(message))
+    };
+    let oldest = messages
+        .iter()
+        .filter(|message| visible(message))
+        .filter_map(|message| message["time"]["created"].as_u64())
+        .min();
+    app.recall.entries.iter().filter(move |entry| {
+        if let Some(id) = wire::field(&entry["cue"], "messageID") {
+            messages
+                .iter()
+                .any(|message| visible(message) && wire::field(message, "id") == Some(id))
+        } else {
+            oldest
+                .zip(entry["time"]["created"].as_u64())
+                .is_some_and(|(start, created)| created >= start)
+        }
+    })
+}
+
 pub(crate) fn lines(event: &Value, expanded: bool, withheld: bool, width: usize) -> Vec<Line> {
     if width == 0 {
         return Vec::new();
@@ -62,13 +87,7 @@ pub(crate) fn lines(event: &Value, expanded: bool, withheld: bool, width: usize)
         spans.push((paint(chrome::SUBDUED), summary.meta));
     }
     let row = chrome::line(spans, width, chrome::BACKGROUND).action(hit);
-    let mut lines = vec![
-        Line::new(
-            format!(" {}", "─".repeat(width.saturating_sub(1))),
-            Ink::Subdued,
-        ),
-        row,
-    ];
+    let mut lines = vec![crate::message::activity_border(width), row];
     if expanded {
         lines.push(Line::new("", Ink::Normal));
         let detail_width = width.saturating_sub(3).max(1);
@@ -117,6 +136,7 @@ pub(crate) fn lines(event: &Value, expanded: bool, withheld: bool, width: usize)
             }
         }
     }
+    lines.push(crate::message::activity_border(width));
     lines
 }
 
@@ -147,6 +167,61 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
+    fn resident_recall_follows_loaded_history_and_compaction_boundary() {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.recall.entries = vec![
+            json!({"id":"old", "time":{"created":10}}),
+            json!({"id":"linked", "time":{"created":15}, "cue":{"messageID":"current"}}),
+            json!({"id":"new", "time":{"created":30}}),
+            json!({"id":"orphan", "time":{"created":40}, "cue":{"messageID":"absent"}}),
+        ];
+        assert_eq!(resident_entries(&app).count(), 0);
+        app.transcript.messages = vec![json!({"id":"current","type":"user","time":{"created":20}})];
+        assert_eq!(
+            resident_entries(&app)
+                .map(|v| v["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["linked", "new"]
+        );
+        app.transcript
+            .messages
+            .insert(0, json!({"id":"past","type":"user","time":{"created":5}}));
+        assert_eq!(resident_entries(&app).count(), 3);
+        app.transcript.messages = vec![
+            json!({"id":"compact","type":"compaction","time":{"created":25}}),
+            json!({"id":"after","type":"user","time":{"created":28}}),
+        ];
+        assert_eq!(
+            resident_entries(&app)
+                .map(|v| v["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["new"]
+        );
+        app.transcript.messages = vec![
+            json!({"id":"checkpoint","type":"synthetic","metadata":{"compactionCheckpoint":{}},"time":{"created":1}}),
+        ];
+        app.recall.entries.push(
+            json!({"id":"hidden-cue", "time":{"created":35}, "cue":{"messageID":"checkpoint"}}),
+        );
+        assert_eq!(resident_entries(&app).count(), 0);
+        app.transcript
+            .messages
+            .push(json!({"id":"after","type":"user","time":{"created":28}}));
+        assert_eq!(
+            resident_entries(&app)
+                .map(|v| v["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["new"]
+        );
+    }
+
+    #[test]
     fn recall_draws_semantic_inks_and_keeps_the_disclosures_separate() {
         let event = json!({"id":"evt","data":{"trigger":"cue","outcome":"injected","elapsedMs":20,"injectedTokens":10,"items":[
             {"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"docs","revision":"r1"}},
@@ -173,7 +248,9 @@ mod tests {
         assert_eq!(glyph.symbol(), "↺");
         assert_eq!(chrome::INFO, crossterm::style::Color::Rgb { r, g, b });
         assert_eq!(buffer.cell((4, 1)).unwrap().symbol(), "+");
-        assert_eq!(collapsed.lines.len(), 2);
+        assert_eq!(collapsed.lines.len(), 3);
+        assert!(collapsed.lines[0].text.contains('─'));
+        assert!(collapsed.lines[2].text.contains('─'));
         let (expanded, buffer) = render(true, false, true);
         assert_eq!(buffer.cell((4, 1)).unwrap().symbol(), "-");
         let withheld_hit = Hit::Toggle {
@@ -213,7 +290,7 @@ mod tests {
             lines: lines(&event, false, false, width),
             cursor: None,
         };
-        let mut display = Terminal::new(TestBackend::new(width as u16, 2)).unwrap();
+        let mut display = Terminal::new(TestBackend::new(width as u16, 3)).unwrap();
         display
             .draw(|target| terminal::render_screen(target, &frame, true))
             .unwrap();
@@ -230,7 +307,7 @@ mod tests {
         let event = json!({"id":"evt","data":{"trigger":"prompt","outcome":"injected","items":[{"kind":"memory","id":"long-name-for-truncation","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":25,"injectedTokens":35}});
         for width in [40, 60, 100] {
             let rows = lines(&event, false, false, width);
-            assert_eq!(rows.len(), 2);
+            assert_eq!(rows.len(), 3);
             assert_eq!(rows[1].text.width(), width);
             assert!(rows[1].text.ends_with("25 ms · ~35 tokens"));
             assert!(rows[0].text.contains('─'));

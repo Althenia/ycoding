@@ -624,7 +624,10 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
     if let Some((_, title, archive)) = &app.switcher.archiving {
         return archive_panel(title, *archive, size);
     }
-    let now = crate::session::epoch_millis();
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(crate::session::epoch_millis);
     let options = options(app, &select.filter.text(), now);
     let view = view(&options);
     let mut panel = dialog::select_panel(TITLE, select, &options, &view, size, Layout::Dialog);
@@ -640,7 +643,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
             blank(),
         ]);
     } else {
-        decorate(app, select, &options, &view, &mut panel, size);
+        decorate(app, select, &options, &view, &mut panel, size, now);
     }
     panel
         .lines
@@ -697,6 +700,7 @@ fn decorate(
     view: &View,
     panel: &mut Panel,
     size: (usize, usize),
+    now: u64,
 ) {
     let sessions = sessions(app, &select.filter.text());
     let slots = crate::navigate::slots(
@@ -749,7 +753,13 @@ fn decorate(
         let gutter = if waiting(app, session) {
             Some(("?", if active { FOCUSED_TEXT } else { WARNING }))
         } else if running(app, session) {
-            Some(("⠋", SUBDUED))
+            let frames = &crate::projects::SPINNER;
+            let glyph = if app.settings.animations() {
+                frames[(now / 80 % frames.len() as u64) as usize]
+            } else {
+                frames[0]
+            };
+            Some((glyph, if active { FOCUSED_TEXT } else { SUBDUED }))
         } else {
             slots
                 .iter()
@@ -873,5 +883,46 @@ fn relative(updated: u64, now: u64) -> String {
     match hours / 24 {
         1 => "yesterday".into(),
         days => format!("{days} days ago"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_rows_animate_and_respect_disabled_animations() {
+        let mut app = crate::browse::sample();
+        app.list = vec![
+            json!({"id":"first", "title":"First running", "time":{"updated":2}}),
+            json!({"id":"second", "title":"Second running", "time":{"updated":1}}),
+        ];
+        app.switcher.running = ["first".into(), "second".into()].into_iter().collect();
+        let select = Select::default();
+        let render = |app: &mut App, now| {
+            app.transcript.clock = Some(now);
+            let panel = panel(app, &select, (100, 40));
+            ["First running", "Second running"].map(|title| {
+                let row = panel
+                    .lines
+                    .iter()
+                    .find(|line| line.text.contains(title))
+                    .unwrap();
+                terminal::cells(row, panel.width)[3].clone()
+            })
+        };
+        let first = render(&mut app, 0);
+        let next = render(&mut app, 80);
+        assert_ne!(first[0].1, next[0].1);
+        assert_ne!(first[1].1, next[1].1);
+        assert_eq!(first[0].0.foreground_color, Some(FOCUSED_TEXT));
+        assert_eq!(first[1].0.foreground_color, Some(SUBDUED));
+        app.apply_settings(crate::settings::Settings::with(json!({"animations":false})));
+        let still = render(&mut app, 0);
+        assert_eq!(still, render(&mut app, 80));
+        assert!(!still[0].1.trim().is_empty());
+        assert!(!still[1].1.trim().is_empty());
+        assert_eq!(still[0].0.foreground_color, Some(FOCUSED_TEXT));
+        assert_eq!(still[1].0.foreground_color, Some(SUBDUED));
     }
 }

@@ -29,7 +29,8 @@ impl CliProfilePreflight {
 struct AuthStatus {
     config_directory: PathBuf,
     auth_method: String,
-    logged_in: Option<bool>,
+    logged_in: bool,
+    api_provider: Option<String>,
 }
 
 fn version(output: &[u8]) -> Result<(u32, u32, u32), Error> {
@@ -55,10 +56,15 @@ fn version(output: &[u8]) -> Result<(u32, u32, u32), Error> {
 fn status(output: &[u8], directory: &Path) -> Result<(), Error> {
     let status: AuthStatus =
         serde_json::from_slice(output).map_err(|_| Error::ClaudeCliIncompatible)?;
-    if status.config_directory.as_os_str() != directory.as_os_str() {
+    if status.config_directory.as_os_str() != directory.as_os_str()
+        || status
+            .api_provider
+            .as_deref()
+            .is_some_and(|provider| provider != "firstParty")
+    {
         return Err(Error::ClaudeCliIncompatible);
     }
-    if status.auth_method != "claude.ai" || status.logged_in == Some(false) {
+    if status.auth_method != "claude.ai" || !status.logged_in {
         return Err(Error::ClaudeCliUnauthenticated);
     }
     Ok(())
@@ -94,6 +100,7 @@ async fn output(
             .current_dir(directory)
             .env_clear()
             .env("CLAUDE_CONFIG_DIR", directory)
+            .env("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -158,7 +165,10 @@ pub(super) async fn probe_command(
     check_directory(directory).await?;
     let (auth_output, exit) = output(&executable, directory, prefix, &["auth", "status"]).await?;
     if exit.code() == Some(1) {
-        return Err(Error::ClaudeCliUnauthenticated);
+        return match status(&auth_output, directory) {
+            Err(Error::ClaudeCliUnauthenticated) => Err(Error::ClaudeCliUnauthenticated),
+            _ => Err(Error::ClaudeCliIncompatible),
+        };
     }
     if !exit.success() {
         return Err(Error::ClaudeCliIncompatible);
@@ -236,13 +246,29 @@ esac
         let wrong_dir = MATCH.replace("$CLAUDE_CONFIG_DIR", "$CLAUDE_CONFIG_DIR/../profile");
         let wrong_method = MATCH.replace("claude.ai", "oauth_token");
         let contradictory = MATCH.replace("true", "false");
-        let unauthenticated = format!("{MATCH}\nexit 1");
+        let contradictory_exit = format!("{MATCH}\nexit 1");
+        let signed_out = format!(
+            "{}\nexit 1",
+            MATCH.replace("claude.ai", "none").replace("true", "false")
+        );
+        assert_eq!(
+            probe(&fixture.executable(&signed_out), &profile).await,
+            Err(Error::ClaudeCliUnauthenticated)
+        );
+        assert_eq!(
+            probe(
+                &fixture.executable(&format!("{wrong_dir}\nexit 1")),
+                &profile
+            )
+            .await,
+            Err(Error::ClaudeCliIncompatible)
+        );
         let oversize = format!("{MATCH}\nprintf '{}'", "x".repeat(MAX_OUTPUT as usize));
         for script in [
             wrong_dir,
             wrong_method,
             contradictory,
-            unauthenticated,
+            contradictory_exit,
             oversize,
         ] {
             assert!(probe(&fixture.executable(&script), &profile).await.is_err());
@@ -263,10 +289,12 @@ esac
         let directory = Path::new("/profile");
         for input in [
             r#"{"authMethod":"claude.ai"}"#,
+            r#"{"configDirectory":"/profile","authMethod":"claude.ai"}"#,
             r#"{"configDirectory":"/profile","authMethod":"none"}"#,
             r#"{"configDirectory":"/profile","authMethod":"api_key"}"#,
             r#"{"configDirectory":"/profile","authMethod":"api_key_helper"}"#,
             r#"{"configDirectory":"/profile","authMethod":"third_party"}"#,
+            r#"{"configDirectory":"/profile","authMethod":"claude.ai","apiProvider":"gateway","loggedIn":true}"#,
             r#"{"configDirectory":"/profile","configDirectory":"/profile","authMethod":"claude.ai"}"#,
             r#"{"configDirectory":"/profile","authMethod":"claude.ai"}{}"#,
         ] {
@@ -274,7 +302,7 @@ esac
         }
         assert!(
             status(
-                br#"{"configDirectory":"/profile","authMethod":"claude.ai"}"#,
+                br#"{"configDirectory":"/profile","authMethod":"claude.ai","loggedIn":true}"#,
                 directory
             )
             .is_ok()

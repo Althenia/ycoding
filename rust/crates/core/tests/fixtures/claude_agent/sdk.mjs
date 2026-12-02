@@ -7,8 +7,10 @@ export function query({ prompt, options }) {
   assert.equal(process.env.ANTHROPIC_API_KEY, undefined);
   assert.equal(options.env.ANTHROPIC_API_KEY, undefined);
   assert.equal(options.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST, "1");
+  assert.equal(options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
   assert.equal(directory, options.cwd);
   assert.equal(options.persistSession, false);
+  assert.ok(options.extraArgs.print === null && !("bare" in options.extraArgs));
   assert.equal(options.strictMcpConfig, true);
   assert.deepEqual(options.settingSources, []);
   assert.deepEqual(options.tools, []);
@@ -47,7 +49,9 @@ export function query({ prompt, options }) {
     initializationResult: async () => ({
       claude_code_version: observed,
       hooks_applied: true,
-      account: { tokenSource: "claude.ai" },
+      account: existsSync(join(directory, "account-receipt"))
+        ? JSON.parse(readFileSync(join(directory, "account-receipt"), "utf8"))
+        : { apiProvider: "firstParty", subscriptionType: "Claude Pro" },
       models: [
         { value: "default", displayName: "Default" },
         { value: "fixture", displayName: suffix, resolvedModel: resolved,

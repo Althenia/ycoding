@@ -99,6 +99,7 @@ async function run(input) {
       env: {
         CLAUDE_CONFIG_DIR: input.directory,
         CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1",
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
         ...(input.outputTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: input.outputTokens } : {}),
       },
       persistSession: false,
@@ -124,9 +125,14 @@ async function run(input) {
   try {
     const init = await session.initializationResult();
     const account = init.account;
+    const subscription = account?.tokenSource === "claude.ai" ||
+      (account?.tokenSource === undefined && account?.apiProvider === "firstParty" &&
+        typeof account.subscriptionType === "string" && /^Claude [\p{L}\p{N}](?:[\p{L}\p{N} .+-]{0,38}[\p{L}\p{N}+])?$/u.test(account.subscriptionType) &&
+        account.subscriptionType !== "Claude API");
     if (init.claude_code_version !== input.version ||
         (hooks && init.hooks_applied !== true) ||
-        !account?.tokenSource || account.tokenSource === "none" || account.apiKeySource) {
+        !subscription || (account.apiProvider !== undefined && account.apiProvider !== "firstParty") ||
+        account.apiKeySource !== undefined) {
       throw new Error("Unverified CLI session");
     }
     const models = init.models.filter(model => model.value !== "default").map(model => ({

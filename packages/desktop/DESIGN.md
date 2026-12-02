@@ -843,3 +843,5 @@ Obtain approval for changed rules, update rules before code and tests, and run s
 Native reasoning fences use the approved code roles for Markdown, TypeScript, JavaScript, Rust, Python, JSON, JSONC, and Bash. Literals share the number ink. Unrecognized languages use plain code ink. Coloring preserves the source bytes used by Copy.
 
 The native Session transcript shows the newest snapshot first. Load older messages reads the current Session’s opaque cursor, prepends unique rows, and keeps the prior viewport anchored. Pending and failed reads keep the displayed messages and expose retry feedback.
+
+Native Large pastes defaults to Compact placeholder. A paste with at least three lines or more than 150 UTF-16 units shows a unique line-count marker. Full text inserts the normalized text directly. Copy and Cut expand selected complete markers, saved drafts retain the underlying text, and submission expands markers before sending while preserving file, agent, and image mention offsets.

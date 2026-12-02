@@ -141,6 +141,41 @@ pub(crate) struct Popup {
     pub lines: Vec<Line>,
 }
 
+pub(crate) fn completion_popup(
+    entries: &[crate::completion::Entry],
+    selected: usize,
+    width: usize,
+    anchor: usize,
+    empty: &str,
+) -> Popup {
+    let height = 10.min(entries.len().max(1)).min(anchor.max(1));
+    let top = anchor.saturating_sub(height);
+    let start = window(entries.len(), selected, height);
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        let mut row = Row::new(width, OFFSET);
+        row.put(2, empty, SUBDUED, false, width.saturating_sub(1));
+        lines.push(row.line());
+    }
+    for (index, entry) in entries.iter().enumerate().skip(start).take(height) {
+        let active = index == selected;
+        let mut row = Row::new(width, if active { SELECTED } else { OFFSET });
+        let fg = if active { SELECTED_TEXT } else { TEXT };
+        let display = crate::terminal::safe(&entry.display);
+        row.put(2, &display, fg, false, width.saturating_sub(1));
+        let at = 3 + display.width();
+        row.put(
+            at,
+            &crate::terminal::safe(&entry.description),
+            if active { SELECTED_TEXT } else { SUBDUED },
+            false,
+            width.saturating_sub(1),
+        );
+        lines.push(row.line());
+    }
+    Popup { top, lines }
+}
+
 struct Row {
     cells: Vec<(ContentStyle, String)>,
 }

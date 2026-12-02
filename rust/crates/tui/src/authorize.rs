@@ -692,8 +692,6 @@ fn target(app: &mut App, server: &str, id: &str, result: Result<Vec<Value>, Stri
     };
     app.modal = Modal::Service(Box::new(Dialog::Connect(Box::new(Connect {
         integrations: list,
-        ids: None,
-        model_origin: None,
         stage: Stage::Authorize(Box::new(begin(
             integration,
             method,
@@ -701,6 +699,7 @@ fn target(app: &mut App, server: &str, id: &str, result: Result<Vec<Value>, Stri
             None,
             Origin::Mcp,
         ))),
+        ..Connect::default()
     }))));
 }
 

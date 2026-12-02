@@ -155,16 +155,32 @@ pub(crate) fn captured_picker_rows(
 
 fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let mut messages = app.transcript.messages.iter().collect::<Vec<_>>();
-    for entry in &app.recall.entries {
+    for entry in crate::recall::resident_entries(app) {
         let created = entry["time"]["created"].as_u64().unwrap_or_default();
-        let at = messages
-            .iter()
-            .position(|message| {
-                message["time"]["created"]
-                    .as_u64()
-                    .is_some_and(|time| time > created)
-            })
-            .unwrap_or(messages.len());
+        let linked = field(&entry["cue"], "messageID").and_then(|id| {
+            messages
+                .iter()
+                .position(|message| field(message, "id") == Some(id))
+                .map(|at| {
+                    let mut next = at + 1;
+                    while next < messages.len()
+                        && field(&messages[next]["cue"], "messageID") == Some(id)
+                    {
+                        next += 1;
+                    }
+                    next
+                })
+        });
+        let at = linked.unwrap_or_else(|| {
+            messages
+                .iter()
+                .position(|message| {
+                    message["time"]["created"]
+                        .as_u64()
+                        .is_some_and(|time| time > created)
+                })
+                .unwrap_or(messages.len())
+        });
         messages.insert(at, entry);
     }
     let anchor = app.transcript.anchor.as_ref().and_then(|anchor| {
@@ -340,6 +356,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 groups.len(),
                 if groups.len() == 1 { "file" } else { "files" }
             );
+            changes.push(Line::new("", Ink::Normal));
             changes.push(Line::new(spaced(&label, &breakdown, width), Ink::Subdued).action(hit));
             if expanded {
                 for group in groups {
@@ -407,6 +424,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                     &receipt,
                     root,
                     width + 2,
+                    crate::history::theme(app),
                 )
                 .into(),
                 Vec::new(),
@@ -419,8 +437,15 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             let label = crate::message::receipt(app, &message);
             result.push(
                 &receipt.id,
-                crate::message::user(receipt.text(), &receipt.files(), &label, root, width + 2)
-                    .into(),
+                crate::message::user(
+                    receipt.text(),
+                    &receipt.files(),
+                    &label,
+                    root,
+                    width + 2,
+                    crate::history::theme(app),
+                )
+                .into(),
                 Vec::new(),
             );
         }
@@ -466,7 +491,7 @@ fn message_lines(
                 width.saturating_sub(2),
             );
             for line in &mut lines {
-                if !line.spans.is_empty() {
+                if !line.spans.is_empty() && !line.text.trim_start().starts_with('─') {
                     line.text.insert_str(0, "   ");
                     line.spans
                         .insert(0, (crossterm::style::ContentStyle::default(), "   ".into()));
@@ -483,6 +508,7 @@ fn message_lines(
             &crate::message::receipt(app, message),
             root,
             width,
+            crate::history::theme(app),
         ),
         Some("assistant") => crate::message::assistant(&mut context, message, width),
         _ => crate::message::other(&context, message, width),
@@ -936,6 +962,12 @@ pub(crate) fn landing_frame(
             (text.as_str(), Ink::Normal)
         };
         let mut line = Line::new(format!("{}{value}", " ".repeat(inset)), ink);
+        highlight_clipboard(
+            &mut line,
+            app.draft.clipboard_columns(index, draft_width, viewport),
+            inset,
+            width,
+        );
         highlight_draft_selection(
             &mut line,
             app.draft.selected_columns(index, draft_width, viewport),
@@ -961,6 +993,7 @@ pub(crate) fn landing_frame(
     if let Some(selected) = app.slash {
         overlay_slash(&mut lines, app, width, width, rule + 2, entries, selected);
     }
+    overlay_completion(&mut lines, app, width, width, rule);
     Frame {
         width,
         lines,
@@ -985,6 +1018,28 @@ fn clipboard_notice(app: &App, width: usize) -> Line {
         3,
         width,
     )
+}
+
+fn highlight_clipboard(
+    line: &mut Line,
+    ranges: Vec<std::ops::Range<usize>>,
+    inset: usize,
+    width: usize,
+) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut cells = terminal::cells(line, width);
+    for range in ranges {
+        for (style, _) in cells
+            .iter_mut()
+            .take(inset.saturating_add(range.end))
+            .skip(inset.saturating_add(range.start))
+        {
+            style.foreground_color = Some(chrome::INFO);
+        }
+    }
+    line.spans = cells;
 }
 
 fn highlight_draft_selection(
@@ -2153,6 +2208,16 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                         },
                     );
                     if question.is_none() && prediction.is_none() {
+                        highlight_clipboard(
+                            &mut line,
+                            app.draft.clipboard_columns(
+                                index,
+                                width.saturating_sub(2).max(1),
+                                composer_rows,
+                            ),
+                            2,
+                            width,
+                        );
                         highlight_draft_selection(
                             &mut line,
                             app.draft.selected_columns(
@@ -2527,6 +2592,7 @@ struct SessionGeometry {
     caret: (usize, usize),
     picker: Vec<Line>,
     picker_caret: Option<(u16, u16)>,
+    economics: Vec<Line>,
     find: Option<(Vec<Line>, usize)>,
     rule: usize,
     footer_start: usize,
@@ -2559,12 +2625,17 @@ impl SessionGeometry {
         let footer_start = height.saturating_sub(FOOTER_ROWS);
         let (mut picker, picker_caret) =
             crate::composer::panel(app, main, height, app.presentation_time());
-        picker.extend(crate::composer::economics(app, text_width));
+        let economics = if answering || crate::composer::blocked(app) || app.child_answer_blocked()
+        {
+            Vec::new()
+        } else {
+            crate::composer::economics(app, text_width)
+        };
         let find = crate::find::bar(app, main);
         picker.extend(find.iter().flat_map(|(lines, _)| lines.iter().cloned()));
         let bottom_pad = (height / 16).clamp(1, 4) - 1;
         let rule = height
-            .saturating_sub(7 + bottom_pad + draft.len().max(1))
+            .saturating_sub(7 + bottom_pad + draft.len().max(1) + economics.len().saturating_sub(3))
             .max(HEADER_ROWS + picker.len())
             .min(footer_start.saturating_sub(1))
             .max(HEADER_ROWS);
@@ -2586,6 +2657,7 @@ impl SessionGeometry {
             caret,
             picker,
             picker_caret,
+            economics,
             find,
             rule,
             footer_start,
@@ -2731,6 +2803,21 @@ pub(crate) fn composer_width(app: &App, size: (usize, usize)) -> usize {
     }
 }
 
+pub(crate) fn transcript_columns(app: &App, size: (usize, usize)) -> std::ops::Range<usize> {
+    if size.1 >= 14 {
+        let layout = SessionGeometry::new(app, size);
+        let visible = if layout.placement == Some(crate::rail::Placement::Overlay) {
+            size.0.saturating_sub(layout.rail_cols)
+        } else {
+            layout.main
+        };
+        3.min(visible)..(3 + layout.content_width).min(visible)
+    } else {
+        let (width, _, inset) = dimensions(size);
+        inset..(inset + width).min(size.0)
+    }
+}
+
 fn session_main_width(
     width: usize,
     placement: Option<crate::rail::Placement>,
@@ -2800,6 +2887,34 @@ pub(crate) fn overlay_slash(
     let search = crate::slash::search(&draft, app.draft.cursor());
     let shown = crate::slash::matches(entries, search);
     let popup = crate::slash::popup(entries, &shown, selected, search, main, rule);
+    for (offset, line) in popup.lines.into_iter().enumerate() {
+        if let Some(base) = lines.get_mut(popup.top + offset) {
+            *base = crate::slash::splice(base, width, line, main);
+        }
+    }
+}
+
+fn overlay_completion(lines: &mut [Line], app: &App, width: usize, main: usize, rule: usize) {
+    let Some(state) = &app.completion else { return };
+    if !matches!(app.modal, Modal::None) {
+        return;
+    }
+    let entries = state.entries(&app.agents, &app.skill_catalog);
+    let empty = if state.failed {
+        "Could not search files. Keep typing to try again."
+    } else if state.trigger.mode == crate::completion::Mode::Mention
+        && state.pending
+        && state.files.is_empty()
+    {
+        "Searching…"
+    } else {
+        match state.trigger.mode {
+            crate::completion::Mode::Mention => "No matching files, agents, or references",
+            crate::completion::Mode::Resource => "No matching skills or agents",
+            crate::completion::Mode::Skill => "No matching skills",
+        }
+    };
+    let popup = crate::slash::completion_popup(&entries, state.selected, main, rule, empty);
     for (offset, line) in popup.lines.into_iter().enumerate() {
         if let Some(base) = lines.get_mut(popup.top + offset) {
             *base = crate::slash::splice(base, width, line, main);
@@ -2889,6 +3004,7 @@ pub(crate) fn session_frame(
         caret,
         picker,
         picker_caret,
+        economics,
         find,
         rule,
         footer_start,
@@ -2999,7 +3115,20 @@ pub(crate) fn session_frame(
     });
     lines.extend(question_lines.into_iter().chain(picker).take(room));
     lines.push(chrome::rule(main, chrome::rule_color(&app.autonomy)));
-    if app.clipboard_notice.is_some() {
+    if !economics.is_empty() {
+        for line in economics {
+            lines.push(chrome::body(
+                &line.text,
+                match line.ink {
+                    Ink::Primary => chrome::INFO,
+                    Ink::Subdued => chrome::SUBDUED,
+                    _ => chrome::TEXT,
+                },
+                3,
+                main,
+            ));
+        }
+    } else if app.clipboard_notice.is_some() {
         lines.push(clipboard_notice(app, main));
     } else if let Some(editor) = app
         .offered_editor_selection()
@@ -3018,44 +3147,57 @@ pub(crate) fn session_frame(
     } else {
         lines.push(chrome::empty(main));
     }
-    lines.push(chrome::empty(main));
-    if app.child_answer_submitted() && app.child_answer.text().is_empty() {
-        lines.push(chrome::body(
-            "Answer accepted",
-            chrome::PLACEHOLDER,
-            3,
-            main,
-        ));
-    } else if answer.is_some() && app.child_answer.text().is_empty() {
-        lines.push(chrome::body("Enter answer", chrome::PLACEHOLDER, 3, main));
-    } else if answer.is_some() {
-        for text in draft {
-            lines.push(chrome::body(&text, chrome::DRAFT, 3, main));
-        }
-    } else if crate::composer::worker(app) {
+    if !crate::composer::worker(app)
+        || answer.is_some()
+        || crate::composer::blocked(app)
+        || app.child_answer_blocked()
+        || crate::composer::economics(app, text_width).is_empty()
+    {
         lines.push(chrome::empty(main));
-    } else if ghost {
-        for text in draft {
-            lines.push(chrome::body(&text, chrome::PLACEHOLDER, 3, main));
-        }
-    } else if app.draft.text().is_empty() {
-        lines.push(chrome::body(
-            "Message YCoding…",
-            chrome::PLACEHOLDER,
-            3,
-            main,
-        ));
-    } else {
-        for (index, text) in draft.into_iter().enumerate() {
-            let mut line = chrome::body(&text, chrome::DRAFT, 3, main);
-            highlight_draft_selection(
-                &mut line,
-                app.draft.selected_columns(index, text_width, DRAFT_ROWS),
-                &text,
+        if app.child_answer_submitted() && app.child_answer.text().is_empty() {
+            lines.push(chrome::body(
+                "Answer accepted",
+                chrome::PLACEHOLDER,
                 3,
                 main,
-            );
-            lines.push(line);
+            ));
+        } else if answer.is_some() && app.child_answer.text().is_empty() {
+            lines.push(chrome::body("Enter answer", chrome::PLACEHOLDER, 3, main));
+        } else if answer.is_some() {
+            for text in draft {
+                lines.push(chrome::body(&text, chrome::DRAFT, 3, main));
+            }
+        } else if crate::composer::worker(app) {
+            lines.push(chrome::empty(main));
+        } else if ghost {
+            for text in draft {
+                lines.push(chrome::body(&text, chrome::PLACEHOLDER, 3, main));
+            }
+        } else if app.draft.text().is_empty() {
+            lines.push(chrome::body(
+                "Message YCoding…",
+                chrome::PLACEHOLDER,
+                3,
+                main,
+            ));
+        } else {
+            for (index, text) in draft.into_iter().enumerate() {
+                let mut line = chrome::body(&text, chrome::DRAFT, 3, main);
+                highlight_clipboard(
+                    &mut line,
+                    app.draft.clipboard_columns(index, text_width, DRAFT_ROWS),
+                    3,
+                    main,
+                );
+                highlight_draft_selection(
+                    &mut line,
+                    app.draft.selected_columns(index, text_width, DRAFT_ROWS),
+                    &text,
+                    3,
+                    main,
+                );
+                lines.push(line);
+            }
         }
     }
     let app_bottom = lines.len();
@@ -3085,6 +3227,7 @@ pub(crate) fn session_frame(
         let entries = crate::slash::catalog(app);
         overlay_slash(&mut lines, app, width, main, rule, &entries, selected);
     }
+    overlay_completion(&mut lines, app, width, main, rule);
     if let Some((bar, column)) = find {
         let row = rule.saturating_sub(bar.len()).min(height.saturating_sub(1));
         return Frame {
@@ -3231,6 +3374,127 @@ mod tests {
                 .any(|line| line.text.contains("/discard-send"))
         );
         assert!(view.cursor.is_none());
+    }
+
+    #[test]
+    fn worker_economics_occupies_composer_below_rule() {
+        let mut app = crate::browse::sample();
+        app.transcript.info =
+            json!({"id":"child","parentID":"parent","agent":"worker","cost":1.25});
+        app.diagnostics = Some(json!({"context":{"total":500000,"limit":1000000}}));
+        let size = (110, 40);
+        let rule = SessionGeometry::new(&app, size).rule;
+        let rendered = frame(&app, size);
+        let row = rendered
+            .lines
+            .iter()
+            .position(|line| line.text.contains("SUBAGENT ECONOMICS"))
+            .unwrap();
+        assert!(row > rule);
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .any(|line| line.text.contains("500k / 1M"))
+        );
+    }
+
+    #[test]
+    fn recall_needs_resident_messages_before_rendering() {
+        let mut app = crate::browse::sample();
+        app.transcript.messages.clear();
+        app.recall.event(&json!({"id":"old","type":"session.recall.recorded","created":2,"data":{"key":"old","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        let layout = transcript(&app, 90);
+        assert!(layout.blocks.iter().all(|block| block.id != "old"));
+    }
+
+    #[test]
+    fn image_only_pending_prompt_does_not_expose_old_recall() {
+        let mut app = crate::browse::sample();
+        app.transcript.messages = vec![
+            json!({"id":"checkpoint","type":"synthetic","metadata":{"compactionCheckpoint":{}},"time":{"created":1}}),
+        ];
+        let file = json!({"name":"clipboard.png","mime":"image/png","mention":{"start":0,"end":9,"text":"[Image 1]"},"content":{"type":"managed","digest":"synthetic"}});
+        app.transcript.pending = vec![
+            json!({"id":"msg_image", "type":"user", "data":{"text":"[Image 1]", "files":[file.clone()]}}),
+        ];
+        for i in 0..6 {
+            app.recall.event(&json!({"id":format!("old{i}"),"type":"session.recall.recorded","created":2+i,"data":{"key":format!("old{i}"),"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        }
+        for settled in [false, true] {
+            if settled {
+                app.transcript.pending.clear();
+                app.transcript.messages.push(json!({"id":"msg_image","type":"user","text":"[Image 1]","files":[file.clone()],"time":{"created":20,"consumed":21}}));
+            }
+            let layout = transcript(&app, 90);
+            assert!(
+                layout
+                    .blocks
+                    .iter()
+                    .all(|block| !block.id.starts_with("old"))
+            );
+            let image = layout
+                .blocks
+                .iter()
+                .find(|block| block.id == "msg_image")
+                .unwrap();
+            let line = image
+                .lines
+                .iter()
+                .find(|line| line.text.contains("[Image 1]"))
+                .unwrap();
+            let cells = terminal::cells(line, 100);
+            let token = cells
+                .windows(9)
+                .find(|cells| {
+                    cells.iter().map(|cell| cell.1.as_str()).collect::<String>() == "[Image 1]"
+                })
+                .unwrap();
+            assert!(
+                token
+                    .iter()
+                    .all(|cell| cell.0.foreground_color == Some(chrome::INFO))
+            );
+            assert!(
+                image
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("clipboard.png"))
+            );
+        }
+    }
+
+    #[test]
+    fn composer_clipboard_cells_respect_token_ranges_and_selection() {
+        let mut app = crate::browse::sample();
+        app.draft.clear();
+        app.draft.insert("[Image 1] ");
+        app.draft.attach(vec![crate::clipboard::File {
+            name: "clipboard.png".into(),
+            mime: "image/png",
+            bytes: vec![1],
+        }]);
+        let (rows, _) = app.draft.view(50, 4);
+        let mut line = Line::new(rows[0].clone(), Ink::Composer);
+        highlight_clipboard(&mut line, app.draft.clipboard_columns(0, 50, 4), 0, 50);
+        let cells = terminal::cells(&line, 50);
+        assert_ne!(cells[0].0.foreground_color, Some(chrome::INFO));
+        let start = cells
+            .iter()
+            .position(|cell| cell.0.foreground_color == Some(chrome::INFO))
+            .unwrap();
+        assert_eq!(
+            cells[start..start + 9]
+                .iter()
+                .map(|cell| cell.1.as_str())
+                .collect::<String>(),
+            "[Image 1]"
+        );
+        highlight_draft_selection(&mut line, Some(start..start + 9), &rows[0], 0, 50);
+        assert_eq!(
+            terminal::cells(&line, 50)[start].0.foreground_color,
+            Some(crate::dialog::FOCUSED_TEXT)
+        );
     }
 
     #[test]

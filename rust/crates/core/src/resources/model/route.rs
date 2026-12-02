@@ -71,7 +71,7 @@ pub(super) fn from_catalog_model_environment(
         } else {
             family
         };
-    if family == ProviderFamily::Compatible
+    if matches!(family, ProviderFamily::Compatible | ProviderFamily::Google)
         && matches!(credential, Some(credential::Value::OAuth(_)))
     {
         return Err(Error::ProfileUnavailable);
