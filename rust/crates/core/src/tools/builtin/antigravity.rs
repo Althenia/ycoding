@@ -1,7 +1,7 @@
 //! One-shot advisory execution through the official Antigravity CLI.
 //!
-//! This adapter is deliberately absent from the tool registry while the official
-//! CLI cannot verify an exact selected account and its effective confinement.
+//! Subagent preflight reports the unavailable route until the official CLI can
+//! verify an exact selected account and its effective confinement.
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
@@ -10,7 +10,9 @@ use tokio::{
     io::{self, AsyncRead, AsyncReadExt as _},
     process::Command,
 };
-use ycoding_schema::session_event::ProfileBinding;
+use ycoding_schema::{model, session_event::ProfileBinding};
+
+use crate::resources::credential;
 
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: u64 = 128 * 1024;
@@ -18,6 +20,10 @@ const DEADLINE: Duration = Duration::from_secs(65);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    #[error("Antigravity headless requires an explicit saved profile.")]
+    ProfileRequired,
+    #[error("The selected Antigravity profile is unavailable.")]
+    ProfileUnavailable,
     #[error("No verified official Antigravity CLI route is available for the selected profile.")]
     Unavailable,
     #[error("The official CLI account does not match the selected Antigravity profile.")]
@@ -40,6 +46,30 @@ pub enum Error {
     Unsuccessful,
     #[error("Antigravity reported diagnostics. Tool completion is unconfirmed.")]
     Unconfirmed,
+}
+
+pub(crate) fn unavailable_reason(
+    credentials: &credential::Service,
+    selection: &model::Ref,
+) -> Error {
+    let Some(profile) = &selection.profile else {
+        return Error::ProfileRequired;
+    };
+    let provider = &selection.provider_id.0;
+    let Ok(binding) = credentials
+        .bind(provider.clone(), provider.clone(), profile.0.clone())
+        .and_then(|binding| {
+            credentials.resolve_selection(provider, provider, &profile.0, &binding)?;
+            binding.domain()
+        })
+    else {
+        return Error::ProfileUnavailable;
+    };
+    match resolve_profile(&binding) {
+        Err(error) => error,
+        // A verified process would still need a dedicated advisory execution path.
+        Ok(_) => Error::Unavailable,
+    }
 }
 
 struct VerifiedProcess {
