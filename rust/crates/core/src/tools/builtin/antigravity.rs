@@ -1,9 +1,14 @@
-//! One-shot advisory execution through the official Antigravity CLI.
+//! Local model discovery and gated advisory execution through Antigravity CLI.
 //!
 //! Subagent preflight reports the unavailable route until the official CLI can
 //! verify an exact selected account and its effective confinement.
 
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use serde::Deserialize;
 use tokio::{
@@ -17,6 +22,7 @@ use crate::resources::credential;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: u64 = 128 * 1024;
 const DEADLINE: Duration = Duration::from_secs(65);
+const CATALOG_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -46,6 +52,72 @@ pub enum Error {
     Unsuccessful,
     #[error("Antigravity reported diagnostics. Tool completion is unconfirmed.")]
     Unconfirmed,
+    #[error("Antigravity model discovery requires an absolute CLI path and working directory.")]
+    InvalidCatalogLocation,
+    #[error("The official Antigravity CLI could not confirm a model listing.")]
+    CatalogUnavailable,
+    #[error("The Antigravity CLI returned an unrecognized model listing.")]
+    InvalidCatalog,
+}
+
+/// The exact model choices reported by the CLI's ambient configuration.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AmbientModelCatalog {
+    pub models: Vec<CatalogModel>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CatalogModel {
+    pub slug: String,
+    pub label: String,
+}
+
+/// Run `agy models` using a caller-trusted official executable and working directory.
+/// The process inherits the local CLI environment. This lookup conveys no verified
+/// account identity, profile binding, effort metadata, or execution capability.
+pub async fn ambient_models(
+    executable: &Path,
+    directory: &Path,
+) -> Result<AmbientModelCatalog, Error> {
+    if !executable.is_absolute() || !directory.is_absolute() {
+        return Err(Error::InvalidCatalogLocation);
+    }
+    let mut command = Command::new(executable);
+    command.arg("models").current_dir(directory);
+    let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
+    if !success || stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
+        return Err(Error::CatalogUnavailable);
+    }
+    parse_catalog(&stdout)
+}
+
+fn parse_catalog(stdout: &[u8]) -> Result<AmbientModelCatalog, Error> {
+    let text = std::str::from_utf8(stdout).map_err(|_| Error::InvalidCatalog)?;
+    let mut models = Vec::new();
+    let mut slugs = HashSet::new();
+    // Google documents aligned text columns for `agy models`.
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (slug, label) = line.split_once("  ").ok_or(Error::InvalidCatalog)?;
+        let label = label.trim_start_matches(' ');
+        if !slug.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            || !slug
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || label.is_empty()
+            || label.chars().any(char::is_control)
+            || !slugs.insert(slug)
+        {
+            return Err(Error::InvalidCatalog);
+        }
+        models.push(CatalogModel {
+            slug: slug.into(),
+            label: label.into(),
+        });
+    }
+    if models.is_empty() {
+        return Err(Error::InvalidCatalog);
+    }
+    Ok(AmbientModelCatalog { models })
 }
 
 pub(crate) fn unavailable_reason(
@@ -117,7 +189,8 @@ async fn run(
         return Err(Error::ConfinementUnavailable);
     }
 
-    let mut child = Command::new(process.executable)
+    let mut command = Command::new(process.executable);
+    command
         .args([
             "--mode",
             "plan",
@@ -131,7 +204,16 @@ async fn run(
             prompt,
         ])
         .current_dir(process.directory)
-        .env_clear()
+        .env_clear();
+    let (success, stdout, stderr) = output(&mut command, DEADLINE).await?;
+    response(success, &stdout, &stderr)
+}
+
+async fn output(
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<(bool, Vec<u8>, Vec<u8>), Error> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -141,7 +223,7 @@ async fn run(
     let stdout = child.stdout.take().ok_or(Error::ExecutionFailed)?;
     let stderr = child.stderr.take().ok_or(Error::ExecutionFailed)?;
 
-    let settled = tokio::time::timeout(DEADLINE, async {
+    let settled = tokio::time::timeout(deadline, async {
         tokio::try_join!(read_bounded(stdout), read_bounded(stderr), async {
             child.wait().await.map_err(|_| Error::ExecutionFailed)
         })
@@ -149,7 +231,7 @@ async fn run(
     .await;
 
     let error = match settled {
-        Ok(Ok((stdout, stderr, status))) => return response(status.success(), &stdout, &stderr),
+        Ok(Ok((stdout, stderr, status))) => return Ok((status.success(), stdout, stderr)),
         Ok(Err(error)) => error,
         Err(_) => Error::TimedOut,
     };
@@ -253,6 +335,78 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_runs_only_models_and_preserves_exact_choices() {
+        let fixture = Fixture::new();
+        let executable = fixture.executable(
+            r#"
+[ "$#" -eq 1 ] && [ "$1" = models ] && [ -f marker ] || exit 9
+if read -r input; then exit 8; fi
+printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixture 1.2 (Low)' 'third_choice      Choix privé'
+"#,
+        );
+        fs::write(fixture.0.join("marker"), "").unwrap();
+        let catalog = ambient_models(&executable, &fixture.0).await.unwrap();
+        let choices: Vec<_> = catalog
+            .models
+            .iter()
+            .map(|model| (model.slug.as_str(), model.label.as_str()))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("fixture-1.2-high", "Fixture 1.2 (High)"),
+                ("fixture-1.2-low", "Fixture 1.2 (Low)"),
+                ("third_choice", "Choix privé"),
+            ]
+        );
+        assert_eq!(
+            advise(&binding("personal-a", 3), "Choose a color.").await,
+            Err(Error::Unavailable)
+        );
+    }
+
+    #[test]
+    fn catalog_rejects_empty_malformed_and_duplicate_rows() {
+        for stdout in [
+            b"\r\n  \n".as_slice(),
+            b"{\"models\":[]}",
+            b"fixture Model",
+            b"fixture    Model\nPlease sign in\n",
+            b"fixture    First label\nfixture    Second label\n",
+            b"--flag    Model\n",
+            b"fixture    Label\x1b[0m\n",
+            b"fixture    \xff\n",
+        ] {
+            assert_eq!(parse_catalog(stdout), Err(Error::InvalidCatalog));
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_rejects_relative_paths_and_unconfirmed_process_results() {
+        let fixture = Fixture::new();
+        let executable = fixture.executable("printf '%s\\n' 'fixture    Model'; exit 1");
+        assert_eq!(
+            ambient_models(Path::new("agy"), &fixture.0).await,
+            Err(Error::InvalidCatalogLocation)
+        );
+        assert_eq!(
+            ambient_models(&executable, Path::new(".")).await,
+            Err(Error::InvalidCatalogLocation)
+        );
+        assert_eq!(
+            ambient_models(&executable, &fixture.0).await,
+            Err(Error::CatalogUnavailable)
+        );
+        let executable = fixture.executable(
+            "printf '%s\\n' 'fixture    Model'; printf '%s\\n' 'Authentication required' >&2",
+        );
+        assert_eq!(
+            ambient_models(&executable, &fixture.0).await,
+            Err(Error::CatalogUnavailable)
+        );
     }
 
     #[tokio::test]
