@@ -341,11 +341,18 @@ fn switch_session_search_uses_server_results() {
     for c in "flaky".chars() {
         last = app.edit(Key::Char(c), size);
     }
-    assert!(matches!(last, Action::Manage(crate::switcher::Op::Search(query)) if query == "flaky"));
+    let Action::Manage(crate::switcher::Op::Search { query, serial }) = last else {
+        panic!("expected a Session search");
+    };
+    assert_eq!(query, "flaky");
     let found = json!({"id":"ses_far","title":"Older flaky run","location":{"directory":DIRECTORY},"time":{"updated":epoch_millis()}});
     crate::switcher::apply(
         &mut app,
-        crate::switcher::Outcome::Searched("flaky".into(), Ok(vec![found])),
+        crate::switcher::Outcome::Searched {
+            query,
+            serial,
+            result: Ok(vec![found]),
+        },
     );
     let frame = view::frame(&app, size);
     assert!(
@@ -355,10 +362,28 @@ fn switch_session_search_uses_server_results() {
             .any(|line| line.text.contains("Older flaky run"))
     );
     assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id == "ses_far"));
-    app.edit(Key::Char('x'), size);
+    let Action::Manage(crate::switcher::Op::Search {
+        query,
+        serial: latest,
+    }) = app.edit(Key::Char('x'), size)
+    else {
+        panic!("expected the changed Session search");
+    };
     crate::switcher::apply(
         &mut app,
-        crate::switcher::Outcome::Searched("flakyx".into(), Err("offline".into())),
+        crate::switcher::Outcome::Searched {
+            query: query.clone(),
+            serial: latest,
+            result: Err("offline".into()),
+        },
+    );
+    crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Searched {
+            query: "flaky".into(),
+            serial,
+            result: Ok(vec![]),
+        },
     );
     let frame = view::frame(&app, size);
     assert!(frame.lines.iter().any(|line| {

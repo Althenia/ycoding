@@ -40,6 +40,7 @@ pub(crate) struct State {
     archiving: Option<(String, String, bool)>,
     renaming: Option<String>,
     search: Option<(String, Result<Vec<Value>, String>)>,
+    search_serial: u64,
     pinned: Vec<Value>,
     roots: Vec<Value>,
     waiting: BTreeSet<String>,
@@ -54,13 +55,17 @@ pub(crate) enum Op {
     Unpin(String),
     Delete(String),
     Rename(String, String),
-    Search(String),
+    Search { query: String, serial: u64 },
     Activity,
 }
 
 pub(crate) enum Outcome {
     Changed(Op, Result<(), String>),
-    Searched(String, Result<Vec<Value>, String>),
+    Searched {
+        query: String,
+        serial: u64,
+        result: Result<Vec<Value>, String>,
+    },
     Activity(Activity),
 }
 
@@ -80,7 +85,10 @@ pub(crate) enum Next {
 
 pub(crate) fn open(app: &mut App) {
     app.modal = Modal::Sessions(Select::default());
-    app.switcher = State::default();
+    app.switcher = State {
+        search_serial: app.switcher.search_serial,
+        ..State::default()
+    };
     focus(app);
 }
 
@@ -329,7 +337,8 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     if select.filter.text().is_empty() {
                         return Next::None;
                     }
-                    Next::Op(Op::Search(select.filter.text().clone()))
+                    let query = select.filter.text();
+                    Next::Op(issue_search(&mut app.switcher, query))
                 }
                 dialog::Outcome::None => Next::None,
             }
@@ -383,12 +392,20 @@ pub(crate) fn click(
     Some(Key::Enter)
 }
 
-pub(crate) fn follow(app: &App) -> Vec<Op> {
+fn issue_search(state: &mut State, query: String) -> Op {
+    state.search_serial = state.search_serial.wrapping_add(1);
+    Op::Search {
+        query,
+        serial: state.search_serial,
+    }
+}
+
+pub(crate) fn follow(app: &mut App) -> Vec<Op> {
     let mut ops = vec![Op::Activity];
     if let Modal::Sessions(select) = &app.modal
         && !select.filter.text().is_empty()
     {
-        ops.push(Op::Search(select.filter.text().clone()));
+        ops.push(issue_search(&mut app.switcher, select.filter.text()));
     }
     ops
 }
@@ -427,9 +444,13 @@ pub(crate) async fn perform(client: &Client, location: &Location, op: Op) -> Out
         Op::Unpin(id) => change("session.unpin", id, None).await,
         Op::Delete(id) => change("session.remove", id, None).await,
         Op::Rename(id, title) => change("session.rename", id, Some(json!({"title":title}))).await,
-        Op::Search(query) => {
+        Op::Search { query, serial } => {
             let found = crate::session::sessions(client, location, Some(query)).await;
-            return Outcome::Searched(query.clone(), found.map_err(|error| error.to_string()));
+            return Outcome::Searched {
+                query: query.clone(),
+                serial: *serial,
+                result: found.map_err(|error| error.to_string()),
+            };
         }
         Op::Activity => return Outcome::Activity(activity(client).await),
     };
@@ -536,7 +557,16 @@ async fn root(client: &Client, id: &str, known: &[Value]) -> Option<Value> {
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
     match outcome {
-        Outcome::Searched(query, result) => {
+        Outcome::Searched {
+            query,
+            serial,
+            result,
+        } => {
+            if serial != app.switcher.search_serial
+                || !matches!(&app.modal, Modal::Sessions(select) if select.filter.text() == query)
+            {
+                return false;
+            }
             app.switcher.search = Some((query, result));
             false
         }
@@ -576,7 +606,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
                     "delete session"
                 }
                 Op::Rename(..) => "rename session",
-                Op::Search(_) | Op::Activity => return false,
+                Op::Search { .. } | Op::Activity => return false,
             };
             toast(
                 app,
