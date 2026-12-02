@@ -489,6 +489,7 @@ mod tests {
 
     #[test]
     fn default_keybinds_keep_the_native_shortcuts() {
+        use crate::composer::Next;
         use crate::session::Modal;
         let size = (130, 40);
         let mut app = session(Settings::default());
