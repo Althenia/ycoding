@@ -35,7 +35,6 @@ pub(super) struct Binding {
 pub(super) struct Session {
     connection: Connected,
     id: schema::SessionId,
-    pub config: Vec<schema::SessionConfigOption>,
 }
 
 struct Workspace(PathBuf);
@@ -69,27 +68,43 @@ impl Adapter {
         }
         let executable = super::executable_on_path(
             env.get("YCODING_CLAUDE_AGENT_ACP")
-                .map_or("claude-agent-acp", String::as_str),
+                .map(String::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("claude-agent-acp"),
             env,
         )
-        .filter(|path| path.is_file())
         .ok_or("Standalone claude-agent-acp is unavailable")?;
         let claude = super::executable_on_path(
             env.get("YCODING_CLAUDE_EXECUTABLE")
-                .map_or("claude", String::as_str),
+                .map(String::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("claude"),
             env,
         )
-        .filter(|path| path.is_file())
         .ok_or("Claude Code is unavailable")?;
-        let environment = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
-            .into_iter()
-            .filter_map(|key| {
-                env.get(key)
-                    .cloned()
-                    .or_else(|| std::env::var(key).ok())
-                    .map(|value| (key.to_owned(), value))
-            })
-            .collect();
+        let environment = [
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            env.get(key)
+                .cloned()
+                .or_else(|| std::env::var(key).ok())
+                .map(|value| (key.to_owned(), value))
+        })
+        .collect();
         Ok(Self {
             executable,
             claude,
@@ -189,7 +204,7 @@ impl Adapter {
             }
             _ => FAILED,
         })?;
-        tokio::time::timeout(Duration::from_secs(30), async move {
+        let setup = tokio::time::timeout(Duration::from_secs(30), async {
             let initialized = connection
                 .client
                 .initialize(
@@ -205,12 +220,9 @@ impl Adapter {
                 .new_session(request)
                 .await
                 .map_err(|error| authentication_required(&error).unwrap_or(FAILED))?;
-            let mut session = Session {
-                connection,
-                id: response.session_id,
-                config: response.config_options.unwrap_or_default(),
-            };
-            let auth = session.request("auth/status", json!({})).await?;
+            let id = response.session_id;
+            let config = response.config_options.unwrap_or_default();
+            let auth = send_request(&connection, "auth/status", json!({})).await?;
             if !subscription(&auth) {
                 return Err(Error::ClaudeCliNonSubscription);
             }
@@ -221,33 +233,40 @@ impl Adapter {
             if let Some(effort) = effort {
                 options.push(("effort".to_owned(), effort.to_owned()));
             }
-            session.config = session
-                .connection
+            let _ = connection
                 .client
-                .configure(
-                    &session.id,
-                    &options,
-                    Some(std::mem::take(&mut session.config)),
-                )
+                .configure(&id, &options, Some(config))
                 .await
                 .map_err(|_| {
                     Error::ClaudeAgent(
                         "Claude Code did not confirm the selected mode, model or effort",
                     )
                 })?;
-            let titled = session
-                .request(
-                    "session/set_title",
-                    json!({"sessionId":session.id,"title":"YCoding"}),
-                )
-                .await?;
+            let titled = send_request(
+                &connection,
+                "session/set_title",
+                json!({"sessionId": &id, "title": "YCoding"}),
+            )
+            .await?;
             if titled["title"] != "YCoding" {
                 return Err(FAILED);
             }
-            Ok(session)
+            Ok(id)
         })
-        .await
-        .map_err(|_| Error::ClaudeAgent("Claude Agent ACP did not open its session in time"))?
+        .await;
+        match setup {
+            Ok(Ok(id)) => Ok(Session { connection, id }),
+            Ok(Err(error)) => {
+                let _ = connection.shutdown().await;
+                Err(error)
+            }
+            Err(_) => {
+                let _ = connection.shutdown().await;
+                Err(Error::ClaudeAgent(
+                    "Claude Agent ACP did not open its session in time",
+                ))
+            }
+        }
     }
 }
 
@@ -311,15 +330,23 @@ fn session_request(
     }
 }
 
+async fn send_request(
+    connection: &Connected,
+    method: &str,
+    params: Value,
+) -> Result<Value, Error> {
+    connection
+        .client
+        .connection
+        .send_request(UntypedMessage::new(method, params).map_err(|_| FAILED)?)
+        .block_task()
+        .await
+        .map_err(|error| authentication_required(&error).unwrap_or(FAILED))
+}
+
 impl Session {
     async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
-        self.connection
-            .client
-            .connection
-            .send_request(UntypedMessage::new(method, params).map_err(|_| FAILED)?)
-            .block_task()
-            .await
-            .map_err(|error| authentication_required(&error).unwrap_or(FAILED))
+        send_request(&self.connection, method, params).await
     }
 
     pub fn prompt(
@@ -402,11 +429,49 @@ fn subscription(auth: &Value) -> bool {
 }
 
 fn version(value: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = value.split('.').map(str::parse);
-    let version = (
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    );
+    let core = match value.find(['-', '+']) {
+        Some(index) => {
+            if index + 1 >= value.len() {
+                return None;
+            }
+            &value[..index]
+        }
+        None => value,
+    };
+    let mut parts = core.split('.');
+    let mut next = || {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    };
+    let version = (next()?, next()?, next()?);
     parts.next().is_none().then_some(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version;
+
+    #[test]
+    fn version_accepts_semver_prerelease_and_build_metadata() {
+        assert_eq!(version("0.114.0"), Some((0, 114, 0)));
+        assert_eq!(version("0.114.0-rc.1"), Some((0, 114, 0)));
+        assert_eq!(version("0.114.0+meta.1"), Some((0, 114, 0)));
+        assert_eq!(version("0.114.0-alpha.1+build.2"), Some((0, 114, 0)));
+        for invalid in [
+            "",
+            "0.114",
+            "0.114.0.1",
+            "0.114.0-",
+            "0.114.0+",
+            "0.114.-rc.1",
+            "0.114.0x",
+            "-0.114.0",
+            "0.114.0.1-rc.1",
+        ] {
+            assert_eq!(version(invalid), None, "{invalid}");
+        }
+    }
 }

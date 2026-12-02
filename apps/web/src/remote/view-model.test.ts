@@ -81,6 +81,14 @@ test("provider profile refresh is offered only after failure without an active a
 test("provider profiles show kind and connection state", () => {
   const profile = (kind: "oauth" | "key", status: "connected" | "expired" | "refresh_failed", message?: string) => ({ name: "work", active: true, kind, status, ...(message ? { message } : {}) })
   expect(providerProfileView(profile("oauth", "connected"))).toEqual({ kind: "OAuth", state: "Connected", tone: "ok", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "connected", "   "))).toEqual({ kind: "OAuth", state: "Connected", tone: "ok", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "connected", "Standalone claude-agent-acp is unavailable"))).toEqual({
+    kind: "OAuth",
+    state: "Connected: Standalone claude-agent-acp is unavailable",
+    tone: "warning",
+    canRefresh: true,
+    message: "Standalone claude-agent-acp is unavailable",
+  })
   expect(providerProfileView(profile("oauth", "expired"))).toEqual({ kind: "OAuth", state: "Expired", tone: "warning", canRefresh: true })
   expect(providerProfileView(profile("oauth", "refresh_failed", "invalid_grant"))).toEqual({ kind: "OAuth", state: "Refresh failed: invalid_grant", tone: "danger", canRefresh: true })
   expect(providerProfileView(profile("oauth", "refresh_failed"))).toMatchObject({ state: "Refresh failed" })

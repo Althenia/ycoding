@@ -1,6 +1,9 @@
 use serde_json::Value;
 use std::{process::Stdio, sync::Arc, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+};
 
 const SHELL_INSTALL: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 const INSTALL: &str = if SHELL_INSTALL {
@@ -11,6 +14,7 @@ const INSTALL: &str = if SHELL_INSTALL {
 pub(super) const LOGIN: &str = "agy acp --login";
 
 const MAX_REPLY: u64 = 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub(crate) enum State {
     Loading(Arc<()>),
@@ -121,11 +125,10 @@ pub(crate) async fn read() -> Result {
 }
 
 pub(crate) async fn read_selected(selection: Option<&Value>) -> Result {
-    tokio::time::timeout(Duration::from_secs(25), read_bundled(selection))
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(Result::RuntimeUnavailable)
+    let Some(child) = spawn_bundled(selection) else {
+        return Result::RuntimeUnavailable;
+    };
+    read_child(child, READ_TIMEOUT).await
 }
 
 pub(super) fn bundled() -> Option<std::process::Command> {
@@ -149,19 +152,30 @@ pub(super) fn bundled() -> Option<std::process::Command> {
     Some(command)
 }
 
-async fn read_bundled(selection: Option<&Value>) -> Option<Result> {
+fn spawn_bundled(selection: Option<&Value>) -> Option<Child> {
     let mut command = Command::from(bundled()?);
     command.arg("--ycoding-internal-antigravity-models-v1");
     if let Some(selection) = selection {
         command.arg(selection.to_string());
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
+        .ok()
+}
+
+async fn read_child(child: Child, limit: Duration) -> Result {
+    match tokio::time::timeout(limit, collect_reply(child)).await {
+        Ok(Some(result)) => result,
+        Ok(None) => Result::RuntimeUnavailable,
+        Err(_) => Result::Unavailable(Failure::Timeout),
+    }
+}
+
+async fn collect_reply(mut child: Child) -> Option<Result> {
     let mut stdout = child.stdout.take()?.take(MAX_REPLY + 1);
     let mut bytes = Vec::new();
     stdout.read_to_end(&mut bytes).await.ok()?;
@@ -247,5 +261,42 @@ mod tests {
                 .any(|line| line.text.contains("requires an active subscription"))
         );
         assert!(!panel.lines.iter().any(|line| line.text.contains(LOGIN)));
+    }
+
+    #[test]
+    fn catalog_read_timeout_covers_backend_discovery_budget() {
+        assert!(READ_TIMEOUT >= Duration::from_secs(45));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_runtime_timeout_reports_timeout_not_runtime_unavailable() {
+        let slow = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(matches!(
+            read_child(slow, Duration::from_millis(50)).await,
+            Result::Unavailable(Failure::Timeout)
+        ));
+
+        let failing = Command::new("sh")
+            .arg("-c")
+            .arg("exit 1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(matches!(
+            read_child(failing, Duration::from_secs(2)).await,
+            Result::RuntimeUnavailable
+        ));
     }
 }

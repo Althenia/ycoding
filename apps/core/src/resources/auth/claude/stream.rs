@@ -106,6 +106,8 @@ impl Stream {
             Some("stream_event") if self.initialized => {
                 let event = &frame["event"];
                 match event["type"].as_str() {
+                    Some("ping") => {}
+                    Some("error") => return Err(provider_error(event)),
                     Some("message_start") => {
                         self.verify_model(&event["message"], model)?;
                         let id = required(&event["message"], "id")?;
@@ -331,29 +333,31 @@ impl Stream {
 
 fn provider_error(message: &Value) -> Error {
     let status = message["api_error_status"].as_u64();
-    let reason = match (message["error"].as_str(), status) {
-        (Some("authentication_failed" | "cloud_credential_error"), _) | (_, Some(401)) => {
-            "Claude Code subscription authentication failed"
-        }
+    let kind = message["error"]
+        .as_str()
+        .or_else(|| message["error"]["type"].as_str());
+    let reason = match (kind, status) {
+        (Some("authentication_failed" | "cloud_credential_error" | "authentication_error"), _)
+        | (_, Some(401)) => "Claude Code subscription authentication failed",
         (
             Some(
                 "oauth_org_not_allowed"
                 | "account_on_hold"
                 | "verification_required"
-                | "billing_error",
+                | "billing_error"
+                | "permission_error",
             ),
             _,
         )
         | (_, Some(402 | 403)) => "The selected subscription cannot run this request",
-        (Some("model_not_found"), _) | (_, Some(404)) => {
+        (Some("model_not_found" | "not_found_error"), _) | (_, Some(404)) => {
             "The selected Claude model is unavailable on this subscription"
         }
-        (Some("rate_limit"), _) | (_, Some(429)) => {
+        (Some("rate_limit" | "rate_limit_error"), _) | (_, Some(429)) => {
             "The selected Claude subscription reached a usage limit"
         }
-        (Some("overloaded" | "server_error"), _) | (_, Some(500..=599)) => {
-            "The Claude service could not complete the request"
-        }
+        (Some("overloaded" | "server_error" | "overloaded_error" | "api_error" | "timeout_error"), _)
+        | (_, Some(500..=599)) => "The Claude service could not complete the request",
         _ if message["api_error"] == "effort_requires_thinking" => {
             "The selected Claude effort requires thinking"
         }
@@ -362,7 +366,8 @@ fn provider_error(message: &Value) -> Error {
         {
             "The Claude service rejected the request's context length"
         }
-        (Some("invalid_request"), _) | (_, Some(400 | 413 | 422)) => {
+        (Some("invalid_request" | "invalid_request_error" | "request_too_large"), _)
+        | (_, Some(400 | 413 | 422)) => {
             return invalid_request(message, status);
         }
         _ if message["api_error_type"] == "invalid_request_error" => {
@@ -394,6 +399,7 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
         .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
     let upstream_type = message["api_error_type"]
         .as_str()
+        .or_else(|| message["error"]["type"].as_str())
         .filter(|kind| {
             matches!(
                 *kind,
@@ -514,6 +520,7 @@ impl Message {
                 let delta = &event["delta"];
                 match (block.kind, required(delta, "type")?) {
                     ("text", "text_delta") => block.append(required(delta, "text")?, output),
+                    ("text", "citations_delta") => {}
                     ("reasoning", "thinking_delta") => {
                         block.append(required(delta, "thinking")?, output)
                     }

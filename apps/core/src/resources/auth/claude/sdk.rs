@@ -4,7 +4,7 @@ use super::{
     stream::{Stream, invalid},
 };
 use crate::resources::catalog::object;
-use crate::resources::{catalog::models_dev, credential, provider_mcp};
+use crate::resources::{credential, provider_mcp};
 use crate::tools::context::{Context, policy::LeafPolicy};
 use agent_client_protocol::v1::schema;
 use serde_json::{Value, json};
@@ -79,9 +79,7 @@ struct Turn {
 }
 
 impl Sdk {
-    pub(super) async fn from_environment(
-        env: &BTreeMap<String, String>,
-    ) -> Result<Self, &'static str> {
+    pub(super) fn locate(env: &BTreeMap<String, String>) -> Result<Self, &'static str> {
         Ok(Self {
             adapter: Adapter::locate(env)?,
             sessions: Default::default(),
@@ -187,15 +185,10 @@ impl Sdk {
         source: &Source,
         selected: &credential::Info,
         baseline: &[model::Info],
-    ) -> Result<Vec<model::Info>, models_dev::Error> {
-        let unavailable = |_| models_dev::Error::Request;
-        let binding = self
-            .adapter
-            .bind(source, selected)
-            .await
-            .map_err(unavailable)?;
+    ) -> Result<Vec<model::Info>, Error> {
+        let binding = self.adapter.bind(source, selected).await?;
         tokio::time::timeout(Duration::from_secs(30), async {
-            let options = self.adapter.discover(&binding).await.map_err(unavailable)?;
+            let options = self.adapter.discover(&binding).await?;
             let mut discovered = BTreeMap::new();
             let inventory = config_values(&options, "model");
             for row in inventory {
@@ -232,6 +225,8 @@ impl Sdk {
                 let mut info = known.clone();
                 info.package = Some(PACKAGE.into());
                 info.settings = None;
+                info.headers = None;
+                info.body = None;
                 info.capabilities.tools = true;
                 info.capabilities.input = vec!["text".into()];
                 info.capabilities.output = vec!["text".into()];
@@ -264,7 +259,7 @@ impl Sdk {
             Ok(discovered.into_values().collect())
         })
         .await
-        .map_err(|_| models_dev::Error::Request)?
+        .map_err(|_| Error::ClaudeAgent("Claude Agent ACP did not discover models in time"))?
     }
 }
 
@@ -305,7 +300,7 @@ pub(crate) fn model(
     if info.provider_id.0.as_str() != Some("anthropic") {
         return Err(ClaudeCliUnavailable);
     }
-    let sdk = host.accounts.sdk().cloned().ok_or(ClaudeCliUnavailable)?;
+    let sdk = host.accounts.sdk().ok_or(ClaudeCliUnavailable)?;
     let source = host.accounts.cli_source().clone();
     let effort = effort(info).map(str::to_owned);
     let resolved = info
@@ -328,6 +323,10 @@ pub(crate) fn model(
         policy: host.policy.clone(),
     }));
     let mut model = route.model(info.id.clone());
+    model.defaults.context_limit =
+        (info.limit.context.get() > 0).then_some(info.limit.context.get() as f64);
+    model.defaults.output_limit =
+        (info.limit.output.get() > 0).then_some(info.limit.output.get() as f64);
     model.supports_temperature = false;
     Ok(model)
 }
@@ -476,7 +475,12 @@ impl AgentAttempt {
                 self.credentials
                     .current_account(&selected)
                     .map_err(|_| credential_error())?;
-                let frames = native.advance(&self.resolved).await?;
+                let frames = tokio::time::timeout(
+                    Duration::from_secs(180),
+                    native.advance(&self.resolved),
+                )
+                .await
+                .map_err(|_| AiError::output("Claude Code turn timed out"))??;
                 self.credentials
                     .current_account(&selected)
                     .map_err(|_| credential_error())?;
@@ -494,7 +498,7 @@ impl AgentAttempt {
         let finished = tokio::select! {
             _ = wait_cancelled(&mut cancelled) => Err(interrupted()),
             _ = parts.closed() => Err(interrupted()),
-            result = tokio::time::timeout(Duration::from_secs(180), operation) => result.unwrap_or_else(|_| Err(AiError::output("Claude Code turn timed out"))),
+            result = operation => result,
         };
         match finished {
             Ok((frame, assistant, _)) if input.caller.is_some() => {

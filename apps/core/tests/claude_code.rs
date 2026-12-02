@@ -1354,10 +1354,10 @@ fn runner_fixture(
     let source = serde_json::json!({integration:record});
     let mut catalog =
         Catalog::new(models_dev::normalize(&parse_json(&source.to_string()).unwrap()).unwrap());
-    let package = if integration == "anthropic" {
-        "@ycoding-ai/ai/providers/anthropic"
-    } else {
-        "@ycoding-ai/ai/providers/openai-compatible"
+    let package = match integration {
+        "anthropic" => "@ycoding-ai/ai/providers/anthropic",
+        "openai" => "@ycoding-ai/ai/providers/openai",
+        _ => "@ycoding-ai/ai/providers/openai-compatible",
     };
     let model_id = if integration == "anthropic" {
         options.anthropic_model
@@ -1450,9 +1450,29 @@ async fn admit_prompt(store: &ycoding_store::Store, message_id: &str, event_id: 
 
 #[tokio::test]
 async fn runner_prepares_expired_openai_and_xai_oauth_before_native_request_construction() {
-    const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+    const RESPONSES: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
     for integration in ["openai", "xai"] {
         let store = support::store();
+        store
+            .submit(|tx| {
+                ycoding_store::session::RevisionTable::insert(
+                    tx,
+                    &ycoding_store::session::Revision {
+                        session_id: "ses_one".into(),
+                        revision: 0,
+                        parent_revision: None,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activation_event_id: None,
+                        activation_sequence: None,
+                        time_created: 1,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
         let credentials = credential::Service::new(store.client());
         let value = ycoding_schema::credential::Value::OAuth(ycoding_schema::credential::OAuth {
             method_id: ycoding_schema::integration_id::IntegrationMethodId::new("browser").unwrap(),
@@ -1472,7 +1492,23 @@ async fn runner_prepares_expired_openai_and_xai_oauth_before_native_request_cons
             )
             .await
             .unwrap();
-        let mut fixture = Fixture::new(vec![(200, "0", "{\"access_token\":\"fixture-prepared\",\"refresh_token\":\"fixture-rotated\",\"expires_in\":3600}"), (200, "0", CHAT)]).await;
+        let responses = if integration == "openai" {
+            vec![
+                (
+                    200,
+                    "0",
+                    "{\"access_token\":\"fixture-prepared\",\"refresh_token\":\"fixture-rotated\",\"expires_in\":3600}",
+                ),
+                (200, "0", RESPONSES),
+            ]
+        } else {
+            vec![(
+                200,
+                "0",
+                "{\"access_token\":\"fixture-prepared\",\"refresh_token\":\"fixture-rotated\",\"expires_in\":3600}",
+            )]
+        };
+        let mut fixture = Fixture::new(responses).await;
         let preparation = ycoding_core::resources::auth::Preparation {
             clients: BTreeMap::from([(
                 integration.into(),
@@ -1487,22 +1523,48 @@ async fn runner_prepares_expired_openai_and_xai_oauth_before_native_request_cons
                 &store,
                 integration,
                 &fixture.endpoint,
-                Some(preparation),
+                Some(preparation.clone()),
                 None,
             )));
-        coordinator
-            .run(&ycoding_schema::session::Id::new("ses_one").unwrap())
-            .await
-            .unwrap();
-        fixture.finish().await;
-        let requests = fixture.requests.lock().unwrap().clone();
-        assert!(
-            requests[0].starts_with("POST /oauth/token ")
-                || requests[0].starts_with("POST /token ")
-        );
-        assert!(requests[0].contains("fixture-refresh"));
-        assert!(requests[1].contains("authorization: Bearer fixture-prepared"));
-        assert!(!requests[1].contains("fixture-expired"));
+        if integration == "openai" {
+            coordinator
+                .run(&ycoding_schema::session::Id::new("ses_one").unwrap())
+                .await
+                .unwrap();
+            fixture.finish().await;
+            let requests = fixture.requests.lock().unwrap().clone();
+            assert!(
+                requests[0].starts_with("POST /oauth/token ")
+                    || requests[0].starts_with("POST /token ")
+            );
+            assert!(requests[0].contains("fixture-refresh"));
+            assert!(requests[1].contains("authorization: Bearer fixture-prepared"));
+            assert!(!requests[1].contains("fixture-expired"));
+        } else {
+            let failure = coordinator
+                .run(&ycoding_schema::session::Id::new("ses_one").unwrap())
+                .await
+                .unwrap_err();
+            assert!(
+                failure.to_string().contains("Unsupported package"),
+                "{failure}"
+            );
+            assert!(fixture.requests.lock().unwrap().is_empty());
+            let prepared = preparation
+                .prepare_value(&credentials, profile.clone(), 100_000, None)
+                .await
+                .unwrap();
+            fixture.finish().await;
+            let requests = fixture.requests.lock().unwrap().clone();
+            assert!(
+                requests[0].starts_with("POST /oauth/token ")
+                    || requests[0].starts_with("POST /token ")
+            );
+            assert!(requests[0].contains("fixture-refresh"));
+            let prepared_json = stringify_json(&prepared.domain().unwrap().encode());
+            assert!(prepared_json.contains("fixture-prepared"));
+            assert!(!prepared_json.contains("fixture-expired"));
+        }
         let current = credentials.get(profile.id()).unwrap().unwrap();
         assert_eq!(current.account_generation(), profile.account_generation());
         assert!(
@@ -1517,10 +1579,9 @@ async fn runner_prepares_expired_openai_and_xai_oauth_before_native_request_cons
 
 #[tokio::test]
 async fn runner_exchanges_stored_cursor_api_key_before_route_authentication() {
-    const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
     let store = support::store();
     let credentials = credential::Service::new(store.client());
-    credentials
+    let profile = credentials
         .create(
             "profile".into(),
             "cursor".into(),
@@ -1533,14 +1594,11 @@ async fn runner_exchanges_stored_cursor_api_key_before_route_authentication() {
         )
         .await
         .unwrap();
-    let mut fixture = Fixture::new(vec![
-        (
-            200,
-            "0",
-            "{\"accessToken\":\"fixture-cursor-jwt\",\"refreshToken\":\"fixture-cursor-refresh\"}",
-        ),
-        (200, "0", CHAT),
-    ])
+    let mut fixture = Fixture::new(vec![(
+        200,
+        "0",
+        "{\"accessToken\":\"fixture-cursor-jwt\",\"refreshToken\":\"fixture-cursor-refresh\"}",
+    )])
     .await;
     let client = Client::new(&fixture.endpoint, "fixture").unwrap();
     let cursor = ycoding_core::resources::auth::cursor::Store::new(client.clone());
@@ -1554,19 +1612,29 @@ async fn runner_exchanges_stored_cursor_api_key_before_route_authentication() {
         &store,
         "cursor",
         &fixture.endpoint,
-        Some(preparation),
+        Some(preparation.clone()),
         None,
     )));
-    coordinator
+    let failure = coordinator
         .run(&ycoding_schema::session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        failure.to_string().contains("Unsupported package"),
+        "{failure}"
+    );
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    let prepared = preparation
+        .prepare_value(&credentials, profile, 100_000, None)
         .await
         .unwrap();
     fixture.finish().await;
     let requests = fixture.requests.lock().unwrap().clone();
     assert!(requests[0].starts_with("POST /auth/exchange_user_api_key "));
     assert!(requests[0].contains("authorization: Bearer crsr_fixture"));
-    assert!(requests[1].contains("authorization: Bearer fixture-cursor-jwt"));
-    assert!(!requests[1].contains("crsr_fixture"));
+    let prepared_json = stringify_json(&prepared.domain().unwrap().encode());
+    assert!(prepared_json.contains("fixture-cursor-jwt"));
+    assert!(!prepared_json.contains("crsr_fixture"));
     coordinator.shutdown().await.unwrap();
     cursor.shutdown().await.unwrap();
     credentials.shutdown().await.unwrap();
@@ -2151,4 +2219,359 @@ async fn claude_code_betas_latch_per_profile_session_and_model() {
     assert_eq!(betas(&requests[2]), betas(&requests[1]));
     assert!(!betas(&requests[1]).contains("interleaved-thinking-2025-05-14"));
     assert!(betas(&requests[2]).contains("extended-cache-ttl-2025-04-11"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_anthropic_provider_config_does_not_corrupt_claude_acp_account_models() {
+    use std::os::unix::fs::PermissionsExt;
+    use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
+    use ycoding_schema::model::ProfileName;
+
+    let profiles = Profiles::new();
+    profiles.write(A, "fixture-claude-a", FRESH);
+    let root = profiles.0.canonicalize().unwrap();
+    let cli = root.join("claude");
+    std::fs::write(&cli, r##"#!/bin/sh
+case "$*" in
+  --version) printf '2.1.334 (Claude Code)\n' ;;
+  '--setting-sources  auth status') [ "$#" -eq 4 ] && [ -z "$2" ] || exit 2
+    printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR" ;;
+  *) exit 1 ;;
+esac
+"##).unwrap();
+    let adapter = root.join("claude-agent-acp");
+    std::fs::write(&adapter, r##"#!/bin/sh
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | /usr/bin/sed -En 's/.*"id":("[^"]*"|[0-9]+)[,}].*/\1/p')
+  [ -n "$id" ] || exit 6
+  case "$request" in
+    *'"method":"initialize"'*) result='{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.114.0-rc.1"},"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]}' ;;
+    *'"method":"auth/status"'*) result='{"state":"authenticated","accounts":[{"active":true,"label":"Fixture","_meta":{"claudeCode":{"kind":"account","plan":"max"}}}]}' ;;
+    *'"method":"session/new"'*) result='{"sessionId":"11111111-1111-4111-8111-111111111111","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-budget","options":[{"value":"claude-budget","name":"Fixture Claude"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"low","name":"Low"}]}]}' ;;
+    *) exit 3 ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"##).unwrap();
+    for path in [&cli, &adapter] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let fixture = Fixture::new(Vec::new()).await;
+    let accounts = profiles
+        .store(&fixture.endpoint)
+        .with_cli_environment(&BTreeMap::from([
+            (
+                "YCODING_CLAUDE_EXECUTABLE".into(),
+                cli.to_str().unwrap().into(),
+            ),
+            (
+                "YCODING_CLAUDE_AGENT_ACP".into(),
+                adapter.to_str().unwrap().into(),
+            ),
+        ]))
+        .await;
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let good = selected(&credentials, A, "Personal").await;
+    let saved = vec![good.clone()];
+    let raw = parse_json(include_str!(
+        "fixtures/model-catalog/models-dev-reasoning.json"
+    ))
+    .unwrap();
+    let mut catalog = Catalog::new(models_dev::normalize(&raw).unwrap());
+    let mut inventory = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+    inventory.claude = Some(accounts.clone());
+    inventory
+        .reconcile(&mut catalog, &credentials, 100, true)
+        .await
+        .unwrap();
+    catalog
+        .configure(&[parse_json(
+            &serde_json::json!({
+                "providers": {
+                    "anthropic": {
+                        "package": "@ai-sdk/anthropic",
+                        "settings": {
+                            "apiKey": "oauth",
+                            "baseURL": "https://proxy.example/v1"
+                        },
+                        "headers": {
+                            "x-custom": "1"
+                        },
+                        "body": {
+                            "custom": true
+                        },
+                        "models": {
+                            "claude-budget": {
+                                "name": "Renamed Claude",
+                                "package": "@ai-sdk/anthropic",
+                                "modelID": "hijacked-model",
+                                "settings": { "temperature": 0.4 },
+                                "headers": { "x-model": "1" },
+                                "body": { "x": 1 },
+                                "variants": [{ "id": "fake" }],
+                                "limit": { "output": 4096 },
+                                "cost": { "input": 5, "output": 10 }
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap()])
+        .unwrap();
+    catalog
+        .transform_providers(&BTreeMap::from([(
+            "ANTHROPIC_API_KEY".into(),
+            "sk-ant-env-fixture".into(),
+        )]))
+        .unwrap();
+    let provider = provider::Id("anthropic".into());
+    let id = "claude-budget".into();
+    let available = catalog
+        .get(
+            &provider,
+            &id,
+            Some(&ProfileName("Personal".into())),
+            &saved,
+        )
+        .unwrap();
+    assert_eq!(
+        available.package.as_ref().and_then(|value| value.as_str()),
+        Some("@ycoding-ai/ai/providers/claude-agent")
+    );
+    assert_eq!(available.model_id.as_str(), Some("claude-budget"));
+    assert_eq!(available.name.as_str(), Some("Renamed Claude"));
+    assert_eq!(available.limit.output.get(), 4096);
+    assert_eq!(available.cost[0].input.get(), 5.0);
+    assert!(available.settings.is_none());
+    assert!(available.headers.is_none());
+    assert!(available.body.is_none());
+    assert_eq!(
+        available
+            .variants
+            .iter()
+            .map(|variant| variant.id.as_str())
+            .collect::<Vec<_>>(),
+        [Some("low")]
+    );
+    let claude_host = host(&store, accounts.clone(), credentials.clone());
+    let routed =
+        model::from_catalog_model_with_claude(&available, None, Some(&good), Some(&claude_host))
+            .unwrap();
+    assert_eq!(
+        routed.defaults.context_limit,
+        Some(available.limit.context.get() as f64)
+    );
+    assert_eq!(routed.defaults.output_limit, Some(4096.0));
+    claude_host.quota.shutdown().await.unwrap();
+    accounts.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn runner_returns_clean_error_when_active_profile_is_unavailable_without_explicit_profile() {
+    use ycoding_core::resources::catalog::Catalog;
+
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let value = ycoding_schema::credential::Value::OAuth(ycoding_schema::credential::OAuth {
+        method_id: ycoding_schema::integration_id::IntegrationMethodId::new("browser").unwrap(),
+        access: "fixture-access".into(),
+        refresh: "fixture-refresh".into(),
+        expires: ycoding_schema::schema::NonNegativeInt::new(FRESH).unwrap(),
+        metadata: None,
+    });
+    credentials
+        .create(
+            "profile".into(),
+            "openai".into(),
+            Some("Work".into()),
+            ycoding_store::resources::Secret::new(ycoding_schema::DomainEncode::encode(&value))
+                .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let source: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/model-catalog/models-dev-reasoning.json"
+    ))
+    .unwrap();
+    let source = serde_json::json!({"openai": source["openai"].clone()});
+    let mut catalog =
+        Catalog::new(models_dev::normalize(&parse_json(&source.to_string()).unwrap()).unwrap());
+    catalog
+        .configure(&[parse_json(
+            r#"{"model":{"providerID":"openai","model":"gpt-reasoning"},"providers":{"openai":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:9/v1"}}}}"#,
+        )
+        .unwrap()])
+        .unwrap();
+    admit(&store).await;
+    let (local, _, _) = runner_fixture(
+        &store,
+        "openai",
+        "http://127.0.0.1:9",
+        None,
+        None,
+        RunnerOptions {
+            scratch: None,
+            anthropic_model: "claude-opus-5",
+            api_key: None,
+            catalog: Some(catalog),
+        },
+    );
+    let coordinator = ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(local));
+    let failure = coordinator
+        .run(&ycoding_schema::session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("The active profile is unavailable for openai/gpt-reasoning"),
+        "{failure}"
+    );
+    coordinator.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn empty_claude_agent_acp_env_falls_back_to_path_and_reprobes_lazily() {
+    use std::os::unix::fs::PermissionsExt;
+    use ycoding_core::resources::auth::integration::Registry;
+    use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
+    use ycoding_schema::connection::Info;
+    use ycoding_schema::model::ProfileName;
+
+    let profiles = Profiles::new();
+    profiles.write(A, "fixture-claude-a", FRESH);
+    let root = profiles.0.canonicalize().unwrap();
+    let non_exec = root.join("non-exec");
+    let bin = root.join("bin");
+    std::fs::create_dir(&non_exec).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    let decoy = non_exec.join("claude-agent-acp");
+    std::fs::write(&decoy, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let fixture = Fixture::new(Vec::new()).await;
+    let accounts = profiles
+        .store(&fixture.endpoint)
+        .with_cli_environment(&BTreeMap::from([
+            ("YCODING_CLAUDE_AGENT_ACP".into(), "   ".into()),
+            ("YCODING_CLAUDE_EXECUTABLE".into(), String::new()),
+            (
+                "PATH".into(),
+                format!("{}:{}", non_exec.display(), bin.display()),
+            ),
+        ]))
+        .await;
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let good = selected(&credentials, A, "Personal").await;
+    let saved = vec![good];
+    let raw = parse_json(include_str!(
+        "fixtures/model-catalog/models-dev-reasoning.json"
+    ))
+    .unwrap();
+    let mut catalog = Catalog::new(models_dev::normalize(&raw).unwrap());
+    let claude_host = host(&store, accounts.clone(), credentials.clone());
+    let registry = Registry::prepared(
+        credentials.clone(),
+        Default::default(),
+        Default::default(),
+        Some(claude_host.clone()),
+    );
+    let endpoints = catalog.clone();
+    let _registered = registry
+        .transform(move |draft| draft.register_endpoints(&endpoints))
+        .unwrap();
+    let mut inventory = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+    inventory.claude = Some(accounts.clone());
+    inventory
+        .reconcile(&mut catalog, &credentials, 100, true)
+        .await
+        .unwrap();
+    let provider = provider::Id("anthropic".into());
+    let id = "claude-budget".into();
+    assert!(
+        catalog
+            .get(
+                &provider,
+                &id,
+                Some(&ProfileName("Personal".into())),
+                &saved
+            )
+            .is_none()
+    );
+    let message_for_personal = || {
+        let integration = registry.get(&"anthropic".into()).unwrap().unwrap();
+        integration
+            .connections
+            .into_iter()
+            .find_map(|connection| match connection {
+                Info::Credential(info) if info.label.as_str() == Some("Personal") => {
+                    info.message.and_then(|msg| msg.as_str().map(str::to_owned))
+                }
+                _ => None,
+            })
+    };
+    assert_eq!(
+        message_for_personal().as_deref(),
+        Some("Standalone claude-agent-acp is unavailable")
+    );
+
+    let cli = bin.join("claude");
+    std::fs::write(&cli, r##"#!/bin/sh
+case "$*" in
+  --version) printf '2.1.334 (Claude Code)\n' ;;
+  '--setting-sources  auth status') [ "$#" -eq 4 ] && [ -z "$2" ] || exit 2
+    printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR" ;;
+  *) exit 1 ;;
+esac
+"##).unwrap();
+    let adapter = bin.join("claude-agent-acp");
+    std::fs::write(&adapter, r##"#!/bin/sh
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | /usr/bin/sed -En 's/.*"id":("[^"]*"|[0-9]+)[,}].*/\1/p')
+  [ -n "$id" ] || exit 6
+  case "$request" in
+    *'"method":"initialize"'*) result='{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.114.0"},"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]}' ;;
+    *'"method":"auth/status"'*) result='{"state":"authenticated","accounts":[{"active":true,"label":"Fixture","_meta":{"claudeCode":{"kind":"account","plan":"max"}}}]}' ;;
+    *'"method":"session/new"'*) result='{"sessionId":"11111111-1111-4111-8111-111111111111","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-budget","options":[{"value":"claude-budget","name":"Fixture Claude"}]}]}' ;;
+    *) exit 3 ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"##).unwrap();
+    for path in [&cli, &adapter] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    inventory
+        .reconcile(&mut catalog, &credentials, 100, false)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .get(
+                &provider,
+                &id,
+                Some(&ProfileName("Personal".into())),
+                &saved
+            )
+            .is_some()
+    );
+    assert_eq!(message_for_personal(), None);
+
+    registry.shutdown().await.unwrap();
+    claude_host.quota.shutdown().await.unwrap();
+    accounts.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
 }

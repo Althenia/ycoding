@@ -619,10 +619,18 @@ impl Local {
                     .and_then(|host| host.accounts.sdk())
                     .is_none())
         {
-            return Err(Unresolved::other(error(
-                "model.profile",
-                &cause.to_string(),
-            )));
+            let message = if cause == credential::Error::ClaudeCliUnavailable
+                && self.0.standalone.is_none()
+                && let Some(reason) = services
+                    .claude
+                    .as_ref()
+                    .and_then(|host| host.accounts.sdk_unavailable())
+            {
+                format!("{}: {reason}", crate::resources::auth::claude::CLI_REQUIRED)
+            } else {
+                cause.to_string()
+            };
+            return Err(Unresolved::other(error("model.profile", &message)));
         }
         if selection.profile.is_none()
             && connection.as_ref().is_some_and(|row| {
@@ -761,10 +769,13 @@ impl Local {
                 ))
             })?;
             let sdk = host.accounts.sdk().ok_or_else(|| {
-                Unresolved::other(error(
-                    "model.claude",
-                    crate::resources::auth::claude::CLI_REQUIRED,
-                ))
+                let message = match host.accounts.sdk_unavailable() {
+                    Some(reason) => {
+                        format!("{}: {reason}", crate::resources::auth::claude::CLI_REQUIRED)
+                    }
+                    None => crate::resources::auth::claude::CLI_REQUIRED.into(),
+                };
+                Unresolved::other(error("model.claude", &message))
             })?;
             sdk.validate(host.accounts.cli_source(), connection, &resolved.info)
                 .await
@@ -4777,21 +4788,26 @@ fn model_resolution_error(
         ),
         model::Error::ProfileUnavailable => (
             "model.profile",
-            crate::instructions::join(
-                &[
-                    "Profile unavailable for ".into(),
-                    selection.provider_id.0.clone(),
-                    ": ".into(),
-                    selection
-                        .profile
-                        .as_ref()
-                        .expect("profile failure requires a selected profile")
-                        .0
-                        .clone(),
-                    ". Select the profile again.".into(),
-                ],
-                "",
-            ),
+            match selection.profile.as_ref() {
+                Some(profile) => crate::instructions::join(
+                    &[
+                        "Profile unavailable for ".into(),
+                        selection.provider_id.0.clone(),
+                        ": ".into(),
+                        profile.0.clone(),
+                        ". Select the profile again.".into(),
+                    ],
+                    "",
+                ),
+                None => crate::instructions::join(
+                    &[
+                        "The active profile is unavailable for ".into(),
+                        identity,
+                        ". Select a compatible profile or model.".into(),
+                    ],
+                    "",
+                ),
+            },
         ),
         model::Error::InvalidSettings => (
             "model.unavailable",

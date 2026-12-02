@@ -218,7 +218,10 @@ impl AmbientModelCatalog {
                 "extra" | "extra high" if model.slug.ends_with("-xhigh") => "xhigh".to_owned(),
                 _ => option,
             };
-            if name.is_empty() || !valid_slug(&option) {
+            if name.is_empty()
+                || !valid_slug(&option)
+                || !matches!(option.as_str(), "low" | "medium" | "high" | "xhigh")
+            {
                 continue;
             }
             let base = model
@@ -226,12 +229,11 @@ impl AmbientModelCatalog {
                 .strip_suffix(&format!("-{option}"))
                 .filter(|base| !base.is_empty());
             if annotated.is_none()
-                && (!matches!(option.as_str(), "low" | "medium" | "high" | "xhigh")
-                    || !name
-                        .split_ascii_whitespace()
-                        .collect::<Vec<_>>()
-                        .join("-")
-                        .eq_ignore_ascii_case(base.unwrap_or(&model.slug)))
+                && !name
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("-")
+                    .eq_ignore_ascii_case(base.unwrap_or(&model.slug))
             {
                 continue;
             }
@@ -398,7 +400,11 @@ pub async fn ambient_connection_with_selection(
         return Ok((catalog, None));
     }
     let choice = selection
-        .filter(|selection| selected(selection) && selection.profile.is_none())
+        .filter(|selection| {
+            selection.provider_id.0.as_str() == Some(PROVIDER_ID)
+                && selected(selection)
+                && selection.profile.is_none()
+        })
         .and_then(|selection| {
             catalog
                 .resolve(selection)
@@ -659,6 +665,75 @@ mod tests {
                 .map(|choice| choice.slug),
             Err(Error::ModelUnavailable)
         );
+    }
+
+    #[test]
+    fn catalog_keeps_non_thought_parenthesized_models_separate_in_full_listing() {
+        let catalog = parse_catalog(
+            b"gemini-4-neon\tGemini 4 Neon (High)\n\
+              gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+              gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+              gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+              gemini-4-carbon\tGemini 4 Carbon (High)\n\
+              gemini-4-carbon-xhigh\tGemini 4 Carbon (XHigh)\n\
+              gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+              gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+              gemini-4-argon\tGemini 4 Argon (High)\n\
+              gemini-4-argon-medium\tGemini 4 Argon (Medium)\n\
+              gemini-4-argon-low\tGemini 4 Argon (Low)\n\
+              claude-opus-5-5\tClaude Opus 5.5 (High)\n\
+              claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+              claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+              claude-fable-5-1\tClaude Fable 5.1 (High)\n\
+              claude-fable-5-1-medium\tClaude Fable 5.1 (Medium)\n\
+              claude-fable-5-1-low\tClaude Fable 5.1 (Low)\n\
+              gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+              gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+              gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n",
+        )
+        .unwrap();
+        assert_eq!(catalog.models.len(), 20);
+        let choices = catalog.choices();
+        let mut grouped: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+        for choice in &choices {
+            grouped
+                .entry(choice.id)
+                .or_default()
+                .push(choice.variant.as_deref());
+        }
+        assert_eq!(grouped.len(), 8);
+        assert_eq!(
+            grouped["gemini-4-neon"],
+            [Some("high"), Some("xhigh"), Some("medium"), Some("low")]
+        );
+        assert_eq!(
+            grouped["gemini-4-carbon"],
+            [Some("high"), Some("xhigh"), Some("medium"), Some("low")]
+        );
+        assert_eq!(
+            grouped["gemini-4-argon"],
+            [Some("high"), Some("medium"), Some("low")]
+        );
+        assert_eq!(
+            grouped["claude-opus-5-5"],
+            [Some("high"), Some("medium"), Some("low")]
+        );
+        assert_eq!(
+            grouped["claude-fable-5-1"],
+            [Some("high"), Some("medium"), Some("low")]
+        );
+        for (slug, name) in [
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+        ] {
+            assert_eq!(grouped[slug], [None]);
+            let resolved = catalog.resolve(&model_ref(slug, None)).unwrap();
+            assert_eq!(resolved.id, slug);
+            assert_eq!(resolved.slug, slug);
+            assert_eq!(resolved.name, name);
+            assert_eq!(resolved.variant, None);
+        }
     }
 
     fn model_ref(id: &str, variant: Option<&str>) -> model::Ref {

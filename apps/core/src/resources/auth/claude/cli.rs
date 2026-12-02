@@ -9,7 +9,7 @@ use tokio::{fs, io::AsyncReadExt, process::Command, time::timeout};
 
 const CONFIG_DIRECTORY_VERSION: (u32, u32, u32) = (2, 1, 268);
 const MAX_OUTPUT: u64 = 8192;
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Evidence that the selected CLI reported an authenticated claude.ai
 /// configuration directory. Its version does not establish inference support.
@@ -142,11 +142,27 @@ async fn output(
     args: &[&str],
 ) -> Result<(Vec<u8>, std::process::ExitStatus), Error> {
     timeout(COMMAND_TIMEOUT, async {
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .args(prefix)
             .args(args)
             .current_dir(directory)
-            .env_clear()
+            .env_clear();
+        for key in [
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = command
             .env("CLAUDE_CONFIG_DIR", directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

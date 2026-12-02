@@ -215,10 +215,16 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
             ),
             agent
         );
-        let PromptOutcome::Finished { text, reason } = result.unwrap() else {
+        let PromptOutcome::Finished {
+            text,
+            reasoning,
+            reason,
+        } = result.unwrap()
+        else {
             panic!("prompt unexpectedly requested a tool");
         };
-        let result = finish_prompt(&tx, text, reason.unwrap()).await;
+        assert!(!reasoning);
+        let result = finish_prompt(&tx, text, reasoning, reason.unwrap()).await;
         let frames = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|part| {
                 serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&part.unwrap()))
@@ -290,4 +296,316 @@ async fn v1_cancel_answers_pending_permission_and_closes_only_the_selected_sessi
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unknown_updates() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+        &[0],
+    )
+    .unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let mut approved = Default::default();
+    let agent = async {
+        let request = peer.read().await;
+        peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"future_experimental_update","payload":123}}})).await;
+        for (kind, text) in [
+            ("agent_thought_chunk", "plan "),
+            ("agent_thought_chunk", "step"),
+            ("agent_message_chunk", "hello "),
+            ("agent_thought_chunk", "check"),
+            ("agent_message_chunk", "world"),
+        ] {
+            peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}})).await;
+        }
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (result, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &[],
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    let PromptOutcome::Finished {
+        text,
+        reasoning,
+        reason,
+    } = result.unwrap()
+    else {
+        panic!("prompt unexpectedly requested a tool");
+    };
+    finish_prompt(&tx, text, reasoning, reason.unwrap())
+        .await
+        .unwrap();
+    let parts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(Result::unwrap)
+        .collect();
+    let mut parser = AcpProtocol.parser(&llm::Request::new(Route::openai_chat().model("fixture")));
+    for part in &parts {
+        parser.push(part).unwrap();
+    }
+    parser.finish().unwrap();
+    let frames: Vec<Value> = parts
+        .iter()
+        .map(|part| serde_json::from_str(&ycoding_schema::stringify_json(part)).unwrap())
+        .collect();
+    assert_eq!(
+        frames,
+        [
+            json!({"type":"reasoning-start","id":"reasoning"}),
+            json!({"type":"reasoning-delta","id":"reasoning","delta":"plan "}),
+            json!({"type":"reasoning-delta","id":"reasoning","delta":"step"}),
+            json!({"type":"reasoning-end","id":"reasoning"}),
+            json!({"type":"text-start","id":"text"}),
+            json!({"type":"text-delta","id":"text","delta":"hello "}),
+            json!({"type":"text-end","id":"text"}),
+            json!({"type":"reasoning-start","id":"reasoning"}),
+            json!({"type":"reasoning-delta","id":"reasoning","delta":"check"}),
+            json!({"type":"reasoning-end","id":"reasoning"}),
+            json!({"type":"text-start","id":"text"}),
+            json!({"type":"text-delta","id":"text","delta":"world"}),
+            json!({"type":"text-end","id":"text"}),
+            json!({"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{},"outputTokens":{}}}),
+        ]
+    );
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let tools = vec![
+        json!({"name":"ping","inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}}),
+    ];
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+        &[0],
+    )
+    .unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut approved = Default::default();
+    let agent = async {
+        let _request = peer.read().await;
+        for (req_id, call_id) in [(1, "call-1"), (2, "call-2")] {
+            peer.send(json!({
+                "jsonrpc":"2.0",
+                "id":req_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"fixture-session",
+                    "toolCall":{"toolCallId":call_id,"name":"mcp_ycoding_ping","args":{"value":"same"},"rawInput":{"value":"same"}},
+                    "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]
+                }
+            }))
+            .await;
+            let reply = peer.read().await;
+            assert_eq!(
+                reply,
+                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+            );
+        }
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"call-1","name":"mcp_ycoding_ping","args":{"value":"same"},"rawInput":{"value":"same"}},
+                "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]
+            }
+        }))
+        .await;
+    };
+    let (result, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("duplicate toolCallId should fail"),
+    };
+    assert!(
+        error.message.contains("duplicate tool permission request"),
+        "{}",
+        error.message
+    );
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
+    let initial_session = || -> schema::NewSessionResponse {
+        serde_json::from_value(json!({
+            "sessionId": "fixture-session",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "type": "select",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                        {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                        {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "name": "Thought level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        }))
+        .unwrap()
+    };
+    let config_update = |model: &str, thought: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {"id":"model","name":"Model","type":"select","currentValue":model,"options":[{"value":model,"name":model}]},
+                        {"id":"thought_level","name":"Thought level","type":"select","currentValue":thought,"options":[{"value":thought,"name":thought}]}
+                    ]
+                }
+            }
+        })
+    };
+    let usage_update = |size: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "size": size,
+                    "used": 0
+                }
+            }
+        })
+    };
+
+    // (a) Initial usage_update before config_option_update, unknown sessionUpdate,
+    // no second usage_update when only thought_level changes.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "gemini-4-neon".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"unknown_future_update","x":1}}})).await;
+            peer.send(config_update("gemini-4-neon", "low")).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_048_576);
+        client.close().await.unwrap();
+    }
+
+    // (b) Same-size model switch: initial usage_update before config_option_update,
+    // no second usage_update emitted -> returns initial size after settle window.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "gemini-4-carbon".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(config_update("gemini-4-carbon", "high")).await;
+            peer.send(config_update("gemini-4-carbon", "low")).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_048_576);
+        client.close().await.unwrap();
+    }
+
+    // (c) Model switch changing size 1048576 -> 1000000 followed by thought_level
+    // (no usage_update on thought_level) -> returns 1000000.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "claude-opus-5-5".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(config_update("claude-opus-5-5", "high")).await;
+            peer.send(usage_update(1_000_000)).await;
+            peer.send(config_update("claude-opus-5-5", "low")).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_000_000);
+        client.close().await.unwrap();
+    }
+
+    // (d) Delayed post-model usage_update arriving during the settle window overrides initial size.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "claude-opus-5-5".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(config_update("claude-opus-5-5", "high")).await;
+            peer.send(config_update("claude-opus-5-5", "low")).await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            peer.send(usage_update(1_000_000)).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_000_000);
+        client.close().await.unwrap();
+    }
 }

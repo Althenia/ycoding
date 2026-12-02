@@ -19,6 +19,11 @@ impl Catalog {
                 continue;
             };
             for model in &mut account.models {
+                if model.package.as_ref().and_then(|package| package.as_str())
+                    == Some(crate::resources::auth::claude::sdk::PACKAGE)
+                {
+                    continue;
+                }
                 let mut record = ProviderRecord {
                     provider: provider.provider.clone(),
                     models: vec![model.clone()],
@@ -52,6 +57,9 @@ fn transform_record(
         .strip_prefix("aisdk:")
         .unwrap_or(record.provider.package.as_str().unwrap_or(""))
         .to_owned();
+    if package == crate::resources::auth::claude::sdk::PACKAGE {
+        return Ok(());
+    }
     let mut settings = record
         .provider
         .overlays

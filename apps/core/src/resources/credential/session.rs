@@ -122,7 +122,7 @@ impl Service {
                         id: event_id,
                         aggregate_id: session_id,
                         created: time,
-                        type_: "session.profile.bound".into(),
+                        type_: "session.profile.bound.1".into(),
                         data: JsonValue::Object(data),
                     },
                     None,

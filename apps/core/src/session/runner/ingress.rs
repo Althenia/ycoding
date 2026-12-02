@@ -412,7 +412,14 @@ impl Local {
                             error("model.claude", crate::resources::auth::claude::CLI_REQUIRED)
                         })?;
                         let sdk = host.accounts.sdk().ok_or_else(|| {
-                            error("model.claude", crate::resources::auth::claude::CLI_REQUIRED)
+                            let message = match host.accounts.sdk_unavailable() {
+                                Some(reason) => format!(
+                                    "{}: {reason}",
+                                    crate::resources::auth::claude::CLI_REQUIRED
+                                ),
+                                None => crate::resources::auth::claude::CLI_REQUIRED.into(),
+                            };
+                            error("model.claude", &message)
                         })?;
                         let agents = services.agents.snapshot();
                         let agent = agents.resolve(current.agent.as_ref()).ok_or_else(|| {

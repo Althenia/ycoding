@@ -76,12 +76,14 @@ impl Host {
                 && &bound.selection == selection
                 && bound.slug == slug
         }) {
+            let spawn = spawn(&self.executable)?;
+            run.cancel().await;
             run.0 = Some(Bound {
                 executable: self.executable.clone(),
                 agent: context.agent.clone(),
                 selection: selection.clone(),
                 slug: slug.to_owned(),
-                spawn: spawn(&self.executable)?,
+                spawn,
                 conversation: acp::Conversation::default(),
             });
         }

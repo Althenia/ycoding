@@ -4087,6 +4087,79 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_variantless_selection_requests_and_records_capacity_observation() {
+        let selected = json!({"providerID": "antigravity", "id": "gemini-pro-orchestrator-neon"});
+        let mut app = opened(Command::Connect, SIZE);
+        app.preferred_models
+            .insert(app.id.clone(), selected.clone());
+        settle(&mut app, integrations());
+        keys(
+            &mut app,
+            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        key(&mut app, Key::Enter, SIZE);
+        let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+            panic!("expected selected catalog lookup");
+        };
+        let [Request::Connect(crate::connect::Request::AntigravitySelected(ticket, requested))] =
+            &requests[..]
+        else {
+            panic!("expected AntigravitySelected for variant-less model: {requests:?}");
+        };
+        assert_eq!(requested, &selected);
+        settle(
+            &mut app,
+            Response::Connect(crate::connect::Response::Antigravity(
+                ticket.clone(),
+                crate::connect::catalog::decode(json!({
+                    "status": "ready",
+                    "models": [{
+                        "slug": "gemini-pro-orchestrator-neon",
+                        "label": "Gemini Pro Orchestrator Neon",
+                        "id": "gemini-pro-orchestrator-neon",
+                        "name": "Gemini Pro Orchestrator Neon"
+                    }],
+                    "observation": {
+                        "selection": selected,
+                        "capacity": 1048576
+                    }
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(
+            app.services.antigravity_observation,
+            Some((
+                app.id.clone(),
+                app.backend_epoch().to_owned(),
+                selected,
+                1048576
+            ))
+        );
+
+        let mut profiled = opened(Command::Connect, SIZE);
+        profiled.preferred_models.insert(
+            profiled.id.clone(),
+            json!({"providerID": "antigravity", "id": "gemini-pro-orchestrator-neon", "profile": "work"}),
+        );
+        settle(&mut profiled, integrations());
+        keys(
+            &mut profiled,
+            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        key(&mut profiled, Key::Enter, SIZE);
+        let Next::Requests(requests) = key(&mut profiled, Key::Enter, SIZE) else {
+            panic!("expected catalog lookup");
+        };
+        assert!(matches!(
+            &requests[..],
+            [Request::Connect(crate::connect::Request::Antigravity(_))]
+        ));
+    }
+
+    #[test]
     fn antigravity_api_key_uses_named_google_profiles() {
         let mut app = opened(Command::Connect, SIZE);
         let Response::Connect(crate::connect::Response::Loaded(Ok((mut entries, mut ids)))) =

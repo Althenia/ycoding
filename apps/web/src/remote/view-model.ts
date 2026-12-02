@@ -40,11 +40,19 @@ export function providerProfileRefreshVisible(input: { readonly phase: ProviderA
 }
 
 export function providerProfileView(profile: ProviderAuthInfo["profiles"][number]) {
+  const message = profile.message?.trim() || undefined
   return {
     kind: profile.kind === "oauth" ? "OAuth" : "API key",
-    state: profile.status === "connected" ? "Connected" : profile.status === "expired" ? "Expired" : profile.message ? `Refresh failed: ${profile.message}` : "Refresh failed",
-    tone: profile.status === "connected" ? "ok" : profile.status === "expired" ? "warning" : "danger",
+    state: profile.status === "connected"
+      ? message ? `Connected: ${message}` : "Connected"
+      : profile.status === "expired"
+        ? message ? `Expired: ${message}` : "Expired"
+        : message ? `Refresh failed: ${message}` : "Refresh failed",
+    tone: profile.status === "connected"
+      ? message ? "warning" : "ok"
+      : profile.status === "expired" ? "warning" : "danger",
     canRefresh: profile.kind === "oauth",
+    ...(profile.status === "connected" && message ? { message } : {}),
   } as const
 }
 

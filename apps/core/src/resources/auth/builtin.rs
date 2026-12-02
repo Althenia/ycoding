@@ -156,6 +156,7 @@ impl Preparation {
         if let Some(claude) = claude {
             let executable = environment
                 .get("YCODING_CLAUDE_EXECUTABLE")
+                .filter(|value| !value.trim().is_empty())
                 .cloned()
                 .unwrap_or_else(|| "claude".into());
             draft.oauth(claude.implementation(vec![executable], environment.clone()));

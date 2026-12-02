@@ -291,3 +291,82 @@ fn empty_tool_inputs_require_a_matching_receipt() {
         .unwrap();
     assert_eq!(frames.last().unwrap()["calls"][0]["input"], json!({}));
 }
+
+#[test]
+fn claude_stream_ignores_ping_keepalives_and_citations_delta() {
+    let mut stream = Stream::default();
+    let tools = BTreeMap::new();
+    stream
+        .raw(
+            &json!({"type":"system","subtype":"init","model":"claude-test","claude_code_version":"2.1.334","apiKeySource":"none","permissionMode":"default","tools":[]}),
+            "claude-test",
+            "2.1.334",
+            &tools,
+        )
+        .unwrap();
+    let raw = |event| json!({"type":"stream_event","event":event});
+    let mut emitted = Vec::new();
+    for event in [
+        json!({"type":"ping"}),
+        json!({"type":"message_start","message":{"id":"msg_ping","model":"claude-test","usage":{"input_tokens":4}}}),
+        json!({"type":"ping"}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"hello"}}}),
+        json!({"type":"ping"}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+        json!({"type":"ping"}),
+    ] {
+        emitted.extend(
+            stream
+                .raw(&raw(event), "claude-test", "2.1.334", &tools)
+                .unwrap(),
+        );
+    }
+    stream
+        .raw(
+            &json!({"type":"result","subtype":"success","is_error":false}),
+            "claude-test",
+            "2.1.334",
+            &tools,
+        )
+        .unwrap();
+    let finished = stream.finish("end_turn").unwrap();
+    assert_eq!(finished["text"], "hello");
+    assert_eq!(finished["stop"], "end_turn");
+    assert_eq!(
+        emitted
+            .iter()
+            .filter_map(|frame| frame["delta"].as_str())
+            .collect::<Vec<_>>(),
+        ["hello"]
+    );
+}
+
+#[test]
+fn claude_stream_surfaces_stream_event_errors() {
+    let mut stream = Stream::default();
+    let tools = BTreeMap::new();
+    stream
+        .raw(
+            &json!({"type":"system","subtype":"init","model":"claude-test","claude_code_version":"2.1.334","apiKeySource":"none","permissionMode":"default","tools":[]}),
+            "claude-test",
+            "2.1.334",
+            &tools,
+        )
+        .unwrap();
+    let error = stream
+        .raw(
+            &json!({"type":"stream_event","event":{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}}),
+            "claude-test",
+            "2.1.334",
+            &tools,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AiError::output("The Claude service could not complete the request")
+    );
+}

@@ -654,19 +654,29 @@ impl Registry {
                 if row.integration_id().as_str() == Some("anthropic")
                     && value.method_id.as_lossless().as_str() == Some("claude-code") =>
             {
-                (
-                    connection::CredentialStatus::Connected,
-                    self.0
-                        .claude
-                        .as_ref()
-                        .map_or(Some(super::claude::CLI_REQUIRED), |host| {
-                            host.accounts.sdk_unavailable()
-                        })
-                        .map(LosslessString::from),
-                )
+                let message = match self.0.claude.as_ref() {
+                    None => Some(LosslessString::from(super::claude::CLI_REQUIRED)),
+                    Some(host) => host
+                        .accounts
+                        .sdk_unavailable()
+                        .map(LosslessString::from)
+                        .or_else(|| {
+                            row.id()
+                                .as_str()
+                                .and_then(|id| host.accounts.discovery_error(id))
+                                .map(LosslessString::from)
+                        }),
+                };
+                (connection::CredentialStatus::Connected, message)
             }
             _ => (connection::CredentialStatus::Connected, None),
         }
+    }
+    pub(crate) fn claude_unavailable(&self) -> Option<&'static str> {
+        self.0
+            .claude
+            .as_ref()
+            .and_then(|host| host.accounts.sdk_unavailable())
     }
     pub fn active(&self, id: &LosslessString) -> Result<Option<connection::Info>, Error> {
         let methods = self

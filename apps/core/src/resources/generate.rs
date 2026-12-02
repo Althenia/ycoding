@@ -151,7 +151,13 @@ impl Service {
                     .await
                     .map_err(|error| match error {
                         super::credential::Error::ClaudeCliUnavailable => {
-                            unavailable(super::auth::claude::CLI_REQUIRED)
+                            let message = match self.integrations.claude_unavailable() {
+                                Some(reason) => {
+                                    format!("{}: {reason}", super::auth::claude::CLI_REQUIRED)
+                                }
+                                None => super::auth::claude::CLI_REQUIRED.into(),
+                            };
+                            unavailable(&message)
                         }
                         _ => unavailable("Generation credentials are unavailable"),
                     })?,

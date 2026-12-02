@@ -238,6 +238,7 @@ impl AccountCatalog {
         let baseline = catalog.clone();
         let mut next = Vec::new();
         let mut diagnostics = Vec::new();
+        let mut claude_failed = false;
         for selected in &saved {
             let integration = selected.integration_id().as_str().unwrap_or("");
             if !matches!(
@@ -259,32 +260,85 @@ impl AccountCatalog {
                     .providers
                     .iter()
                     .find(|record| record.provider.id == provider_id);
-                let discovered = match (self.claude.as_ref(), record) {
-                    (Some(store), Some(record)) => match store.sdk() {
-                        Some(sdk) => sdk
+                let result = match (self.claude.as_ref(), record) {
+                    (Some(store), Some(record)) => match store.resolve_sdk() {
+                        Ok(sdk) => sdk
                             .discover(store.cli_source(), selected, &record.models)
                             .await
-                            .ok()
                             .map(|models| ProviderRecord {
                                 models,
                                 ..record.clone()
                             }),
-                        None => None,
+                        Err(reason) => Err(credential::Error::ClaudeAgent(reason)),
                     },
-                    _ => None,
+                    (None, _) => Err(credential::Error::ClaudeAgent(auth::claude::CLI_REQUIRED)),
+                    (Some(_), None) => Err(credential::Error::ClaudeAgent(
+                        "Anthropic catalog baseline is unavailable",
+                    )),
                 };
-                if let Some(record) =
-                    discovered.filter(|_| credentials.current_account(selected).is_ok())
-                {
-                    next.push(Inventory {
-                        selected: selected.clone(),
-                        providers: vec![record],
-                    });
-                } else {
-                    tracing::warn!(
-                        provider = integration,
-                        "Claude Code profile models unavailable"
-                    );
+                match result {
+                    Ok(record) if credentials.current_account(selected).is_ok() => {
+                        if let (Some(store), Some(id)) =
+                            (self.claude.as_ref(), selected.id().as_str())
+                        {
+                            store.clear_discovery_error(id);
+                        }
+                        next.push(Inventory {
+                            selected: selected.clone(),
+                            providers: vec![record],
+                        });
+                    }
+                    Ok(_) => {
+                        claude_failed = true;
+                        if let (Some(store), Some(id)) =
+                            (self.claude.as_ref(), selected.id().as_str())
+                        {
+                            store.clear_discovery_error(id);
+                        }
+                    }
+                    Err(error) => {
+                        claude_failed = true;
+                        let reason = error.to_string();
+                        tracing::warn!(
+                            provider = integration,
+                            reason = %reason,
+                            "Claude Code profile models unavailable"
+                        );
+                        let sdk_ready = self
+                            .claude
+                            .as_ref()
+                            .is_some_and(|store| store.sdk().is_some());
+                        if let (Some(store), Some(id)) =
+                            (self.claude.as_ref(), selected.id().as_str())
+                        {
+                            if sdk_ready {
+                                store.record_discovery_error(id, reason);
+                            } else {
+                                store.clear_discovery_error(id);
+                            }
+                        }
+                        let retain = sdk_ready
+                            && !matches!(
+                                error,
+                                credential::Error::ClaudeCliUnauthenticated
+                                    | credential::Error::ClaudeCliNonSubscription
+                                    | credential::Error::ClaudeCliProfileUnavailable
+                                    | credential::Error::ClaudeCliMissing
+                            )
+                            && credentials.current_account(selected).is_ok();
+                        if retain
+                            && let Some(previous) = self.accounts.iter().find(|account| {
+                                account.selected.id() == selected.id()
+                                    && account.selected.account_generation()
+                                        == selected.account_generation()
+                            })
+                        {
+                            next.push(Inventory {
+                                selected: selected.clone(),
+                                providers: previous.providers.clone(),
+                            });
+                        }
+                    }
                 }
                 continue;
             }
@@ -369,9 +423,10 @@ impl AccountCatalog {
             }
         }
         self.accounts = next;
-        self.source = (!diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.provider_id.0 == "cursor".into()))
+        self.source = (!claude_failed
+            && !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.provider_id.0 == "cursor".into()))
         .then_some(source);
         self.next_reconcile = now.saturating_add(60_000);
         self.seed(catalog, credentials)?;

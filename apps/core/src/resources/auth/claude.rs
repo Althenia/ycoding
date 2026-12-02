@@ -496,40 +496,109 @@ struct State {
     labels: BTreeMap<String, String>,
     pending: BTreeMap<String, watch::Receiver<Option<Resolution>>>,
     tasks: Vec<JoinHandle<()>>,
+    discovery_errors: BTreeMap<String, String>,
 }
+// Erase the nested ACP transport types so auto-trait checking on outer service graphs stays shallow.
+#[derive(Clone)]
+struct CachedSdk(Arc<dyn std::any::Any + Send + Sync>);
+
+impl CachedSdk {
+    fn new(sdk: sdk::Sdk) -> Self {
+        Self(Arc::new(sdk))
+    }
+
+    fn get(&self) -> sdk::Sdk {
+        self.0
+            .downcast_ref::<sdk::Sdk>()
+            .expect("cached Claude SDK type matches")
+            .clone()
+    }
+}
+
 struct Inner {
     source: Source,
     client: Client,
     state: Mutex<State>,
+    cli_env: Mutex<Option<BTreeMap<String, String>>>,
+    sdk: Mutex<Result<CachedSdk, &'static str>>,
 }
 #[derive(Clone)]
-pub struct Store(Arc<Inner>, Result<sdk::Sdk, &'static str>);
+pub struct Store(Arc<Inner>);
 impl Store {
     pub fn new(source: Source, client: Client) -> Self {
-        Self(
-            Arc::new(Inner {
-                source,
-                client,
-                state: Mutex::new(State {
-                    closed: false,
-                    cache: BTreeMap::new(),
-                    labels: BTreeMap::new(),
-                    pending: BTreeMap::new(),
-                    tasks: Vec::new(),
-                }),
+        Self(Arc::new(Inner {
+            source,
+            client,
+            state: Mutex::new(State {
+                closed: false,
+                cache: BTreeMap::new(),
+                labels: BTreeMap::new(),
+                pending: BTreeMap::new(),
+                tasks: Vec::new(),
+                discovery_errors: BTreeMap::new(),
             }),
-            Err("Claude Agent ACP is not configured"),
-        )
+            cli_env: Mutex::new(None),
+            sdk: Mutex::new(Err("Claude Agent ACP is not configured")),
+        }))
     }
-    pub async fn with_cli_environment(mut self, environment: &BTreeMap<String, String>) -> Self {
-        self.1 = sdk::Sdk::from_environment(environment).await;
+    pub async fn with_cli_environment(self, environment: &BTreeMap<String, String>) -> Self {
+        if let Ok(mut guard) = self.0.cli_env.lock() {
+            *guard = Some(environment.clone());
+        }
+        let located = sdk::Sdk::locate(environment).map(CachedSdk::new);
+        if let Ok(mut guard) = self.0.sdk.lock() {
+            *guard = located;
+        }
         self
     }
-    pub(crate) fn sdk(&self) -> Option<&sdk::Sdk> {
-        self.1.as_ref().ok()
+    pub(crate) fn resolve_sdk(&self) -> Result<sdk::Sdk, &'static str> {
+        if let Ok(guard) = self.0.sdk.lock()
+            && let Ok(sdk) = guard.as_ref()
+        {
+            return Ok(sdk.get());
+        }
+        let environment = self.0.cli_env.lock().ok().and_then(|guard| guard.clone());
+        let Some(environment) = environment else {
+            return self
+                .0
+                .sdk
+                .lock()
+                .map(|guard| guard.as_ref().map(CachedSdk::get).map_err(|reason| *reason))
+                .unwrap_or(Err("Claude Agent ACP is not configured"));
+        };
+        let located = sdk::Sdk::locate(&environment);
+        if let Ok(mut guard) = self.0.sdk.lock() {
+            if let Ok(existing) = guard.as_ref() {
+                return Ok(existing.get());
+            }
+            *guard = located.clone().map(CachedSdk::new);
+        }
+        located
+    }
+    pub(crate) fn sdk(&self) -> Option<sdk::Sdk> {
+        self.resolve_sdk().ok()
     }
     pub(crate) fn sdk_unavailable(&self) -> Option<&'static str> {
-        self.1.as_ref().err().copied()
+        self.resolve_sdk().err()
+    }
+    pub(crate) fn record_discovery_error(&self, credential_id: &str, message: String) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state
+                .discovery_errors
+                .insert(credential_id.to_owned(), message);
+        }
+    }
+    pub(crate) fn clear_discovery_error(&self, credential_id: &str) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.discovery_errors.remove(credential_id);
+        }
+    }
+    pub(crate) fn discovery_error(&self, credential_id: &str) -> Option<String> {
+        self.0
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.discovery_errors.get(credential_id).cloned())
     }
     pub(crate) fn cli_source(&self) -> &Source {
         &self.0.source
@@ -737,7 +806,13 @@ impl Store {
         }))
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
-        if let Some(sdk) = self.sdk() {
+        let sdk = self
+            .0
+            .sdk
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().ok().map(CachedSdk::get));
+        if let Some(sdk) = sdk {
             sdk.close().await;
         }
         let tasks = {
@@ -1011,7 +1086,7 @@ impl Drop for Enrollment {
 pub(super) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let program = PathBuf::from(name);
     if program.is_absolute() {
-        return Some(program);
+        return is_executable_file(&program).then_some(program);
     }
     if program.components().count() != 1 {
         return None;
@@ -1022,7 +1097,24 @@ pub(super) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> 
         .or_else(|| std::env::var_os("PATH"))?;
     std::env::split_paths(&search)
         .map(|directory| directory.join(&program))
-        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        .find(|candidate| candidate.is_absolute() && is_executable_file(candidate))
+}
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 fn blocked_env(key: &str) -> bool {
     [

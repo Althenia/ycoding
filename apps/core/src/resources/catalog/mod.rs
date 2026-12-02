@@ -838,17 +838,21 @@ impl Catalog {
         }
         for account in &mut configured.accounts {
             for model in &mut account.models {
-                for document in documents {
-                    if let Some(provider) = field(document, "providers")
-                        .and_then(|v| field_lossless(v, &account.provider.0))
-                    {
-                        let mut encoded = model.encode();
-                        apply_fields(
-                            &mut encoded,
-                            provider,
-                            &["package", "settings", "headers", "body"],
-                        );
-                        *model = model::Info::decode(&encoded)?;
+                let claude_acp = model.package.as_ref().and_then(LosslessString::as_str)
+                    == Some(auth::claude::sdk::PACKAGE);
+                if !claude_acp {
+                    for document in documents {
+                        if let Some(provider) = field(document, "providers")
+                            .and_then(|v| field_lossless(v, &account.provider.0))
+                        {
+                            let mut encoded = model.encode();
+                            apply_fields(
+                                &mut encoded,
+                                provider,
+                                &["package", "settings", "headers", "body"],
+                            );
+                            *model = model::Info::decode(&encoded)?;
+                        }
                     }
                 }
                 for document in documents {
@@ -857,7 +861,11 @@ impl Catalog {
                         .and_then(|v| field(v, "models"))
                         .and_then(|v| field_lossless(v, &model.id))
                     {
-                        apply_model(model, config)?;
+                        if claude_acp {
+                            apply_claude_acp_model(model, config)?;
+                        } else {
+                            apply_model(model, config)?;
+                        }
                     }
                 }
             }
@@ -1007,25 +1015,7 @@ fn apply_model(model: &mut model::Info, config: &JsonValue) -> Result<(), models
         set(&mut encoded, "enabled", JsonValue::Bool(!disabled));
     }
     if let Some(cost) = field(config, "cost") {
-        let costs = match cost {
-            JsonValue::Array(costs) => costs.clone(),
-            cost => vec![cost.clone()],
-        };
-        let costs = costs
-            .into_iter()
-            .map(|mut cost| {
-                let cache = field(&cost, "cache")
-                    .cloned()
-                    .unwrap_or_else(|| object(&[]));
-                let cache = merge_json(
-                    &object(&[("read", 0.0.encode()), ("write", 0.0.encode())]),
-                    &cache,
-                );
-                set(&mut cost, "cache", cache);
-                cost
-            })
-            .collect();
-        set(&mut encoded, "cost", JsonValue::Array(costs));
+        apply_cost(&mut encoded, cost);
     }
     if let Some(JsonValue::Array(variants)) = field(config, "variants") {
         let mut existing = model
@@ -1045,6 +1035,42 @@ fn apply_model(model: &mut model::Info, config: &JsonValue) -> Result<(), models
     }
     *model = model::Info::decode(&encoded)?;
     Ok(())
+}
+fn apply_claude_acp_model(
+    model: &mut model::Info,
+    config: &JsonValue,
+) -> Result<(), models_dev::Error> {
+    let mut encoded = model.encode();
+    apply_fields(&mut encoded, config, &["name", "limit"]);
+    if let Some(JsonValue::Bool(disabled)) = field(config, "disabled") {
+        set(&mut encoded, "enabled", JsonValue::Bool(!disabled));
+    }
+    if let Some(cost) = field(config, "cost") {
+        apply_cost(&mut encoded, cost);
+    }
+    *model = model::Info::decode(&encoded)?;
+    Ok(())
+}
+fn apply_cost(encoded: &mut JsonValue, cost: &JsonValue) {
+    let costs = match cost {
+        JsonValue::Array(costs) => costs.clone(),
+        cost => vec![cost.clone()],
+    };
+    let costs = costs
+        .into_iter()
+        .map(|mut cost| {
+            let cache = field(&cost, "cache")
+                .cloned()
+                .unwrap_or_else(|| object(&[]));
+            let cache = merge_json(
+                &object(&[("read", 0.0.encode()), ("write", 0.0.encode())]),
+                &cache,
+            );
+            set(&mut cost, "cache", cache);
+            cost
+        })
+        .collect();
+    set(encoded, "cost", JsonValue::Array(costs));
 }
 fn apply_fields(target: &mut JsonValue, source: &JsonValue, keys: &[&str]) {
     for key in keys {

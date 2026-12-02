@@ -20,17 +20,74 @@ use crate::resources::provider_mcp::{Bridge, Proposal};
 type Prompt =
     Pin<Box<dyn Future<Output = agent_client_protocol::Result<schema::PromptResponse>> + Send>>;
 #[cfg(unix)]
-type Permissions = std::collections::BTreeMap<String, Option<(String, Value)>>;
+#[derive(Default)]
+struct Permissions {
+    entries: std::collections::BTreeMap<String, Option<(String, Value)>>,
+    order: std::collections::VecDeque<String>,
+}
+
+#[cfg(unix)]
+impl Permissions {
+    fn contains_key(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn insert_pending(&mut self, id: String, name: String, args: Value) {
+        self.entries.insert(id.clone(), Some((name, args)));
+        self.order.push_back(id);
+    }
+
+    fn take_matching(
+        &mut self,
+        native_id: Option<&str>,
+        name: &str,
+        args: &Value,
+    ) -> Option<String> {
+        if let Some(native) = native_id {
+            let slot = self.entries.get_mut(native)?;
+            if slot
+                .as_ref()
+                .is_some_and(|(other_name, other_args)| other_name == name && other_args == args)
+            {
+                *slot = None;
+                return Some(native.to_owned());
+            }
+            return None;
+        }
+        let id = self
+            .order
+            .iter()
+            .find(|id| {
+                self.entries
+                    .get(*id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|(other_name, other_args)| {
+                        other_name == name && other_args == args
+                    })
+            })?
+            .clone();
+        if let Some(slot) = self.entries.get_mut(&id) {
+            *slot = None;
+        }
+        Some(id)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.entries.values().any(Option::is_some)
+    }
+}
 
 #[cfg(unix)]
 enum PromptOutcome {
     Tool {
         text: bool,
+        reasoning: bool,
         id: String,
         proposal: Proposal,
     },
     Finished {
         text: bool,
+        reasoning: bool,
         reason: Result<schema::StopReason, ycoding_ai::Error>,
     },
 }
@@ -170,6 +227,7 @@ impl Host {
             prepared: Arc::new(Mutex::new(prepared)),
         }));
         let mut model = route.model(id);
+        model.defaults.context_limit = Some(capacity as f64);
         model.supports_temperature = false;
         Ok((model, capacity))
     }
@@ -287,48 +345,55 @@ async fn run(
         _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
         slot = conversation.live.lock() => slot,
     };
-    let mut live = if let Some(previous) = slot.as_mut() {
-        if previous.system != system
-            || !system_updates.starts_with(&previous.system_updates)
-            || previous.tools != Value::Array(tools.clone())
-            || previous.selection != selection.options
-            || !history.starts_with(&previous.history)
-        {
-            return Err(failed("continuation did not match the pending request"));
+    let mut live = if let Some(mut previous) = slot.take() {
+        let delivered = (|| -> Result<(), ycoding_ai::Error> {
+            if previous.system != system
+                || !system_updates.starts_with(&previous.system_updates)
+                || previous.tools != Value::Array(tools.clone())
+                || previous.selection != selection.options
+                || !history.starts_with(&previous.history)
+            {
+                return Err(failed("continuation did not match the pending request"));
+            }
+            let missing = || failed("missing or invalid pending tool result");
+            let (call_id, pending) = previous.pending.as_ref().ok_or_else(missing)?;
+            let results = history[previous.history.len()..]
+                .iter()
+                .filter(|entry| entry["role"] == "tool")
+                .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+                .filter(|part| {
+                    part["toolCallId"].as_str() == Some(call_id) && part["toolName"] == pending.name
+                })
+                .collect::<Vec<_>>();
+            let [result] = results.as_slice() else {
+                return Err(missing());
+            };
+            let output = result
+                .get("output")
+                .or_else(|| result.get("result"))
+                .ok_or_else(missing)?;
+            let value = output.get("value").cloned().ok_or_else(missing)?;
+            let result = match output["type"].as_str() {
+                Some("text" | "json" | "content") => Ok(value),
+                Some("error-text") => Err(value.as_str().ok_or_else(missing)?.to_owned()),
+                Some("error-json") => Err(value.to_string()),
+                _ => return Err(missing()),
+            };
+            previous
+                .pending
+                .take()
+                .ok_or_else(missing)?
+                .1
+                .reply
+                .send(result)
+                .map_err(|_| failed("pending tool call ended before delivery"))?;
+            Ok(())
+        })();
+        if let Err(error) = delivered {
+            previous.cancel().await;
+            return Err(error);
         }
-        let missing = || failed("missing or invalid pending tool result");
-        let (call_id, pending) = previous.pending.as_ref().ok_or_else(missing)?;
-        let results = history[previous.history.len()..]
-            .iter()
-            .filter(|entry| entry["role"] == "tool")
-            .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
-            .filter(|part| {
-                part["toolCallId"].as_str() == Some(call_id) && part["toolName"] == pending.name
-            })
-            .collect::<Vec<_>>();
-        let [result] = results.as_slice() else {
-            return Err(missing());
-        };
-        let output = result
-            .get("output")
-            .or_else(|| result.get("result"))
-            .ok_or_else(missing)?;
-        let value = output.get("value").cloned().ok_or_else(missing)?;
-        let result = match output["type"].as_str() {
-            Some("text" | "json" | "content") => Ok(value),
-            Some("error-text") => Err(value.as_str().ok_or_else(missing)?.to_owned()),
-            Some("error-json") => Err(value.to_string()),
-            _ => return Err(missing()),
-        };
         previous
-            .pending
-            .take()
-            .ok_or_else(missing)?
-            .1
-            .reply
-            .send(result)
-            .map_err(|_| failed("pending tool call ended before delivery"))?;
-        slot.take().expect("validated live continuation")
     } else {
         let definitions = tools
             .iter()
@@ -356,11 +421,26 @@ async fn run(
             .map_err(|_| failed("could not start the MCP relay"))?;
         let relay = bridge.relay();
         let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
-        let (connection, initialized, capacity) = prepared
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| failed("no prepared connection"))?;
+        let prepared_connection = prepared.lock().await.take();
+        let (connection, initialized, capacity) = match prepared_connection {
+            Some(prepared) => prepared,
+            None => {
+                let (connection, capacity, initialized) = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
+                    result = host.prepare(selection.clone(), &context) => {
+                        result.map_err(|cause| match cause {
+                            Error::AuthenticationRequired => ycoding_ai::Error::new(
+                                ycoding_ai::provider_error::Reason::Authentication,
+                                "ACP provider authentication is required",
+                            ),
+                            _ => failed("provider could not prepare a new connection"),
+                        })?
+                    }
+                };
+                (connection, initialized, capacity)
+            }
+        };
         let caps =
             serde_json::to_value(&initialized).map_err(|_| failed("invalid agent capabilities"))?;
         if caps
@@ -452,21 +532,41 @@ async fn run(
         } => result,
     };
     match outcome {
-        Ok(PromptOutcome::Tool { text, id, proposal }) => {
+        Ok(PromptOutcome::Tool {
+            text,
+            reasoning,
+            id,
+            proposal,
+        }) => {
             let call = json!({"type":"tool-call","toolCallId":id,"toolName":proposal.name,"input":proposal.arguments.to_string()});
             live.pending = Some((id, proposal));
             live.history = history;
             live.system_updates = system_updates;
             *slot = Some(live);
-            emit(sender, call).await?;
-            finish(sender, text, "tool-calls").await
+            let sent = async {
+                close_blocks(sender, text, reasoning).await?;
+                emit(sender, call).await?;
+                finish(sender, false, false, "tool-calls").await
+            }
+            .await;
+            if let Err(error) = sent {
+                if let Some(live) = slot.take() {
+                    live.cancel().await;
+                }
+                return Err(error);
+            }
+            Ok(())
         }
-        Ok(PromptOutcome::Finished { text, reason }) => {
+        Ok(PromptOutcome::Finished {
+            text,
+            reasoning,
+            reason,
+        }) => {
             live.connection
                 .finish_session(&live.session)
                 .await
                 .map_err(|_| failed("could not close the finished connection"))?;
-            finish_prompt(sender, text, reason?).await
+            finish_prompt(sender, text, reasoning, reason?).await
         }
         Err(error) => {
             live.cancel().await;
@@ -562,14 +662,28 @@ async fn emit(
 }
 
 #[cfg(unix)]
-async fn finish(
+async fn close_blocks(
     sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
     text: bool,
-    reason: &str,
+    reasoning: bool,
 ) -> Result<(), ycoding_ai::Error> {
+    if reasoning {
+        emit(sender, json!({"type":"reasoning-end","id":"reasoning"})).await?;
+    }
     if text {
         emit(sender, json!({"type":"text-end","id":"text"})).await?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn finish(
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    text: bool,
+    reasoning: bool,
+    reason: &str,
+) -> Result<(), ycoding_ai::Error> {
+    close_blocks(sender, text, reasoning).await?;
     emit(sender, json!({"type":"finish","finishReason":{"unified":reason},"usage":{"inputTokens":{},"outputTokens":{}}})).await
 }
 
@@ -577,6 +691,7 @@ async fn finish(
 async fn finish_prompt(
     sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
     text: bool,
+    reasoning: bool,
     reason: schema::StopReason,
 ) -> Result<(), ycoding_ai::Error> {
     let reason = match reason {
@@ -590,7 +705,7 @@ async fn finish_prompt(
             ));
         }
     };
-    finish(sender, text, reason).await
+    finish(sender, text, reasoning, reason).await
 }
 
 #[cfg(unix)]
@@ -608,8 +723,10 @@ fn permission_call(call: &Value, tools: &[Value]) -> Option<(String, String, Val
     let [tool] = matching.as_slice() else {
         return None;
     };
-    let properties = tool["inputSchema"]["properties"].as_object()?;
-    if !properties.contains_key("toolSummary") && args.get("toolSummary").is_some() {
+    let has_tool_summary = tool["inputSchema"]["properties"]
+        .as_object()
+        .is_some_and(|properties| properties.contains_key("toolSummary"));
+    if !has_tool_summary && args.get("toolSummary").is_some() {
         if !args["toolSummary"].is_string() {
             return None;
         }
@@ -631,18 +748,52 @@ async fn pump(
     let failed =
         |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
     let mut text = false;
+    let mut reasoning = false;
     loop {
         tokio::select! {
             biased;
             event = client.incoming.recv() => match event.ok_or_else(|| failed("provider disconnected"))? {
                 Incoming::Notification(message) if message.method == "session/update" => {
-                    let update: schema::SessionNotification = serde_json::from_value(message.params).map_err(|_| failed("invalid session update"))?;
-                    if update.session_id != *session { continue; }
-                    if let schema::SessionUpdate::AgentMessageChunk(chunk) = update.update {
-                        if let schema::ContentBlock::Text(chunk) = chunk.content {
-                            if !text { emit(sender, json!({"type":"text-start","id":"text"})).await?; text = true; }
-                            emit(sender, json!({"type":"text-delta","id":"text","delta":chunk.text})).await?;
+                    if message.params["sessionId"].as_str() != Some(session.0.as_ref()) {
+                        continue;
+                    }
+                    let Some(kind) = message.params["update"]["sessionUpdate"].as_str() else {
+                        continue;
+                    };
+                    if !matches!(kind, "agent_message_chunk" | "agent_thought_chunk") {
+                        continue;
+                    }
+                    let update: schema::SessionNotification =
+                        serde_json::from_value(message.params)
+                            .map_err(|_| failed("invalid session update"))?;
+                    match update.update {
+                        schema::SessionUpdate::AgentMessageChunk(chunk) => {
+                            if let schema::ContentBlock::Text(chunk) = chunk.content {
+                                if reasoning {
+                                    emit(sender, json!({"type":"reasoning-end","id":"reasoning"})).await?;
+                                    reasoning = false;
+                                }
+                                if !text {
+                                    emit(sender, json!({"type":"text-start","id":"text"})).await?;
+                                    text = true;
+                                }
+                                emit(sender, json!({"type":"text-delta","id":"text","delta":chunk.text})).await?;
+                            }
                         }
+                        schema::SessionUpdate::AgentThoughtChunk(chunk) => {
+                            if let schema::ContentBlock::Text(chunk) = chunk.content {
+                                if text {
+                                    emit(sender, json!({"type":"text-end","id":"text"})).await?;
+                                    text = false;
+                                }
+                                if !reasoning {
+                                    emit(sender, json!({"type":"reasoning-start","id":"reasoning"})).await?;
+                                    reasoning = true;
+                                }
+                                emit(sender, json!({"type":"reasoning-delta","id":"reasoning","delta":chunk.text})).await?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Incoming::Notification(_) => {}
@@ -650,9 +801,9 @@ async fn pump(
                     let request = &message.params;
                     if request["sessionId"].as_str() != Some(session.0.as_ref()) { return Err(failed("permission request belongs to another session")); }
                     let (id, name, args) = permission_call(&request["toolCall"], tools).ok_or_else(|| failed("invalid tool permission request"))?;
-                    if permissions.contains_key(&id) || permissions.values().flatten().any(|(other_name, other_args)| *other_name == name && *other_args == args) { return Err(failed("duplicate tool permission request")); }
+                    if permissions.contains_key(&id) { return Err(failed("duplicate tool permission request")); }
                     let option = request["options"].as_array().and_then(|options| options.iter().find(|option| option["kind"] == "allow_once")).and_then(|option| option["optionId"].as_str()).ok_or_else(|| failed("missing one-time permission option"))?;
-                    permissions.insert(id, Some((name, args)));
+                    permissions.insert_pending(id, name, args);
                     responder.respond(json!({"outcome":{"outcome":"selected","optionId":option}})).map_err(|_| failed("could not send permission response"))?;
                 }
                 Incoming::Request(_, responder) => { responder.respond_with_error(agent_client_protocol::Error::method_not_found()).map_err(|_| failed("could not reject unsupported request"))?; }
@@ -660,23 +811,23 @@ async fn pump(
             proposal = bridge.next() => {
                 let proposal = proposal.ok_or_else(|| failed("tool bridge disconnected"))?;
                 if proposal.cancelled.is_cancelled() { return Err(failed("provider cancelled tool call")); }
-                let matches: Vec<_> = permissions.iter().filter(|(id, target)| {
-                    proposal.native_tool_use_id.as_ref().is_none_or(|native| *id == native)
-                        && target.as_ref().is_some_and(|(name, args)| *name == proposal.name && *args == proposal.arguments)
-                }).map(|(id, _)| id.clone()).collect();
-                let [id] = matches.as_slice() else { return Err(failed("tool call did not match a permission request")); };
-                let id = id.clone();
-                permissions.insert(id.clone(), None);
-                return Ok(PromptOutcome::Tool { text, id, proposal });
+                let id = permissions
+                    .take_matching(
+                        proposal.native_tool_use_id.as_deref(),
+                        &proposal.name,
+                        &proposal.arguments,
+                    )
+                    .ok_or_else(|| failed("tool call did not match a permission request"))?;
+                return Ok(PromptOutcome::Tool { text, reasoning, id, proposal });
             },
             response = &mut *prompt => {
                 let reason = response.map_err(|_| failed("prompt was rejected")).and_then(|response| {
-                    if response.stop_reason != schema::StopReason::Cancelled && permissions.values().any(Option::is_some) {
+                    if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
                         return Err(failed("prompt ended before permitted tools ran"));
                     }
                     Ok(response.stop_reason)
                 });
-                return Ok(PromptOutcome::Finished { text, reason });
+                return Ok(PromptOutcome::Finished { text, reasoning, reason });
             }
         }
     }
@@ -711,5 +862,61 @@ mod tests {
             json!({"name":"ping","inputSchema":{"properties":{"toolSummary":{"type":"string"}}}}),
         ];
         assert_eq!(permission_call(&call, &preserved).unwrap().2, call["args"]);
+    }
+
+    #[test]
+    fn permission_call_accepts_object_schema_without_properties() {
+        let tools = vec![json!({"name":"status","inputSchema":{"type":"object"}})];
+        let plain = json!({"toolCallId":"native-2","name":"mcp_ycoding_status","args":{},"rawInput":{}});
+        assert_eq!(
+            permission_call(&plain, &tools),
+            Some(("native-2".into(), "status".into(), json!({})))
+        );
+        let with_summary = json!({"toolCallId":"native-3","name":"mcp_ycoding_status","args":{"toolSummary":"Checking"},"rawInput":{"toolSummary":"Checking"}});
+        assert_eq!(
+            permission_call(&with_summary, &tools),
+            Some(("native-3".into(), "status".into(), json!({})))
+        );
+        let bad_summary = json!({"toolCallId":"native-4","name":"mcp_ycoding_status","args":{"toolSummary":42},"rawInput":{"toolSummary":42}});
+        assert!(permission_call(&bad_summary, &tools).is_none());
+    }
+
+    #[test]
+    fn permissions_allow_distinct_ids_with_identical_name_and_args() {
+        let mut permissions = Permissions::default();
+        permissions.insert_pending("call-2".into(), "ping".into(), json!({"v":1}));
+        permissions.insert_pending("call-1".into(), "ping".into(), json!({"v":1}));
+        assert!(permissions.contains_key("call-2"));
+        assert!(permissions.contains_key("call-1"));
+        assert!(permissions.has_pending());
+        // Native ID match takes the exact ID even if inserted second.
+        assert_eq!(
+            permissions.take_matching(Some("call-1"), "ping", &json!({"v":1})),
+            Some("call-1".into())
+        );
+        // Consumed ID cannot match again, and stays registered for duplicate-ID rejection.
+        assert_eq!(
+            permissions.take_matching(Some("call-1"), "ping", &json!({"v":1})),
+            None
+        );
+        assert!(permissions.contains_key("call-1"));
+        // Without native ID, remaining matching entry is returned deterministically.
+        assert_eq!(
+            permissions.take_matching(None, "ping", &json!({"v":1})),
+            Some("call-2".into())
+        );
+        assert!(!permissions.has_pending());
+        // Insertion-order FIFO when neither has native ID.
+        permissions.insert_pending("call-b".into(), "ping".into(), json!({"v":2}));
+        permissions.insert_pending("call-a".into(), "ping".into(), json!({"v":2}));
+        assert_eq!(
+            permissions.take_matching(None, "ping", &json!({"v":2})),
+            Some("call-b".into())
+        );
+        assert_eq!(
+            permissions.take_matching(None, "ping", &json!({"v":2})),
+            Some("call-a".into())
+        );
+        assert!(!permissions.has_pending());
     }
 }

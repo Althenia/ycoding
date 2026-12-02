@@ -146,6 +146,12 @@ fn label(connection: &Value) -> String {
         .to_owned()
 }
 
+fn message(connection: &Value) -> Option<&str> {
+    wire::field(connection, "message")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 fn summary(integration: &Value) -> String {
     integration["connections"]
         .as_array()
@@ -158,6 +164,9 @@ fn summary(integration: &Value) -> String {
             match connection["status"].as_str() {
                 Some("expired") => format!("{} (expired)", label(connection)),
                 Some("refresh_failed") => format!("{} (refresh failed)", label(connection)),
+                _ if message(connection).is_some() => {
+                    format!("{} (unavailable)", label(connection))
+                }
                 _ => label(connection),
             }
         })
@@ -170,9 +179,12 @@ fn status_text(connection: &Value) -> String {
         Some("expired") => "Expired".into(),
         Some("refresh_failed") => format!(
             "Refresh failed: {}",
-            wire::field(connection, "message").unwrap_or("unknown error")
+            message(connection).unwrap_or("unknown error")
         ),
-        _ => "Connected".into(),
+        _ => match message(connection) {
+            Some(detail) => format!("Connected: {detail}"),
+            None => "Connected".into(),
+        },
     }
 }
 
@@ -180,6 +192,7 @@ fn state_label(connection: &Value) -> &'static str {
     match connection["status"].as_str() {
         Some("expired") => "Expired",
         Some("refresh_failed") => "Refresh failed",
+        _ if message(connection).is_some() => "Unavailable",
         _ => "Connected",
     }
 }
@@ -330,19 +343,30 @@ fn manage(integration: &Value) -> (Vec<Item>, Vec<Choice>) {
         ));
     }
     for connection in &credentials {
+        let details = message(connection)
+            .filter(|_| {
+                !matches!(
+                    connection["status"].as_str(),
+                    Some("expired" | "refresh_failed")
+                )
+            })
+            .map(|detail| vec![detail.to_owned()])
+            .unwrap_or_default();
         rows.push(if connection["active"] == true {
             (
                 item(label(connection))
                     .describe("Default profile")
                     .footer(state_label(connection))
-                    .state(Some(Glyph::Connected)),
+                    .state(Some(Glyph::Connected))
+                    .details(details),
                 Choice::Default,
             )
         } else {
             (
                 item(format!("Make {} the default", label(connection)))
                     .describe("Used when a model has no profile")
-                    .footer(state_label(connection)),
+                    .footer(state_label(connection))
+                    .details(details),
                 Choice::Activate(connection.clone()),
             )
         });
@@ -479,7 +503,7 @@ fn catalog_request(app: &mut App) -> (catalog::State, crate::services::Request) 
         .unwrap_or(&app.transcript.info["model"]);
     let request = if selected["providerID"] == "antigravity"
         && selected["id"].is_string()
-        && selected["variant"].is_string()
+        && (selected["variant"].is_string() || selected["variant"].is_null())
         && selected["profile"].is_null()
     {
         Request::AntigravitySelected(ticket.clone(), selected.clone())
@@ -1235,5 +1259,68 @@ mod tests {
             Outcome::Submit(1)
         ));
         assert_eq!(catalog(&connect)[1]["id"], "anthropic");
+    }
+
+    #[test]
+    fn connected_profile_message_surfaces_in_summary_and_manage_rows() {
+        let unavailable = "Standalone claude-agent-acp is unavailable";
+        let integration = json!({
+            "id": "anthropic",
+            "name": "Anthropic",
+            "methods": [{"type": "oauth", "id": "claude-code", "label": "Claude Code account"}],
+            "connections": [
+                {"type": "credential", "id": "cred_1", "label": "work", "active": true, "kind": "oauth", "status": "connected", "message": unavailable},
+                {"type": "credential", "id": "cred_2", "label": "personal", "active": false, "kind": "oauth", "status": "connected", "message": "   "},
+                {"type": "credential", "id": "cred_3", "label": "broken", "active": false, "kind": "oauth", "status": "refresh_failed", "message": "invalid_grant"},
+                {"type": "credential", "id": "cred_4", "label": "stale", "active": false, "kind": "oauth", "status": "expired"}
+            ]
+        });
+        assert_eq!(
+            summary(&integration),
+            "work (unavailable), personal, broken (refresh failed), stale (expired)"
+        );
+        let (items, _) = manage(&integration);
+        let work = items.iter().find(|row| row.title == "work").unwrap();
+        assert_eq!(work.footer, "Unavailable");
+        assert_eq!(work.details, vec![unavailable]);
+        let refresh_work = items
+            .iter()
+            .find(|row| row.title == "Refresh work")
+            .unwrap();
+        assert_eq!(
+            refresh_work.description.as_deref(),
+            Some("Connected: Standalone claude-agent-acp is unavailable")
+        );
+        let personal = items
+            .iter()
+            .find(|row| row.title == "Make personal the default")
+            .unwrap();
+        assert_eq!(personal.footer, "Connected");
+        assert!(personal.details.is_empty());
+        let refresh_personal = items
+            .iter()
+            .find(|row| row.title == "Refresh personal")
+            .unwrap();
+        assert_eq!(refresh_personal.description.as_deref(), Some("Connected"));
+        let broken = items
+            .iter()
+            .find(|row| row.title == "Make broken the default")
+            .unwrap();
+        assert_eq!(broken.footer, "Refresh failed");
+        assert!(broken.details.is_empty());
+        let refresh_broken = items
+            .iter()
+            .find(|row| row.title == "Refresh broken")
+            .unwrap();
+        assert_eq!(
+            refresh_broken.description.as_deref(),
+            Some("Refresh failed: invalid_grant")
+        );
+        let stale = items
+            .iter()
+            .find(|row| row.title == "Make stale the default")
+            .unwrap();
+        assert_eq!(stale.footer, "Expired");
+        assert!(stale.details.is_empty());
     }
 }
