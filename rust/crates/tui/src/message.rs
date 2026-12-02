@@ -1177,7 +1177,8 @@ fn patch(diff: &str, path: Option<&str>, status: Option<&str>) -> Option<Patch> 
         if first {
             rows.push(PatchLine {
                 kind,
-                text: line[1..].to_owned(),
+                // Match the Bun diff renderer before measuring or styling the display row.
+                text: line[1..].replace('\t', "  "),
                 old: old_line,
                 new: new_line,
                 starts_hunk,
@@ -3382,6 +3383,19 @@ mod tests {
                 assert!(lines[1].text.contains("+     const a = 2"));
                 assert!(lines[2].text.contains("       return a"));
             }
+        }
+    }
+
+    #[test]
+    fn captured_diff_uses_two_cells_per_tab() {
+        let patch = "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-\texport const value\t= 'old'\n+\texport const value\t= 'new'\n";
+        for wrap in [false, true] {
+            let split = super::captured_diff(patch, "app.ts", 140, None, wrap);
+            assert!(split[0].text.contains("-   export const value  = 'old'"));
+            assert!(split[0].text.contains("+   export const value  = 'new'"));
+            let unified = super::captured_diff(patch, "app.ts", 90, None, wrap);
+            assert!(unified[0].text.contains("-   export const value  = 'old'"));
+            assert!(unified[1].text.contains("+   export const value  = 'new'"));
         }
     }
 
