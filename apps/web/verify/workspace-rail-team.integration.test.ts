@@ -292,6 +292,7 @@ test("desktop rail preserves complete long session names in non-overlapping rows
 test("Team overview inspects reported direct children without leaving the master conversation", async () => {
   const page = await fixture("view=chat&presentation=conversation&team=two&childTranscript=images&images=1&childQuestion=1")
   try {
+    for (let attempt = 0; attempt < 100 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`)).toBe(true)
@@ -303,7 +304,13 @@ test("Team overview inspects reported direct children without leaving the master
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-conversation__message')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelectorAll('.team-conversation__message').length`)).toBeGreaterThan(0)
     expect(await page.evaluate(`document.querySelector('.team-overview__children').getBoundingClientRect().bottom<innerHeight`)).toBe(true)
-    expect(await page.evaluate(`!!document.querySelector('[aria-label="Blockers and escalations"]')`)).toBe(true)
+    expect(await page.evaluate(`(() => {
+      const blockers = document.querySelector('.team-overview__blockers');
+      const swarm = document.querySelector('.team-overview__swarm');
+      const inspector = document.querySelector('.team-overview__inspector');
+      return { blockersBeforeSwarm: blockers.getBoundingClientRect().bottom <= swarm.getBoundingClientRect().top,
+        inspectorScrolls: inspector.scrollHeight > inspector.clientHeight && getComputedStyle(inspector).overflowY === 'auto' };
+    })()`)).toEqual({ blockersBeforeSwarm: true, inspectorScrolls: true })
     expect(await page.evaluate(`document.querySelector('[aria-label="Blockers and escalations"]').textContent`)).toContain("May I update the scoped tests?")
     expect(await page.evaluate("location.href")).toBe(before)
     expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
