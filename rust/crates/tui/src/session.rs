@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     io,
     sync::Arc,
@@ -522,7 +522,7 @@ impl Settlement {
 }
 
 enum Reply {
-    FrontendManifests(Location, Vec<crate::frontend_extensions::Manifest>),
+    FrontendManifest(Location, Option<crate::frontend_extensions::Manifest>),
     Sync(io::Result<Synchronized>),
     Forms(io::Result<Vec<decision::Pending>>),
     Older(String, io::Result<Value>),
@@ -1859,6 +1859,22 @@ impl App {
             &self.frontend_manifests
         } else {
             &[]
+        }
+    }
+
+    fn accept_frontend_manifest(
+        &mut self,
+        location: &Location,
+        manifest: crate::frontend_extensions::Manifest,
+    ) {
+        if self.online
+            && &self.location == location
+            && !self
+                .frontend_manifests
+                .iter()
+                .any(|entry| entry.id == manifest.id)
+        {
+            self.frontend_manifests.push(manifest);
         }
     }
 
@@ -5361,6 +5377,23 @@ async fn load_frontend_manifest(
     .flatten()
 }
 
+fn next_frontend_manifest(
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    location: &Location,
+    cache: Option<&std::path::Path>,
+    specs: &mut VecDeque<String>,
+) {
+    let (Some(cache), Some(spec)) = (cache, specs.pop_front()) else {
+        return;
+    };
+    let (client, location, cache) = (client.clone(), location.clone(), cache.to_owned());
+    jobs.spawn(async move {
+        let manifest = load_frontend_manifest(&client, &location, &cache, &spec).await;
+        Reply::FrontendManifest(location, manifest)
+    });
+}
+
 async fn connected(
     terminal: &mut Terminal,
     ticks: &mut Interval,
@@ -5371,28 +5404,14 @@ async fn connected(
     let mut jobs = JoinSet::new();
     app.frontend_route = None;
     app.frontend_manifests.clear();
-    if let Some(cache) = app.frontend_package_cache.clone() {
-        let specs = app.settings.frontend_manifest_specs();
-        if !specs.is_empty() {
-            let (client, location) = (client.clone(), app.location.clone());
-            jobs.spawn(async move {
-                let mut manifests = Vec::new();
-                for spec in specs {
-                    if let Some(manifest) =
-                        load_frontend_manifest(&client, &location, &cache, &spec).await
-                        && !manifests.iter().any(
-                            |existing: &crate::frontend_extensions::Manifest| {
-                                existing.id == manifest.id
-                            },
-                        )
-                    {
-                        manifests.push(manifest);
-                    }
-                }
-                Reply::FrontendManifests(location, manifests)
-            });
-        }
-    }
+    let mut frontend_specs = VecDeque::from(app.settings.frontend_manifest_specs());
+    next_frontend_manifest(
+        &mut jobs,
+        client,
+        &app.location,
+        app.frontend_package_cache.as_deref(),
+        &mut frontend_specs,
+    );
     let mut needs_sync = app.id.is_some();
     let mut syncing = false;
     let mut buffered = Vec::new();
@@ -6192,10 +6211,13 @@ async fn connected(
                         }
                     }
                     Reply::Navigate(outcome)=>if let Some(id)=crate::navigate::apply(app,outcome) {return Ok(Flow::Switch(id));},
-                    Reply::FrontendManifests(location, manifests) => {
-                        if app.location == location {
-                            app.frontend_manifests = manifests;
+                    Reply::FrontendManifest(location, manifest) => {
+                        if let Some(manifest) = manifest {
+                            app.accept_frontend_manifest(&location, manifest);
                         }
+                        next_frontend_manifest(
+                            &mut jobs, client, &app.location, app.frontend_package_cache.as_deref(), &mut frontend_specs,
+                        );
                     }
                     Reply::System(outcome)=>needs_chrome|=crate::system::apply(app,outcome),
                     Reply::Skills(outcome)=>crate::skills::apply(app,outcome),
@@ -8375,15 +8397,25 @@ mod tests {
         );
         app.online = true;
         app.draft.insert("kept draft");
-        app.frontend_manifests = vec![Manifest {
-            id: "fixture.startup".into(),
+        let location = app.location.clone();
+        let fixture = |id: &str| Manifest {
+            id: id.into(),
             routes: vec![Route {
                 name: "startup".into(),
                 title: "Fixture extension".into(),
                 lines: vec!["Fixture extension page".into()],
             }],
             slots: Vec::new(),
-        }];
+        };
+        app.accept_frontend_manifest(
+            &Location {
+                directory: "/other".into(),
+                workspace_id: None,
+            },
+            fixture("fixture.startup"),
+        );
+        assert!(app.frontend_manifests().is_empty());
+        app.accept_frontend_manifest(&location, fixture("fixture.startup"));
 
         let (options, _, commands) = crate::palette::options(&app, size.0);
         let index = commands
@@ -8393,6 +8425,10 @@ mod tests {
         assert_eq!(options[index].category, "Extensions");
         app.run(commands[index], size.0);
         assert!(app.frontend_route().is_some());
+        app.accept_frontend_manifest(&location, fixture("fixture.startup"));
+        app.accept_frontend_manifest(&location, fixture("fixture.other"));
+        assert_eq!(app.frontend_manifests().len(), 2);
+        assert_eq!(app.frontend_route().unwrap().name, "startup");
         app.modal = Modal::Help;
         assert!(app.frontend_route().is_none());
         app.modal = Modal::None;

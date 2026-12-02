@@ -798,6 +798,88 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inspector_reports_a_rejected_socket_upgrade_without_ticket_details() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let location = Location {
+            directory: "/synthetic".into(),
+            workspace_id: Some("ws_fixture".into()),
+        };
+        let target = Target {
+            location: &location,
+            session: "ses_fixture",
+            id: "pty_fixture",
+        };
+        let binding = Binding {
+            generation: 4,
+            fence: 9,
+            owner: Owner::User,
+        };
+        let ticket = "synthetic-upgrade-ticket";
+        let response = json!({
+            "location": {"directory": location.directory, "workspaceID": location.workspace_id},
+            "data": {
+                "generation": binding.generation,
+                "fence": binding.fence,
+                "access": "control",
+                "ticket": ticket,
+            },
+        });
+        let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin =
+            url::Url::parse(&format!("http://{}", endpoint.local_addr().unwrap())).unwrap();
+        let reject_upgrade = async {
+            let (stream, _) = endpoint.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            let path = request
+                .strip_prefix("GET ")
+                .and_then(|line| line.strip_suffix(" HTTP/1.1\r\n"))
+                .unwrap();
+            let request_url = origin.join(path).unwrap();
+            assert_eq!(request_url.path(), "/api/pty/pty_fixture/connect");
+            let query: std::collections::BTreeMap<_, _> = request_url.query_pairs().collect();
+            assert_eq!(query["location[directory]"], "/synthetic");
+            assert_eq!(query["location[workspace]"], "ws_fixture");
+            assert_eq!(query["sessionID"], "ses_fixture");
+            assert_eq!(query["generation"], "4");
+            assert_eq!(query["access"], "control");
+            assert_eq!(query["fence"], "9");
+            assert_eq!(query["offset"], "12");
+            assert_eq!(query["ticket"], ticket);
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                target.connect(&origin, &response, binding, 12),
+                reject_upgrade
+            )
+        })
+        .await
+        .unwrap();
+        let (socket, status) = connection_result(result);
+        assert!(socket.is_none());
+        assert_eq!(status, "Unable to connect to terminal");
+    }
+
     #[test]
     #[cfg(unix)]
     fn inspector_safe_retry_surfaces_render_through_a_real_pty() {
