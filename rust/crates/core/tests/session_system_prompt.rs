@@ -4,14 +4,14 @@ use ycoding_core::{
 };
 use ycoding_schema::{DomainDecode, model, parse_json};
 
-const BASE: &str = include_str!("../src/session/system_prompt/base.txt");
-const ANTHROPIC: &str = include_str!("../src/session/system_prompt/anthropic.txt");
-const CODEX: &str = include_str!("../src/session/system_prompt/codex.txt");
-const GEMINI: &str = include_str!("../src/session/system_prompt/gemini.txt");
-const GPT: &str = include_str!("../src/session/system_prompt/gpt.txt");
-const KIMI: &str = include_str!("../src/session/system_prompt/kimi.txt");
-const META: &str = include_str!("../src/session/system_prompt/meta.txt");
-const TRINITY: &str = include_str!("../src/session/system_prompt/trinity.txt");
+const BASE: &str = include_str!("../src/session/system_prompt/base.md");
+const ANTHROPIC: &str = include_str!("../src/session/system_prompt/anthropic.md");
+const CODEX: &str = include_str!("../src/session/system_prompt/codex.md");
+const GEMINI: &str = include_str!("../src/session/system_prompt/gemini.md");
+const GPT: &str = include_str!("../src/session/system_prompt/gpt.md");
+const KIMI: &str = include_str!("../src/session/system_prompt/kimi.md");
+const META: &str = include_str!("../src/session/system_prompt/meta.md");
+const TRINITY: &str = include_str!("../src/session/system_prompt/trinity.md");
 
 #[test]
 fn an_agent_without_a_system_prompt_gets_the_catalog_model_family_prompt_or_the_base_prompt() {
@@ -164,24 +164,33 @@ fn installed_system_prompt_and_canonical_agents_file_feed_the_same_prefix() {
     roots.initialize().unwrap();
     let repo = directory.join("repository");
     fs::create_dir_all(repo.join("prompts")).unwrap();
-    let config_prompt = roots.config.join("prompts/gpt.txt");
+    let config_prompt = roots.config.join("prompts/gpt.md");
     for (name, content) in [
-        ("base.txt", BASE),
-        ("anthropic.txt", ANTHROPIC),
-        ("codex.txt", CODEX),
-        ("gemini.txt", GEMINI),
-        ("gpt.txt", GPT),
-        ("kimi.txt", KIMI),
-        ("meta.txt", META),
-        ("trinity.txt", TRINITY),
+        ("base.md", BASE),
+        ("anthropic.md", ANTHROPIC),
+        ("codex.md", CODEX),
+        ("gemini.md", GEMINI),
+        ("gpt.md", GPT),
+        ("kimi.md", KIMI),
+        ("meta.md", META),
+        ("trinity.md", TRINITY),
     ] {
         assert!(
-            fs::read_to_string(roots.config.join("prompts").join(name)).unwrap() == content,
+            ycoding_core::resources::discovery::markdown::parse(
+                &fs::read_to_string(roots.config.join("prompts").join(name)).unwrap(),
+            )
+            .unwrap()
+            .content
+                == content,
             "{name}"
         );
     }
-    fs::write(&config_prompt, "Configured provider prompt").unwrap();
-    fs::write(repo.join("prompts/gpt.txt"), "Repository provider prompt").unwrap();
+    fs::write(
+        &config_prompt,
+        "---\nid: gpt\ndescription: Provider instructions\n---\n  Configured provider prompt\r\n\n",
+    )
+    .unwrap();
+    fs::write(repo.join("prompts/gpt.md"), "Repository provider prompt").unwrap();
     fs::write(
         roots.config.join("AGENTS.md"),
         "Original operating guidance",
@@ -213,7 +222,7 @@ fn installed_system_prompt_and_canonical_agents_file_feed_the_same_prefix() {
     let original = instruction_discovery::observe(&sources);
     let initial = original.render(None, &sources).unwrap();
     let outgoing = texts(build(initial).unwrap());
-    assert_eq!(outgoing[0], "Configured provider prompt");
+    assert_eq!(outgoing[0], "  Configured provider prompt\r\n\n");
     assert!(outgoing[1].contains("Original operating guidance"));
 
     fs::write(roots.config.join("AGENTS.md"), "Revised operating guidance").unwrap();
@@ -230,7 +239,7 @@ fn installed_system_prompt_and_canonical_agents_file_feed_the_same_prefix() {
         texts(build(update.clone()).unwrap())[0],
         "Repository provider prompt"
     );
-    fs::remove_file(repo.join("prompts/gpt.txt")).unwrap();
+    fs::remove_file(repo.join("prompts/gpt.md")).unwrap();
     assert!(
         build(update)
             .unwrap_err()

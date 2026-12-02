@@ -16,6 +16,7 @@ pub fn catalog_with_repository(
     repository: Option<&Path>,
 ) -> Result<Vec<agent::Info>, Error> {
     let prompt = |name: &str| prompts::load(&roots.config, repository, name);
+    let role = |name: &str| prompts::role(&roots.config, repository, name);
     let project = prompt("project.md")?;
     let main = prompt("main.md")?;
     let notice = prompt("notice.md")?;
@@ -28,17 +29,16 @@ pub fn catalog_with_repository(
     let defaults = defaults(&roots.data, &roots.tmp)?;
     let mut agents = Vec::new();
     for (id, metadata) in [
-        ("GSD", include_str!("prompts/GSD.md")),
-        ("architech", include_str!("prompts/architech.md")),
-        ("god", include_str!("prompts/god.md")),
-        ("yangi", include_str!("prompts/yangi.md")),
-        ("occam", include_str!("prompts/occam.md")),
-        ("omoikane", include_str!("prompts/omoikane.md")),
-        ("wittgenstein", include_str!("prompts/wittgenstein.md")),
-        ("zeus", include_str!("prompts/zeus.md")),
+        ("GSD", include_str!("agents/GSD.md")),
+        ("architech", include_str!("agents/architech.md")),
+        ("god", include_str!("agents/god.md")),
+        ("yangi", include_str!("agents/yangi.md")),
+        ("occam", include_str!("agents/occam.md")),
+        ("omoikane", include_str!("agents/omoikane.md")),
+        ("wittgenstein", include_str!("agents/wittgenstein.md")),
+        ("zeus", include_str!("agents/zeus.md")),
     ] {
-        let source = prompt(&format!("{id}.md"))?;
-        let source = markdown::parse(&source).map_err(|error| Error::Invalid(error.to_string()))?;
+        let source = role(&format!("{id}.md"))?;
         let metadata = markdown::parse(metadata)
             .expect("embedded agent Markdown")
             .data
@@ -63,7 +63,7 @@ pub fn catalog_with_repository(
                 .expect("embedded request body");
         agent.system = Some(
             if scope == Scope::Standalone {
-                let base = source.content.trim();
+                let base = source.trim();
                 let end = base
                     .char_indices()
                     .find_map(|(index, character)| {
@@ -76,13 +76,13 @@ pub fn catalog_with_repository(
             } else if agent.mode == "primary".into() {
                 [
                     project.as_str(),
-                    source.content.trim(),
+                    source.trim(),
                     notice.as_str(),
                     main.as_str(),
                 ]
                 .join("\n\n")
             } else {
-                [project.as_str(), source.content.trim(), child.as_str()].join("\n\n")
+                [project.as_str(), source.trim(), child.as_str()].join("\n\n")
             }
             .into(),
         );
@@ -103,7 +103,7 @@ pub fn catalog_with_repository(
     let mut btw = empty("btw".into());
     btw.name = "BTW".into();
     btw.mode = "subagent".into();
-    btw.system = Some(prompt("btw.md")?.into());
+    btw.system = Some(role("btw.md")?.into());
     btw.permissions.extend(defaults.iter().cloned());
     btw.permissions.extend([
         rule("read", "*", "allow"),
@@ -137,7 +137,7 @@ pub fn catalog_with_repository(
         agent.name = name.into();
         agent.mode = "primary".into();
         agent.hidden = true;
-        agent.system = Some(prompt(&format!("{id}.md"))?.into());
+        agent.system = Some(role(&format!("{id}.md"))?.into());
         agent.permissions.extend(defaults.iter().cloned());
         agent.permissions.push(rule("*", "*", "deny"));
         agents.push(agent);

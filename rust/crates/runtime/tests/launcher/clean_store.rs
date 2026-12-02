@@ -93,7 +93,7 @@ async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
     assert_no_sessions(&mut client).await;
     let prompts = directory.0.join("config/ycoding/prompts");
     assert!(prompts.join("project.md").is_file());
-    assert!(prompts.join("base.txt").is_file());
+    assert!(prompts.join("base.md").is_file());
     stop(runtime, client);
     let log = fs::read_to_string(directory.0.join("data/ycoding/log/ycoding.log")).unwrap();
     let stage = |name| {
@@ -231,7 +231,7 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
         assert_eq!(fs::read(&settings).unwrap(), original_settings);
         assert_eq!(fs::read(&custom).unwrap(), custom_prompt);
         assert!(prompts.join("project.md").is_file());
-        assert!(prompts.join("base.txt").is_file());
+        assert!(prompts.join("base.md").is_file());
         assert_eq!(native_identity(&target), [41; 16]);
         assert_eq!(
             backup_files.each_ref().map(|path| fs::read(path).unwrap()),

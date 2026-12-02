@@ -61,7 +61,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "primary",
             0.6,
             "#e67e22",
-            include_str!("../src/resources/agent/prompts/GSD.md"),
+            include_str!("../src/resources/agent/agents/GSD.md"),
             "e52734e5c3b27f30c2976af8812d3aef67efb8003f483d33d7fe2543ddd3aed7",
         ),
         (
@@ -70,7 +70,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "primary",
             0.5,
             "#3498db",
-            include_str!("../src/resources/agent/prompts/architech.md"),
+            include_str!("../src/resources/agent/agents/architech.md"),
             "826aae8e35aa39a027b7daa1ee1bbfb7c38c745cec7e7e2ba8aacc63722f3878",
         ),
         (
@@ -79,7 +79,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "primary",
             0.6,
             "#f1c40f",
-            include_str!("../src/resources/agent/prompts/god.md"),
+            include_str!("../src/resources/agent/agents/god.md"),
             "4361690deea6c1e4a8e5da45fc76b51665ada2b988b0b4c4dc4d0552ca926342",
         ),
         (
@@ -88,7 +88,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "primary",
             0.5,
             "#2ecc71",
-            include_str!("../src/resources/agent/prompts/yangi.md"),
+            include_str!("../src/resources/agent/agents/yangi.md"),
             "a5467c541a4c352c60cb454e8c67d9ef50419390a48ae758aba3aa3f632565ef",
         ),
         (
@@ -97,7 +97,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "subagent",
             0.4,
             "#2ecc71",
-            include_str!("../src/resources/agent/prompts/occam.md"),
+            include_str!("../src/resources/agent/agents/occam.md"),
             "cf2737331e051b5d70f8c0281d144358993b8b445ab959f083cf1f25de668c8b",
         ),
         (
@@ -106,7 +106,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "subagent",
             0.5,
             "#3498db",
-            include_str!("../src/resources/agent/prompts/omoikane.md"),
+            include_str!("../src/resources/agent/agents/omoikane.md"),
             "ba02a5b721aa6f4396bb6a7e092567069685c8598552daa410294bb47db178fe",
         ),
         (
@@ -115,7 +115,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "subagent",
             0.4,
             "#95a5a6",
-            include_str!("../src/resources/agent/prompts/wittgenstein.md"),
+            include_str!("../src/resources/agent/agents/wittgenstein.md"),
             "29331c23eabc5c2d61e01eaa6d3f826c4c996cb2a75edf445d983670260e868d",
         ),
         (
@@ -124,7 +124,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "subagent",
             0.6,
             "#f1c40f",
-            include_str!("../src/resources/agent/prompts/zeus.md"),
+            include_str!("../src/resources/agent/agents/zeus.md"),
             "8e88a716b25ffc4793708a5d53ef6ea23910b36631ed37461abfb6029d2ff777",
         ),
     ];
@@ -1167,7 +1167,6 @@ struct Source {
     name: &'static str,
     path: &'static str,
     raw: &'static str,
-    escaped: bool,
     framing: Framing,
     sentence: &'static str,
     render: Render,
@@ -1185,7 +1184,6 @@ fn source(
         name,
         path,
         raw,
-        escaped: false,
         framing,
         sentence,
         render,
@@ -1195,67 +1193,67 @@ fn source(
 fn sources() -> Vec<Source> {
     use Framing::{Base, Coordinator, OwnAndVerify};
     use Render::{Standalone, System, Within};
-    let mut sources = vec![
+    vec![
         source(
             "god",
-            "prompts/god.md",
-            include_str!("../src/resources/agent/prompts/god.md"),
+            "agents/builtin/god.md",
+            include_str!("../src/resources/agent/agents/god.md"),
             Coordinator,
             GOD,
             System("god"),
         ),
         source(
             "GSD",
-            "prompts/GSD.md",
-            include_str!("../src/resources/agent/prompts/GSD.md"),
+            "agents/builtin/GSD.md",
+            include_str!("../src/resources/agent/agents/GSD.md"),
             Coordinator,
             GSD,
             System("GSD"),
         ),
         source(
             "architech",
-            "prompts/architech.md",
-            include_str!("../src/resources/agent/prompts/architech.md"),
+            "agents/builtin/architech.md",
+            include_str!("../src/resources/agent/agents/architech.md"),
             Coordinator,
             ARCHITECH,
             System("architech"),
         ),
         source(
             "yangi",
-            "prompts/yangi.md",
-            include_str!("../src/resources/agent/prompts/yangi.md"),
+            "agents/builtin/yangi.md",
+            include_str!("../src/resources/agent/agents/yangi.md"),
             Coordinator,
             YANGI,
             System("yangi"),
         ),
         source(
             "zeus",
-            "prompts/zeus.md",
-            include_str!("../src/resources/agent/prompts/zeus.md"),
+            "agents/builtin/zeus.md",
+            include_str!("../src/resources/agent/agents/zeus.md"),
             OwnAndVerify,
             ZEUS,
             System("zeus"),
         ),
         source(
             "occam",
-            "prompts/occam.md",
-            include_str!("../src/resources/agent/prompts/occam.md"),
+            "agents/builtin/occam.md",
+            include_str!("../src/resources/agent/agents/occam.md"),
             OwnAndVerify,
             OCCAM,
             System("occam"),
         ),
         source(
             "wittgenstein",
-            "prompts/wittgenstein.md",
-            include_str!("../src/resources/agent/prompts/wittgenstein.md"),
+            "agents/builtin/wittgenstein.md",
+            include_str!("../src/resources/agent/agents/wittgenstein.md"),
             OwnAndVerify,
             WITTGENSTEIN,
             System("wittgenstein"),
         ),
         source(
             "omoikane",
-            "prompts/omoikane.md",
-            include_str!("../src/resources/agent/prompts/omoikane.md"),
+            "agents/builtin/omoikane.md",
+            include_str!("../src/resources/agent/agents/omoikane.md"),
             OwnAndVerify,
             OMOIKANE,
             System("omoikane"),
@@ -1380,18 +1378,15 @@ fn sources() -> Vec<Source> {
             SUMMARY,
             System("summary"),
         ),
-    ];
-    let mut inline = source(
-        "standalone inline",
-        "builtin.rs (standalone text)",
-        include_str!("../src/resources/agent/builtin.rs"),
-        OwnAndVerify,
-        STANDALONE,
-        Standalone,
-    );
-    inline.escaped = true;
-    sources.push(inline);
-    sources
+        source(
+            "standalone",
+            "prompts.rs::STANDALONE",
+            prompts::STANDALONE,
+            OwnAndVerify,
+            STANDALONE,
+            Standalone,
+        ),
+    ]
 }
 
 #[test]
@@ -1426,31 +1421,33 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
         "every prompts.rs constant must be listed"
     );
 
-    let mut files = std::fs::read_dir(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resources/agent/prompts"),
-    )
-    .unwrap()
-    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-    .collect::<Vec<_>>();
-    let mut listed = sources
-        .iter()
-        .filter_map(|source| source.path.strip_prefix("prompts/"))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    files.sort_unstable();
-    listed.sort_unstable();
-    assert_eq!(files, listed, "every role prompt file must be listed");
-
-    let builtin = include_str!("../src/resources/agent/builtin.rs");
+    let asset_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resources/agent");
+    let files = ["agents", "prompts"]
+        .into_iter()
+        .flat_map(|directory| {
+            std::fs::read_dir(asset_root.join(directory))
+                .unwrap()
+                .map(move |entry| {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    format!("{directory}/{name}")
+                })
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let compiled = [
+        include_str!("../src/resources/agent/builtin.rs"),
+        include_str!("../src/resources/agent/prompts.rs"),
+    ]
+    .into_iter()
+    .flat_map(|source| {
+        source
+            .split("include_str!(\"")
+            .skip(1)
+            .map(|value| value.split_once('"').unwrap().0.to_owned())
+    })
+    .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
-        builtin.matches("include_str!(\"prompts/").count(),
-        files.len()
-    );
-    assert_eq!(
-        builtin
-            .matches("This is a standalone text conversation")
-            .count(),
-        1
+        files, compiled,
+        "every canonical role and prompt asset is bundled"
     );
 
     let mut registry = service
@@ -1473,21 +1470,16 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
         "| prompt | source | raw copies | in rendered prompt | framing |\n|---|---|---|---|---|\n",
     );
     for source in &sources {
-        let separator = if source.escaped { "\\n" } else { "\n" };
         let raw = source.raw.matches(LINE).count();
         assert_eq!(raw, 1, "{}: raw copies", source.name);
-        if !source.escaped {
-            assert_eq!(
-                source.raw.lines().filter(|line| *line == LINE).count(),
-                1,
-                "{}: the line stands alone",
-                source.name
-            );
-        }
+        assert_eq!(
+            source.raw.lines().filter(|line| *line == LINE).count(),
+            1,
+            "{}: the line stands alone",
+            source.name
+        );
         assert!(
-            source
-                .raw
-                .contains(&format!("{LINE}{separator}{}", source.sentence)),
+            source.raw.contains(&format!("{LINE}\n{}", source.sentence)),
             "{}: framing sits next to the line in the raw source",
             source.name
         );
@@ -1508,7 +1500,7 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
                     .filter(|agent| {
                         sources.iter().any(|source| {
                             matches!(source.render, Render::System(id) if agent.id == id.into())
-                                && source.path.starts_with("prompts/")
+                                && source.path.starts_with("agents/builtin/")
                         })
                     })
                     .map(|agent| agent.system.as_ref().unwrap().to_utf8().unwrap())

@@ -160,16 +160,131 @@ impl Roots {
     }
 
     pub fn seed_user_prompts(&self) -> Result<(), Error> {
-        let directory = self.config.join("prompts");
-        self.check(&directory)?;
-        fs::create_dir_all(&directory).map_err(|cause| io_error(&directory, cause))?;
-        for (name, content) in crate::resources::agent::prompts::SEEDS
-            .iter()
-            .chain(crate::session::generate::SYSTEM_PROMPT_SEEDS)
-        {
-            seed(&directory.join(name), content.as_bytes())?;
+        self.prompt_layout(&self.config, true)
+    }
+
+    pub fn migrate_repository_prompts(&self, root: &Path) -> Result<(), Error> {
+        self.check(root)?;
+        if root.try_exists().map_err(|cause| io_error(root, cause))? {
+            let repositories = self.config.join("repos");
+            if !root.starts_with(&repositories)
+                || !canonical_existing(root)?.starts_with(canonical_existing(&self.config)?)
+            {
+                return Err(io_error(
+                    root,
+                    io::Error::new(
+                        ErrorKind::InvalidData,
+                        "repository prompt root is outside the managed config directory",
+                    ),
+                ));
+            }
+            self.prompt_layout(root, false)?;
         }
         Ok(())
+    }
+
+    fn prompt_layout(&self, root: &Path, defaults: bool) -> Result<(), Error> {
+        use crate::resources::agent::prompts::{ROLE_SEEDS, SEEDS};
+        use crate::session::generate::SYSTEM_PROMPT_SEEDS;
+
+        let marker = root.join(".canonical-prompt-layout-v1");
+        let import = !existing_file(&marker).map_err(|cause| io_error(&marker, cause))?;
+        if !defaults && !import {
+            return Ok(());
+        }
+        for (name, content) in SEEDS {
+            self.seed_prompt(root, "prompts", name, content, None, defaults)?;
+        }
+        for (name, content) in ROLE_SEEDS {
+            let legacy = import.then(|| root.join("prompts").join(name));
+            self.seed_prompt(
+                root,
+                "agents/builtin",
+                name,
+                content,
+                legacy.as_deref(),
+                defaults,
+            )?;
+        }
+        for (name, content) in SYSTEM_PROMPT_SEEDS {
+            let id = name
+                .strip_suffix(".md")
+                .expect("canonical prompt extension");
+            let legacy = import.then(|| root.join("prompts").join(format!("{id}.txt")));
+            self.seed_prompt(root, "prompts", name, content, legacy.as_deref(), defaults)?;
+        }
+        if import {
+            seed(&marker, b"1\n")?;
+        }
+        Ok(())
+    }
+
+    fn seed_prompt(
+        &self,
+        root: &Path,
+        directory: &str,
+        name: &str,
+        template: &str,
+        legacy: Option<&Path>,
+        defaults: bool,
+    ) -> Result<(), Error> {
+        let directory = root.join(directory);
+        self.check(&directory)?;
+        let target = directory.join(name);
+        if existing_file(&target).map_err(|cause| io_error(&target, cause))? {
+            return Ok(());
+        }
+        let id = name
+            .strip_suffix(".md")
+            .expect("canonical prompt extension");
+        let content = if let Some(source) = legacy
+            && existing_file(source).map_err(|cause| io_error(source, cause))?
+        {
+            if !canonical_existing(source)?.starts_with(canonical_existing(root)?) {
+                return Err(io_error(
+                    source,
+                    io::Error::new(
+                        ErrorKind::InvalidData,
+                        "legacy prompt resolves outside its resource root",
+                    ),
+                ));
+            }
+            let raw = fs::read(source).map_err(|cause| io_error(source, cause))?;
+            let raw =
+                String::from_utf8_lossy(raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw));
+            let body = if template.starts_with("---\n") {
+                crate::resources::discovery::markdown::parse(&raw)
+                    .map_err(|cause| {
+                        io_error(
+                            source,
+                            io::Error::new(ErrorKind::InvalidData, cause.to_string()),
+                        )
+                    })?
+                    .content
+            } else {
+                raw.into_owned()
+            };
+            format!("---\nid: {id}\n---\n{body}")
+        } else if defaults {
+            if let Some(rest) = template.strip_prefix("---\n") {
+                format!("---\nid: {id}\n{rest}")
+            } else {
+                format!("---\nid: {id}\n---\n{template}")
+            }
+        } else {
+            return Ok(());
+        };
+        if !canonical_existing(&directory)?.starts_with(canonical_existing(root)?) {
+            return Err(io_error(
+                &directory,
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    "canonical prompt destination is outside its resource root",
+                ),
+            ));
+        }
+        fs::create_dir_all(&directory).map_err(|cause| io_error(&directory, cause))?;
+        seed(&target, content.as_bytes())
     }
 
     pub(super) fn validate(&self) -> Result<(), Error> {
