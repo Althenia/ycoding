@@ -56,7 +56,7 @@ pub(crate) fn recover<T>(
     prepare: impl FnOnce(&Path) -> Result<T, Error>,
 ) -> Result<T, Error> {
     #[cfg(unix)]
-    let _owner = budget.lock_file(RECOVERY_LEASE)?;
+    let _owner = Budget::canonical(database)?.lock_file(RECOVERY_LEASE)?;
     if !std::fs::symlink_metadata(database)?.is_file() {
         return Err(Error::Rejected("recovery source is not a regular file"));
     }
@@ -91,6 +91,7 @@ pub(crate) fn recover<T>(
         let outcome = prepare(&staged)?;
         sync_staged_file(&staged)?;
         budget.publish(|| {
+            crate::budget::check_identity(database, &source)?;
             std::fs::rename(&staged, database)?;
             drop(locked);
             drop(source);
@@ -180,7 +181,7 @@ pub(crate) fn reclaim_recovery_stages(database: &Path, budget: &Budget) -> Resul
             continue;
         }
         if lease.is_none() {
-            let Some(owner) = budget.try_lock_file(RECOVERY_LEASE)? else {
+            let Some(owner) = Budget::canonical(&database)?.try_lock_file(RECOVERY_LEASE)? else {
                 return Ok(());
             };
             let source = OpenOptions::new().read(true).write(true).open(&database)?;
@@ -376,7 +377,14 @@ pub(crate) fn sealed(database: &Path, metadata: &Metadata) -> Result<Option<bool
         return Ok(Some(false));
     }
     let expected = seal(metadata, std::fs::metadata(path(database))?.len());
-    Ok(Some(std::fs::read(&completion)? == expected))
+    let file = File::open(completion)?;
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(Some(false));
+    }
+    let mut actual = Vec::with_capacity(expected.len() + 1);
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    Ok(Some(actual == expected))
 }
 
 pub(crate) fn reseal(

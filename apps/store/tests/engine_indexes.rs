@@ -539,6 +539,16 @@ fn corrupt_index_memberships_fail_closed_on_snapshot_and_write_and_roll_back() {
                 .index_range::<Messages>(index_name, query(None, IndexOrder::Ascending, 10)),
             Err(Error::Incompatible(_))
         ));
+        if case != "partial" {
+            let unchanged = row.clone();
+            assert!(matches!(
+                store
+                    .submit(move |tx| tx.put::<Messages>(&unchanged))
+                    .unwrap()
+                    .wait(),
+                Err(Error::Incompatible("missing or inconsistent index entry"))
+            ));
+        }
         let result = store
             .submit(move |tx| {
                 tx.put::<Messages>(&message(11, "s".into(), 1))?;

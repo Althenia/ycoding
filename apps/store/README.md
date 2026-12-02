@@ -42,6 +42,10 @@ compaction I/O failure fences the writer until the Store is reopened. A write
 that exhausts the budget fails with `StorageBudgetExceeded`, and ordinary
 writes are admitted again once reclaim brings usage under the bound.
 
+Exact event replay and other successful submissions that make no durable changes close the redb write transaction without committing allocator pages. They preserve the journal head and produce no commit notification. Updating an indexed record verifies each unchanged index membership in place. Changes to membership and the primary record still commit atomically.
+
+The disposable `replay_growth` Store integration test measures reconnect traffic with a retained reader. The runtime `storage_growth` integration test reports file and table sizes, storage pages, backup bytes and dispatch timings during repeated turns and checkpoint projection. Run each with `cargo test --locked -p ycoding-store --test replay_growth -- --nocapture` or `cargo test --locked -p ycoding-runtime --test storage_growth -- --nocapture`.
+
 ## Derived Session cleanup transactions
 
 `session::cleanup_sessions(snapshot, cutoff, cursor)` returns at most 200 expired

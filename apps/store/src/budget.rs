@@ -227,6 +227,31 @@ impl Budget {
         Ok(total)
     }
 
+    pub(crate) fn create_store_file(&self, path: &Path) -> Result<File, crate::Error> {
+        // Backup publication and primary initialization must agree on whether
+        // a missing primary already has a store family.
+        let _lock = self.lock()?;
+        if !path.try_exists()? && *self == Self::canonical(path)? {
+            let parent = self
+                .root
+                .parent()
+                .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
+            for entry in fs::read_dir(parent)? {
+                if self.contains(&entry?.path()) {
+                    return Err(crate::Error::Rejected(
+                        "primary store is missing but backup or recovery files exist",
+                    ));
+                }
+            }
+        }
+        self.check_growth(0)?;
+        Ok(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?)
+    }
+
     fn contains(&self, path: &Path) -> bool {
         let (Some(root), Some(name)) = (self.root.file_name(), path.file_name()) else {
             return false;
@@ -276,11 +301,14 @@ fn is_stage(path: &Path, root: &Path) -> bool {
     name.as_encoded_bytes()
         .strip_prefix(root.as_encoded_bytes())
         .is_some_and(|suffix| {
-            suffix == b".bun-import-v1" || suffix == b".erasure" || suffix.starts_with(b".tmp-")
+            suffix == b".bun-import-v1"
+                || suffix == b".erasure"
+                || suffix.starts_with(b".tmp-")
+                || suffix.starts_with(b".pre-prune-backup.tmp-")
         })
 }
 
-fn check_identity(path: &Path, file: &File) -> io::Result<Metadata> {
+pub(crate) fn check_identity(path: &Path, file: &File) -> io::Result<Metadata> {
     let path_metadata = fs::symlink_metadata(path)?;
     let file_metadata = file.metadata()?;
     if path_metadata.is_file()

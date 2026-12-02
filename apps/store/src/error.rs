@@ -29,6 +29,34 @@ pub enum Error {
     Record(Box<dyn std::error::Error + Send + Sync>),
 }
 
+impl Error {
+    /// Operator-facing startup diagnostic. Raw codec, filesystem and redb
+    /// errors may contain paths, table contents or other private data.
+    pub fn startup_guidance(&self) -> String {
+        match self {
+            Self::Storage(redb::Error::DatabaseAlreadyOpen) =>
+                "Another process holds the store. Stop its owner before retrying.".into(),
+            Self::Storage(redb::Error::UpgradeRequired(version)) =>
+                format!("The redb physical format (version {version}) requires a compatible conversion tool. Keep the original and test conversion on a copy."),
+            Self::StorageBudgetExceeded =>
+                "The store, backup and staging operation would exceed the 64 GiB canonical storage budget. Inspect their apparent sizes and preserve the entire family before recovery.".into(),
+            Self::CommitUncertain(redb::CommitError::Storage(redb::StorageError::Io(e)))
+                if e.kind() == std::io::ErrorKind::StorageFull ||
+                    e.get_ref().is_some_and(|source| source.is::<crate::budget::Exhausted>()) =>
+                "A store commit could not confirm durability because storage capacity was exhausted. Check filesystem space and the 64 GiB family budget, preserve the files and reopen to verify the last committed state.".into(),
+            Self::Domain { kind: "backup_space", .. } =>
+                "The upgrade backup needs free disk space equal to the database size plus 1 GiB. Free disk space and retry.".into(),
+            Self::Io(e) | Self::Storage(redb::Error::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull =>
+                "The filesystem is full. Free disk space and retry with the store and its backups in place.".into(),
+            Self::Io(e) | Self::Storage(redb::Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                "Access to the store or its backup was denied. Check directory and file ownership before retrying.".into(),
+            Self::Incompatible(reason) | Self::Rejected(reason) =>
+                format!("Store validation failed ({reason}). Keep the complete store and backup files. Verify the selected database and runtime version on a disposable copy."),
+            _ => "The YCoding data store is unreadable or uses an unsupported format. Keep the store and all backups. Inspect a disposable copy with the originating runtime.".into(),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

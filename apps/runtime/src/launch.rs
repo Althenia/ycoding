@@ -834,10 +834,16 @@ fn run_bootstrap(
         match lease.try_lock() {
             Ok(()) => {}
             Err(error) => {
+                let error = match error {
+                    std::fs::TryLockError::WouldBlock => message(
+                        "Another runtime owns the selected store. Stop its owner before retrying.",
+                    ),
+                    error => message(error),
+                };
                 return runtime.block_on(boot_failure(
                     config,
                     managed.as_mut(),
-                    BootFailure::Retained(message(error)),
+                    BootFailure::Retained(error),
                 ));
             }
         }
@@ -872,17 +878,20 @@ fn run_bootstrap(
     };
     startup_stage("launch_admission", started);
     let prepare_started = Instant::now();
-    if let Err(error) = prepare_store(config) {
-        let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
-        return launch_results([
-            body,
-            memory.close().map_err(message),
-            diagnostics.close().map_err(message),
-        ]);
-    }
+    let existing_store = match prepare_store(config) {
+        Ok(existing) => existing,
+        Err(error) => {
+            let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+            return launch_results([
+                body,
+                memory.close().map_err(message),
+                diagnostics.close().map_err(message),
+            ]);
+        }
+    };
     startup_stage("store_prepare", prepare_started);
     let open_started = Instant::now();
-    let store = match open_store(config) {
+    let store = match open_store(config, existing_store) {
         Ok(store) => store,
         Err(error) => {
             let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
@@ -1820,11 +1829,12 @@ fn metadata() -> Result<Metadata, LaunchError> {
     Ok(Metadata::new(bytes, 1))
 }
 
-fn prepare_store(config: &LaunchConfig) -> Result<(), BootFailure> {
+fn prepare_store(config: &LaunchConfig) -> Result<bool, BootFailure> {
     let Storage::File(storage) = &config.storage else {
-        return Ok(());
+        return Ok(false);
     };
-    if storage.file.try_exists()? {
+    let existing = storage.file.try_exists()?;
+    if existing {
         ycoding_core::ycoding_store::upgrade::core(
             &storage.file,
             Options::core(),
@@ -1832,26 +1842,32 @@ fn prepare_store(config: &LaunchConfig) -> Result<(), BootFailure> {
         )
         .map_err(|error| {
             tracing::error!(%error, "Store upgrade failed");
-            BootFailure::Refused(unsupported_store())
+            BootFailure::Refused(message(error.startup_guidance()))
         })?;
     }
-    Ok(())
+    Ok(existing)
 }
 
-fn open_store(config: &LaunchConfig) -> Result<Store, BootFailure> {
+fn open_store(config: &LaunchConfig, existing: bool) -> Result<Store, BootFailure> {
     let catalog = native::catalog(native::DatabaseKind::Core);
     let Storage::File(storage) = &config.storage else {
         return Store::disposable(Options::core(), catalog, metadata()?)
             .map_err(|error| BootFailure::Retained(message(error)));
     };
-    if storage.file.try_exists()? {
+    if existing {
         return Store::open(&storage.file, Options::core(), catalog).map_err(|error| {
             tracing::error!(%error, "Store open failed");
-            BootFailure::Refused(unsupported_store())
+            BootFailure::Refused(message(error.startup_guidance()))
         });
     }
-    let store =
-        Store::initialize(&storage.file, Options::core(), catalog, metadata()?).map_err(message)?;
+    let store = Store::initialize(&storage.file, Options::core(), catalog, metadata()?).map_err(
+        |error| match error {
+            ycoding_core::ycoding_store::Error::Rejected(_) => {
+                BootFailure::Refused(message(error.startup_guidance()))
+            }
+            _ => BootFailure::Retained(message(error.startup_guidance())),
+        },
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1865,12 +1881,6 @@ fn open_store(config: &LaunchConfig) -> Result<Store, BootFailure> {
         }
     }
     Ok(store)
-}
-
-fn unsupported_store() -> LaunchError {
-    LaunchError::Message(
-        "The YCoding data store is unreadable or uses an unsupported format, or its upgrade could not be completed. Existing store files and backups were retained; inspect them before starting again.".into(),
-    )
 }
 
 struct MemoryAnalytics(Option<PathBuf>);

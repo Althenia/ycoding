@@ -1,9 +1,13 @@
 #[path = "launcher/clean_store.rs"]
 mod clean_store;
+#[path = "../../store/tests/common/mod.rs"]
+mod historical_store;
 #[path = "support/launcher_service.rs"]
 mod launcher;
 #[path = "launcher/stable_sources.rs"]
 mod stable_sources;
+#[path = "launcher/store_recovery.rs"]
+mod store_recovery;
 mod support;
 
 use launcher::{Directory, Runtime, read, string};
@@ -178,10 +182,8 @@ fn startup_upgrades_recognized_native_catalogs_and_preserves_the_first_copy() {
         let previous = Catalog::new(
             1,
             Box::leak(
-                current
-                    .tables()
-                    .iter()
-                    .copied()
+                historical_store::predecessor_tables(current.tables())
+                    .into_iter()
                     .filter(|table| {
                         !removed.contains(&table.name)
                             && ![
