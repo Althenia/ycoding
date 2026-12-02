@@ -248,5 +248,20 @@ fn native_report_distinguishes_fixture_pipeline_from_improvement() {
     );
     fs::write(&path, fixture.replace(r#""tokens":20"#, r#""tokens":-1"#)).unwrap();
     assert!(!run().status.success());
+    let unmatched = r#"{"source":"recorded","measurement":"native-dry-run","task":"harness-task-fixture","round":1,"phase":"candidate","baseline":{"outcome":"completed","tokens":20,"latencyMs":15},"pairs":[],"unpaired":[{"reason":"mismatched-execution"}]}"#;
+    fs::write(&path, unmatched).unwrap();
+    let result = run();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(report.contains("mismatched-execution"));
+    assert!(!report.contains("tokenDelta"));
+    let wrong_pair = fixture
+        .replace(r#""source":"synthetic""#, r#""source":"recorded","measurement":"native-dry-run","task":"harness-task-other","round":1,"phase":"candidate","baseline":{"outcome":"failed","tokens":20,"latencyMs":15}"#);
+    fs::write(&path, wrong_pair).unwrap();
+    assert!(!run().status.success());
     fs::remove_file(path).unwrap();
 }

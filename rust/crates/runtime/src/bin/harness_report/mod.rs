@@ -68,6 +68,19 @@ impl<'a> Metrics<'a> {
     }
 }
 
+fn candidate_id(value: &JsonValue) -> Result<&str, &'static str> {
+    let id = text(value)?;
+    if id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        Ok(id)
+    } else {
+        Err("invalid opaque candidate ID")
+    }
+}
+
 fn compare(input: &JsonValue) -> Result<JsonValue, &'static str> {
     let source = text(get(input, "source")?)?;
     let basis = match source {
@@ -78,20 +91,69 @@ fn compare(input: &JsonValue) -> Result<JsonValue, &'static str> {
     let JsonValue::Array(pairs) = get(input, "pairs")? else {
         return Err("report pairs must be an array");
     };
-    if pairs.is_empty() {
-        return Err("report requires at least one pair");
+    let mut missing = Vec::new();
+    if let Ok(records) = get(input, "unpaired") {
+        let JsonValue::Array(records) = records else {
+            return Err("unpaired must be an array");
+        };
+        for entry in records {
+            let reason = text(get(entry, "reason")?)?;
+            if !matches!(
+                reason,
+                "no-candidate" | "mismatched-execution" | "probe-failed" | "not-probed-budget"
+            ) {
+                return Err("unknown unpaired reason");
+            }
+            let mut row = JsonObject::new();
+            row.insert("reason".into(), JsonValue::String(reason.into()));
+            if let Ok(id) = get(entry, "candidateID") {
+                row.insert(
+                    "candidateID".into(),
+                    JsonValue::String(candidate_id(id)?.into()),
+                );
+            }
+            missing.push(JsonValue::Object(row));
+        }
     }
+    if pairs.is_empty() && missing.is_empty() {
+        return Err("report requires at least one pair or missing-pair record");
+    }
+    let native = get(input, "measurement")
+        .ok()
+        .and_then(|value| text(value).ok())
+        == Some("native-dry-run");
+    let native_baseline = if native {
+        Some((
+            text(get(input, "task")?)?,
+            Metrics::read(get(input, "baseline")?)?.project(),
+        ))
+    } else {
+        None
+    };
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     for pair in pairs {
         let task = text(get(pair, "task")?)?;
-        if task.is_empty() || task.len() > 128 || !seen.insert(task) {
+        let id = get(pair, "candidateID")
+            .ok()
+            .map(candidate_id)
+            .transpose()?;
+        if task.is_empty() || task.len() > 128 || !seen.insert((task, id)) {
             return Err("report task labels must be unique, nonempty and at most 128 bytes");
         }
         let baseline = Metrics::read(get(pair, "baseline")?)?;
         let candidate = Metrics::read(get(pair, "candidate")?)?;
+        if let Some((expected_task, expected_baseline)) = &native_baseline
+            && (task != *expected_task || &baseline.project() != expected_baseline || id.is_none())
+        {
+            return Err("native measurement pair does not match its task and baseline");
+        }
+
         let mut row = JsonObject::new();
         row.insert("task".into(), JsonValue::String(task.into()));
+        if let Some(id) = id {
+            row.insert("candidateID".into(), JsonValue::String(id.into()));
+        }
         row.insert("baseline".into(), baseline.project());
         row.insert("candidate".into(), candidate.project());
         row.insert(
@@ -109,5 +171,27 @@ fn compare(input: &JsonValue) -> Result<JsonValue, &'static str> {
     output.insert("basis".into(), JsonValue::String(basis.into()));
     output.insert("improvementEstablished".into(), JsonValue::Bool(false));
     output.insert("pairs".into(), JsonValue::Array(rows));
+    output.insert("unpaired".into(), JsonValue::Array(missing));
+    if native {
+        output.insert(
+            "measurement".into(),
+            JsonValue::String("native-dry-run".into()),
+        );
+        for name in ["task", "round", "phase", "baseline"] {
+            let field = get(input, name)?;
+            let safe = match name {
+                "baseline" => Metrics::read(field)?.project(),
+                "task" if text(field)?.starts_with("harness-task-") && text(field)?.len() <= 80 => {
+                    field.clone()
+                }
+                "phase" if matches!(text(field)?, "candidate" | "verification") => field.clone(),
+                "round" if matches!(field, JsonValue::Number(n) if (1.0..=255.0).contains(n) && n.fract() == 0.0) => {
+                    field.clone()
+                }
+                _ => return Err("invalid native measurement metadata"),
+            };
+            output.insert(name.into(), safe);
+        }
+    }
     Ok(JsonValue::Object(output))
 }

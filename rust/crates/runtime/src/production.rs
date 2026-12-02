@@ -2318,7 +2318,9 @@ impl Factory {
                             self.globals.clock.clone(),
                         )),
                     },
-                ).with_composition_verification().with_operator_approvals(roots.state.clone());
+                ).with_composition_verification()
+                    .with_operator_approvals(roots.state.clone())
+                    .with_comparison_directory(harness_directory.join("comparisons"));
                 #[cfg(target_os = "linux")]
                 let engine = if prepared.disk.capabilities.allows_instruction(
                     &roots.config.join("AGENTS.md").to_string_lossy().as_ref().into(),
