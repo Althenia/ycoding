@@ -908,6 +908,8 @@ Explain that the manual keep-awake setting stays on until it is switched off or 
 
 ## Accessibility
 
+A pending request in the current Session takes precedence over a live subagent answer. Keep the child question and draft visible while disabling its answer controls, and state which request must be resolved first.
+
 Keep visible focus, semantic landmarks, named controls, meaningful contrast and selectable prose. A focus-contained dialog has one title and one Close control. Keep clear key navigation, useful screen-reader status and non-color feedback. Verify reflow and large content as well as narrow pointer layouts.
 
 ## Verification

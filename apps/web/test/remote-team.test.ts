@@ -221,6 +221,11 @@ describe("remote team facts", () => {
       await waitFor(() => test.store.state().team?.tasks[0]?.cacheHitRatio === 0.75)
       expect(test.store.state().team?.tasks[0]).toMatchObject({ question: { id: "qst_1" }, tokens: 20, cost: 0.25, contextTotal: 800, cacheRead: 3 })
       expect(test.store.state().team).toMatchObject({ shellStatus: "ready", sideChatStatus: "ready", shells: [{ id: "sh_child", ownerID: "ses_child" }, { id: "sh_check", status: "running" }], sideChats: [{ id: "ses_btw" }] })
+      const original = test.store.state().view!
+      test.store.container.setState((current) => ({ ...current, view: { ...original, requests: [{ kind: "permission", id: "perm_first", action: "write", resources: [], askedAt: 1 }] } }))
+      expect(await test.store.answerSubagent("ses_child", "qst_1", "staging")).toMatchObject({ status: "failed", message: expect.stringContaining("pending requests") })
+      expect(test.relay.requests.filter((request) => request.operation === "session.subagent.answer")).toHaveLength(0)
+      test.store.container.setState((current) => ({ ...current, view: original }))
       expect(await test.store.answerSubagent("ses_child", "qst_1", "staging")).toMatchObject({ status: "ok" })
       expect(test.store.state().team?.tasks[0]?.state).toBe("running")
       expect(await test.store.cancelSubagent("ses_child")).toMatchObject({ status: "ok" })

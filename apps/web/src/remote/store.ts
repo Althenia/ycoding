@@ -81,7 +81,7 @@ import type {
   RemoteTransportStatus,
 } from "./transport"
 import { createLatencyDiagnostics } from "./latency"
-import { boundPlacement, hasWaitingSession, sessionActivityGroup, sessionListRefreshNotice, type RemoteConnectionState } from "./view-model"
+import { boundPlacement, childQuestionBlocked, hasWaitingSession, sessionActivityGroup, sessionListRefreshNotice, type RemoteConnectionState } from "./view-model"
 import { createInteractionControl, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
@@ -3665,8 +3665,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     answerSubagent: async (childID, questionID, text) => {
       const owner = transport
       const team = container.state.team
-      if (!teamWatching || owner === undefined || team?.status !== "ready" || !team.tasks.some((task) => task.sessionID === childID && task.state === "waiting" && task.question?.id === questionID))
+      if (!teamWatching || owner === undefined || team?.status !== "ready" || !team.tasks.some((task) => task.sessionID === childID && task.state === "waiting" && task.question?.id === questionID && task.question.deferred !== true))
         return { status: "failed", message: "This subagent question is no longer pending." }
+      if (childQuestionBlocked(container.state.view, container.state.activeSessionID))
+        return { status: "failed", message: "Resolve the current Session’s pending requests before answering a subagent." }
       const rootID = team.rootID
       const token = selectionToken
       const answerKey = `${rootID}:${childID}:${questionID}`
