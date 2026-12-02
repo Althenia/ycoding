@@ -90,7 +90,7 @@ pub async fn ambient_models(
     let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
     if [&stdout, &stderr].into_iter().any(|stream| {
         std::str::from_utf8(stream).ok().is_some_and(|text| {
-            text.lines().any(|line| matches!(line.trim(),
+            text.lines().any(|line| matches!(line.trim().strip_prefix("Error: ").unwrap_or(line.trim()),
                 "Please sign in to view available models. Launch the CLI without arguments to sign in."
                 | "You are not logged into Antigravity."
             ))
@@ -106,6 +106,53 @@ pub async fn ambient_models(
         return Err(Error::CatalogUnavailable);
     }
     parse_catalog(&stdout)
+}
+
+pub async fn ambient_connection(
+    executable: &Path,
+    directory: &Path,
+) -> Result<AmbientModelCatalog, Error> {
+    let catalog = ambient_models(executable, directory).await?;
+    if catalog.models.is_empty() {
+        return Ok(catalog);
+    }
+    let mut command = Command::new(executable);
+    command
+        .args(["--settings", r#"{"modelProvider":""}"#, "usage", "--json"])
+        .current_dir(directory)
+        .env_remove("GEMINI_API_KEY");
+    let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
+    if [&stdout, &stderr].into_iter().any(|stream| {
+        std::str::from_utf8(stream).ok().is_some_and(|text| {
+            text.lines().any(|line| matches!(line.trim().strip_prefix("Error: ").unwrap_or(line.trim()),
+                "Please sign in to view available models. Launch the CLI without arguments to sign in."
+                | "You are not logged into Antigravity."
+            ))
+        })
+    }) {
+        return Err(Error::AuthenticationRequired);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&stdout).map_err(|_| Error::CatalogUnavailable)?;
+    if !success
+        || stderr.iter().any(|byte| !byte.is_ascii_whitespace())
+        || value["status"] != "SUCCESS"
+        || value["command"]["name"] != "usage"
+        || !value["command"]["data"]["groups"]
+            .as_array()
+            .is_some_and(|groups| {
+                groups.iter().any(|group| {
+                    group["buckets"].as_array().is_some_and(|buckets| {
+                        buckets.iter().any(|bucket| {
+                            bucket["id"].is_string() && bucket["remaining_fraction"].is_number()
+                        })
+                    })
+                })
+            })
+    {
+        return Err(Error::CatalogUnavailable);
+    }
+    Ok(catalog)
 }
 
 fn parse_catalog(stdout: &[u8]) -> Result<AmbientModelCatalog, Error> {
@@ -381,6 +428,49 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         assert_eq!(
             advise(&binding("personal-a", 3), "Choose a color.").await,
             Err(Error::Unavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_requires_live_account_usage_after_catalog() {
+        let fixture = Fixture::new();
+        let executable = fixture.executable(r#"
+[ "$1" = --settings ] && [ "$2" = '{"modelProvider":""}' ] && [ -z "${GEMINI_API_KEY:-}" ] || exit 2
+case "$3" in
+  models) printf 'fixture-low\tFixture (Low)\n' ;;
+  usage) [ "$4" = --json ] || exit 2; printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"fixture","remaining_fraction":0.5}]}]}}}' ;;
+  *) exit 2 ;;
+esac
+"#);
+        assert_eq!(
+            ambient_connection(&executable, &fixture.0)
+                .await
+                .unwrap()
+                .models
+                .len(),
+            1
+        );
+        let executable = fixture.executable(r#"
+case "$3" in
+ models) printf 'fixture-low\tFixture (Low)\n' ;;
+ usage) printf '%s\n' 'Error: Please sign in to view available models. Launch the CLI without arguments to sign in.' >&2; exit 1 ;;
+esac
+"#);
+        assert_eq!(
+            ambient_connection(&executable, &fixture.0).await,
+            Err(Error::AuthenticationRequired)
+        );
+        let executable = fixture.executable(
+            r#"
+case "$3" in
+ models) printf 'fixture-low\tFixture (Low)\n' ;;
+ usage) printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}' ;;
+esac
+"#,
+        );
+        assert_eq!(
+            ambient_connection(&executable, &fixture.0).await,
+            Err(Error::CatalogUnavailable)
         );
     }
 

@@ -19,7 +19,7 @@ export function query({ prompt, options }) {
   assert.deepEqual(options.skills, []);
   assert.deepEqual(options.tools, []);
   assert.equal(options.verbatimPrompts, true);
-  const suffix = directory.endsWith("1111") ? "one" : "two";
+  const suffix = readFileSync(join(directory, "account-label"), "utf8");
   const resolved = "fixture-" + suffix;
   const fallback = existsSync(join(directory, "fallback"));
   const observed = existsSync(join(directory, "observed-version"))

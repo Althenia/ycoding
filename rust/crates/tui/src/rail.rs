@@ -1083,6 +1083,13 @@ pub(crate) fn cover(base: &Line, width: usize, rail: Line, cols: usize) -> Line 
     );
     line.spans = spans;
     line.hit = base.hit.clone();
+    line.selectable = match &base.selectable {
+        terminal::SelectionArea::Text(range) => {
+            let end = range.end.min(width.saturating_sub(cols));
+            terminal::SelectionArea::Text(range.start.min(end)..end)
+        }
+        other => other.clone(),
+    };
     line.skill_dollars = base
         .skill_dollars
         .iter()

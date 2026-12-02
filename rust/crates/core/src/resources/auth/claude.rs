@@ -879,6 +879,7 @@ impl Enrollment {
             .envs(env.iter().filter(|(key, _)| !blocked_env(key)))
             .env_remove("USER")
             .env("CLAUDE_CONFIG_DIR", &directory)
+            .env("CLAUDE_CODE_FULL_SIGN_IN_LINK", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

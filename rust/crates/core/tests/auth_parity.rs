@@ -252,14 +252,20 @@ async fn exact_keychain_service_missing_only_file_fallback() {
 async fn managed_cli_isolates_environment_submits_once_and_verifies_status() {
     let root = root();
     let script = r#"import os,json,sys
-assert not any(k.startswith(('ANTHROPIC_','CLAUDE_CODE_','AWS_','GOOGLE_','AZURE_','CLAUDE_PROFILE','CLAUDE_AUTH','CLAUDE_BEDROCK','CLAUDE_VERTEX','CLAUDE_FOUNDRY')) or k in ('CLAUDE_SECURESTORAGE_CONFIG_DIR','USER') for k in os.environ)
+full_link = 'CLAUDE_CODE_FULL_SIGN_IN_LINK'
+assert not any(k.startswith(('ANTHROPIC_','CLAUDE_CODE_','AWS_','GOOGLE_','AZURE_','CLAUDE_PROFILE','CLAUDE_AUTH','CLAUDE_BEDROCK','CLAUDE_VERTEX','CLAUDE_FOUNDRY')) or k in ('CLAUDE_SECURESTORAGE_CONFIG_DIR','USER') for k in os.environ if k != full_link)
 if sys.argv[1:] == ['--version']:
+ assert full_link not in os.environ
  print('2.1.332 (Claude Code)')
  sys.exit(0)
 if sys.argv[1:] == ['--setting-sources','','auth','status']:
+ assert full_link not in os.environ
  print(json.dumps({'configDirectory':os.environ['CLAUDE_CONFIG_DIR'],'authMethod':'claude.ai','loggedIn':True}))
  sys.exit(0)
 assert sys.argv[1:] == ['--setting-sources','','auth','login','--claudeai']
+if os.environ.get(full_link) != '1':
+ print("If the browser didn't open, visit: https://claude.ai/oauth/authorize?synthetic-compact-link ",flush=True)
+ sys.exit(0)
 print("If the browser didn't open, visit: \x1b]8;;https://claude.com/cai/oauth/authorize?state=fixture\x07label\x1b]8;;\x07",flush=True)
 assert sys.stdin.readline() == 'code#state\n'
 "#;
@@ -270,12 +276,16 @@ assert sys.stdin.readline() == 'code#state\n'
         &BTreeMap::from([
             ("AWS_PROFILE".into(), "poison".into()),
             ("ANTHROPIC_API_KEY".into(), "poison".into()),
+            ("CLAUDE_CODE_FULL_SIGN_IN_LINK".into(), "0".into()),
             ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".into(), "1".into()),
             ("CLAUDE_SECURESTORAGE_CONFIG_DIR".into(), "poison".into()),
         ]),
     )
     .await
-    .unwrap();
+    .unwrap_or_else(|error| {
+        std::fs::remove_dir_all(&root).unwrap();
+        panic!("Claude enrollment must return an approved sign-in link: {error}");
+    });
     assert_eq!(
         attempt.url,
         "https://claude.com/cai/oauth/authorize?state=fixture"
@@ -303,13 +313,54 @@ assert sys.stdin.readline() == 'code#state\n'
 #[tokio::test]
 async fn managed_cli_rejects_foreign_url_empty_store_and_nonzero_exit() {
     let root = root();
-    for (url, exit) in [
-        ("https://foreign.invalid/callback", 0),
-        ("https://claude.com/callback", 0),
-        ("https://claude.com/callback", 1),
+    for (url, logged_in, exit, expected) in [
+        (
+            "https://foreign.invalid/cai/oauth/authorize",
+            true,
+            0,
+            Error::ClaudeCliLoginUnavailable,
+        ),
+        (
+            "https://claude.com/callback",
+            true,
+            0,
+            Error::ClaudeCliLoginUnavailable,
+        ),
+        (
+            "https://platform.claude.com/oauth/authorize",
+            true,
+            0,
+            Error::ClaudeCliLoginUnavailable,
+        ),
+        (
+            "https://claude.com/cai/oauth/authorize",
+            false,
+            0,
+            Error::ClaudeCliUnauthenticated,
+        ),
+        (
+            "https://claude.com/cai/oauth/authorize",
+            true,
+            1,
+            Error::Rejected,
+        ),
     ] {
+        let (method, status) = if logged_in {
+            ("claude.ai", 0)
+        } else {
+            ("none", 1)
+        };
         let script = format!(
-            "import sys\nprint(\"If the browser didn't open, visit: {url} \",flush=True)\nsys.exit({exit})"
+            r#"import json,os,sys
+if sys.argv[1:] == ['--version']:
+ print('2.1.332 (Claude Code)')
+ sys.exit(0)
+if sys.argv[1:] == ['--setting-sources','','auth','status']:
+ print(json.dumps({{'configDirectory':os.environ['CLAUDE_CONFIG_DIR'],'authMethod':'{method}','loggedIn':{status} == 0}}))
+ sys.exit({status})
+print("If the browser didn't open, visit:\n{url}",flush=True)
+sys.exit({exit})
+"#
         );
         let result = claude::Enrollment::start(
             claude::Source::new(root.clone(), None).unwrap(),
@@ -317,8 +368,10 @@ async fn managed_cli_rejects_foreign_url_empty_store_and_nonzero_exit() {
             &BTreeMap::new(),
         )
         .await;
-        if let Ok(mut attempt) = result {
-            assert!(attempt.wait().await.is_err());
+        if expected == Error::ClaudeCliLoginUnavailable {
+            assert_eq!(result.unwrap_err(), expected);
+        } else {
+            assert_eq!(result.unwrap().wait().await.unwrap_err(), expected);
         }
     }
     std::fs::remove_dir_all(root).unwrap();

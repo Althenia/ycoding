@@ -330,6 +330,13 @@ pub(crate) fn splice(base: &Line, width: usize, popup: Line, cols: usize) -> Lin
         base.ink,
     );
     line.spans = spans;
+    line.selectable = match &base.selectable {
+        crate::terminal::SelectionArea::Text(range) => {
+            let end = range.end.min(width);
+            crate::terminal::SelectionArea::Text(range.start.max(cols).min(end)..end)
+        }
+        other => other.clone(),
+    };
     line.skill_dollars = base
         .skill_dollars
         .iter()

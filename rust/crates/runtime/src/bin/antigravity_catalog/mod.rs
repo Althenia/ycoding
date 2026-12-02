@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use ycoding_core::{
-    tools::builtin::antigravity::{Error, ambient_models},
+    tools::builtin::antigravity::{Error, ambient_connection},
     ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, stringify_json},
 };
 
@@ -44,7 +44,7 @@ async fn discover(path: &OsStr, home: Option<&Path>) -> JsonValue {
     let Some(home) = home.filter(|home| home.is_absolute()) else {
         return unavailable("home_directory");
     };
-    let catalog = match ambient_models(&executable, home).await {
+    let catalog = match ambient_connection(&executable, home).await {
         Ok(catalog) => catalog,
         Err(error) => {
             return unavailable(match error {

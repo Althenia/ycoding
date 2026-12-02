@@ -54,22 +54,28 @@ impl Selection {
     fn row_bounds(
         &self,
         row: usize,
+        line: &terminal::Line,
         cells: &[(crossterm::style::ContentStyle, String)],
     ) -> Range<usize> {
+        let allowed = match (&line.selectable, self.dialog) {
+            (terminal::SelectionArea::Text(range), false) => range.clone(),
+            (terminal::SelectionArea::None, false) => return 0..0,
+            _ => self.columns.clone(),
+        };
         let (start, end) = self.bounds();
         let mut first = if row == start.0 {
             start.1
         } else {
             self.columns.start
         }
-        .max(self.columns.start)
+        .max(self.columns.start.max(allowed.start))
         .min(cells.len());
         let mut last = if row == end.0 {
             end.1.saturating_add(1)
         } else {
             self.columns.end
         }
-        .min(self.columns.end)
+        .min(self.columns.end.min(allowed.end))
         .min(cells.len());
         if !self.dialog {
             while first < last
@@ -85,10 +91,14 @@ impl Selection {
                 last -= 1;
             }
         }
-        while first > self.columns.start && first < cells.len() && cells[first].1.is_empty() {
+        while first > self.columns.start.max(allowed.start)
+            && first < cells.len()
+            && cells[first].1.is_empty()
+        {
             first -= 1;
         }
-        while last < self.columns.end.min(cells.len()) && cells[last].1.is_empty() {
+        while last < self.columns.end.min(allowed.end).min(cells.len()) && cells[last].1.is_empty()
+        {
             last += 1;
         }
         first..last.max(first)
@@ -101,9 +111,10 @@ impl Selection {
             .iter()
             .enumerate()
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
+            .filter(|(_, line)| self.dialog || line.selectable != terminal::SelectionArea::None)
             .map(|(row, line)| {
                 let cells = terminal::cells(line, self.frame.width);
-                let range = self.row_bounds(row, &cells);
+                let range = self.row_bounds(row, line, &cells);
                 let (first, last) = (range.start, range.end);
                 let text = if first < last {
                     cells[first..last]
@@ -138,7 +149,7 @@ impl Selection {
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
         {
             let mut cells = terminal::cells(line, frame.width);
-            let range = self.row_bounds(row, &cells);
+            let range = self.row_bounds(row, line, &cells);
             for (style, _) in cells.iter_mut().take(range.end).skip(range.start) {
                 style.background_color = Some(Color::DarkGrey);
                 style.foreground_color = Some(Color::White);
@@ -217,5 +228,58 @@ mod tests {
             selected.update(0, 7);
             assert_eq!(selected.text(), "$skill");
         }
+    }
+
+    #[test]
+    fn overlay_keeps_text_bounds_and_dialog_selection_remains_unrestricted() {
+        let mut line = Line::new("│ hello │", Ink::Normal);
+        line.selectable = terminal::SelectionArea::Text(2..7);
+        let mut popup = Line::new("  ", Ink::Normal);
+        popup.spans = terminal::cells(&popup, 2);
+        let mut rail = Line::new("   ", Ink::Normal);
+        rail.spans = terminal::cells(&rail, 3);
+        for line in [
+            crate::slash::splice(&line, 12, popup, 2),
+            crate::rail::cover(&line, 12, rail, 3),
+        ] {
+            let frame = Frame {
+                width: 12,
+                lines: vec![line],
+                cursor: None,
+            };
+            let mut selected = Selection::new(frame, 0, 0, false);
+            selected.update(0, 11);
+            assert_eq!(selected.text(), "hello");
+        }
+        let mut line = Line::new("│ hello │", Ink::Normal);
+        line.selectable = terminal::SelectionArea::Text(2..7);
+        let frame = Frame {
+            width: 12,
+            lines: vec![line],
+            cursor: None,
+        };
+        let mut dialog = Selection::new(frame, 0, 0, true);
+        dialog.update(0, 8);
+        assert_eq!(dialog.text(), "│ hello │");
+    }
+
+    #[test]
+    fn structural_rows_are_skipped_but_empty_text_rows_are_copied() {
+        let mut border = Line::new("╭────╮", Ink::Normal);
+        border.selectable = terminal::SelectionArea::None;
+        let mut first = Line::new("│ one │", Ink::Normal);
+        first.selectable = terminal::SelectionArea::Text(2..5);
+        let mut empty = Line::new("│     │", Ink::Normal);
+        empty.selectable = terminal::SelectionArea::Text(2..2);
+        let mut last = Line::new("│ two │", Ink::Normal);
+        last.selectable = terminal::SelectionArea::Text(2..5);
+        let frame = Frame {
+            width: 8,
+            lines: vec![border.clone(), first, empty, last, border],
+            cursor: None,
+        };
+        let mut selected = Selection::new(frame, 0, 0, false);
+        selected.update(4, 7);
+        assert_eq!(selected.text(), "one\n\ntwo");
     }
 }

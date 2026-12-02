@@ -14,10 +14,19 @@ const localValue = (name, defaults) => existsSync(join(directory, name))
 const version = localValue("version", "2.1.332");
 if (args[0] === "--version") {
   console.log(version + " (Claude Code)");
+} else if (args[2] === "auth" && args[3] === "login") {
+  assert.deepEqual(args, ["--setting-sources", "", "auth", "login", "--claudeai"]);
+  assert.equal(process.env.CLAUDE_CODE_FULL_SIGN_IN_LINK, "1");
+  console.log("Sign in at:\nhttps://claude.com/cai/oauth/authorize?state=fixture");
+  for await (const code of createInterface({ input: process.stdin })) {
+    assert.ok(code === "one#fixture" || code === "two#fixture");
+    writeFileSync(join(directory, "account-label"), code.split("#")[0]);
+    process.exit(0);
+  }
 } else if (args[0] === "--setting-sources") {
   assert.deepEqual(args, ["--setting-sources", "", "auth", "status"]);
   const loggedIn = process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST === undefined &&
-    !existsSync(join(directory, "signed-out"));
+    existsSync(join(directory, "account-label")) && !existsSync(join(directory, "signed-out"));
   send({
     configDirectory: directory.normalize("NFC"),
     authMethod: localValue("auth-method", loggedIn ? "claude.ai" : "none"),
@@ -32,7 +41,7 @@ if (args[0] === "--version") {
   assert.ok(args.includes("--strict-mcp-config"));
   assert.ok(args.includes("--disable-slash-commands"));
   assert.equal(process.env.ANTHROPIC_API_KEY, undefined);
-  const suffix = directory.endsWith("1111") ? "one" : "two";
+  const suffix = readFileSync(join(directory, "account-label"), "utf8");
   const resolved = "fixture-" + suffix;
   let toolHook;
   let toolsRequested = false;

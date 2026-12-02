@@ -3477,6 +3477,69 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_user_selection_excludes_bubble_decoration() {
+        let mut app = crate::browse::sample();
+        let source = "Literal │ ─ ╭ 😀 text followed by enough words to wrap across the user bubble boundary.";
+        app.transcript.messages = vec![
+            json!({"id":"user","type":"user","text":source,"time":{"created":1,"consumed":1}}),
+        ];
+        let frame = frame(&app, (70, 30));
+        let top = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains('╭'))
+            .unwrap();
+        let bottom = frame
+            .lines
+            .iter()
+            .enumerate()
+            .skip(top + 1)
+            .find(|(_, line)| line.text.contains('╰'))
+            .unwrap()
+            .0;
+        assert!(bottom > top + 2);
+        let mut selection = crate::text_selection::Selection::new(frame.clone(), top, 0, false);
+        let mut hover = frame.clone();
+        selection.highlight(&mut hover);
+        assert_eq!(hover, frame);
+        selection.update(bottom, 69);
+        let copy = selection.text();
+        assert_eq!(copy.lines().collect::<Vec<_>>().join(" "), source);
+        let mut painted = frame.clone();
+        selection.highlight(&mut painted);
+        let mut display =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 30)).unwrap();
+        display
+            .draw(|target| terminal::render_screen(target, &painted, false))
+            .unwrap();
+        let buffer = display.backend().buffer();
+        let top_cells = terminal::cells(&frame.lines[top], 70);
+        let left = top_cells
+            .iter()
+            .position(|(_, glyph)| glyph == "╭")
+            .unwrap();
+        let right = top_cells
+            .iter()
+            .position(|(_, glyph)| glyph == "╮")
+            .unwrap();
+        for (row, line) in painted.lines.iter().enumerate().take(bottom + 1).skip(top) {
+            let cells = terminal::cells(line, 70);
+            for (index, (style, _)) in cells.iter().enumerate() {
+                if row == top || row == bottom || index <= left + 1 || index >= right - 1 {
+                    assert_ne!(
+                        style.background_color,
+                        Some(crossterm::style::Color::DarkGrey)
+                    );
+                    assert_ne!(
+                        buffer.cell((index as u16, row as u16)).unwrap().bg,
+                        ratatui::style::Color::DarkGray
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn recall_and_neighboring_tool_share_activity_spacing() {
         let mut app = crate::browse::sample();
         app.transcript.messages = vec![

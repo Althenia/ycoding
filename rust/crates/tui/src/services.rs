@@ -32,6 +32,7 @@ const REMOTE_HINT: &str =
     "Run `ycoding service set hostname 0.0.0.0` to access the service remotely.";
 
 pub(crate) struct State {
+    pub antigravity_models: Vec<Value>,
     isolated_browser_serial: u64,
     browser_start_cancel: Option<(BrowserOrigin, Instant)>,
     pub keep_awake: Option<Value>,
@@ -50,6 +51,7 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            antigravity_models: Vec::new(),
             isolated_browser_serial: 0,
             browser_start_cancel: None,
             keep_awake: None,
@@ -807,7 +809,10 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
         Command::Dots => (Dialog::Dots(Box::default()), vec![Request::DotsGet]),
         Command::Pair => (Dialog::Pair(Pair::Loading), vec![Request::Server]),
         Command::Connect => (
-            Dialog::Connect(Box::default()),
+            Dialog::Connect(Box::new(crate::connect::Connect {
+                cli_connected: !app.services.antigravity_models.is_empty(),
+                ..Default::default()
+            })),
             vec![Request::Connect(crate::connect::Request::Load)],
         ),
         Command::KeepAwake => return keep_awake(app),
@@ -3718,7 +3723,7 @@ mod tests {
             assert!(!frame.contains("Add profile") && !frame.contains("API key"));
             use crate::connect::{
                 Response::Antigravity,
-                catalog::{Failure, Result, decode},
+                catalog::{Result, decode},
             };
             settle(
                 &mut app,
@@ -3732,12 +3737,9 @@ mod tests {
             );
             let frame = render(&app, size);
             assert!(
-                frame.contains("Fixture High") && frame.contains("fixture-high"),
+                frame.contains("Connected") && !frame.contains("Fixture High"),
                 "{frame}"
             );
-            assert!(matches!(key(&mut app, Key::Down, size), Next::None));
-            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
-            assert!(render(&app, size).contains("Fixture High"));
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
@@ -3747,19 +3749,22 @@ mod tests {
             else {
                 panic!("expected catalog reload")
             };
+            assert!(app.services.antigravity_models.is_empty());
             settle(
                 &mut app,
                 Response::Connect(Antigravity(
                     ticket.clone(),
-                    Result::Unavailable(Failure::Unknown),
+                    decode(json!({"status":"ready","models":[{"slug":"stale-low","label":"Stale (Low)"}]})).unwrap(),
                 )),
             );
             assert!(render(&app, size).contains("Loading local models"));
+            assert!(app.services.antigravity_models.is_empty());
             settle(
                 &mut app,
                 Response::Connect(Antigravity(current.clone(), Result::Missing)),
             );
             assert!(render(&app, size).contains("agy was not found"));
+            assert!(app.services.antigravity_models.is_empty());
             assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             for (wire, visible) in [
@@ -3823,6 +3828,84 @@ mod tests {
                 assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             }
         }
+    }
+
+    #[test]
+    fn antigravity_connection_survives_reopening_the_service_picker() {
+        let mut app = opened(Command::Connect, SIZE);
+        settle(&mut app, integrations());
+        keys(
+            &mut app,
+            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        key(&mut app, Key::Enter, SIZE);
+        let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+            panic!("missing CLI check")
+        };
+        let [Request::Connect(crate::connect::Request::Antigravity(ticket))] = &requests[..] else {
+            panic!("missing CLI request")
+        };
+        settle(&mut app, Response::Connect(crate::connect::Response::Antigravity(ticket.clone(), crate::connect::catalog::decode(json!({"status":"ready","models":[{"slug":"fixture-low","label":"Fixture (Low)"},{"slug":"fixture-high","label":"Fixture (High)"}]})).unwrap())));
+        let connected = render(&app, SIZE);
+        assert!(connected.contains("Connected"), "{connected}");
+        key(&mut app, Key::Escape, SIZE);
+        key(&mut app, Key::Escape, SIZE);
+        let root = render(&app, SIZE);
+        assert!(
+            root.contains("Linked · agy") && root.contains("✓"),
+            "{root}"
+        );
+        key(&mut app, Key::Escape, SIZE);
+        crate::services::open(&mut app, Command::Connect);
+        settle(&mut app, integrations());
+        let reopened = render(&app, SIZE);
+        assert!(
+            reopened.contains("Linked · agy") && reopened.contains("✓"),
+            "{reopened}"
+        );
+        app.modal = Modal::Models {
+            selected: 0,
+            filter: crate::terminal::Editor::default(),
+            stage: crate::model::Stage::List,
+        };
+        let panel = crate::model::panel(&app, SIZE).unwrap();
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("All Models") && text.contains("Fixture"),
+            "{text}"
+        );
+        for ch in "fixture".chars() {
+            app.press(Key::Char(ch), SIZE);
+        }
+        let panel = crate::model::panel(&app, SIZE).unwrap();
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Fixture") && text.contains("not runnable"),
+            "{text}"
+        );
+        app.press(Key::Enter, SIZE);
+        let panel = crate::model::panel(&app, SIZE).unwrap();
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Low") && text.contains("High"), "{text}");
+        let previous = app.preferred_models.clone();
+        app.press(Key::Enter, SIZE);
+        assert_eq!(app.preferred_models, previous);
     }
 
     #[test]

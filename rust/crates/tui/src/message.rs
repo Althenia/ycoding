@@ -807,7 +807,9 @@ pub(crate) fn user(
     let mut top = frame.canvas();
     edge(&mut top, "╭", "╮");
     top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
-    frame.lines.push(top.line());
+    let mut top = top.line();
+    top.selectable = terminal::SelectionArea::None;
+    frame.lines.push(top);
     for row in rows {
         let mut canvas = frame.canvas();
         edge(&mut canvas, "│", "│");
@@ -821,13 +823,17 @@ pub(crate) fn user(
             column += terminal::cell_width(text);
         }
         let mut line = canvas.line();
+        let start = left + 2 + ORIGIN;
+        line.selectable = terminal::SelectionArea::Text(start..start + glyph_width(&row));
         terminal::highlight_skills(&mut line, ranges, 0, width);
         frame.lines.push(line);
     }
     if !chips.is_empty() {
         let mut blank = frame.canvas();
         edge(&mut blank, "│", "│");
-        frame.lines.push(blank.line());
+        let mut blank = blank.line();
+        blank.selectable = terminal::SelectionArea::None;
+        frame.lines.push(blank);
         let mut canvas = frame.canvas();
         edge(&mut canvas, "│", "│");
         let mut x = 0;
@@ -835,7 +841,9 @@ pub(crate) fn user(
             let chip_width = terminal::cell_width(&terminal::safe(&kind))
                 + terminal::cell_width(&terminal::safe(&name));
             if x > 0 && x + 1 + chip_width > inner {
-                frame.lines.push(canvas.line());
+                let mut chip = canvas.line();
+                chip.selectable = terminal::SelectionArea::None;
+                frame.lines.push(chip);
                 canvas = frame.canvas();
                 edge(&mut canvas, "│", "│");
                 x = 0;
@@ -865,12 +873,16 @@ pub(crate) fn user(
             canvas.put(left + 2 + x, &name, SUBDUED, false);
             x += name_width;
         }
-        frame.lines.push(canvas.line());
+        let mut chip = canvas.line();
+        chip.selectable = terminal::SelectionArea::None;
+        frame.lines.push(chip);
     }
     let mut bottom = frame.canvas();
     edge(&mut bottom, "╰", "╯");
     bottom.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
-    frame.lines.push(bottom.line());
+    let mut bottom = bottom.line();
+    bottom.selectable = terminal::SelectionArea::None;
+    frame.lines.push(bottom);
     let mut status = frame.canvas();
     let action = if receipt.retry { " · Retry send" } else { "" };
     let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
@@ -884,7 +896,9 @@ pub(crate) fn user(
     if receipt.retry {
         status.put(action_start, action, INFO, false);
     }
-    frame.lines.push(status.line());
+    let mut status = status.line();
+    status.selectable = terminal::SelectionArea::None;
+    frame.lines.push(status);
     if root {
         frame.blank();
         frame.blank();

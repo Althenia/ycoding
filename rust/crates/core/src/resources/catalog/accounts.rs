@@ -248,7 +248,10 @@ impl AccountCatalog {
             if !catalog.provider_permitted(&provider::Id(integration.into())) {
                 continue;
             }
-            if auth::claude::ensure_inference_profile(selected).is_err() {
+            if matches!(
+                auth::claude::ensure_inference_profile(selected),
+                Err(credential::Error::ClaudeCliUnavailable)
+            ) {
                 let provider_id = provider::Id(integration.into());
                 let record = baseline
                     .providers
@@ -275,7 +278,10 @@ impl AccountCatalog {
                         providers: vec![record],
                     });
                 } else {
-                    diagnostics.push(DiscoveryDiagnostic { provider_id });
+                    tracing::warn!(
+                        provider = integration,
+                        "Claude Code profile models unavailable"
+                    );
                 }
                 continue;
             }

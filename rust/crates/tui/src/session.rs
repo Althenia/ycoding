@@ -554,7 +554,7 @@ enum Reply {
     Changes(io::Result<Vec<Value>>),
     Autonomy(io::Result<Value>),
     AutonomyDefaults(u64, io::Result<Value>),
-    Models(io::Result<Vec<Value>>),
+    Models(io::Result<crate::model::ProviderCatalog>),
     ProviderModels(u64, io::Result<crate::model::ProviderCatalog>),
     Terminals(io::Result<Vec<Value>>),
     Shells(u64, io::Result<Vec<shell::Shell>>),
@@ -3122,13 +3122,14 @@ impl App {
                 stage,
                 selected,
             } => {
-                use crate::model::{Pick, Stage, options};
-                let choices = options(
+                use crate::model::{Pick, Stage, options_with_cli};
+                let choices = options_with_cli(
                     &self.models,
                     stage,
                     &filter.text(),
                     self.actions.models.as_ref(),
                     &self.providers,
+                    &self.services.antigravity_models,
                 );
                 match key {
                     Key::Escape => self.modal = Modal::None,
@@ -3153,12 +3154,14 @@ impl App {
                         if let Some(choice) = choices.get(*selected) {
                             match &choice.pick {
                                 Pick::Model(model) => {
-                                    crate::cycle::toggle_favorite(self, model, None)
+                                    if model["agy"] != true {
+                                        crate::cycle::toggle_favorite(self, model, None)
+                                    }
                                 }
                                 Pick::Profile(model, profile) => {
                                     crate::cycle::toggle_favorite(self, model, profile.as_deref());
                                 }
-                                Pick::Selection(_) => {}
+                                Pick::Selection(_) | Pick::CliOption(_) => {}
                             }
                         }
                         return Action::None;
@@ -3181,6 +3184,22 @@ impl App {
                         {
                             let selection = match choice {
                                 Pick::Model(model) => {
+                                    if model["agy"] == true {
+                                        if model["variants"]
+                                            .as_array()
+                                            .is_some_and(|variants| !variants.is_empty())
+                                        {
+                                            *stage = Stage::Variant(model, None);
+                                            *selected = 0;
+                                            filter.clear();
+                                        } else {
+                                            self.status(
+                                                "agy model execution is unavailable in YCoding",
+                                                true,
+                                            );
+                                        }
+                                        return Action::None;
+                                    }
                                     let current = self
                                         .preferred_models
                                         .get(&self.id)
@@ -3216,6 +3235,13 @@ impl App {
                                     }
                                 }
                                 Pick::Selection(r) => Some(r),
+                                Pick::CliOption(_) => {
+                                    self.status(
+                                        "agy model execution is unavailable in YCoding",
+                                        true,
+                                    );
+                                    return Action::None;
+                                }
                             };
                             *selected = 0;
                             filter.clear();
@@ -6452,7 +6478,7 @@ async fn connected(
                         }
                     }
                     Reply::Models(result)=>if matches!(app.modal,Modal::Models{..}) {
-                        match result {Ok(items)=>app.models=items,Err(error)=>app.status(error.to_string(),true)}
+                        match result {Ok(catalog)=>{app.models=catalog.models;app.providers=catalog.providers},Err(error)=>app.status(error.to_string(),true)}
                     },
                     Reply::Terminals(result)=>if matches!(app.modal,Modal::Terminals(_)) {
                         match result {Ok(items)=>app.terminals=items,Err(error)=>app.status(error.to_string(),true)}
@@ -6741,7 +6767,7 @@ async fn connected(
                         },
                         Action::Models=>{
                             let client=client.clone();let place=app.location.clone();
-                            jobs.spawn(async move {Reply::Models(wire::read(&client,"model.list",Scope::Location(place),json!({"query":{}})).await.and_then(|mut v|v["data"].as_array_mut().map(std::mem::take).ok_or_else(||io::Error::other("Invalid model catalog"))))});
+                            jobs.spawn(async move {Reply::Models(crate::model::refresh_provider_catalog(&client,&place).await)});
                         }
                         Action::Terminals=>if let Some(owner)=app.id.clone(){
                             let location=app.location.clone();let client=client.clone();

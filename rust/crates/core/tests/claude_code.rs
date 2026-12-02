@@ -252,11 +252,16 @@ esac
 async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::{
-        auth::integration::Registry,
+        auth::integration::{Event, Registry},
         catalog::{AccountCatalog, Catalog},
+        config::{Configuration, LoadOptions, Roots},
         generate,
     };
-    use ycoding_schema::model::{ProfileName, Ref};
+    use ycoding_schema::{
+        connection::{CredentialKind, CredentialStatus, Info},
+        integration::Inputs,
+        model::{ProfileName, Ref},
+    };
 
     let node = std::env::var_os("PATH")
         .into_iter()
@@ -266,9 +271,6 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         .expect("Node.js is required for the Claude Agent fixture");
     let profiles = Profiles::new();
     let root = profiles.0.canonicalize().unwrap();
-    for id in [A, B] {
-        std::fs::create_dir(root.join(id)).unwrap();
-    }
     let cli_script = root.join("cli.mjs");
     std::fs::write(&cli_script, include_str!("fixtures/claude_agent/cli.mjs")).unwrap();
     let executable = root.join("claude");
@@ -321,31 +323,158 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         )
         .await
         .unwrap();
-    let one = selected(&credentials, A, "One").await;
-    let two = selected(&credentials, B, "Two").await;
-    let saved = credentials.all().unwrap();
-    let provider = provider::Id("anthropic".into());
+    let accounts_host = host(&store, accounts.clone(), credentials.clone());
+    let registry = Registry::prepared(
+        credentials.clone(),
+        env.clone(),
+        Default::default(),
+        Some(accounts_host.clone()),
+    );
     let snapshot =
         include_str!("../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json")
             .replace(r#""name": "Anthropic""#, r#""name": "Claude""#);
     let source = parse_json(&snapshot).unwrap();
-    let mut catalog = Catalog::new(models_dev::normalize(&source).unwrap());
+    let endpoints = Catalog::new(models_dev::normalize(&source).unwrap());
+    let implementation = accounts.implementation(vec![executable.display().to_string()], env);
+    let _enroll = registry
+        .transform(move |draft| {
+            draft.register_endpoints(&endpoints);
+            draft.oauth(implementation.clone());
+        })
+        .unwrap();
+    let mut events = registry.subscribe();
+    let anthropic = ycoding_schema::LosslessString::from("anthropic");
+    for (name, code) in [("One", "one#fixture"), ("Two", "two#fixture")] {
+        let attempt = registry
+            .connect(
+                anthropic.clone(),
+                "claude-code".into(),
+                Inputs(Default::default()),
+                Some(name.into()),
+                0,
+            )
+            .await
+            .unwrap();
+        registry
+            .complete(&anthropic, &attempt.attempt_id, Some(code), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event != Event::Updated {
+                        break event;
+                    }
+                }
+            })
+            .await
+            .unwrap(),
+            Event::ConnectionUpdated(anthropic.clone())
+        );
+    }
+    let integration = registry.get(&anthropic).unwrap().unwrap();
+    assert_eq!(integration.name.as_str(), Some("Anthropic"));
+    let saved = credentials.all().unwrap();
+    let linked = |name: &str, active: bool| {
+        let selected = saved
+            .iter()
+            .find(|info| info.label().as_str() == Some(name))
+            .unwrap();
+        assert!(integration.connections.iter().any(|connection| matches!(
+            connection,
+            Info::Credential(info) if &info.id.0 == selected.id() && info.label == name.into()
+                && info.active == active && info.kind == Some(CredentialKind::Oauth)
+                && info.status == Some(CredentialStatus::Connected)
+        )));
+        let secret = selected.secret().domain().unwrap();
+        let source = claude::credential_source(&secret).unwrap();
+        let directory = claude::profile_directory(&root, source).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.join("account-label")).unwrap(),
+            name.to_ascii_lowercase()
+        );
+        (selected, directory)
+    };
+    let (one, first_directory) = linked("One", false);
+    let (two, second_directory) = linked("Two", true);
+    assert_ne!(first_directory, second_directory);
+    let provider = provider::Id("anthropic".into());
+    let discovery = models_dev::Service::new(models_dev::Options {
+        source: "offline".into(),
+        cache: root.join("catalog.json"),
+        file: None,
+        bundled: Some(source),
+        fetch: false,
+        user_agent: "fixture".into(),
+    })
+    .unwrap();
+    let configuration = Configuration::load(LoadOptions {
+        directory: root.clone(),
+        roots: Roots::development(&root).unwrap(),
+        project: false,
+        file: None,
+        content: Some(serde_json::json!({
+            "providers": { "anthropic": { "settings": { "baseURL": format!("{}/v1", fixture.endpoint) } } }
+        }).to_string()),
+        env: Default::default(),
+    })
+    .unwrap();
+    let mut inventory = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+    inventory.claude = Some(accounts.clone());
+    let catalog = Catalog::compose_current(
+        &discovery,
+        &configuration,
+        &credentials,
+        &mut inventory,
+        100,
+        true,
+    )
+    .await
+    .unwrap()
+    .catalog;
     assert_eq!(
         catalog.provider(&provider).unwrap().name.as_str(),
         Some("Anthropic")
     );
-    catalog.configure(&[parse_json(&serde_json::json!({
-        "providers": { "anthropic": { "settings": { "baseURL": format!("{}/v1", fixture.endpoint) } } }
-    }).to_string()).unwrap()]).unwrap();
-    let mut inventory = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
-    inventory.claude = Some(accounts.clone());
-    assert!(
-        inventory
-            .reconcile(&mut catalog, &credentials, 100, true)
-            .await
+    let available = catalog.available(&saved);
+    let shared = available
+        .iter()
+        .filter(|model| model.provider_id == provider && model.id == "fixture".into())
+        .collect::<Vec<_>>();
+    assert_eq!(shared.len(), 1);
+    let routes = |model: &ycoding_schema::model::Info| {
+        model
+            .profiles
+            .as_ref()
             .unwrap()
-            .is_empty()
+            .iter()
+            .map(|profile| {
+                (
+                    profile.name.0.clone(),
+                    (profile.active, profile.variants.clone().unwrap()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        routes(shared[0]),
+        BTreeMap::from([
+            ("One".into(), (false, vec!["high".into()])),
+            ("Two".into(), (true, vec!["low".into()])),
+        ])
     );
+    assert!(!shared[0].enabled);
+    for (id, profile, active) in [("fixture-one", "One", false), ("fixture-two", "Two", true)] {
+        let model = available
+            .iter()
+            .find(|model| model.provider_id == provider && model.id == id.into())
+            .unwrap();
+        assert_eq!(
+            routes(model),
+            BTreeMap::from([(profile.into(), (active, vec![]))])
+        );
+    }
     let get = |profile: &str, id: &str| {
         catalog.get(
             &provider,
@@ -359,15 +488,67 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     assert!(get("API", "fixture").is_none());
     assert!(get("API", "claude-budget").is_some());
     assert!(get("One", "claude-budget").is_none());
-    assert!(!root.join(A).join("prompt").exists());
-    assert!(!root.join(B).join("prompt").exists());
-
-    let accounts_host = host(&store, accounts, credentials.clone());
-    let registry = Registry::prepared(
-        credentials.clone(),
-        env,
-        Default::default(),
-        Some(accounts_host.clone()),
+    assert!(!first_directory.join("prompt").exists());
+    assert!(!second_directory.join("prompt").exists());
+    std::fs::write(second_directory.join("signed-out"), "").unwrap();
+    let partial = Catalog::compose_current(
+        &discovery,
+        &configuration,
+        &credentials,
+        &mut inventory,
+        101,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(partial.diagnostics.is_empty());
+    let partial = partial.catalog.available(&saved);
+    let shared = partial
+        .iter()
+        .find(|model| model.provider_id == provider && model.id == "fixture".into())
+        .unwrap();
+    assert_eq!(
+        routes(shared),
+        BTreeMap::from([("One".into(), (false, vec!["high".into()]))])
+    );
+    assert!(
+        partial
+            .iter()
+            .any(|model| model.provider_id == provider && model.id == "claude-budget".into())
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|model| model.provider_id == provider && model.id == "fixture-two".into())
+    );
+    std::fs::remove_file(second_directory.join("signed-out")).unwrap();
+    let mut without_sdk = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+    without_sdk.claude = Some(profiles.store(&fixture.endpoint));
+    let without_sdk = Catalog::compose_current(
+        &discovery,
+        &configuration,
+        &credentials,
+        &mut without_sdk,
+        102,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(without_sdk.diagnostics.is_empty());
+    let available = without_sdk.catalog.available(&saved);
+    assert!(
+        available
+            .iter()
+            .any(|model| model.provider_id == provider && model.id == "claude-budget".into())
+    );
+    assert!(
+        !available
+            .iter()
+            .any(|model| model.provider_id == provider && model.id == "fixture".into())
+    );
+    assert_eq!(
+        registry.get(&anthropic).unwrap().unwrap().connections,
+        integration.connections
     );
     let service = generate::Service {
         models: Arc::new(model::Resolver::new(catalog.clone())),
@@ -389,18 +570,18 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         })
     };
     assert!(generate("Two", "high").await.is_err());
-    assert!(!root.join(B).join("prompt").exists());
+    assert!(!second_directory.join("prompt").exists());
     assert_eq!(generate("One", "high").await.unwrap().as_str(), Some("one"));
     assert_eq!(generate("Two", "low").await.unwrap().as_str(), Some("two"));
     assert_eq!(
-        std::fs::read_to_string(root.join(A).join("prompt")).unwrap(),
+        std::fs::read_to_string(first_directory.join("prompt")).unwrap(),
         "/fixture @file"
     );
     assert_eq!(
-        std::fs::read_to_string(root.join(B).join("prompt")).unwrap(),
+        std::fs::read_to_string(second_directory.join("prompt")).unwrap(),
         "/fixture @file"
     );
-    std::fs::write(root.join(B).join("fallback"), "").unwrap();
+    std::fs::write(second_directory.join("fallback"), "").unwrap();
     assert!(generate("Two", "low").await.is_err());
     assert!(fixture.requests.lock().unwrap().is_empty());
 
@@ -409,8 +590,8 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         model::from_catalog_model_with_claude(&info, None, Some(&api), Some(&accounts_host))
             .is_err()
     );
-    assert_eq!(credentials.current_account(&one).unwrap().id(), one.id());
-    assert_eq!(credentials.current_account(&two).unwrap().id(), two.id());
+    assert_eq!(credentials.current_account(one).unwrap().id(), one.id());
+    assert_eq!(credentials.current_account(two).unwrap().id(), two.id());
 
     use ycoding_core::session::{run_coordinator::Coordinator, store::Service};
     let (local, _, tools) = runner_fixture(
@@ -442,7 +623,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
                 .await
         }
     };
-    let profile = root.join(A);
+    let profile = first_directory;
     let disabled_cli = root.join("claude-disabled");
     std::fs::rename(&executable, &disabled_cli).unwrap();
     let missing = select().await.unwrap_err();
@@ -1840,6 +2021,98 @@ async fn runner_exchanges_stored_cursor_api_key_before_route_authentication() {
 }
 
 #[tokio::test]
+async fn anthropic_configured_catalog_and_api_key_failures_still_block_publication() {
+    use ycoding_core::resources::{
+        catalog::{AccountCatalog, Catalog},
+        config::{Configuration, LoadOptions, Roots},
+    };
+
+    let profiles = Profiles::new();
+    let fixture = Fixture::new(vec![(503, "fixture", "fixture")]).await;
+    let store = support::store();
+    let credentials = credential::Service::new(store.client());
+    let discovery = models_dev::Service::new(models_dev::Options {
+        source: "offline".into(),
+        cache: profiles.0.join("catalog.json"),
+        file: None,
+        bundled: Some(
+            parse_json(include_str!(
+                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        ),
+        fetch: false,
+        user_agent: "fixture".into(),
+    })
+    .unwrap();
+    let options = LoadOptions {
+        directory: profiles.0.clone(),
+        roots: Roots::development(&profiles.0).unwrap(),
+        project: false,
+        file: None,
+        content: None,
+        env: Default::default(),
+    };
+    let configured = Configuration::load(LoadOptions {
+        content: Some(
+            serde_json::json!({"providers":{"anthropic":{
+                "catalog":{"source":"openai-models"},
+                "settings":{"baseURL":format!("{}/v1", fixture.endpoint)}
+            }}})
+            .to_string(),
+        ),
+        ..options.clone()
+    })
+    .unwrap();
+    let mut accounts = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+    assert!(matches!(
+        Catalog::compose_current(
+            &discovery,
+            &configured,
+            &credentials,
+            &mut accounts,
+            100,
+            true
+        )
+        .await,
+        Err(models_dev::Error::Request)
+    ));
+    assert!(matches!(
+        fixture.requests.lock().unwrap().as_slice(),
+        [request] if request.starts_with("GET /v1/models ")
+    ));
+
+    credentials
+        .create(
+            "key".into(),
+            "anthropic".into(),
+            Some("API".into()),
+            ycoding_store::resources::Secret::new(
+                parse_json(r#"{"type":"key","key":"\uD800"}"#).unwrap(),
+            )
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let configuration = Configuration::load(options).unwrap();
+    assert!(matches!(
+        Catalog::compose_current(
+            &discovery,
+            &configuration,
+            &credentials,
+            &mut accounts,
+            101,
+            true
+        )
+        .await,
+        Err(models_dev::Error::Request)
+    ));
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn account_catalog_fences_managed_claude_inventory_and_keeps_api_key_models() {
     use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
     use ycoding_schema::model::{Id, ProfileName};
@@ -1880,11 +2153,7 @@ async fn account_catalog_fences_managed_claude_inventory_and_keeps_api_key_model
         .reconcile(&mut catalog, &credentials, 100, true)
         .await
         .unwrap();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|entry| entry.provider_id == anthropic)
-    );
+    assert!(diagnostics.is_empty());
     assert!(
         catalog
             .get(

@@ -108,6 +108,14 @@ pub(crate) enum Hit {
     },
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SelectionArea {
+    #[default]
+    All,
+    Text(std::ops::Range<usize>),
+    None,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Line {
     pub text: String,
@@ -115,6 +123,7 @@ pub(crate) struct Line {
     pub hit: Option<Hit>,
     pub spans: Vec<(crossterm::style::ContentStyle, String)>,
     pub skill_dollars: Vec<usize>,
+    pub selectable: SelectionArea,
 }
 
 impl Line {
@@ -125,6 +134,7 @@ impl Line {
             hit: None,
             spans: Vec::new(),
             skill_dollars: Vec::new(),
+            selectable: SelectionArea::All,
         }
     }
     pub fn action(mut self, hit: Hit) -> Self {

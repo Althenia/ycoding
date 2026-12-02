@@ -66,15 +66,7 @@ impl State {
             Self::Settled(Result::RuntimeUnavailable) => {
                 "The bundled runtime could not start or answer. Check the local YCoding installation."
             }
-            Self::Settled(Result::Ready { models }) => {
-                let mut items = vec![item("Back").details(vec![limitation.into()])];
-                items.extend(models.iter().map(|model| {
-                    let mut row = item(&model.label).details(vec![model.slug.clone()]);
-                    row.keywords.clone_from(&model.slug);
-                    row
-                }));
-                return items;
-            }
+            Self::Settled(Result::Ready { .. }) => "Connected · agy. Models are in Select model.",
         };
         vec![item("Back").details(vec![message.into(), limitation.into()])]
     }
@@ -82,7 +74,7 @@ impl State {
     pub fn spec<'a>(&self, items: &'a [Item]) -> Spec<'a> {
         let ink = dialog::style(dialog::SUBDUED, dialog::PANEL, false);
         Spec {
-            filter: matches!(self, Self::Settled(Result::Ready { .. })),
+            filter: false,
             footer: vec![("Local CLI configuration".into(), ink)],
             ..spec("Antigravity CLI", items)
         }
@@ -90,7 +82,7 @@ impl State {
 }
 
 pub(crate) async fn read() -> Result {
-    tokio::time::timeout(Duration::from_secs(15), read_bundled())
+    tokio::time::timeout(Duration::from_secs(25), read_bundled())
         .await
         .ok()
         .flatten()

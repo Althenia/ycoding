@@ -14,8 +14,71 @@ pub(crate) enum Stage {
 
 pub(crate) enum Pick {
     Model(Value),
+    CliOption(String),
     Profile(Value, Option<String>),
     Selection(Value),
+}
+
+pub(crate) fn antigravity_models(models: &[crate::connect::catalog::Model]) -> Vec<Value> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut groups: BTreeMap<&str, Vec<(&str, &str, &str)>> = BTreeMap::new();
+    let mut singles = Vec::new();
+    for model in models {
+        let parsed = model
+            .label
+            .strip_suffix(')')
+            .and_then(|label| label.rsplit_once(" ("));
+        match parsed {
+            Some((name, option)) if !name.is_empty() && !option.is_empty() => {
+                groups
+                    .entry(name)
+                    .or_default()
+                    .push((&model.slug, &model.label, option));
+            }
+            _ => singles.push((&*model.slug, &*model.label)),
+        }
+    }
+    let mut result = Vec::new();
+    for (name, entries) in groups {
+        let mut options = HashSet::new();
+        let bases: HashSet<_> = entries
+            .iter()
+            .filter_map(|(slug, _, option)| {
+                slug.strip_suffix(&format!("-{}", option.to_ascii_lowercase()))
+                    .filter(|base| !base.is_empty())
+            })
+            .collect();
+        let base = (bases.len() == 1).then(|| *bases.iter().next().unwrap());
+        let valid = entries.len() > 1
+            && base.is_some_and(|base| {
+                if models.iter().any(|model| {
+                    model.slug == base && !entries.iter().any(|(slug, _, _)| *slug == base)
+                }) {
+                    return false;
+                }
+                let mut bare = 0;
+                entries.iter().all(|(slug, _, option)| {
+                    if !options.insert(option.to_ascii_lowercase()) {
+                        return false;
+                    }
+                    if *slug == base {
+                        bare += 1;
+                        return bare <= 1;
+                    }
+                    slug.strip_prefix(base)
+                        .is_some_and(|suffix| suffix == format!("-{}", option.to_ascii_lowercase()))
+                })
+            });
+        if valid {
+            result.push(json!({"providerID":"antigravity", "id":base.unwrap(), "name":name,
+                "enabled":true, "agy":true,
+                "variants":entries.iter().map(|(slug, _, option)| json!({"id":option,"slug":slug})).collect::<Vec<_>>() }));
+        } else {
+            singles.extend(entries.into_iter().map(|(slug, label, _)| (slug, label)));
+        }
+    }
+    result.extend(singles.into_iter().map(|(slug, label)| json!({"providerID":"antigravity", "id":slug, "name":label, "enabled":true, "agy":true, "slug":slug})));
+    result
 }
 
 struct Picker {
@@ -40,12 +103,13 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     };
     let compact = size.1 < 16;
     let query = filter.text();
-    let choices = options(
+    let choices = options_with_cli(
         &app.models,
         stage,
         &query,
         app.actions.models.as_ref(),
         &app.providers,
+        &app.services.antigravity_models,
     );
     let selected = (*selected).min(choices.len().saturating_sub(1));
     let grouped = !compact && query.trim().is_empty();
@@ -62,7 +126,11 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 ),
                 _ => (choice.title, None),
             };
-            let footer = row_metadata(&choice.pick, stage, width, &title);
+            let footer = match &choice.pick {
+                Pick::Model(model) if model["agy"] == true => "agy · not runnable".into(),
+                Pick::CliOption(slug) => format!("agy · {slug} · not runnable"),
+                _ => row_metadata(&choice.pick, stage, width, &title),
+            };
             crate::dialog::SelectOption {
                 title,
                 description,
@@ -441,6 +509,13 @@ pub(crate) async fn refresh_provider_catalog(
 }
 
 fn provider_name(providers: &[Value], provider: &str) -> String {
+    if provider == "antigravity"
+        && !providers
+            .iter()
+            .any(|entry| field(entry, "id") == Some(provider))
+    {
+        return "Antigravity".into();
+    }
     let label = providers
         .iter()
         .find(|entry| field(entry, "id") == Some(provider))
@@ -457,6 +532,7 @@ fn provider_name(providers: &[Value], provider: &str) -> String {
 
 fn catalog_rows(
     models: &[Value],
+    cli: &[Value],
     preference: Option<&crate::cycle::Preference>,
     providers: &[Value],
     searching: bool,
@@ -464,10 +540,11 @@ fn catalog_rows(
     let mut identities = std::collections::HashSet::new();
     let mut catalog = models
         .iter()
+        .chain(cli.iter())
         .filter(|model| model["status"] != "deprecated")
         .filter(|model| model["enabled"] == true || profiles(model).next().is_some())
         .filter_map(|model| Some((field(model, "providerID")?, field(model, "id")?, model)))
-        .filter(|(provider, id, _)| identities.insert((*provider, *id)))
+        .filter(|(provider, id, model)| identities.insert((*provider, *id, model["agy"] == true)))
         .collect::<Vec<_>>();
     let mut names = std::collections::HashMap::new();
     for (provider, id, model) in &catalog {
@@ -514,7 +591,7 @@ fn catalog_rows(
                 }) else {
                     continue;
                 };
-                if !shown.insert((provider, id)) {
+                if !shown.insert((provider, id, model["agy"] == true)) {
                     continue;
                 }
                 let title = model_title(provider, id, model);
@@ -533,7 +610,7 @@ fn catalog_rows(
         }
     }
     for (provider, id, model) in catalog {
-        if !shown.insert((provider, id)) {
+        if !shown.insert((provider, id, model["agy"] == true)) {
             continue;
         }
         let name = provider_name(providers, provider);
@@ -547,7 +624,17 @@ fn catalog_rows(
         } else {
             name
         };
-        row.keywords = format!("{provider} {id}");
+        row.keywords = format!(
+            "{provider} {id} {}",
+            model["variants"]
+                .as_array()
+                .map(|v| v
+                    .iter()
+                    .filter_map(|entry| field(entry, "slug"))
+                    .collect::<Vec<_>>()
+                    .join(" "))
+                .unwrap_or_default()
+        );
         row.catalog = true;
         row.heading_title = Some(title.clone());
         rows.push(row);
@@ -562,10 +649,27 @@ pub(crate) fn options(
     preference: Option<&crate::cycle::Preference>,
     providers: &[Value],
 ) -> Vec<OptionRow> {
+    options_with_cli(models, stage, filter, preference, providers, &[])
+}
+
+pub(crate) fn options_with_cli(
+    models: &[Value],
+    stage: &Stage,
+    filter: &str,
+    preference: Option<&crate::cycle::Preference>,
+    providers: &[Value],
+    cli: &[Value],
+) -> Vec<OptionRow> {
     let mut rows = Vec::new();
     match stage {
         Stage::List => {
-            rows = catalog_rows(models, preference, providers, !filter.trim().is_empty())
+            rows = catalog_rows(
+                models,
+                cli,
+                preference,
+                providers,
+                !filter.trim().is_empty(),
+            )
         }
         Stage::Provider {
             integration,
@@ -581,7 +685,7 @@ pub(crate) fn options(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            rows = catalog_rows(&scoped, None, providers, !filter.trim().is_empty());
+            rows = catalog_rows(&scoped, &[], None, providers, !filter.trim().is_empty());
         }
         Stage::Provider { loading: true, .. } => {}
         Stage::Profile(model) => {
@@ -599,22 +703,33 @@ pub(crate) fn options(
             }
         }
         Stage::Variant(model, profile) => {
-            let mut choice = json!({"providerID":model["providerID"],"id":model["id"]});
-            if let Some(profile) = profile {
-                choice["profile"] = json!(profile);
-            }
-            rows.push(OptionRow::new("Default", Pick::Selection(choice.clone())));
-            let variants = match profile {
-                Some(name) => profiles(model)
-                    .find(|profile| profile["name"] == *name)
-                    .and_then(|profile| profile["variants"].as_array()),
-                None => model["variants"].as_array(),
-            };
-            for variant in variants.into_iter().flatten() {
-                if let Some(id) = variant.as_str().or_else(|| field(variant, "id")) {
-                    let mut value = choice.clone();
-                    value["variant"] = json!(id);
-                    rows.push(OptionRow::new(id, Pick::Selection(value)));
+            if model["agy"] == true {
+                for variant in model["variants"].as_array().into_iter().flatten() {
+                    if let Some(name) = field(variant, "id") {
+                        let slug = field(variant, "slug").unwrap_or_default().to_owned();
+                        let mut row = OptionRow::new(name, Pick::CliOption(slug.clone()));
+                        row.keywords = slug;
+                        rows.push(row);
+                    }
+                }
+            } else {
+                let mut choice = json!({"providerID":model["providerID"],"id":model["id"]});
+                if let Some(profile) = profile {
+                    choice["profile"] = json!(profile);
+                }
+                rows.push(OptionRow::new("Default", Pick::Selection(choice.clone())));
+                let variants = match profile {
+                    Some(name) => profiles(model)
+                        .find(|profile| profile["name"] == *name)
+                        .and_then(|profile| profile["variants"].as_array()),
+                    None => model["variants"].as_array(),
+                };
+                for variant in variants.into_iter().flatten() {
+                    if let Some(id) = variant.as_str().or_else(|| field(variant, "id")) {
+                        let mut value = choice.clone();
+                        value["variant"] = json!(id);
+                        rows.push(OptionRow::new(id, Pick::Selection(value)));
+                    }
                 }
             }
         }
@@ -647,6 +762,90 @@ mod tests {
         session::{App, Modal},
         terminal::{Editor, Key},
     };
+
+    #[test]
+    fn agy_groups_only_unambiguous_named_options_without_losing_slugs() {
+        use crate::connect::catalog::Model;
+        let input = [
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+            ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
+            ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+            ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+            ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+            ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+            ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+            ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+            ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+            ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+        ];
+        let fixtures: Vec<_> = input
+            .iter()
+            .map(|(slug, label)| Model {
+                slug: (*slug).into(),
+                label: (*label).into(),
+            })
+            .collect();
+        let models = antigravity_models(&fixtures);
+        assert_eq!(models.len(), 6);
+        let slugs: std::collections::HashSet<_> = models
+            .iter()
+            .flat_map(|model| model["variants"].as_array().unwrap())
+            .map(|variant| variant["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, input.iter().map(|(slug, _)| *slug).collect());
+        assert_eq!(
+            models
+                .iter()
+                .find(|m| m["name"] == "Gemini 4 Neon")
+                .unwrap()["variants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            models.iter().find(|m| m["name"] == "Orchestrator").unwrap()["variants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let neon = models
+            .iter()
+            .find(|m| m["name"] == "Gemini 4 Neon")
+            .unwrap();
+        let filtered = options(&[], &Stage::Variant(neon.clone(), None), "xhigh", None, &[]);
+        assert_eq!(filtered.len(), 1);
+        assert!(
+            matches!(&filtered[0].pick, Pick::CliOption(slug) if slug == "gemini-4-neon-xhigh")
+        );
+        let mixed: Vec<_> = [
+            ("other-low", "Named (Low)"),
+            ("different-high", "Named (High)"),
+            ("base", "Base"),
+            ("base-low", "Base (Low)"),
+            ("base-high", "Base (High)"),
+        ]
+        .into_iter()
+        .map(|(slug, label)| Model {
+            slug: slug.into(),
+            label: label.into(),
+        })
+        .collect();
+        let separate = antigravity_models(&mixed);
+        assert_eq!(separate.len(), 5);
+        assert!(separate.iter().all(|m| m["variants"].is_null()));
+    }
 
     fn routed_picker() -> App {
         let mut app = App::new(

@@ -25,6 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct Connect {
+    pub cli_connected: bool,
     pub integrations: Vec<Value>,
     pub ids: Option<Vec<String>>,
     pub catalog_failed: bool,
@@ -216,7 +217,7 @@ fn services(connect: &Connect) -> Vec<Service<'_>> {
     services
 }
 
-fn list_items(services: &[Service<'_>]) -> Vec<Item> {
+fn list_items(services: &[Service<'_>], cli_connected: bool) -> Vec<Item> {
     services
         .iter()
         .map(|service| {
@@ -224,6 +225,11 @@ fn list_items(services: &[Service<'_>]) -> Vec<Item> {
                 Service::Integration(integration) => integration,
                 Service::Antigravity(google) => {
                     let linked = google.map(summary).filter(|labels| !labels.is_empty());
+                    let linked = match (cli_connected, linked) {
+                        (true, Some(labels)) => Some(format!("agy, {labels}")),
+                        (true, None) => Some("agy".into()),
+                        (false, labels) => labels,
+                    };
                     let mut row = item("Antigravity")
                         .footer(linked.as_ref().map_or_else(
                             || "Subscription or API key".into(),
@@ -395,6 +401,15 @@ pub(crate) fn key(
 ) -> (bool, Next) {
     let stage = std::mem::take(&mut connect.stage);
     let (stage, next) = advance(app, connect, stage, key, size);
+    if matches!(
+        &stage,
+        Some(Stage::AntigravitySubscription {
+            catalog: catalog::State::Loading(_),
+            ..
+        })
+    ) {
+        connect.cli_connected = false;
+    }
     match stage {
         Some(stage) => {
             connect.stage = stage;
@@ -454,7 +469,7 @@ fn advance(
     match stage {
         Stage::List(mut list) => {
             let services = services(connect);
-            let items = list_items(&services);
+            let items = list_items(&services, connect.cli_connected);
             match list.key(key, &spec("Connect a service", &items), size) {
                 Outcome::Close => (None, Next::None),
                 Outcome::Submit(index) => {
@@ -500,6 +515,7 @@ fn advance(
             match methods.key(key, &spec("Connect Antigravity", &items), size) {
                 Outcome::Close => (Some(Stage::List(services)), Next::None),
                 Outcome::Submit(0) => {
+                    app.services.antigravity_models.clear();
                     let request = Arc::new(());
                     (
                         Some(Stage::AntigravitySubscription {
@@ -795,7 +811,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
         }
         Stage::Authorize(authorize) => crate::authorize::panel(authorize, size),
         Stage::List(list) => {
-            let items = list_items(&services(connect));
+            let items = list_items(&services(connect), connect.cli_connected);
             crate::listing::panel(&spec("Connect a service", &items), list, size)
         }
         Stage::AntigravityMethods { methods, .. } => {
@@ -928,11 +944,26 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
 pub(crate) fn settle(app: &mut App, response: Response) {
     match response {
         Response::Antigravity(request, result) => {
-            if let Some(Stage::AntigravitySubscription { catalog, .. }) =
-                current(app).map(|connect| &mut connect.stage)
-                && matches!(catalog, catalog::State::Loading(active) if Arc::ptr_eq(active, &request))
-            {
-                *catalog = catalog::State::Settled(result);
+            let accepted = current(app).is_some_and(|connect| {
+                matches!(
+                    &connect.stage,
+                    Stage::AntigravitySubscription { catalog: catalog::State::Loading(active), .. }
+                        if Arc::ptr_eq(active, &request)
+                )
+            });
+            if !accepted {
+                return;
+            }
+            app.services.antigravity_models = match &result {
+                catalog::Result::Ready { models } => crate::model::antigravity_models(models),
+                _ => Vec::new(),
+            };
+            let connected = !app.services.antigravity_models.is_empty();
+            if let Some(connect) = current(app) {
+                connect.cli_connected = connected;
+                if let Stage::AntigravitySubscription { catalog, .. } = &mut connect.stage {
+                    *catalog = catalog::State::Settled(result);
+                }
             }
         }
         Response::Loaded(Ok((integrations, ids))) => {
@@ -1058,7 +1089,7 @@ mod tests {
             ],
             ..Connect::default()
         };
-        let items = list_items(&services(&connect));
+        let items = list_items(&services(&connect), connect.cli_connected);
         assert_eq!(items[1].title, "Anthropic");
         assert_eq!(
             methods(&connect.integrations[1])[0]["label"],
