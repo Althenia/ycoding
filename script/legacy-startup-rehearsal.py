@@ -1,14 +1,18 @@
 """Run a prior packaged frontend and upgrade its disposable native store."""
 
+import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+from queue import Queue
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Thread
 from urllib.parse import quote
 from urllib.request import urlopen
 from zipfile import ZipFile
@@ -49,14 +53,48 @@ def package(root):
     return frontend
 
 
-def api(frontend, environment, directory, *args):
-    command = [*frontend, "api", *args, "--standalone"]
+def api(frontend, environment, directory, *args, transport=("--standalone",)):
+    command = [*frontend, "api", *args, *transport]
     result = subprocess.run(
         command, cwd=directory, env=environment, capture_output=True, text=True, timeout=120
     )
     if result.returncode:
         raise RuntimeError(f"{args[0]} failed ({result.returncode}): {result.stderr.strip()}")
     return json.loads(result.stdout)
+
+
+@contextmanager
+def candidate(runtime, environment, project, root):
+    password = "synthetic-rehearsal-password"
+    authorization = base64.b64encode(f"ycoding:{password}".encode()).decode()
+    with TemporaryFile() as diagnostics:
+        with subprocess.Popen(
+            [str(runtime), "serve", "--stdio", "--port", "0"],
+            cwd=project,
+            env=dict(environment, YCODING_PASSWORD=password),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=diagnostics,
+        ) as child:
+            lines = Queue()
+            Thread(target=lambda: lines.put(child.stdout.readline()), daemon=True).start()
+            try:
+                line = lines.get(timeout=120)
+                if not line:
+                    child.wait(timeout=30)
+                    diagnostics.seek(0)
+                    error = diagnostics.read(8192).decode(errors="replace").replace(str(root), "<fixture>")
+                    raise RuntimeError(f"Candidate exited before readiness ({child.returncode}): {error.strip()}")
+                ready = json.loads(line)
+                yield ("--server", ready["url"], "-H", f"Authorization:Basic {authorization}")
+            finally:
+                child.stdin.close()
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    raise
 
 
 def rehearse(root):
@@ -109,14 +147,18 @@ def rehearse(root):
     target_dir = Path(environment.get("CARGO_TARGET_DIR", repo / "rust" / "target"))
     native = target_dir / "debug" / ("ycoding-runtime.exe" if sys.platform == "win32" else "ycoding-runtime")
     assert native.is_file(), f"Candidate runtime is missing at {native}"
-    environment["YCODING_RUNTIME_EXECUTABLE"] = str(native.resolve())
+    client_environment = dict(environment, XDG_DATA_HOME=str(root / "candidate-client"))
     for _ in range(2):
-        if seed_session:
-            restored = api(current, environment, project, "session.get", "--param", f"sessionID={SESSION_ID}")
-            assert restored["data"]["title"] == TITLE
-        else:
-            assert api(current, environment, project, "session.list", "--param", "limit=1")["data"] == []
-        api(current, environment, project, "agent.list", *location)
+        with candidate(native.resolve(), environment, project, root) as transport:
+            if seed_session:
+                restored = api(current, client_environment, project, "session.get", "--param",
+                               f"sessionID={SESSION_ID}", transport=transport)
+                assert restored["data"]["title"] == TITLE
+            else:
+                listed = api(current, client_environment, project, "session.list", "--param",
+                             "limit=1", transport=transport)
+                assert listed["data"] == []
+            api(current, client_environment, project, "agent.list", *location, transport=transport)
         assert (prompts / "project.md").is_file() and (prompts / "base.txt").is_file()
         assert (settings.read_bytes(), custom.read_bytes(), sentinel.read_bytes()) == original
         if sys.platform == "darwin":
