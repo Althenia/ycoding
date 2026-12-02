@@ -341,7 +341,9 @@ pub(crate) fn path(path: &str) -> Option<&'static str> {
     let base = path.rsplit('/').next().unwrap_or_default();
     let (_, ext) = base.rsplit_once('.')?;
     match ext {
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => Some("typescript"),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "mtsx" | "ctsx" | "ets" => {
+            Some("typescript")
+        }
         "rs" => Some("rust"),
         "py" => Some("python"),
         "json" => Some("json"),
@@ -657,6 +659,9 @@ mod tests {
         for (file, expected) in [
             ("src/app.ts", Some("typescript")),
             ("src/app.jsx", Some("typescript")),
+            ("src/app.mtsx", Some("typescript")),
+            ("src/app.ctsx", Some("typescript")),
+            ("src/app.ets", Some("typescript")),
             ("README.md", Some("markdown")),
             ("tools/load.py", Some("python")),
             ("src/cache.rs", Some("rust")),

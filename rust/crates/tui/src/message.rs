@@ -3387,6 +3387,22 @@ mod tests {
     }
 
     #[test]
+    fn captured_split_typescript_extensions_preserve_styled_cells() {
+        let frame = |extension| {
+            let path = format!("src/parent.{extension}");
+            let patch = format!(
+                "--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-export const value = 'old'\n+export const value = 'new'"
+            );
+            let lines = super::captured_diff(&patch, &path, 144, Some(true), false);
+            crate::terminal::cells(&lines[0], 144)
+        };
+        let expected = frame("ts");
+        for extension in ["mtsx", "ctsx", "ets"] {
+            assert_eq!(frame(extension), expected, "{extension}");
+        }
+    }
+
+    #[test]
     fn captured_diff_uses_two_cells_per_tab() {
         let patch = "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-\texport const value\t= 'old'\n+\texport const value\t= 'new'\n";
         for wrap in [false, true] {
